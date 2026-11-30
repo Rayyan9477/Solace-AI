@@ -11,11 +11,12 @@ import functools
 import inspect
 import os
 import re
+from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
@@ -88,13 +89,34 @@ class LLMClientSettings(BaseSettings):
     temperature: float = Field(default=0.7)
     retry_attempts: int = Field(default=3)
     timeout_seconds: int = Field(default=30)
-    enable_caching: bool = Field(default=True)
-    cache_mode: str = Field(default="semantic")
+    enable_caching: bool = Field(default=False)
+    cache_mode: str = Field(default="simple")
     enable_fallback: bool = Field(default=False)
     enable_load_balancing: bool = Field(default=False)
     load_balance_weight_primary: float = Field(default=0.7)
     trace_id_prefix: str = Field(default="solace")
-    model_config = SettingsConfigDict(env_prefix="LLM_", env_file=".env", extra="ignore")
+    # hide_input_in_errors: a refused setting must not echo the raw input (API keys) into the error.
+    model_config = SettingsConfigDict(
+        env_prefix="LLM_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+
+    @model_validator(mode="after")
+    def _refuse_unsafe_caching(self) -> "LLMClientSettings":
+        """MVP-056 (D-04): never a semantic cache; no caching in strict environments or on Bedrock."""
+        from solace_infrastructure.runtime import is_strict_environment
+
+        problems: list[str] = []
+        if self.cache_mode != "simple":
+            problems.append("LLM_CACHE_MODE must be 'simple': a semantic cache is never used (MVP-056)")
+        if self.enable_caching and is_strict_environment():
+            problems.append("LLM_ENABLE_CACHING must be false in strict environments (MVP-056, D-04)")
+        if self.enable_caching and self.provider == "bedrock":
+            problems.append(
+                "LLM_ENABLE_CACHING must be false with LLM_PROVIDER=bedrock: the Bedrock route never caches (D-04)"
+            )
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
 
 class BedrockSettings(BaseSettings):
@@ -217,6 +239,11 @@ def _bedrock_error_details(exc: BaseException) -> tuple[str, str | None]:
     return "provider_error", None
 
 
+# MVP-056: at most this many per-user cache-namespace Portkey clients are kept (least recently used
+# first out). An evicted user's next request just builds a fresh client in the same namespace.
+_MAX_CACHE_NAMESPACES = 256
+
+
 # Task-type presets for automatic parameter adjustment
 TASK_TYPE_PRESETS: dict[str, dict[str, float]] = {
     "crisis": {"temperature": 0.2, "top_p": 0.9},
@@ -267,6 +294,7 @@ class UnifiedLLMClient:
         self._bedrock_client_factory = bedrock_client_factory or _default_bedrock_client_factory
         self._bedrock_executor: ThreadPoolExecutor | None = None
         self._client = None
+        self._namespaced_clients: OrderedDict[str, Any] = OrderedDict()
         self._initialized = False
         self._disabled_reason = ""
         self._request_count = 0
@@ -332,7 +360,9 @@ class UnifiedLLMClient:
         if bedrock:
             self._initialize_bedrock(strict)
             return
+        self._namespaced_clients.clear()
         try:
+            # The base client never caches; per-user cached clients come from _client_for (MVP-056).
             self._client = self._client_factory(
                 api_key=api_key,
                 base_url=self._settings.portkey_gateway_url,
@@ -434,22 +464,23 @@ class UnifiedLLMClient:
             reason = "not initialized"
         return False, f"disabled: {reason}"
 
-    def _build_portkey_config(self) -> dict[str, Any]:
+    def _build_portkey_config(self, cache_namespace: str | None = None) -> dict[str, Any]:
         """
         Build Portkey configuration with fallbacks, load balancing, and caching.
 
         Configuration structure follows Portkey SDK patterns:
         - strategy.mode: 'fallback' or 'loadbalance'
         - targets: List of provider configurations
-        - cache: Caching configuration
+        - cache: ``{"mode": "simple"}`` only when caching is enabled AND a per-user
+          ``cache_namespace`` is given (MVP-056); never semantic, never shared
         - retry: Retry configuration
         """
         config: dict[str, Any] = {
             "retry": {"attempts": self._settings.retry_attempts}
         }
 
-        if self._settings.enable_caching:
-            config["cache"] = {"mode": self._settings.cache_mode}
+        if self._settings.enable_caching and cache_namespace:
+            config["cache"] = {"mode": "simple"}
 
         targets = []
 
@@ -489,6 +520,37 @@ class UnifiedLLMClient:
 
         config["targets"] = targets
         return config
+
+    def _client_for(self, metadata: Mapping[str, Any] | None) -> Any:
+        """Pick the Portkey client for one request (MVP-056, IF-15).
+
+        Caching off, or no ``metadata["user_id"]``: the uncached base client from initialize().
+        Otherwise a client bound to the cache namespace ``solace:user:<user_id>``, built lazily
+        with the same api_key and base_url and kept in an LRU of at most _MAX_CACHE_NAMESPACES
+        entries, so a cached completion is never served to another user.
+        """
+        if not self._settings.enable_caching or not metadata:
+            return self._client
+        user_id = metadata.get("user_id")
+        if user_id is None or not str(user_id).strip():
+            return self._client
+        namespace = f"solace:user:{user_id}"
+        client = self._namespaced_clients.get(namespace)
+        if client is not None:
+            self._namespaced_clients.move_to_end(namespace)
+            return client
+        client = self._client_factory(
+            api_key=self._settings.portkey_api_key.get_secret_value(),
+            base_url=self._settings.portkey_gateway_url,
+            config=self._build_portkey_config(cache_namespace=namespace),
+            cache_namespace=namespace,
+        )
+        self._namespaced_clients[namespace] = client
+        if len(self._namespaced_clients) > _MAX_CACHE_NAMESPACES:
+            # Only the reference is dropped: a request still in flight keeps the evicted client
+            # alive, and the SDK closes its connection pool once it is unreferenced.
+            self._namespaced_clients.popitem(last=False)
+        return client
 
     async def generate(
         self,
@@ -662,6 +724,7 @@ class UnifiedLLMClient:
         trace_id = f"{self._settings.trace_id_prefix}-{service_name}"
         if metadata:
             trace_id = f"{trace_id}-{metadata.get('request_id', 'unknown')}"
+        client = self._client_for(metadata)
 
         # REV-31: enforce the configured request timeout. Without this the await
         # could hang indefinitely on a stalled provider connection despite
@@ -669,7 +732,7 @@ class UnifiedLLMClient:
         # on the crisis path, delay a response) with no bound.
         try:
             response = await asyncio.wait_for(
-                self._client.chat.completions.create(
+                client.chat.completions.create(
                     **request_params,
                     metadata={"trace_id": trace_id, "service": service_name, **(metadata or {})},
                 ),
@@ -740,8 +803,11 @@ class UnifiedLLMClient:
                 executor.shutdown(wait=False, cancel_futures=True)
             except Exception as exc:
                 logger.warning("llm_executor_shutdown_failed", error_type=type(exc).__name__)
-        client = self._client
-        if client is not None:
+        clients = [self._client, *self._namespaced_clients.values()]
+        self._namespaced_clients.clear()
+        for client in clients:
+            if client is None:
+                continue
             closer = getattr(client, "close", None) or getattr(client, "aclose", None)
             if closer is not None:
                 try:
