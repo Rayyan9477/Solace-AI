@@ -54,6 +54,10 @@ class AuthenticatedUser(BaseModel):
     roles: list[str] = Field(default_factory=list, description="User roles")
     permissions: list[str] = Field(default_factory=list, description="User permissions")
     session_id: str | None = Field(default=None, description="Session ID if present")
+    amr: list[str] = Field(default_factory=list, description="Authentication methods")
+    mfa: bool = Field(default=False, description="MFA completed")
+    cns: dict | None = Field(default=None, description="Consent claim")
+    via_service: str | None = Field(default=None, description="Calling service on behalf of the user")
     metadata: dict = Field(default_factory=dict, description="Additional token metadata")
 
     @classmethod
@@ -65,6 +69,9 @@ class AuthenticatedUser(BaseModel):
             roles=payload.roles,
             permissions=payload.permissions,
             session_id=payload.session_id,
+            amr=payload.amr,
+            mfa=payload.mfa,
+            cns=payload.cns,
             metadata=payload.metadata,
         )
 

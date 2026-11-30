@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 import jwt
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
@@ -110,7 +110,14 @@ class TokenPayload(BaseModel):
     aud: str = Field(default="solace-api", description="Audience")
     roles: list[str] = Field(default_factory=list, description="User roles")
     permissions: list[str] = Field(default_factory=list, description="User permissions")
-    session_id: str | None = Field(default=None, description="Session ID")
+    session_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("session_id", "sid"),
+        description="Session ID (reads the sid claim too)",
+    )
+    amr: list[str] = Field(default_factory=list, description="Authentication methods")
+    mfa: bool = Field(default=False, description="MFA completed")
+    cns: dict[str, Any] | None = Field(default=None, description="Consent claim")
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Additional claims"
     )
@@ -569,7 +576,11 @@ class JWTManager:
             else:
                 logger.debug("jwt_unsupported_alg", alg=alg)
                 return AuthenticationResult.fail("INVALID_TOKEN", f"Unsupported algorithm: {alg}")
-            payload = TokenPayload(**decoded)
+            try:
+                payload = TokenPayload(**decoded)
+            except ValidationError:
+                logger.debug("jwt_malformed_claims")
+                return AuthenticationResult.fail("INVALID_TOKEN", "Malformed token claims")
             if expected_type and payload.type != expected_type:
                 return AuthenticationResult.fail(
                     "INVALID_TOKEN_TYPE",
