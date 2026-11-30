@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import datetime, timezone
 from enum import Enum
@@ -13,9 +14,64 @@ from pydantic import BaseModel, ConfigDict, Field
 import structlog
 
 from .config import SolaceTopic
+from .errors import safe_error_message
 from .schemas import BaseEvent, deserialize_event
 
 logger = structlog.get_logger(__name__)
+
+
+def _jsonb_object(obj: dict[Any, Any]) -> dict[str, Any] | None:
+    """``obj`` as Postgres JSONB would hold it, or None when JSONB cannot (NaN, NUL, lone surrogate, cycle).
+
+    The JSON round trip also gives string keys and JSON values, so the record always validates.
+    """
+    try:
+        text = json.dumps(obj, default=str, allow_nan=False, ensure_ascii=False)
+        text.encode("utf-8")
+        if "\\u0000" in text:
+            return None
+        normalized = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return normalized if isinstance(normalized, dict) else None
+
+
+def _payload_bytes(value: Any) -> bytes:
+    """The bytes kept in ``raw_payload`` for a value that is not stored as ``original_event``."""
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="surrogatepass")
+    try:
+        return json.dumps(value, default=str).encode()
+    except Exception:  # a circular or too-deep value must still leave a record
+        return f"<unserializable {type(value).__name__}>".encode()
+
+
+def _split_payload(value: Any) -> tuple[dict[str, Any] | None, bytes | None]:
+    """``(original_event, raw_payload)``: a JSONB-safe object is kept as JSON, anything else as bytes."""
+    if isinstance(value, dict):
+        original_event = _jsonb_object(value)
+        if original_event is not None:
+            return original_event, None
+    return None, _payload_bytes(value)
+
+
+def payload_event_type(value: Any) -> str | None:
+    """The ``event_type`` a message object declares: a printable string of 1 to 255 characters, else None."""
+    raw = value.get("event_type") if isinstance(value, dict) else None
+    return raw if isinstance(raw, str) and 0 < len(raw) <= 255 and raw.isprintable() else None
+
+
+def _as_uuid(value: Any) -> UUID | None:
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return UUID(value)
+        except ValueError:
+            return None
+    return None
 
 
 class RetryStrategy(str, Enum):
@@ -64,29 +120,90 @@ class RetryPolicy(BaseModel):
 
 
 class DeadLetterRecord(BaseModel):
-    """Record of a failed event in DLQ."""
+    """Record of a failed event in DLQ.
+
+    The event fields are optional (slot 010 makes them nullable) so a malformed message is still kept: by its
+    decoded ``original_event`` when it was a JSON object, otherwise by its ``raw_payload`` bytes, together with its
+    Kafka coordinates (``kafka_partition``, ``kafka_offset``).
+    """
 
     id: UUID = Field(default_factory=uuid4)
     original_topic: str
     dlq_topic: str
-    original_event: dict[str, Any]
-    event_type: str
-    event_id: UUID
-    user_id: UUID
+    original_event: dict[str, Any] | None = Field(default=None)
+    raw_payload: bytes | None = Field(default=None)
+    kafka_partition: int | None = Field(default=None)
+    kafka_offset: int | None = Field(default=None)
+    event_type: str | None = Field(default=None)
+    event_id: UUID | None = Field(default=None)
+    user_id: UUID | None = Field(default=None)
     consumer_group: str
     error_message: str
     error_type: str
     stack_trace: str | None = Field(default=None)
     retry_count: int = Field(default=0, ge=0)
+    redrive_count: int = Field(default=0, ge=0)
     first_failure_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     last_failure_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     dlq_entry_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     next_retry_at: datetime | None = Field(default=None)
     is_retriable: bool = Field(default=True)
     resolved: bool = Field(default=False)
+    resolved_at: datetime | None = Field(default=None)
     resolution_notes: str | None = Field(default=None)
 
     model_config = ConfigDict(frozen=False)
+
+    @classmethod
+    def from_consumer_failure(
+        cls,
+        *,
+        consumer_group: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        value: Any,
+        error: BaseException,
+        attempts: int,
+        retriable: bool,
+        event: BaseEvent | None = None,
+    ) -> DeadLetterRecord:
+        """Build the DLQ record for a message the consumer could not process (IF-05).
+
+        ``value`` is what the consumer has: the decoded JSON object when decoding worked, otherwise the raw
+        message value. An object is kept in ``original_event``; anything else (or an object Postgres JSONB
+        cannot hold) is kept as bytes in ``raw_payload``. The event fields come from ``event`` when it validated,
+        else best-effort from the object. ``retry_count`` is the number of handler attempts made. The error is
+        stored through ``safe_error_message`` and never with a traceback (``stack_trace=None``).
+        """
+        original_event, raw_payload = _split_payload(value)
+        source: dict[str, Any] = value if isinstance(value, dict) else {}
+        if event is not None:
+            event_type: str | None = event.event_type
+            event_id: UUID | None = event.metadata.event_id
+            user_id: UUID | None = event.user_id
+        else:
+            event_type = payload_event_type(source)
+            metadata = source.get("metadata")
+            event_id = _as_uuid(metadata.get("event_id") if isinstance(metadata, dict) else None)
+            user_id = _as_uuid(source.get("user_id"))
+        return cls(
+            original_topic=topic,
+            dlq_topic=get_dlq_topic(topic),
+            original_event=original_event,
+            raw_payload=raw_payload,
+            kafka_partition=partition,
+            kafka_offset=offset,
+            event_type=event_type,
+            event_id=event_id,
+            user_id=user_id,
+            consumer_group=consumer_group,
+            error_message=safe_error_message(error),
+            error_type=type(error).__name__,
+            stack_trace=None,
+            retry_count=max(attempts, 0),
+            is_retriable=retriable,
+        )
 
     @classmethod
     def from_failed_event(

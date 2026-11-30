@@ -44,13 +44,26 @@ from .dead_letter import (
     create_dead_letter_handler,
     get_dlq_topic,
 )
+from .errors import (
+    EventPlaneConfigError,
+    EventPlaneError,
+    EventPlaneNotStartedError,
+    EventPublishError,
+    MalformedEventError,
+    NonRetryableEventError,
+    RetryableEventError,
+    safe_error_message,
+)
 from .postgres_stores import (
     PostgresDLQStore,
+    PostgresIdempotencyStore,
     PostgresOutboxStore,
 )
 from .publisher import (
     AIOKafkaProducerAdapter,
     EventPublisher,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
     InMemoryOutboxStore,
     KafkaProducerAdapter,
     MockKafkaProducerAdapter,
@@ -163,8 +176,21 @@ __all__ = [
     "RetryStrategy",
     "create_dead_letter_handler",
     "get_dlq_topic",
+    # Errors
+    "EventPlaneError",
+    "RetryableEventError",
+    "NonRetryableEventError",
+    "EventPublishError",
+    "EventPlaneConfigError",
+    "EventPlaneNotStartedError",
+    "MalformedEventError",
+    "safe_error_message",
+    # Idempotency
+    "IdempotencyStore",
+    "InMemoryIdempotencyStore",
     # Postgres Stores
     "PostgresDLQStore",
+    "PostgresIdempotencyStore",
     "PostgresOutboxStore",
     # Schemas - Base
     "BaseEvent",
