@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from dataclasses import dataclass
 from typing import Any, Callable
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,6 +18,28 @@ logger = structlog.get_logger(__name__)
 
 class LLMConfigurationError(Exception):
     """Raised when the LLM client cannot be configured in a strict environment."""
+
+
+class LLMUnavailableError(Exception):
+    """Raised by generate() when no usable LLM completion can be produced (IF-15).
+
+    ``reason`` is one of not_configured, disabled, timeout, provider_error, empty_response.
+    The message never carries prompt, response or provider error text.
+    """
+
+    def __init__(self, reason: str, service: str = "unknown") -> None:
+        self.reason = reason
+        self.service = service
+        super().__init__(f"LLM unavailable ({reason})")
+
+
+@dataclass(frozen=True)
+class LLMResult:
+    """Outcome of generate_with_fallback: text plus whether it is a degraded fallback."""
+
+    text: str
+    degraded: bool
+    provider: str
 
 
 def _default_client_factory(**kwargs: Any) -> Any:
@@ -247,14 +270,18 @@ class UnifiedLLMClient:
 
         Returns:
             Generated response text
+
+        Raises:
+            LLMUnavailableError: no usable completion (not_configured, timeout,
+                provider_error or empty_response).
         """
         if not self._initialized or self._client is None:
             logger.warning(
                 "llm_client_not_initialized",
                 service=service_name,
-                hint="portkey-ai may not be installed; LLM calls will return empty responses",
+                hint="portkey-ai may not be installed or LLM_PORTKEY_API_KEY is unset",
             )
-            return "(LLM unavailable)"
+            raise LLMUnavailableError("not_configured", service_name)
 
         # Apply task-type preset if specified (explicit params override)
         effective_temperature = temperature
@@ -284,11 +311,23 @@ class UnifiedLLMClient:
                 temperature=effective_temperature,
                 top_p=effective_top_p,
             )
-            return self._extract_response_text(response)
-        except Exception as e:
+            text = self._extract_response_text(response)
+        except asyncio.TimeoutError as exc:
             self._error_count += 1
-            logger.error("llm_generation_failed", error=str(e), service=service_name)
-            return ""
+            logger.error("llm_generation_failed", reason="timeout", service=service_name,
+                         error_type=type(exc).__name__)
+            raise LLMUnavailableError("timeout", service_name) from None
+        except Exception as exc:
+            self._error_count += 1
+            logger.error("llm_generation_failed", reason="provider_error", service=service_name,
+                         error_type=type(exc).__name__)
+            raise LLMUnavailableError("provider_error", service_name) from None
+        if not text or not text.strip():
+            self._error_count += 1
+            logger.error("llm_generation_failed", reason="empty_response", service=service_name,
+                         error_type="EmptyResponse")
+            raise LLMUnavailableError("empty_response", service_name)
+        return text
 
     def _build_messages(
         self,
@@ -379,21 +418,24 @@ class UnifiedLLMClient:
         user_message: str,
         fallback_response: str,
         **kwargs: Any,
-    ) -> str:
+    ) -> LLMResult:
         """
-        Generate response with a fallback if LLM fails.
+        Generate response with a fallback if LLM is unavailable.
 
         Args:
             system_prompt: System prompt with instructions
             user_message: User's message to respond to
-            fallback_response: Response to return if LLM fails
+            fallback_response: Response to return if LLM is unavailable
             **kwargs: Additional arguments passed to generate()
 
         Returns:
-            Generated response or fallback
+            LLMResult; degraded=True with provider "fallback" when the fallback was used
         """
-        response = await self.generate(system_prompt, user_message, **kwargs)
-        return response if response else fallback_response
+        try:
+            text = await self.generate(system_prompt, user_message, **kwargs)
+        except LLMUnavailableError:
+            return LLMResult(text=fallback_response, degraded=True, provider="fallback")
+        return LLMResult(text=text, degraded=False, provider=self._settings.primary_provider)
 
     async def shutdown(self) -> None:
         """Shut down the LLM client, closing the SDK connection pool. Never raises."""
