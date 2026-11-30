@@ -30,7 +30,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **74 / 334** (active 0, blocked 0, deferred 0).
+- Tasks done: **75 / 334** (active 0, blocked 0, deferred 0).
 - Register entries fixed: **66 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
