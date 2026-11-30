@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solace-ai.test.invalid/contracts/contract.schema.json",
+  "title": "Solace-AI IF-20 contract file",
+  "description": "A REST contract (tests/contracts/<consumer>__<provider>/<interaction>.json) or an event contract (tests/contracts/events/<producer>__<consumer>/<event_type>.json). solace_testing.contracts.ContractFile and EventContract are the executable form of this schema; tests/contracts/test_event_contract_files.py holds every file to it.",
+  "oneOf": [
+    {"$ref": "#/$defs/rest_contract"},
+    {"$ref": "#/$defs/event_contract"}
+  ],
+  "$defs": {
+    "name": {"type": "string", "minLength": 1},
+    "rest_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consumer", "provider", "interaction", "request", "response"],
+      "properties": {
+        "consumer": {"$ref": "#/$defs/name"},
+        "provider": {"$ref": "#/$defs/name"},
+        "interaction": {"$ref": "#/$defs/name"},
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "path"],
+          "properties": {
+            "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+            "path": {"type": "string", "pattern": "^/[^?#]*$", "description": "{name} placeholders match one path segment; every placeholder needs a value in path_example or body_example; no query string (use query_example)"},
+            "headers_required": {"type": "array", "items": {"$ref": "#/$defs/name"}},
+            "body_example": {"type": ["object", "null"], "description": "every key must be sent with the same JSON type; a null value accepts any type; null for a body-less GET or DELETE"},
+            "path_example": {
+              "type": ["object", "null"],
+              "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+              "additionalProperties": {"anyOf": [{"type": "string", "pattern": "\\S"}, {"type": "integer"}]},
+              "description": "the provider check's value for each {name} placeholder in path (then body_example); the consumer may send any value in that segment"
+            },
+            "query_example": {
+              "type": ["object", "null"],
+              "propertyNames": {"pattern": "\\S"},
+              "additionalProperties": {"anyOf": [{"type": "string", "pattern": "\\S"}, {"type": ["number", "boolean"]}]},
+              "description": "query parameters: the provider check sends them, and the consumer must send every key with a non-empty value"
+            }
+          }
+        },
+        "response": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "body_schema"],
+          "properties": {
+            "status": {"type": "integer", "minimum": 100, "maximum": 599},
+            "body_schema": {"type": "object", "description": "JSON Schema (draft 2020-12) for the response body"}
+          }
+        }
+      }
+    },
+    "event_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consumer", "producer", "event_type", "example"],
+      "properties": {
+        "consumer": {"$ref": "#/$defs/name"},
+        "producer": {"$ref": "#/$defs/name"},
+        "event_type": {"$ref": "#/$defs/name"},
+        "example": {
+          "type": "object",
+          "required": ["event_type", "user_id", "metadata"],
+          "description": "a real BaseEvent.to_dict() output of the EVENT_REGISTRY class of event_type"
+        },
+        "rules": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[\\*\\])?(\\.[A-Za-z_][A-Za-z0-9_]*(\\[\\*\\])?)*$"},
+          "additionalProperties": {
+            "anyOf": [
+              {"enum": ["categories", "uuid", "escalation_reason"]},
+              {"type": "string", "pattern": "^equals:.+$"}
+            ]
+          }
+        }
+      }
+    }
+  }
+}
