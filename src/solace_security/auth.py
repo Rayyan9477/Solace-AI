@@ -482,7 +482,16 @@ class JWTManager:
         service_name: str,
         permissions: list[str] | None = None,
         expire_minutes: int = 60,
+        *,
+        extra_metadata: dict[str, str] | None = None,
     ) -> str:
+        """Mint a service token. ``extra_metadata`` (for example ``obo_sub``) is merged into
+        ``metadata`` after ``service_name``, which it may not override (IF-04)."""
+        metadata: dict[str, Any] = {"service_name": service_name}
+        if extra_metadata:
+            if "service_name" in extra_metadata:
+                raise ValueError("extra_metadata may not override the service_name claim")
+            metadata.update(extra_metadata)
         now = int(time.time())
         exp = now + (expire_minutes * 60)
         payload = TokenPayload(
@@ -493,7 +502,7 @@ class JWTManager:
             iss=self._settings.issuer,
             aud=self._settings.audience,
             permissions=permissions or [],
-            metadata={"service_name": service_name},
+            metadata=metadata,
         )
         return self._encode(payload)
 

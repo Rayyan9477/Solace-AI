@@ -170,10 +170,9 @@ class TestPermissionMatrix:
         perms = SERVICE_PERMISSIONS[ServiceIdentity.THERAPY]
         assert ServicePermission.TRIGGER_ESCALATION not in perms
 
-    def test_user_service_has_no_permissions(self):
-        """User service (source of truth) has no outbound permissions."""
-        perms = SERVICE_PERMISSIONS[ServiceIdentity.USER]
-        assert len(perms) == 0
+    def test_user_service_may_only_send_notifications(self):
+        """User service (source of truth) may only send notifications (IF-04, D-28)."""
+        assert SERVICE_PERMISSIONS[ServiceIdentity.USER] == [ServicePermission.WRITE_NOTIFICATION]
 
     def test_permission_check_blocks_unauthorized(self, token_manager):
         """Token validation rejects requests lacking required permissions."""
