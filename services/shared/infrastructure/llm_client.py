@@ -1,14 +1,20 @@
 """
 Solace-AI Shared Infrastructure - Unified LLM Client.
-Unified LLM gateway using Portkey AI for multi-provider support with fallbacks,
-load balancing, caching, and observability across all services.
+Unified LLM gateway for all services. D-04: ``LLM_PROVIDER=bedrock`` (Anthropic models
+through the AWS Bedrock Converse API) is the only route allowed in strict environments;
+``LLM_PROVIDER=portkey`` is for development and test with synthetic data only.
 """
 from __future__ import annotations
 import asyncio
+import contextvars
+import functools
 import inspect
 import os
+import re
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
@@ -47,13 +53,26 @@ def _default_client_factory(**kwargs: Any) -> Any:
     from portkey_ai import AsyncPortkey
     return AsyncPortkey(**kwargs)
 
+
+def _default_bedrock_client_factory(*, region_name: str, endpoint_url: str | None, config: Any) -> Any:
+    """Build the botocore bedrock-runtime client; imports boto3 lazily (ImportError propagates).
+
+    Credentials are never passed: boto3's default chain resolves the instance role
+    (or AWS_PROFILE in local development).
+    """
+    import boto3
+    return boto3.session.Session().client(
+        "bedrock-runtime", region_name=region_name, endpoint_url=endpoint_url, config=config
+    )
+
 class LLMClientSettings(BaseSettings):
     """
-    Unified LLM client configuration with Portkey Gateway.
+    Unified LLM client configuration (Bedrock Converse or Portkey Gateway).
 
     Environment variables use the LLM_ prefix for shared configuration.
     Services can override with service-specific prefixes.
     """
+    provider: Literal["bedrock", "portkey"] = Field(default="portkey")
     portkey_api_key: SecretStr = Field(default=SecretStr(""))
     portkey_gateway_url: str = Field(default="https://api.portkey.ai/v1")
     primary_provider: str = Field(default="anthropic")
@@ -77,6 +96,126 @@ class LLMClientSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LLM_", env_file=".env", extra="ignore")
 
 
+class BedrockSettings(BaseSettings):
+    """AWS Bedrock Converse settings (D-04), read from the process environment only.
+
+    ``BEDROCK_MODEL_ID`` has no default: it is chosen at deploy time. ``BEDROCK_ENDPOINT_URL``
+    points at the fake LLM in test and E2E only and is refused in strict environments.
+    """
+    region: str = Field(default="us-east-1")
+    model_id: str = Field(default="")
+    endpoint_url: str = Field(default="")
+    timeout_seconds: float = Field(default=20.0, gt=0)
+    model_config = SettingsConfigDict(env_prefix="BEDROCK_", extra="ignore")
+
+
+# botocore's Converse call is synchronous. It runs on a small pool owned by the client, never on
+# the event loop's default executor, so a Bedrock stall (each stuck thread outlives its
+# asyncio timeout by up to the botocore retry budget) cannot starve loop.getaddrinfo and other
+# default-executor work on the crisis path. 10 matches botocore's default max_pool_connections.
+_BEDROCK_MAX_WORKERS = 10
+
+
+def _bedrock_config(settings: BedrockSettings) -> Any:
+    """botocore Config for bedrock-runtime: bounded timeouts and retries; unsigned only for a test endpoint."""
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    options: dict[str, Any] = {
+        "connect_timeout": 5,
+        "read_timeout": settings.timeout_seconds,
+        "retries": {"total_max_attempts": 2, "mode": "standard"},
+        # Only BEDROCK_ENDPOINT_URL (refused in strict) may move the endpoint: AWS_ENDPOINT_URL,
+        # AWS_ENDPOINT_URL_BEDROCK_RUNTIME and endpoint_url / services entries in the shared AWS
+        # config file are ignored, so real-user prompts reach only AWS Bedrock (D-04).
+        "ignore_configured_endpoint_urls": True,
+    }
+    if settings.endpoint_url.strip():
+        options["signature_version"] = UNSIGNED
+    return Config(**options)
+
+
+def _to_converse_request(
+    messages: list[dict[str, Any]],
+    *,
+    model_id: str,
+    max_tokens: int,
+    temperature: float,
+) -> dict[str, Any]:
+    """Convert chat messages to a Converse request.
+
+    System messages are hoisted, in order, into ``system``; ``assistant`` stays assistant and
+    every other role becomes user; blank texts and assistant turns before the first user turn
+    are dropped; consecutive same-role turns merge into one message. Only modelId, system,
+    messages and inferenceConfig (maxTokens, temperature; never topP) are sent: no cachePoint,
+    requestMetadata, additionalModelRequestFields, promptVariables or guardrailConfig.
+    """
+    system: list[dict[str, str]] = []
+    turns: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        text = content if isinstance(content, str) else ""
+        if not text.strip():
+            continue
+        role = message.get("role")
+        if role == "system":
+            system.append({"text": text})
+            continue
+        converse_role = "assistant" if role == "assistant" else "user"
+        if not turns and converse_role == "assistant":
+            continue
+        if turns and turns[-1]["role"] == converse_role:
+            turns[-1]["content"].append({"text": text})
+        else:
+            turns.append({"role": converse_role, "content": [{"text": text}]})
+    request: dict[str, Any] = {"modelId": model_id}
+    if system:
+        request["system"] = system
+    request["messages"] = turns
+    request["inferenceConfig"] = {"maxTokens": max_tokens, "temperature": temperature}
+    return request
+
+
+def _converse_text(response: Mapping[str, Any]) -> str:
+    """Join the text blocks of a Converse reply; anything else (or a malformed reply) yields ''."""
+    if not isinstance(response, Mapping):
+        return ""
+    output = response.get("output")
+    message = output.get("message") if isinstance(output, Mapping) else None
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block["text"] for block in content
+        if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+    )
+
+
+_ERROR_CODE_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _bedrock_error_details(exc: BaseException) -> tuple[str, str | None]:
+    """Map a Bedrock call failure to (reason, error_code); imports botocore lazily.
+
+    Read and connect timeouts are ``timeout``; ClientError and any other error are
+    ``provider_error``. ``error_code`` comes from ``exc.response["Error"]["Code"]`` of a
+    ClientError only (never from its message) and is None for anything else.
+    """
+    try:
+        from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
+    except ImportError:
+        return "provider_error", None
+    if isinstance(exc, (ReadTimeoutError, ConnectTimeoutError)):
+        return "timeout", None
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error") if isinstance(exc.response, Mapping) else None
+        code = error.get("Code") if isinstance(error, Mapping) else None
+        if not isinstance(code, str) or not _ERROR_CODE_PATTERN.fullmatch(code):
+            code = "unrecognized"
+        return "provider_error", code
+    return "provider_error", None
+
+
 # Task-type presets for automatic parameter adjustment
 TASK_TYPE_PRESETS: dict[str, dict[str, float]] = {
     "crisis": {"temperature": 0.2, "top_p": 0.9},
@@ -89,10 +228,11 @@ TASK_TYPE_PRESETS: dict[str, dict[str, float]] = {
 
 class UnifiedLLMClient:
     """
-    Unified LLM client for all Solace-AI services using Portkey AI Gateway.
+    Unified LLM client for all Solace-AI services.
 
-    Provides resilient LLM access with automatic fallbacks, load balancing,
-    semantic caching, and comprehensive observability.
+    ``LLM_PROVIDER=bedrock`` calls the AWS Bedrock Converse API (the only route allowed in
+    strict environments, D-04); ``LLM_PROVIDER=portkey`` uses the Portkey AI Gateway with
+    fallbacks and load balancing (development and test with synthetic data only).
 
     Supports task-type presets for automatic parameter adjustment:
         - ``crisis``: Low temperature (0.2), focused and reliable
@@ -117,9 +257,14 @@ class UnifiedLLMClient:
         settings: LLMClientSettings | None = None,
         *,
         client_factory: Callable[..., Any] | None = None,
+        bedrock_settings: BedrockSettings | None = None,
+        bedrock_client_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._settings = settings or LLMClientSettings()
         self._client_factory = client_factory or _default_client_factory
+        self._bedrock = bedrock_settings or BedrockSettings()
+        self._bedrock_client_factory = bedrock_client_factory or _default_bedrock_client_factory
+        self._bedrock_executor: ThreadPoolExecutor | None = None
         self._client = None
         self._initialized = False
         self._request_count = 0
@@ -134,8 +279,29 @@ class UnifiedLLMClient:
         await self.shutdown()
 
     async def initialize(self) -> None:
-        """Initialize the LLM client; missing credentials disable the LLM instead of raising."""
+        """Initialize the LLM client; missing credentials disable the LLM instead of raising.
+
+        D-04: in strict environments ``LLM_PROVIDER=portkey`` and a non-empty
+        ``BEDROCK_ENDPOINT_URL`` raise LLMConfigurationError before any client is built.
+        """
         strict = self._strict_environment()
+        if strict and self._settings.provider != "bedrock":
+            self._client = None
+            self._initialized = False
+            logger.error("llm_provider_refused", variable="LLM_PROVIDER", provider=self._settings.provider)
+            raise LLMConfigurationError(
+                "LLM_PROVIDER must be bedrock in strict environments (D-04)"
+            )
+        if strict and self._bedrock.endpoint_url:
+            self._client = None
+            self._initialized = False
+            logger.error("llm_endpoint_override_refused", variable="BEDROCK_ENDPOINT_URL")
+            raise LLMConfigurationError(
+                "BEDROCK_ENDPOINT_URL must be empty in strict environments (D-04)"
+            )
+        if self._settings.provider == "bedrock":
+            self._initialize_bedrock(strict)
+            return
         api_key = self._settings.portkey_api_key.get_secret_value()
         if not api_key:
             # Never call the SDK with an empty key: it would fall back to the unprefixed
@@ -178,6 +344,52 @@ class UnifiedLLMClient:
             fallback_enabled=self._settings.enable_fallback,
             caching_enabled=self._settings.enable_caching,
             cache_mode=self._settings.cache_mode,
+        )
+
+    def _initialize_bedrock(self, strict: bool) -> None:
+        """Build the bedrock-runtime client; boto3 and botocore are imported only here."""
+        if not self._bedrock.model_id.strip():
+            log = logger.error if strict else logger.warning
+            log("llm_disabled_missing_configuration", missing=["BEDROCK_MODEL_ID"])
+            self._client = None
+            self._initialized = True
+            return
+        try:
+            self._client = self._bedrock_client_factory(
+                region_name=self._bedrock.region,
+                endpoint_url=self._bedrock.endpoint_url.strip() or None,
+                config=_bedrock_config(self._bedrock),
+            )
+        except ImportError as exc:
+            logger.error("bedrock_sdk_not_installed", error_type=type(exc).__name__)
+            self._client = None
+            if strict:
+                self._initialized = False
+                raise LLMConfigurationError(
+                    "boto3 and botocore are required for LLM_PROVIDER=bedrock in strict environments"
+                ) from exc
+            logger.warning("llm_disabled_sdk_unavailable")
+            self._initialized = True
+            return
+        except Exception as exc:
+            logger.error("unified_llm_client_initialization_failed", provider="bedrock",
+                         error_type=type(exc).__name__)
+            self._client = None
+            if strict:
+                self._initialized = False
+                raise LLMConfigurationError(
+                    f"LLM client initialization failed: {type(exc).__name__}"
+                ) from exc
+            self._initialized = True
+            return
+        self._initialized = True
+        logger.info(
+            "unified_llm_client_initialized",
+            provider="bedrock",
+            region=self._bedrock.region,
+            model=self._bedrock.model_id,
+            endpoint_override=bool(self._bedrock.endpoint_url.strip()),
+            caching_enabled=False,
         )
 
     @staticmethod
@@ -275,11 +487,15 @@ class UnifiedLLMClient:
             LLMUnavailableError: no usable completion (not_configured, timeout,
                 provider_error or empty_response).
         """
+        bedrock = self._settings.provider == "bedrock"
         if not self._initialized or self._client is None:
             logger.warning(
                 "llm_client_not_initialized",
                 service=service_name,
-                hint="portkey-ai may not be installed or LLM_PORTKEY_API_KEY is unset",
+                hint=(
+                    "boto3 may not be installed or BEDROCK_MODEL_ID is unset" if bedrock
+                    else "portkey-ai may not be installed or LLM_PORTKEY_API_KEY is unset"
+                ),
             )
             raise LLMUnavailableError("not_configured", service_name)
 
@@ -311,7 +527,7 @@ class UnifiedLLMClient:
                 temperature=effective_temperature,
                 top_p=effective_top_p,
             )
-            text = self._extract_response_text(response)
+            text = _converse_text(response) if bedrock else self._extract_response_text(response)
         except asyncio.TimeoutError as exc:
             self._error_count += 1
             logger.error("llm_generation_failed", reason="timeout", service=service_name,
@@ -319,9 +535,12 @@ class UnifiedLLMClient:
             raise LLMUnavailableError("timeout", service_name) from None
         except Exception as exc:
             self._error_count += 1
-            logger.error("llm_generation_failed", reason="provider_error", service=service_name,
-                         error_type=type(exc).__name__)
-            raise LLMUnavailableError("provider_error", service_name) from None
+            reason, error_code = _bedrock_error_details(exc) if bedrock else ("provider_error", None)
+            details: dict[str, Any] = {"error_type": type(exc).__name__}
+            if error_code is not None:
+                details["error_code"] = error_code
+            logger.error("llm_generation_failed", reason=reason, service=service_name, **details)
+            raise LLMUnavailableError(reason, service_name) from None
         if not text or not text.strip():
             self._error_count += 1
             logger.error("llm_generation_failed", reason="empty_response", service=service_name,
@@ -362,7 +581,35 @@ class UnifiedLLMClient:
         temperature: float | None = None,
         top_p: float | None = None,
     ) -> Any:
-        """Execute LLM completion request using AsyncPortkey."""
+        """Execute the completion: Bedrock Converse (off the event loop) or AsyncPortkey."""
+        if self._settings.provider == "bedrock":
+            # D-04: metadata (user and request ids) and top_p are never sent to Bedrock.
+            request = _to_converse_request(
+                messages,
+                model_id=self._bedrock.model_id,
+                max_tokens=max_tokens or self._settings.max_tokens,
+                temperature=temperature if temperature is not None else self._settings.temperature,
+            )
+            executor = self._bedrock_executor
+            if executor is None:
+                executor = self._bedrock_executor = ThreadPoolExecutor(
+                    max_workers=_BEDROCK_MAX_WORKERS, thread_name_prefix="solace-bedrock-converse"
+                )
+            # Same context propagation as asyncio.to_thread. A call still queued when the timeout
+            # fires is cancelled before it starts, so an abandoned prompt is never sent.
+            call = functools.partial(contextvars.copy_context().run, self._client.converse, **request)
+            try:
+                return await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(executor, call),
+                    timeout=self._bedrock.timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                logger.error(
+                    "llm_request_timeout",
+                    service=service_name,
+                    timeout_seconds=self._bedrock.timeout_seconds,
+                )
+                raise
         request_params: dict[str, Any] = {
             "model": self._settings.primary_model,
             "messages": messages,
@@ -435,7 +682,8 @@ class UnifiedLLMClient:
             text = await self.generate(system_prompt, user_message, **kwargs)
         except LLMUnavailableError:
             return LLMResult(text=fallback_response, degraded=True, provider="fallback")
-        return LLMResult(text=text, degraded=False, provider=self._settings.primary_provider)
+        provider = "bedrock" if self._settings.provider == "bedrock" else self._settings.primary_provider
+        return LLMResult(text=text, degraded=False, provider=provider)
 
     async def shutdown(self) -> None:
         """Shut down the LLM client, closing the SDK connection pool. Never raises."""
@@ -445,6 +693,13 @@ class UnifiedLLMClient:
             total_errors=self._error_count,
             cache_hits=self._cache_hits,
         )
+        executor, self._bedrock_executor = self._bedrock_executor, None
+        if executor is not None:
+            # Never waits for a stalled Converse call; queued calls are dropped before they start.
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.warning("llm_executor_shutdown_failed", error_type=type(exc).__name__)
         client = self._client
         if client is not None:
             closer = getattr(client, "close", None) or getattr(client, "aclose", None)
