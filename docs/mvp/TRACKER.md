@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 258 | 0 | 0 | 0 | 76 | 0 | 0 | 334 |
+| Tasks | 257 | 0 | 0 | 0 | 77 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 11 / 34 | 0 / 35 | 0 | 0 |
+| W1 | 12 / 34 | 0 / 35 | 0 | 0 |
 | W2 | 0 / 16 | 0 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -30,7 +30,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-02 | 7 / 9 |
 | WS-03 | 6 / 21 |
 | WS-04 | 8 / 17 |
-| WS-05 | 8 / 23 |
+| WS-05 | 9 / 23 |
 | WS-06 | 3 / 14 |
 | WS-07 | 5 / 12 |
 | WS-08 | 0 / 21 |
@@ -177,7 +177,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `todo` | From WS-04.5: scraped metrics' service label becomes exported_service - use honor_labels: true or relabel; prom/prometheus:v2.47.0 must be pulled again |
 | [WS-05.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0520-testsintegration-stewardship-the-llm-timeout-test-follows-if-15-and-code-owner-edits-are-sanctioned) | tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned | medium | standard | Sonnet | no | WS-09.3 | MVP-139 | `done` | fb5ef41; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.20-report.md; review CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0522-deployed-configuration-phrase-set-recall-e2e-written-red) | Deployed-configuration phrase-set recall E2E written red | high | safety-critical | Opus | yes | WS-05.21, WS-05.8, WS-12.3 | MVP-039 | `todo` |  |
-| [WS-05.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-057-contract-test-framework-and-crisis-chain-event-contracts-if-20) | Contract-test framework and crisis-chain event contracts (IF-20) | medium | safety-critical | Opus | no | WS-12.2 | MVP-357 | `todo` |  |
+| [WS-05.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-057-contract-test-framework-and-crisis-chain-event-contracts-if-20) | Contract-test framework and crisis-chain event contracts (IF-20) | medium | safety-critical | Opus | no | WS-12.2 | MVP-357 | `done` | 6e5f68b; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.7-report.md; review PASS/APPROVED, PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-059-crisis-path-alerting-e2e-alertmanager-to-mailpit-written-red) | Crisis-path alerting E2E, Alertmanager to mailpit, written red | high | safety-critical | Opus | yes | WS-05.8 | MVP-039 | `todo` |  |
 | [WS-06.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0614-one-topic-registry-with-d-24-retention-created-if-missing-when-the-event-plane-starts) | One topic registry with D-24 retention, created if missing when the event plane starts | low | safety-critical | Opus | yes | WS-06.10 | MVP-269 | `todo` | Ruling 2026-11-02: also make the 12 TestKafkaAdminAdapter/TestTopicManager mock-mode tests force mock mode (they fail once aiokafka is installed) |
 | [WS-07.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-074-get_current_user-accepts-orchestrator-obo-tokens-receivers-resolve-service-permissions) | get_current_user accepts orchestrator obo tokens; receivers resolve service permissions | blocker | security-critical | Opus | no | WS-07.2, WS-07.3 | MVP-021, MVP-314 | `done` | fd8776c; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.4-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
