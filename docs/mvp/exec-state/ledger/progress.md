@@ -406,3 +406,5 @@
 - 2026-12-01T03:32:09 WS-09.3: expected-red owned elsewhere (R-8): therapy_service/tests/test_llm_client.py::TestUnifiedLLMClient::test_generate_no_client, ::test_generate_error_handling, ::test_generate_with_fallback, ::test_generate_with_fallback_on_empty (CR-5); tests/integration/test_sprint7_portkey_fallback.py::TestLLMRequestTimeout::test_generate_returns_empty_on_timeout_not_hang (CR-6)
 - 2026-12-01T03:32:09 Ruling: empty_response also covers whitespace-only text - a blank reply is not a usable completion - cost if wrong: a whitespace-only reply would fall back instead of being returned
 - 2026-12-01T03:32:47 Task WS-07.6: complete (2164084)
+- 2026-12-01T03:33:19 Task WS-09.3: complete (4a5a0ac)
+- 2026-12-01T03:33:19 Ruling: empty_response also covers whitespace-only text - a blank reply is not a usable completion - cost if wrong: a whitespace-only reply would fall back instead of being returned
