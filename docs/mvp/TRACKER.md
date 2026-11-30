@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 261 | 0 | 0 | 0 | 73 | 0 | 0 | 334 |
+| Tasks | 260 | 0 | 0 | 0 | 74 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 8 / 34 | 0 / 35 | 0 | 0 |
+| W1 | 9 / 34 | 0 / 35 | 0 | 0 |
 | W2 | 0 / 16 | 0 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -34,7 +34,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-06 | 3 / 14 |
 | WS-07 | 4 / 12 |
 | WS-08 | 0 / 21 |
-| WS-09 | 5 / 19 |
+| WS-09 | 6 / 19 |
 | WS-10 | 0 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 3 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 65 of 351 covered entries fixed (all their tasks done); 18 partly done.
+**Register entries:** 66 of 351 covered entries fixed (all their tasks done); 17 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -169,7 +169,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-072-malformed-claim-tokens-give-401-and-the-if-17-identity-claims-reach-authenticateduser) | Malformed-claim tokens give 401, and the IF-17 identity claims reach AuthenticatedUser | low | security-critical | Sonnet | no | - | MVP-317 | `done` | daa2d08; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.2-report.md; review PASS/APPROVED, PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-07.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-073-service-token-permission-model-on-behalf-of-tokens-and-outbound-header-helpers) | Service-token permission model, on-behalf-of tokens and outbound header helpers | blocker | security-critical | Opus | no | - | MVP-021, MVP-314 | `done` | ff2fb79; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.3-report.md; review PASS/APPROVED, PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-07.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-076-bounded-self-sweeping-in-memory-rate-limit-store) | Bounded, self-sweeping in-memory rate-limit store | low | security-critical | Sonnet | no | - | MVP-311 | `done` | 2164084; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.6-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 0 confirmed, 0 fix round(s), 0 parked |
-| [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `todo` |  |
+| [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `done` | 30d5bbd; report docs/mvp/exec-state/reports/WS-09.4-report.md; review PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `todo` |  |
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `todo` |  |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `todo` |  |
