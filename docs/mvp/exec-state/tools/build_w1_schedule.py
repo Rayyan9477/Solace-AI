@@ -82,3 +82,12 @@ for t in tasks:
     if bad:
         print("dep outside W1 and not done:", t["id"], bad)
 print("migrations-key holders:", [t["id"] for t in tasks if any("migration" in k for k in t["mutex"])])
+
+# --emit-run <out.js>: write a launchable copy of tools/w1-phase-wf.js with this schedule embedded.
+if "--emit-run" in sys.argv:
+    out_js = Path(sys.argv[sys.argv.index("--emit-run") + 1])
+    src = (REPO / "docs/mvp/exec-state/tools/w1-phase-wf.js").read_text(encoding="utf-8")
+    marker = "/*SCHEDULE*/[]"
+    assert src.count(marker) == 1, "schedule marker missing in w1-phase-wf.js"
+    out_js.write_text(src.replace(marker, json.dumps(tasks)), encoding="utf-8")
+    print("run file:", out_js, len(tasks), "tasks embedded")

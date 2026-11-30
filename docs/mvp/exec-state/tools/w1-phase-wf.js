@@ -12,9 +12,14 @@ export const meta = {
 
 const REPO = 'D:/Repo/Contextual-Chatbot'
 const PY = 'C:/Users/rayyan.a/AppData/Local/anaconda3/python.exe'
-const PHASE = args.phase
-const BRANCH = args.branch || 'w1-crisis-path'
-const SCHEDULE = args.schedule || []
+// A generated run file (tools/build_w1_schedule.py --emit-run) replaces the EMBEDDED_SCHEDULE literal with
+// plan/W1-schedule.json, so a launch needs only { phase }.
+const EMBEDDED_SCHEDULE = /*SCHEDULE*/[]
+const ARGS = (typeof args === 'object' && args) || {}
+const PHASE = ARGS.phase || 'A'
+const BRANCH = ARGS.branch || 'w1-crisis-path'
+const SCHEDULE = ARGS.schedule || EMBEDDED_SCHEDULE
+const BASELINE = 'docs/mvp/exec-state/reports/W1-entry-baseline.md'
 const MAX_LANES = 6
 const MAX_RI = 2
 const MAX_FIX_ROUNDS = 3
@@ -105,6 +110,7 @@ Environment (Windows; repo ${REPO}; branch ${BRANCH}):
 - E2E and real-infra commands: "Global Constraints" of docs/superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md (real infra: SOLACE_REQUIRE_REALINFRA=1).
 - Where a plan or brief says checkpoint.ps1 or D:/tmp/mvp-exec/tools, use ${PY} docs/mvp/exec-state/tools/mvp_exec.py checkpoint <label> instead (ruling R-12). mvp_exec.py subcommands act when called and have no --help: checkpoint <label>, review-package <base> <head> <name> [paths], extract-brief <task>, ledger "<line>".
 - Up to 6 task lanes share this working tree, each on files no other lane touches. If a regression fails in files you did not touch, wait a few minutes and re-run once. If it still fails outside your files, it is cross-talk from another lane (plan section 5.3): say so in your report, and do not edit those files.
+- The failures that already existed when W1 started are listed in ${BASELINE}, along with the "Known baseline red" list in CLAUDE.md. They are not yours to fix unless your brief says so; anything else red after your change is yours.
 - Commands longer than about 9 minutes: run them in the background and wait for completion.
 
 Binding rules (CLAUDE.md):
