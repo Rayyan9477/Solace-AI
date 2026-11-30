@@ -3,6 +3,7 @@ Solace-AI API Gateway - Rate Limiting.
 Implements rate limiting policies with Redis-backed storage and sliding window algorithm.
 """
 from __future__ import annotations
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -121,11 +122,19 @@ class SlidingWindowCounter:
 
 
 class RateLimitStore:
-    """In-memory rate limit storage with Redis-like interface."""
+    """In-memory rate limit storage with Redis-like interface.
 
-    def __init__(self) -> None:
-        self._counters: dict[str, SlidingWindowCounter] = {}
-        self._expiry: dict[str, float] = {}
+    Bounded: least-recently-used counters are evicted beyond ``max_entries`` and
+    expired counters are swept every ``sweep_every`` increments (MVP-311).
+    """
+
+    DEFAULT_MAX_ENTRIES = 100_000
+
+    def __init__(self, max_entries: int = DEFAULT_MAX_ENTRIES, sweep_every: int = 1000) -> None:
+        self._max_entries = max(1, max_entries)
+        self._sweep_every = max(1, sweep_every)
+        self._increments = 0
+        self._counters: OrderedDict[str, SlidingWindowCounter] = OrderedDict()
 
     def _generate_key(self, policy: RateLimitPolicy, identifier: str) -> str:
         components = [policy.name, identifier, policy.window.value]
@@ -154,6 +163,12 @@ class RateLimitStore:
                 self._counters[key] = SlidingWindowCounter(key=key, window_seconds=window_seconds, limit=policy.limit, current_count=1, previous_count=0, window_start=now)
         else:
             self._counters[key].current_count += 1
+        self._counters.move_to_end(key)
+        while len(self._counters) > self._max_entries:
+            self._counters.popitem(last=False)
+        self._increments += 1
+        if self._increments % self._sweep_every == 0:
+            self.cleanup_expired()
         counter = self._counters[key]
         current = counter.calculate_count(now)
         allowed = current <= policy.limit
