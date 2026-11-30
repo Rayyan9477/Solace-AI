@@ -311,6 +311,7 @@ def _default_factory_client(built, **bedrock):
 )
 async def test_d04_configured_endpoint_urls_cannot_redirect_bedrock(monkeypatch, tmp_path, vector):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("LLM_PHI_EGRESS_APPROVED", "true")  # WS-09.4: strict builds a client only once approved
     monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
     shared_config = tmp_path / "shared-config"
     if vector == "profile_endpoint_url":

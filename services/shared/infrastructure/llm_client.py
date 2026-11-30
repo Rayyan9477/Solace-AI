@@ -81,6 +81,7 @@ class LLMClientSettings(BaseSettings):
     fallback_model: str = Field(default="gpt-4o")
     anthropic_api_key: SecretStr = Field(default=SecretStr(""))
     openai_api_key: SecretStr = Field(default=SecretStr(""))
+    phi_egress_approved: bool = Field(default=False)
     azure_api_key: SecretStr = Field(default=SecretStr(""))
     azure_endpoint: str = Field(default="")
     max_tokens: int = Field(default=1024)
@@ -267,6 +268,7 @@ class UnifiedLLMClient:
         self._bedrock_executor: ThreadPoolExecutor | None = None
         self._client = None
         self._initialized = False
+        self._disabled_reason = ""
         self._request_count = 0
         self._error_count = 0
         self._cache_hits = 0
@@ -299,17 +301,36 @@ class UnifiedLLMClient:
             raise LLMConfigurationError(
                 "BEDROCK_ENDPOINT_URL must be empty in strict environments (D-04)"
             )
-        if self._settings.provider == "bedrock":
-            self._initialize_bedrock(strict)
-            return
-        api_key = self._settings.portkey_api_key.get_secret_value()
-        if not api_key:
-            # Never call the SDK with an empty key: it would fall back to the unprefixed
-            # PORTKEY_API_KEY env var and could silently enable a client.
-            log = logger.error if strict else logger.warning
-            log("llm_disabled_missing_credentials", variables=["LLM_PORTKEY_API_KEY"])
+        self._disabled_reason = ""
+        if strict and not self._settings.phi_egress_approved:
+            # D-04: no client is built until the AWS BAA is accepted and recorded.
+            logger.warning("llm_disabled_phi_egress_not_approved", variable="LLM_PHI_EGRESS_APPROVED")
             self._client = None
             self._initialized = True
+            self._disabled_reason = "LLM_PHI_EGRESS_APPROVED is false"
+            return
+        bedrock = self._settings.provider == "bedrock"
+        api_key = self._settings.portkey_api_key.get_secret_value()
+        missing: list[str] = []
+        if bedrock and not self._bedrock.model_id.strip():
+            missing.append("BEDROCK_MODEL_ID")
+        elif not bedrock and not api_key:
+            missing.append("LLM_PORTKEY_API_KEY")
+        if missing:
+            if strict:
+                self._client = None
+                self._initialized = False
+                logger.error("llm_configuration_missing", variables=missing)
+                raise LLMConfigurationError("LLM configuration missing: " + ", ".join(missing))
+            # Never call the SDK with an empty key: it would fall back to the unprefixed
+            # PORTKEY_API_KEY env var and could silently enable a client.
+            logger.warning("llm_disabled_missing_configuration", missing=missing)
+            self._client = None
+            self._initialized = True
+            self._disabled_reason = "missing " + ", ".join(missing)
+            return
+        if bedrock:
+            self._initialize_bedrock(strict)
             return
         try:
             self._client = self._client_factory(
@@ -324,6 +345,7 @@ class UnifiedLLMClient:
                 self._initialized = False
                 raise LLMConfigurationError("portkey-ai package required in strict environments") from exc
             logger.warning("llm_disabled_sdk_unavailable")
+            self._disabled_reason = "client library unavailable"
             self._initialized = True
             return
         except Exception as exc:
@@ -334,6 +356,7 @@ class UnifiedLLMClient:
                 raise LLMConfigurationError(
                     f"LLM client initialization failed: {type(exc).__name__}"
                 ) from exc
+            self._disabled_reason = "client initialization failed"
             self._initialized = True
             return
         self._initialized = True
@@ -351,6 +374,7 @@ class UnifiedLLMClient:
         if not self._bedrock.model_id.strip():
             log = logger.error if strict else logger.warning
             log("llm_disabled_missing_configuration", missing=["BEDROCK_MODEL_ID"])
+            self._disabled_reason = "missing BEDROCK_MODEL_ID"
             self._client = None
             self._initialized = True
             return
@@ -369,6 +393,7 @@ class UnifiedLLMClient:
                     "boto3 and botocore are required for LLM_PROVIDER=bedrock in strict environments"
                 ) from exc
             logger.warning("llm_disabled_sdk_unavailable")
+            self._disabled_reason = "client library unavailable"
             self._initialized = True
             return
         except Exception as exc:
@@ -380,6 +405,7 @@ class UnifiedLLMClient:
                 raise LLMConfigurationError(
                     f"LLM client initialization failed: {type(exc).__name__}"
                 ) from exc
+            self._disabled_reason = "client initialization failed"
             self._initialized = True
             return
         self._initialized = True
@@ -394,8 +420,20 @@ class UnifiedLLMClient:
 
     @staticmethod
     def _strict_environment() -> bool:
-        """True for staging/production, where misconfiguration must fail loudly."""
-        return os.environ.get("ENVIRONMENT", "").strip().lower() in {"staging", "production", "prod"}
+        """True for staging/production, where misconfiguration must fail loudly (IF-01)."""
+        from solace_infrastructure.runtime import is_strict_environment
+
+        return is_strict_environment()
+
+    async def readiness(self) -> tuple[bool, str]:
+        """Readiness probe for ``runtime.register_readiness_check("llm", client.readiness, critical=False)``."""
+        if self.is_available:
+            return True, "ok"
+        reason = self._disabled_reason
+        if not reason:
+            reason = "not initialized"
+        return False, f"disabled: {reason}"
+
     def _build_portkey_config(self) -> dict[str, Any]:
         """
         Build Portkey configuration with fallbacks, load balancing, and caching.
@@ -488,6 +526,8 @@ class UnifiedLLMClient:
                 provider_error or empty_response).
         """
         bedrock = self._settings.provider == "bedrock"
+        if self._initialized and self._client is None and self._disabled_reason.startswith("LLM_PHI_EGRESS"):
+            raise LLMUnavailableError("disabled", service_name)
         if not self._initialized or self._client is None:
             logger.warning(
                 "llm_client_not_initialized",
