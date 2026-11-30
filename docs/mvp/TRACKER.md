@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 259 | 0 | 0 | 0 | 75 | 0 | 0 | 334 |
+| Tasks | 258 | 0 | 0 | 0 | 76 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 10 / 34 | 0 / 35 | 0 | 0 |
+| W1 | 11 / 34 | 0 / 35 | 0 | 0 |
 | W2 | 0 / 16 | 0 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -34,7 +34,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-06 | 3 / 14 |
 | WS-07 | 5 / 12 |
 | WS-08 | 0 / 21 |
-| WS-09 | 6 / 19 |
+| WS-09 | 7 / 19 |
 | WS-10 | 0 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 3 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 66 of 351 covered entries fixed (all their tasks done); 17 partly done.
+**Register entries:** 66 of 351 covered entries fixed (all their tasks done); 18 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -183,7 +183,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-074-get_current_user-accepts-orchestrator-obo-tokens-receivers-resolve-service-permissions) | get_current_user accepts orchestrator obo tokens; receivers resolve service permissions | blocker | security-critical | Opus | no | WS-07.2, WS-07.3 | MVP-021, MVP-314 | `done` | fd8776c; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.4-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-07.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-075-one-shared-revocation-store-redis-in-strict-environments-url-never-logged-no-500-on-a-redis-error-session-revocation) | One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation | medium | security-critical | Opus | yes | WS-07.2 | MVP-186, MVP-188 | `todo` |  |
 | [WS-07.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-077-install_rate_limiting-real-client-keying-behind-caddy-auth-route-policies-redis-backend-and-the-d-26-failure-policy) | install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy | high | security-critical | Opus | yes | WS-07.6 | MVP-101, MVP-185 | `todo` |  |
-| [WS-09.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-095-gateway-caching-off-by-default-and-never-shared-across-users) | Gateway caching off by default and never shared across users | high | security-critical | Opus | no | WS-09.4 | MVP-056 | `todo` |  |
+| [WS-09.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-095-gateway-caching-off-by-default-and-never-shared-across-users) | Gateway caching off by default and never shared across users | high | security-critical | Opus | no | WS-09.4 | MVP-056 | `done` | 26bdbe1; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.5-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-13.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-133-slot-015-crisis-episodes-one-time-acknowledgement-tokens-risk-windows-and-body-less-delivery-records) | Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records | high | safety-critical | Opus | yes | WS-12.4 | MVP-082, MVP-150 | `todo` |  |
 | [WS-14.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-144-slot-012-w1-body-backup-on-call-flag-and-the-account_tokens-table) | Slot 012 (W1 body): backup on-call flag and the account_tokens table | high | standard | Sonnet | yes | - | MVP-105, MVP-230 | `todo` |  |
 
