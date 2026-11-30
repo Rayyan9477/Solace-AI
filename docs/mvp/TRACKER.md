@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 263 | 0 | 0 | 0 | 71 | 0 | 0 | 334 |
+| Tasks | 262 | 0 | 0 | 0 | 72 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 6 / 34 | 0 / 35 | 0 | 0 |
+| W1 | 7 / 34 | 0 / 35 | 0 | 0 |
 | W2 | 0 / 16 | 0 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -34,7 +34,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-06 | 3 / 14 |
 | WS-07 | 4 / 12 |
 | WS-08 | 0 / 21 |
-| WS-09 | 4 / 19 |
+| WS-09 | 5 / 19 |
 | WS-10 | 0 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 2 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 64 of 351 covered entries fixed (all their tasks done); 17 partly done.
+**Register entries:** 65 of 351 covered entries fixed (all their tasks done); 17 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -160,7 +160,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `todo` |  |
 | [WS-09.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-093-generate-raises-llmunavailableerror-and-the-fallback-path-returns-llmresult) | generate() raises LLMUnavailableError and the fallback path returns LLMResult | medium | standard | Sonnet | no | - | MVP-139 | `done` | 4a5a0ac; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.3-report.md; review PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `todo` |  |
-| [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `todo` |  |
+| [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `done` | ffae041; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.18-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 3 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-122-solace_clinical-core-normalization-max-only-fusion-and-versioned-crisis-resources) | solace_clinical core: normalization, max-only fusion and versioned crisis resources | blocker | safety-critical | Opus | no | - | MVP-030 | `todo` |  |
 | [WS-03.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-036-notification-delivery-env-contract-the-crisis-acknowledgement-route-and-the-w1w2-env-sync) | Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync | high | safety-critical | Opus | yes | - | MVP-042 | `todo` |  |
 | [WS-05.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0521-w1-overlay-env-sync-the-d-04-bedrock-wiring-to-the-fake-llm-and-test-traffic-auth-rate-limits) | W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits | high | security-critical | Sonnet | no | - | MVP-039 | `todo` |  |
