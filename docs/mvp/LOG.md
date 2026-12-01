@@ -1,4 +1,4 @@
-# MVP program log
+﻿# MVP program log
 
 A dated history of the program: reviews, decisions, plan changes, wave barriers and owner actions. Newest entries go at the top. One entry per event; link the document that holds the detail.
 
@@ -11,6 +11,10 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-01: W1 phase A closed (no Docker)
+- 12 of 13 dispatched tasks done (WS-07.6, WS-09.3, WS-07.3, WS-05.20, WS-07.2, WS-06.3, WS-09.18, WS-12.2, WS-09.4, WS-07.4, WS-09.5, WS-05.7). WS-12.3 (crisis lexicon v1) is blocked after 2 fix rounds with 5 open findings. 19 real-infra tasks were skipped by the owner's no-Docker instruction and 2 more wait on them; the real-infra and E2E parts have not run.
+- Lexicon v1 is PROVISIONAL until a clinician signs off (X-15, D-05). Branch `w1-crisis-path`, draft PR open.
+- Links: [W1 phase A report](exec-state/reports/W1-phase-A-report.md).
 ## 2026-11-24: W0 barrier passed; W1 entry prepared
 - The W0 close workflow ran: lane A fixes (WS-03.F1, WS-04.F2, WS-05.F1, WS-13.F1), docs reconciliation, the barrier (B1 images, migrations and harness self-test; B2 boot smoke in dev and strict; B3 crisis E2E; B4 full regression), one review round and one fix round (LA-SEC-1, BF-ROO-1, BF-ROO-2, BF-ROO-3, DW-DOC-1).
 - WS-05.4, WS-05.5 and WS-05.6 are done on live evidence. W0 phases A and B are 55/55. Barrier tree `fe7022d`. Register gains MVP-361..366. Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9.

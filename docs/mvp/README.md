@@ -1,4 +1,4 @@
-# Solace-AI MVP program: tracking hub
+﻿# Solace-AI MVP program: tracking hub
 
 This folder is the persistent record of the MVP remediation program. The program makes the Solace-AI backend releasable as the confirmed "Pilot + enterprise basics" MVP: a single-host pilot with real users, every message safety-screened, crisis alerts that reach an on-call clinician, encrypted per-user PHI and working deletion, plus backups with a tested restore, MFA, an audit trail and per-environment secrets.
 
@@ -8,7 +8,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 *Edit this section by hand when the phase changes.*
 
-- **Phase:** **W0 barrier passed (2026-11-24).** W1 has not started. Work is on branch `w0-barrier`, merged through a PR (D-17 is superseded).
+- **Phase:** **W1 phase A closed (2026-12-01), no Docker.** Work is on branch `w1-crisis-path` (draft PR; D-17 is superseded). W0 barrier passed 2026-11-24 (tree `fe7022d`).
 - **What passed:**
   - Clean-export build of all 10 images (27/27 steps), real-Postgres migration chain, live harness self-test.
   - Live boot smoke in dev, strict production and strict staging; register and login through the edge.
@@ -17,7 +17,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
   - Barrier tree `fe7022d`, zip `D:\tmp\mvp-exec\barriers\W0-fe7022d.zip` (copy it off-machine, X-12).
   - Fixed on the way: edge `/metrics`, `/ready`, `/health` variants, strict-overlay `ENVIRONMENT`, strict CORS, staging-strict guards, CI e2e real-infra, crisis-consumer lifespan tests, a strict memory boot refusal, a D-16 lock bump, and ci-local images.
 - **Open from W0:** the crisis alert E2E stops at `provision_clinician` (XFAIL, WS-14.9 in W1), so the crisis hops from REST to clinician page have not run live. Residual items are routed to W1 tasks in `exec-state/ledger/handoffs.md`.
-- **Next:** W1 round 1 per `exec-state/plan/W1-round-1.md`: WS-06.3, WS-12.2, WS-12.4, WS-07.3, WS-03.6, WS-09.3. Briefs are in `exec-state/briefs/`; preflight rulings are in `exec-state/plan/W1-preflight-scan.md`.
+- **W1 phase A:** 12 of 13 dispatched tasks done. WS-12.3 (lexicon v1) is blocked with 5 open findings after 2 fix rounds. 19 real-infra tasks were skipped (no Docker) and 2 more wait on them. Details: [W1-phase-A-report](exec-state/reports/W1-phase-A-report.md).`n- **Next:** a fix round for WS-12.3, then the real-infra tasks (WS-06.4/6.5, WS-03.6, WS-12.4, WS-07.5/7.7, WS-14.4 and their dependents) once Docker is allowed. Briefs are in `exec-state/briefs/`; preflight rulings are in `exec-state/plan/W1-preflight-scan.md`.
 - **Owner actions:**
   - X-15: name a clinician for lexicon v1 and the phrase set (W1 entry criterion).
   - X-04: clinical approver and sign-off for D-05, D-06, D-22, D-28, D-29.
