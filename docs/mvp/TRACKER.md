@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 257 | 0 | 0 | 0 | 77 | 0 | 0 | 334 |
+| Tasks | 256 | 0 | 0 | 0 | 77 | 1 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 12 / 34 | 0 / 35 | 0 | 0 |
+| W1 | 12 / 34 | 0 / 35 | 0 | 1 |
 | W2 | 0 / 16 | 0 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -170,7 +170,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-073-service-token-permission-model-on-behalf-of-tokens-and-outbound-header-helpers) | Service-token permission model, on-behalf-of tokens and outbound header helpers | blocker | security-critical | Opus | no | - | MVP-021, MVP-314 | `done` | ff2fb79; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.3-report.md; review PASS/APPROVED, PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-07.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-076-bounded-self-sweeping-in-memory-rate-limit-store) | Bounded, self-sweeping in-memory rate-limit store | low | security-critical | Sonnet | no | - | MVP-311 | `done` | 2164084; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.6-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `done` | 30d5bbd; report docs/mvp/exec-state/reports/WS-09.4-report.md; review PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
-| [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `todo` |  |
+| [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `blocked` | ca0f8d4; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-12.3-report.md; review FAIL/CHANGES_REQUESTED; 7 raised, 7 confirmed, 2 fix round(s), 0 parked; open: W123-CRI-4, W123-RR1-1, W123-RR1-2, W123-RR1-3, W123-RR1-4 |
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `todo` |  |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `todo` |  |
 | [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
