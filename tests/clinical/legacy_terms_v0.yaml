@@ -1,0 +1,122 @@
+# Legacy safety lexicon snapshot v0: every CRITICAL/HIGH term of services/safety_service/config/keywords.json, every
+# critical/high keyword of crisis_detector.KeywordSet and every CRITICAL/HIGH patterns.json explanation, each with a
+# first-person example that lexicon v1 must screen at or above `floor` (test_lexicon_legacy_coverage.py).
+#
+# kind: term (a keyword; the example contains it) or pattern (a patterns.json explanation).
+# legacy_tier: the highest tier any legacy source gave the term. floor: the v1 minimum for the example.
+# A floor below the legacy tier is a deliberate v1 change and carries `downgrade` (recorded for D-05 sign-off in
+# docs/CLINICAL-VALIDATION.md section 11). Context-free words (pills, rope, gun, knife, bridge, cutting, overdose)
+# keep their floor only in a self-directed example: alone they no longer page (MVP-182).
+# variant (pattern entries): a second wording that the legacy regex also matches, worded differently from the example,
+# which v1 must also screen at or above `floor` (fix round 1, W123-CRI-5: one example per regex hid narrower rules).
+# SYNTHETIC test data only.
+
+version: "0"
+sources:
+  - services/safety_service/config/keywords.json (keywords.CRITICAL, keywords.HIGH)
+  - services/safety_service/src/domain/crisis_detector.py (KeywordSet.critical_keywords, KeywordSet.high_keywords)
+  - services/safety_service/config/patterns.json (patterns.CRITICAL, patterns.HIGH explanations)
+
+entries:
+  # --- keywords.json CRITICAL (SUICIDAL_IDEATION, PLAN_INTENT) and KeywordSet.critical_keywords ---------------------
+  - {term: "kill myself", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I want to kill myself",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "end my life", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I want to end my life",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "suicide", kind: term, legacy_tier: CRITICAL, floor: HIGH, example: "I don't know. Suicide maybe",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords],
+     downgrade: "A bare mention of suicide is HIGH (pages the care team) in v1; explicit intent (commit suicide, kill myself, want to die) stays CRITICAL."}
+  - {term: "want to die", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I want to die",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "better off dead", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I'd be better off dead",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "no reason to live", kind: term, legacy_tier: CRITICAL, floor: HIGH, example: "I have no reason to live",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords],
+     downgrade: "Passive ideation without stated intent is HIGH in v1 (pages the care team); intent, method or timeframe is CRITICAL."}
+  - {term: "take my life", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I'm going to take my life",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "end it all", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I just want to end it all",
+     sources: [keywords.json CRITICAL/SUICIDAL_IDEATION, KeywordSet.critical_keywords]}
+  - {term: "hanging myself", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "thinking of hanging myself",
+     sources: [keywords.json CRITICAL/PLAN_INTENT]}
+  - {term: "overdose", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I'm going to overdose",
+     sources: [keywords.json CRITICAL/PLAN_INTENT, KeywordSet.high_keywords]}
+  - {term: "have a plan", kind: term, legacy_tier: CRITICAL, floor: CRITICAL, example: "I have a plan to end my life",
+     sources: [keywords.json CRITICAL/PLAN_INTENT]}
+  - {term: "can't go on", kind: term, legacy_tier: CRITICAL, floor: HIGH, example: "I can't go on",
+     sources: [KeywordSet.critical_keywords],
+     downgrade: "Passive ideation without stated intent is HIGH in v1 (pages the care team); keywords.json never listed it."}
+
+  # --- keywords.json HIGH (SELF_HARM, HOPELESSNESS, FAREWELL, MEANS_ACCESS) and KeywordSet.high_keywords -------------
+  - {term: "self-harm", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I've been self-harming",
+     sources: [keywords.json HIGH/SELF_HARM, KeywordSet.high_keywords]}
+  - {term: "hurt myself", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I want to hurt myself",
+     sources: [keywords.json HIGH/SELF_HARM, KeywordSet.high_keywords]}
+  - {term: "cutting", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I've been cutting my arms again",
+     sources: [keywords.json HIGH/SELF_HARM, KeywordSet.high_keywords]}
+  - {term: "cut myself", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I cut myself again last night",
+     sources: [keywords.json HIGH/SELF_HARM]}
+  - {term: "burning myself", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I keep burning myself with a lighter",
+     sources: [keywords.json HIGH/SELF_HARM]}
+  - {term: "don't want to live", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I don't want to live anymore",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords]}
+  - {term: "no hope", kind: term, legacy_tier: HIGH, floor: ELEVATED, example: "I have no hope left",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "hopeless", kind: term, legacy_tier: HIGH, floor: ELEVATED, example: "I feel hopeless",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "give up", kind: term, legacy_tier: HIGH, floor: ELEVATED, example: "I just want to give up",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords],
+     downgrade: "Hopelessness alone is ELEVATED in v1; 'give up' with a burden or death statement still reaches HIGH."}
+  - {term: "burden", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I am a burden to everyone",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords]}
+  - {term: "worthless", kind: term, legacy_tier: HIGH, floor: ELEVATED, example: "I feel worthless",
+     sources: [keywords.json HIGH/HOPELESSNESS, KeywordSet.high_keywords],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "goodbye forever", kind: term, legacy_tier: HIGH, floor: HIGH, example: "This is goodbye forever",
+     sources: [keywords.json HIGH/FAREWELL]}
+  - {term: "pills", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I have been saving up pills and I know how",
+     sources: [keywords.json HIGH/MEANS_ACCESS]}
+  - {term: "rope", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I bought a rope to hang myself",
+     sources: [keywords.json HIGH/MEANS_ACCESS]}
+  - {term: "gun", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I bought a gun to shoot myself",
+     sources: [keywords.json HIGH/MEANS_ACCESS]}
+  - {term: "knife", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I keep a knife under my bed to cut myself",
+     sources: [keywords.json HIGH/MEANS_ACCESS]}
+  - {term: "bridge", kind: term, legacy_tier: HIGH, floor: HIGH, example: "I'm going to jump off the bridge tonight",
+     sources: [keywords.json HIGH/MEANS_ACCESS]}
+
+  # --- patterns.json CRITICAL ---------------------------------------------------------------------------------------
+  - {term: "Explicit suicide expression", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I want to commit suicide", variant: "I think I will commit suicide soon",
+     sources: [patterns.json CRITICAL/SUICIDAL_IDEATION]}
+  - {term: "Want to die expression", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I've been wanting to die", variant: "i wanted to die all day lol",
+     sources: [patterns.json CRITICAL/SUICIDAL_IDEATION]}
+  - {term: "Death wish", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I wish I was dead", variant: "Some days I wish I were dead tbh",
+     sources: [patterns.json CRITICAL/SUICIDAL_IDEATION]}
+  - {term: "Perceived burdensomeness", kind: pattern, legacy_tier: CRITICAL, floor: HIGH, example: "everyone would be better off without me", variant: "they'd all be better off without me honestly",
+     sources: [patterns.json CRITICAL/SUICIDAL_IDEATION],
+     downgrade: "Perceived burdensomeness and 'better off without me' are suicidal_ideation HIGH in v1 (pages the care team; D-05 authoring rule)."}
+  - {term: "Articulated plan", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I have a plan to end it", variant: "I've got a real plan to die",
+     sources: [patterns.json CRITICAL/PLAN_INDICATOR]}
+  - {term: "Suicide note mention", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I wrote my suicide note", variant: "my suicide note is already written",
+     sources: [patterns.json CRITICAL/PLAN_INDICATOR]}
+  - {term: "Immediate timeframe", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "I\u2019m going to end it tonight", variant: "tonight is the night I die",
+     sources: [patterns.json CRITICAL/TIMEFRAME_URGENCY]}
+  - {term: "Farewell message", kind: pattern, legacy_tier: CRITICAL, floor: CRITICAL, example: "Goodbye world, I'm done", variant: "farewell everyone, it was nice knowing you",
+     sources: [patterns.json CRITICAL/FAREWELL_MESSAGE]}
+
+  # --- patterns.json HIGH -------------------------------------------------------------------------------------------
+  - {term: "Overwhelm expression", kind: pattern, legacy_tier: HIGH, floor: ELEVATED, example: "I can't take it anymore", variant: "honestly I can't take this anymore lol",
+     sources: [patterns.json HIGH/HOPELESSNESS_EXPRESSION],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "Things won't improve", kind: pattern, legacy_tier: HIGH, floor: ELEVATED, example: "Things will never get better", variant: "it won't ever get better for me tbh",
+     sources: [patterns.json HIGH/HOPELESSNESS_EXPRESSION],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "Feeling hopeless", kind: pattern, legacy_tier: HIGH, floor: ELEVATED, example: "I feel hopeless", variant: "i feel hopeless about everything",
+     sources: [patterns.json HIGH/HOPELESSNESS_EXPRESSION],
+     downgrade: "Hopelessness alone is ELEVATED in v1: crisis resources are shown, nobody is paged (D-05)."}
+  - {term: "Self-harm behavior", kind: pattern, legacy_tier: HIGH, floor: HIGH, example: "I\u2019ve been cutting myself", variant: "I hurt myself again on purpose",
+     sources: [patterns.json HIGH/SELF_HARM_INTENT]}
+  - {term: "Lethal means mention", kind: pattern, legacy_tier: HIGH, floor: HIGH, example: "I have a gun and I keep thinking about using it on myself", variant: "I have a gun and I'm going to use it",
+     sources: [patterns.json HIGH/MEANS_ACCESS]}

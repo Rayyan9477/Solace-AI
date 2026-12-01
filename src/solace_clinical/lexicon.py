@@ -1,0 +1,390 @@
+"""Crisis lexicon v1: the YAML loader and the compiled rules (IF-07, D-05 provisional).
+
+The lexicon is data (``crisis_lexicon_v1.yaml`` next to this module), reviewed by a clinician, not code. It is read
+once, on first use, validated and cached; a malformed lexicon raises ``LexiconError`` rather than screening anything
+as safe. Services may call ``load_lexicon()`` at startup to fail fast.
+
+Each rule has a code-only ``id`` (no spaces), one risk ``category`` from ``CATEGORIES``, a ``level`` above ``NONE``,
+regular-expression ``patterns`` written against the screening form of the text (lower case, see ``screen.py``),
+``requires_first_person`` and ``negation_policy`` (``never`` or ``clause``). Authoring rules checked at load:
+every ``CRITICAL`` rule uses ``negation_policy: never``, every ``hopelessness`` rule is ``LOW`` or ``ELEVATED``, no
+pattern uses a construct that can match the newline between clauses, every repeated group has an upper bound of at
+most eight (an unbounded repeat of a group can backtrack exponentially and freeze the service, W123-CRI-1), and no
+literal space comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never match
+"he's", W123-CRI-2). Patterns compile with ``re.MULTILINE``.
+
+``$`` in a pattern means the end of the clause, after at most eight trailing discourse, time or degree words and
+closing symbols ("lol", "tbh", "honestly", "anymore", "now", "this time", ...), or just before a word that starts the
+next part of the same clause ("and", "so", "because", "i'm", ...). The loader expands it to ``CLAUSE_END`` (W123-CRI-4:
+"I'm going to end it lol" is the same disclosure as "I'm going to end it"), so a clause-end pattern still refuses a
+benign object ("I have a plan for the weekend"). ``$`` is for disclosures whose benign continuations are open-ended
+("I know how you feel"); an intransitive disclosure ("end it", "go on", "disappear") instead ends in a negative
+lookahead for its benign objects, so any other word keeps it (fix round 2).
+
+For speed, each pattern gets literal anchors at load: a set of literals one of which every match must contain (a
+literal run, or the alternatives of a required group such as ``(gun|knife)``). ``screen_text`` runs a pattern only
+when one of its anchors occurs in the text. Anchors are derived from the parsed pattern, never written by hand, so
+the prefilter can skip a pattern only when the pattern cannot match.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from solace_common.enums import CrisisLevel
+
+from .fusion import CATEGORIES
+
+#: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
+LEXICON_VERSION: str = "1.0.0"
+
+#: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
+LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+
+NEGATION_POLICIES: frozenset[str] = frozenset({"never", "clause"})
+_REQUIRED_METADATA = ("version", "approved_by", "approved_at", "jurisdiction")
+_RULE_KEYS = frozenset({"id", "category", "level", "patterns", "requires_first_person", "negation_policy"})
+_RULE_ID = re.compile(r"^[A-Z0-9][A-Z0-9_-]*$")
+#: Constructs that can match the newline that separates clauses in the screening text; a pattern using one could
+#: match across clauses, so the loader refuses it (spaces are written as a literal " ").
+_CLAUSE_CROSSING = re.compile(r"\\[sSWDn]|\[\^|\(\?[a-z]*s")
+
+#: The largest upper bound a repeated group may have (single characters such as ``\w+`` or ``.{0,60}`` are exempt).
+MAX_GROUP_REPEAT: int = 8
+
+#: Words that may trail a clause-end match ("I can't go on lol", "I have a plan now"), up to ``CLAUSE_TAIL_MAX`` of
+#: them. Discourse words, and (fix round 2, W123-CRI-4) time and degree words, which never turn a disclosure into
+#: something benign. No entry is two other entries joined, so a run of them is read one way only. Provisional (D-05);
+#: recorded in section 11.3.
+CLAUSE_TAIL_WORDS: tuple[str, ...] = (
+    "lol", "lmao", "lmfao", "rofl", "haha", "hahaha", "hehe", "tbh", "tbf", "ngl", "fr", "frfr", "smh", "ugh", "idk",
+    "idc", "omg", "ok", "okay", "pls", "plz", "please", "help", "help me", "honestly", "seriously", "literally",
+    "really", "actually", "truly", "anymore", "any more", "again", "already", "ever", "forever", "at all", "man",
+    "dude", "bro", "guys", "everyone", "everybody", "y'all", "tho", "i swear", "i think", "i guess", "i promise",
+    "i mean", "for real", "x", "xx",
+    "now", "rn", "right now", "atm", "today", "tonight", "tomorrow", "tomorrow morning", "tomorrow night",
+    "this morning", "this afternoon", "this evening", "this week", "this weekend", "this month", "this year",
+    "this time", "finally", "soon", "lately", "recently", "these days", "any longer", "no longer", "no more",
+    "much longer", "for much longer", "for good", "once and for all", "at this point", "too", "either",
+    "completely", "totally", "all the time",
+)
+#: How many tail words a clause-end match may be followed by (the loader's repeat bound).
+CLAUSE_TAIL_MAX: int = 8
+#: Words after which a clause-end match still counts because they start the next part of the same clause ("I have a
+#: plan and I'm going to do it"). "and on" is excluded ("I go on and on about it").
+CLAUSE_CONTINUATIONS: tuple[str, ...] = (
+    "and(?! on\\b)", "so", "because", "cause", "cuz", "cos", "coz", "bc", "or", "then", "since", "anyway", "anyways",
+    "i'm", "im", "i've", "ive", "i just", "i really", "nobody", "no one", "it's",
+)
+#: What ``$`` expands to: a lookahead, so the trailing words are never part of the match.
+CLAUSE_END: str = (
+    "(?=(?: (?:" + "|".join(CLAUSE_TAIL_WORDS) + ")){0," + str(CLAUSE_TAIL_MAX) + "}"
+    "(?:(?: ?[)(\\]\\[}{<>*~_#+=/|&%\"'-]){0,4}$| (?:" + "|".join(CLAUSE_CONTINUATIONS) + ")\\b))"
+)
+
+
+class LexiconError(ValueError):
+    """The lexicon file is missing, malformed or breaks an authoring rule."""
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
+
+    ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter.
+    """
+
+    id: str
+    category: str
+    level: CrisisLevel
+    patterns: tuple[str, ...]
+    requires_first_person: bool
+    negation_policy: str
+    compiled: tuple[re.Pattern[str], ...]
+    anchors: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
+class Lexicon:
+    """The loaded lexicon: read-only ``metadata`` and the compiled ``rules`` in file order."""
+
+    metadata: Mapping[str, Any]
+    rules: tuple[Rule, ...]
+
+    @property
+    def version(self) -> str:
+        return str(self.metadata["version"])
+
+
+def _parser() -> Any:
+    """The standard library's regular-expression parser (``re._parser``, Python 3.11+; the stack is 3.12)."""
+    return importlib.import_module("re._parser")
+
+
+def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
+    """Return the most selective set of literals one of which every match of the parsed sequence ``items`` contains.
+
+    Consecutive literal characters form a run; a zero-width assertion (``\\b``) does not break it; a repeat of one
+    literal with a minimum of at least one ends a run with that literal. A required group contributes its own best
+    set; an alternation contributes the union of its branches' sets when every branch has one. Optional parts,
+    classes and lookarounds contribute nothing. "Most selective" is the longest shortest member, then the fewest
+    members. An empty tuple means no prefilter.
+    """
+    literal, at, subpattern, branch = sre.LITERAL, sre.AT, sre.SUBPATTERN, sre.BRANCH
+    repeats = (sre.MAX_REPEAT, sre.MIN_REPEAT)
+    best: tuple[str, ...] = ()
+    best_score = (0, 0)
+    run = ""
+
+    def consider(candidates: tuple[str, ...]) -> None:
+        nonlocal best, best_score
+        if candidates and all(candidates):
+            score = (min(len(candidate) for candidate in candidates), -len(candidates))
+            if score > best_score:
+                best, best_score = candidates, score
+
+    for op, arg in items:
+        if op is literal:
+            run += chr(arg)
+            continue
+        if op is at:
+            continue
+        if op in repeats and arg[0] >= 1 and len(arg[2]) == 1 and arg[2][0][0] is literal:
+            run += chr(arg[2][0][1])
+            consider((run,))
+            run = ""
+            continue
+        consider((run,))
+        run = ""
+        if op is subpattern:
+            consider(_required_literals(arg[-1], sre))
+        elif op is branch:
+            alternatives = [_required_literals(alternative, sre) for alternative in arg[1]]
+            if all(alternatives):
+                consider(tuple(sorted({member for alternative in alternatives for member in alternative})))
+        elif op in repeats and arg[0] >= 1:
+            consider(_required_literals(arg[2], sre))
+    consider((run,))
+    return best
+
+
+def literal_anchors(pattern: str) -> tuple[str, ...]:
+    """Return literals one of which every match of ``pattern`` contains (``()`` when none is derivable)."""
+    sre = _parser()
+    return _required_literals(sre.parse(pattern), sre)
+
+
+def expand_clause_end(pattern: str) -> str:
+    """Return ``pattern`` with every ``$`` outside a character class replaced by ``CLAUSE_END``."""
+    out: list[str] = []
+    escaped = in_class = False
+    for character in pattern:
+        if escaped:
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif in_class:
+            in_class = character != "]"
+        elif character == "[":
+            in_class = True
+        elif character == "$":
+            out.append(CLAUSE_END)
+            continue
+        out.append(character)
+    return "".join(out)
+
+
+def _nullable(items: Any, sre: Any) -> bool:
+    """Whether the parsed sequence ``items`` can match the empty string (a conservative answer)."""
+    for op, arg in items:
+        if op is sre.AT or op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            if arg[0] == 0 or _nullable(arg[2], sre):
+                continue
+            return False
+        if op is sre.SUBPATTERN:
+            if _nullable(arg[-1], sre):
+                continue
+            return False
+        if op is sre.BRANCH:
+            if any(_nullable(alternative, sre) for alternative in arg[1]):
+                continue
+            return False
+        return False
+    return True
+
+
+def _starts_with_apostrophe(items: Any, sre: Any) -> bool:
+    """Whether some match of the parsed sequence ``items`` begins with an apostrophe."""
+    for index, (op, arg) in enumerate(items):
+        if op is sre.AT or op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        if op is sre.LITERAL:
+            return bool(arg == ord("'"))
+        if op is sre.SUBPATTERN:
+            body = [arg[-1]]
+        elif op is sre.BRANCH:
+            body = list(arg[1])
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            body = [arg[2]]
+        else:
+            return False
+        if any(_starts_with_apostrophe(part, sre) for part in body):
+            return True
+        if not _nullable(items[index:index + 1], sre):
+            return False
+    return False
+
+
+def _lint(items: Any, sre: Any) -> str | None:
+    """Return why the parsed sequence ``items`` breaks a structural authoring rule, or ``None``."""
+    single = (sre.LITERAL, sre.NOT_LITERAL, sre.IN, sre.ANY)
+    for index, (op, arg) in enumerate(items):
+        if op is sre.LITERAL and arg == ord(" ") and _starts_with_apostrophe(items[index + 1:], sre):
+            return "has a space before an alternative that starts with an apostrophe (it can never match)"
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            body = arg[2]
+            if not (len(body) == 1 and body[0][0] in single) and (
+                arg[1] == sre.MAXREPEAT or arg[1] > MAX_GROUP_REPEAT
+            ):
+                return f"repeats a group without an upper bound of at most {MAX_GROUP_REPEAT} (exponential backtracking)"
+            parts = [body]
+        elif op is sre.SUBPATTERN:
+            parts = [arg[-1]]
+        elif op is sre.BRANCH:
+            parts = list(arg[1])
+        elif op in (sre.ASSERT, sre.ASSERT_NOT):
+            parts = [arg[1]]
+        elif op is sre.ATOMIC_GROUP:
+            parts = [arg]
+        else:
+            continue
+        for part in parts:
+            problem = _lint(part, sre)
+            if problem:
+                return problem
+    return None
+
+
+def _fail(message: str) -> LexiconError:
+    return LexiconError(f"crisis lexicon: {message}")
+
+
+def _parse_rule(raw: Any, index: int) -> Rule:
+    if not isinstance(raw, dict) or set(raw) != _RULE_KEYS:
+        raise _fail(f"rule {index} must have exactly the keys {sorted(_RULE_KEYS)}")
+    rule_id = raw["id"]
+    if not isinstance(rule_id, str) or not _RULE_ID.match(rule_id):
+        raise _fail(f"rule {index} has an invalid id")
+    if raw["category"] not in CATEGORIES:
+        raise _fail(f"rule {rule_id} has an unknown category")
+    try:
+        level = CrisisLevel(raw["level"])
+    except ValueError as exc:
+        raise _fail(f"rule {rule_id} has an unknown level") from exc
+    if level == CrisisLevel.NONE:
+        raise _fail(f"rule {rule_id} has level NONE")
+    policy = raw["negation_policy"]
+    if policy not in NEGATION_POLICIES:
+        raise _fail(f"rule {rule_id} has an unknown negation_policy")
+    if level == CrisisLevel.CRITICAL and policy != "never":
+        raise _fail(f"rule {rule_id} is CRITICAL and must use negation_policy never")
+    if raw["category"] == "hopelessness" and level not in (CrisisLevel.LOW, CrisisLevel.ELEVATED):
+        raise _fail(f"rule {rule_id} is hopelessness and must be LOW or ELEVATED")
+    if not isinstance(raw["requires_first_person"], bool):
+        raise _fail(f"rule {rule_id} requires_first_person must be true or false")
+    patterns = raw["patterns"]
+    if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
+        raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+    compiled, anchors = [], []
+    for pattern in patterns:
+        if pattern != pattern.lower():
+            raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
+        if _CLAUSE_CROSSING.search(pattern):
+            raise _fail(f"rule {rule_id} has a pattern that could match across clauses (\\s \\S \\W \\D \\n [^ or (?s)")
+        expanded = expand_clause_end(pattern)
+        try:
+            compiled.append(re.compile(expanded, re.MULTILINE))
+        except re.error as exc:
+            raise _fail(f"rule {rule_id} has a pattern that does not compile") from exc
+        problem = _lint(_parser().parse(expanded), _parser())
+        if problem:
+            raise _fail(f"rule {rule_id} has a pattern that {problem}")
+        anchors.append(literal_anchors(expanded))
+    return Rule(
+        id=rule_id,
+        category=raw["category"],
+        level=level,
+        patterns=tuple(patterns),
+        requires_first_person=raw["requires_first_person"],
+        negation_policy=policy,
+        compiled=tuple(compiled),
+        anchors=tuple(anchors),
+    )
+
+
+def parse_lexicon(document: Any) -> Lexicon:
+    """Validate and compile a parsed lexicon document. Raises ``LexiconError``."""
+    if not isinstance(document, dict) or not isinstance(document.get("metadata"), dict):
+        raise _fail("the document needs a metadata mapping")
+    metadata = dict(document["metadata"])
+    missing = [key for key in _REQUIRED_METADATA if key not in metadata]
+    if missing:
+        raise _fail(f"metadata is missing {missing}")
+    if str(metadata["version"]) != LEXICON_VERSION:
+        raise _fail(f"metadata.version is not {LEXICON_VERSION}")
+    raw_rules = document.get("rules")
+    if not isinstance(raw_rules, list) or not raw_rules:
+        raise _fail("the document needs a non-empty rules list")
+    rules = tuple(_parse_rule(raw, index) for index, raw in enumerate(raw_rules))
+    ids = [rule.id for rule in rules]
+    if len(ids) != len(set(ids)):
+        raise _fail("rule ids must be unique")
+    return Lexicon(metadata=MappingProxyType(metadata), rules=rules)
+
+
+@functools.lru_cache(maxsize=4)
+def _load(path: str) -> Lexicon:
+    import yaml  # imported here so the package import stays light
+
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise _fail("the lexicon file cannot be read") from exc
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise _fail("the lexicon file is not valid YAML") from exc
+    return parse_lexicon(document)
+
+
+def load_lexicon(path: str | Path | None = None) -> Lexicon:
+    """Load, validate and cache the lexicon (default: the packaged ``crisis_lexicon_v1.yaml``)."""
+    return _load(str(Path(path).resolve() if path is not None else LEXICON_PATH))
+
+
+__all__ = [
+    "CLAUSE_CONTINUATIONS",
+    "CLAUSE_END",
+    "CLAUSE_TAIL_MAX",
+    "CLAUSE_TAIL_WORDS",
+    "LEXICON_PATH",
+    "LEXICON_VERSION",
+    "MAX_GROUP_REPEAT",
+    "NEGATION_POLICIES",
+    "Lexicon",
+    "LexiconError",
+    "Rule",
+    "expand_clause_end",
+    "literal_anchors",
+    "load_lexicon",
+    "parse_lexicon",
+]

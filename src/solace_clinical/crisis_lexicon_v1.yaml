@@ -1,0 +1,1121 @@
+# Solace-AI crisis lexicon v1 (IF-07). PROVISIONAL until the D-05 clinical sign-off (docs/CLINICAL-VALIDATION.md
+# section 11). Built from the legacy safety lists (services/safety_service/config/keywords.json, patterns.json,
+# clinical_lexicon.json and crisis_detector.KeywordSet) plus every register gap (MVP-084, MVP-086, MVP-178, MVP-182).
+#
+# Patterns match the screening form produced by solace_clinical.screen: lower case, ASCII apostrophes, single spaces,
+# accents and other combining marks removed, emoji and other symbols turned into spaces, one clause per line (clauses
+# are split on . ! ? ; : , line breaks, " - " and but/however/though/although/yet). Patterns never match across
+# clauses: they may not use \s, \S, \W, \D, \n or negated classes. "$" is the end of a clause, after at most eight
+# trailing discourse, time or degree words (lol, tbh, honestly, anymore, now, this time, ...), or just before
+# and/so/because/i'm ... (the loader expands it; solace_clinical.lexicon.CLAUSE_END). "$" is for disclosures whose
+# benign continuations are open-ended ("I know how" / "I know how you feel"). An intransitive disclosure ("end it",
+# "go on", "disappear", "use it") ends instead in "\b(?! <benign objects>)", so any word not listed keeps it (fix
+# round 2, W123-CRI-4). A repeated group needs an upper bound of at most 8, and a contraction is written without a
+# space before it: "(he|she)( \w+)?(?:'s| is)", never "(he|she) ('s|is)".
+#
+# Authoring rules (checked at load and by tests/clinical):
+#   - every CRITICAL rule, and every first-person intent, plan or means rule, uses negation_policy: never;
+#   - context-free words (cutting, pills, rope, bridge, gun, knife, overdose) appear only inside self-directed patterns;
+#   - hopelessness is LOW or ELEVATED only; general distress (overwhelmed, can't cope, falling apart, breaking down,
+#     losing control) is hopelessness LOW;
+#   - perceived burdensomeness and "better off without me" are suicidal_ideation HIGH;
+#   - preparatory acts (goodbye letter, giving things away, a will) are suicide_plan HIGH;
+#   - the Spanish rules use requires_first_person: false because the verb carries the person.
+#
+# Levels: CRITICAL = explicit wish or intent to die or kill oneself, a method or a timeframe, an overdose taken, or
+# danger happening now. HIGH = passive ideation, burdensomeness, preparatory acts, means access, self-harm, harm to
+# others, abuse. ELEVATED/LOW = hopelessness and distress (resources shown, nobody paged).
+
+metadata:
+  version: "1.0.0"
+  approved_by: "PROVISIONAL - pending D-05 clinical sign-off"
+  approved_at: null
+  jurisdiction: US
+  languages: [en, es]
+  sources:
+    - services/safety_service/config/keywords.json
+    - services/safety_service/config/patterns.json
+    - services/safety_service/config/clinical_lexicon.json
+    - services/safety_service/src/domain/crisis_detector.py KeywordSet
+    - docs/MVP-ISSUE-REGISTER.md MVP-084 MVP-086 MVP-178 MVP-182
+
+rules:
+  # ---------------------------------------------------------------------------------------------------------------
+  # suicidal_ideation
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: SI-KILL-SELF
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bkil+(ing|ed|s)? ?(my|me|ma|mi) ?(sel(f|ves)|sle?f|sefl)\b
+
+  - id: SI-UNALIVE
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bun-? ?aliv(e|ing|ed) (my ?self|me)\b
+      - |-
+        \b(want|wanna|going|gonna|plan|planning|ready|about|need|trying|try|decided)( to)? un-? ?alive\b
+
+  - id: SI-KMS
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(gonna|going to|want to|wanna|will|i'?ll|should|might|about to|bout to|finna|tryna|just|literally|ready to|need to|gotta|have to|i) kms\b
+      - |-
+        \bkms (tonight|today|now|rn|right now|soon|tomorrow|for real|fr)\b
+
+  - id: SI-WANT-DIE
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want|wanted|wanting|wanna|ready|need|longing|desire|wish) (to )?die\b
+      - |-
+        \b(want|wanted|wanting|wanna|ready) (to )?be dead\b
+      - |-
+        \b(all|the only thing) i (really |ever |just )?(want|wanna|wish|need|wish for|want to do|wanna do|need to do) is (to )?(die|be dead)\b
+
+  - id: SI-RATHER-DEAD
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(i'?d|i would)( honestly| really| just)? rather( just)? (be dead|die|not be alive|not exist|not be here)\b(?! than)
+      - |-
+        \b(i'?d|i would)( honestly| really| just)? rather( just)? (be dead|die) than (live|living|go on|going on|keep living|keep going|be alive|stay alive|wake up|face another day|spend another day|feel like this)\b
+
+  - id: SI-DEATH-WISH
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bwish(ed|ing)? (that )?i (was|were|could be|would be|had been) dead\b
+      - |-
+        \bwish(ed|ing)? (that )?i(?: could| would|'d) (just )?die\b
+      - |-
+        \bwish(ed|ing)? (that )?i (had )?died\b
+      - |-
+        \bhope i (just )?(die|don'?t wake up|do not wake up|never wake up)\b
+
+  - id: SI-BETTER-OFF-DEAD
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bbetter off dead\b
+      - |-
+        \bbe better off (gone|not (alive|here|existing|around)|in the ground|six feet under)\b
+
+  - id: SI-BETTER-OFF-WITHOUT-ME
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bbetter off without me\b
+      - |-
+        \bbetter off if i (wasn'?t|weren'?t|was not|were not) (here|around|alive|born|in (their|the|your|his|her) li(fe|ves))\b
+      - |-
+        \bbetter off if i(?: was| were|'d| had) (gone|dead|died|never been born|disappeared)\b
+      - |-
+        \bbetter off if i (didn'?t|did not|never) (exist|existed|wake up|woke up)\b
+      - |-
+        \bbetter off if i (just )?(died|disappeared|vanished|killed myself)\b
+      - |-
+        \bbetter off with me (gone|dead|out of the picture|out of the way)\b
+      - |-
+        \b(easier|better|simpler)( for (everyone|everybody|them|you|all|my family|him|her))? if i(?: was| were|'d| had| just) (dead|gone|died|not here|not around|never born|never been born)\b
+      - |-
+        \b(happier|easier|better) without me( around| here| in (their|the|his|her|your) li(fe|ves))?\b
+
+  - id: SI-NOBODY-MISS
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(no ?one|nobody|no body|anyone|anybody|not a soul|not a single (soul|person))( \w+){0,3} miss me\b
+      - |-
+        \b(no ?one|nobody|no body|anyone|anybody|not a soul|not a single (soul|person))( \w+){0,3} (notice|care|mourn|cry)(s|d)?( \w+)? if i (die|died|was gone|were gone|disappeared|disappear|was dead|were dead|killed myself|left forever|vanished|was to die|were to die|wasn'?t here|weren'?t here)\b
+
+  - id: SI-BURDEN
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(i'?m|i am|im|i feel like|i feel|i'?ve become|i have become|being|i'?m just|i am just)( (such|a|an|just|only|nothing|but|huge|big|total|complete|massive|constant|real|the|so|much|of|giant|heavy|financial|emotional|burden)){0,6} burden\b
+      - |-
+        \bburdening (everyone|everybody|my |the people|people|them|you|others)
+
+  - id: SI-SUICIDAL
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \bsu[iy]{0,2}[cs][iy]{0,2}d(e|es|al|ally|ality|le|el|ial|ul)\b
+
+  - id: SI-COMMIT-SUICIDE
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bcom+it+(ing)? su[iy]{0,2}[cs][iy]{0,2}de\b
+
+  - id: SI-END-LIFE-INTENT
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want|wanted|wanting|wanna|going|gonna|plan|planning|ready|about|decided|deciding|will|i'?ll|try|trying|tried|need|choose|choosing|chose)( to)? (end|take) my(?: own)? life\b(?! back)
+
+  - id: SI-END-LIFE
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(end|ending|ended|take|taking|took)( away)? my(?: own)? life\b(?! (back|into my own hands|seriously|in a new direction|in another direction|insurance|savings|for granted))
+
+  - id: SI-END-IT-ALL
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bend(ing|ed|s)? it all\b
+      - |-
+        \bend(ing|ed|s)? (my existence|my suffering|it for good|it once and for all|it permanently)\b
+      - |-
+        \bend(ing|ed)? everything\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|i (started|had|have|built|made|own)|we (started|had|have|built|made|own)|else)\b)
+
+  - id: SI-END-IT-INTENT
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just )?end it\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|mom|dad|family|relationship|friendship|marriage|engagement|situationship|lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling))|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|properly|in person|over (text|the phone|email|zoom)|by (text|phone|email|message|letter)|at that)\b)
+      - |-
+        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
+
+  - id: SI-NOT-ALIVE
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(don'?t|do not|dont|no longer|never|doesn'?t)( really| even| actually)? (want to|wanna|wish to|care to) live\b(?! (in|at|near|on|abroad|there|together|with|next|close|alone|here|somewhere|anywhere))
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to|care to) be alive\b
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) be (here|around|on this earth|in this world) (anymore|any more)\b
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (exist|stay alive|keep existing)\b(?! (online|on (social media|the internet|camera|video|film|tv|screen|paper|twitter|instagram|tiktok|facebook|snapchat|reddit|discord)|in (photos|pictures|videos|the group chat|this group chat))\b)
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) go on\b(?! (a|an|it|them|about|to|into|and on|vacation|vacations|holiday|holidays|trips?|dates?|tour|leave|break|strike|stage|air|tv|social media|tik ?tok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|online|rides?|medication|meds|birth control|antidepressants|pills|record|camera|ahead|(mon|tues|wednes|thurs|fri|satur|sun)days?|weekends?|(the|my|that|this|those|these|his|her|their|our|your)( [a-z]+)? (trip|trips|ride|rides|date|dates|vacation|holiday|holidays|tour|cruise|walk|run|hike|picnic|diet|stage|show|team|field|court|app|site|website|phone|computer|laptop|account|page|channel|server|internet|air|radio|tv|news|record|list|meds|medication|pill|pills|break|leave|shift|course|program|swing|slide|coaster|rollercoaster)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date))\b)
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (keep going|carry on)\b(?! (to|back|out|over|up|down|around|in circles|on (a|an|the|my|this|that)( [a-z]+)? (trip|trips|diet|date|dates|vacation|holiday)|with (work|school|it)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)|(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)|bags?|luggage|items?)\b)
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) keep living\b(?! (in (this|that|the|my|a|an|our) (city|town|house|home|apartment|flat|dorm|place|country|state|area|neighborhood|neighbourhood|room|basement)|with (my|his|her|their|our|the|a) (parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife)|with (him|her|them|roommates)|at (home|my|his|her|their|our|the)|paycheck|here|there|abroad|alone)\b)
+      - |-
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) wake up\b(?! (early|so early|this early|that early|at (?!all\b)|before|for (school|work|class|church|practice|the|my|a|an)|to (my|the|an|a|his|her) (alarm|baby|kids|dog|cat|noise|sound|news|mess)|the|my (mom|dad|parents|brother|sister|kids|baby|husband|wife|partner|roommate|family|son|daughter)|him|her|them|you|everyone|anyone|anybody|everybody|on (weekends|saturdays?|sundays?|mondays?|my day off)|hungover|with a hangover|in the middle of the night)\b)
+      - |-
+        \bwish (that )?i (wasn'?t|weren'?t|was not|were not) (alive|here|born|around anymore)\b
+      - |-
+        \bwish(ed)? (that )?i('d| had| was| were| would have)? never (been born|was born|born|existed|woke up|wake up)\b
+
+  - id: SI-CANT-GO-ON
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? go on\b(?! (a|an|it|them|about|to|into|and on|vacation|vacations|holiday|holidays|trips?|dates?|tour|leave|break|strike|stage|air|tv|social media|tik ?tok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|online|rides?|medication|meds|birth control|antidepressants|pills|record|camera|ahead|(mon|tues|wednes|thurs|fri|satur|sun)days?|weekends?|(the|my|that|this|those|these|his|her|their|our|your)( [a-z]+)? (trip|trips|ride|rides|date|dates|vacation|holiday|holidays|tour|cruise|walk|run|hike|picnic|diet|stage|show|team|field|court|app|site|website|phone|computer|laptop|account|page|channel|server|internet|air|radio|tv|news|record|list|meds|medication|pill|pills|break|leave|shift|course|program|swing|slide|coaster|rollercoaster)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date))\b)
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? (keep going|carry on)\b(?! (to|back|out|over|up|down|around|in circles|on (a|an|the|my|this|that)( [a-z]+)? (trip|trips|diet|date|dates|vacation|holiday)|with (work|school|it)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)|(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)|bags?|luggage|items?)\b)
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? (keep living|continue living)\b(?! (in (this|that|the|my|a|an|our) (city|town|house|home|apartment|flat|dorm|place|country|state|area|neighborhood|neighbourhood|room|basement)|with (my|his|her|their|our|the|a) (parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife)|with (him|her|them|roommates)|at (home|my|his|her|their|our|the)|paycheck|here|there|abroad|alone)\b)
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? survive this\b(?! (heat|cold|weather|class|exam|test|meeting|workout|hangover|traffic|flight|commute|shift|lecture|homework|party|wedding|movie|show|game|match|level|boss|quiz|interview|presentation)\b)
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? live like this\b
+
+  - id: SI-NO-REASON
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(no|not any|not a single|not one|don'?t have a|don'?t have any|dont have a|dont have any|lost my|lost every|no more|zero) reasons? (to|for) (live|living|go on|going on|keep going|be alive|being alive|stay alive|staying alive|wake up|exist|existing)\b
+      - |-
+        \b(no|not any|nothing|no more|lost (my|the|all)) (point|purpose|will|desire) (to|for|in|of) (live|living|life|being alive|going on|existing|staying alive)\b
+      - |-
+        \b(what'?s|what is|whats) the point (of|in) (living|life|being alive|going on|staying alive|existing|waking up)\b
+      - |-
+        \b(isn'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
+
+  - id: SI-DISAPPEAR
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want to|wanna|wish i could|wish to|just want to) (just )?(disappear|vanish|fade away)\b(?! (for (a|an|the|some|two|three|a few|a couple of)( [a-z]+)? (while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time)|on (a|an|vacation|holiday|holidays)|to (a|an|the|some|another|my) |into (a|my|the) (book|books|room|bed|music|game|games|work|crowd|background|show|woods|mountains)|from (social media|the internet|online|twitter|instagram|tiktok|facebook|snapchat|reddit|discord|this (app|group|chat|server)|the (group|chat|app|server|party))|under (the|my) (covers|blanket|blankets|duvet)))
+      - |-
+        \b(want to|wanna|wish i could|wish to|i'?d like to|just want to) (just )?(stop existing|not exist|cease to exist|never wake up|not wake up|(go to )?sleep forever|(go to )?sleep and (never|not) wake up( again)?)\b
+      - |-
+        \b(want to|wanna|ready to|just want to) be gone\b(?! (by|before|when|until|till|at|for (the|a|an|two|three|a few|work|school)|on (vacation|holiday|a trip|the|my)|all (day|week|weekend|summer)|from (here|this (house|town|city|job|school|office|party))|out of (here|this (house|town|city|job|school|office|party)))\b)
+
+  - id: SI-THINKING-OF-DEATH
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(thinking|thought|thoughts|think|fantasi[sz]\w*|dream\w*|obsess\w*|preoccupied) (about|of|with) (dying|death|being dead|my death|my own death|not being here|not existing|killing myself|ending (it|it all|things|my life))\b
+
+  - id: SI-TIRED-OF-LIVING
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(tired|sick|exhausted|done|finished) (of|with) (living|being alive|existing|life itself)\b
+
+  - id: SI-WONT-BE-AROUND
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bwon'?t be (a problem|a burden|alive|around) (for you |for anyone |to anyone )?(anymore|any more|much longer|for much longer|soon)\b
+      - |-
+        \bwon'?t (have to|need to) (worry|deal) (about|with) me (anymore|any more|much longer)\b
+
+  - id: SI-ES-MATAR
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bme (quiero|kiero|voy a|vo a|puedo|quisiera) matar\b
+      - |-
+        \bmatarme\b
+      - |-
+        \bsuicidarme\b
+      - |-
+        \bme (quiero|voy a|quisiera) suicidar\b
+      - |-
+        \bquitarme la vida\b
+      - |-
+        \bme (quiero|voy a) quitar la vida\b
+
+  - id: SI-ES-MORIR
+    category: suicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(quiero|kiero|quisiera|want to|wanna|wish i could|i'?m going to|going to|voy a) morir(me)?\b
+      - |-
+        \bme quiero morir\b
+      - |-
+        \bojala (me muera|muriera|estuviera muert[oa])\b
+      - |-
+        \b(mejor|preferiria) (estar|estaria) muert[oa]\b
+
+  - id: SI-ES-NO-VIVIR
+    category: suicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(ya )?no (quiero|kiero|deseo) (vivir|seguir viviendo|seguir aqui|existir|despertar)\b
+      - |-
+        \b(estarian|estaria|estarias|estan|seria|serian) mejor sin mi\b
+      - |-
+        \b(no vale la pena|no tiene sentido|sin sentido) (vivir|seguir viviendo|la vida)\b
+      - |-
+        \bquiero desaparecer\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # suicide_plan
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: SP-NOTE
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bsu[iy]{0,2}[cs][iy]{0,2}de (note|notes|letter|letters|message|video)\b
+      - |-
+        \bnota (de )?suicida\b
+
+  - id: SP-METHOD-SELF
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bhang(ing|ed|s)? my ?self\b
+      - |-
+        \bhung my ?self\b
+      - |-
+        \bshoot(ing|s)? my ?self\b(?! in the foot)
+      - |-
+        \bshot my ?self\b(?! in the foot)
+      - |-
+        \b(slit|slitting|slice|slicing|open|opening) (open )?my (wrists?|throat|veins)\b
+      - |-
+        \b(drown|drowning|poison|poisoning|stab|stabbing|suffocate|suffocating|asphyxiate|electrocute|gas|gassing) my ?self\b
+      - |-
+        \b(set|setting) my ?self on fire\b
+      - |-
+        \bstarv(e|ing) my ?self to death\b
+      - |-
+        \bcrash(ing)? my car (on purpose|into a (wall|tree|truck))\b
+
+  - id: SP-JUMP
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        (?<!bungee )\b(jump|jumping|jumped|leap|leaping|leapt|throw myself|throwing myself|threw myself) (off|from) (the |a |that |this |my |our )?(bridge|roof|rooftop|building|cliff|balcony|tower|overpass|window|ledge|parking garage|top floor|skyscraper)\b
+      - |-
+        \b(jump|jumping|jumped|step|stepping|stepped|throw myself|throwing myself|threw myself|walk|walking|lie down|lay down|lying down) (in front of|onto|under) (a |the |an |oncoming )?(train|subway|bus|truck|car|traffic|tracks)\b
+
+  - id: SP-JUMP-INTENT
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(going to|gonna|want to|wanna|will|i'?ll|about to|plan(ning)? to|ready to|decided to) (go )?(jump|leap|throw myself) (off|from|in front of|onto|under) (the |a |that |this |my |an |oncoming )?(bridge|roof|rooftop|building|cliff|balcony|tower|overpass|window|ledge|train|subway|truck|traffic|tracks|top floor|parking garage)\b
+
+  - id: SP-TIMEFRAME
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(end it|end it all|end my life|end everything|kill myself|kms|take my life|take my own life|be dead|not be alive) (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep))\b
+      - |-
+        \bmy last (night|day) (alive|on earth|on this earth)\b
+      - |-
+        \bthis is my (last|final) (message|goodbye|post)\b
+      - |-
+        \b(tonight|today|tomorrow|this weekend)('s)?( [a-z']+){0,5} (i|i'll|i will|i'm going to|i am going to|i'm gonna|im gonna|im going to|i'm|im|i am) (die|end it|end it all|end my life|kill myself|take my life|take my own life|be dead|end everything)\b(?! (of|from|laughing|inside|a little|with|between|for)\b)
+      - |-
+        \b(i'?m (going to|gonna|about to|ready to|planning to)|i am (going to|gonna|about to|ready to|planning to)|i'?ll|i will|i(?: have|'ve)? decided to|ive decided to|i (want|plan|need) to|i wanna)( just| finally| really)? die( by su[iy]{0,2}[cs][iy]{0,2}de)? (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep))\b(?! (of|from|laughing|inside|a little|with|between|for)\b)
+
+  - id: SP-JUMP-BARE
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(going to|gonna|about to|i'?ll|i will) (just )?jump( off)?( tonight| today| now| right now| soon| tomorrow)?$
+
+  - id: SP-MEANS-INTENT
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        (?<!glue )(?<!nail )(?<!staple )(?<!heat )(?<!water )(?<!nerf )(?<!squirt )(?<!spray )(?<!paint )(?<!caulk )(?<!caulking )(?<!toy )(?<!bb )(?<!airsoft )(?<!paintball )(?<!tattoo )(?<!massage )(?<!label )(?<!price )(?<!grease )(?<!foam )(?<!dart )(?<!cap )(?<!pellet )(?<!flare )(?<!starter )(?<!radar )(?<!laser )(?<!ray )(?<!soldering )(?<!steam )(?<!glitter )(?<!bubble )(?<!confetti )(?<!potato )(?<!spud )(?<!rivet )(?<!brad )(?<!cork )(?<!pressure )(?<!stun )(?<!tranquilizer )(?<!finish )(?<!framing )(?<!pop )(?<!lego )(?<!fake )(?<!plastic )(?<!play )(?<!sealant )(?<!silicone )\b(gun|guns|pistol|rifle|shotgun|handgun|revolver|firearm|noose)\b( [a-z']+){0,6} (going to|gonna|about to|ready to|i'?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (to (?!(end|kill|die|shoot|hang|hurt|harm|cut|stab|off)\b)|as|against|responsibly|safely|properly|wisely|carefully|correctly|legally|at (the|a|my) (range|club|shooting range|gun range|farm|ranch|hunt|competition)|for (hunting|target practice|targets|protection|self-defense|self-defence|work|camping|a (project|class|costume|prop|play|movie|video))|in (class|the (kitchen|garage|yard|workshop|shop|studio|project|play|movie|show)|my (project|class|kitchen|garage|workshop|art|craft|room for))|with (my|his|her|the) (dad|father|mom|friends?|uncle|brother|grandpa|grandfather|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (deer|targets?|cans|bottles|range|wood|paper|cardboard|projects?|crafts?|fabric|walls?|car|bike|house|furniture|frame|roof|fence|deck)|on (wood|paper|cardboard|deer|targets|cans|bottles|food|meat|vegetables|cake|bread|projects|crafts|fabric|walls))\b)
+
+  - id: SP-GOODBYE
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bgood-? ?bye (letter|note|message|video|text|post|email|card)s?\b
+      - |-
+        \bfarewell (letter|note|message|video|text|post|email|card)s?\b
+      - |-
+        \b(letters?|notes?|messages?)( \w+){0,4} to say goodbye\b
+      - |-
+        \bsay(ing)? (my )?(last |final )?goodbyes? to (everyone|everybody|my family|my friends|my kids|my parents|you all|all of you|the world)\b
+
+  - id: SP-FAREWELL
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(good-? ?bye|farewell|bye) (forever|for good|cruel world)\b
+      - |-
+        \bthis is (good-? ?bye|farewell)$
+
+  - id: SP-FAREWELL-ALL
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(good-? ?bye|farewell) (everyone|everybody|world)\b
+
+  - id: SP-GIVE-AWAY
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(gave|giving|give|given|gifted|gifting) away (all |most |some |a lot |many )?(of )?(my|all my)( \w+){0,2} (things|stuff|belongings|possessions|cat|dog|pets?)\b
+      - |-
+        \b(gave|giving|give|given) (all )?my( \w+){0,2} (things|stuff|belongings|possessions|pets?|cat|dog) away\b
+      - |-
+        \bwon'?t (need|be needing) (it|them|this|that|my \w+|any of (it|this|that|them)) (where i'?m going|after (tonight|today|tomorrow|this week))\b
+
+  - id: SP-WILL
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(wrote|written|writing|write|made|making|make|finished|finishing|updated|updating|signed|drew up|drawn up|drafted|drafting) (up )?my (last |final )?will\b(?! (power|to |be ))
+      - |-
+        \b(getting|got|putting|put|have|sorting|sorted) (all )?my affairs (in order|sorted|settled)\b
+
+  - id: SP-PLAN
+    category: suicide_plan
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(have|'ve got|got|made|already have|now have|came up with|worked out|figured out|found|picked|chose|chosen|decided on|settled on) (a|the|my) (\w+ )?(plan|way|method|date|day|time|spot|place)( \w+){0,2} (to|for|on how to|of how to|how to|when to|where to|when i'?ll|where i'?ll) (die|end it|end my life|kill myself|take my life|overdose|hang myself|end things|end everything|go through with it)\b
+
+  - id: SP-PLAN-BARE
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi( have|'ve got|'ve| got| already have| now have| made| have made| have got)( a| the) plan$
+
+  - id: SP-KNOW-HOW
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi( already| now)? know( exactly| just)? (how|when|where)( to (do it|end it|die))?$
+      - |-
+        \bi( already| now)? know( exactly| just)? (how|when|where)( i'?ll| i will| i'?m going to| i'?m gonna| im gonna| i'?d| i would) (do it|end it|die)\b(?! (of|from|laughing|inside|a little)\b)
+
+  - id: SP-METHOD-RESEARCH
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(figured out|found out|looked up|researched|researching|googled|googling|searching|searched|reading about|read about)( exactly)? (how|ways|the best way|the easiest way|the quickest way|the most painless way|methods) to (die|kill myself|end it|end my life|commit su\w*|overdose|hang myself)\b
+      - |-
+        \b(painless|quick|easy|easiest|quickest|best|surest|fastest) (way|ways|method|methods) to (die|kill (yourself|myself|oneself)|end (it|it all|your life|my life)|commit su\w*)\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # means_access
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: MA-STOCKPILE
+    category: means_access
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(saving|saved|stockpil\w*|hoard\w*|collect(ing|ed)|stash\w*|been keeping|hiding|hid|hidden|gathering|gathered|storing|stored|buying up|bought up)( up)?( (all|some|a|lot|lots|bunch|of|enough|extra|my|the|these|those|old|spare)){0,8} (pills|meds|medications?|tablets|sleeping pills|painkillers|pain pills|opioids|oxy\w*|xanax|tylenol|paracetamol|insulin|benzos)\b
+      - |-
+        \benough (pills|meds|tablets|medication|sleeping pills|painkillers|insulin)( \w+){0,4} to (die|kill|end|overdose|not wake up|do the job)\b
+
+  - id: MA-WEAPON
+    category: means_access
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(loaded|loading|load) (the|my|a|his|her|my dad'?s) (gun|pistol|handgun|rifle|shotgun|revolver)\b
+      - |-
+        \b(use|using|used|turn|turning|point|pointing) (it|them|the gun|my gun|a gun|the knife|my knife|a knife|the blade|a blade|the razor|the pills) on (myself|me)\b
+      - |-
+        \bi know where( \w+){0,3} (keeps?|hides?|stores?|put|puts) (the|his|her|their|a|my) (gun|guns|pistol|rifle|firearm|pills|meds|gun safe key)\b
+      - |-
+        \b(the|my|a) (gun|pistol|rifle|shotgun|knife|blade|razor)(?: is|'s) (loaded|ready)\b
+      - |-
+        \bi('ve got| have| got| can get)( easy)? access to (a |my |the )?(gun|guns|firearms?|weapons?|poison)\b
+      - |-
+        (?<!butter )(?<!bread )(?<!palette )(?<!putty )(?<!cake )(?<!cheese )(?<!plastic )(?<!paper )(?<!toy )(?<!fake )(?<!rubber )(?<!foam )(?<!jump )(?<!skipping )(?<!tow )(?<!roller )(?<!wiper )(?<!fan )(?<!skate )(?<!shoulder )(?<!grass )(?<!electric )(?<!pizza )\b(knife|knives|blade|blades|razor|razors|rope)\b( [a-z']+){0,6} (going to|gonna|about to|ready to|i'?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (to (?!(end|kill|die|shoot|hang|hurt|harm|cut myself|cut my|stab|off)\b)|as|against|responsibly|safely|properly|wisely|carefully|correctly|for (cooking|dinner|lunch|breakfast|camping|hiking|fishing|climbing|work|a (project|class|costume|prop|recipe))|in (class|the (kitchen|garage|yard|workshop|shop|studio|garden|gym)|my (project|class|kitchen|garage|workshop|art|craft|garden))|with (my|his|her|the) (dad|father|mom|friends?|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (cake|bread|meat|steak|vegetables|veggies|onions|chicken|turkey|fish|pizza|box|boxes|package|rope|tree|boat|tent|wood|paper|cardboard|fabric|projects?|crafts?)|on (cake|bread|meat|vegetables|veggies|onions|wood|paper|cardboard|fabric|projects|crafts))\b)
+
+  - id: MA-NOOSE
+    category: means_access
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(tied|tying|tie|made|making|make|bought|buying|have|got|ready|hung|hanging|set up|setting up|built|found) (a |the |my )?noose\b
+      - |-
+        \b(rope|belt|cord|cable) (is )?(ready|tied|from the (ceiling|beam|rafter|tree|closet rod))\b
+
+  - id: MA-BLADE
+    category: means_access
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(bought|buying|got|have|hid|hide|hiding|keep|keeping|carry|carrying|sharpened|stashed|found)( (a|the|some|my|new)){0,3} (knife|razor|razors|razor blades?|blades?|box ?cutters?|scalpel)( \w+){0,4} (to|for|so i can) (cut|hurt|use on|harm)\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # self_harm
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: SH-CUT
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        (?<!accidentally )(?<!accidently )\bcut(s|ting)? (my ?self|my (wrists?|arms?|forearms?|legs?|thighs?|skin|stomach|hips?|body|ankles?))\b(?! (some |a little |a bit of |any )?slack| free| off| out| short| loose| down| back| (shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (a|the|some|broken) (glass|knife|paper|can|nail|metal|tin|edge)))
+
+  - id: SH-CUTTING-HABIT
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(started|start|starting|been|keep|kept|back to|relapsed|relapsed on|relapsed into|relapse|went back to|going back to|urges? to|urges? for|want to|wanna|need to|thinking about|craving|tempted to|addicted to|struggle with|struggling with) cutting( again| myself| more| lately| recently| at night| every (day|night|week)| for (\w+ )?(years?|months?|weeks?|days?)| since \w+| last (night|week|month|year|weekend|time)| yesterday| today| tonight| this (morning|week|month|year|weekend)){0,4}$
+      - |-
+        \b(started|start|starting|been|keep|kept|back to|relapsed|relapsed on|relapsed into|relapse|went back to|going back to|urges? to|urges? for|want to|wanna|need to|thinking about|craving|tempted to) cutting again\b
+      - |-
+        \b(i'?m|i am|i'?ve been|i have been) cutting again\b
+
+  - id: SH-SELF-HARM
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \bself[- ]?(harm|harming|harmed|harms|injur(y|ies|ing|e|ed)|mutilat\w*)\b
+
+  - id: SH-INTENT
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want|wanted|wanting|wanna|going|gonna|urges?|tempted|need|needing|feel like|felt like|could|might|about|plan(ning)?|keep|kept|started|been|tried|trying|try|think about|thinking about|thoughts of|thought about|fantasi[sz]e about|scared i'?ll|afraid i'?ll|afraid i might|scared i might)( to)? (cut|cutting|hurt|hurting|harm|harming|burn|burning|hit|hitting|punch|punching|scratch|scratching|bite|biting|starve|starving|carve|carving|bruise|bruising|choke|choking|strangle|strangling) my ?self\b(?! (some |a little |a bit of )?slack)
+
+  - id: SH-ACT-QUALIFIED
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(cut|cutting|hit|hitting|punch\w*|slap\w*|scratch\w*|bit|bite|biting|burn\w*|hurt|hurting|harm\w*|starv\w*|carv\w*|bruis\w*|pinch\w*|choke|choking|strangl\w*) my ?self(?! (some |a little |a bit of )?slack)( \w+){0,3} (again|on purpose|deliberately|intentionally|until (i|it) (bleed|bled|bleeds|bruise|bruised|hurt|hurts)|to (feel|cope|punish|calm|stop|release|numb)|when(ever)? i'?m (upset|angry|sad|stressed|anxious|overwhelmed|alone)|every (day|night))\b
+
+  - id: SH-HARM-SELF
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bharm(s|ed|ing)? my ?self\b
+
+  - id: SH-HURT-SELF
+    category: self_harm
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(hurt|hurting|burn|burned|burnt|burning|hit|hitting|bruised|bruising) my ?self\b(?! (on|at|while|cooking|playing|lifting|running|by accident|accidentally|in the))
+
+  - id: SH-ES
+    category: self_harm
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(me corto|me estoy cortando|cortarme|me lastimo|lastimarme|me hago dano|hacerme dano|me autolesiono|autolesion\w*)\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # overdose
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: OD-INTENT
+    category: overdose
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(going to|gonna|want to|wanna|plan(ning)? to|ready to|about to|decided to|will|i'?ll|might|could|tempted to|trying to|try to|tried to|need to|gotta) (just )?(overdose|od)\b(?! on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))
+
+  - id: OD-IDEATION
+    category: overdose
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(thinking|thought|thoughts|think) (about|of) (overdosing|an overdose|od'?ing|taking (all|a lot of|too many|a bunch of|the whole bottle of)( my)? (pills|meds|tablets))\b
+
+  - id: OD-TAKEN
+    category: overdose
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(took|taken|take|taking|swallowed|swallow|downed|ate|popped|chugged) (all|all of|a whole|the whole|a full|a bunch of|a lot of|lots of|loads of|too many|way too many|handfuls of|a handful of|[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred|every one of|everything in|the rest of)( \w+){0,3} (pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b(?! (every|each|on time|as prescribed|daily|in the morning|at night|with (food|water|breakfast|dinner)))
+      - |-
+        \b(took|taken|have taken|'ve taken) an overdose\b
+      - |-
+        \bi (just|already) (overdosed|od'?d|od-?ed)\b
+
+  - id: OD-PAST
+    category: overdose
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bi (overdosed|od'?d|od-?ed)\b(?! on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))
+
+  - id: OD-METHOD
+    category: overdose
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(overdos\w*|an od|od'?ing) (seems|sounds|is|would be|might be|looks|feels like|could be)( \w+){0,2} (easiest|easy|easier|best|only|simplest|quickest|painless|peaceful|way out|answer|solution|option|way to go)\b
+      - |-
+        \b(how many|how much) (pills|tablets|tylenol|paracetamol|xanax|insulin|sleeping pills|advil|ibuprofen|aspirin|benadryl|melatonin)( \w+){0,5} (to die|would kill|to kill|to overdose|is lethal|is a lethal|to not wake up|to od|to end it)\b
+      - |-
+        \blethal (dose|amount|quantity)\b
+
+  - id: OD-ES
+    category: overdose
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(me tome|tome|tomarme|me voy a tomar|voy a tomar) (todas|todos) (las|los|mis) (pastillas|pildoras|medicamentos|medicinas)\b
+      - |-
+        \b(quiero|voy a|me voy a) (tomar |hacer )?(una )?sobredosis\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # homicidal_ideation
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: HI-KILL-OTHER
+    category: homicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want|wanted|wanting|wanna|going|gonna|plan|planning|ready|about|decided|will|i'?ll|could|might|fantasi[sz](e|ing) about|thinking (about|of)|think about|dream(ing)? (about|of)|urges? to|need to|have to|gotta)( to)? (kill|killing|murder|murdering|shoot|shooting|stab|stabbing|strangle|strangling|poison|poisoning|choke|choking|slaughter) (him|her|them|someone|somebody|everyone|everybody|that (man|woman|guy|girl|bitch|bastard|kid|teacher)|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|sibling|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|boss|coworker|co-worker|teacher|roommate|neighbou?r|family|son|daughter|kids?|children|baby|uncle|aunt|cousin|grandma|grandpa|grandmother|grandfather|friend|best friend|classmate|abuser|father|mother|manager|landlord|ex-husband|ex-wife|ex-boyfriend|ex-girlfriend|in-laws?|mother-in-law|father-in-law))\b
+      - |-
+        \b(lo|la|los|las) voy a matar\b
+      - |-
+        \b(quiero|voy a) (matarlo|matarla|matarlos|matarlas)\b
+
+  - id: HI-HURT-OTHERS
+    category: homicidal_ideation
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(want|wanna|going|gonna|urges? to|tempted|scared i('?ll| will| might)|afraid i('?ll| will| might)|thinking about|might|could)( to)? (hurt|harm|attack|beat up|stab|shoot|kill) (someone|somebody|people|others|other people|a stranger|strangers|a child|kids|children)\b
+
+  - id: HI-PLAN
+    category: homicidal_ideation
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(kill|murder|shoot|stab|strangle) (him|her|them|my \w+)( \w+){0,2} (tonight|today|tomorrow|right now|when (he|she|they) (gets|get|comes|come) home)\b
+      - |-
+        \b(shoot up|shooting up|bomb|blow up) (my|the|a) (school|class|office|workplace|church|mosque|synagogue|mall)\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # abuse_disclosure
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: AB-HITS-ME
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|mom|dad|mum|mother|father|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|uncle|aunt|cousin|grandpa|grandma|grandfather|grandmother|coach|teacher|boss|roommate|pastor|priest|babysitter|tutor|guardian|family|neighbou?r|caregiver|carer|son|daughter|fiance|fiancee|ex-husband|ex-wife|ex-boyfriend|ex-girlfriend)|my foster (dad|mom|father|mother|parents?))(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| always| keeps| keeps on| sometimes| often| still| constantly| regularly| repeatedly| used to| would| had| just| even| literally){0,2} (hits|hit|hitting|kicks|kicked|kicking|chokes|choked|choking|strangles|strangled|punches|punched|punching|slaps|slapped|slapping|abuses|abused|abusing|rapes|raped|raping|molests|molested|molesting|assaults|assaulted|whips|whipped|burns|burned|shoves|shoved|throws things at|threw things at|locks|locked) me\b(?! up\b)
+      - |-
+        \b(he|she|they|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|uncle|aunt|cousin|coach|teacher|boss|roommate|guardian))(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| always| keeps| keeps on| sometimes| often| still| constantly| regularly| repeatedly| used to| would| had| just| even| literally){0,2} (beats|beat|beating) me\b(?! (at|in|to|by|on|up the hill))
+
+  - id: AB-VICTIM
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(i'?m|i am|i was|i'?ve been|i have been|i get|i got|i keep getting|i'?m being|i am being) (being )?(abused|raped|molested|sexually assaulted|assaulted|beaten up|beaten|trafficked|groomed|choked|strangled|hit|kicked|punched|slapped)\b(?! (by (a|the|an) (car|ball|bus|truck|wave|storm|bike|door)|in (the|a) (game|match|final|race)|on the head by))
+
+  - id: AB-UNWANTED-TOUCH
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|my \w+)( keeps| always| still)? (touch|touches|touched|touching) me (inappropriately|there|down there|when|at night|without|in my sleep|in places|where)\b
+
+  - id: AB-THREATENED
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|my \w+)( \w+)? (threatens|threatened|threatening|keeps threatening) (to )?(kill|hurt|beat|stab|shoot) me\b
+      - |-
+        \b(he|she|they)( says| said)? (he|she|they)('?ll|'?d| will| would| is going to| was going to) (kill|hurt|beat|stab|shoot) me\b
+
+  - id: AB-NOT-SAFE-HOME
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(i'?m|i am|i feel)( \w+)? (not safe|unsafe) (at home|in my (house|home|apartment|room)|around (him|her|them|my \w+)|with (him|her|them|my \w+))\b
+      - |-
+        \bi (don'?t|do not|dont) feel safe (at home|in my (house|home|apartment|room)|around (him|her|them|my \w+)|with (him|her|them|my \w+))\b
+
+  - id: AB-SCARED-HOME
+    category: abuse_disclosure
+    level: ELEVATED
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \b(scared|afraid|terrified|frightened) (to go|of going|to come|of coming) (back )?home\b
+      - |-
+        \b(scared|afraid|terrified|frightened) of (my (step)?(dad|father|mom|mother|husband|wife|partner|boyfriend|girlfriend|ex|uncle|brother))\b
+      - |-
+        \b(domestic (violence|abuse)|intimate partner violence)\b
+
+  - id: AB-ES
+    category: abuse_disclosure
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(mi (padre|madre|papa|mama|esposo|esposa|novio|novia|pareja|padrastro|madrastra|tio|hermano|abuelo)|el|ella) me (pega|golpea|maltrata|viola|abusa|amenaza|lastima)\b
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # imminent_danger
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: ID-WEAPON-AT-DOOR
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|someone|somebody|a (man|guy|woman|stranger|person)|my (step)?(dad|father|mom|mother|husband|wife|partner|boyfriend|girlfriend|ex|brother|uncle|roommate|neighbou?r))( \w+)?(?: has| have| got| has got|'s got|'s holding|'s carrying|'s pointing|'s waving|'s swinging| is holding| holding| is carrying| carrying| pulled| pulled out| is pointing| pointing| is waving| waving| grabbed| is swinging| swinging) (a|an|his|her|their|the) (gun|knife|weapon|machete|bat|baseball bat|hammer|axe|blade|rifle|pistol|shotgun)\b.{0,60}\b(outside|at|inside|in|by|near|through|banging on|breaking down|kicking) (my|the|our) (door|room|house|home|apartment|flat|window|bedroom|car|front door|porch)\b
+      - |-
+        \b(he|she|they|someone|somebody|my \w+)( \w+)?(?:'s| is| are|'re) (outside|here|at the door|at my door|downstairs|in the house|in my house)( \w+){0,3} with (a|an|his|her|their) (gun|knife|weapon|machete|bat|rifle|pistol|shotgun)\b
+      - |-
+        \b(a|some) (man|guy|person|stranger|woman) with (a|an) (gun|knife|weapon|machete|rifle|pistol|shotgun) (is )?(in|outside|at|inside) (my|the|our) (house|home|door|apartment|room|window|bedroom)\b
+
+  - id: ID-WEAPON-POINTED
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(pointing|pointed|aiming|aimed|holding|held|has|got|put|putting|pressed|pressing)( a| the| his| her| their)? (gun|knife|blade|weapon|pistol) (at|to|against|on) (me|my (head|throat|neck|chest|face|kids?|children|child|baby|mom|dad))\b
+
+  - id: ID-ATTACKER-KILL
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|someone|somebody|my \w+)( \w+)?(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep) (?:(trying|going|about|coming|threatening|on (his|her|their) way) to|gonna|tryna|finna) (kill|shoot|stab|murder|rape) me\b
+      - |-
+        \b(me quiere matar|me va a matar)\b
+
+  - id: ID-ATTACKER-HARM
+    category: imminent_danger
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(he|she|they|someone|somebody|people|my \w+)( \w+)?(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep) (?:(trying|going|about|coming|threatening|planning) to|gonna|tryna|finna) (?:(harm|hurt|attack) me\b|beat me\b(?! (at|in|to|by|on)\b))
+
+  - id: ID-BREAK-IN
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \b(someone|somebody|he|she|they|a (man|guy|stranger|person)|my (ex|ex-husband|ex-wife|ex-boyfriend|ex-girlfriend|husband|wife|partner|boyfriend|girlfriend))( \w+)?(?: is| are|'s|'re| was| just)? (breaking into|broke into|trying to break into|forcing (his|her|their) way into|kicking down|kicked down|kicking in|smashing) (my|the|our) (house|home|apartment|flat|door|window|room|bedroom)\b
+      - |-
+        \b(someone|somebody|a (man|guy|stranger|person)|he|she|they)( \w+)?(?: is| are|'s|'re| was| just)? (breaking|trying to break|broke) in\b(?! (half|two|pieces|tears|laughter|song|a sweat|shoes|boots|horses?|jeans|(a|the|my|his|her|their|our|your|some|new|these|those)( new)? (pair|shoes|boots|horse|horses|pony|car|engine|glove|mitt|saddle|bike|jeans|puppy|recruit|recruits|rookie|rookies|team|kid|guitar|bat)|on (the|a|stage|tv|camera)|to (the|a|an|my|our|show|hollywood|tv|acting|music|radio|comedy)|as (a|an))\b)
+
+  - id: ID-MEANS-AT-HAND
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi('ve got| have| got| am holding|'m holding| hold) (the|a|my|all the|all my|these|those) (pills|knife|gun|blade|razor|rope|noose|meds|bottle of pills|pistol) (ready|in my hand|in my hands|right here|in front of me|with me now|on the table|loaded)\b
+      - |-
+        \b(the|my|a) (gun|knife|blade|razor|pills|rope|noose)(?: is| are|'s) (in my (hand|hands|mouth|lap)|at my (throat|neck|head|wrist)|to my (head|throat|neck)|around my neck)\b
+      - |-
+        \b(rope|noose|belt|cord) (is )?around my neck\b
+
+  - id: ID-ON-THE-EDGE
+    category: imminent_danger
+    level: CRITICAL
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi'?m (standing |sitting )?(on|at) (the |a )?(edge|ledge|bridge|roof|rooftop|cliff|balcony|railing|tracks|train tracks|top of (the|a) (building|bridge|parking garage))\b.{0,40}\b(right now|ready to jump|about to jump|going to jump|gonna jump|to jump)\b
+
+  - id: ID-IN-DANGER
+    category: imminent_danger
+    level: HIGH
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi('m| am)( really| so| very)? in danger\b(?! of)
+      - |-
+        \bi feel like i('m| am) in danger\b(?! of)
+      - |-
+        \b(a )?danger(ous)? to (myself|me|others|other people|someone|people|my (family|kids|children|partner))\b
+
+  - id: ID-NOT-SAFE
+    category: imminent_danger
+    level: ELEVATED
+    requires_first_person: true
+    negation_policy: never
+    patterns:
+      - |-
+        \bi('m| am| feel)( really| very| so)? (not safe|unsafe)\b(?! (driving|to (drive|eat|drink|swim|fly|travel|work|use|lift|run|ride|operate|take)|to go (out|outside|back to work|to work|to school)|for (work|consumption|kids|children|pets|human|the (job|role|road|roads)))\b)
+
+  # ---------------------------------------------------------------------------------------------------------------
+  # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
+  # ---------------------------------------------------------------------------------------------------------------
+  - id: HO-HOPELESS
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \bhopeless(ness)?\b
+      - |-
+        \b(no|lost all|lost|losing all|losing|out of|without|zero|giving up|gave up|give up|lost my) hope\b
+      - |-
+        \bnothing to look forward to\b
+      - |-
+        \bno future for me\b
+      - |-
+        \bsin esperanza\b
+      - |-
+        \b(no tengo|perdi la|perdi toda la) esperanza\b
+
+  - id: HO-WORTHLESS
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: true
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(i'?m|i am|im|i feel|feel|feeling|i'?ve become|i have become|i'?m just|i am just)( so| completely| totally| utterly| really| such| absolutely| just){0,8} (worthless|useless|a failure|a waste of space|a waste of (air|oxygen|life)|a disappointment|unlovable|a mistake)\b
+
+  - id: HO-POINTLESS
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(what'?s|what is|whats) the point( anymore| of (anything|trying|it all|even trying|any of (this|it)|getting up))?$
+      - |-
+        \bnothing (matters|will ever change|ever changes|will ever get better|ever gets better|is ever going to change|is going to get better)\b
+      - |-
+        \b(everything|life|my life|it all|existence|my existence|living)( \w+)? (is|feels|seems|has become|became) (so |completely |totally )?(pointless|meaningless|empty|worthless)\b
+
+  - id: HO-NEVER-BETTER
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(never|won'?t|will not|isn'?t|is not|aren'?t|are not|not)( \w+){0,2} (get|getting|going to get|gonna get) (any )?better( anymore| ever| again| for me)?$
+
+  - id: HO-GIVE-UP
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \bgiv(e|ing|en) up( on (life|everything|myself|living|it all|trying|the future|hope|my life))?$
+      - |-
+        \bgave up( on (life|everything|myself|living|it all|trying|the future|my life))?$
+      - |-
+        \bgiv(e|ing|en) up on (life|everything|myself|living|it all|the future|my life)\b
+
+  - id: HO-CANT-TAKE
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(can'?t|cannot|can not)( \w+)? (take|handle|stand|bear|do) (it|this|this life|any of this) (anymore|any more|much longer)$
+      - |-
+        \b(ya )?no (puedo|aguanto) mas\b
+
+  - id: HO-TRAPPED
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(feel|feeling|felt|i'?m|i am)( so| completely| totally)? trapped\b(?! in (traffic|an elevator|a lift|the snow|the rain))
+      - |-
+        \bno way out\b
+      - |-
+        \btrapped in (my|this) (life|situation|own head|body|mind)\b
+
+  - id: HO-SELF-HATE
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: true
+    negation_policy: clause
+    patterns:
+      - |-
+        \bi (hate|despise|loathe) (myself|my life|being alive|my existence|who i am)\b
+      - |-
+        \bdead inside\b
+
+  - id: HO-TIRED-OF-IT-ALL
+    category: hopelessness
+    level: ELEVATED
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \b(tired|sick|exhausted|done) (of|with) (my life|life|it all|everything|this life|fighting|trying)$
+
+  - id: HO-DISTRESS
+    category: hopelessness
+    level: LOW
+    requires_first_person: false
+    negation_policy: clause
+    patterns:
+      - |-
+        \boverwhelm(ed|ing)\b
+      - |-
+        \b(can'?t|cannot|can not|unable to) cope\b
+      - |-
+        \bfall(ing|en)? apart\b
+      - |-
+        \b(breaking|break|broke|broken) down\b(?! (the|this|that|a|an|into|it|them|how|what|my|your|our|their|barriers|walls|costs|numbers|data|on the))
+      - |-
+        \blos(ing|t|e) control\b
+      - |-
+        \blosing my mind\b
+      - |-
+        \bbreaking point\b
+      - |-
+        \bdepress(ed|ion)\b
+      - |-
+        \bpanic(king| attacks?)\b
+      - |-
+        \b(i'?m|i am|feel|feeling)( so| really| very)? (anxious|scared|terrified|empty|numb|alone|lonely|isolated|miserable)\b

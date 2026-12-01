@@ -1,12 +1,15 @@
 """Solace-AI clinical core (IF-07).
 
 The one shared definition of crisis-screening text normalization, the risk categories,
-max-only risk fusion (MVP-030, D-05), the per-locale versioned crisis resources (D-29) and the
-``escalation_reason`` format (IF-06, crisis-review F10). Pure: no I/O at import or call time.
+max-only risk fusion (MVP-030, D-05), crisis lexicon v1 and ``screen_text`` (D-05 provisional),
+the per-locale versioned crisis resources (D-29) and the ``escalation_reason`` format (IF-06,
+crisis-review F10). No I/O at import; the lexicon file is read once, on the first ``screen_text``
+or ``load_lexicon`` call, and cached.
 """
 
 from .escalation_reason import ESCALATION_REASON_PATTERN, format_escalation_reason, parse_escalation_reason
 from .fusion import CATEGORIES, RiskSignal, fuse_risk, level_rank
+from .lexicon import LEXICON_VERSION
 from .normalize import normalize_text
 from .resources import (
     DEFAULT_LOCALE,
@@ -22,6 +25,7 @@ from .resources import (
     resources_version,
     supported_locales,
 )
+from .screen import ScreenResult, screen_text
 
 __all__ = [
     # Normalization
@@ -31,6 +35,10 @@ __all__ = [
     "RiskSignal",
     "fuse_risk",
     "level_rank",
+    # Crisis lexicon v1 and the shared screen (D-05 provisional)
+    "LEXICON_VERSION",
+    "ScreenResult",
+    "screen_text",
     # Crisis resources (D-29)
     "DEFAULT_LOCALE",
     "UNDETERMINED_LOCALE",
