@@ -118,7 +118,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     monkeypatch.setattr(main, "service_runtime", fake_service_runtime)
     monkeypatch.setattr(main, "initialize_event_bridge", fake_initialize_event_bridge)
     monkeypatch.setattr(main, "UnifiedLLMClient", _FakeLLM)
-    monkeypatch.setattr(main, "LLMClientSettings", lambda: None)
+    monkeypatch.setattr(main, "LLMClientSettings", lambda **kwargs: seen.setdefault("llm_settings", kwargs) and None)
     app = FastAPI()
 
     async def run():
@@ -131,6 +131,8 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     assert seen["graph"] is not None and seen["llm"].initialized
     assert seen["postgres_pool"] is runtime.pg_pool  # the outbox uses the runtime's pool, never a private one
     assert {"llm_client", "event_bridge"} <= set(runtime.closers)
+    # PR #8 review: the LLM client is strict when the service's own environment is (IF-01), so it is passed in.
+    assert seen["llm_settings"] == {"service_environment": main.OrchestratorAppSettings().environment}
 
 
 class _RaisingRedis:

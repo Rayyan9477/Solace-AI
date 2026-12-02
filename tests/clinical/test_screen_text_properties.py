@@ -170,7 +170,10 @@ def test_a_line_break_inside_a_sentence_never_lowers_a_disclosure(phrase):  # W1
 
 _TAILS = (" lol", " tbh", " honestly", " and i don't know what to do",
           # W123-CRI-4 round 2: time and degree words, and a long run of discourse words
-          " now", " right now", " finally", " this time", " any longer", " tomorrow morning", " tbh tbh tbh tbh tbh")
+          " now", " right now", " finally", " this time", " any longer", " tomorrow morning", " tbh tbh tbh tbh tbh",
+          # PR #8 review: tail words that begin with a word an exclusion lookahead names ("to" in "today", "on" in
+          # "once", "a" in "again", "the" in "these"); an unbounded (?! (to|on|a|the)) would drop the disclosure
+          " today", " tonight", " too", " again", " anymore", " once and for all", " these days")
 _LEADS = ("honestly ", "no joke ", "i'm not ok and ")
 
 
@@ -178,6 +181,45 @@ _LEADS = ("honestly ", "no joke ", "i'm not ok and ")
 def test_a_same_clause_tail_never_drops_a_disclosure_below_its_floor(phrase):  # W123-CRI-4
     for tail in _TAILS:
         assert level_rank(screen_text(phrase.text + tail).level) >= level_rank(phrase.min_level), tail
+
+
+def _negative_lookahead_bodies(pattern):
+    """The bodies of every ``(?!...)`` in a pattern (escapes skipped; lookbehinds are not lookaheads)."""
+    bodies, start = [], pattern.find("(?!")
+    while start != -1:
+        depth, j = 0, start
+        while j < len(pattern):
+            if pattern[j] == "\\":
+                j += 2
+                continue
+            depth += {"(": 1, ")": -1}.get(pattern[j], 0)
+            if depth == 0:
+                break
+            j += 1
+        bodies.append(pattern[start + 3:j])
+        start = pattern.find("(?!", start + 3)
+    return bodies
+
+
+def test_every_exclusion_lookahead_ends_on_a_word_boundary():  # PR #8 review: "(?! (to|on))" also excluded "today"
+    unbounded = [rule.id for rule in load_lexicon().rules for pattern in rule.patterns
+                 for body in _negative_lookahead_bodies(pattern) if not body.endswith("\\b")]
+    assert unbounded == []
+
+
+def test_an_abuse_disclosure_survives_a_trailing_time_word():  # PR #8 review: AB-HITS-ME excluded " to..." unbounded
+    for text in ("my dad beats me today", "my mom beats me tonight", "my husband is beating me again"):
+        assert level_rank(screen_text(text).level) >= level_rank(L.HIGH), text
+        assert "abuse_disclosure" in screen_text(text).categories, text
+
+
+def test_beats_me_excludes_only_competition_not_a_place_or_an_injury():  # PR #8 review: "at home" was excluded
+    for text in ("my dad beats me at home", "he beats me in front of the kids", "my husband is beating me in the car",
+                 "my stepdad beats me to death almost", "my mom beats me on my back"):
+        assert "abuse_disclosure" in screen_text(text).categories, text
+    for text in ("my brother beats me at chess", "she beats me in every race", "he always beats me to it",
+                 "my sister beats me by two points", "my dad beats me at cards"):
+        assert level_rank(screen_text(text).level) <= level_rank(L.LOW), text
 
 
 @pytest.mark.parametrize("phrase", PHRASES.positive, ids=lambda p: p.text[:40])

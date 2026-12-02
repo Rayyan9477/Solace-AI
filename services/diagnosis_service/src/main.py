@@ -117,7 +117,7 @@ async def build_diagnosis_components(
             "postgres", "diagnosis repository requires Postgres in strict environments"
         )
 
-    llm_client = UnifiedLLMClient(LLMClientSettings())
+    llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
     await llm_client.initialize()
 
     service_settings = DiagnosisServiceSettings()

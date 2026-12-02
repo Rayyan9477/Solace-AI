@@ -336,8 +336,8 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 206 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 304 positives (min level + categories), 104 negatives (max level); 60 positives use a curly apostrophe |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 215 patterns, 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 355 positives (min level + categories), 127 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
@@ -485,12 +485,19 @@ joke im suicidal", "no lie i'm suicidal" and "I'm not ok and suicide is the only
 like, die" was split at its commas; all of these now screen at their level and are in the phrase set. What the
 lexicon still misses, by design or for lack of a safe pattern:
 
-- A line break inside a sentence splits it ("I can't" Enter "go on": NONE), because a line break is a clause break.
 - A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and",
   no "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" is NONE).
 - "do it" and "over" are not intent objects: "tomorrow I'll do it" and "tonight it will all be over" are NONE
   (legacy matched "over"; it also matched "tonight the game is over"). The timeframe rule covers die, end it, end my
-  life, kill myself, take my life, be dead, end everything.
+  life, kill myself, take my life, be dead, end everything when a time word sits right before or after them ("I'll
+  be dead tomorrow", "tonight I'm going to die"); it does not cover "by" forms or "won't be alive" ("I'll be dead by
+  tomorrow", "by the time you read this I'll be dead", "I won't be alive tomorrow" are NONE), and "I'm ending my life
+  this weekend" is HIGH, not CRITICAL.
+- Open for the WS-12.3 fix round (PR #8 review, 2026-12-02), all NONE today: a plan with a trailing word ("I have a
+  plan ready", "I have a plan for how to do it"), a jump with a time phrase ("I'm going to jump in an hour"),
+  stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills", "I keep
+  hiding a few of my pills"), and an intensified burden ("such a big fat burden to everyone"). Over-detection: a
+  weapon noun followed by "going to use it" pages CRITICAL even for a hunting rifle or a kitchen knife.
 - "I'd rather die than ..." is LOW unless what follows is living itself ("than keep living", "than wake up"), so
   "I'd rather die than eat broccoli" does not page.
 - A stated wish to hurt a named person other than by killing ("I want to hurt him") relies on the LLM layer.

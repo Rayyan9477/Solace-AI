@@ -133,7 +133,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 liwc=config.detection.ensemble_weight_liwc,
                 llm=config.detection.ensemble_weight_llm,
             )
-        llm_client = UnifiedLLMClient(LLMClientSettings())
+        llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
         await llm_client.initialize()
         orchestrator = build_personality_orchestrator(runtime, settings, llm_client=llm_client)
         await orchestrator.initialize()

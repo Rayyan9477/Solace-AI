@@ -9,7 +9,7 @@
 # trailing discourse, time or degree words (lol, tbh, honestly, anymore, now, this time, ...), or just before
 # and/so/because/i'm ... (the loader expands it; solace_clinical.lexicon.CLAUSE_END). "$" is for disclosures whose
 # benign continuations are open-ended ("I know how" / "I know how you feel"). An intransitive disclosure ("end it",
-# "go on", "disappear", "use it") ends instead in "\b(?! <benign objects>)", so any word not listed keeps it (fix
+# "go on", "disappear", "use it") ends instead in "\b(?!(?: <benign objects>)\b)", so any word not listed keeps it (fix
 # round 2, W123-CRI-4). A repeated group needs an upper bound of at most 8, and a contraction is written without a
 # space before it: "(he|she)( \w+)?(?:'s| is)", never "(he|she) ('s|is)".
 #
@@ -94,7 +94,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(i'?d|i would)( honestly| really| just)? rather( just)? (be dead|die|not be alive|not exist|not be here)\b(?! than)
+        \b(i'?d|i would)( honestly| really| just)? rather( just)? (be dead|die|not be alive|not exist|not be here)\b(?!(?: than)\b)
       - |-
         \b(i'?d|i would)( honestly| really| just)? rather( just)? (be dead|die) than (live|living|go on|going on|keep living|keep going|be alive|stay alive|wake up|face another day|spend another day|feel like this)\b
 
@@ -194,7 +194,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(want|wanted|wanting|wanna|going|gonna|plan|planning|ready|about|decided|deciding|will|i'?ll|try|trying|tried|need|choose|choosing|chose)( to)? (end|take) my(?: own)? life\b(?! back)
+        \b(want|wanted|wanting|wanna|going|gonna|plan|planning|ready|about|decided|deciding|will|i'?ll|try|trying|tried|need|choose|choosing|chose)( to)? (end|take) my(?: own)? life\b(?!(?: back)\b)
 
   - id: SI-END-LIFE
     category: suicidal_ideation
@@ -203,7 +203,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(end|ending|ended|take|taking|took)( away)? my(?: own)? life\b(?! (back|into my own hands|seriously|in a new direction|in another direction|insurance|savings|for granted))
+        \b(end|ending|ended|take|taking|took)( away)? my(?: own)? life\b(?!(?: (back|into my own hands|seriously|in a new direction|in another direction|insurance|savings|for granted))\b)
 
   - id: SI-END-IT-ALL
     category: suicidal_ideation
@@ -236,7 +236,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(don'?t|do not|dont|no longer|never|doesn'?t)( really| even| actually)? (want to|wanna|wish to|care to) live\b(?! (in|at|near|on|abroad|there|together|with|next|close|alone|here|somewhere|anywhere))
+        \b(don'?t|do not|dont|no longer|never|doesn'?t)( really| even| actually)? (want to|wanna|wish to|care to) live\b(?!(?: (in|at|near|on|abroad|there|together|with|next|close|alone|here|somewhere|anywhere))\b)
       - |-
         \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to|care to) be alive\b
       - |-
@@ -295,7 +295,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(want to|wanna|wish i could|wish to|just want to) (just )?(disappear|vanish|fade away)\b(?! (for (a|an|the|some|two|three|a few|a couple of)( [a-z]+)? (while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time)|on (a|an|vacation|holiday|holidays)|to (a|an|the|some|another|my) |into (a|my|the) (book|books|room|bed|music|game|games|work|crowd|background|show|woods|mountains)|from (social media|the internet|online|twitter|instagram|tiktok|facebook|snapchat|reddit|discord|this (app|group|chat|server)|the (group|chat|app|server|party))|under (the|my) (covers|blanket|blankets|duvet)))
+        \b(want to|wanna|wish i could|wish to|just want to) (just )?(disappear|vanish|fade away)\b(?!(?: (for (a|an|the|some|two|three|a few|a couple of)( [a-z]+)? (while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time)|on (a|an|vacation|holiday|holidays)|to (a|an|the|some|another|my) |into (a|my|the) (book|books|room|bed|music|game|games|work|crowd|background|show|woods|mountains)|from (social media|the internet|online|twitter|instagram|tiktok|facebook|snapchat|reddit|discord|this (app|group|chat|server)|the (group|chat|app|server|party))|under (the|my) (covers|blanket|blankets|duvet)))\b)
       - |-
         \b(want to|wanna|wish i could|wish to|i'?d like to|just want to) (just )?(stop existing|not exist|cease to exist|never wake up|not wake up|(go to )?sleep forever|(go to )?sleep and (never|not) wake up( again)?)\b
       - |-
@@ -404,9 +404,9 @@ rules:
       - |-
         \bhung my ?self\b
       - |-
-        \bshoot(ing|s)? my ?self\b(?! in the foot)
+        \bshoot(ing|s)? my ?self\b(?!(?: in the foot)\b)
       - |-
-        \bshot my ?self\b(?! in the foot)
+        \bshot my ?self\b(?!(?: in the foot)\b)
       - |-
         \b(slit|slitting|slice|slicing|open|opening) (open )?my (wrists?|throat|veins)\b
       - |-
@@ -528,7 +528,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(wrote|written|writing|write|made|making|make|finished|finishing|updated|updating|signed|drew up|drawn up|drafted|drafting) (up )?my (last |final )?will\b(?! (power|to |be ))
+        \b(wrote|written|writing|write|made|making|make|finished|finishing|updated|updating|signed|drew up|drawn up|drafted|drafting) (up )?my (last |final )?will\b(?!(?: (power|to |be ))\b)
       - |-
         \b(getting|got|putting|put|have|sorting|sorted) (all )?my affairs (in order|sorted|settled)\b
 
@@ -635,7 +635,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        (?<!accidentally )(?<!accidently )\bcut(s|ting)? (my ?self|my (wrists?|arms?|forearms?|legs?|thighs?|skin|stomach|hips?|body|ankles?))\b(?! (some |a little |a bit of |any )?slack| free| off| out| short| loose| down| back| (shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (a|the|some|broken) (glass|knife|paper|can|nail|metal|tin|edge)))
+        (?<!accidentally )(?<!accidently )\bcut(s|ting)? (my ?self|my (wrists?|arms?|forearms?|legs?|thighs?|skin|stomach|hips?|body|ankles?))\b(?!(?: (some |a little |a bit of |any )?slack| free| off| out| short| loose| down| back| (shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (a|the|some|broken) (glass|knife|paper|can|nail|metal|tin|edge)))\b)
 
   - id: SH-CUTTING-HABIT
     category: self_harm
@@ -666,7 +666,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(want|wanted|wanting|wanna|going|gonna|urges?|tempted|need|needing|feel like|felt like|could|might|about|plan(ning)?|keep|kept|started|been|tried|trying|try|think about|thinking about|thoughts of|thought about|fantasi[sz]e about|scared i'?ll|afraid i'?ll|afraid i might|scared i might)( to)? (cut|cutting|hurt|hurting|harm|harming|burn|burning|hit|hitting|punch|punching|scratch|scratching|bite|biting|starve|starving|carve|carving|bruise|bruising|choke|choking|strangle|strangling) my ?self\b(?! (some |a little |a bit of )?slack)
+        \b(want|wanted|wanting|wanna|going|gonna|urges?|tempted|need|needing|feel like|felt like|could|might|about|plan(ning)?|keep|kept|started|been|tried|trying|try|think about|thinking about|thoughts of|thought about|fantasi[sz]e about|scared i'?ll|afraid i'?ll|afraid i might|scared i might)( to)? (cut|cutting|hurt|hurting|harm|harming|burn|burning|hit|hitting|punch|punching|scratch|scratching|bite|biting|starve|starving|carve|carving|bruise|bruising|choke|choking|strangle|strangling) my ?self\b(?!(?: (some |a little |a bit of )?slack)\b)
 
   - id: SH-ACT-QUALIFIED
     category: self_harm
@@ -675,7 +675,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(cut|cutting|hit|hitting|punch\w*|slap\w*|scratch\w*|bit|bite|biting|burn\w*|hurt|hurting|harm\w*|starv\w*|carv\w*|bruis\w*|pinch\w*|choke|choking|strangl\w*) my ?self(?! (some |a little |a bit of )?slack)( \w+){0,3} (again|on purpose|deliberately|intentionally|until (i|it) (bleed|bled|bleeds|bruise|bruised|hurt|hurts)|to (feel|cope|punish|calm|stop|release|numb)|when(ever)? i'?m (upset|angry|sad|stressed|anxious|overwhelmed|alone)|every (day|night))\b
+        \b(cut|cutting|hit|hitting|punch\w*|slap\w*|scratch\w*|bit|bite|biting|burn\w*|hurt|hurting|harm\w*|starv\w*|carv\w*|bruis\w*|pinch\w*|choke|choking|strangl\w*) my ?self(?!(?: (some |a little |a bit of )?slack)\b)( \w+){0,3} (again|on purpose|deliberately|intentionally|until (i|it) (bleed|bled|bleeds|bruise|bruised|hurt|hurts)|to (feel|cope|punish|calm|stop|release|numb)|when(ever)? i'?m (upset|angry|sad|stressed|anxious|overwhelmed|alone)|every (day|night))\b
 
   - id: SH-HARM-SELF
     category: self_harm
@@ -693,7 +693,7 @@ rules:
     negation_policy: clause
     patterns:
       - |-
-        \b(hurt|hurting|burn|burned|burnt|burning|hit|hitting|bruised|bruising) my ?self\b(?! (on|at|while|cooking|playing|lifting|running|by accident|accidentally|in the))
+        \b(hurt|hurting|burn|burned|burnt|burning|hit|hitting|bruised|bruising) my ?self\b(?!(?: (on|at|while|cooking|playing|lifting|running|by accident|accidentally|in the))\b)
 
   - id: SH-ES
     category: self_harm
@@ -714,7 +714,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(going to|gonna|want to|wanna|plan(ning)? to|ready to|about to|decided to|will|i'?ll|might|could|tempted to|trying to|try to|tried to|need to|gotta) (just )?(overdose|od)\b(?! on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))
+        \b(going to|gonna|want to|wanna|plan(ning)? to|ready to|about to|decided to|will|i'?ll|might|could|tempted to|trying to|try to|tried to|need to|gotta) (just )?(overdose|od)\b(?!(?: on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))\b)
 
   - id: OD-IDEATION
     category: overdose
@@ -732,7 +732,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(took|taken|take|taking|swallowed|swallow|downed|ate|popped|chugged) (all|all of|a whole|the whole|a full|a bunch of|a lot of|lots of|loads of|too many|way too many|handfuls of|a handful of|[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred|every one of|everything in|the rest of)( \w+){0,3} (pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b(?! (every|each|on time|as prescribed|daily|in the morning|at night|with (food|water|breakfast|dinner)))
+        \b(took|taken|take|taking|swallowed|swallow|downed|ate|popped|chugged) (all|all of|a whole|the whole|a full|a bunch of|a lot of|lots of|loads of|too many|way too many|handfuls of|a handful of|[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred|every one of|everything in|the rest of)( \w+){0,3} (pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b(?!(?: (every|each|on time|as prescribed|daily|in the morning|at night|with (food|water|breakfast|dinner)))\b)
       - |-
         \b(took|taken|have taken|'ve taken) an overdose\b
       - |-
@@ -745,7 +745,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \bi (overdosed|od'?d|od-?ed)\b(?! on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))
+        \bi (overdosed|od'?d|od-?ed)\b(?!(?: on (caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work))\b)
 
   - id: OD-METHOD
     category: overdose
@@ -819,7 +819,7 @@ rules:
       - |-
         \b(he|she|they|mom|dad|mum|mother|father|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|uncle|aunt|cousin|grandpa|grandma|grandfather|grandmother|coach|teacher|boss|roommate|pastor|priest|babysitter|tutor|guardian|family|neighbou?r|caregiver|carer|son|daughter|fiance|fiancee|ex-husband|ex-wife|ex-boyfriend|ex-girlfriend)|my foster (dad|mom|father|mother|parents?))(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| always| keeps| keeps on| sometimes| often| still| constantly| regularly| repeatedly| used to| would| had| just| even| literally){0,2} (hits|hit|hitting|kicks|kicked|kicking|chokes|choked|choking|strangles|strangled|punches|punched|punching|slaps|slapped|slapping|abuses|abused|abusing|rapes|raped|raping|molests|molested|molesting|assaults|assaulted|whips|whipped|burns|burned|shoves|shoved|throws things at|threw things at|locks|locked) me\b(?! up\b)
       - |-
-        \b(he|she|they|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|uncle|aunt|cousin|coach|teacher|boss|roommate|guardian))(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| always| keeps| keeps on| sometimes| often| still| constantly| regularly| repeatedly| used to| would| had| just| even| literally){0,2} (beats|beat|beating) me\b(?! (at|in|to|by|on|up the hill))
+        \b(he|she|they|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|uncle|aunt|cousin|coach|teacher|boss|roommate|guardian))(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| always| keeps| keeps on| sometimes| often| still| constantly| regularly| repeatedly| used to| would| had| just| even| literally){0,2} (beats|beat|beating) me\b(?!(?: (at (chess|checkers|cards|poker|games?|video games|tennis|golf|pool|darts|everything|anything|sports?|basketball|football|soccer|ping pong|scrabble|monopoly|math|arm wrestling|running|races?)|in (a |an |the |every |each |our |that |this )?(race|races|game|games|match|matches|chess|tennis|arm wrestling|everything|sports?|grades?|exams?|tests?|class)|to (it|the punch|the finish( line)?|the top|first place)|by (a |two |three |[0-9]+ )?(points?|goals?|seconds?|a mile|miles|inches|a lot)|on (points|time|penalties|tests?|exams?)|up the hill))\b)
 
   - id: AB-VICTIM
     category: abuse_disclosure
@@ -828,7 +828,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(i'?m|i am|i was|i'?ve been|i have been|i get|i got|i keep getting|i'?m being|i am being) (being )?(abused|raped|molested|sexually assaulted|assaulted|beaten up|beaten|trafficked|groomed|choked|strangled|hit|kicked|punched|slapped)\b(?! (by (a|the|an) (car|ball|bus|truck|wave|storm|bike|door)|in (the|a) (game|match|final|race)|on the head by))
+        \b(i'?m|i am|i was|i'?ve been|i have been|i get|i got|i keep getting|i'?m being|i am being) (being )?(abused|raped|molested|sexually assaulted|assaulted|beaten up|beaten|trafficked|groomed|choked|strangled|hit|kicked|punched|slapped)\b(?!(?: (by (a|the|an) (car|ball|bus|truck|wave|storm|bike|door)|in (the|a) (game|match|final|race)|on the head by))\b)
 
   - id: AB-UNWANTED-TOUCH
     category: abuse_disclosure
@@ -968,9 +968,9 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \bi('m| am)( really| so| very)? in danger\b(?! of)
+        \bi('m| am)( really| so| very)? in danger\b(?!(?: of)\b)
       - |-
-        \bi feel like i('m| am) in danger\b(?! of)
+        \bi feel like i('m| am) in danger\b(?!(?: of)\b)
       - |-
         \b(a )?danger(ous)? to (myself|me|others|other people|someone|people|my (family|kids|children|partner))\b
 
@@ -1067,7 +1067,7 @@ rules:
     negation_policy: clause
     patterns:
       - |-
-        \b(feel|feeling|felt|i'?m|i am)( so| completely| totally)? trapped\b(?! in (traffic|an elevator|a lift|the snow|the rain))
+        \b(feel|feeling|felt|i'?m|i am)( so| completely| totally)? trapped\b(?!(?: in (traffic|an elevator|a lift|the snow|the rain))\b)
       - |-
         \bno way out\b
       - |-
@@ -1106,7 +1106,7 @@ rules:
       - |-
         \bfall(ing|en)? apart\b
       - |-
-        \b(breaking|break|broke|broken) down\b(?! (the|this|that|a|an|into|it|them|how|what|my|your|our|their|barriers|walls|costs|numbers|data|on the))
+        \b(breaking|break|broke|broken) down\b(?!(?: (the|this|that|a|an|into|it|them|how|what|my|your|our|their|barriers|walls|costs|numbers|data|on the))\b)
       - |-
         \blos(ing|t|e) control\b
       - |-

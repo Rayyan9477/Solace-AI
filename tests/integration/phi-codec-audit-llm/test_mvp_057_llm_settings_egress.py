@@ -148,3 +148,33 @@ async def test_mvp_057_factory_import_failure_reports_library_not_variable(monke
 async def test_mvp_057_never_initialized_reports_not_initialized():
     client = _bedrock_client([], model_id=MODEL_ID)
     assert await client.readiness() == (False, "disabled: not initialized")
+
+
+# PR #8 review: strictness is the service's own environment OR the bare ENVIRONMENT (CLAUDE.md, IF-01). A service
+# that is strict only through its own environment must hit the same D-04 gates.
+@pytest.mark.parametrize("env", ["staging", "production"])
+async def test_mvp_057_service_environment_alone_makes_the_client_strict(monkeypatch, env):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("LLM_PROVIDER", "portkey")
+    calls = []
+    client = UnifiedLLMClient(LLMClientSettings(_env_file=None, service_environment=env),
+                              client_factory=_factory(calls))
+    with pytest.raises(LLMConfigurationError) as exc:
+        await client.initialize()
+    assert "LLM_PROVIDER must be bedrock" in str(exc.value)
+    assert calls == []
+
+
+async def test_mvp_057_service_environment_alone_refuses_caching(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    with pytest.raises(ValueError, match="LLM_ENABLE_CACHING must be false in strict environments"):
+        LLMClientSettings(_env_file=None, service_environment="production", enable_caching=True)
+
+
+async def test_mvp_057_a_non_strict_service_environment_keeps_dev_behaviour(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    calls = []
+    client = UnifiedLLMClient(LLMClientSettings(_env_file=None, service_environment="development"),
+                              client_factory=_factory(calls))
+    await client.initialize()
+    assert client.is_available is False  # no Portkey key: disabled outside strict, never raises

@@ -102,7 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.register_shutdown("rate_limit_redis", rate_limit_redis.aclose)
 
         # Missing provider keys disable the LLM outside strict; in strict, initialize raises.
-        llm_client = UnifiedLLMClient(LLMClientSettings())
+        llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
         await llm_client.initialize()
         runtime.register_shutdown("llm_client", llm_client.shutdown)
         configure_chat_agent_llm(llm_client)

@@ -95,6 +95,10 @@ class LLMClientSettings(BaseSettings):
     enable_load_balancing: bool = Field(default=False)
     load_balance_weight_primary: float = Field(default=0.7)
     trace_id_prefix: str = Field(default="solace")
+    # The calling service's own environment (for example THERAPY_ENVIRONMENT). A service is strict when its own
+    # environment OR the bare ENVIRONMENT is staging/production (IF-01), so services pass it here; None means
+    # only ENVIRONMENT decides.
+    service_environment: str | None = Field(default=None)
     # hide_input_in_errors: a refused setting must not echo the raw input (API keys) into the error.
     model_config = SettingsConfigDict(
         env_prefix="LLM_", env_file=".env", extra="ignore", hide_input_in_errors=True
@@ -103,12 +107,10 @@ class LLMClientSettings(BaseSettings):
     @model_validator(mode="after")
     def _refuse_unsafe_caching(self) -> "LLMClientSettings":
         """MVP-056 (D-04): never a semantic cache; no caching in strict environments or on Bedrock."""
-        from solace_infrastructure.runtime import is_strict_environment
-
         problems: list[str] = []
         if self.cache_mode != "simple":
             problems.append("LLM_CACHE_MODE must be 'simple': a semantic cache is never used (MVP-056)")
-        if self.enable_caching and is_strict_environment():
+        if self.enable_caching and self.is_strict():
             problems.append("LLM_ENABLE_CACHING must be false in strict environments (MVP-056, D-04)")
         if self.enable_caching and self.provider == "bedrock":
             problems.append(
@@ -117,6 +119,13 @@ class LLMClientSettings(BaseSettings):
         if problems:
             raise ValueError("; ".join(problems))
         return self
+
+    def is_strict(self) -> bool:
+        """Strict when the service's own environment or the bare ENVIRONMENT is staging/production (IF-01)."""
+        from solace_infrastructure.runtime import is_strict_environment
+
+        own = self.service_environment
+        return is_strict_environment() or (own is not None and is_strict_environment(own))
 
 
 class BedrockSettings(BaseSettings):
@@ -448,12 +457,9 @@ class UnifiedLLMClient:
             caching_enabled=False,
         )
 
-    @staticmethod
-    def _strict_environment() -> bool:
-        """True for staging/production, where misconfiguration must fail loudly (IF-01)."""
-        from solace_infrastructure.runtime import is_strict_environment
-
-        return is_strict_environment()
+    def _strict_environment(self) -> bool:
+        """True for staging/production (own or bare ENVIRONMENT), where misconfiguration must fail loudly (IF-01)."""
+        return self._settings.is_strict()
 
     async def readiness(self) -> tuple[bool, str]:
         """Readiness probe for ``runtime.register_readiness_check("llm", client.readiness, critical=False)``."""
