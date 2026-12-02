@@ -20,13 +20,18 @@ Usage:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
+from typing import Any, NoReturn
+from uuid import UUID
 
 import structlog
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.dependencies.models import Dependant
+from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from starlette.routing import Mount
 
 from .auth import (
     AuthenticationResult,
@@ -39,6 +44,7 @@ from .auth import (
     TokenType,
 )
 from .authorization import ROLE_PERMISSIONS, Role
+from .service_auth import OBO_TOKEN_TTL_SECONDS, ServicePermission, resolve_service_permissions
 
 logger = structlog.get_logger(__name__)
 
@@ -54,6 +60,10 @@ class AuthenticatedUser(BaseModel):
     roles: list[str] = Field(default_factory=list, description="User roles")
     permissions: list[str] = Field(default_factory=list, description="User permissions")
     session_id: str | None = Field(default=None, description="Session ID if present")
+    amr: list[str] = Field(default_factory=list, description="Authentication methods")
+    mfa: bool = Field(default=False, description="MFA completed")
+    cns: dict | None = Field(default=None, description="Consent claim")
+    via_service: str | None = Field(default=None, description="Calling service on behalf of the user")
     metadata: dict = Field(default_factory=dict, description="Additional token metadata")
 
     @classmethod
@@ -65,6 +75,9 @@ class AuthenticatedUser(BaseModel):
             roles=payload.roles,
             permissions=payload.permissions,
             session_id=payload.session_id,
+            amr=payload.amr,
+            mfa=payload.mfa,
+            cns=payload.cns,
             metadata=payload.metadata,
         )
 
@@ -107,6 +120,7 @@ class AuthenticatedService(BaseModel):
 
     service_name: str = Field(..., description="Name of the authenticated service")
     permissions: list[str] = Field(default_factory=list, description="Service permissions")
+    on_behalf_of: str | None = Field(default=None, description="User the service acts for (obo token)")
 
     @classmethod
     def from_payload(cls, payload: TokenPayload) -> AuthenticatedService:
@@ -227,6 +241,91 @@ def _handle_auth_failure(result: AuthenticationResult) -> None:
     )
 
 
+_SERVICE_SUBJECT_PREFIX = "service:"
+
+
+def _reject(error_code: str = "INVALID_TOKEN", message: str = "Invalid token") -> NoReturn:
+    """Raise the standard 401 through ``_handle_auth_failure`` with a fixed message, so a
+    rejection body never carries exception text or a claim value."""
+    _handle_auth_failure(AuthenticationResult.fail(error_code, message))
+    raise RuntimeError("_handle_auth_failure did not raise")  # pragma: no cover - fail closed
+
+
+def _verified_service_name(payload: TokenPayload) -> str:
+    """The calling service named by ``sub`` (``service:<name>``), else 401.
+
+    ``metadata.service_name`` must equal the name in ``sub``; a missing claim counts as a
+    disagreement (same rule as ``ServiceTokenManager.validate_service_token``).
+    """
+    if not payload.sub.startswith(_SERVICE_SUBJECT_PREFIX):
+        _reject()
+    service_name = payload.sub[len(_SERVICE_SUBJECT_PREFIX):]
+    if not service_name or payload.metadata.get("service_name") != service_name:
+        logger.warning("service_token_rejected", reason="service_identity_claims_disagree")
+        _reject()
+    return service_name
+
+
+def _granted_service_permissions(service_name: str) -> list[str]:
+    """The permissions the matrix grants ``service_name`` (IF-04), never the token's claim.
+    An unknown service identity is 401."""
+    try:
+        return resolve_service_permissions(service_name)
+    except ValueError:
+        logger.warning("service_token_rejected", reason="unknown_service_identity")
+        _reject()
+
+
+def _verified_obo_subject(
+    payload: TokenPayload, service_name: str, granted: list[str], jwt_manager: JWTManager
+) -> str:
+    """The canonical user UUID an on-behalf-of token acts for, else 401 (IF-04, D-03).
+
+    Accepted only when the calling service is granted ``service:act_for_user`` (resolved
+    receiver-side), ``metadata.obo_sub`` parses as a UUID, and the token's lifetime
+    ``exp - iat`` is at most ``OBO_TOKEN_TTL_SECONDS`` plus the configured clock skew.
+    """
+    if ServicePermission.ACT_FOR_USER.value not in granted:
+        logger.warning("obo_token_rejected", service_name=service_name, reason="no_act_for_user_grant")
+        _reject()
+    raw_subject = payload.metadata.get("obo_sub")
+    try:
+        if not isinstance(raw_subject, str):
+            raise ValueError("obo_sub is not a string")
+        subject = str(UUID(raw_subject))
+    except ValueError:
+        # The rejected value is not logged or echoed: it may be an email or other PII.
+        logger.warning("obo_token_rejected", service_name=service_name, reason="obo_sub_not_a_uuid")
+        _reject()
+    # PyJWT already rejects an iat beyond the clock skew, and a token without iat decodes
+    # with iat=now, so this bound also caps how long the token stays usable from now.
+    max_lifetime = OBO_TOKEN_TTL_SECONDS + jwt_manager._settings.clock_skew_seconds
+    if payload.exp - payload.iat > max_lifetime:
+        logger.warning("obo_token_rejected", service_name=service_name, reason="lifetime_exceeds_obo_ttl")
+        _reject()
+    return subject
+
+
+def _obo_user(payload: TokenPayload, jwt_manager: JWTManager) -> AuthenticatedUser:
+    """The user principal for an obo SERVICE token: the user in ``metadata.obo_sub`` with
+    ``roles=['user']`` and no direct permissions (D-03). A SERVICE token without an obo
+    subject, or one that fails any obo check, is 401."""
+    service_name = _verified_service_name(payload)
+    if "obo_sub" not in payload.metadata:
+        logger.warning("service_token_rejected", service_name=service_name, reason="no_obo_subject_for_user_route")
+        _reject("INVALID_TOKEN_TYPE", "Invalid token type")
+    granted = _granted_service_permissions(service_name)
+    subject = _verified_obo_subject(payload, service_name, granted, jwt_manager)
+    return AuthenticatedUser(
+        user_id=subject,
+        token_type=TokenType.SERVICE,
+        roles=["user"],
+        permissions=[],
+        metadata={"via_service": service_name},
+        via_service=service_name,
+    )
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
@@ -234,8 +333,11 @@ async def get_current_user(
     """
     FastAPI dependency to get the current authenticated user.
 
-    Extracts JWT from Authorization header, validates it, and returns
-    the authenticated user information.
+    Accepts a user ACCESS token, or an on-behalf-of SERVICE token (IF-04, D-03) from a
+    service granted ``service:act_for_user``: the principal is then the user named by
+    ``metadata.obo_sub`` with ``roles=['user']``, no direct permissions and
+    ``via_service`` set to the calling service. Every other token type, and every failed
+    check, is 401. The RLS user is set to the resolved ``user_id``.
 
     Raises:
         HTTPException: 401 if token is missing, invalid, or expired
@@ -250,16 +352,26 @@ async def get_current_user(
 
     # REV-06: use the async validation path so revocation is checked against the
     # (async) Redis blacklist. The sync path's best-effort check silently returns
-    # False for Redis-backed blacklists, letting revoked tokens through.
-    result = await jwt_manager.validate_access_token_async(token)
+    # False for Redis-backed blacklists, letting revoked tokens through. Decoded once
+    # with no expected type so an obo SERVICE token can be told from a user ACCESS token.
+    result = await jwt_manager.decode_token_async(token)
     if not result.success or not result.payload:
         _handle_auth_failure(result)
+    payload = result.payload
+
+    if payload.type == TokenType.ACCESS:
+        user = AuthenticatedUser.from_payload(payload)
+    elif payload.type == TokenType.SERVICE:
+        user = _obo_user(payload, jwt_manager)
+    else:
+        _reject("INVALID_TOKEN_TYPE", "Invalid token type")
 
     # Log successful authentication (without sensitive data)
     logger.debug(
         "user_authenticated",
-        user_id=result.user_id,
-        token_type=result.payload.type.value,
+        user_id=user.user_id,
+        token_type=payload.type.value,
+        via_service=user.via_service,
         path=request.url.path,
     )
 
@@ -267,9 +379,9 @@ async def get_current_user(
     # sets the app.current_user_id GUC for row-level-security enforcement.
     from solace_common.request_context import set_current_user_id
 
-    set_current_user_id(result.user_id)
+    set_current_user_id(user.user_id)
 
-    return AuthenticatedUser.from_payload(result.payload)
+    return user
 
 
 async def get_current_user_optional(
@@ -302,7 +414,12 @@ async def get_current_service(
     """
     FastAPI dependency for service-to-service authentication.
 
-    Validates that the token is a service token and returns service information.
+    Validates that the token is a service token and returns service information. The
+    service name comes from ``sub`` (``metadata.service_name`` must agree) and its
+    permissions are resolved receiver-side from the matrix (IF-04); the token's
+    ``permissions`` claim is ignored and an unknown service identity is 401. For an obo
+    token, ``on_behalf_of`` is the user it acts for and the RLS user is set to it; an
+    obo claim that fails any obo check is 401.
 
     Raises:
         HTTPException: 401 if not a valid service token
@@ -322,14 +439,26 @@ async def get_current_service(
     result = await jwt_manager.decode_token_async(token, expected_type=TokenType.SERVICE)
     if not result.success or not result.payload:
         _handle_auth_failure(result)
+    payload = result.payload
+
+    service_name = _verified_service_name(payload)
+    permissions = _granted_service_permissions(service_name)
+    on_behalf_of: str | None = None
+    if "obo_sub" in payload.metadata:
+        on_behalf_of = _verified_obo_subject(payload, service_name, permissions, jwt_manager)
+        # C.2 RLS: an obo call acts for one user, so the DB layer sets that user's GUC.
+        from solace_common.request_context import set_current_user_id
+
+        set_current_user_id(on_behalf_of)
 
     logger.debug(
         "service_authenticated",
-        service=result.payload.metadata.get("service_name"),
+        service=service_name,
+        on_behalf_of_user=on_behalf_of is not None,
         path=request.url.path,
     )
 
-    return AuthenticatedService.from_payload(result.payload)
+    return AuthenticatedService(service_name=service_name, permissions=permissions, on_behalf_of=on_behalf_of)
 
 
 def require_roles(*roles: str) -> Callable:
@@ -409,11 +538,19 @@ def require_service_permission(*permissions: str) -> Callable:
     """
     Create a dependency that requires a service token with specific permissions.
 
+    The service comes from ``Depends(get_current_service)``, so its permissions are the
+    receiver-side grants (IF-04) and a test override of ``get_current_service`` flows
+    through. The returned dependency carries ``__solace_service_permissions__`` so
+    ``find_unguarded_service_routes`` can tell a guarded route from an unguarded one.
+
     Args:
-        *permissions: Permission names that the service must have
+        *permissions: Permission names that the service must have (at least one)
 
     Returns:
         FastAPI dependency function
+
+    Raises:
+        ValueError: no permission was named; a guard that checks nothing is refused.
 
     Example:
         @router.post("/internal/process")
@@ -422,18 +559,19 @@ def require_service_permission(*permissions: str) -> Callable:
         ):
             ...
     """
+    if not permissions:
+        raise ValueError("require_service_permission needs at least one permission")
+
     async def _check_service_permissions(
-        request: Request,
-        credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+        service: AuthenticatedService = Depends(get_current_service),
     ) -> AuthenticatedService:
-        service = await get_current_service(request, credentials)
-        missing = set(permissions) - set(service.permissions)
+        missing = sorted(set(permissions) - set(service.permissions))
         if missing:
             logger.warning(
                 "service_authorization_failed",
                 service_name=service.service_name,
                 required_permissions=permissions,
-                missing_permissions=list(missing),
+                missing_permissions=missing,
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -441,7 +579,44 @@ def require_service_permission(*permissions: str) -> Callable:
             )
         return service
 
+    _check_service_permissions.__solace_service_permissions__ = permissions  # type: ignore[attr-defined]
     return _check_service_permissions
+
+
+def _iter_dependency_calls(dependant: Dependant) -> Iterator[Any]:
+    """Every dependency callable in ``dependant``'s tree, depth first."""
+    for sub_dependant in dependant.dependencies:
+        yield sub_dependant.call
+        yield from _iter_dependency_calls(sub_dependant)
+
+
+def _unguarded_service_routes(routes: list[Any], prefix: str = "") -> Iterator[str]:
+    for route in routes:
+        if isinstance(route, Mount):
+            yield from _unguarded_service_routes(list(route.routes), prefix + route.path)
+            continue
+        if isinstance(route, APIRoute):
+            label = ",".join(sorted(route.methods or ()))
+        elif isinstance(route, APIWebSocketRoute):
+            label = "WEBSOCKET"
+        else:
+            continue
+        calls = list(_iter_dependency_calls(route.dependant))
+        uses_service_auth = any(call is get_current_service for call in calls)
+        guarded = any(hasattr(call, "__solace_service_permissions__") for call in calls)
+        if uses_service_auth and not guarded:
+            yield f"{label} {prefix}{route.path}"
+
+
+def find_unguarded_service_routes(app: FastAPI) -> list[str]:
+    """Routes that authenticate a service but check no service permission (IF-04).
+
+    Returns sorted ``"<METHODS> <path>"`` strings (methods comma-joined; ``WEBSOCKET`` for
+    a WebSocket route) for every HTTP or WebSocket route whose dependency tree contains
+    ``get_current_service`` but no dependency made by ``require_service_permission``.
+    Routes in mounted sub-applications are included with the mount prefix.
+    """
+    return sorted(_unguarded_service_routes(list(app.routes)))
 
 
 # Convenience aliases

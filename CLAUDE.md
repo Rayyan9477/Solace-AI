@@ -34,10 +34,9 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 
 - Real-infrastructure tests (Postgres, Kafka or Redis in Docker) run with `SOLACE_REQUIRE_REALINFRA=1`.
 - Remove images by tag (`docker rmi <tag>`, never `-f <id>`), and leave no containers or volumes behind.
-- Known baseline red (per-suite regression of 2026-11-07, plus lane A of 2026-11-24). Any other red is a regression: fix it, or log a Ruling before you list it here.
+- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`). Any other red is a regression: fix it, or log a Ruling before you list it here.
   - `tests/solace_infrastructure/kafka/test_topics.py`: 12 cases.
   - 4 cases in `tests/migrations` (TLS against a real Postgres): red only when Docker is off, so start Docker before you read them as a failure.
-  - 2 cases in `tests/build/test_mvp_359`: new advisories GHSA-vvf4-9x63-8xvv (dnspython 2.9.0) and GHSA-mf5v-w3w3-f6cg (opentelemetry-api 1.45.1) in the locks. The WS-01 lock owner bumps the pins or accepts the advisories (D-16).
 
 ## The MVP remediation program (current work)
 
@@ -52,9 +51,9 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
   - `snapshots/snapshots.log`: checkpoint tree ids.
   - `plan/` holds the schedule DAG.
-- **State (2026-11-24):** the W0 barrier passed on branch `w0-barrier` (tree `fe7022d`). W0 is 55/55 done. W1 has not started.
+- **State (2026-12-01):** W0 is 55/55 done (barrier tree `fe7022d`). W1 phase A closed on branch `w1-crisis-path` (draft PR), run without Docker: 12 of 13 dispatched tasks done; WS-12.3 (lexicon v1) is blocked with 5 open findings; 19 real-infra tasks skipped.
   - Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9; the 12 kafka `test_topics` cases stay red.
-  - Next: W1 round 1 from `docs/mvp/exec-state/plan/W1-round-1.md` (WS-06.3, WS-12.2, WS-12.4, WS-07.3, WS-03.6, WS-09.3). Read `plan/W1-preflight-scan.md` rulings R-1 to R-13 first.
+  - Next: a WS-12.3 fix round, then the skipped real-infra tasks once Docker is allowed (see `reports/W1-phase-A-report.md`). Read `plan/W1-preflight-scan.md` rulings R-1 to R-13 first.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.- **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):
   - `mvp_exec.py` with the subcommands `checkpoint`, `review-package`, `extract-brief` and `ledger`;

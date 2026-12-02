@@ -122,7 +122,7 @@ async def build_therapy_components(
             "redis", "therapy session store requires REDIS_URL in strict environments"
         )
 
-    llm_client = UnifiedLLMClient(LLMClientSettings())
+    llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
     await llm_client.initialize()
     runtime.register_shutdown("therapy_llm_client", llm_client.shutdown)
     event_bus = EventBus()

@@ -48,3 +48,62 @@ class OutboxOwnershipError(ValueError):
 
 def _rebuild_outbox_ownership_error(store_service: str, record_service: str) -> OutboxOwnershipError:
     return OutboxOwnershipError(store_service=store_service, record_service=record_service)
+
+
+class EventPlaneError(Exception):
+    """Base of the IF-05 event plane errors."""
+
+
+class RetryableEventError(EventPlaneError):
+    """A handler failure worth retrying: the consumer retries the message in place with backoff (IF-05)."""
+
+
+class NonRetryableEventError(EventPlaneError):
+    """A handler failure no retry can fix: the consumer dead-letters the message at once, ``is_retriable=False``."""
+
+
+class EventPublishError(EventPlaneError):
+    """An event could not be written to the outbox, so it was not published (IF-05 ``publish``)."""
+
+
+class EventPlaneConfigError(EventPlaneError, RuntimeError):
+    """The event plane was configured unsafely (for example an in-memory store in a strict environment)."""
+
+
+class EventPlaneNotStartedError(EventPlaneError, RuntimeError):
+    """The event plane was used before it was started."""
+
+
+class MalformedEventError(NonRetryableEventError):
+    """A consumed message is not an event: undecodable bytes, a non-object value or no string ``event_type``."""
+
+
+_SAFE_MESSAGE_MAX_CHARS = 200
+
+
+def _text_safe(text: str) -> str:
+    """``text`` as a Postgres TEXT column can hold it: NUL and lone surrogates become backslash escapes."""
+    return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def safe_error_message(exc: BaseException) -> str:
+    """An error message safe to store and log: no input values, bounded length, storable as Postgres TEXT.
+
+    A pydantic ``ValidationError`` renders the rejected input values (``input_value=...``), which can be PHI, so it
+    is reduced to ``"ValidationError: <n> error(s) at <loc>[, <loc>]"``: the error count and the field locations
+    only. Any other exception gives ``"<type name>: <first 200 characters of str(exc)>"`` (``<unprintable>`` when
+    ``str(exc)`` raises). A location can carry a key taken from the payload, so NUL and lone surrogates are escaped
+    (``\\x00``, ``\\ud800``): a DLQ row whose message TEXT cannot hold would never be written (W063-CRI-3).
+    """
+    from pydantic import ValidationError
+
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        locations = list(dict.fromkeys(".".join(str(part) for part in err.get("loc", ())) or "<root>"
+                                       for err in errors))
+        return _text_safe(f"ValidationError: {len(errors)} error(s) at {', '.join(locations)}")
+    try:
+        text = str(exc)
+    except Exception:  # a message that cannot be rendered must not stop the dead letter
+        text = "<unprintable>"
+    return _text_safe(f"{type(exc).__name__}: {text[:_SAFE_MESSAGE_MAX_CHARS]}")

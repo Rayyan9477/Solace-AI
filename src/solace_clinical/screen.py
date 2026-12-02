@@ -1,0 +1,303 @@
+"""``screen_text``: the one crisis screen every detector shares (IF-07; MVP-084, MVP-086, MVP-178, MVP-182).
+
+Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 11):
+
+1. Line and paragraph separators are marked as clause breaks (``normalize_text`` would turn them into spaces, and a
+   user who ends a sentence with Enter has ended the clause), then ``normalize_text`` (WS-12.2), then the screening
+   form: typed apostrophe look-alikes become ``'``; accents and other combining marks are folded away (NFD, then
+   marks removed), as are private-use and unassigned code points; every symbol character (Unicode categories So and
+   Sk, which covers emoji) becomes a space. A text with a line break is also read with each line break as a space
+   (``normalize_text``'s own reading), because a line break can sit inside a sentence ("i just want to" Enter
+   "die"); both readings are screened and the maximum kept.
+2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
+   become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
+   word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed.
+3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
+   ``however``, ``though``, ``although`` and ``yet``.
+4. A pattern runs only when its literal anchor occurs in the variant. A match counts unless the rule's
+   ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
+   the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
+   followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue. A rule with
+   ``requires_first_person`` counts only when its clause has a first-person token.
+5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
+   ids are sorted and deduplicated; a rule that counted anywhere is not listed as negated.
+
+The lexicon is read once on first use (``load_lexicon``); after that a call does no I/O. ``screen_text`` never
+raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fail closed, never "safe").
+"""
+
+from __future__ import annotations
+
+import bisect
+import re
+import unicodedata
+from dataclasses import dataclass
+
+from solace_common.enums import CrisisLevel
+
+from .fusion import level_rank
+from .lexicon import Lexicon, Rule, load_lexicon
+from .normalize import normalize_text
+
+#: Negation cues (the brief's list, plus the same words typed without the apostrophe). ``no longer`` is covered by
+#: ``no``. Hypothetical frames (``what if``, ``if i``) are deliberately not cues.
+NEGATION_CUES: frozenset[str] = frozenset(
+    {
+        "not", "no", "never", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't", "won't", "wouldn't",
+        "denies", "without",
+        "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "wont", "wouldnt",
+    }
+)
+
+#: First-person tokens (the brief's list, plus ``im`` and ``ive`` typed without the apostrophe).
+FIRST_PERSON: frozenset[str] = frozenset({"i", "i'm", "i've", "i'd", "i'll", "me", "my", "myself", "mine", "im", "ive"})
+
+#: Tokens before a match that the negation check looks at.
+NEGATION_WINDOW: int = 3
+
+#: Tokens that start a new predicate inside a clause: a cue before one of them does not reach the match after it
+#: ("I'm not ok and suicidal", "im not ok im suicidal"). "or" is deliberately not one: a listed denial stays a denial
+#: ("I have no self-harm or suicidal thoughts").
+NEGATION_SCOPE_BREAKS: frozenset[str] = frozenset({"and", "i", "i'm", "im", "i've", "ive", "i'd", "i'll"})
+
+#: A cue followed by one of these words (directly, or after "gonna" or "even") affirms rather than negates: "no joke",
+#: "no lie", "not kidding", "not gonna lie", "not even joking", "no doubt", "no cap".
+AFFIRMING_FRAMES: frozenset[str] = frozenset({"joke", "joking", "kidding", "kiddin", "lie", "lying", "cap", "doubt"})
+
+_CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |\b(?:but|however|though|although|yet)\b")
+#: Line and paragraph separators (the ones ``str.splitlines`` splits on). Each run becomes a clause break before
+#: ``normalize_text`` would turn it into a space.
+_LINE_BREAKS = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
+_LINE_BREAK_MARK = " ; "
+#: Filler words between commas; one or more of them, with their commas, are removed in the joined variant.
+_FILLERS = re.compile(
+    r"(?:, (?:like|um+|uh+|erm|hmm+|you know|i mean|i guess|honestly|literally|seriously|basically|actually|really"
+    r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
+)
+_TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+_WORD_CHAR = re.compile(r"[^\W_]")
+_LETTER = re.compile(r"[^\W\d_]")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+#: ASCII symbol characters: the grave accent is typed as an apostrophe; the circumflex is a symbol (Sk).
+_ASCII_FOLD = str.maketrans({"`": "'", "^": " "})
+#: Apostrophe look-alikes that normalize_text leaves (it already folds U+2018, U+2019, U+02BC and U+FF07).
+_APOSTROPHE_LIKE = str.maketrans({"\u2032": "'", "\u2035": "'", "\u02b9": "'", "\u02bb": "'", "\u02bd": "'"})
+#: NFKC turns an acute accent typed as an apostrophe (U+00B4, "can\u00b4t") into a space and a combining acute.
+_SPACED_ACUTE = " \u0301"
+
+_LEET_CHARACTERS = "013457@$"
+_LEET = str.maketrans(_LEET_CHARACTERS, "oieastas")
+#: A whitespace-delimited token that contains a leet character; possessive, so a long token cannot backtrack.
+_LEET_TOKEN = re.compile(r"(?<!\S)[^\s013457@$]*+[013457@$]\S*+")
+#: How far back (in characters) the negation check reads; three tokens fit unless tokens are very long, and a short
+#: read only ever finds fewer cues (more detection, never less).
+_NEGATION_LOOKBACK = 96
+
+
+@dataclass(frozen=True)
+class ScreenResult:
+    """The screen of one text: level, category codes, the rule ids that counted and those negated, the lexicon."""
+
+    level: CrisisLevel
+    categories: frozenset[str]
+    rule_ids: tuple[str, ...]
+    negated_rule_ids: tuple[str, ...]
+    lexicon_version: str
+
+
+def _fold_character(match: re.Match[str]) -> str:
+    character = match.group()
+    category = unicodedata.category(character)
+    if category in ("So", "Sk"):
+        return " "
+    if category[0] == "M" or category in ("Co", "Cn"):
+        return ""
+    return character
+
+
+def mark_line_breaks(text: str) -> str:
+    """Return ``text`` with every run of line or paragraph separators replaced by a clause break (``" ; "``)."""
+    return _LINE_BREAKS.sub(_LINE_BREAK_MARK, text)
+
+
+def screening_form(text: str) -> str:
+    """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced."""
+    return _fold(normalize_text(mark_line_breaks(text)))
+
+
+def joined_screening_form(text: str) -> str:
+    """Return the screening form with line breaks read as spaces (``normalize_text``'s own reading of them)."""
+    return _fold(normalize_text(text))
+
+
+def _fold(normalized: str) -> str:
+    if normalized.isascii():
+        if "`" not in normalized and "^" not in normalized:
+            return normalized
+        return " ".join(normalized.translate(_ASCII_FOLD).split())
+    folded = normalized.replace(_SPACED_ACUTE, "'").translate(_ASCII_FOLD).translate(_APOSTROPHE_LIKE)
+    folded = _NON_ASCII.sub(_fold_character, unicodedata.normalize("NFD", folded))
+    return " ".join(folded.split())
+
+
+def _deleet_token(match: re.Match[str]) -> str:
+    token = match.group()
+    return token.translate(_LEET) if _LETTER.search(token) else token
+
+
+def deleet(text: str) -> str:
+    """Return ``text`` with leet digits and signs read as letters inside tokens that also contain a letter."""
+    if not any(character in text for character in _LEET_CHARACTERS):
+        return text
+    return _LEET_TOKEN.sub(_deleet_token, text)
+
+
+def _variants(form: str) -> list[str]:
+    """The texts screened for one screening form (max only): as written, de-leeted, and each with fillers joined."""
+    variants = [form]
+    leeted = deleet(form)
+    if leeted != form:
+        variants.append(leeted)
+    for text in list(variants):
+        joined = _FILLERS.sub("", text) if "," in text else text
+        if joined not in variants:
+            variants.append(joined)
+    return variants
+
+
+def _clauses(text: str) -> list[str]:
+    return [clause for clause in (part.strip() for part in _CLAUSE_BREAK.split(text)) if clause]
+
+
+def _is_cue(tokens: list[str], position: int) -> bool:
+    if tokens[position] not in NEGATION_CUES:
+        return False
+    after = tokens[position + 1:position + 3]
+    if after and after[0] in AFFIRMING_FRAMES:
+        return False
+    return not (len(after) == 2 and after[0] in ("gonna", "even") and after[1] in AFFIRMING_FRAMES)
+
+
+def split_clauses(text: str) -> list[str]:
+    """Split ``text`` into clauses exactly as ``screen_text`` does (on its screening form)."""
+    return _clauses(screening_form(text))
+
+
+class _Variant:
+    """One screening variant: its clauses joined one per line, with lazily computed first-person flags.
+
+    Lexicon patterns are compiled with ``re.MULTILINE`` and cannot match a newline, so one regex pass over the
+    joined text finds exactly the matches a pass over each clause would, and ``$`` is the end of a clause.
+    """
+
+    __slots__ = ("text", "starts", "ends", "_first_person")
+
+    def __init__(self, text: str) -> None:
+        clauses = _clauses(text)
+        self.text = "\n".join(clauses)
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+        position = 0
+        for clause in clauses:
+            self.starts.append(position)
+            position += len(clause)
+            self.ends.append(position)
+            position += 1
+        self._first_person: dict[int, bool] = {}
+
+    def clause_of(self, position: int) -> int:
+        return bisect.bisect_right(self.starts, position) - 1
+
+    def first_person(self, index: int) -> bool:
+        cached = self._first_person.get(index)
+        if cached is None:
+            cached = any(
+                token in FIRST_PERSON for token in _TOKEN.findall(self.text, self.starts[index], self.ends[index])
+            )
+            self._first_person[index] = cached
+        return cached
+
+    def negated(self, index: int, match_start: int) -> bool:
+        clause_start = self.starts[index]
+        lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
+        tokens = _TOKEN.findall(self.text, lo, match_start)
+        if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
+            tokens = tokens[1:]  # the read started inside a word: drop the partial token
+        start = max(0, len(tokens) - NEGATION_WINDOW)
+        for position in range(len(tokens) - 1, start - 1, -1):
+            if tokens[position] in NEGATION_SCOPE_BREAKS:
+                start = position + 1  # a cue before "and" or a new first-person subject does not reach the match
+                break
+        return any(_is_cue(tokens, position) for position in range(start, len(tokens)))
+
+
+def _rule_counts(rule: Rule, variant: _Variant, negated: set[str], prefilter: bool = True) -> bool:
+    text = variant.text
+    for pattern, anchors in zip(rule.compiled, rule.anchors):
+        if prefilter and anchors and not any(anchor in text for anchor in anchors):
+            continue
+        for match in pattern.finditer(text):
+            index = variant.clause_of(match.start())
+            if rule.requires_first_person and not variant.first_person(index):
+                continue
+            if rule.negation_policy == "clause" and variant.negated(index, match.start()):
+                negated.add(rule.id)
+                continue
+            return True
+    return False
+
+
+def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None) -> ScreenResult:
+    """Screen a screening-form text, and ``joined`` (the line-joined reading) too when given (max only).
+
+    ``prefilter=False`` runs every pattern (tests prove the prefilter is sound).
+    """
+    counted: dict[str, Rule] = {}
+    negated: set[str] = set()
+    variants = _variants(form)
+    if joined is not None and joined != form:
+        variants += [variant for variant in _variants(joined) if variant not in variants]
+    for variant_text in variants:
+        variant = _Variant(variant_text)
+        if not variant.starts:
+            continue
+        for rule in lexicon.rules:
+            if rule.id not in counted and _rule_counts(rule, variant, negated, prefilter):
+                counted[rule.id] = rule
+    level = CrisisLevel.NONE
+    for rule in counted.values():
+        if level_rank(rule.level) > level_rank(level):
+            level = rule.level
+    return ScreenResult(
+        level=level,
+        categories=frozenset(rule.category for rule in counted.values()),
+        rule_ids=tuple(sorted(counted)),
+        negated_rule_ids=tuple(sorted(negated - counted.keys())),
+        lexicon_version=lexicon.version,
+    )
+
+
+def screen_text(text: str) -> ScreenResult:
+    """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
+    lexicon = load_lexicon()
+    form = screening_form(text)
+    if not _LINE_BREAKS.search(text):
+        return _screen(form, lexicon)
+    # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
+    return _screen(form, lexicon, joined=joined_screening_form(text))
+
+
+__all__ = [
+    "AFFIRMING_FRAMES",
+    "FIRST_PERSON",
+    "NEGATION_CUES",
+    "NEGATION_SCOPE_BREAKS",
+    "NEGATION_WINDOW",
+    "ScreenResult",
+    "deleet",
+    "joined_screening_form",
+    "mark_line_breaks",
+    "screen_text",
+    "screening_form",
+    "split_clauses",
+]

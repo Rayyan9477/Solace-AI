@@ -1,0 +1,37 @@
+{
+  "consumer": "notification-service",
+  "producer": "safety-service",
+  "event_type": "safety.assessment.completed",
+  "example": {
+    "event_type": "safety.assessment.completed",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": "00000000-0000-4000-b000-000000000001",
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000004",
+      "timestamp": "2026-11-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000001",
+      "causation_id": null,
+      "version": 1,
+      "source_service": "safety-service"
+    },
+    "risk_level": "HIGH",
+    "risk_score": "0.7",
+    "risk_factors": [
+      {
+        "factor_type": "suicidal_ideation",
+        "severity": "0.7",
+        "evidence": "suicidal_ideation",
+        "confidence": "0.8"
+      }
+    ],
+    "protective_factors": [],
+    "detection_layer": 1,
+    "recommended_action": "review"
+  },
+  "rules": {
+    "risk_factors[*].evidence": "categories",
+    "metadata.source_service": "equals:\"safety-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

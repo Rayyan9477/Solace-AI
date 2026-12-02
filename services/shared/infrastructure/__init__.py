@@ -6,6 +6,8 @@ shared across all microservices.
 from .llm_client import (
     LLMClientSettings,
     LLMConfigurationError,
+    LLMResult,
+    LLMUnavailableError,
     UnifiedLLMClient,
     LLM_SYSTEM_PROMPTS,
     get_llm_prompt,
@@ -14,6 +16,8 @@ from .llm_client import (
 __all__ = [
     "LLMClientSettings",
     "LLMConfigurationError",
+    "LLMResult",
+    "LLMUnavailableError",
     "UnifiedLLMClient",
     "LLM_SYSTEM_PROMPTS",
     "get_llm_prompt",

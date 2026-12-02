@@ -13,6 +13,7 @@ from services.shared.infrastructure import (
     LLM_SYSTEM_PROMPTS,
     get_llm_prompt,
 )
+from services.shared.infrastructure.llm_client import LLMResult, LLMUnavailableError
 from services.therapy_service.src.infrastructure import (
     get_therapy_prompt,
     THERAPY_MODALITY_PROMPTS,
@@ -33,8 +34,8 @@ class TestLLMClientSettings:
         assert settings.max_tokens == 1024
         assert settings.temperature == 0.7
         assert settings.retry_attempts == 3
-        assert settings.enable_caching is True
-        assert settings.cache_mode == "semantic"
+        assert settings.enable_caching is False
+        assert settings.cache_mode == "simple"
         assert settings.enable_fallback is False
         assert settings.enable_load_balancing is False
 
@@ -140,13 +141,12 @@ class TestUnifiedLLMClient:
         """Test Portkey config includes caching when enabled."""
         settings = LLMClientSettings(
             enable_caching=True,
-            cache_mode="semantic",
+            cache_mode="simple",
         )
         client = UnifiedLLMClient(settings)
-        config = client._build_portkey_config()
+        config = client._build_portkey_config(cache_namespace="solace:user:u")
 
-        assert "cache" in config
-        assert config["cache"]["mode"] == "semantic"
+        assert config["cache"] == {"mode": "simple"}
 
     def test_build_portkey_config_without_caching(self) -> None:
         """Test Portkey config excludes caching when disabled."""
@@ -219,18 +219,17 @@ class TestUnifiedLLMClient:
 
     @pytest.mark.asyncio
     async def test_generate_no_client(self) -> None:
-        """Test generation returns empty when client not initialized."""
+        """Test generation raises LLMUnavailableError when the client is not initialized (IF-15)."""
         client = UnifiedLLMClient()
         client._initialized = True
         client._client = None
 
-        response = await client.generate(
-            system_prompt="Test",
-            user_message="Hello",
-            service_name="test_service",
-        )
-
-        assert response == "(LLM unavailable)"
+        with pytest.raises(LLMUnavailableError):
+            await client.generate(
+                system_prompt="Test",
+                user_message="Hello",
+                service_name="test_service",
+            )
 
     @pytest.mark.asyncio
     async def test_generate_with_mock_client(self) -> None:
@@ -267,18 +266,18 @@ class TestUnifiedLLMClient:
         )
         client._client = mock_portkey
 
-        response = await client.generate(
-            system_prompt="Test",
-            user_message="Hello",
-            service_name="test_service",
-        )
+        with pytest.raises(LLMUnavailableError):
+            await client.generate(
+                system_prompt="Test",
+                user_message="Hello",
+                service_name="test_service",
+            )
 
-        assert response == ""
         assert client._error_count == 1
 
     @pytest.mark.asyncio
     async def test_generate_with_fallback(self) -> None:
-        """Test generate_with_fallback returns unavailable message when client is None."""
+        """Test generate_with_fallback returns the degraded fallback result when client is None (IF-15)."""
         client = UnifiedLLMClient()
         client._initialized = True
         client._client = None
@@ -289,8 +288,7 @@ class TestUnifiedLLMClient:
             fallback_response="Fallback response here",
             service_name="test_service",
         )
-        # When client is None, generate() returns "(LLM unavailable)" which is truthy
-        assert response == "(LLM unavailable)"
+        assert response == LLMResult(text="Fallback response here", degraded=True, provider="fallback")
 
     @pytest.mark.asyncio
     async def test_generate_with_fallback_on_empty(self) -> None:
@@ -311,7 +309,7 @@ class TestUnifiedLLMClient:
             fallback_response="Fallback response here",
             service_name="test_service",
         )
-        assert response == "Fallback response here"
+        assert response == LLMResult(text="Fallback response here", degraded=True, provider="fallback")
 
     def test_extract_response_text_string(self) -> None:
         """Test extracting text from string content response."""
@@ -367,7 +365,7 @@ class TestUnifiedLLMClient:
             primary_model="claude-sonnet-4-20250514",
             enable_fallback=True,
             enable_caching=True,
-            cache_mode="semantic",
+            cache_mode="simple",
         )
         client = UnifiedLLMClient(settings)
         client._initialized = True
@@ -384,7 +382,7 @@ class TestUnifiedLLMClient:
         assert stats["error_rate"] == 0.05
         assert stats["primary_provider"] == "anthropic"
         assert stats["caching_enabled"] is True
-        assert stats["cache_mode"] == "semantic"
+        assert stats["cache_mode"] == "simple"
 
     def test_is_available_property(self) -> None:
         """Test is_available property."""

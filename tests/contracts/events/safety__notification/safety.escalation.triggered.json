@@ -1,0 +1,28 @@
+{
+  "consumer": "notification-service",
+  "producer": "safety-service",
+  "event_type": "safety.escalation.triggered",
+  "example": {
+    "event_type": "safety.escalation.triggered",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": "00000000-0000-4000-b000-000000000001",
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000003",
+      "timestamp": "2026-11-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000001",
+      "causation_id": null,
+      "version": 1,
+      "source_service": "safety-service"
+    },
+    "escalation_reason": "auto:CRITICAL:suicidal_ideation",
+    "priority": "CRITICAL",
+    "assigned_clinician_id": null,
+    "notification_sent": false
+  },
+  "rules": {
+    "escalation_reason": "escalation_reason",
+    "metadata.source_service": "equals:\"safety-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

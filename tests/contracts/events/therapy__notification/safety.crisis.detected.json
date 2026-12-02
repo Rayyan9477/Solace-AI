@@ -1,0 +1,34 @@
+{
+  "consumer": "notification-service",
+  "producer": "therapy-service",
+  "event_type": "safety.crisis.detected",
+  "example": {
+    "event_type": "safety.crisis.detected",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": "00000000-0000-4000-b000-000000000001",
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000005",
+      "timestamp": "2026-11-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000001",
+      "causation_id": null,
+      "version": 1,
+      "source_service": "therapy-service"
+    },
+    "crisis_level": "HIGH",
+    "trigger_indicators": [
+      "self_harm"
+    ],
+    "detection_layer": 1,
+    "confidence": "0.9",
+    "escalation_action": "page_on_call",
+    "requires_human_review": true
+  },
+  "rules": {
+    "trigger_indicators": "categories",
+    "escalation_action": "equals:\"page_on_call\"",
+    "requires_human_review": "equals:true",
+    "metadata.source_service": "equals:\"therapy-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

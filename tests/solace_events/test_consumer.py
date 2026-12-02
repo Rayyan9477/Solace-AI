@@ -223,7 +223,7 @@ class TestEventConsumer:
     def consumer(self) -> EventConsumer:
         """Create consumer with mock adapter."""
         adapter = MockKafkaConsumerAdapter()
-        return EventConsumer(adapter)
+        return EventConsumer(adapter, retry_base_seconds=0.0)
 
     @pytest.mark.asyncio
     async def test_start_stop(self, consumer: EventConsumer) -> None:
@@ -278,7 +278,10 @@ class TestEventConsumer:
     @pytest.mark.asyncio
     async def test_process_message_failure(self, consumer: EventConsumer) -> None:
         """Test handling processing failure."""
+        runs = []
+
         async def failing_handler(event):
+            runs.append(event)
             raise ValueError("Test error")
 
         consumer.register_handler("session.started", failing_handler)
@@ -294,6 +297,8 @@ class TestEventConsumer:
 
         assert result.status == ProcessingStatus.FAILED
         assert "Test error" in result.error
+        # IF-05: retried in place until max_attempts (5) attempts have failed, then dead-lettered.
+        assert len(runs) == 5
 
     @pytest.mark.asyncio
     async def test_metrics_tracking(self, consumer: EventConsumer) -> None:

@@ -358,32 +358,46 @@ class PostgresDLQStore:
         logger.info("dlq_table_verified")
 
     async def save(self, record: DeadLetterRecord) -> None:
-        """Save DLQ record to PostgreSQL."""
+        """Save DLQ record to PostgreSQL.
+
+        A malformed message has no ``original_event`` (SQL NULL) and is kept by ``raw_payload`` (BYTEA) and its
+        Kafka coordinates; the event columns are NULL when the message never validated.
+        """
+        original_event = (
+            None if record.original_event is None
+            else json.dumps(record.original_event, default=str)
+        )
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """INSERT INTO event_dead_letter
                    (id, original_topic, dlq_topic, original_event, event_type,
                     event_id, user_id, consumer_group, error_message, error_type,
                     stack_trace, retry_count, first_failure_at, last_failure_at,
-                    dlq_entry_at, next_retry_at, is_retriable, resolved, resolution_notes)
+                    dlq_entry_at, next_retry_at, is_retriable, resolved, resolution_notes,
+                    raw_payload, kafka_partition, kafka_offset, redrive_count, resolved_at)
                    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10,
-                           $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                           $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                           $20, $21, $22, $23, $24)
                    ON CONFLICT (id) DO UPDATE SET
                        retry_count = EXCLUDED.retry_count,
+                       redrive_count = EXCLUDED.redrive_count,
                        last_failure_at = EXCLUDED.last_failure_at,
                        next_retry_at = EXCLUDED.next_retry_at,
                        is_retriable = EXCLUDED.is_retriable,
                        error_message = EXCLUDED.error_message,
                        resolved = EXCLUDED.resolved,
+                       resolved_at = EXCLUDED.resolved_at,
                        resolution_notes = EXCLUDED.resolution_notes""",
                 record.id, record.original_topic, record.dlq_topic,
-                json.dumps(record.original_event, default=str),
+                original_event,
                 record.event_type, record.event_id, record.user_id,
                 record.consumer_group, record.error_message, record.error_type,
                 record.stack_trace, record.retry_count,
                 record.first_failure_at, record.last_failure_at, record.dlq_entry_at,
                 record.next_retry_at, record.is_retriable, record.resolved,
                 record.resolution_notes,
+                record.raw_payload, record.kafka_partition, record.kafka_offset,
+                record.redrive_count, record.resolved_at,
             )
             logger.info(
                 "dlq_record_saved", record_id=str(record.id),
@@ -477,17 +491,22 @@ class PostgresDLQStore:
         event = row["original_event"]
         if isinstance(event, str):
             event = json.loads(event)
+        raw_payload = row["raw_payload"]
         return DeadLetterRecord(
             id=row["id"], original_topic=row["original_topic"],
             dlq_topic=row["dlq_topic"], original_event=event,
+            raw_payload=None if raw_payload is None else bytes(raw_payload),
+            kafka_partition=row["kafka_partition"], kafka_offset=row["kafka_offset"],
             event_type=row["event_type"], event_id=row["event_id"],
             user_id=row["user_id"], consumer_group=row["consumer_group"],
             error_message=row["error_message"], error_type=row["error_type"],
             stack_trace=row["stack_trace"], retry_count=row["retry_count"],
+            redrive_count=row["redrive_count"],
             first_failure_at=row["first_failure_at"],
             last_failure_at=row["last_failure_at"],
             dlq_entry_at=row["dlq_entry_at"],
             next_retry_at=row["next_retry_at"],
             is_retriable=row["is_retriable"], resolved=row["resolved"],
+            resolved_at=row["resolved_at"],
             resolution_notes=row["resolution_notes"],
         )

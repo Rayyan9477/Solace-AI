@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 import jwt
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
@@ -110,7 +110,14 @@ class TokenPayload(BaseModel):
     aud: str = Field(default="solace-api", description="Audience")
     roles: list[str] = Field(default_factory=list, description="User roles")
     permissions: list[str] = Field(default_factory=list, description="User permissions")
-    session_id: str | None = Field(default=None, description="Session ID")
+    session_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("session_id", "sid"),
+        description="Session ID (reads the sid claim too)",
+    )
+    amr: list[str] = Field(default_factory=list, description="Authentication methods")
+    mfa: bool = Field(default=False, description="MFA completed")
+    cns: dict[str, Any] | None = Field(default=None, description="Consent claim")
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Additional claims"
     )
@@ -482,7 +489,16 @@ class JWTManager:
         service_name: str,
         permissions: list[str] | None = None,
         expire_minutes: int = 60,
+        *,
+        extra_metadata: dict[str, str] | None = None,
     ) -> str:
+        """Mint a service token. ``extra_metadata`` (for example ``obo_sub``) is merged into
+        ``metadata`` after ``service_name``, which it may not override (IF-04)."""
+        metadata: dict[str, Any] = {"service_name": service_name}
+        if extra_metadata:
+            if "service_name" in extra_metadata:
+                raise ValueError("extra_metadata may not override the service_name claim")
+            metadata.update(extra_metadata)
         now = int(time.time())
         exp = now + (expire_minutes * 60)
         payload = TokenPayload(
@@ -493,7 +509,7 @@ class JWTManager:
             iss=self._settings.issuer,
             aud=self._settings.audience,
             permissions=permissions or [],
-            metadata={"service_name": service_name},
+            metadata=metadata,
         )
         return self._encode(payload)
 
@@ -560,7 +576,11 @@ class JWTManager:
             else:
                 logger.debug("jwt_unsupported_alg", alg=alg)
                 return AuthenticationResult.fail("INVALID_TOKEN", f"Unsupported algorithm: {alg}")
-            payload = TokenPayload(**decoded)
+            try:
+                payload = TokenPayload(**decoded)
+            except ValidationError:
+                logger.debug("jwt_malformed_claims")
+                return AuthenticationResult.fail("INVALID_TOKEN", "Malformed token claims")
             if expected_type and payload.type != expected_type:
                 return AuthenticationResult.fail(
                     "INVALID_TOKEN_TYPE",

@@ -4,21 +4,41 @@ Provides service identity verification and token management for inter-service co
 """
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import httpx
 import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_common.request_context import get_correlation_headers
+
 from .auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
 
+if TYPE_CHECKING:
+    from starlette.requests import Request
+
 logger = structlog.get_logger(__name__)
+
+# On-behalf-of tokens (IF-04, D-03) are short-lived: at most five minutes.
+OBO_TOKEN_TTL_SECONDS = 300
+
+# Outbound correlation ids must be header-safe. Same shape the IF-01 ingress middleware
+# accepts (solace_infrastructure.runtime.http.ID_PATTERN); anything else is dropped, so a
+# client-supplied id bound into the log context can never inject or break a header.
+_CORRELATION_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CORRELATION_FIELDS: tuple[tuple[str, str], ...] = (
+    ("request_id", "X-Request-ID"),
+    ("correlation_id", "X-Correlation-ID"),
+    ("turn_id", "X-Turn-ID"),
+)
 
 
 class ServiceIdentity(str, Enum):
@@ -31,6 +51,7 @@ class ServiceIdentity(str, Enum):
     MEMORY = "memory-service"
     USER = "user-service"
     NOTIFICATION = "notification-service"
+    ANALYTICS = "analytics-service"
 
 
 class ServicePermission(str, Enum):
@@ -51,13 +72,18 @@ class ServicePermission(str, Enum):
     WRITE_PERSONALITY = "service:write:personality"
     WRITE_MEMORY = "service:write:memory"
     WRITE_NOTIFICATION = "service:write:notification"
+    WRITE_ANALYTICS = "service:write:analytics"
     # Critical operations
     TRIGGER_ESCALATION = "service:escalate"
     SEND_CRISIS_ALERT = "service:crisis_alert"
     DELETE_USER_DATA = "service:delete_user_data"
+    # Acting for a user (on-behalf-of tokens) and the clinician on-call roster
+    ACT_FOR_USER = "service:act_for_user"
+    READ_ONCALL_ROSTER = "service:read:oncall"
 
 
-# Service permission matrix - defines what each service can access
+# Service permission matrix - defines what each service can access. Receivers resolve a
+# caller's permissions from here (``resolve_service_permissions``), never from token claims.
 SERVICE_PERMISSIONS: dict[ServiceIdentity, list[ServicePermission]] = {
     ServiceIdentity.ORCHESTRATOR: [
         # Orchestrator needs access to all services
@@ -69,10 +95,13 @@ SERVICE_PERMISSIONS: dict[ServiceIdentity, list[ServicePermission]] = {
         ServicePermission.READ_MEMORY,
         ServicePermission.WRITE_THERAPY,
         ServicePermission.WRITE_MEMORY,
+        ServicePermission.WRITE_PERSONALITY,
+        # The only service that may act for a user (obo tokens, D-03)
+        ServicePermission.ACT_FOR_USER,
     ],
     ServiceIdentity.SAFETY: [
+        # No WRITE_NOTIFICATION: notification-service is the only pager (D-28)
         ServicePermission.READ_USER,
-        ServicePermission.WRITE_NOTIFICATION,
         ServicePermission.TRIGGER_ESCALATION,
         ServicePermission.SEND_CRISIS_ALERT,
     ],
@@ -95,11 +124,41 @@ SERVICE_PERMISSIONS: dict[ServiceIdentity, list[ServicePermission]] = {
     ServiceIdentity.MEMORY: [
         ServicePermission.READ_USER,
     ],
-    ServiceIdentity.USER: [],  # User service is the source of truth for users
+    # User service is the source of truth for users; it only sends notifications
+    ServiceIdentity.USER: [
+        ServicePermission.WRITE_NOTIFICATION,
+    ],
     ServiceIdentity.NOTIFICATION: [
         ServicePermission.READ_USER,
+        ServicePermission.READ_ONCALL_ROSTER,
     ],
+    ServiceIdentity.ANALYTICS: [],
 }
+
+
+def resolve_service_permissions(service_name: str) -> list[str]:
+    """Return the permission values the matrix grants ``service_name`` (IF-04).
+
+    Raises:
+        ValueError: ``service_name`` is not a known ServiceIdentity. Unknown services get
+            nothing, never a default.
+    """
+    try:
+        identity = ServiceIdentity(service_name)
+    except ValueError:
+        raise ValueError(f"Unknown service identity: {service_name!r}") from None
+    return [p.value for p in SERVICE_PERMISSIONS.get(identity, [])]
+
+
+def _canonical_obo_subject(on_behalf_of: object) -> str:
+    """The canonical lower-case UUID string for an obo subject, else ``ValueError``."""
+    if not isinstance(on_behalf_of, str | UUID):
+        raise ValueError("on_behalf_of must be a user UUID")
+    try:
+        return str(UUID(str(on_behalf_of)))
+    except ValueError:
+        # The rejected value is not echoed: it may be an email or other PII.
+        raise ValueError("on_behalf_of must be a user UUID") from None
 
 
 class ServiceAuthSettings(BaseSettings):
@@ -175,6 +234,11 @@ class ServiceTokenManager:
         self._jwt_manager = JWTManager(auth_settings, token_blacklist=InMemoryTokenBlacklist()) if auth_settings else None
         self._token_cache: dict[str, ServiceCredentials] = {}
 
+    @property
+    def service_name(self) -> str | None:
+        """This process's own service identity (``ServiceAuthSettings.service_name``)."""
+        return self._service_settings.service_name if self._service_settings else None
+
     def _get_jwt_manager(self) -> JWTManager:
         """Get or create JWT manager."""
         if self._jwt_manager is None:
@@ -193,6 +257,8 @@ class ServiceTokenManager:
         target_service: str | None = None,
         additional_permissions: list[str] | None = None,
         expire_minutes: int | None = None,
+        *,
+        on_behalf_of: str | None = None,
     ) -> ServiceCredentials:
         """
         Create a service token for inter-service communication.
@@ -202,10 +268,20 @@ class ServiceTokenManager:
             target_service: Optional target service for scoped permissions
             additional_permissions: Additional permissions to include
             expire_minutes: Custom expiration time
+            on_behalf_of: User UUID to act for (obo token, IF-04). The token carries
+                ``metadata.obo_sub``, lives at most ``OBO_TOKEN_TTL_SECONDS`` and is never
+                cached. Only a service granted ``service:act_for_user`` may mint one.
 
         Returns:
             ServiceCredentials with the token and metadata
+
+        Raises:
+            ValueError: unknown service, ``on_behalf_of`` not a UUID, or an obo token
+                requested by a service that may not act for a user.
         """
+        # Validate the obo subject before anything else: nothing is minted for a bad value.
+        obo_sub = _canonical_obo_subject(on_behalf_of) if on_behalf_of is not None else None
+
         jwt_manager = self._get_jwt_manager()
 
         # Get base permissions for the service
@@ -213,6 +289,9 @@ class ServiceTokenManager:
         base_permissions = [
             p.value for p in SERVICE_PERMISSIONS.get(service_identity, [])
         ]
+        if obo_sub is not None and ServicePermission.ACT_FOR_USER.value not in base_permissions:
+            logger.error("obo_token_refused", service_name=service_name, reason="no_act_for_user_grant")
+            raise ValueError(f"Service {service_name!r} may not act for a user")
 
         # Add additional permissions if provided (validated against known permissions)
         valid_permission_values = {p.value for p in ServicePermission}
@@ -231,6 +310,10 @@ class ServiceTokenManager:
             if self._service_settings
             else 60
         )
+        if obo_sub is not None:
+            # An obo token never outlives OBO_TOKEN_TTL_SECONDS, whatever was asked for.
+            obo_max_minutes = OBO_TOKEN_TTL_SECONDS // 60
+            expire_mins = min(expire_minutes or obo_max_minutes, obo_max_minutes)
         expires_at = datetime.now(UTC) + timedelta(minutes=expire_mins)
 
         # Create the token
@@ -238,6 +321,7 @@ class ServiceTokenManager:
             service_name=service_name,
             permissions=all_permissions,
             expire_minutes=expire_mins,
+            extra_metadata={"obo_sub": obo_sub} if obo_sub is not None else None,
         )
 
         refresh_threshold = (
@@ -252,6 +336,16 @@ class ServiceTokenManager:
             permissions=all_permissions,
             refresh_threshold_seconds=refresh_threshold,
         )
+
+        if obo_sub is not None:
+            # obo tokens name one user: minted per call, never written to the cache.
+            logger.debug(
+                "service_obo_token_created",
+                service_name=service_name,
+                target_service=target_service,
+                expires_at=expires_at.isoformat(),
+            )
+            return credentials
 
         # Cache the token if enabled
         if self._service_settings and self._service_settings.enable_token_caching:
@@ -305,6 +399,9 @@ class ServiceTokenManager:
         """
         Validate a service token.
 
+        The caller's permissions are resolved receiver-side from SERVICE_PERMISSIONS for
+        the verified service name (IF-04); the token's ``permissions`` claim is ignored.
+
         Args:
             token: The JWT token to validate
             required_permissions: Permissions required for the operation
@@ -328,7 +425,9 @@ class ServiceTokenManager:
         if not payload.sub.startswith("service:"):
             return ServiceAuthResult.failure("Not a service token")
 
-        service_name = payload.sub.replace("service:", "")
+        service_name = payload.sub.removeprefix("service:")
+        if payload.metadata.get("service_name") != service_name:
+            return ServiceAuthResult.failure("Service identity claims disagree")
 
         # Check if service is allowed
         if self._service_settings:
@@ -337,15 +436,21 @@ class ServiceTokenManager:
                     f"Service {service_name} not allowed"
                 )
 
+        # Resolve the grants from the matrix; an unknown identity gets nothing.
+        try:
+            granted = resolve_service_permissions(service_name)
+        except ValueError:
+            return ServiceAuthResult.failure("Unknown service identity")
+
         # Check required permissions
         if required_permissions:
-            missing = set(required_permissions) - set(payload.permissions)
+            missing = set(required_permissions) - set(granted)
             if missing:
                 return ServiceAuthResult.failure(
                     f"Missing required permissions: {missing}"
                 )
 
-        return ServiceAuthResult.success(service_name, payload.permissions)
+        return ServiceAuthResult.success(service_name, granted)
 
     def clear_cache(self, service_name: str | None = None) -> None:
         """Clear token cache."""
@@ -547,3 +652,76 @@ def initialize_service_auth(
     global _service_token_manager
     _service_token_manager = ServiceTokenManager(auth_settings, service_settings)
     return _service_token_manager
+
+
+# ---------------------------------------------------------------------------
+# Outbound header helpers (IF-04)
+# ---------------------------------------------------------------------------
+
+
+def correlation_headers() -> dict[str, str]:
+    """The X-Request-ID / X-Correlation-ID / X-Turn-ID headers for an outbound hop.
+
+    Starts from the request context (``get_correlation_headers()``) and is overridden, key by
+    key, by the structlog contextvars ``request_id``, ``correlation_id`` and ``turn_id`` when
+    bound: the more specific binding wins, so a WebSocket frame's turn id is the one sent.
+    A value that is not header-safe is dropped (falling back to the request-context value)
+    and only the header name is logged, never the value.
+    """
+    from_request = get_correlation_headers()
+    bound = structlog.contextvars.get_contextvars()
+    headers: dict[str, str] = {}
+    for key, header in _CORRELATION_FIELDS:
+        for candidate in (bound.get(key), from_request.get(header)):
+            if candidate is None or candidate == "":
+                continue
+            value = str(candidate)
+            if _CORRELATION_ID_PATTERN.fullmatch(value):
+                headers[header] = value
+                break
+            logger.warning("outbound_correlation_id_dropped", header=header)
+    return headers
+
+
+async def service_auth_headers(
+    target_service: str,
+    *,
+    on_behalf_of: str | None = None,
+) -> dict[str, str]:
+    """``Authorization: Bearer <service token>`` for this process plus ``correlation_headers()``.
+
+    Plain tokens come from the cache (``get_or_create_token``); an obo token is minted per
+    call and never cached. Token-minting errors (for example a non-UUID ``on_behalf_of``)
+    propagate to the caller.
+
+    Raises:
+        RuntimeError: ``initialize_service_auth()`` has not run with a ``service_name``.
+    """
+    manager = _service_token_manager
+    service_name = manager.service_name if manager is not None else None
+    if manager is None or not service_name:
+        raise RuntimeError(
+            "service auth is not initialized: call initialize_service_auth() with "
+            "ServiceAuthSettings(service_name=...) at startup"
+        )
+    if on_behalf_of is None:
+        credentials = manager.get_or_create_token(service_name, target_service)
+    else:
+        credentials = manager.create_service_token(
+            service_name, target_service, on_behalf_of=on_behalf_of
+        )
+    return {**correlation_headers(), "Authorization": f"Bearer {credentials.token}"}
+
+
+def forwarded_auth_headers(request: Request) -> dict[str, str]:
+    """The inbound ``Authorization`` header unchanged plus ``correlation_headers()``.
+
+    For same-user hops (therapy to memory, WS-15): the service handling an obo request
+    forwards that credential and never mints its own obo token. A request without an
+    ``Authorization`` header yields only the correlation headers.
+    """
+    headers = correlation_headers()
+    authorization = request.headers.get("authorization")
+    if authorization:
+        headers["Authorization"] = authorization
+    return headers
