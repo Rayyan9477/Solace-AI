@@ -1,4 +1,4 @@
-﻿# Solace-AI: instructions for Claude Code (local and cloud sessions)
+# Solace-AI: instructions for Claude Code (local and cloud sessions)
 
 Solace-AI is a mental-health AI companion backend. It has 10 FastAPI microservices: orchestrator, user, safety, notification, diagnosis, memory, therapy, personality, config (frozen by D-19) and analytics. The stack is Python 3.12, LangGraph, Kafka with a transactional outbox, PostgreSQL with FORCE row level security, Redis, optional Weaviate and ClickHouse. It uses structlog, Pydantic and async throughout.
 

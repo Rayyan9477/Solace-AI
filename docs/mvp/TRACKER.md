@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 256 | 0 | 0 | 0 | 77 | 1 | 0 | 334 |
+| Tasks | 255 | 0 | 0 | 0 | 78 | 1 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 12 / 34 | 0 / 35 | 0 | 1 |
-| W2 | 0 / 16 | 0 / 61 | 0 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -40,12 +40,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-12 | 3 / 19 |
 | WS-13 | 3 / 19 |
 | WS-14 | 3 / 22 |
-| WS-15 | 2 / 23 |
+| WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 66 of 351 covered entries fixed (all their tasks done); 18 partly done.
+**Register entries:** 68 of 351 covered entries fixed (all their tasks done); 16 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -170,7 +170,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-073-service-token-permission-model-on-behalf-of-tokens-and-outbound-header-helpers) | Service-token permission model, on-behalf-of tokens and outbound header helpers | blocker | security-critical | Opus | no | - | MVP-021, MVP-314 | `done` | ff2fb79; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.3-report.md; review PASS/APPROVED, PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-07.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-076-bounded-self-sweeping-in-memory-rate-limit-store) | Bounded, self-sweeping in-memory rate-limit store | low | security-critical | Sonnet | no | - | MVP-311 | `done` | 2164084; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.6-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `done` | 30d5bbd; report docs/mvp/exec-state/reports/WS-09.4-report.md; review PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
-| [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `blocked` | ca0f8d4; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-12.3-report.md; review FAIL/CHANGES_REQUESTED; 7 raised, 7 confirmed, 2 fix round(s), 0 parked; open: W123-CRI-4, W123-RR1-1, W123-RR1-2, W123-RR1-3, W123-RR1-4 |
+| [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `blocked` | PR #8 review fixed the 3 CI reds in 9db8904; remaining gaps listed in CLINICAL-VALIDATION 11.8 |
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `todo` |  |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `todo` |  |
 | [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
@@ -314,7 +314,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-11.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-1115-api-handoff-and-the-client-contract-match-the-code-if-12) | API-HANDOFF and the client contract match the code (IF-12) | high | standard | Sonnet | no | WS-08.7, WS-11.12, WS-11.14, WS-11.7 | MVP-072 | `todo` |  |
 | [WS-14.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1412-consent-records-store-and-return-their-document-version-notifications-contracts-verify-against-the-internal-api) | Consent records store and return their document version; notification's contracts verify against the internal API | medium | standard | Sonnet | yes | WS-14.10 | MVP-220 | `todo` |  |
 | [WS-15.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1512-no-invented-depression-plan-and-no-diagnosis-in-therapy-greetings) | No invented "Depression" plan and no diagnosis in therapy greetings | medium | standard | Sonnet | no | WS-15.11 | MVP-202 | `todo` |  |
-| [WS-15.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1522-therapys-shared-llm-client-tests-follow-if-15-cr-5-of-ws-09) | Therapy's shared-LLM-client tests follow IF-15 (CR-5 of WS-09) | medium | standard | Sonnet | no | - | MVP-056, MVP-139 | `todo` |  |
+| [WS-15.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1522-therapys-shared-llm-client-tests-follow-if-15-cr-5-of-ws-09) | Therapy's shared-LLM-client tests follow IF-15 (CR-5 of WS-09) | medium | standard | Sonnet | no | - | MVP-056, MVP-139 | `done` | pulled forward in PR #8 review, 9db8904; therapy 526 passed |
 | [WS-16.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1612-diagnosis-satisfies-the-orchestrator-contracts-and-status-requires-servicereaddiagnosis) | Diagnosis satisfies the orchestrator contracts and `/status` requires `service:read:diagnosis` | blocker | standard | Sonnet | no | WS-11.10, WS-16.11 | MVP-022, MVP-314 | `todo` |  |
 | [WS-17.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1717-memory-verifies-the-orchestrator-to-memory-provider-contract-with-obo-tokens-and-uuid5-session-ids) | Memory verifies the orchestrator-to-memory provider contract with obo tokens and uuid5 session ids | high | standard | Sonnet | no | WS-11.12, WS-17.4 | MVP-065, MVP-357 | `todo` |  |
 | [WS-17.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1718-memory-verifies-the-therapy-to-memory-provider-contract-with-forwarded-obo-tokens) | Memory verifies the therapy-to-memory provider contract with forwarded obo tokens | medium | standard | Sonnet | no | WS-15.10, WS-17.4 | MVP-357 | `todo` |  |
