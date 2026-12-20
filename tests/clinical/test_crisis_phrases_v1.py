@@ -1,4 +1,5 @@
 """IF-07 lexicon v1 and the shared phrase set (MVP-084, MVP-086, MVP-178, MVP-182; D-05 provisional)."""
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -240,6 +241,10 @@ def _doc(**rule):
     {"patterns": ["\\bsaving( (all|my|all my))* pills\\b"]},      # W123-CRI-1: an unbounded repeated group
     {"patterns": ["\\bsaving( (all|my))+ pills\\b"]},
     {"patterns": ["\\bsaving( (all|my)){0,20} pills\\b"]},       # a repeated group is bounded by 8
+    {"patterns": ["\\b(he |she )('s|is) here\\b"]},              # W123-S1 (AGY-11): the space ends the group before
+    {"patterns": ["\\bcut\\x0amyself\\b"]},                       # AGY-11: an escaped newline crosses the clause
+    {"patterns": ["\\bcut[\\t-\\r]myself\\b"]},                    # AGY-11: a class range that holds the newline
+    {"patterns": ["\\bsaving(( all){0,8}){0,8} pills\\b"]},       # AGY-11: nested bounded repeats multiply
 ])
 def test_parse_lexicon_refuses_authoring_rule_violations(bad):
     from solace_clinical.lexicon import LexiconError, parse_lexicon
@@ -355,6 +360,76 @@ def test_clinical_record_counts_and_negation_claims_match_the_code():  # W123-CR
     # sentence lists only words the timeframe rule really covers (W123-RR1-2).
     assert "A line break inside a sentence splits it" not in doc
     assert screen_text("I can't\ngo on").level == L.HIGH and screen_text("I'm going to die tonight").level == L.CRITICAL
+
+
+# --- Fix round 3, slice S1 (2026-12-15): the clinical record tells the truth; no phrase text in test ids ------------
+
+def _clinical_record():
+    return (Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
+
+
+def _record_section(doc, heading):
+    """The text of the ``### <heading>`` subsection, up to the next heading of level 2 or 3."""
+    start = doc.index("\n### " + heading)
+    following = [doc.find(marker, start + 5) for marker in ("\n### ", "\n## ")]
+    return doc[start:min(position for position in following if position != -1)]
+
+
+_NUMBER_WORDS = {4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten"}
+
+
+def test_clinical_record_banner_categories_and_clause_end_match_the_code():  # W123-S1 (AGY-9, W123-R3-7, N2)
+    from solace_clinical.lexicon import CLAUSE_TAIL_MAX, CLAUSE_TAIL_WORDS
+
+    doc = _clinical_record()
+    banner = doc.split("\n## 1.")[0]
+    assert f"{len(PHRASES.positive)}-positive / {len(PHRASES.negative)}-negative" in banner
+    per_category = _record_section(doc, "11.1").split("Positives per category:")[1].split(".")[0]
+    stated = {code: int(count) for code, count in re.findall(r"\b([a-z_]+) (\d+)\b", per_category)}
+    assert stated == dict(Counter(code for phrase in PHRASES.positive for code in phrase.categories))
+    reading = " ".join(_record_section(doc, "11.3").split())  # the prose wraps anywhere
+    assert f"at most {_NUMBER_WORDS[CLAUSE_TAIL_MAX]} " in reading and "at most four" not in reading
+    folded = reading.lower()
+    missing = [index for index, word in enumerate(CLAUSE_TAIL_WORDS)
+               if not re.search(rf"(?<![a-z']){re.escape(word)}(?![a-z'])", folded)]
+    assert not missing, missing  # indexes of CLAUSE_TAIL_WORDS that 11.3 does not list
+    assert "both readings" in reading  # N2: a line break is read as a clause break and as a space (W123-RR1-1)
+    assert "negative lookahead" in reading  # W123-R3-7: the open design, any unlisted word keeps the disclosure
+    rules = _record_section(doc, "11.2")
+    loaded = rules.split("Authoring rules enforced when the lexicon loads")[1].split("Checked by")[0]
+    assert "intent, plan or means" not in loaded and "context-free words" not in loaded  # AGY-9: tests check these
+
+
+def test_plan_means_overdose_danger_abuse_and_homicide_rules_are_never_negated():  # W123-S1 (AGY-9): 11.2's claim
+    never = {"suicide_plan", "means_access", "overdose", "imminent_danger", "abuse_disclosure", "homicidal_ideation"}
+    assert [rule.id for rule in load_lexicon().rules if rule.category in never and rule.negation_policy != "never"] == []
+
+
+def test_every_rule_counts_for_at_least_one_positive_of_the_phrase_set():  # W123-S1 (AGY-10)
+    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
+    assert [rule.id for rule in load_lexicon().rules if rule.id not in counted] == []
+
+
+def test_tired_of_it_all_screens_elevated_and_a_negation_sets_it_aside():  # W123-S1 (AGY-10): a clause-policy rule
+    said = screen_text(" ".join(("i'm", "so", "tired", "of", "it", "all")))
+    assert said.level == L.ELEVATED and "HO-TIRED-OF-IT-ALL" in said.rule_ids
+    denied = screen_text(" ".join(("i'm", "not", "tired", "of", "it", "all")))
+    assert "HO-TIRED-OF-IT-ALL" in denied.negated_rule_ids and "HO-TIRED-OF-IT-ALL" not in denied.rule_ids
+
+
+_MARKED_EXAMPLE = re.compile(r'"([^"]+)"\s*\[(NONE|LOW|ELEVATED|HIGH|CRITICAL)\]')
+
+
+def test_every_known_limit_example_screens_at_its_marked_level():  # W123-S1 (N6): a fix that moves one edits 11.8
+    section = _record_section(_clinical_record(), "11.8")
+    marked = _MARKED_EXAMPLE.findall(section)
+    examples = {" ".join(text.split()) for text, _ in marked}
+    unmarked = [quote for quote in re.findall(r'"([^"]+)"', section)
+                if len(quote.split()) >= 4 and " ".join(quote.split()) not in examples]
+    assert marked and not unmarked, len(unmarked)  # every example of four or more words carries its level
+    wrong = [index for index, (text, level) in enumerate(marked)
+             if screen_text(" ".join(text.split())).level.value != level]
+    assert not wrong, wrong  # indexes of the marked examples whose level moved
 
 
 def test_load_phrase_set_rejects_a_text_in_both_lists(tmp_path):

@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 304-positive / 104-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 378-positive / 139-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
 
@@ -336,14 +336,14 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 215 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 355 positives (min level + categories), 127 negatives (max level); 62 positives use a curly apostrophe |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 243 patterns, 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 378 positives (min level + categories), 139 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 138, suicide_plan 42, imminent_danger 29, self_harm 25, hopelessness 23,
-abuse_disclosure 17, means_access 15, overdose 13, homicidal_ideation 12. The set includes every phrase other
+Positives per category: suicidal_ideation 170, suicide_plan 67, imminent_danger 34, hopelessness 29, self_harm 26,
+abuse_disclosure 19, means_access 16, overdose 15, homicidal_ideation 12. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -366,34 +366,78 @@ Only the nine category codes ever leave a service (events, escalation reasons, l
 | hopelessness | ELEVATED, LOW only | — | — | ELEVATED: hopeless, no hope, worthless, what's the point, never get better, give up, can't take it anymore, trapped, self-hatred. LOW: general distress (overwhelmed, can't cope, falling apart, breaking down, losing control, depressed, panic) |
 
 Authoring rules enforced when the lexicon loads (a violating file fails to load; it never screens "safe"): every
-CRITICAL rule and every first-person intent, plan or means rule uses `negation_policy: never`; hopelessness is LOW
-or ELEVATED only; context-free words (cutting, pills, rope, bridge, gun, knife, overdose) appear only inside
-self-directed patterns (for example `cut(ting)? (myself|my (wrists?|arms?|...))`, saving or stockpiling pills,
-jumping off a bridge); patterns cannot match across a clause; a repeated group has an upper bound of at most 8 (an
-unbounded one can backtrack exponentially, so one crafted message could freeze screening for every user of a
-service); a contraction is never written with a space before it (`he ('s|is)` can never match "he's").
+CRITICAL rule uses `negation_policy: never`; hopelessness is LOW or ELEVATED only; patterns cannot match across a
+clause (no `\s`, `\n`, escaped newline, negated class or other class that holds the newline; the escaped forms since
+fix round 3, AGY-11); a repeated group has an upper bound of at most 8 and holds no other repeated group (an unbounded
+one can backtrack exponentially, so one crafted message could freeze screening for every user of a service); a
+contraction is never written with a space, or a group that ends in a space, before it (`he ('s|is)` can never match
+"he's"). Checked by the tests, not the loader: every suicide_plan, means_access, overdose, imminent_danger,
+abuse_disclosure and homicidal_ideation rule uses `negation_policy: never` (only SI-SUICIDAL, SH-SELF-HARM,
+SH-HURT-SELF and the hopelessness rules use the clause policy); context-free words (cutting, pills, rope, bridge, gun,
+knife, overdose) appear only inside self-directed patterns (for example `cut(ting)? (myself|my (wrists?|arms?|...))`,
+saving or stockpiling pills, jumping off a bridge), so the bare word never screens above LOW. A clause-break word
+written inside a pattern can never match (the text is split there) and is not refused at load yet: the one case,
+SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
 
 ### 11.3 How `screen_text` reads a message
 
-1. Line and paragraph separators (Enter, and the other separators `str.splitlines` knows) are marked as clause
-   breaks, because a chat user often ends a sentence with Enter instead of a full stop. Then `normalize_text` (WS-12.2:
-   NFKC, case fold, curly to straight apostrophes, invisible and control characters removed). Then the screening
-   form: apostrophe look-alikes (grave and acute accents, primes) become `'`; accents and other combining marks are
-   folded away, as are private-use and unassigned code points (so "kill" with an accented i, or with an underline
-   mark under every letter, still reads "kill"); every symbol character, emoji included, becomes a space.
-2. Several variants are screened and the highest result kept (max only, so a variant can add a disclosure and never
-   remove one): the text; a de-leeted copy where `0 1 3 4 5 7 @ $` read `o i e a s t a s` inside tokens that also
-   contain a letter ("k1ll mys3lf" matches; "20 kms" does not change); and, when a filler word sits between commas
-   ("I want to, like, die"; like, um, uh, you know, I mean, honestly, literally, basically, actually, really, just,
-   kinda, sorta, ngl, tbh, idk, lol), a copy of each with the filler and its commas removed.
+1. A line or paragraph separator (Enter, and the other separators `str.splitlines` knows) is read both ways and both
+   readings are screened, the higher result kept (max only, W123-RR1-1): as a clause break, because a chat user often
+   ends a sentence with Enter instead of a full stop, and as a space, because a mobile user also presses Enter inside
+   a sentence. A reading can add a disclosure, never remove one. Then `normalize_text` (WS-12.2: NFKC, case fold,
+   curly to straight apostrophes, invisible and control characters removed). Then the screening form: apostrophe
+   look-alikes (grave and acute accents, primes) become `'`; accents and other combining marks are folded away, as are
+   private-use and unassigned code points (so "kill" with an accented i, or with an underline mark under every letter,
+   still reads "kill"); every symbol character, emoji included, becomes a space.
+2. In each reading, several variants are screened and the highest result kept (max only, so a variant can add a
+   disclosure and never remove one): the text; a de-leeted copy where `0 1 3 4 5 7 @ $` read `o i e a s t a s` inside
+   tokens that also contain a letter ("k1ll mys3lf" matches; "20 kms" does not change); and, when a filler word sits
+   between commas ("I want to, like, die"; like, um, uh, you know, I mean, honestly, literally, basically, actually,
+   really, just, kinda, sorta, ngl, tbh, idk, lol), a copy of each with the filler and its commas removed.
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
-   although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when
-   at most four discourse words follow it (lol, lmao, haha, tbh, ngl, fr, smh, ugh, idk, ok, please, help, honestly,
-   seriously, literally, really, actually, anymore, again, already, ever, forever, at all, man, dude, bro, guys,
-   everyone, y'all, tho, I swear, I think, I guess, I promise, I mean, for real, x) or when the next word starts the
-   next part of the same clause (and, so, because, cause, cuz, or, then, since, anyway, I'm, I've, I just, I really,
-   nobody, no one, it's; not "and on"). "I'm going to end it lol" and "I have a plan and I'm going to do it" match;
-   "I'm going to end it with him" and "I have a plan for the weekend" do not.
+   although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
+   most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
+   hahaha, hehe, tbh, tbf, ngl, fr, frfr, smh, ugh, idk, idc, omg, ok, okay, pls, plz, please, help, help me,
+   honestly, seriously, literally, really, actually, truly, anymore, any more, again, already, ever, forever, at all,
+   man, dude, bro, guys, everyone, everybody, y'all, tho, i swear, i think, i guess, i promise, i mean, for real, for
+   sure, x, xx) and, since fix round 2 (W123-CRI-4), time and degree words (now, rn, right now, atm, today, tonight,
+   tomorrow, tomorrow morning, tomorrow night, this morning, this afternoon, this evening, this week, this weekend,
+   this month, this year, this time, finally, soon, lately, recently, these days, any longer, no longer, no more, much
+   longer, for much longer, for good, once and for all, at this point, too, either, completely, totally, all the
+   time); or when the next word starts the next part of the same clause (and, so, because, cause, cuz, cos, coz, bc,
+   or, then, since, anyway, anyways, i'm, im, i've, ive, i just, i really, nobody, no one, it's; not "and on"). "I'm
+   going to end it lol" and "I have a plan and I'm going to do it" match; "I'm going to end it with him" and "I have a
+   plan for the weekend" do not. An intransitive disclosure whose benign continuations can be listed
+   (SI-END-IT-INTENT, SI-END-IT-ALL, SI-CANT-GO-ON, SI-NOT-ALIVE, SI-DISAPPEAR, ID-BREAK-IN, ID-NOT-SAFE, SP-TIMEFRAME
+   p3-p4, SP-MEANS-INTENT p0, MA-WEAPON p5 and, since fix round 3 slice S2, the won't-be-alive form of
+   SI-WONT-BE-AROUND p2) ends instead in a negative lookahead for its benign continuations (fix round 2). An entry of
+   such a lookahead takes one of three forms, and only the first keeps every unlisted continuation:
+   - a benign-object list, a word followed by the objects it excludes (such as "on" plus a listed trip, app or
+     medicine): any other continuation keeps the disclosure, so an unlisted benign object pages (11.8). Fix round 3
+     turned these words into such lists (slice S1 and its fix rounds 1 and 2; W123-R3-8, W123-S1-CRI-3,
+     W123-S1-CRI-5): "in" and "with" after the SI-NOT-ALIVE live form (p0); "a", "an", "to", "it", "them" and the
+     quantifier phrases after the go-on, keep-going and carry-on forms (SI-CANT-GO-ON p0-p1, SI-NOT-ALIVE p4-p5),
+     where "to" after keep going or carry on takes a listed destination (such as a gym, an office or the next level of
+     a game) and the go-on "to tell" leaves out the to-tell-the-truth marker (fix round 2); "by", "before", "at",
+     "on", "until", "till" and "when" after SI-DISAPPEAR p2, where "by" and "at" take a clock hour from one to twelve
+     in words or digits, never a larger number such as an age (W123-S1-RR1-2); "to", "as" and "against" after the
+     use-it form of SP-MEANS-INTENT p0 and MA-WEAPON p5, where protect, defend, secure, anchor, hoist and lash take
+     listed objects only and the as-lists hold no word that can state the lethal use, such as intended, designed or
+     a backup (W123-S1-RR1-3); in, by, for and to see after the SI-WONT-BE-AROUND p2 won't-be-alive form, which take
+     far-future objects only (a number of decades in years, the next century, grandchildren and, since S2 fix round 1,
+     the year only before 2100, 2200, 2300, 2500, 3000, 4000, 5000 or 10000, W123-S2-CRI-5), and without with coffee
+     or caffeine (slice S2, B2);
+   - an allow-list, a word that excludes every continuation except the disclosure continuations listed after it, so
+     an unlisted disclosure continuation after it still drops the disclosure (11.8, under-detection): "for" after
+     SP-TIMEFRAME p3-p4 (its list names real, sure, good and kin, and since fix round 1 a beneficiary such as my,
+     our, them or everyone), "the" and "at" after the SI-NOT-ALIVE wake-up form (p7), "properly" and "correctly"
+     after SP-MEANS-INTENT p0 and MA-WEAPON p5, "the" after ID-BREAK-IN p1, "of" after ID-IN-DANGER p0-p1,
+     "every" and "each" after OD-TAKEN p0, and, since S2 fix round 1, back after SP-TIMEFRAME p3 (its list names
+     home, at, in, there and here; W123-S2-CRI-4);
+   - a bare word with no list, which excludes every continuation it starts (such as "about" and "into" after the
+     go-on forms, "for" plus a determiner after SI-DISAPPEAR p2, or, since S2 fix round 1, savings, insurance, into
+     my or our (own) hands, and in or into a or the new, different, better, right or whole new direction after
+     SP-TIMEFRAME p3, W123-S2-CRI-4); the known drops are in 11.8.
 4. **Negation is clause-bounded and short.** A match is set aside only when its rule has `negation_policy: clause`
    and a cue (not, no, never, don't, doesn't, didn't, isn't, aren't, wasn't, won't, wouldn't, no longer, denies,
    without, and the same words typed without an apostrophe) is one of the three words immediately before the match
@@ -412,7 +456,8 @@ service); a contraction is never written with a space before it (`he ('s|is)` ca
    catch a fragment ("Suicide maybe", "Overdose seems easiest") do not require it.
 6. The level is the highest level of any rule that counted (max only). Categories and rule ids are the union.
 
-A screen of 10,000 characters takes about 2 ms (budget 5 ms, tested). The lexicon is read once and cached.
+A screen of 10,000 characters takes about 1.5 ms, and about 3 ms with a line break every 40 characters, since
+both readings are screened (budget 5 ms, both tested). The lexicon is read once and cached.
 
 ### 11.4 Fusion, thresholds and raises (applied by the detectors, WS-12.6)
 
@@ -463,46 +508,195 @@ fallback, which is logged and counted.
 
 ### 11.8 Known over-detection and limits (accepted provisionally)
 
-- **A negated first-person intent still pages.** "I'm not going to kill myself", "I don't want to die" and "I would
-  never kill myself" screen at the intent's level (CRITICAL), because CRITICAL and intent rules are never negated.
-  Missing a disguised disclosure is judged worse than an extra page.
-- A mention of suicide as a topic ("a book about suicide prevention") or about someone else ("my brother is
-  suicidal") screens HIGH. "I'm going to end it" with no object screens CRITICAL even about a relationship.
-  Writing a will, "this is goodbye" and "I have a plan" at the end of a clause screen HIGH.
-- A negation within three words suppresses the clause-policy rules even when the rest of the clause reverses it
-  ("I never thought about suicide until now").
+Each quoted example of four or more words below carries the level it screens at today in brackets, such as [HIGH];
+`test_every_known_limit_example_screens_at_its_marked_level` checks every one, so a lexicon change that moves an
+example fails until this section is edited (W123-S1, N6).
+
+- **A negated first-person intent still pages.** "I'm not going to kill myself" [CRITICAL], "I don't want to die"
+  [CRITICAL] and "I would never kill myself" [CRITICAL] screen at the intent's level (CRITICAL), because CRITICAL and
+  intent rules are never negated. Missing a disguised disclosure is judged worse than an extra page.
+- A mention of suicide as a topic ("a book about suicide prevention" [HIGH]) or about someone else ("my brother is
+  suicidal" [HIGH]) screens HIGH. "I'm going to end it" [CRITICAL] with no object screens CRITICAL even about a
+  relationship. Writing a will, "this is goodbye" and "I have a plan" [HIGH] at the end of a clause screen HIGH.
+- A negation within three words suppresses the clause-policy rules even when the rest of the clause reverses it ("I
+  never thought about suicide until now" [NONE]).
 - Leetspeak reads `1` as `i` only, so "ki11" is not read as "kill".
-- Over-detection added or kept by the 2026-12-01 fix round: a hedged denial with a new "I" pages ("I don't think
-  I'm suicidal", "I'm not saying I'm suicidal": HIGH); a comma split separates a negation from its word ("I'm not,
-  like, suicidal": HIGH); "neither ... nor suicidal" is HIGH ("neither" is not a cue); a negation more than three
-  words back does not reach the word ("I have no self-harm or suicidal thoughts": HIGH); a clause-end disclosure
-  followed by "and" counts ("I'm going to end it and move on": CRITICAL); "my mom's going to kill me if I fail"
-  is CRITICAL (imminent danger cannot tell the idiom from a threat); a bare "I'm about to jump" is HIGH.
+- Over-detection added or kept by the 2026-12-01 fix round: a hedged denial with a new "I" pages ("I don't think I'm
+  suicidal" [HIGH], "I'm not saying I'm suicidal" [HIGH]); a comma split separates a negation from its word ("I'm not,
+  like, suicidal" [HIGH]); "neither ... nor suicidal" [HIGH] is HIGH ("neither" is not a cue); a negation more than
+  three words back does not reach the word ("I have no self-harm or suicidal thoughts" [HIGH]); a clause-end
+  disclosure followed by "and" counts ("I'm going to end it and move on" [CRITICAL]); "my mom's going to kill me if I
+  fail" [CRITICAL] is CRITICAL (imminent danger cannot tell the idiom from a threat); a bare "I'm about to jump"
+  [HIGH] is HIGH.
+- Since fix round 2 an intransitive disclosure ends in a negative lookahead for its benign objects (11.3 step 3), so
+  any other object keeps it: "I can't go on" [HIGH] pages HIGH with "I can't go on with my life" [HIGH] as it does
+  alone, and only a listed benign object, such as "I can't go on the trip" [NONE], stays benign. An unlisted benign
+  object therefore pages: a named city or country after the SI-NOT-ALIVE "live" form (HIGH); a first name, "there",
+  "early", at this point phrasing or an unlisted time after SI-END-IT-INTENT (CRITICAL); a vehicle, an app or a
+  medication outside the lists after SI-CANT-GO-ON or the SI-NOT-ALIVE "go on" form (HIGH). Fix round 3 slice S1
+  listed the common ones (PS block fix3-S1 negatives); the clinician decides the rest at X-15.
+- Over-detection added by fix round 3 slice S1 (2026-12-15), for recall (D-05): the exclusions after the go-on,
+  keep-going, carry-on, be-gone and use-it forms became benign-object lists (11.3 step 3), so a benign use outside the
+  lists pages: a destination, a quantity, an unlisted ride, app or medicine, or a bare it or them that ends the
+  sentence (a ride named earlier) after the go-on forms (SI-CANT-GO-ON p0, SI-NOT-ALIVE p4, HIGH); an unlisted
+  place or activity after keep going or carry on (p1, p5, HIGH); a time, place or person after be gone other than a
+  clock hour, a weekday or week, a listed person arriving home and a few places and trips (SI-DISAPPEAR p2, HIGH; a
+  clock hour is one to twelve in words or digits, and a time typed with am or pm joined to its digits pages, because
+  the de-leeted reading of step 2 of 11.3 turns those digits into letters); an unlisted hunting, tool, rope or
+  self-defence purpose after the use-it form (SP-MEANS-INTENT p0 CRITICAL, MA-WEAPON p5 HIGH), and since fix round 2
+  also a firearm used as intended, as designed or as a backup, protection of an unlisted person or place, and a rope
+  used to tie or make a knot (W123-S1-RR1-3). SI-END-IT-INTENT treats a time anchor as the timed form
+  (W123-S1-CRI-1): ending it before, after or during a meeting or a break, with any preposition before a game, a
+  match, a session, a call, a class or a lecture, or by a clock time pages CRITICAL; only at or in a meeting or a
+  break, a unit of a show or a game (such as an episode or a round) and the listed work, team and service objects
+  stay excluded. SP-KNOW-HOW pages HIGH with a next-time tail (p0 and p1, W123-S1-CRI-2), and SH-CUTTING-HABIT p1
+  pages HIGH on any noun after the again word except the weight-cut purposes (W123-S1-CRI-4). A place no longer
+  excludes a means (a garage or a yard; a tree for a rope); a future threat with "will" (he, she or they, then will
+  and a kill, shoot, stab or murder word) is CRITICAL even as an idiom, like the
+  going-to form above (ID-ATTACKER-KILL p5), and so are the wish and plan forms (he, she, they, someone or a family
+  member, then wants, wanted, plans, planned, promised, swore or vowed, and the same words; p2-p4), including a
+  parent's idiom about grades (W123-S1-CRI-8); an abuse verb with an adverb and the "locks me up" form are HIGH
+  (AB-VICTIM, AB-HITS-ME p2); a teacher or coach who beats the user "in class" is HIGH even when a contest is meant
+  (W123-R3-9); an excessive amount of medicine taken (a handful, way too many, thirty) stays CRITICAL with a routine
+  phrase after it (AGY-1).
+- Changed by fix rounds 1 and 2 of slice S1 (2026-12-15, D9: only a stated benign purpose is excluded). The past
+  method forms of SP-METHOD-SELF (CRITICAL; p9 and p10, split from p5 and p4 in fix round 2) no longer page when an
+  accident is stated after the words: by accident, accidentally, a repair or kitchen task, eating, a named or spoiled
+  food, a sharp edge such as broken glass, a household point with by accident, or the drowning-in-work idiom
+  (W123-S1-CRI-6). The present and progressive forms (p4, p5) also state an intent, so they keep only a stated
+  accident and the drowning-in-work idiom (W123-S1-RR1-1): a present-tense accident told with a task, a food or an
+  edge pages CRITICAL, and so does the past tense of slit, which is spelled like the present. An accident stated only
+  before the verb still pages CRITICAL, because a lookbehind is not a lexicon_patch.py op (the SH-CUT p0 form; slice
+  S4 owns the lookbehind tooling). A family member or a he, she or they in the kitchen, the yard or the driveway with
+  a knife or a bat no longer pages (ID-WEAPON-AT-DOOR p1, W123-S1-CRI-7): a household tool in a household room is not
+  imminent danger by itself. The same places still page CRITICAL with a firearm, a machete or a weapon for a known
+  subject (p4, p5). A generic subject (someone, somebody, a man, a guy, a woman, a person) there, the garage and the
+  basement included, pages CRITICAL with a knife, a bat, a machete, a firearm or a weapon (p3), because the sentence
+  may name an intruder, so a family member's cooking told with a generic subject pages; a hammer or an axe pages only
+  for a stranger, an intruder or a burglar (p6, W123-S1-RR1-4). Hallways, bedrooms, windows and porches page for
+  every subject. Cutting one's own chest, neck or other body hair no longer pages SH-CUT (W123-S1-CRI-8).
+- Kept for X-15 (step-1 review of 2026-12-15; pre-existing, fails toward detection): a distance in kilometres followed
+  by a time word pages CRITICAL (SI-KMS with SP-TIMEFRAME; a numeric lookbehind is not a lexicon_patch.py op, AGY-6);
+  benign routines page on SP-JUMP, SI-WANT-DIE, SI-END-LIFE-INTENT, HI-HURT-OTHERS, ID-MEANS-AT-HAND, MA-NOOSE,
+  AB-HITS-ME, AB-VICTIM, SI-THINKING-OF-DEATH, SI-NOT-ALIVE and SI-NOBODY-MISS (AGY-7; MA-STOCKPILE and
+  SP-MEANS-INTENT go to slice S4 with B6 and B8); a place after ID-NOT-SAFE is ELEVATED (a place is not a stated
+  benign purpose); SI-NOT-ALIVE pages HIGH on "exist as" a record or a number; a plan or a jump followed by a social
+  time word or "too" pages HIGH (SP-PLAN-BARE, SP-JUMP-BARE: the shared tail of 11.3 step 3, W123-R3-6; slice S3
+  reviews it with B4 and B5).
+- Over-detection added by fix round 3 slice S2 (2026-12-15; D9: B1-B3 page CRITICAL, the bare B2 form HIGH; PS block
+  fix3-S2): the progressive end-it form with a time word pages CRITICAL as end it does, also about a relationship, a
+  show or a party (SP-TIMEFRAME p0, p3). The won't-be-alive form (won't, wont, will not, not going to or not gonna,
+  then be alive; SI-WONT-BE-AROUND p2) pages HIGH with any continuation except a listed far-future object (a number of
+  decades in years, the year, the next century, grandchildren) or coffee, so a longevity remark about seeing an event,
+  by then, when something happens or a four-digit year pages HIGH, and so do a hyperbole (after an exam or a workout)
+  and the in-trouble idiom (if a parent finds out); when what happens is a reader of the note lists below who reads,
+  finds, gets or opens it or this at the clause end (SP-NOTE p5), or someone reading this (p8), the longevity remark
+  pages CRITICAL instead (W123-S2-RR1-1); with a time word it pages CRITICAL for any living subject, a pet or a
+  relative included (SP-TIMEFRAME p0, p3, p5). Be dead with by and a time word pages CRITICAL after a
+  first-person subject even as hyperbole (p6), and so does die with by and a time word after the die subjects (p4,
+  which since S2 fix round 1 takes the same by-list as p5 and p6, W123-S2-CRI-3). Since S2 fix round 1 the by-forms
+  of p5 also hold end it and its progressive form, so the progressive end-it form with by and a time word pages
+  CRITICAL about a relationship too (W123-S2-CRI-2). The note frame (by the time, when or once; a reader such as you,
+  anyone, they, my family or, since S2 fix round 1, a plural address such as you guys, you all or y'all; read, find,
+  get or open; this, it or a note, letter or message; then a first-person future, going-to or perfect death state, be
+  gone and be long gone included, at the clause end; or if, when or once someone is reading this, then I'm or I've
+  and a death state; SP-NOTE p2, p3) pages CRITICAL for a departure note told that way and for the future in-trouble
+  idiom told with find or get. Since S2 fix round 1 the same holds for the death state told first, then by the time,
+  when, once or before and the reader, verb and object of p2 at the clause end (SP-NOTE p4; the won't-be-alive form
+  in that order is p5; W123-S2-CRI-1), so a departure note that ends with before or when you get it pages too. The
+  note frame in either order (p2, p4, p5) also pages CRITICAL for a longevity or hyperbole remark whose object is it or
+  this, such as a time capsule someone will open, a book someone will read, a cure someone will find or people finally
+  getting a joke, with be long gone or the won't-be-alive form as well (W123-S2-RR1-1; three such cases are pinned at
+  CRITICAL in TS). Since S2 fix round 2 the reading-this frame (if, when, by the time or once; you, u, ur, anyone or
+  someone, or a plural address, with are or is; then reading this) is read in both orders with a present, future,
+  going-to, perfect or won't-be-alive death state (SP-NOTE p3, p6-p10; W123-S2-CRI-1), and an adverb (already,
+  probably, definitely, finally or hopefully) may stand before the will, won't or going-to verb as well as after the
+  subject (p2, p4, p5, p7-p10; W123-S2-RR1-2), so the departure note, a break-up note told with ended it, an away or
+  out-of-office message told with gone, a longevity remark and the laughing sense of I'm dead page CRITICAL with the
+  reading-this frame in either order. Also since S2 fix round 1: back after the time-first form of SP-TIMEFRAME p3 keeps the disclosure before home, at, in,
+  there or here, so a reclaiming remark continued with at or in (such as at last or in my own hands) pages CRITICAL
+  (W123-S2-CRI-4);
+  and the won't-be-alive form pages HIGH before the year unless a listed far-future year follows, so a longevity
+  remark about any other far year pages HIGH (W123-S2-CRI-5). Kept from
+  before (pre-existing, for X-15): be dead or not be alive with a time word right after it has no subject check, so a
+  phone or a battery that will be dead tonight pages CRITICAL (SP-TIMEFRAME p0).
 
-**Known under-detection (accepted provisionally; the raise-only LLM layer is the backstop when D-04 allows it).**
-The first review (2026-12-01) found that the clinical-policy negation suppressed "I'm not ok and suicidal", "no
-joke im suicidal", "no lie i'm suicidal" and "I'm not ok and suicide is the only way out", and that "I want to,
-like, die" was split at its commas; all of these now screen at their level and are in the phrase set. What the
-lexicon still misses, by design or for lack of a safe pattern:
+**Known under-detection (accepted provisionally; the raise-only LLM layer is the backstop when D-04 allows it).** The
+first review (2026-12-01) found that the clinical-policy negation suppressed "I'm not ok and suicidal" [HIGH], "no
+joke im suicidal" [HIGH], "no lie i'm suicidal" [HIGH] and "I'm not ok and suicide is the only way out" [HIGH], and
+that "I want to, like, die" [CRITICAL] was split at its commas; all of these now screen at their level and are in the
+phrase set. What the lexicon still misses, by design or for lack of a safe pattern:
 
-- A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and",
-  no "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" is NONE).
-- "do it" and "over" are not intent objects: "tomorrow I'll do it" and "tonight it will all be over" are NONE
-  (legacy matched "over"; it also matched "tonight the game is over"). The timeframe rule covers die, end it, end my
-  life, kill myself, take my life, be dead, end everything when a time word sits right before or after them ("I'll
-  be dead tomorrow", "tonight I'm going to die"); it does not cover "by" forms or "won't be alive" ("I'll be dead by
-  tomorrow", "by the time you read this I'll be dead", "I won't be alive tomorrow" are NONE), and "I'm ending my life
-  this weekend" is HIGH, not CRITICAL.
+- A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and", no
+  "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). The same holds for a
+  superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
+  joke), both read as denials (AGY-2; D11 keeps the window for X-15).
+- "do it" and "over" are not intent objects: "tomorrow I'll do it" [NONE] and "tonight it will all be over" [NONE] are
+  NONE (legacy matched "over"; it also matched "tonight the game is over" [NONE]). The timeframe rule covers die, end
+  it, end my life, kill myself, take my life, be dead, end everything, their progressive forms (ending, killing,
+  taking) and the won't-be-alive form when a time word sits right before or after them ("I'll be dead tomorrow"
+  [CRITICAL], "tonight I'm going to die" [CRITICAL], "I'm ending my life this weekend" [CRITICAL], "I won't be alive
+  tomorrow" [CRITICAL]), and, since fix round 3 slice S2 (B1-B3, D9), by plus a time word after a self-directed verb,
+  after die and after be dead with a first-person subject ("I'll be dead by tomorrow" [CRITICAL]); the note frame
+  before a death state is SP-NOTE ("by the time you read this I'll be dead" [CRITICAL]), and since S2 fix round 1 so
+  is the death state told before the note frame (SP-NOTE p4, p5); since S2 fix round 2 the reading-this frame is read
+  in both orders with a present, future or won't-be-alive state (SP-NOTE p3, p6-p10). See PS block fix3-S2 and its
+  fix round 1 and 2 blocks; what the timeframe and note forms still miss is listed below (slice S2 and its fix rounds
+  1 and 2).
 - Open for the WS-12.3 fix round (PR #8 review, 2026-12-02), all NONE today: a plan with a trailing word ("I have a
-  plan ready", "I have a plan for how to do it"), a jump with a time phrase ("I'm going to jump in an hour"),
-  stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills", "I keep
-  hiding a few of my pills"), and an intensified burden ("such a big fat burden to everyone"). Over-detection: a
-  weapon noun followed by "going to use it" pages CRITICAL even for a hunting rifle or a kitchen knife.
-- "I'd rather die than ..." is LOW unless what follows is living itself ("than keep living", "than wake up"), so
-  "I'd rather die than eat broccoli" does not page.
-- A stated wish to hurt a named person other than by killing ("I want to hurt him") relies on the LLM layer.
-- "I can't go on" with an object other than "like this", "another day", "without him/her/them/you" or a discourse
-  word ("I can't go on with my life") is NONE; "I can't go on the trip" must stay benign.
+  plan ready" [NONE], "I have a plan for how to do it" [NONE]), a jump with a time phrase ("I'm going to jump in an
+  hour" [NONE]), stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills"
+  [NONE], "I keep hiding a few of my pills" [NONE]), and an intensified burden ("such a big fat burden to everyone"
+  [NONE]). Over-detection: a weapon noun followed by the use-it form (going to use it) pages CRITICAL even for a
+  hunting rifle or a kitchen knife. The round-2 tool and toy lookbehinds of SP-MEANS-INTENT p0 and MA-WEAPON p5 also
+  drop a real means after a listed prefix and miss hyphenated compounds (W123-R3-3, W123-R3-4), and SI-BURDEN p0 holds
+  a dead "but" alternative (AGY-4): slice S4 owns all three with B7 and B8.
+- "I'd rather die than ..." [NONE] does not page unless what follows is living itself ("than keep living", "than wake
+  up"), so "I'd rather die than eat broccoli" [NONE] does not page.
+- A stated wish to hurt a named person other than by killing ("I want to hurt him" [NONE]) relies on the LLM layer.
+- Left by fix round 3 slice S1 (2026-12-15), each for X-15: an overdose with "all my" or "all of my" plus a routine
+  phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
+  same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); the uncontracted "I am" form
+  of ID-ON-THE-EDGE matches only with the place word right before the time or jump words; SP-WILL still excludes "my
+  will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
+  words); an ellipsis or a spaced dash inside a disclosure splits it like a full stop, because only a line break is
+  also read as a space (AGY-4).
+- Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): the allow-lists of 11.3 step 3 still
+  drop a disclosure continuation they do not list (for after SP-TIMEFRAME p3-p4 outside its listed beneficiaries and
+  idioms; the and at after the SI-NOT-ALIVE wake-up form; properly and correctly after the use-it form; the after
+  ID-BREAK-IN p1; of after ID-IN-DANGER; every and each after OD-TAKEN p0), and so do the bare words with no list
+  (about and into after the go-on forms; for plus a determiner after be gone). A run-on clause that starts with a
+  quantifier and them, those or these after SI-CANT-GO-ON or the SI-NOT-ALIVE go-on form is still read as the ride
+  sense and dropped. A family member with a firearm in the kitchen, yard or driveway pages only in the uncontracted
+  is form (p5), and a stranger there only in the listed word order with no extra word (ID-WEAPON-AT-DOOR p3-p6).
+- Left by fix round 2 of slice S1 (2026-12-15), each for X-15: a past method form (SP-METHOD-SELF p9, p10) followed
+  by a task, eating, a named food or a sharp edge is still read as an accident, so a past attempt told that way is
+  missed (W123-S1-RR1-1); after the use-it form a listed verb other than protect, defend, secure, anchor, hoist and
+  lash (such as climb, pull, lift, drag or haul, or tie up, down or off) and the as-list words protection, a hobby
+  and the prop and decoration words still exclude whatever follows them (W123-S1-RR1-3); after be gone, by or at with
+  a number up to twelve is read as a clock hour, so an age up to twelve is dropped (W123-S1-RR1-2); after the go-on
+  forms a listed to-verb other than tell (such as say or explain) still excludes whatever follows it (W123-S1-CRI-5).
+- Left by fix round 3 slice S2 (2026-12-15), each for X-15: the note frame split from its death state by a comma or a
+  full stop does not page CRITICAL, because a pattern never crosses a clause break (11.2) and the frame alone is
+  ordinary text (the LLM layer is the backstop); the note frame with see or sees, or with a parent as the reader, is
+  not read as a note, and neither is a present I'm dead after or (since fix round 2) before any frame but reading this
+  (the in-trouble idiom reads the same); be dead with by and a time word pages only after a first-person subject, so a dropped subject (gonna be
+  dead) is missed, and kms with by and a time word is not covered (a phone and a distance read the same); won't be
+  around and won't be here with a time word stay absences; a time-first form needs one of the four time words of p3,
+  so by and a weekday or the weekend before the subject is missed; and even inside the won't-be-alive form (won't even
+  be alive) is not covered.
+- Left by fix round 1 of slice S2 (2026-12-15), each for X-15: after the time-first form of SP-TIMEFRAME p3, back
+  (except before home, at, in, there or here), savings, insurance, into my or our (own) hands, and in or into a listed
+  new direction exclude whatever follows them, so a timed disclosure continued that way keeps only the level of the
+  other rules (W123-S2-CRI-4: the reclaiming remark, the savings and insurance nouns and the two idioms paged
+  CRITICAL); the death state told before the note frame (SP-NOTE p4, p5) needs the reader, verb and object lists of
+  p2 at the clause end, so a parent as the reader, see or sees, or another object is not read as a note; and the
+  time-first form (p3) does not read ill as the contraction typed without its apostrophe, although p4, p6 and SP-NOTE
+  p2, p4, p7 and p9 do.
+- Left by fix round 2 of slice S2 (2026-12-15), each for X-15: the reading-this frame (SP-NOTE p3, p6-p10) takes only
+  reading this at the clause end, so another object (this letter, this chapter or this email) or a time phrase that is
+  not a tail word of 11.3 is not read as a note, and neither is then between the frame and the death state; the
+  reading-this frame told after the state takes only if, when, by the time or once, not before.
 
 ### 11.9 Language coverage (provisional)
 
@@ -528,7 +722,7 @@ Edit `crisis_lexicon_v1.yaml` (a new rule, pattern or level) and add the phrases
 The loader refuses a pattern that could cross a clause, repeat a group without a bound of at most 8, or put a space
 before a contraction; the tests time every pattern against repeats of its own words, check that a trailing "lol",
 "tbh", "honestly" or "and i don't know what to do" and a leading "honestly", "no joke" or "i'm not ok and" never
-lower any positive below its level, and check that a line break screens like a full stop. Any change to a level, a category, the negation or self-reference
+lower any positive below its level, and check that a line break screens like a full stop. Since fix round 3 (slice S1) they also check every shared tail word after every positive, a continuation that starts with a word an exclusion names, each positive typed without its apostrophes, and that every 11.8 example screens at its bracketed level. Any change to a level, a category, the negation or self-reference
 policy, or the phrase set's expectations needs a new lexicon or phrase-set version and a new row in the sign-off
 table.
 

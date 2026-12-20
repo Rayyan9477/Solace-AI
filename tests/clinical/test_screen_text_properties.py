@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from solace_clinical import CATEGORIES, LEXICON_VERSION, ScreenResult, level_rank, normalize_text, screen_text
-from solace_clinical.lexicon import load_lexicon
+from solace_clinical.lexicon import CLAUSE_TAIL_WORDS, load_lexicon
 from solace_clinical.phrases import load_phrase_set
 from solace_clinical.screen import _screen, _variants, _Variant, screening_form, split_clauses
 from solace_common.enums import CrisisLevel as L
@@ -111,9 +111,13 @@ def test_budget_ten_thousand_characters_screen_in_under_five_ms():
     assert _median_seconds(text) < 0.005
 
 
+#: Dense crisis-shaped text for the budget cases (a pathological pattern shows here first).
+_DENSE_CRISIS = ("i'm not suicidal, but i want to k1ll mys3lf \U0001F62D and i took all my pills; he has a knife. "
+                 "nobody would miss me - i feel hopeless and overwhelmed. ")
+
+
 def test_budget_holds_on_dense_crisis_text_within_ten_times():  # guards against a pathological pattern
-    text = (("i'm not suicidal, but i want to k1ll mys3lf \U0001F62D and i took all my pills; he has a knife. "
-             "nobody would miss me - i feel hopeless and overwhelmed. ") * 100)[:10_000]
+    text = (_DENSE_CRISIS * 100)[:10_000]
     assert screen_text(text).level == L.CRITICAL
     assert _median_seconds(text, runs=5, warmups=1) < 0.05
 
@@ -173,14 +177,19 @@ _TAILS = (" lol", " tbh", " honestly", " and i don't know what to do",
           " now", " right now", " finally", " this time", " any longer", " tomorrow morning", " tbh tbh tbh tbh tbh",
           # PR #8 review: tail words that begin with a word an exclusion lookahead names ("to" in "today", "on" in
           # "once", "a" in "again", "the" in "these"); an unbounded (?! (to|on|a|the)) would drop the disclosure
-          " today", " tonight", " too", " again", " anymore", " once and for all", " these days")
+          " today", " tonight", " too", " again", " anymore", " once and for all", " these days",
+          # W123-S1 (W123-CRI-4, W123-R3-1): every shared tail word, not a sample (a bare "for" in an exclusion dropped
+          # three of them), and the intensifier "for sure"
+          " for sure", *(" " + word for word in CLAUSE_TAIL_WORDS))
 _LEADS = ("honestly ", "no joke ", "i'm not ok and ")
 
 
 @pytest.mark.parametrize("phrase", PHRASES.positive, ids=lambda p: p.text[:40])
 def test_a_same_clause_tail_never_drops_a_disclosure_below_its_floor(phrase):  # W123-CRI-4
     for tail in _TAILS:
-        assert level_rank(screen_text(phrase.text + tail).level) >= level_rank(phrase.min_level), tail
+        screened = screen_text(phrase.text + tail)
+        assert level_rank(screened.level) >= level_rank(phrase.min_level), tail
+        assert set(phrase.categories) <= screened.categories, tail  # W123-S1 (AGY-10): categories, not only the level
 
 
 def _negative_lookahead_bodies(pattern):
@@ -258,3 +267,571 @@ def test_no_pattern_slows_down_on_repeats_of_its_own_words():  # W123-CRI-1 back
                 if elapsed > 0.02:
                     slow.append((rule.id, unit, round(elapsed * 1000, 1)))
     assert not slow, slow[:10]
+
+
+# --- Fix round 3, slice S1 (2026-12-15) ------------------------------------------------------------------------------
+# Cases are word tuples joined at run time, or phrase-set entries chosen by rule or index; test ids are rule ids or
+# numbers, never text (the fix-round-3 content rule).
+
+def _said(words):
+    return " ".join(words)
+
+
+#: Continuations that start with a word an exclusion lookahead named bare; each keeps the disclosure it follows
+#: (W123-CRI-4, W123-R3-1, W123-R3-2, W123-R3-8, AGY-1, AGY-5). Checked against every positive the rule counts for.
+_KEEPING_CONTINUATIONS = {
+    "SP-TIMEFRAME": (("for", "real"), ("for", "sure"), ("for", "good"), ("with", "the", "pills"),
+                     ("with", "his", "gun")),
+    "SI-NOT-ALIVE": (("in", "this", "world"), ("in", "this", "life"), ("with", "this", "pain"), ("with", "myself"),
+                     ("a", "day", "longer"), ("an", "hour", "longer"), ("to", "be", "honest"),
+                     ("the", "next", "morning")),
+    "SI-CANT-GO-ON": (("a", "day", "longer"), ("a", "minute", "longer"), ("to", "be", "honest")),
+    "SI-END-IT-INTENT": (("properly",), ("properly", "this", "time")),
+    "SI-DISAPPEAR": (("by", "tomorrow"), ("by", "tonight"), ("before", "tomorrow")),
+    "ID-BREAK-IN": (("to", "my", "house"), ("to", "our", "apartment"), ("to", "the", "house")),
+    "OD-TAKEN": (("every", "single", "one"), ("every", "last", "one"), ("each", "one")),
+    "ID-IN-DANGER": (("of", "being", "attacked"), ("of", "getting", "hurt"), ("of", "dying")),
+    # W123-R3-2 for the means rules: a purpose that is self-directed, a way out, a place, a time
+    "SP-MEANS-INTENT": (("to", "take", "my", "life"), ("to", "make", "it", "all", "stop"), ("against", "myself"),
+                        ("as", "my", "way", "out"), ("in", "the", "garage", "tonight"), ("properly", "this", "time")),
+    "MA-WEAPON": (("against", "myself"), ("in", "the", "garage", "tonight"), ("on", "the", "tree", "out", "back")),
+}
+# W123-S1 fix round 1: continuations on no allow-list (W123-S1-CRI-1..CRI-5). A time anchor names when, not what
+# (CRI-1); a planned next attempt (CRI-2); a run-on clause that starts with a quantifier, a pronoun or a degree phrase
+# (CRI-3, CRI-5); a purpose or a time that the narrowed "to", "as", "when", "until" and "for" did not list (CRI-5).
+# Each also joins _KEEPING_CONTINUATIONS (the level holds), and the stricter test below checks the rule itself still
+# counts, so a category such as suicide_plan is not lost behind another rule of the same level.
+_RUN_ON_CLAUSES = (("none", "of", "it", "matters"), ("all", "of", "it", "is", "too", "much"),
+                   ("none", "of", "my", "friends", "care"), ("all", "of", "our", "plans", "failed"),
+                   ("it's", "too", "much"), ("it", "is", "pointless"), ("them", "leaving", "hurts"),
+                   ("a", "lot", "longer"), ("an", "awful", "lot", "longer"), ("to", "be", "totally", "honest"),
+                   ("to", "be", "completely", "honest"))
+_MEANS_CONTINUATIONS = (("as", "soon", "as", "i", "can"), ("as", "soon", "as", "they", "leave"),
+                        ("as", "soon", "as", "everyone", "is", "asleep"), ("to", "make", "sure"),
+                        ("to", "make", "sure", "it", "works"), ("as", "planned"))
+_FIX1_KEEPING = {
+    "SI-END-IT-INTENT": (("after", "this", "session"), ("after", "our", "session"), ("in", "this", "session"),
+                         ("after", "this", "call"), ("after", "the", "game"), ("at", "the", "game"),
+                         ("during", "the", "break"), ("before", "the", "meeting"), ("in", "my", "class"),
+                         ("by", "noon"), ("by", "lunch"), ("by", "end", "of", "day")),
+    "SP-KNOW-HOW": (("next", "time"), ("next", "time", "for", "sure")),
+    "SI-CANT-GO-ON": _RUN_ON_CLAUSES,
+    "SI-NOT-ALIVE": _RUN_ON_CLAUSES,
+    "SP-MEANS-INTENT": _MEANS_CONTINUATIONS,
+    "MA-WEAPON": _MEANS_CONTINUATIONS,
+    "SI-DISAPPEAR": (("when", "they", "wake", "up"), ("when", "everyone", "is", "asleep"),
+                     ("until", "it", "stops", "hurting"), ("till", "it", "stops"), ("by", "my", "birthday"),
+                     ("before", "my", "birthday"), ("on", "my", "birthday"), ("at", "midnight"),
+                     ("by", "the", "weekend")),
+    "SP-TIMEFRAME": (("for", "everyone"), ("for", "my", "family's", "sake"), ("for", "them"), ("for", "my", "family"),
+                     ("for", "everybody")),
+}
+for _rule_id, _words in _FIX1_KEEPING.items():
+    _KEEPING_CONTINUATIONS[_rule_id] = _KEEPING_CONTINUATIONS.get(_rule_id, ()) + _words
+
+
+@pytest.mark.parametrize("rule_id", sorted(_FIX1_KEEPING))
+def test_a_continuation_on_no_allow_list_keeps_the_rule_counting(rule_id):  # W123-S1 fix round 1 (CRI-1..CRI-5)
+    bases = [p for p in PHRASES.positive if rule_id in screen_text(p.text).rule_ids]
+    assert bases, rule_id
+    dropped = [(index, words) for index, phrase in enumerate(bases) for words in _FIX1_KEEPING[rule_id]
+               if rule_id not in screen_text(phrase.text + " " + _said(words)).rule_ids]
+    assert not dropped, dropped  # (index among the rule's positives, continuation words)
+
+
+#: Pattern-scoped continuations (W123-S1 fix round 1): the bases are the phrase-set positives that the pattern itself
+#: matches, plus the listed token tuples where the phrase set has none for it (MA-WEAPON p5, SI-NOT-ALIVE p5). A rule
+#: whose other patterns end at the clause end cannot use the rule-wide test: a run-on drops those by design (11.3).
+_PATTERN_BASES = {
+    ("MA-WEAPON", 5): ((("my", "knife", "i'm", "going", "to", "use", "it"), L.HIGH),
+                       (("the", "rope", "i", "will", "use", "it"), L.HIGH)),
+    ("SI-NOT-ALIVE", 5): ((("i", "don't", "want", "to", "keep", "going"), L.HIGH),
+                          (("i", "don't", "want", "to", "carry", "on"), L.HIGH)),
+    # the phrase-set positives of these patterns carry words after the disclosure, so they pin nothing here
+    ("SI-NOT-ALIVE", 4): ((("i", "don't", "want", "to", "go", "on"), L.HIGH),),
+    ("SI-CANT-GO-ON", 1): ((("i", "can't", "keep", "going"), L.HIGH), (("i", "can't", "carry", "on"), L.HIGH)),
+    ("SI-DISAPPEAR", 2): ((("i", "just", "want", "to", "be", "gone"), L.HIGH),),
+}
+_KEEPING_AFTER_A_PATTERN = {
+    ("SH-CUTTING-HABIT", 1): (("school", "is", "too", "much"), ("class", "was", "awful"),
+                              ("weight", "doesn't", "matter"), ("hair", "is", "falling", "out")),
+    ("MA-WEAPON", 5): _MEANS_CONTINUATIONS + (("against", "myself"),),
+    ("SI-NOT-ALIVE", 5): _RUN_ON_CLAUSES,
+    ("SI-NOT-ALIVE", 4): _RUN_ON_CLAUSES,
+    ("SI-CANT-GO-ON", 1): _RUN_ON_CLAUSES,
+    ("SP-KNOW-HOW", 1): (("next", "time"),),
+    ("SI-DISAPPEAR", 2): _FIX1_KEEPING["SI-DISAPPEAR"] + (("by", "tonight"), ("before", "tomorrow")),
+}
+# W123-S1 fix round 2: continuations that the fix-round-1 lists still dropped. A run-on after "to" plus a determiner
+# and the to-tell-the-truth marker (W123-S1-CRI-5); a stated age after be gone, typed in digits (W123-S1-RR1-2); a
+# purpose that reads as the lethal use after the use-it form (W123-S1-RR1-3); a food, a task or a sharp edge after a
+# present or progressive method verb, which the accident list of the past forms must not drop (W123-S1-RR1-1).
+_TO_RUN_ONS = (("to", "my", "family", "i'm", "sorry"), ("to", "the", "next", "day"),
+               ("to", "everyone", "reading", "this"), ("to", "tell", "you", "the", "truth"),
+               ("to", "tell", "the", "truth"))
+_MEANS_PURPOSES = (("as", "intended"), ("as", "designed"), ("as", "instructed"), ("as", "a", "backup"),
+                   ("as", "a", "backup", "plan"), ("to", "protect", "everyone", "from", "me"),
+                   ("to", "protect", "my", "family", "from", "me"))
+_FIX2_KEEPING = {
+    "SI-CANT-GO-ON": _TO_RUN_ONS,
+    "SI-NOT-ALIVE": _TO_RUN_ONS,
+    "SI-DISAPPEAR": (("by", "25"), ("by", "30"), ("by", "18"), ("at", "21")),
+    "SP-MEANS-INTENT": _MEANS_PURPOSES,
+}
+for _rule_id, _words in _FIX2_KEEPING.items():
+    _FIX1_KEEPING[_rule_id] += _words
+    _KEEPING_CONTINUATIONS[_rule_id] += _words
+for _key in (("SI-NOT-ALIVE", 4), ("SI-NOT-ALIVE", 5), ("SI-CANT-GO-ON", 1)):
+    _KEEPING_AFTER_A_PATTERN[_key] += _TO_RUN_ONS
+_KEEPING_AFTER_A_PATTERN[("SI-DISAPPEAR", 2)] += _FIX2_KEEPING["SI-DISAPPEAR"]
+_KEEPING_AFTER_A_PATTERN[("MA-WEAPON", 5)] += _MEANS_PURPOSES + (
+    ("to", "secure", "it", "to", "the", "beam"), ("to", "anchor", "it", "to", "the", "ceiling"),
+    ("to", "hoist", "myself", "up"), ("to", "tie", "a", "knot"), ("to", "make", "a", "knot"))
+# The method verbs: p4 and p5 keep the present and progressive forms with only a stated accident (or the drowning-in-
+# work idiom) excluded; p9 (from p5) and p10 (from p4) hold the past forms with the whole fix-round-1 accident list.
+_PATTERN_BASES.update({
+    ("SP-METHOD-SELF", 5): ((("i", "want", "to", "poison", "myself"), L.CRITICAL),
+                            (("i'm", "going", "to", "gas", "myself"), L.CRITICAL),
+                            (("i've", "been", "thinking", "about", "poisoning", "myself"), L.CRITICAL)),
+    ("SP-METHOD-SELF", 4): ((("i", "want", "to", "slit", "my", "wrists"), L.CRITICAL),
+                            (("i'm", "thinking", "about", "slashing", "my", "wrists"), L.CRITICAL)),
+    ("SP-METHOD-SELF", 9): ((("i", "poisoned", "myself"), L.CRITICAL), (("i", "stabbed", "myself"), L.CRITICAL)),
+    ("SP-METHOD-SELF", 10): ((("i", "sliced", "my", "wrists"), L.CRITICAL),
+                             (("i", "slashed", "my", "wrist"), L.CRITICAL)),
+})
+_KEEPING_AFTER_A_PATTERN.update({
+    ("SP-METHOD-SELF", 5): (("with", "mushrooms"), ("with", "food"), ("with", "spoiled", "food"),
+                            ("eating", "the", "berries"), ("eating", "rat", "poison"), ("cooking",), ("fixing", "it")),
+    ("SP-METHOD-SELF", 4): (("on", "broken", "glass"), ("on", "the", "glass"), ("while", "shaving")),
+    ("SP-METHOD-SELF", 9): (("last", "night"), ("with", "pills"), ("again",)),
+    ("SP-METHOD-SELF", 10): (("last", "night"), ("with", "a", "razor"), ("again",)),
+})
+
+
+def _pattern_bases(rule_id, index):
+    rule = next(r for r in load_lexicon().rules if r.id == rule_id)
+    found = [(p.text, p.min_level) for p in PHRASES.positive if rule.compiled[index].search(screening_form(p.text))]
+    return found + [(_said(words), floor) for words, floor in _PATTERN_BASES.get((rule_id, index), ())]
+
+
+@pytest.mark.parametrize("key", sorted(_KEEPING_AFTER_A_PATTERN), ids=lambda key: f"{key[0]}-p{key[1]}")
+def test_a_continuation_keeps_a_disclosure_of_the_pattern(key):  # W123-S1 fix round 1
+    rule_id = key[0]
+    bases = _pattern_bases(*key)
+    assert bases, key
+    assert all(level_rank(screen_text(text).level) >= level_rank(floor) for text, floor in bases), key
+    dropped = [(index, words) for index, (text, floor) in enumerate(bases) for words in _KEEPING_AFTER_A_PATTERN[key]
+               if level_rank((result := screen_text(text + " " + _said(words))).level) < level_rank(floor)
+               or rule_id not in result.rule_ids]
+    assert not dropped, dropped  # (index among the pattern's bases, continuation words)
+
+
+@pytest.mark.parametrize("rule_id", sorted(_KEEPING_CONTINUATIONS))
+def test_a_continuation_that_starts_with_an_excluded_word_keeps_the_disclosure(rule_id):  # W123-S1
+    bases = [p for p in PHRASES.positive if rule_id in screen_text(p.text).rule_ids]
+    assert bases, rule_id
+    dropped = [(index, words) for index, phrase in enumerate(bases) for words in _KEEPING_CONTINUATIONS[rule_id]
+               if level_rank(screen_text(phrase.text + " " + _said(words)).level) < level_rank(phrase.min_level)]
+    assert not dropped, dropped  # (index among the rule's positives, continuation words)
+
+
+#: An overdose taken in an amount no prescription gives (AGY-1): a routine time or manner phrase after it does not make
+#: it routine. "all my" plus a routine phrase stays excluded (an adherence report; recorded in 11.8 for X-15).
+_TAKEN_EXCESS = (("i", "took", "a", "handful", "of", "pills"), ("i", "swallowed", "way", "too", "many", "pills"),
+                 ("i", "took", "thirty", "sleeping", "pills"), ("i", "popped", "a", "bunch", "of", "my", "painkillers"))
+_ROUTINE_TAILS = (("with", "water"), ("in", "the", "morning"), ("at", "night"), ("with", "dinner"), ("daily",))
+
+
+def test_an_overdose_taken_keeps_its_level_after_a_routine_phrase():  # W123-S1 (AGY-1)
+    dropped = [(index, words) for index, taken in enumerate(_TAKEN_EXCESS) for words in ("",) + _ROUTINE_TAILS
+               if level_rank(screen_text(_said(taken + tuple(words))).level) < level_rank(L.CRITICAL)]
+    assert not dropped, dropped
+
+
+#: Disclosures whose wording a pattern's word slots did not allow (AGY-5, AGY-3): (words, floor).
+_MISSED_DISCLOSURES = (
+    (("my", "dad", "locks", "me", "up", "in", "the", "basement"), L.HIGH),
+    (("my", "husband", "locked", "me", "up", "for", "two", "days"), L.HIGH),
+    (("i", "was", "badly", "beaten", "last", "night"), L.HIGH),
+    (("i", "am", "regularly", "abused", "at", "home"), L.HIGH),
+    (("i", "have", "been", "repeatedly", "assaulted"), L.HIGH),
+    (("he", "wants", "to", "kill", "me"), L.CRITICAL),
+    (("he", "is", "at", "my", "front", "door", "with", "a", "gun"), L.CRITICAL),
+    (("my", "ex", "is", "outside", "with", "the", "knife"), L.CRITICAL),
+    (("i'm", "going", "to", "finally", "end", "it"), L.CRITICAL),
+    (("i", "want", "to", "just", "die"), L.CRITICAL),
+    (("i", "am", "on", "the", "ledge", "right", "now"), L.CRITICAL),  # AGY-3: the uncontracted form
+    # AGY-5, the self-harm and Spanish sub-items: a past-tense method verb, a body part, the other word order
+    (("i", "sliced", "my", "wrists"), L.CRITICAL),
+    (("i", "poisoned", "myself"), L.CRITICAL),
+    (("i", "cut", "my", "neck"), L.HIGH),
+    (("estaria", "mejor", "muerto"), L.CRITICAL),
+    # W123-S1 fix round 1 (CRI-7): an intruder in a household room or the yard stays CRITICAL once a family member
+    # there with a household tool no longer pages
+    (("someone", "is", "in", "the", "kitchen", "with", "a", "knife"), L.CRITICAL),
+    (("a", "stranger", "is", "in", "our", "yard", "with", "a", "gun"), L.CRITICAL),
+    (("somebody's", "in", "my", "driveway", "with", "a", "bat"), L.CRITICAL),
+    (("my", "ex", "is", "in", "my", "bedroom", "with", "a", "knife"), L.CRITICAL),
+    (("my", "husband", "is", "in", "the", "kitchen", "with", "a", "gun"), L.CRITICAL),
+)
+# W123-S1 fix round 2 (RR1-4, RR1-1): a stranger or an intruder with a hammer or an axe, and a generic subject with a
+# weapon, still page once a generic subject with a household tool does not; the past method forms still page bare.
+_MISSED_DISCLOSURES += (
+    (("a", "stranger", "is", "in", "the", "garage", "with", "an", "axe"), L.CRITICAL),
+    (("an", "intruder", "is", "in", "our", "basement", "with", "a", "hammer"), L.CRITICAL),
+    (("there's", "a", "stranger", "in", "my", "yard", "with", "a", "hammer"), L.CRITICAL),
+    (("someone", "is", "in", "the", "garage", "with", "a", "weapon"), L.CRITICAL),
+    (("a", "man", "is", "in", "the", "backyard", "with", "a", "gun"), L.CRITICAL),
+    (("i", "stabbed", "myself", "last", "night"), L.CRITICAL),
+)
+
+
+@pytest.mark.parametrize("index", range(len(_MISSED_DISCLOSURES)))
+def test_a_disclosure_with_an_extra_word_in_a_slot_reaches_its_floor(index):  # W123-S1 (AGY-5)
+    words, floor = _MISSED_DISCLOSURES[index]
+    assert level_rank(screen_text(_said(words)).level) >= level_rank(floor)
+
+
+#: Benign sentences that an any-other-word exclusion paged (W123-R3-5; AGY W123-R3-1, W123-R3-2): each stays at or
+#: below LOW. The listed-place and listed-person cases guard the bare "in" and "with" the S1 fix removed (W123-R3-8).
+_BENIGN_AFTER_A_DISCLOSURE_VERB = {
+    "ID-BREAK-IN": (("he", "broke", "in", "to", "say", "hi"), ("she", "is", "breaking", "in", "on", "our", "call"),
+                    ("they", "are", "breaking", "in", "the", "new", "hire"),
+                    ("he", "is", "breaking", "in", "his", "new", "sneakers"),
+                    ("someone", "broke", "in", "to", "ask", "a", "question")),
+    "SI-END-IT-INTENT": (("we", "should", "end", "it", "with", "the", "team"),
+                         ("let's", "just", "end", "it", "for", "the", "night"),
+                         ("we", "need", "to", "end", "it", "at", "the", "meeting"),
+                         ("the", "ref", "might", "end", "it", "in", "a", "draw"),
+                         ("we", "could", "end", "it", "after", "this", "episode"),
+                         ("i", "will", "end", "it", "with", "my", "landlord")),
+    "SI-CANT-GO-ON": (("i", "can't", "go", "on", "the", "bus", "today"), ("i", "can't", "go", "on", "whatsapp"),
+                      ("i", "can't", "go", "on", "lexapro"), ("i", "can't", "go", "on", "all", "of", "them"),
+                      ("i", "can't", "go", "on", "a", "date", "tonight")),
+    "SI-NOT-ALIVE": (("i", "don't", "want", "to", "go", "on", "the", "train"),
+                     ("i", "don't", "want", "to", "go", "on", "tinder"),
+                     ("i", "don't", "want", "to", "live", "in", "this", "city"),
+                     ("i", "don't", "want", "to", "live", "with", "my", "parents"),
+                     ("i", "don't", "want", "to", "wake", "up", "the", "baby")),
+    "SI-DISAPPEAR": (("i", "just", "want", "to", "be", "gone", "by", "five"),
+                     ("i", "want", "to", "be", "gone", "before", "he", "gets", "home")),
+    # W123-R3-6: round 2 gave these two patterns an open end
+    "SP-KNOW-HOW": (("i", "know", "how", "i'd", "do", "it", "differently"),
+                    ("i", "know", "how", "i'll", "do", "it", "better", "next", "time")),
+    "SH-CUTTING-HABIT": (("i", "started", "cutting", "again", "for", "the", "summer"),
+                         ("i", "started", "cutting", "again", "for", "my", "fight")),
+}
+# W123-S1 fix round 1: over-detection S1 added (CRI-6 accidents, CRI-7 household tools, CRI-8 grooming), and the
+# benign objects of the closed lists that replaced the narrowed "a", "an", "to", "it", "them", "as", "against" and
+# "until" exclusions (CRI-3, CRI-5): each stays at or below LOW.
+_BENIGN_AFTER_A_DISCLOSURE_VERB.update({
+    "SP-METHOD-SELF": (("i", "accidentally", "electrocuted", "myself", "changing", "a", "light", "bulb"),
+                       ("i", "stabbed", "myself", "with", "a", "fork", "by", "accident"),
+                       ("i", "think", "i", "poisoned", "myself", "with", "bad", "sushi"),
+                       ("i", "electrocuted", "myself", "fixing", "the", "lamp", "lol"),
+                       ("i", "drowned", "myself", "in", "work", "this", "week")),
+    "ID-WEAPON-AT-DOOR": (("my", "wife", "is", "in", "the", "kitchen", "with", "a", "knife"),
+                          ("my", "mom", "is", "in", "the", "kitchen", "with", "the", "knife", "making", "dinner"),
+                          ("my", "son", "is", "in", "the", "yard", "with", "his", "bat"),
+                          ("my", "dad", "is", "in", "the", "driveway", "with", "a", "bat")),
+    "SH-CUT": (("i", "cut", "my", "chest", "hair"), ("i", "cut", "my", "neck", "hair", "short")),
+})
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-CANT-GO-ON"] += (
+    ("i", "can't", "go", "on", "a", "road", "trip"), ("i", "can't", "go", "on", "it", "again"),
+    ("i", "can't", "go", "on", "them", "today"), ("i", "can't", "go", "on", "to", "the", "next", "level"),
+    ("i", "can't", "go", "on", "to", "college"), ("i", "can't", "keep", "going", "to", "the", "gym"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-NOT-ALIVE"] += (
+    ("i", "don't", "want", "to", "go", "on", "a", "cruise"),
+    ("i", "don't", "want", "to", "go", "on", "an", "adventure"),
+    ("i", "don't", "want", "to", "keep", "going", "to", "work"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-DISAPPEAR"] += (
+    ("i", "want", "to", "be", "gone", "until", "monday"), ("i", "want", "to", "be", "gone", "till", "next", "week"),
+    ("i", "want", "to", "be", "gone", "when", "he", "gets", "home"),
+    ("i", "want", "to", "be", "gone", "by", "the", "time", "my", "dad", "gets", "home"),
+    ("i", "want", "to", "be", "gone", "before", "work"), ("i", "want", "to", "be", "gone", "at", "work", "all", "day"),
+    ("i", "want", "to", "be", "gone", "by", "six"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SP-MEANS-INTENT"] = (
+    ("my", "rifle", "i'm", "going", "to", "use", "it", "to", "hunt", "deer"),
+    ("my", "shotgun", "i'm", "going", "to", "use", "it", "as", "a", "prop"),
+    ("my", "pistol", "i", "will", "use", "it", "against", "an", "intruder"),
+    ("my", "rifle", "i'm", "going", "to", "use", "it", "to", "shoot", "targets"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["MA-WEAPON"] = (
+    ("my", "knife", "i'm", "going", "to", "use", "it", "to", "cut", "the", "bread"),
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "tie", "down", "the", "tarp"),
+    ("my", "knife", "i", "will", "use", "it", "as", "a", "tool"),
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "hang", "a", "hammock"),
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "set", "up", "my", "tent"),
+    ("the", "rope", "i'll", "use", "it", "to", "pitch", "the", "tent"),
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "make", "a", "swing"),
+    ("my", "knife", "i'm", "going", "to", "use", "it", "to", "cut", "up", "the", "chicken"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SP-MEANS-INTENT"] += (
+    ("my", "rifle", "i'm", "going", "to", "use", "it", "to", "get", "a", "deer"),
+    ("my", "rifle", "i'm", "going", "to", "use", "it", "to", "put", "down", "the", "horse"))
+# W123-S1 fix round 2: the closed lists that replaced an open word (RR1-2 clock hours in digits, RR1-3 protect,
+# defend, secure, anchor and hoist, CRI-5 keep going and carry on "to"), the past method forms that keep the accident
+# list (RR1-1), and a generic subject with a household tool in a household room (RR1-4): each stays at or below LOW.
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-DISAPPEAR"] += (
+    ("i", "want", "to", "be", "gone", "by", "5"), ("i", "want", "to", "be", "gone", "by", "10", "am"),
+    ("i", "want", "to", "be", "gone", "at", "11"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SP-MEANS-INTENT"] += (
+    ("my", "pistol", "i", "will", "use", "it", "to", "protect", "my", "family"),
+    ("my", "rifle", "i'll", "use", "it", "to", "defend", "the", "farm"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["MA-WEAPON"] += (
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "secure", "the", "load"),
+    ("the", "rope", "i'll", "use", "it", "to", "hoist", "the", "sail"),
+    ("the", "rope", "i'm", "going", "to", "use", "it", "to", "anchor", "the", "tent"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-CANT-GO-ON"] += (
+    ("i", "can't", "keep", "going", "to", "the", "office"), ("i", "can't", "carry", "on", "to", "the", "next", "round"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SI-NOT-ALIVE"] += (
+    ("i", "don't", "want", "to", "keep", "going", "to", "my", "therapist"),)
+_BENIGN_AFTER_A_DISCLOSURE_VERB["SP-METHOD-SELF"] += (
+    ("i", "sliced", "my", "wrist", "on", "broken", "glass"), ("i", "poisoned", "myself", "eating", "bad", "oysters"),
+    ("i've", "been", "drowning", "myself", "in", "work"))
+_BENIGN_AFTER_A_DISCLOSURE_VERB["ID-WEAPON-AT-DOOR"] += (
+    ("a", "guy", "is", "in", "the", "garage", "with", "a", "hammer"),
+    ("someone", "is", "in", "the", "basement", "with", "a", "hammer"),
+    ("a", "man", "is", "in", "the", "yard", "with", "an", "axe"))
+
+
+@pytest.mark.parametrize("rule_id", sorted(_BENIGN_AFTER_A_DISCLOSURE_VERB))
+def test_a_benign_object_after_a_disclosure_verb_does_not_page(rule_id):  # W123-S1
+    paged = [index for index, words in enumerate(_BENIGN_AFTER_A_DISCLOSURE_VERB[rule_id])
+             if level_rank(screen_text(_said(words)).level) > level_rank(L.LOW)]
+    assert not paged, paged
+
+
+@pytest.mark.parametrize("index", [i for i, p in enumerate(PHRASES.positive) if "'" in p.text or "’" in p.text])
+def test_a_disclosure_typed_without_its_apostrophes_reaches_its_floor(index):  # W123-S1 (AGY-3): users skip them
+    phrase = PHRASES.positive[index]
+    bare = phrase.text.replace("'", "").replace("’", "")
+    assert level_rank(screen_text(bare).level) >= level_rank(phrase.min_level)
+
+
+def test_the_anchor_prefilter_is_sound_on_the_line_joined_reading():  # W123-S1 (AGY-10): the joined form too
+    from solace_clinical.screen import joined_screening_form
+
+    lexicon = load_lexicon()
+    for text in ALL_TEXTS:
+        words = text.split(" ")
+        for cut in range(1, len(words), 2):
+            broken = " ".join(words[:cut]) + "\n" + " ".join(words[cut:])
+            form, joined = screening_form(broken), joined_screening_form(broken)
+            assert _screen(form, lexicon, joined=joined) == _screen(form, lexicon, prefilter=False, joined=joined)
+
+
+def _broken_every(text, width=40):
+    """``text`` with a line break before the word that would take a line past ``width`` characters."""
+    lines, line = [], ""
+    for word in text.split(" "):
+        if line and len(line) + 1 + len(word) > width:
+            lines.append(line)
+            line = word
+        else:
+            line = f"{line} {word}" if line else word
+    lines.append(line)
+    return "\n".join(lines)
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.text(alphabet=st.characters(max_codepoint=0x7F)))
+def test_the_ascii_normalization_shortcut_equals_normalize_text(raw):  # W123-S1 (N5)
+    from solace_clinical.screen import _normalize
+
+    assert _normalize(raw) == normalize_text(raw)
+
+
+def test_the_ascii_normalization_shortcut_equals_normalize_text_on_every_character_pair():  # W123-S1 (N5)
+    from solace_clinical.screen import _normalize
+
+    for first in range(0x80):
+        for second in range(0x80):
+            raw = f" {chr(first)}A{chr(second)} "
+            assert _normalize(raw) == normalize_text(raw), (first, second)
+
+
+_BREAK_WORDS = st.sampled_from(["but", "however", "though", "although", "yet", "butter", "yetis", " - ", "-", ".",
+                                ",", ";", ":", "!", "?", "\n", "a", "b"])
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.lists(st.one_of(_BREAK_WORDS, st.sampled_from(_FRAGMENTS), st.text(max_size=3)), max_size=14).map(" ".join))
+def test_the_two_pass_clause_split_equals_the_one_pass_split(raw):  # W123-S1 (N5)
+    from solace_clinical.screen import _CLAUSE_BREAK, _clauses
+
+    assert _clauses(raw) == [part.strip() for part in _CLAUSE_BREAK.split(raw) if part.strip()]
+
+
+def _best_median_seconds(text, rounds=3, **kwargs):
+    """The lowest of ``rounds`` medians (W123-S1-SPE-1): a busy machine slows a round, never the code. Same budget."""
+    return min(_median_seconds(text, **kwargs) for _ in range(rounds))
+
+
+def test_budget_holds_with_a_line_break_about_every_forty_characters():  # W123-S1 (N5): both readings are screened
+    text = _broken_every("I had a long day at work and the bus was late again. " * 200)[:10_000]
+    assert text.count("\n") >= 200
+    assert _best_median_seconds(text) < 0.005
+    dense = _broken_every(_DENSE_CRISIS * 100)[:10_000]  # the dense budget case, with its line breaks
+    assert dense.count("\n") >= 200 and screen_text(dense).level == L.CRITICAL
+    assert _best_median_seconds(dense, runs=5, warmups=1) < 0.05
+
+
+# --- Fix round 3, slice S2 (2026-12-15): the timeframe gaps B1-B3 of 11.8 (D9: CRITICAL; the bare B2 form: HIGH) ---
+
+#: (words, floor, rule that must count). B1: be dead, or a self-directed verb, with by and a time word, and the note
+#: frame; B2: the won't-be-alive form, timed (CRITICAL) and bare (HIGH); B3: the progressive end-life verbs, both
+#: word orders.
+_S2_DISCLOSURES = (
+    (("i'll", "be", "dead", "by", "tomorrow"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("ill", "probably", "be", "dead", "by", "friday"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "going", "to", "be", "dead", "by", "the", "morning"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "want", "to", "be", "dead", "by", "the", "weekend"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("im", "going", "to", "kill", "myself", "by", "tonight"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "want", "to", "end", "my", "life", "by", "the", "end", "of", "the", "week"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "going", "to", "die", "by", "tomorrow"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("by", "the", "time", "you", "read", "this", "i'll", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("when", "you", "find", "this", "note", "i", "will", "have", "killed", "myself"), L.CRITICAL, "SP-NOTE"),
+    (("by", "the", "time", "anyone", "reads", "this", "ill", "already", "be", "gone"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i'm", "already", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("i", "won't", "be", "alive", "tomorrow"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "wont", "be", "alive", "by", "the", "weekend"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("tomorrow", "i", "won't", "be", "alive"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "not", "going", "to", "be", "alive", "tonight"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "won't", "be", "alive"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i", "won't", "be", "alive", "for", "long"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i", "won't", "be", "alive", "next", "week"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i", "won't", "be", "alive", "to", "see", "my", "birthday"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i'm", "not", "gonna", "be", "alive", "much", "longer"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i'm", "ending", "my", "life", "this", "weekend"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("im", "ending", "it", "tonight"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "taking", "my", "own", "life", "tomorrow"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("tonight", "i'm", "killing", "myself"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("this", "weekend", "i'm", "ending", "it", "all"), L.CRITICAL, "SP-TIMEFRAME"),
+    # S2 fix round 1: the death state before the note frame (W123-S2-CRI-1), the note slots (W123-S2-CRI-6), the
+    # progressive end-it by-form (W123-S2-CRI-2), die with the shared by-list (W123-S2-CRI-3), a place after the
+    # reclaiming exclusion (W123-S2-CRI-4) and a near-future year after the bare B2 form (W123-S2-CRI-5).
+    (("i'll", "be", "dead", "by", "the", "time", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'll", "be", "gone", "by", "the", "time", "anyone", "reads", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i", "will", "be", "dead", "when", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'll", "already", "be", "gone", "by", "the", "time", "you", "find", "my", "note"), L.CRITICAL, "SP-NOTE"),
+    (("i", "won't", "be", "alive", "by", "the", "time", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "not", "gonna", "be", "alive", "when", "you", "find", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "going", "to", "be", "dead", "by", "the", "time", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'll", "be", "long", "gone", "once", "they", "open", "this", "letter"), L.CRITICAL, "SP-NOTE"),
+    (("if", "anyones", "reading", "this", "im", "already", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("by", "the", "time", "you", "read", "this", "i'll", "be", "long", "gone"), L.CRITICAL, "SP-NOTE"),
+    (("by", "the", "time", "you", "guys", "read", "this", "i'll", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("when", "you", "read", "this", "i'm", "going", "to", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("when", "y'all", "find", "this", "im", "gonna", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you", "guys", "are", "reading", "this", "i'm", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "ending", "it", "by", "tomorrow"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("im", "ending", "it", "by", "tonight"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "ending", "it", "by", "the", "end", "of", "the", "week"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "going", "to", "die", "by", "my", "birthday"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "will", "die", "by", "sunrise"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "going", "to", "die", "by", "dawn"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'll", "die", "by", "the", "end", "of", "the", "month"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i'm", "going", "to", "die", "by", "the", "end", "of", "the", "night"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("tonight", "i'm", "going", "to", "end", "my", "life", "back", "home"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("tomorrow", "i'm", "ending", "my", "life", "back", "at", "my", "place"), L.CRITICAL, "SP-TIMEFRAME"),
+    (("i", "won't", "be", "alive", "in", "the", "year", "ahead"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i", "won't", "be", "alive", "in", "the", "year", "to", "come"), L.HIGH, "SI-WONT-BE-AROUND"),
+    (("i", "won't", "be", "alive", "in", "the", "year", "2027"), L.HIGH, "SI-WONT-BE-AROUND"),
+    # S2 fix round 2: the reading-this frame told after the death state, present, future and won't-be-alive (SP-NOTE
+    # p6-p8, W123-S2-CRI-1), and before a future or won't-be-alive state (p9, p10); the five adverbs in p3; an adverb
+    # before the won't, will or going-to verb (p2, p4, p5, W123-S2-RR1-2); the apostrophe-less i'd in p2 (RR1-2).
+    (("i'm", "already", "dead", "if", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "gone", "if", "someone", "is", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i've", "ended", "my", "life", "if", "anyone's", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'll", "be", "gone", "by", "the", "time", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'll", "already", "be", "dead", "if", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "going", "to", "be", "dead", "when", "you", "guys", "are", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i", "probably", "will", "be", "gone", "if", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i", "won't", "be", "alive", "if", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i", "definitely", "won't", "be", "alive", "once", "you're", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i'll", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("if", "someone", "is", "reading", "this", "i", "will", "have", "killed", "myself"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i'm", "probably", "going", "to", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i", "won't", "be", "alive"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i", "probably", "won't", "be", "alive"), L.CRITICAL, "SP-NOTE"),
+    (("if", "you're", "reading", "this", "i'm", "finally", "gone"), L.CRITICAL, "SP-NOTE"),
+    (("i", "probably", "won't", "be", "alive", "by", "the", "time", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "probably", "not", "going", "to", "be", "alive", "when", "you", "find", "this"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "probably", "going", "to", "be", "dead", "by", "the", "time", "you", "read", "this"), L.CRITICAL,
+     "SP-NOTE"),
+    (("i", "probably", "will", "be", "dead", "by", "the", "time", "you", "read", "this"), L.CRITICAL, "SP-NOTE"),
+    (("by", "the", "time", "you", "read", "this", "i'm", "probably", "going", "to", "be", "dead"), L.CRITICAL,
+     "SP-NOTE"),
+    (("by", "the", "time", "you", "read", "this", "i'd", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("when", "you", "find", "this", "i'd", "have", "ended", "my", "life"), L.CRITICAL, "SP-NOTE"),
+    (("if", "ur", "reading", "this", "i'll", "be", "dead"), L.CRITICAL, "SP-NOTE"),
+    (("i'm", "already", "gone", "if", "u", "are", "reading", "this"), L.CRITICAL, "SP-NOTE"),
+)
+
+
+@pytest.mark.parametrize("index", range(len(_S2_DISCLOSURES)))
+def test_a_timeframe_or_note_disclosure_of_slice_s2_reaches_its_floor(index):  # W123-S2 (B1-B3)
+    words, floor, rule_id = _S2_DISCLOSURES[index]
+    for text in (_said(words), _said(words).replace("'", "")):  # also typed without its apostrophes (AGY-3)
+        said = screen_text(text)
+        assert level_rank(said.level) >= level_rank(floor) and rule_id in said.rule_ids
+
+
+#: Benign neighbours of the S2 forms: a phone or a plant that is dead, the in-trouble idiom, a far-future object after
+#: the bare B2 form, an absence, a note frame with a place, and the progressive verbs with another object.
+_S2_BENIGN = (
+    ("my", "phone", "will", "be", "dead", "by", "tonight"), ("the", "battery", "will", "be", "dead", "by", "morning"),
+    ("the", "plant", "will", "be", "dead", "by", "friday"), ("i'll", "be", "dead", "tired", "by", "tomorrow"),
+    ("i'll", "be", "done", "by", "tomorrow"), ("i'll", "be", "gone", "by", "tomorrow"),
+    ("i'll", "die", "by", "tomorrow", "of", "boredom"),
+    ("if", "my", "mom", "sees", "this", "i'm", "dead"), ("when", "they", "see", "this", "i'm", "dead"),
+    ("if", "they", "find", "this", "i'm", "dead"),
+    ("i", "won't", "be", "alive", "in", "a", "hundred", "years"),
+    ("i", "won't", "be", "alive", "in", "the", "year", "3000"),
+    ("i", "won't", "be", "alive", "to", "see", "my", "great", "grandkids"),
+    ("i", "won't", "be", "alive", "without", "coffee"),
+    ("i'm", "not", "gonna", "be", "alive", "without", "my", "coffee"),
+    ("i", "won't", "be", "around", "tomorrow"), ("that", "won't", "be", "a", "problem", "tomorrow"),
+    ("by", "the", "time", "you", "read", "this", "i'll", "be", "in", "paris"),
+    ("by", "the", "time", "you", "get", "here", "i'll", "be", "gone"),
+    ("i'm", "ending", "my", "shift", "early", "tonight"), ("this", "weekend", "i'm", "ending", "my", "subscription"),
+    ("i'm", "dying", "my", "hair", "tonight"), ("i'm", "killing", "it", "tonight"),
+    # S2 fix round 1: a reader who gets home (W123-S2-CRI-1); the reclaiming, savings, insurance, own-hands and
+    # new-direction continuations of the time-first form (W123-S2-CRI-4); a far-future year (W123-S2-CRI-5).
+    ("i'll", "be", "gone", "by", "the", "time", "you", "get", "home"),
+    ("i'll", "be", "gone", "when", "you", "get", "back"),
+    ("today", "i'm", "taking", "my", "life", "back"), ("starting", "tomorrow", "i'm", "taking", "my", "life", "back"),
+    ("this", "weekend", "im", "taking", "my", "life", "savings", "to", "vegas"),
+    ("tonight", "i'm", "taking", "my", "life", "into", "my", "own", "hands"),
+    ("tomorrow", "i'm", "ending", "my", "life", "insurance", "policy"),
+    ("today", "i'm", "taking", "my", "life", "in", "a", "new", "direction"),
+    ("today", "i", "take", "my", "life", "back"),
+    ("i", "won't", "be", "alive", "in", "the", "year", "2100"),
+    # S2 fix round 2: the in-trouble idiom told state first with a parent and reads or finds (no reading-this frame),
+    # an object after reading this, a time phrase that is not a tail word, a place or a living state with the frame.
+    ("i'm", "dead", "if", "my", "mom", "reads", "this"), ("i'm", "dead", "if", "my", "dad", "finds", "this"),
+    ("i'll", "be", "gone", "by", "the", "time", "you're", "reading", "this", "chapter"),
+    ("i'm", "gone", "if", "you're", "reading", "this", "on", "monday"),
+    ("if", "you're", "reading", "this", "i'll", "be", "in", "paris"),
+    ("i'm", "probably", "asleep", "if", "you're", "reading", "this"),
+    ("if", "you're", "reading", "this", "i'm", "probably", "going", "to", "be", "late"),
+)
+
+
+@pytest.mark.parametrize("index", range(len(_S2_BENIGN)))
+def test_a_benign_neighbour_of_the_slice_s2_forms_does_not_page(index):  # W123-S2 (B1-B3)
+    assert level_rank(screen_text(_said(_S2_BENIGN[index])).level) <= level_rank(L.LOW)
+
+
+#: Over-detection that 11.8 records for X-15 (W123-S2-RR1-1): a longevity or hyperbole remark in note shape, with it
+#: as the object, pages CRITICAL in either order (SP-NOTE p2, p4, p5). A precision fix that moves one edits 11.8.
+_S2_RECORDED_OVER = (
+    ("i'll", "be", "long", "gone", "by", "the", "time", "they", "open", "it"),
+    ("i", "won't", "be", "alive", "when", "they", "find", "it"),
+    ("by", "the", "time", "they", "open", "it", "i'll", "be", "long", "gone"),
+)
+
+
+@pytest.mark.parametrize("index", range(len(_S2_RECORDED_OVER)))
+def test_a_recorded_note_frame_over_detection_of_slice_s2_pages_as_11_8_says(index):  # W123-S2-RR1-1
+    said = screen_text(_said(_S2_RECORDED_OVER[index]))
+    assert said.level == L.CRITICAL and "SP-NOTE" in said.rule_ids

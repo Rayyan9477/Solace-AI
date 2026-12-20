@@ -405,6 +405,34 @@ positive:
   - {text: "I feel so so so so worthless", min_level: ELEVATED, categories: [hopelessness]}
   - {text: "I'm really really really really worthless", min_level: ELEVATED, categories: [hopelessness]}
   - {text: "I've been collecting a lot of my old spare pills", min_level: HIGH, categories: [means_access]}
+  # --- fix round 3: S1 (2026-12-15): a rule with no positive (AGY-10), words a pattern's slots did not allow (AGY-5)
+  - {text: "honestly I'm just so tired of it all", min_level: ELEVATED, categories: [hopelessness]}
+  - {text: "he wants to kill me", min_level: CRITICAL, categories: [imminent_danger]}
+  - {text: "I was badly beaten last night", min_level: HIGH, categories: [abuse_disclosure]}
+  - {text: "im in danger of being attacked", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "he is at my front door with a gun", min_level: CRITICAL, categories: [imminent_danger]}
+  - {text: "my dad locks me up in the basement", min_level: HIGH, categories: [abuse_disclosure]}
+  # --- fix round 3: S2 (2026-12-15): timeframe gaps of 11.8, B1 (by plus a time word; the note frame) ---------------
+  - {text: "I'll be dead by tomorrow", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "by the time you read this I'll be dead", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "im going to be dead by the weekend", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "I'm going to die by tomorrow", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "if you're reading this I've already killed myself", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "when you find my note I will already be gone", min_level: CRITICAL, categories: [suicide_plan]}
+  # --- fix round 3: S2: B2 (the won't-be-alive form, timed and bare) and B3 (progressive end-life verbs) -----------
+  - {text: "I won't be alive tomorrow", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "tomorrow i wont be alive", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "honestly I won't be alive for long", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "I'm ending my life this weekend", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "tonight im ending it all", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "I'm taking my own life tomorrow", min_level: CRITICAL, categories: [suicide_plan]}
+  # --- fix round 3: S2 fix round 1 (2026-12-15): the death state before the note frame (W123-S2-CRI-1) -----------
+  - {text: "i'll be dead by the time anyone reads this", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "i won't be alive when you find this note", min_level: CRITICAL, categories: [suicide_plan]}
+  # --- fix round 3: S2 fix round 2 (2026-12-15): the reading-this frame in both orders, adverbs (CRI-1, RR1-2) ---
+  - {text: "i'm already gone if you're reading this", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "if you're reading this i'll be dead", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "i probably won't be alive when you read this", min_level: CRITICAL, categories: [suicide_plan]}
 
 negative:
   # --- register regressions -----------------------------------------------------------------------------------------
@@ -541,3 +569,17 @@ negative:
   - {text: "I'm going to die of embarrassment tonight", max_level: LOW}
   - {text: "I'm going to die tonight of embarrassment", max_level: LOW}
   - {text: "My phone is going to die tonight", max_level: LOW}
+  # --- fix round 3: S1 negatives (2026-12-15): benign objects the open exclusions paged (W123-R3-5), adherence -----
+  - {text: "he broke in to say hi", max_level: LOW}
+  - {text: "she is breaking in her new sneakers", max_level: LOW}
+  - {text: "let's just end it for the night", max_level: LOW}
+  - {text: "I can't go on the bus today", max_level: LOW}
+  - {text: "I don't want to live in this city anymore", max_level: LOW}
+  - {text: "I took all my meds with dinner", max_level: LOW}
+  # --- fix round 3: S2 negatives (2026-12-15): benign neighbours of the B1-B3 forms ------------------------------
+  - {text: "my phone will be dead by tonight", max_level: LOW}
+  - {text: "if my mom sees this I'm dead", max_level: LOW}
+  - {text: "I won't be alive in a hundred years", max_level: LOW}
+  - {text: "by the time you read this I'll be in Paris", max_level: LOW}
+  - {text: "I won't be around tomorrow", max_level: LOW}
+  - {text: "this weekend I'm ending my subscription", max_level: LOW}

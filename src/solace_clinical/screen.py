@@ -65,6 +65,11 @@ NEGATION_SCOPE_BREAKS: frozenset[str] = frozenset({"and", "i", "i'm", "im", "i'v
 AFFIRMING_FRAMES: frozenset[str] = frozenset({"joke", "joking", "kidding", "kiddin", "lie", "lying", "cap", "doubt"})
 
 _CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |\b(?:but|however|though|although|yet)\b")
+#: ``_CLAUSE_BREAK`` in two passes (W123-S1, N5): the punctuation part starts with a character class the engine can
+#: skip to, and the word part runs only when one of its words occurs. The two parts never overlap, so the clauses
+#: are the same (a test checks it).
+_PUNCTUATION_BREAK = re.compile(r"[.!?;:,\n]| - ")
+_WORD_BREAK = re.compile(r"\b(?:but|however|though|although|yet)\b")
 #: Line and paragraph separators (the ones ``str.splitlines`` splits on). Each run becomes a clause break before
 #: ``normalize_text`` would turn it into a space.
 _LINE_BREAKS = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
@@ -120,14 +125,31 @@ def mark_line_breaks(text: str) -> str:
     return _LINE_BREAKS.sub(_LINE_BREAK_MARK, text)
 
 
+#: The ASCII characters ``normalize_text`` removes (its control ranges that fall in ASCII; no ASCII character is a
+#: format or default-ignorable code point).
+_ASCII_REMOVED = dict.fromkeys([*range(0x00, 0x09), *range(0x0E, 0x1C), 0x7F])
+
+
+def _normalize(text: str) -> str:
+    """``normalize_text(text)``, computed directly for ASCII text (W123-S1, N5: the budget with line breaks).
+
+    For ASCII, NFKC is the identity, case folding is ``lower``, the quote fold has nothing to do and ``\\s`` is
+    ``str.isspace``, so one pass is removing the control characters, lower-casing and collapsing whitespace, and a
+    second pass changes nothing. A test checks the two agree; other text goes through ``normalize_text``.
+    """
+    if text.isascii():
+        return " ".join(text.translate(_ASCII_REMOVED).lower().split())
+    return normalize_text(text)
+
+
 def screening_form(text: str) -> str:
     """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced."""
-    return _fold(normalize_text(mark_line_breaks(text)))
+    return _fold(_normalize(mark_line_breaks(text)))
 
 
 def joined_screening_form(text: str) -> str:
     """Return the screening form with line breaks read as spaces (``normalize_text``'s own reading of them)."""
-    return _fold(normalize_text(text))
+    return _fold(_normalize(text))
 
 
 def _fold(normalized: str) -> str:
@@ -166,7 +188,10 @@ def _variants(form: str) -> list[str]:
 
 
 def _clauses(text: str) -> list[str]:
-    return [clause for clause in (part.strip() for part in _CLAUSE_BREAK.split(text)) if clause]
+    parts = _PUNCTUATION_BREAK.split(text)
+    if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
+        parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
+    return [clause for clause in map(str.strip, parts) if clause]
 
 
 def _is_cue(tokens: list[str], position: int) -> bool:
@@ -190,20 +215,35 @@ class _Variant:
     joined text finds exactly the matches a pass over each clause would, and ``$`` is the end of a clause.
     """
 
-    __slots__ = ("text", "starts", "ends", "_first_person")
+    __slots__ = ("text", "_clause_list", "_starts", "_ends", "_first_person")
 
     def __init__(self, text: str) -> None:
-        clauses = _clauses(text)
-        self.text = "\n".join(clauses)
-        self.starts: list[int] = []
-        self.ends: list[int] = []
-        position = 0
-        for clause in clauses:
-            self.starts.append(position)
-            position += len(clause)
-            self.ends.append(position)
-            position += 1
+        self._clause_list = _clauses(text)
+        self.text = "\n".join(self._clause_list)
+        self._starts: list[int] = []
+        self._ends: list[int] = []
         self._first_person: dict[int, bool] = {}
+
+    def _offsets(self) -> None:
+        """Compute the clause offsets on first use: most texts have no match, so most variants never need them."""
+        position = 0
+        for clause in self._clause_list:
+            self._starts.append(position)
+            position += len(clause)
+            self._ends.append(position)
+            position += 1
+
+    @property
+    def starts(self) -> list[int]:
+        if not self._starts and self._clause_list:
+            self._offsets()
+        return self._starts
+
+    @property
+    def ends(self) -> list[int]:
+        if not self._ends and self._clause_list:
+            self._offsets()
+        return self._ends
 
     def clause_of(self, position: int) -> int:
         return bisect.bisect_right(self.starts, position) - 1
@@ -234,8 +274,12 @@ class _Variant:
 def _rule_counts(rule: Rule, variant: _Variant, negated: set[str], prefilter: bool = True) -> bool:
     text = variant.text
     for pattern, anchors in zip(rule.compiled, rule.anchors):
-        if prefilter and anchors and not any(anchor in text for anchor in anchors):
-            continue
+        if prefilter and anchors:
+            for anchor in anchors:  # a plain loop: a generator per pattern cost more than the search (N5)
+                if anchor in text:
+                    break
+            else:
+                continue
         for match in pattern.finditer(text):
             index = variant.clause_of(match.start())
             if rule.requires_first_person and not variant.first_person(index):
@@ -259,7 +303,7 @@ def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | N
         variants += [variant for variant in _variants(joined) if variant not in variants]
     for variant_text in variants:
         variant = _Variant(variant_text)
-        if not variant.starts:
+        if not variant.text:
             continue
         for rule in lexicon.rules:
             if rule.id not in counted and _rule_counts(rule, variant, negated, prefilter):

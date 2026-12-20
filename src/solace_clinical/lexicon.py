@@ -8,10 +8,11 @@ Each rule has a code-only ``id`` (no spaces), one risk ``category`` from ``CATEG
 regular-expression ``patterns`` written against the screening form of the text (lower case, see ``screen.py``),
 ``requires_first_person`` and ``negation_policy`` (``never`` or ``clause``). Authoring rules checked at load:
 every ``CRITICAL`` rule uses ``negation_policy: never``, every ``hopelessness`` rule is ``LOW`` or ``ELEVATED``, no
-pattern uses a construct that can match the newline between clauses, every repeated group has an upper bound of at
-most eight (an unbounded repeat of a group can backtrack exponentially and freeze the service, W123-CRI-1), and no
-literal space comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never match
-"he's", W123-CRI-2). Patterns compile with ``re.MULTILINE``.
+pattern uses a construct that can match the newline between clauses (an escaped newline or a class that holds one
+included), every repeated group has an upper bound of at most eight and holds no other repeated group (an unbounded
+or nested repeat of a group can backtrack exponentially and freeze the service, W123-CRI-1), and no literal space,
+alone or ending a group, comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never
+match "he's", W123-CRI-2; the group form since W123-S1). Patterns compile with ``re.MULTILINE``.
 
 ``$`` in a pattern means the end of the clause, after at most eight trailing discourse, time or degree words and
 closing symbols ("lol", "tbh", "honestly", "anymore", "now", "this time", ...), or just before a word that starts the
@@ -68,7 +69,7 @@ CLAUSE_TAIL_WORDS: tuple[str, ...] = (
     "idc", "omg", "ok", "okay", "pls", "plz", "please", "help", "help me", "honestly", "seriously", "literally",
     "really", "actually", "truly", "anymore", "any more", "again", "already", "ever", "forever", "at all", "man",
     "dude", "bro", "guys", "everyone", "everybody", "y'all", "tho", "i swear", "i think", "i guess", "i promise",
-    "i mean", "for real", "x", "xx",
+    "i mean", "for real", "for sure", "x", "xx",
     "now", "rn", "right now", "atm", "today", "tonight", "tomorrow", "tomorrow morning", "tomorrow night",
     "this morning", "this afternoon", "this evening", "this week", "this weekend", "this month", "this year",
     "this time", "finally", "soon", "lately", "recently", "these days", "any longer", "no longer", "no more",
@@ -244,18 +245,88 @@ def _starts_with_apostrophe(items: Any, sre: Any) -> bool:
     return False
 
 
+def _always_ends_with_space(items: Any, sre: Any) -> bool:
+    """Whether every match of the parsed sequence ``items`` ends with a space (a conservative answer)."""
+    for op, arg in reversed(list(items)):
+        if op is sre.AT or op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        if op is sre.LITERAL:
+            return bool(arg == ord(" "))
+        if op is sre.SUBPATTERN:
+            return _always_ends_with_space(arg[-1], sre)
+        if op is sre.BRANCH:
+            return all(_always_ends_with_space(branch, sre) for branch in arg[1])
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            return bool(arg[0] >= 1) and _always_ends_with_space(arg[2], sre)
+        return False
+    return False
+
+
+_NEWLINE_SINGLES: dict[str, bool] = {}
+
+
+def _single_matches_newline(item: Any, state: Any, sre: Any) -> bool:
+    """Whether a one-character item (a literal, a class, an escape) can match the newline between clauses."""
+    op, arg = item
+    if op is sre.LITERAL:
+        return bool(arg == ord("\n"))
+    if op not in (sre.NOT_LITERAL, sre.IN) or state is None:
+        return False  # "." never matches a newline: the dotall flag is refused by _CLAUSE_CROSSING
+    key = repr(item)
+    if key not in _NEWLINE_SINGLES:
+        compiler = importlib.import_module("re._compiler")
+        compiled = compiler.compile(sre.SubPattern(state, [item]), 0)
+        _NEWLINE_SINGLES[key] = compiled.fullmatch("\n") is not None
+    return _NEWLINE_SINGLES[key]
+
+
+def _repeats_a_group(op: Any, arg: Any, sre: Any) -> bool:
+    single = (sre.LITERAL, sre.NOT_LITERAL, sre.IN, sre.ANY)
+    return op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT) and arg[1] != 1 and not (
+        len(arg[2]) == 1 and arg[2][0][0] in single
+    )
+
+
+def _has_group_repeat(items: Any, sre: Any) -> bool:
+    for op, arg in items:
+        if _repeats_a_group(op, arg, sre):
+            return True
+        if op is sre.SUBPATTERN:
+            parts = [arg[-1]]
+        elif op is sre.BRANCH:
+            parts = list(arg[1])
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            parts = [arg[2]]
+        elif op in (sre.ASSERT, sre.ASSERT_NOT):
+            parts = [arg[1]]
+        else:
+            continue
+        if any(_has_group_repeat(part, sre) for part in parts):
+            return True
+    return False
+
+
 def _lint(items: Any, sre: Any) -> str | None:
     """Return why the parsed sequence ``items`` breaks a structural authoring rule, or ``None``."""
     single = (sre.LITERAL, sre.NOT_LITERAL, sre.IN, sre.ANY)
+    state = getattr(items, "state", None)
     for index, (op, arg) in enumerate(items):
-        if op is sre.LITERAL and arg == ord(" ") and _starts_with_apostrophe(items[index + 1:], sre):
+        # W123-S1 (AGY-11): a group that always ends with a space counts as the space ("(he |she )('s|is)").
+        spaced = (op is sre.LITERAL and arg == ord(" ")) or (
+            op is sre.SUBPATTERN and _always_ends_with_space([(op, arg)], sre)
+        )
+        if spaced and _starts_with_apostrophe(items[index + 1:], sre):
             return "has a space before an alternative that starts with an apostrophe (it can never match)"
+        if op in single and _single_matches_newline((op, arg), state, sre):
+            return "could match across clauses (it can match a newline)"  # W123-S1 (AGY-11): \x0a, [\t-\r] ...
         if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
             body = arg[2]
             if not (len(body) == 1 and body[0][0] in single) and (
                 arg[1] == sre.MAXREPEAT or arg[1] > MAX_GROUP_REPEAT
             ):
                 return f"repeats a group without an upper bound of at most {MAX_GROUP_REPEAT} (exponential backtracking)"
+            if _repeats_a_group(op, arg, sre) and _has_group_repeat(body, sre):
+                return "repeats a group inside a repeated group (the bounds multiply)"  # W123-S1 (AGY-11)
             parts = [body]
         elif op is sre.SUBPATTERN:
             parts = [arg[-1]]
