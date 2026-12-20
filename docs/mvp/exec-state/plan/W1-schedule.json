@@ -1,27 +1,5 @@
 [
  {
-  "id": "WS-06.3",
-  "phase": "A",
-  "title": "Consumer: bounded in-place retry, durable DLQ, malformed messages to the DLQ, idempotency recorded only after success",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 8,
-  "mutex": [
-   "src/solace_events/__init__.py",
-   "src/solace_events/consumer.py",
-   "src/solace_events/dead_letter.py",
-   "src/solace_events/errors.py",
-   "src/solace_events/postgres_stores.py",
-   "suite:src/solace_events",
-   "suite:tests/solace_events",
-   "tests/solace_events/test_consumer.py"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
   "id": "WS-06.5",
   "phase": "A",
   "title": "Transactional outbox publish(conn=) and JSONB parameters passed as objects",
@@ -29,6 +7,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 7,
+  "priority": 0,
   "mutex": [
    "src/solace_events/postgres_stores.py",
    "src/solace_events/publisher.py",
@@ -40,6 +19,33 @@
    "WS-06.3"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-03.6",
+  "phase": "A",
+  "title": "Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 6,
+  "priority": 0,
+  "mutex": [
+   ".env.example",
+   "Caddyfile",
+   "deploy/env/env-contract.yaml",
+   "docker-compose.prod.yml",
+   "docker-compose.yml",
+   "scripts/test/gen_e2e_env.py",
+   "suite:tests/deploy",
+   "tests/deploy/test_env_contract.py"
+  ],
+  "deps": [],
+  "extra_deps_rule": "R-21",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -50,6 +56,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 6,
+  "priority": 0,
   "mutex": [
    "src/solace_events/postgres_stores.py",
    "src/solace_events/publisher.py",
@@ -62,6 +69,35 @@
    "WS-06.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-03.19",
+  "phase": "A",
+  "title": "LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 5,
+  "priority": 0,
+  "mutex": [
+   ".env.example",
+   "deploy/env/env-contract.yaml",
+   "deploy/env/registry.py",
+   "docker-compose.prod.yml",
+   "docker-compose.yml",
+   "suite:tests/deploy",
+   "tests/deploy/test_env_contract.py"
+  ],
+  "deps": [
+   "WS-03.6",
+   "WS-09.18"
+  ],
+  "extra_deps_rule": "R-29",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -72,6 +108,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 5,
+  "priority": 0,
   "mutex": [
    "src/solace_events/consumer.py",
    "suite:src/solace_events",
@@ -82,6 +119,8 @@
    "WS-06.3"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -92,6 +131,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 5,
+  "priority": 0,
   "mutex": [
    "src/solace_events/__init__.py",
    "src/solace_events/dead_letter.py",
@@ -106,6 +146,63 @@
    "WS-06.6"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-07.7",
+  "phase": "A",
+  "title": "install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 5,
+  "priority": 0,
+  "mutex": [
+   "infrastructure/api_gateway/rate_limiting.py",
+   "src/solace_security/rate_limit.py",
+   "suite:infrastructure/api_gateway",
+   "suite:src/solace_security",
+   "suite:tests/realinfra/service-auth-authz",
+   "suite:tests/solace_security"
+  ],
+  "deps": [
+   "WS-07.6"
+  ],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-05.21",
+  "phase": "A",
+  "title": "W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 4,
+  "priority": 0,
+  "mutex": [
+   "docker-compose.test.yml",
+   "infrastructure/test/compose/llm-dev.yml",
+   "src/solace_testing/e2e.py",
+   "stack:e2e",
+   "suite:infrastructure/test",
+   "suite:src/solace_testing",
+   "suite:tests/solace_testing",
+   "tests/solace_testing/test_mvp_039_overlay_w1_env.py"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.4"
+  ],
+  "extra_deps_rule": "R-5,R-15,R-22",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -116,6 +213,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 4,
+  "priority": 0,
   "mutex": [
    "src/solace_events/__init__.py",
    "src/solace_events/_env.py",
@@ -131,25 +229,86 @@
    "WS-06.7"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
-  "id": "WS-09.3",
+  "id": "WS-14.4",
   "phase": "A",
-  "title": "generate() raises LLMUnavailableError and the fallback path returns LLMResult",
+  "title": "Slot 012 (W1 body): backup on-call flag and the account_tokens table",
   "review": "standard",
   "model": "sonnet",
-  "real_infra": false,
+  "real_infra": true,
   "height": 4,
+  "priority": 0,
   "mutex": [
-   "services/shared/__init__.py",
-   "services/shared/infrastructure/__init__.py",
-   "services/shared/infrastructure/llm_client.py",
-   "suite:services/shared",
-   "suite:tests/integration/phi-codec-audit-llm"
+   "migrations/versions/012_user_accounts.py",
+   "suite:migrations",
+   "suite:tests/realinfra/accounts-roster-consent-erasure",
+   "tests/migrations/test_chain_real_pg.py"
   ],
   "deps": [],
+  "extra_deps_rule": "R-17",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-04.7",
+  "phase": "A",
+  "title": "Alertmanager and the crisis-path alert rules, promtool-tested",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 3,
+  "priority": 0,
+  "mutex": [
+   "docker-compose.observability.yml",
+   "docs/runbooks/alerting.md",
+   "infrastructure/alertmanager/alertmanager.yml.tmpl",
+   "infrastructure/alertmanager/render-config.sh",
+   "infrastructure/prometheus/prometheus.yml",
+   "infrastructure/prometheus/rules/solace.yml",
+   "infrastructure/prometheus/tests/solace_rules_test.yml",
+   "suite:infrastructure/alertmanager",
+   "suite:infrastructure/prometheus",
+   "suite:tests/bootstrap",
+   "suite:tests/e2e"
+  ],
+  "deps": [
+   "WS-03.6"
+  ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-05.8",
+  "phase": "A",
+  "title": "W1 crisis fault suite and negative-phrase E2E written red",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 3,
+  "priority": 0,
+  "mutex": [
+   "docker-compose.test.yml",
+   "src/solace_testing/e2e.py",
+   "stack:e2e",
+   "suite:src/solace_testing",
+   "suite:tests/e2e",
+   "tests/e2e/expected_failures.yaml",
+   "tests/e2e/test_w1_crisis_faults.py",
+   "tests/e2e/test_w1_negative_phrases.py"
+  ],
+  "deps": [
+   "WS-05.21"
+  ],
+  "extra_deps_rule": "R-5,R-15",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -160,6 +319,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 3,
+  "priority": 0,
   "mutex": [
    "services/diagnosis_service/src/infrastructure/event_bridge.py",
    "services/notification-service/src/infrastructure/event_bridge.py",
@@ -180,117 +340,59 @@
    "WS-06.8"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
-  "id": "WS-09.18",
+  "id": "WS-12.4",
   "phase": "A",
-  "title": "Bedrock Converse provider, the only real-user LLM route in staging and production",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 3,
-  "mutex": [
-   "services/shared/infrastructure/llm_client.py",
-   "suite:services/shared",
-   "suite:tests/integration/phi-codec-audit-llm",
-   "tests/integration/phi-codec-audit-llm/test_mvp_d04_bedrock_provider.py"
-  ],
-  "deps": [
-   "WS-09.3"
-  ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-12.2",
-  "phase": "A",
-  "title": "solace_clinical core: normalization, max-only fusion and versioned crisis resources",
+  "title": "Slot 014 escalation decision columns (one auto decision per turn)",
   "review": "safety-critical",
   "model": "opus",
-  "real_infra": false,
+  "real_infra": true,
   "height": 3,
+  "priority": 0,
   "mutex": [
-   "src/solace_clinical/__init__.py",
-   "src/solace_clinical/escalation_reason.py",
-   "src/solace_clinical/fusion.py",
-   "src/solace_clinical/normalize.py",
-   "src/solace_clinical/resources.py",
-   "suite:src/solace_clinical",
-   "suite:tests/clinical"
+   "migrations/versions/014_safety.py",
+   "suite:migrations",
+   "suite:tests/realinfra/safety-detection-lexicon"
   ],
-  "deps": [],
-  "extra_deps_rule": "",
+  "deps": [
+   "WS-14.4"
+  ],
+  "extra_deps_rule": "R-16",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
-  "id": "WS-03.6",
+  "id": "WS-05.9",
   "phase": "A",
-  "title": "Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync",
+  "title": "Crisis-path alerting E2E, Alertmanager to mailpit, written red",
   "review": "safety-critical",
   "model": "opus",
   "real_infra": true,
   "height": 2,
-  "mutex": [
-   ".env.example",
-   "Caddyfile",
-   "deploy/env/env-contract.yaml",
-   "docker-compose.prod.yml",
-   "docker-compose.yml",
-   "suite:tests/deploy",
-   "tests/deploy/test_env_contract.py"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-05.21",
-  "phase": "A",
-  "title": "W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits",
-  "review": "security-critical",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 2,
-  "mutex": [
-   "docker-compose.test.yml",
-   "infrastructure/test/compose/llm-dev.yml",
-   "src/solace_testing/e2e.py",
-   "suite:infrastructure/test",
-   "suite:src/solace_testing",
-   "suite:tests/solace_testing",
-   "tests/solace_testing/test_mvp_039_overlay_w1_env.py"
-  ],
-  "deps": [
-   "WS-03.19",
-   "WS-07.7",
-   "WS-09.18",
-   "WS-09.4"
-  ],
-  "extra_deps_rule": "R-5",
-  "status": "todo"
- },
- {
-  "id": "WS-05.8",
-  "phase": "A",
-  "title": "W1 crisis fault suite and negative-phrase E2E written red",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 2,
+  "priority": 0,
   "mutex": [
    "docker-compose.test.yml",
    "src/solace_testing/e2e.py",
+   "stack:e2e",
    "suite:src/solace_testing",
    "suite:tests/e2e",
+   "suite:tests/solace_testing",
    "tests/e2e/expected_failures.yaml",
-   "tests/e2e/test_w1_crisis_faults.py",
-   "tests/e2e/test_w1_negative_phrases.py"
+   "tests/e2e/test_w1_crisis_alerting.py",
+   "tests/solace_testing/test_mvp_039_e2e_helpers.py"
   ],
   "deps": [
-   "WS-05.21"
+   "WS-04.7",
+   "WS-05.8"
   ],
-  "extra_deps_rule": "R-5",
+  "extra_deps_rule": "R-5,R-18,R-15",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -298,9 +400,10 @@
   "phase": "A",
   "title": "Backlog, lag and DLQ signals for the crisis pipeline",
   "review": "safety-critical",
-  "model": "sonnet",
+  "model": "opus",
   "real_infra": true,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "src/solace_events/consumer.py",
    "src/solace_events/metrics.py",
@@ -314,82 +417,9 @@
   "deps": [
    "WS-06.9"
   ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-07.2",
-  "phase": "A",
-  "title": "Malformed-claim tokens give 401, and the IF-17 identity claims reach AuthenticatedUser",
-  "review": "security-critical",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 2,
-  "mutex": [
-   "src/solace_security/auth.py",
-   "src/solace_security/middleware.py",
-   "suite:src/solace_security",
-   "suite:tests/solace_security"
-  ],
-  "deps": [
-   "WS-07.3"
-  ],
-  "extra_deps_rule": "R-4",
-  "status": "todo"
- },
- {
-  "id": "WS-07.3",
-  "phase": "A",
-  "title": "Service-token permission model, on-behalf-of tokens and outbound header helpers",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 2,
-  "mutex": [
-   "src/solace_security/auth.py",
-   "src/solace_security/service_auth.py",
-   "suite:src/solace_security",
-   "suite:tests/integration",
-   "suite:tests/solace_security",
-   "tests/integration/test_service_integration.py"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-07.6",
-  "phase": "A",
-  "title": "Bounded, self-sweeping in-memory rate-limit store",
-  "review": "security-critical",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 2,
-  "mutex": [
-   "infrastructure/api_gateway/rate_limiting.py",
-   "suite:infrastructure/api_gateway"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-09.4",
-  "phase": "A",
-  "title": "LLM settings read the documented keys and honour the PHI-egress decision",
-  "review": "standard",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 2,
-  "mutex": [
-   "services/shared/infrastructure/llm_client.py",
-   "suite:services/shared",
-   "suite:tests/integration/phi-codec-audit-llm"
-  ],
-  "deps": [
-   "WS-09.18"
-  ],
-  "extra_deps_rule": "",
+  "extra_deps_rule": "R-22",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -400,6 +430,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "docs/CLINICAL-VALIDATION.md",
    "src/solace_clinical/__init__.py",
@@ -415,48 +446,33 @@
   "deps": [
    "WS-12.2"
   ],
-  "extra_deps_rule": "",
-  "status": "todo"
+  "extra_deps_rule": "R-20",
+  "external": true,
+  "needs_network": false,
+  "status": "blocked"
  },
  {
-  "id": "WS-12.4",
+  "id": "WS-13.3",
   "phase": "A",
-  "title": "Slot 014 escalation decision columns (one auto decision per turn)",
+  "title": "Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records",
   "review": "safety-critical",
   "model": "opus",
   "real_infra": true,
   "height": 2,
+  "priority": 0,
   "mutex": [
-   "migrations/versions/014_safety.py",
+   "migrations/versions/015_notification.py",
    "suite:migrations",
-   "suite:tests/realinfra/safety-detection-lexicon"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-03.19",
-  "phase": "A",
-  "title": "LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   ".env.example",
-   "deploy/env/env-contract.yaml",
-   "deploy/env/registry.py",
-   "docker-compose.prod.yml",
-   "docker-compose.yml",
-   "suite:tests/deploy",
-   "tests/deploy/test_env_contract.py"
+   "suite:tests/migrations",
+   "suite:tests/realinfra/notification-alert-delivery",
+   "tests/migrations/test_chain_real_pg.py"
   ],
   "deps": [
-   "WS-03.6",
-   "WS-09.18"
+   "WS-12.4"
   ],
-  "extra_deps_rule": "",
+  "extra_deps_rule": "R-16,R-17",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -467,8 +483,10 @@
   "model": "opus",
   "real_infra": true,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "src/solace_infrastructure/runtime/bootstrap.py",
+   "stack:e2e",
    "suite:src/solace_infrastructure",
    "suite:tests/bootstrap"
   ],
@@ -477,53 +495,9 @@
    "WS-07.3",
    "WS-07.7"
   ],
-  "extra_deps_rule": "R-3",
-  "status": "todo"
- },
- {
-  "id": "WS-04.7",
-  "phase": "A",
-  "title": "Alertmanager and the crisis-path alert rules, promtool-tested",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "docker-compose.observability.yml",
-   "docs/runbooks/alerting.md",
-   "infrastructure/alertmanager/alertmanager.yml.tmpl",
-   "infrastructure/alertmanager/render-config.sh",
-   "infrastructure/prometheus/prometheus.yml",
-   "infrastructure/prometheus/rules/solace.yml",
-   "infrastructure/prometheus/tests/solace_rules_test.yml",
-   "suite:infrastructure/alertmanager",
-   "suite:infrastructure/prometheus",
-   "suite:tests/bootstrap",
-   "suite:tests/e2e"
-  ],
-  "deps": [
-   "WS-03.6"
-  ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-05.20",
-  "phase": "A",
-  "title": "tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned",
-  "review": "standard",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   "suite:tests/integration",
-   "tests/integration/test_sprint7_portkey_fallback.py"
-  ],
-  "deps": [
-   "WS-07.3",
-   "WS-09.3"
-  ],
-  "extra_deps_rule": "R-7",
+  "extra_deps_rule": "R-3,R-15",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -534,7 +508,9 @@
   "model": "opus",
   "real_infra": true,
   "height": 1,
+  "priority": 0,
   "mutex": [
+   "stack:e2e",
    "suite:tests/e2e",
    "suite:tests/e2e/phrase_recall",
    "tests/e2e/expected_failures.yaml",
@@ -547,8 +523,118 @@
    "WS-05.9",
    "WS-12.3"
   ],
-  "extra_deps_rule": "R-5",
+  "extra_deps_rule": "R-5,R-15",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
+ },
+ {
+  "id": "WS-06.14",
+  "phase": "A",
+  "title": "One topic registry with D-24 retention, created if missing when the event plane starts",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "src/solace_events/__init__.py",
+   "src/solace_events/config.py",
+   "src/solace_events/service_plane.py",
+   "src/solace_events/topics.py",
+   "src/solace_infrastructure/kafka",
+   "src/solace_infrastructure/kafka/topics.py",
+   "suite:src/solace_events",
+   "suite:src/solace_infrastructure",
+   "suite:tests/realinfra/event-plane",
+   "suite:tests/solace_events",
+   "suite:tests/solace_infrastructure",
+   "tests/solace_events/test_config.py",
+   "tests/solace_infrastructure",
+   "tests/solace_infrastructure/kafka/test_topics.py"
+  ],
+  "deps": [
+   "WS-06.10"
+  ],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-07.5",
+  "phase": "A",
+  "title": "One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "src/solace_security/auth.py",
+   "src/solace_security/middleware.py",
+   "suite:src/solace_security",
+   "suite:tests/realinfra/service-auth-authz",
+   "suite:tests/solace_security"
+  ],
+  "deps": [
+   "WS-07.2",
+   "WS-07.4"
+  ],
+  "extra_deps_rule": "R-4",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-12.F1",
+  "phase": "A",
+  "title": "Row-level security on the five unprotected safety tables",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "migrations/versions/014_safety.py",
+   "services/safety_service/src/infrastructure/repository.py",
+   "suite:migrations",
+   "suite:services/safety_service",
+   "suite:tests/migrations",
+   "tests/migrations/test_chain_real_pg.py",
+   "tests/realinfra/safety/test_mvp_041_safety_rls.py"
+  ],
+  "deps": [
+   "WS-06.9",
+   "WS-12.4",
+   "WS-13.3"
+  ],
+  "extra_deps_rule": "plan (controller Ruling 2026-11-03),R-16,R-17,R-19",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-05.20",
+  "phase": "A",
+  "title": "tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned",
+  "review": "standard",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "suite:tests/integration",
+   "tests/integration/test_sprint7_portkey_fallback.py"
+  ],
+  "deps": [
+   "WS-07.3",
+   "WS-09.3"
+  ],
+  "extra_deps_rule": "R-7",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
   "id": "WS-05.7",
@@ -557,7 +643,8 @@
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 1,
+  "height": 0,
+  "priority": 0,
   "mutex": [
    "src/solace_testing/__init__.py",
    "src/solace_testing/contracts.py",
@@ -581,59 +668,80 @@
    "WS-12.2"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
-  "id": "WS-05.9",
+  "id": "WS-06.3",
   "phase": "A",
-  "title": "Crisis-path alerting E2E, Alertmanager to mailpit, written red",
+  "title": "Consumer: bounded in-place retry, durable DLQ, malformed messages to the DLQ, idempotency recorded only after success",
   "review": "safety-critical",
   "model": "opus",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "docker-compose.test.yml",
-   "src/solace_testing/e2e.py",
-   "suite:src/solace_testing",
-   "suite:tests/e2e",
-   "tests/e2e/expected_failures.yaml",
-   "tests/e2e/test_w1_crisis_alerting.py"
-  ],
-  "deps": [
-   "WS-05.8"
-  ],
-  "extra_deps_rule": "R-5",
-  "status": "todo"
- },
- {
-  "id": "WS-06.14",
-  "phase": "A",
-  "title": "One topic registry with D-24 retention, created if missing when the event plane starts",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
   "mutex": [
    "src/solace_events/__init__.py",
-   "src/solace_events/config.py",
-   "src/solace_events/service_plane.py",
-   "src/solace_events/topics.py",
-   "src/solace_infrastructure/kafka",
-   "src/solace_infrastructure/kafka/topics.py",
+   "src/solace_events/consumer.py",
+   "src/solace_events/dead_letter.py",
+   "src/solace_events/errors.py",
+   "src/solace_events/postgres_stores.py",
    "suite:src/solace_events",
-   "suite:src/solace_infrastructure",
-   "suite:tests/realinfra/event-plane",
    "suite:tests/solace_events",
-   "suite:tests/solace_infrastructure",
-   "tests/solace_events/test_config.py",
-   "tests/solace_infrastructure",
-   "tests/solace_infrastructure/kafka/test_topics.py"
+   "tests/solace_events/test_consumer.py"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
+ },
+ {
+  "id": "WS-07.2",
+  "phase": "A",
+  "title": "Malformed-claim tokens give 401, and the IF-17 identity claims reach AuthenticatedUser",
+  "review": "security-critical",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "src/solace_security/auth.py",
+   "src/solace_security/middleware.py",
+   "suite:src/solace_security",
+   "suite:tests/solace_security"
   ],
   "deps": [
-   "WS-06.10"
+   "WS-07.3"
   ],
+  "extra_deps_rule": "R-4",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
+ },
+ {
+  "id": "WS-07.3",
+  "phase": "A",
+  "title": "Service-token permission model, on-behalf-of tokens and outbound header helpers",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "src/solace_security/auth.py",
+   "src/solace_security/service_auth.py",
+   "suite:src/solace_security",
+   "suite:tests/integration",
+   "suite:tests/solace_security",
+   "tests/integration/test_service_integration.py"
+  ],
+  "deps": [],
   "extra_deps_rule": "",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
   "id": "WS-07.4",
@@ -642,7 +750,8 @@
   "review": "security-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 1,
+  "height": 0,
+  "priority": 0,
   "mutex": [
    "src/solace_security/middleware.py",
    "suite:src/solace_security",
@@ -653,51 +762,95 @@
    "WS-07.3"
   ],
   "extra_deps_rule": "R-4",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
-  "id": "WS-07.5",
+  "id": "WS-07.6",
   "phase": "A",
-  "title": "One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation",
+  "title": "Bounded, self-sweeping in-memory rate-limit store",
   "review": "security-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "src/solace_security/auth.py",
-   "src/solace_security/middleware.py",
-   "suite:src/solace_security",
-   "suite:tests/realinfra/service-auth-authz",
-   "suite:tests/solace_security"
-  ],
-  "deps": [
-   "WS-07.2",
-   "WS-07.4"
-  ],
-  "extra_deps_rule": "R-4",
-  "status": "todo"
- },
- {
-  "id": "WS-07.7",
-  "phase": "A",
-  "title": "install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
   "mutex": [
    "infrastructure/api_gateway/rate_limiting.py",
-   "src/solace_security/rate_limit.py",
-   "suite:infrastructure/api_gateway",
-   "suite:src/solace_security",
-   "suite:tests/realinfra/service-auth-authz",
-   "suite:tests/solace_security"
+   "suite:infrastructure/api_gateway"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
+ },
+ {
+  "id": "WS-09.18",
+  "phase": "A",
+  "title": "Bedrock Converse provider, the only real-user LLM route in staging and production",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "services/shared/infrastructure/llm_client.py",
+   "suite:services/shared",
+   "suite:tests/integration/phi-codec-audit-llm",
+   "tests/integration/phi-codec-audit-llm/test_mvp_d04_bedrock_provider.py"
   ],
   "deps": [
-   "WS-07.6"
+   "WS-09.3"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
+ },
+ {
+  "id": "WS-09.3",
+  "phase": "A",
+  "title": "generate() raises LLMUnavailableError and the fallback path returns LLMResult",
+  "review": "standard",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "services/shared/__init__.py",
+   "services/shared/infrastructure/__init__.py",
+   "services/shared/infrastructure/llm_client.py",
+   "suite:services/shared",
+   "suite:tests/integration/phi-codec-audit-llm"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
+ },
+ {
+  "id": "WS-09.4",
+  "phase": "A",
+  "title": "LLM settings read the documented keys and honour the PHI-egress decision",
+  "review": "standard",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 0,
+  "priority": 0,
+  "mutex": [
+   "services/shared/infrastructure/llm_client.py",
+   "suite:services/shared",
+   "suite:tests/integration/phi-codec-audit-llm"
+  ],
+  "deps": [
+   "WS-09.18"
+  ],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
   "id": "WS-09.5",
@@ -706,7 +859,8 @@
   "review": "security-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 1,
+  "height": 0,
+  "priority": 0,
   "mutex": [
    "services/shared/infrastructure/llm_client.py",
    "suite:services/shared",
@@ -716,169 +870,147 @@
    "WS-09.4"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
-  "id": "WS-12.F1",
+  "id": "WS-12.2",
   "phase": "A",
-  "title": "Row-level security on the five unprotected safety tables",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "migrations/versions/014_safety.py",
-   "suite:migrations",
-   "suite:services/safety_service/tests",
-   "suite:tests/migrations",
-   "tests/migrations/test_chain_real_pg.py",
-   "tests/realinfra/safety/test_mvp_041_safety_rls.py"
-  ],
-  "deps": [
-   "WS-12.4"
-  ],
-  "extra_deps_rule": "plan (controller Ruling 2026-11-03)",
-  "status": "todo"
- },
- {
-  "id": "WS-13.3",
-  "phase": "A",
-  "title": "Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "migrations/versions/015_notification.py",
-   "suite:migrations",
-   "suite:tests/migrations",
-   "suite:tests/realinfra/notification-alert-delivery"
-  ],
-  "deps": [
-   "WS-12.4"
-  ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-14.4",
-  "phase": "A",
-  "title": "Slot 012 (W1 body): backup on-call flag and the account_tokens table",
-  "review": "standard",
-  "model": "sonnet",
-  "real_infra": true,
-  "height": 1,
-  "mutex": [
-   "migrations/versions/012_user_accounts.py",
-   "suite:migrations",
-   "suite:tests/realinfra/accounts-roster-consent-erasure"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-13.4",
-  "phase": "B",
-  "title": "Episode, token, risk-window and delivery repositories with per-recipient idempotency",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": true,
-  "height": 8,
-  "mutex": [
-   "services/notification-service/src/domain/episodes.py",
-   "services/notification-service/src/infrastructure/crisis_alert_repository.py",
-   "services/notification-service/src/infrastructure/delivery_repository.py",
-   "services/notification-service/tests/notification_fakes.py",
-   "services/notification-service/tests/notification_repo_contract.py",
-   "suite:services/notification-service",
-   "suite:tests/realinfra/notification-alert-delivery",
-   "tests/realinfra/notification-alert-delivery/conftest.py"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-13.5",
-  "phase": "B",
-  "title": "Real recipients through IF-08 with a service token, strict alert settings and the notification__user contract",
+  "title": "solace_clinical core: normalization, max-only fusion and versioned crisis resources",
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 8,
+  "height": 0,
+  "priority": 0,
   "mutex": [
-   "services/notification-service/src/domain/alert_settings.py",
-   "services/notification-service/src/domain/recipients.py",
-   "suite:services/notification-service",
-   "suite:tests/contracts/notification__user",
-   "tests/contracts/notification__user/care-team-unknown-user.get.json",
-   "tests/contracts/notification__user/care-team.get.json",
-   "tests/contracts/notification__user/on-call.get.json"
+   "src/solace_clinical/__init__.py",
+   "src/solace_clinical/escalation_reason.py",
+   "src/solace_clinical/fusion.py",
+   "src/solace_clinical/normalize.py",
+   "src/solace_clinical/resources.py",
+   "suite:src/solace_clinical",
+   "suite:tests/clinical"
   ],
   "deps": [],
   "extra_deps_rule": "",
-  "status": "todo"
+  "external": false,
+  "needs_network": false,
+  "status": "done"
  },
  {
-  "id": "WS-13.7",
+  "id": "WS-12.8",
   "phase": "B",
-  "title": "Crisis alert content, plain-text rendering, Date and Message-ID, TLS mode and bounded single attempts",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 8,
-  "mutex": [
-   "services/notification-service/src/domain/channels.py",
-   "services/notification-service/src/domain/service.py",
-   "services/notification-service/src/domain/templates.py",
-   "services/notification-service/src/main.py",
-   "services/notification-service/tests/test_channels.py",
-   "services/notification-service/tests/test_templates.py",
-   "suite:services/notification-service"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-13.6",
-  "phase": "B",
-  "title": "Crisis episodes and paging: coalescing, care team then on-call then fallback, one bounded attempt per recipient, pending pages retried by the pager",
+  "title": "Synchronous outbox publisher and category-only safety event payloads",
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
   "height": 7,
+  "priority": 1,
   "mutex": [
-   "services/notification-service/src/domain/alert_metrics.py",
-   "services/notification-service/src/domain/crisis_paging.py",
-   "services/notification-service/src/domain/episodes.py",
-   "services/notification-service/tests/notification_fakes.py",
-   "suite:services/notification-service"
+   "services/safety_service/src/events.py",
+   "services/safety_service/tests/test_crisis_event_flow.py",
+   "services/safety_service/tests/test_events.py",
+   "services/safety_service/tests/test_mvp_081_outbox_publisher.py",
+   "services/safety_service/tests/test_mvp_357_event_contracts.py",
+   "suite:services/safety_service"
   ],
   "deps": [
-   "WS-13.4",
-   "WS-13.5",
-   "WS-13.7"
+   "WS-12.6"
   ],
-  "extra_deps_rule": "",
+  "extra_deps_rule": "R-24",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
-  "id": "WS-10.1",
+  "id": "WS-11.3",
   "phase": "B",
-  "title": "Turn-scoped graph state and per-thread serialization",
+  "title": "main.py W1 wiring: graph from the runtime, honest readiness, peer validation, bootstrap-owned rate limiting",
+  "review": "standard",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 1,
+  "priority": 1,
+  "mutex": [
+   "services/orchestrator_service/src/main.py",
+   "suite:services/orchestrator_service"
+  ],
+  "deps": [
+   "WS-10.5",
+   "WS-11.2"
+  ],
+  "extra_deps_rule": "R-24",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-11.5",
+  "phase": "B",
+  "title": "The WebSocket speaks IF-12 (frames, safety.alert first, errors, subprotocol token)",
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 6,
+  "height": 1,
+  "priority": 1,
   "mutex": [
-   "services/orchestrator_service/src/langgraph/graph_builder.py",
-   "services/orchestrator_service/src/langgraph/state_schema.py",
+   "services/orchestrator_service/src/api.py",
+   "services/orchestrator_service/src/websocket.py",
    "suite:services/orchestrator_service"
   ],
+  "deps": [
+   "WS-10.5",
+   "WS-11.4"
+  ],
+  "extra_deps_rule": "R-24",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-12.18",
+  "phase": "B",
+  "title": "Optional ML libraries stay off unless explicitly enabled, so tests take the image's path",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 1,
+  "priority": 1,
+  "mutex": [
+   "services/safety_service/src/ml/keyword_detector.py",
+   "services/safety_service/src/ml/pattern_matcher.py",
+   "services/safety_service/src/ml/sentiment_analyzer.py",
+   "services/safety_service/tests/test_keyword_detector.py",
+   "services/safety_service/tests/test_mvp_086_ml_extras_parity.py",
+   "services/safety_service/tests/test_pattern_matcher.py",
+   "services/safety_service/tests/test_sentiment_analyzer.py",
+   "suite:services/safety_service"
+  ],
   "deps": [],
-  "extra_deps_rule": "",
+  "extra_deps_rule": "R-22,R-24",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-14.7",
+  "phase": "B",
+  "title": "Retire the private rate limiter once the runtime installs the shared one",
+  "review": "security-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 1,
+  "priority": 1,
+  "mutex": [
+   "services/user-service/src/main.py",
+   "services/user-service/tests/test_rate_limiting.py",
+   "suite:services/user-service"
+  ],
+  "deps": [],
+  "extra_deps_rule": "R-24",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -888,7 +1020,8 @@
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 6,
+  "height": 9,
+  "priority": 0,
   "mutex": [
    "services/safety_service/src/ml/llm_assessor.py",
    "services/safety_service/tests/test_llm_assessor.py",
@@ -896,67 +1029,8 @@
   ],
   "deps": [],
   "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-13.13",
-  "phase": "B",
-  "title": "Safety-event dispatcher verified against every producer's IF-20 event contract",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 6,
-  "mutex": [
-   "services/notification-service/src/consumers.py",
-   "suite:services/notification-service"
-  ],
-  "deps": [
-   "WS-10.3",
-   "WS-12.8",
-   "WS-13.6"
-  ],
-  "extra_deps_rule": "R-10",
-  "status": "todo"
- },
- {
-  "id": "WS-10.2",
-  "phase": "B",
-  "title": "Shared-lexicon screen in the precheck and the supervisor",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 5,
-  "mutex": [
-   "services/orchestrator_service/src/langgraph/crisis_screen.py",
-   "services/orchestrator_service/src/langgraph/graph_builder.py",
-   "services/orchestrator_service/src/langgraph/state_schema.py",
-   "services/orchestrator_service/src/langgraph/supervisor.py",
-   "suite:services/orchestrator_service",
-   "suite:tests/integration"
-  ],
-  "deps": [
-   "WS-10.1"
-  ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-10.3",
-  "phase": "B",
-  "title": "Crisis event content and a publisher that reports its outcome and retries a failed publish",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 5,
-  "mutex": [
-   "services/orchestrator_service/src/events.py",
-   "services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py",
-   "services/orchestrator_service/tests/test_mvp_357_event_contracts.py",
-   "suite:services/orchestrator_service",
-   "suite:tests/integration"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -966,7 +1040,8 @@
   "review": "safety-critical",
   "model": "opus",
   "real_infra": false,
-  "height": 5,
+  "height": 8,
+  "priority": 0,
   "mutex": [
    "services/safety_service/src/config.py",
    "services/safety_service/src/domain/crisis_detector.py",
@@ -985,6 +1060,199 @@
    "WS-12.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.4",
+  "phase": "B",
+  "title": "Episode, token, risk-window and delivery repositories with per-recipient idempotency",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 8,
+  "priority": 0,
+  "mutex": [
+   "services/notification-service/src/domain/episodes.py",
+   "services/notification-service/src/infrastructure/crisis_alert_repository.py",
+   "services/notification-service/src/infrastructure/delivery_repository.py",
+   "services/notification-service/tests/notification_fakes.py",
+   "services/notification-service/tests/notification_repo_contract.py",
+   "suite:services/notification-service",
+   "suite:tests/realinfra/notification-alert-delivery",
+   "tests/realinfra/notification-alert-delivery/conftest.py"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.5",
+  "phase": "B",
+  "title": "Real recipients through IF-08 with a service token, strict alert settings and the notification__user contract",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 8,
+  "priority": 0,
+  "mutex": [
+   "services/notification-service/src/domain/alert_settings.py",
+   "services/notification-service/src/domain/recipients.py",
+   "suite:services/notification-service",
+   "suite:tests/contracts/notification__user",
+   "tests/contracts/notification__user/care-team-unknown-user.get.json",
+   "tests/contracts/notification__user/care-team.get.json",
+   "tests/contracts/notification__user/on-call.get.json"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.7",
+  "phase": "B",
+  "title": "Crisis alert content, plain-text rendering, Date and Message-ID, TLS mode and bounded single attempts",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 8,
+  "priority": 0,
+  "mutex": [
+   "services/notification-service/src/domain/channels.py",
+   "services/notification-service/src/domain/service.py",
+   "services/notification-service/src/domain/templates.py",
+   "services/notification-service/src/main.py",
+   "services/notification-service/tests/test_channels.py",
+   "services/notification-service/tests/test_templates.py",
+   "suite:services/notification-service"
+  ],
+  "deps": [
+   "WS-13.F2"
+  ],
+  "extra_deps_rule": "R-30",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-10.3",
+  "phase": "B",
+  "title": "Crisis event content and a publisher that reports its outcome and retries a failed publish",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 7,
+  "priority": 0,
+  "mutex": [
+   "services/orchestrator_service/src/events.py",
+   "services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py",
+   "services/orchestrator_service/tests/test_mvp_357_event_contracts.py",
+   "suite:services/orchestrator_service",
+   "suite:tests/integration"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.6",
+  "phase": "B",
+  "title": "Crisis episodes and paging: coalescing, care team then on-call then fallback, one bounded attempt per recipient, pending pages retried by the pager",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 7,
+  "priority": 0,
+  "mutex": [
+   "services/notification-service/src/domain/alert_metrics.py",
+   "services/notification-service/src/domain/crisis_paging.py",
+   "services/notification-service/src/domain/episodes.py",
+   "services/notification-service/tests/notification_fakes.py",
+   "suite:services/notification-service"
+  ],
+  "deps": [
+   "WS-13.4",
+   "WS-13.5",
+   "WS-13.7"
+  ],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-10.1",
+  "phase": "B",
+  "title": "Turn-scoped graph state and per-thread serialization",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 6,
+  "priority": 0,
+  "mutex": [
+   "services/orchestrator_service/src/langgraph/graph_builder.py",
+   "services/orchestrator_service/src/langgraph/state_schema.py",
+   "suite:services/orchestrator_service"
+  ],
+  "deps": [],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.13",
+  "phase": "B",
+  "title": "Safety-event dispatcher verified against every producer's IF-20 event contract",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 6,
+  "priority": 0,
+  "mutex": [
+   "services/notification-service/src/consumers.py",
+   "suite:services/notification-service"
+  ],
+  "deps": [
+   "WS-10.3",
+   "WS-12.8",
+   "WS-13.6"
+  ],
+  "extra_deps_rule": "R-10",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-10.2",
+  "phase": "B",
+  "title": "Shared-lexicon screen in the precheck and the supervisor",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 5,
+  "priority": 0,
+  "mutex": [
+   "services/orchestrator_service/src/langgraph/crisis_screen.py",
+   "services/orchestrator_service/src/langgraph/graph_builder.py",
+   "services/orchestrator_service/src/langgraph/state_schema.py",
+   "services/orchestrator_service/src/langgraph/supervisor.py",
+   "suite:services/orchestrator_service",
+   "suite:tests/integration"
+  ],
+  "deps": [
+   "WS-10.1"
+  ],
+  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -995,6 +1263,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 5,
+  "priority": 0,
   "mutex": [
    "services/notification-service/src/consumers.py",
    "services/notification-service/src/domain/monitoring.py",
@@ -1008,6 +1277,8 @@
    "WS-13.13"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1018,6 +1289,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 4,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/agents/safety_agent.py",
    "services/orchestrator_service/src/langgraph/crisis_screen.py",
@@ -1029,6 +1301,8 @@
    "WS-10.3"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1039,6 +1313,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 4,
+  "priority": 0,
   "mutex": [
    "docs/CLINICAL-VALIDATION.md",
    "services/safety_service/src/domain/service.py",
@@ -1049,28 +1324,8 @@
    "WS-12.6"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-12.8",
-  "phase": "B",
-  "title": "Synchronous outbox publisher and category-only safety event payloads",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 4,
-  "mutex": [
-   "services/safety_service/src/events.py",
-   "services/safety_service/tests/test_crisis_event_flow.py",
-   "services/safety_service/tests/test_events.py",
-   "services/safety_service/tests/test_mvp_081_outbox_publisher.py",
-   "services/safety_service/tests/test_mvp_357_event_contracts.py",
-   "suite:services/safety_service"
-  ],
-  "deps": [
-   "WS-12.6"
-  ],
-  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1081,6 +1336,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 4,
+  "priority": 0,
   "mutex": [
    "services/notification-service/src/api.py",
    "services/notification-service/src/domain/ack_pages.py",
@@ -1092,6 +1348,8 @@
    "WS-13.8"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1102,6 +1360,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 3,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/langgraph/__init__.py",
    "services/orchestrator_service/src/langgraph/graph_builder.py",
@@ -1117,6 +1376,8 @@
    "WS-10.4"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1127,6 +1388,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 3,
+  "priority": 0,
   "mutex": [
    "services/safety_service/src/config.py",
    "services/safety_service/src/domain/escalation.py",
@@ -1149,6 +1411,8 @@
    "WS-12.8"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1159,6 +1423,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 3,
+  "priority": 0,
   "mutex": [
    "docs/runbooks/crisis-escalation.md",
    "services/notification-service/src/domain/crisis_paging.py",
@@ -1170,6 +1435,8 @@
    "WS-13.9"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1180,6 +1447,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 3,
+  "priority": 0,
   "mutex": [
    "services/user-service/src/api.py",
    "services/user-service/src/domain/service.py",
@@ -1191,6 +1459,8 @@
   ],
   "deps": [],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1201,6 +1471,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/langgraph/graph_builder.py",
    "services/orchestrator_service/src/response/safety_copy.py",
@@ -1210,6 +1481,8 @@
    "WS-10.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1220,6 +1493,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/agents/therapy_agent.py",
    "services/orchestrator_service/src/infrastructure/clients.py",
@@ -1233,6 +1507,8 @@
    "WS-10.4"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1243,6 +1519,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/api.py",
    "suite:services/orchestrator_service"
@@ -1252,6 +1529,8 @@
    "WS-10.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1262,6 +1541,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/safety_service/src/api.py",
    "services/safety_service/src/domain/service.py",
@@ -1274,6 +1554,8 @@
    "WS-12.9"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1284,6 +1566,7 @@
   "model": "sonnet",
   "real_infra": false,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/notification-service/src/api.py",
    "services/notification-service/src/main.py",
@@ -1294,6 +1577,8 @@
    "WS-13.10"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1304,6 +1589,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/user-service/src/domain/service.py",
    "services/user-service/src/infrastructure/postgres_repository.py",
@@ -1320,6 +1606,8 @@
    "WS-14.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1330,6 +1618,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 2,
+  "priority": 0,
   "mutex": [
    "services/user-service/src/api.py",
    "services/user-service/src/domain/service.py",
@@ -1346,6 +1635,8 @@
    "WS-14.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1356,6 +1647,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/langgraph/supervisor.py",
    "suite:services/orchestrator_service"
@@ -1364,6 +1656,8 @@
    "WS-10.5"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1374,6 +1668,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "services/orchestrator_service/src/langgraph/crisis_screen.py",
    "services/orchestrator_service/src/langgraph/graph_builder.py",
@@ -1385,45 +1680,8 @@
    "WS-10.6"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-11.3",
-  "phase": "B",
-  "title": "main.py W1 wiring: graph from the runtime, honest readiness, peer validation, bootstrap-owned rate limiting",
-  "review": "standard",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   "services/orchestrator_service/src/main.py",
-   "suite:services/orchestrator_service"
-  ],
-  "deps": [
-   "WS-10.5",
-   "WS-11.2"
-  ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-11.5",
-  "phase": "B",
-  "title": "The WebSocket speaks IF-12 (frames, safety.alert first, errors, subprotocol token)",
-  "review": "safety-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   "services/orchestrator_service/src/api.py",
-   "services/orchestrator_service/src/websocket.py",
-   "suite:services/orchestrator_service"
-  ],
-  "deps": [
-   "WS-10.5",
-   "WS-11.4"
-  ],
-  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1431,9 +1689,10 @@
   "phase": "B",
   "title": "Service permissions on every safety endpoint",
   "review": "security-critical",
-  "model": "sonnet",
+  "model": "opus",
   "real_infra": false,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "services/safety_service/src/api.py",
    "services/safety_service/tests/test_api.py",
@@ -1444,29 +1703,9 @@
   "deps": [
    "WS-12.10"
   ],
-  "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-12.18",
-  "phase": "B",
-  "title": "Optional ML libraries stay off unless explicitly enabled, so tests take the image's path",
-  "review": "safety-critical",
-  "model": "sonnet",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   "services/safety_service/src/ml/keyword_detector.py",
-   "services/safety_service/src/ml/pattern_matcher.py",
-   "services/safety_service/src/ml/sentiment_analyzer.py",
-   "services/safety_service/tests/test_keyword_detector.py",
-   "services/safety_service/tests/test_mvp_086_ml_extras_parity.py",
-   "services/safety_service/tests/test_pattern_matcher.py",
-   "services/safety_service/tests/test_sentiment_analyzer.py",
-   "suite:services/safety_service"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
+  "extra_deps_rule": "R-22",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1477,6 +1716,7 @@
   "model": "opus",
   "real_infra": false,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "services/notification-service/src/api.py",
    "services/notification-service/src/domain/service.py",
@@ -1488,23 +1728,8 @@
    "WS-13.11"
   ],
   "extra_deps_rule": "",
-  "status": "todo"
- },
- {
-  "id": "WS-14.7",
-  "phase": "B",
-  "title": "Retire the private rate limiter once the runtime installs the shared one",
-  "review": "security-critical",
-  "model": "opus",
-  "real_infra": false,
-  "height": 1,
-  "mutex": [
-   "services/user-service/src/main.py",
-   "services/user-service/tests/test_rate_limiting.py",
-   "suite:services/user-service"
-  ],
-  "deps": [],
-  "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
   "status": "todo"
  },
  {
@@ -1515,6 +1740,7 @@
   "model": "opus",
   "real_infra": true,
   "height": 1,
+  "priority": 0,
   "mutex": [
    "docs/runbooks/clinician-onboarding.md",
    "scripts/provision_clinician.py",
@@ -1529,6 +1755,428 @@
    "WS-14.8"
   ],
   "extra_deps_rule": "",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-03.F2",
+  "phase": "F",
+  "title": "test_p2_15_env_debug_disabled checks the env contract or .env.example instead of reading .env",
+  "review": "security-critical",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "suite:tests/security",
+   "tests/security/test_config_secrets_hardening.py"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-03.6",
+   "WS-04.6",
+   "WS-04.7",
+   "WS-05.20",
+   "WS-05.21",
+   "WS-05.22",
+   "WS-05.7",
+   "WS-05.8",
+   "WS-05.9",
+   "WS-06.10",
+   "WS-06.14",
+   "WS-06.3",
+   "WS-06.4",
+   "WS-06.5",
+   "WS-06.6",
+   "WS-06.7",
+   "WS-06.8",
+   "WS-06.9",
+   "WS-07.2",
+   "WS-07.3",
+   "WS-07.4",
+   "WS-07.5",
+   "WS-07.6",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.3",
+   "WS-09.4",
+   "WS-09.5",
+   "WS-10.1",
+   "WS-10.2",
+   "WS-10.3",
+   "WS-10.4",
+   "WS-10.5",
+   "WS-10.6",
+   "WS-10.7",
+   "WS-10.8",
+   "WS-11.2",
+   "WS-11.3",
+   "WS-11.4",
+   "WS-11.5",
+   "WS-12.10",
+   "WS-12.11",
+   "WS-12.18",
+   "WS-12.2",
+   "WS-12.3",
+   "WS-12.4",
+   "WS-12.5",
+   "WS-12.6",
+   "WS-12.7",
+   "WS-12.8",
+   "WS-12.9",
+   "WS-12.F1",
+   "WS-13.10",
+   "WS-13.11",
+   "WS-13.12",
+   "WS-13.13",
+   "WS-13.3",
+   "WS-13.4",
+   "WS-13.5",
+   "WS-13.6",
+   "WS-13.7",
+   "WS-13.8",
+   "WS-13.9",
+   "WS-14.4",
+   "WS-14.5",
+   "WS-14.6",
+   "WS-14.7",
+   "WS-14.8",
+   "WS-14.9"
+  ],
+  "extra_deps_rule": "R-25,R-32",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-05.F2",
+  "phase": "F",
+  "title": "The crisis alert E2E runs in dev and strict, with no target_wave 1 entry, no verify_email_via_sql shortcut, and the R-31 no-LLM-call assertion in the strict LLM-fault cases",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": true,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "stack:e2e",
+   "suite:tests/e2e",
+   "tests/e2e/expected_failures.yaml",
+   "tests/e2e/test_crisis_alert_e2e.py",
+   "tests/e2e/test_w1_crisis_faults.py"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-03.6",
+   "WS-04.6",
+   "WS-04.7",
+   "WS-05.20",
+   "WS-05.21",
+   "WS-05.22",
+   "WS-05.7",
+   "WS-05.8",
+   "WS-05.9",
+   "WS-06.10",
+   "WS-06.14",
+   "WS-06.3",
+   "WS-06.4",
+   "WS-06.5",
+   "WS-06.6",
+   "WS-06.7",
+   "WS-06.8",
+   "WS-06.9",
+   "WS-07.2",
+   "WS-07.3",
+   "WS-07.4",
+   "WS-07.5",
+   "WS-07.6",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.3",
+   "WS-09.4",
+   "WS-09.5",
+   "WS-10.1",
+   "WS-10.2",
+   "WS-10.3",
+   "WS-10.4",
+   "WS-10.5",
+   "WS-10.6",
+   "WS-10.7",
+   "WS-10.8",
+   "WS-11.2",
+   "WS-11.3",
+   "WS-11.4",
+   "WS-11.5",
+   "WS-12.10",
+   "WS-12.11",
+   "WS-12.18",
+   "WS-12.2",
+   "WS-12.3",
+   "WS-12.4",
+   "WS-12.5",
+   "WS-12.6",
+   "WS-12.7",
+   "WS-12.8",
+   "WS-12.9",
+   "WS-12.F1",
+   "WS-13.10",
+   "WS-13.11",
+   "WS-13.12",
+   "WS-13.13",
+   "WS-13.3",
+   "WS-13.4",
+   "WS-13.5",
+   "WS-13.6",
+   "WS-13.7",
+   "WS-13.8",
+   "WS-13.9",
+   "WS-14.4",
+   "WS-14.5",
+   "WS-14.6",
+   "WS-14.7",
+   "WS-14.8",
+   "WS-14.9"
+  ],
+  "extra_deps_rule": "R-25,R-31",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-12.F2",
+  "phase": "F",
+  "title": "The WS-10 and WS-13 clinical items are recorded in CLINICAL-VALIDATION 11.10, the record the clinician signs",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "docs/CLINICAL-VALIDATION.md"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-03.6",
+   "WS-04.6",
+   "WS-04.7",
+   "WS-05.20",
+   "WS-05.21",
+   "WS-05.22",
+   "WS-05.7",
+   "WS-05.8",
+   "WS-05.9",
+   "WS-06.10",
+   "WS-06.14",
+   "WS-06.3",
+   "WS-06.4",
+   "WS-06.5",
+   "WS-06.6",
+   "WS-06.7",
+   "WS-06.8",
+   "WS-06.9",
+   "WS-07.2",
+   "WS-07.3",
+   "WS-07.4",
+   "WS-07.5",
+   "WS-07.6",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.3",
+   "WS-09.4",
+   "WS-09.5",
+   "WS-10.1",
+   "WS-10.2",
+   "WS-10.3",
+   "WS-10.4",
+   "WS-10.5",
+   "WS-10.6",
+   "WS-10.7",
+   "WS-10.8",
+   "WS-11.2",
+   "WS-11.3",
+   "WS-11.4",
+   "WS-11.5",
+   "WS-12.10",
+   "WS-12.11",
+   "WS-12.18",
+   "WS-12.2",
+   "WS-12.3",
+   "WS-12.4",
+   "WS-12.5",
+   "WS-12.6",
+   "WS-12.7",
+   "WS-12.8",
+   "WS-12.9",
+   "WS-12.F1",
+   "WS-13.10",
+   "WS-13.11",
+   "WS-13.12",
+   "WS-13.13",
+   "WS-13.3",
+   "WS-13.4",
+   "WS-13.5",
+   "WS-13.6",
+   "WS-13.7",
+   "WS-13.8",
+   "WS-13.9",
+   "WS-14.4",
+   "WS-14.5",
+   "WS-14.6",
+   "WS-14.7",
+   "WS-14.8",
+   "WS-14.9"
+  ],
+  "extra_deps_rule": "R-25",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-12.F3",
+  "phase": "F",
+  "title": "An in-process strict integration test shows that an LLM crisis signal raises the fused level and triggers escalation when LLM_PHI_EGRESS_APPROVED is true and a bedrock_client_factory is injected",
+  "review": "safety-critical",
+  "model": "opus",
+  "real_infra": false,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "suite:tests/integration",
+   "tests/integration/test_strict_llm_crisis_escalation.py"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-03.6",
+   "WS-04.6",
+   "WS-04.7",
+   "WS-05.20",
+   "WS-05.21",
+   "WS-05.22",
+   "WS-05.7",
+   "WS-05.8",
+   "WS-05.9",
+   "WS-06.10",
+   "WS-06.14",
+   "WS-06.3",
+   "WS-06.4",
+   "WS-06.5",
+   "WS-06.6",
+   "WS-06.7",
+   "WS-06.8",
+   "WS-06.9",
+   "WS-07.2",
+   "WS-07.3",
+   "WS-07.4",
+   "WS-07.5",
+   "WS-07.6",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.3",
+   "WS-09.4",
+   "WS-09.5",
+   "WS-10.1",
+   "WS-10.2",
+   "WS-10.3",
+   "WS-10.4",
+   "WS-10.5",
+   "WS-10.6",
+   "WS-10.7",
+   "WS-10.8",
+   "WS-11.2",
+   "WS-11.3",
+   "WS-11.4",
+   "WS-11.5",
+   "WS-12.10",
+   "WS-12.11",
+   "WS-12.18",
+   "WS-12.2",
+   "WS-12.3",
+   "WS-12.4",
+   "WS-12.5",
+   "WS-12.6",
+   "WS-12.7",
+   "WS-12.8",
+   "WS-12.9",
+   "WS-12.F1",
+   "WS-13.10",
+   "WS-13.11",
+   "WS-13.12",
+   "WS-13.13",
+   "WS-13.3",
+   "WS-13.4",
+   "WS-13.5",
+   "WS-13.6",
+   "WS-13.7",
+   "WS-13.8",
+   "WS-13.9",
+   "WS-14.4",
+   "WS-14.5",
+   "WS-14.6",
+   "WS-14.7",
+   "WS-14.8",
+   "WS-14.9"
+  ],
+  "extra_deps_rule": "R-25,R-35",
+  "external": false,
+  "needs_network": false,
+  "status": "todo"
+ },
+ {
+  "id": "WS-13.F2",
+  "phase": "F",
+  "title": "aiosmtplib is bumped to the 5.x line that is safe from CR/LF injection, in the lock tooling's three files, with the notification suite green (the phase-B gate)",
+  "review": "security-critical",
+  "model": "sonnet",
+  "real_infra": false,
+  "height": 1,
+  "priority": 0,
+  "mutex": [
+   "env:venv-shared",
+   "requirements-dev.lock",
+   "requirements.in",
+   "requirements.lock",
+   "suite:services/notification-service"
+  ],
+  "deps": [
+   "WS-03.19",
+   "WS-03.6",
+   "WS-04.6",
+   "WS-04.7",
+   "WS-05.20",
+   "WS-05.21",
+   "WS-05.22",
+   "WS-05.7",
+   "WS-05.8",
+   "WS-05.9",
+   "WS-06.10",
+   "WS-06.14",
+   "WS-06.3",
+   "WS-06.4",
+   "WS-06.5",
+   "WS-06.6",
+   "WS-06.7",
+   "WS-06.8",
+   "WS-06.9",
+   "WS-07.2",
+   "WS-07.3",
+   "WS-07.4",
+   "WS-07.5",
+   "WS-07.6",
+   "WS-07.7",
+   "WS-09.18",
+   "WS-09.3",
+   "WS-09.4",
+   "WS-09.5",
+   "WS-12.2",
+   "WS-12.3",
+   "WS-12.4",
+   "WS-12.F1",
+   "WS-13.3",
+   "WS-14.4"
+  ],
+  "extra_deps_rule": "R-25,R-30",
+  "external": false,
+  "needs_network": true,
   "status": "todo"
  }
 ]

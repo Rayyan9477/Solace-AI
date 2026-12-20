@@ -12,8 +12,11 @@ Commands (run from anywhere; paths are resolved from this file's location):
   check                     Report invalid statuses and tasks missing from the tracker or the plans.
 
 Statuses: todo, in-progress, review, fixing, done, blocked, deferred.
+
+build, set and refresh run under the state lock of exec-state/tools/mvp_exec.py (W1 ruling R-34), so
+concurrent calls never lose a row; a call that cannot get the lock in time writes nothing and exits 1.
 """
-import argparse, json, os, re, sys, collections
+import argparse, importlib.util, json, os, re, sys, collections
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MVP = os.path.dirname(HERE)                       # docs/mvp
@@ -23,6 +26,7 @@ PLAN_REL = "../superpowers/plans/2026-10-18-mvp-remediation"
 TRACKER = os.path.join(MVP, "TRACKER.md")
 README = os.path.join(MVP, "README.md")
 DATA = os.path.join(MVP, "data", "tasks.json")
+EXEC_TOOL = os.path.join(MVP, "exec-state", "tools", "mvp_exec.py")
 DEFAULT_SCHEDULE = r"D:\tmp\mvp-plan\schedule_dag.json"
 STATUSES = ["todo", "in-progress", "review", "fixing", "done", "blocked", "deferred"]
 ACTIVE = {"in-progress", "review", "fixing"}
@@ -31,6 +35,24 @@ WAVE_NAMES = {0: "Build, migrate and boot", 1: "Crisis path", 2: "Chat turn and 
               3: "Privacy controls", 4: "Enterprise basics", 5: "Residual defects and release gate"}
 SUM_START, SUM_END = "<!-- mvp:summary:start -->", "<!-- mvp:summary:end -->"
 ROW_RE = re.compile(r"^\|\s*\[?(" + TID + r")\]?")
+_lock_tool = None
+
+
+def lock_tool():
+    """mvp_exec.py, loaded once: it owns the one state lock that both tools take."""
+    global _lock_tool
+    if _lock_tool is None:
+        spec = importlib.util.spec_from_file_location("mvp_exec_state_lock", EXEC_TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _lock_tool = module
+    return _lock_tool
+
+
+def write(path, text):
+    with lock_tool().state_lock(f"mvp_docs write {os.path.basename(path)}"):
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
 
 
 def slug(text):
@@ -198,7 +220,7 @@ def render(tasks, rows, meta):
         for k in gone:
             L.append(f"| {k} | `{rows[k]['status']}` | {rows[k]['notes']} |")
         L.append("")
-    open(TRACKER, "w", encoding="utf-8", newline="\n").write("\n".join(L))
+    write(TRACKER, "\n".join(L))
     return status
 
 
@@ -213,7 +235,7 @@ def refresh_readme(tasks, status):
         f"- Register entries fixed: **{s['fixed']} / {s['entries']}**.",
         "- Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).", "", SUM_END])
     text = open(README, encoding="utf-8").read()
-    open(README, "w", encoding="utf-8", newline="\n").write(replace_block(text, block))
+    write(README, replace_block(text, block))
 
 
 def tasks_from_tracker():
@@ -225,13 +247,8 @@ def tasks_from_tracker():
     return tasks
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build"); b.add_argument("--schedule")
-    st = sub.add_parser("set"); st.add_argument("task"); st.add_argument("status", choices=STATUSES); st.add_argument("--note")
-    sub.add_parser("refresh"); sub.add_parser("check")
-    a = ap.parse_args()
+def run(a):
+    """The writing commands; main() holds the state lock around the whole read-modify-write."""
     if a.cmd == "build":
         tasks = parse_plans()
         status = render(tasks, read_rows(), load_meta(a.schedule))
@@ -250,27 +267,42 @@ def main():
                 if a.note is not None:
                     cells[-1] = esc(a.note)
                 lines[i] = "| " + " | ".join(cells) + " |"
-        open(TRACKER, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+        write(TRACKER, "\n".join(lines))
         tasks = tasks_from_tracker()
         status = {k: v["status"] for k, v in read_rows().items()}
         text = open(TRACKER, encoding="utf-8").read()
-        open(TRACKER, "w", encoding="utf-8", newline="\n").write(replace_block(text, summary(tasks, status)[0]))
+        write(TRACKER, replace_block(text, summary(tasks, status)[0]))
         refresh_readme(tasks, status)
         print(f"{a.task} -> {a.status}")
     elif a.cmd == "refresh":
         tasks = tasks_from_tracker()
         status = {k: v["status"] for k, v in read_rows().items()}
         text = open(TRACKER, encoding="utf-8").read()
-        open(TRACKER, "w", encoding="utf-8", newline="\n").write(replace_block(text, summary(tasks, status)[0]))
+        write(TRACKER, replace_block(text, summary(tasks, status)[0]))
         refresh_readme(tasks, status)
         print("refreshed")
-    elif a.cmd == "check":
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); b.add_argument("--schedule")
+    st = sub.add_parser("set"); st.add_argument("task"); st.add_argument("status", choices=STATUSES); st.add_argument("--note")
+    sub.add_parser("refresh"); sub.add_parser("check")
+    a = ap.parse_args()
+    if a.cmd == "check":
         rows, tasks = read_rows(), parse_plans()
         bad = {k: v["status"] for k, v in rows.items() if v["status"] not in STATUSES}
         print("invalid statuses:", bad or "none")
         print("in plans, not in tracker:", sorted(set(tasks) - set(rows)) or "none")
         print("in tracker, not in plans:", sorted(set(rows) - set(tasks)) or "none")
         sys.exit(1 if bad else 0)
+    tool = lock_tool()
+    try:
+        with tool.state_lock(f"mvp_docs {a.cmd} {getattr(a, 'task', '')}".rstrip()):
+            run(a)
+    except tool.StateLockTimeout as exc:
+        sys.exit(f"mvp_docs {a.cmd}: {exc}")
 
 
 HEADER = """# MVP execution tracker
