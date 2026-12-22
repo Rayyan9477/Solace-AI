@@ -106,3 +106,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-01.F5) WS-01 lock owner: bump orjson and delete its three accepted entries as soon as a fixed release appears, or renew them by 2027-01-31.
 - [ ] (from WS-01.F5) WS-03 (compose/env owners): keep LangSmith tracing off in every environment while PYSEC-2026-4406 is open; it would make the orjson dumps() path live and send prompts to a third party.
 - [ ] (from WS-01.F5) WS-13.F2 (aiosmtplib 5): recompile both locks with the header command plus --no-annotate and --custom-compile-command "<header command>", writing onto the existing lock files so that every other pin is kept.
+- [ ] (from WS-14.4) WS-14.6/14.8/14.9: the table does not enforce single use or expiry. Consume with one UPDATE that requires token_hash, purpose, used_at IS NULL and expires_at > now(), RETURNING user_id. Store only the hash.
+- [ ] (from WS-14.4) WS-14 erasure / WS-12.12: the cascade fires only on a hard delete of the users row. A soft delete or pseudonymization must delete account_tokens rows explicitly.
+- [ ] (from WS-14.4) WS-14 consumers: users.is_backup exists only in the database; no entity or repository maps it yet.
+- [ ] (from WS-14.4) WS-12.4, WS-13.3, WS-12.F1 and every later slot owner (012 to 021): test_mvp_105_downgrade_to_011_removes_everything_later_slots_added now fails if your downgrade() leaves behind or loses any relation, RLS flag, column, constraint, index or policy. It does not check grants, functions, triggers or data, so test those in your own task.

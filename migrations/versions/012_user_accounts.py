@@ -1,4 +1,4 @@
-"""Slot 012: user accounts (roster, consent, erasure). Empty until filled.
+"""Slot 012: user accounts (roster, consent, erasure).
 
 Revision ID: 012_user_accounts
 Revises: 011_audit_trail
@@ -20,8 +20,9 @@ is created ``WITH (security_invoker = true)``.
 """
 from __future__ import annotations
 
-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
+import sqlalchemy as sa
+from alembic import context, op
+from sqlalchemy.dialects import postgresql
 
 # Alembic identifiers
 revision = "012_user_accounts"
@@ -36,8 +37,29 @@ def _is_postgres() -> bool:
 
 
 def upgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # MVP-105: the backup on-call flag. Nobody is a backup until someone says so.
+    op.add_column("users", sa.Column("is_backup", sa.Boolean(), nullable=False, server_default=sa.text("false")))
+    # MVP-230: one-time account tokens. Only a hash of a token is stored and every token expires. No RLS: a token
+    # is looked up before authentication, when there is no user context. DML for solace_app comes from 009.
+    op.create_table(
+        "account_tokens",
+        sa.Column("token_hash", sa.String(64), primary_key=True),
+        sa.Column("user_id", postgresql.UUID(as_uuid=True),
+                  sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("purpose", sa.String(32), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("used_at", sa.DateTime(timezone=True), nullable=True),
+        sa.CheckConstraint("purpose IN ('email_verification','account_setup')", name="ck_account_tokens_purpose"),
+    )
+    op.create_index("ix_account_tokens_user_purpose", "account_tokens", ["user_id", "purpose"])
 
 
 def downgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    op.drop_index("ix_account_tokens_user_purpose", table_name="account_tokens")
+    op.drop_table("account_tokens")
+    op.drop_column("users", "is_backup")

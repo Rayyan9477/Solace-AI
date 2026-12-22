@@ -68,6 +68,48 @@ async def test_mvp_001_downgrade_base_then_upgrade_head_round_trips(pg_server, f
     assert (await _fetch(su, "SELECT version_num FROM alembic_version"))[0]["version_num"] == chain_head()
 
 
+_SCHEMA_SNAPSHOT_SQL = """
+WITH t AS (SELECT c.* FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S'))
+SELECT format('relation %s kind=%s rls=%s force=%s', relname, relkind, relrowsecurity, relforcerowsecurity) AS item FROM t
+UNION ALL
+SELECT format('column %s.%s %s notnull=%s default=%s', t.relname, a.attname, format_type(a.atttypid, a.atttypmod),
+              a.attnotnull, pg_get_expr(d.adbin, d.adrelid))
+FROM t JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE t.relkind <> 'S'
+UNION ALL
+SELECT format('constraint %s.%s %s', t.relname, k.conname, pg_get_constraintdef(k.oid))
+FROM t JOIN pg_constraint k ON k.conrelid = t.oid
+UNION ALL
+SELECT format('index %s', indexdef) FROM pg_indexes WHERE schemaname = 'public'
+UNION ALL
+SELECT format('policy %s.%s %s %s %s %s', tablename, policyname, cmd, roles, qual, with_check)
+FROM pg_policies WHERE schemaname = 'public'
+"""
+
+
+@pytest.mark.realinfra
+async def test_mvp_105_downgrade_to_011_removes_everything_later_slots_added(
+        pg_server, fresh_database, run_migration) -> None:
+    """A downgrade to base cannot show an object left on ``users``, because base drops the table; this one can."""
+    url, su = pg_server.migrator_dsn(fresh_database), pg_server.superuser_dsn(fresh_database)
+
+    async def migrate(command: str, target: str) -> set[str]:
+        r = run_migration(url, command, target)
+        assert r.returncode == 0, r.stderr[-3000:]
+        return {row["item"] for row in await _fetch(su, _SCHEMA_SNAPSHOT_SQL)}
+
+    at_011 = await migrate("upgrade", "011_audit_trail")
+    at_head = await migrate("upgrade", "head")
+    added = at_head - at_011
+    assert any(i.startswith("column users.is_backup ") for i in added)
+    assert any(i.startswith("relation account_tokens ") for i in added)
+    back_at_011 = await migrate("downgrade", "011_audit_trail")
+    assert {"left_behind": sorted(back_at_011 - at_011), "lost": sorted(at_011 - back_at_011)} == {
+        "left_behind": [], "lost": []}
+    assert await migrate("upgrade", "head") == at_head
+
+
 def test_mvp_009_env_runs_each_revision_in_its_own_transaction() -> None:
     tree = ast.parse((ROOT / "migrations" / "env.py").read_text(encoding="utf-8"))
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "configure"]
@@ -194,6 +236,7 @@ RLS_DEFERRED: frozenset[str] = frozenset({
     "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
     "notifications",            # non-RLS by design (IF-03); WS-13.3 keeps the slot 015 notification tables non-RLS
     "oauth_accounts",           # non-RLS by design (IF-03): written before authentication (WS-08.12)
+    "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
     "session_summaries",        # WS-17.3 puts it under RLS in slot 018
     "therapeutic_events",       # WS-17.3 puts it under RLS in slot 018
     "memory_user_profiles",     # WS-17.3 puts it under RLS in slot 018
