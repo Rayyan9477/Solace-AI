@@ -3,8 +3,11 @@ Solace-AI Orchestrator Service - LangGraph Graph Builder.
 Constructs the multi-agent state graph with nodes, edges, and checkpointing.
 """
 from __future__ import annotations
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,6 +28,8 @@ from .state_schema import (
     AgentResult,
     MessageEntry,
     SafetyFlags,
+    DIAGNOSIS_DIALOGUE_KEYS,
+    build_turn_input,
 )
 from .supervisor import SupervisorAgent, SupervisorSettings, get_supervisor_llm_client
 from .memory_node import memory_retrieval_node
@@ -363,6 +368,30 @@ def style_applicator_node(state: OrchestratorState) -> dict[str, Any]:
     }
 
 
+def _with_diagnosis_dialogue(
+    node: Callable[[OrchestratorState], Awaitable[dict[str, Any]]],
+) -> Callable[[OrchestratorState], Awaitable[dict[str, Any]]]:
+    """Carry the diagnosis phase and symptoms from one diagnosis turn of a thread to the next.
+
+    The agent reads and writes them in ``metadata``, which belongs to one turn. A turn that writes
+    neither (a fallback) leaves the dialogue as it was.
+    """
+    async def diagnosis_node(state: OrchestratorState) -> dict[str, Any]:
+        dialogue = state.get("diagnosis_dialogue") or {}
+        update = await node({**state, "metadata": {**dialogue, **state.get("metadata", {})}})
+        written = {k: v for k, v in update.get("metadata", {}).items() if k in DIAGNOSIS_DIALOGUE_KEYS}
+        return {**update, "diagnosis_dialogue": {**dialogue, **written}} if written else update
+
+    return diagnosis_node
+
+
+@dataclass
+class _ThreadLock:
+    """A thread's lock and the number of turns that hold it or wait for it."""
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class OrchestratorGraphBuilder:
     """
     Builds the LangGraph state machine for multi-agent orchestration.
@@ -380,6 +409,7 @@ class OrchestratorGraphBuilder:
         self._checkpointer = self._create_checkpointer()
         self._graph = None
         self._compiled = None
+        self._thread_locks: dict[str, _ThreadLock] = {}
 
     def _create_checkpointer(self) -> Any:
         """Create appropriate checkpointer based on configuration."""
@@ -432,7 +462,7 @@ class OrchestratorGraphBuilder:
         builder.add_node("crisis_handler", crisis_handler_node)
         # Agent nodes: real service HTTP clients
         builder.add_node("chat_agent", agent_nodes["chat"])
-        builder.add_node("diagnosis_agent", agent_nodes["diagnosis"])
+        builder.add_node("diagnosis_agent", _with_diagnosis_dialogue(agent_nodes["diagnosis"]))
         builder.add_node("therapy_agent", agent_nodes["therapy"])
         builder.add_node("personality_agent", agent_nodes["personality"])
         builder.add_node("safety_agent", agent_nodes["safety"])
@@ -485,9 +515,26 @@ class OrchestratorGraphBuilder:
         """Get the checkpointer instance (InMemorySaver or AsyncPostgresSaver)."""
         return self._checkpointer
 
+    @asynccontextmanager
+    async def _thread_lock(self, thread_id: str) -> AsyncIterator[None]:
+        """Hold ``thread_id`` for one turn. Not reentrant, and per process.
+
+        The entry is dropped when its last user leaves. ``lock.locked()`` cannot decide that: it reads
+        False while a released lock's waiter is still waking up, and a new turn would then get a second lock.
+        """
+        entry = self._thread_locks.setdefault(thread_id, _ThreadLock())
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users == 0:
+                del self._thread_locks[thread_id]
+
     async def invoke(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
         """
-        Invoke the graph with given state.
+        Run one turn of the graph. Turns on the same thread run one at a time.
 
         Args:
             state: Initial orchestrator state
@@ -497,8 +544,11 @@ class OrchestratorGraphBuilder:
             Final orchestrator state
         """
         graph = self.get_compiled_graph()
-        config = {"configurable": {"thread_id": thread_id or state.get("thread_id", "default")}}
-        result = await graph.ainvoke(state, config=config)
+        thread_id = thread_id or state.get("thread_id", "default")
+        config = {"configurable": {"thread_id": thread_id}}
+        async with self._thread_lock(thread_id):
+            result = await graph.ainvoke(build_turn_input(state), config=config)
+        # Outside the lock: a slow publish must not hold back the thread's next message.
         await self._maybe_emit_crisis_event(result)
         return result
 

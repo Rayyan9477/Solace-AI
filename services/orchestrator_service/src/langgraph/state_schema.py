@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 import operator
+from langgraph.types import Overwrite
 from typing_extensions import TypedDict
 from pydantic import BaseModel, Field
 
@@ -289,6 +290,11 @@ def merge_final_response(left: str, right: str) -> str:
     return right or left
 
 
+def add_degraded(left: list[str], right: list[str]) -> list[str]:
+    """Reducer for degraded - ordered, de-duplicated union of the reasons a turn ran degraded."""
+    return list(dict.fromkeys([*left, *right]))
+
+
 class OrchestratorState(TypedDict, total=False):
     """
     LangGraph state schema for multi-agent orchestration.
@@ -297,6 +303,7 @@ class OrchestratorState(TypedDict, total=False):
     user_id: str
     session_id: str
     thread_id: str
+    turn_id: str
     current_message: str
     messages: Annotated[list[dict[str, Any]], add_messages]
     conversation_context: str
@@ -327,6 +334,11 @@ class OrchestratorState(TypedDict, total=False):
     styled_response: str
     active_agents: list[str]
     routing_reason: str
+    degraded: Annotated[list[str], add_degraded]
+    # Cross-turn: last write wins, and build_turn_input never resets them.
+    crisis_watch: dict[str, Any] | None
+    # The metadata keys the diagnosis agent hands to its own next turn (see DIAGNOSIS_DIALOGUE_KEYS).
+    diagnosis_dialogue: dict[str, Any]
 
 
 def create_initial_state(
@@ -336,6 +348,7 @@ def create_initial_state(
     thread_id: str | None = None,
     conversation_context: str | None = None,
     metadata: dict[str, Any] | None = None,
+    turn_id: UUID | str | None = None,
 ) -> OrchestratorState:
     """
     Create initial orchestrator state for a new request.
@@ -347,6 +360,7 @@ def create_initial_state(
         thread_id: Optional thread ID for checkpointing
         conversation_context: Optional pre-loaded context
         metadata: Optional additional metadata
+        turn_id: Optional turn identifier; a new UUID is minted when omitted
 
     Returns:
         Initialized OrchestratorState
@@ -356,6 +370,7 @@ def create_initial_state(
         user_id=str(user_id),
         session_id=str(session_id),
         thread_id=thread_id or str(uuid4()),
+        turn_id=str(turn_id or uuid4()),
         current_message=message,
         messages=[user_msg.to_dict()],
         conversation_context=conversation_context or "",
@@ -386,7 +401,76 @@ def create_initial_state(
         styled_response="",
         active_agents=[],
         routing_reason="",
+        degraded=[],
     )
+
+
+# Written by the diagnosis agent into ``metadata`` and read back on its next turn. ``metadata`` is reset each
+# turn, so the graph keeps these in ``diagnosis_dialogue``.
+DIAGNOSIS_DIALOGUE_KEYS: tuple[str, ...] = ("diagnosis_phase", "existing_symptoms")
+
+# Channels whose reducer merges with the checkpointed value: each turn starts them with Overwrite.
+_TURN_REDUCER_CHANNELS: tuple[str, ...] = (
+    "agent_results",
+    "safety_flags",
+    "final_response",
+    "degraded",
+    "metadata",
+)
+
+# Every channel that belongs to one turn. A new state key goes here unless it must outlive the turn.
+TURN_SCOPED_CHANNELS: tuple[str, ...] = (
+    *_TURN_REDUCER_CHANNELS,
+    "turn_id",
+    "current_message",
+    "message_timestamp",
+    "conversation_id",
+    "processing_phase",
+    "intent",
+    "intent_confidence",
+    "selected_agents",
+    "error_message",
+    "routing_reason",
+    "styled_response",
+    "aggregated_response",
+    "conversation_context",
+    "assembled_context",
+    "memory_context",
+    "memory_sources",
+    "retrieved_memories",
+    "diagnosis_output",
+    "therapy_output",
+    "personality_output",
+    "emotion_output",
+    "active_agents",
+    "crisis_level",
+    "safety_override_active",
+)
+
+
+def build_turn_input(state: OrchestratorState) -> dict[str, Any]:
+    """
+    Build the graph input for one turn on a checkpointed thread.
+
+    Every turn-scoped channel is written with this turn's value from ``state``, so nothing the
+    previous turn left in the checkpoint survives; a channel ``state`` leaves out gets its initial
+    value. ``active_treatment``, ``crisis_watch``, ``diagnosis_dialogue`` and ``personality_style``
+    are omitted so they persist across turns, and ``messages`` is appended to the thread's history.
+
+    Args:
+        state: This turn's state, normally from ``create_initial_state``
+
+    Returns:
+        Input for ``ainvoke``
+    """
+    initial = create_initial_state(user_id="", session_id="", message="")
+    turn_input: dict[str, Any] = {
+        key: state[key] for key in ("user_id", "session_id", "thread_id", "messages") if key in state
+    }
+    for channel in TURN_SCOPED_CHANNELS:
+        value = state.get(channel, initial[channel])
+        turn_input[channel] = Overwrite(value) if channel in _TURN_REDUCER_CHANNELS else value
+    return turn_input
 
 
 class StateValidator:

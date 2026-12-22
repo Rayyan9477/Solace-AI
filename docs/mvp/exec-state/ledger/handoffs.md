@@ -114,3 +114,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.F2) Controller: sync the shared .venv when no lane is running pytest.
 - [ ] (from WS-13.F2) WS-13.7: require TLS in strict environments (set start_tls or use_tls explicitly) and fix the use_tls=True / port 587 default.
 - [ ] (from WS-13.F2) WS-13.7: docker-compose.test.yml sets EMAIL_SMTP_TLS_MODE, but EmailSettings has no such field yet.
+- [ ] (from WS-10.1) WS-10.5: screen and publish the crisis before taking the thread lock, and count the lock wait in the run_turn deadline.
+- [ ] (from WS-10.1) WS-10.5: add locale to TURN_SCOPED_CHANNELS and create_initial_state; test_mvp_018_every_state_channel_is_classified fails if a new state key is left unclassified.
+- [ ] (from WS-10.1) WS-10.6: build_turn_input drops crisis_watch, active_treatment and personality_style even when the state sets them. create_initial_state does not set crisis_watch, so 'key present' can mean 'write it' (None included). _thread_lock is not reentrant.
+- [ ] (from WS-10.1) Controller: assign an owner for cross-process turn serialization (sticky routing or a Postgres advisory lock) before the orchestrator runs with more than one worker or replica.
+- [ ] (from WS-10.1) WS-11.10: keep writing diagnosis_phase and existing_symptoms to metadata; the graph carries them to the next turn, last write wins. When a new provider session starts (closure, turn limit or 404), do not send the old session's phase, because the channel still holds it. ThreadBinding has no phase or symptom field.
+- [ ] (from WS-10.1) WS-11.10: its planned tests never check the phase sent on a second turn. Update the stub in test_mvp_018_the_diagnosis_dialogue_continues_on_the_next_turn to the new client and DTOs, and keep its second-turn assertion.
+- [ ] (from WS-10.1) WS-11.10: only the diagnosis_agent node is wrapped. If assessment_agent must share the dialogue, wrap it too and add a reducer, because both nodes can run in one step.
