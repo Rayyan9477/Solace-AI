@@ -60,7 +60,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 ### Owners assigned to items that had none (2026-11-24, from the 2026-11-07 audit)
 
 - [ ] WS-08.4 (was "WS-14 owner", from WS-14.2 fix1): revoke-token answers a well-formed `Bearer <garbage>` with 503 instead of 401 (pre-existing). WS-08.4 owns the 503 mapping in `api_deps.py`.
-- [ ] WS-14.5 (was "WS-14 owner", from the WS-14.1 review SPE-1): `update_preferences` existence check runs as the caller, not under `acting_as_user`; an RLS and authz defect.
+- [x] WS-14.5 (was "WS-14 owner", from the WS-14.1 review SPE-1): `update_preferences` existence check runs as the caller, not under `acting_as_user`; an RLS and authz defect.
 - [ ] WS-06.8, with WS-06.9 (was "WS-06 follow-up", from the WS-12.1 and WS-15.1 reviews): `KafkaEventBridge.start()` leaks the producer on partial start, `stop()` is a no-op when `_started` is False, the poller is not a runtime task. The plane is the composition root, so it owns the fix.
 - [ ] WS-13.8 (from lane A, CR-2): notification `/ready` says the crisis consumer runs while it polls nothing; readiness must reflect poll progress (last successful poll age) via WS-06.8's `plane.readiness()`. WS-04.7 CrisisConsumerStalled stays the backstop.
 - [ ] WS-04.10 (from lane A, SEC-4 audit half): `src/solace_security/audit.py:80-81` uses a plain-hash fallback in production when `AUDIT_HMAC_KEY` is unset; make the key a required strict secret and refuse the fallback in staging too.
@@ -76,7 +76,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] WS-02 follow-up (from WS-02.6): scripts/db/migrate.py builds its own URL instead of get_dsn(), so it misses the strict host/password refusals.
 - [ ] MVP-273 owners (from WS-02.6): per-service config.py files still interpolate raw passwords into DSNs.
 - [ ] WS-02 follow-up (from WS-02.6): get_pool DatabaseError embeds the driver error text, which SolaceError logs on construction - check for value leakage.
-- [ ] WS-14.5 (from WS-14.1 review SPE-2): user_saved_postgres debug log passes email=user.email; CREATE_FAILED / user_creation_failed carry raw asyncpg text.
+- [x] WS-14.5 (from WS-14.1 review SPE-2): user_saved_postgres debug log passes email=user.email; CREATE_FAILED / user_creation_failed carry raw asyncpg text.
 - [ ] W1 decision (D-26; WS-07/WS-14, from WS-11.1 fix1): RateLimitMiddleware fails open on Redis errors for every service incl. user-service login routes - decide whether auth routes fail closed.
 - [ ] WS-03.15 (from WS-15.2): deploy/env/env-contract.yaml still lists THERAPY_DB_* / THERAPY_REDIS_* rows; nothing reads them - drop the rows.
 - [ ] WS-18.9 (from WS-18.2 review W182-SEC-1): analytics DLQ wiring swallows get_pool failure and DLQ handler failure with no strict check - the replacement must fail closed in strict.
@@ -121,3 +121,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-10.1) WS-11.10: keep writing diagnosis_phase and existing_symptoms to metadata; the graph carries them to the next turn, last write wins. When a new provider session starts (closure, turn limit or 404), do not send the old session's phase, because the channel still holds it. ThreadBinding has no phase or symptom field.
 - [ ] (from WS-10.1) WS-11.10: its planned tests never check the phase sent on a second turn. Update the stub in test_mvp_018_the_diagnosis_dialogue_continues_on_the_next_turn to the new client and DTOs, and keep its second-turn assertion.
 - [ ] (from WS-10.1) WS-11.10: only the diagnosis_agent node is wrapped. If assessment_agent must share the dialogue, wrap it too and add a reducer, because both nodes can run in one step.
+- [ ] (from WS-14.5) Close both WS-14.5 lines in ledger/handoffs.md: SPE-1 (update_preferences under acting_as_user) and SPE-2 (user_saved_postgres email log and raw asyncpg text).
+- [ ] (from WS-14.5) WS-12 / WS-14 erasure: src/solace_infrastructure/gdpr/erasure.py logs str(exc) and stores it in the report; use the error type only.
+- [ ] (from WS-14.5) WS-08 (identity) and WS-14 (consent): api_auth.py, api_deps.py line 148, auth.py, jwt_service.py, event_bridge.py and domain/consent.py still put str(e) in results or logs.
+- [ ] (from WS-14.5) WS-14.6, WS-14.8, WS-14.9: any new UserRepository implementation must provide save_with_preferences, and the api.py error detail is now {code, message}.
+- [ ] (from WS-14.5) WS-14.16: publish user.created through the outbox, inside the signup transaction.

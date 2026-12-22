@@ -44,6 +44,18 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+# The only texts a failed operation returns (MVP-327). Exception text can carry connection details, the
+# rejected input or the email address, so results get one of these and logs get the exception's type.
+REGISTRATION_FAILED = "Registration failed"
+PROFILE_UPDATE_FAILED = "Profile update failed"
+ACCOUNT_DELETION_FAILED = "Account deletion failed"
+PASSWORD_CHANGE_FAILED = "Password change failed"  # noqa: S105 - a message, not a secret
+EMAIL_VERIFICATION_FAILED = "Email verification failed"
+VERIFICATION_EMAIL_FAILED = "Verification email could not be sent"
+PREFERENCES_UPDATE_FAILED = "Preferences update failed"
+CONSENT_RECORD_FAILED = "Consent could not be recorded"
+ON_CALL_UPDATE_FAILED = "On-call update failed"
+
 
 class ServiceIntegrationSettings(BaseSettings):
     """Configuration for inter-service communication."""
@@ -259,6 +271,7 @@ class UserService:
 
         Business Rules:
         - Email must be unique (checked at repository)
+        - The user and the default preferences are saved together or not at all (MVP-106)
         - Password must already be hashed by caller
         - Initial status is PENDING_VERIFICATION
         - Verification token is generated automatically
@@ -274,6 +287,9 @@ class UserService:
         Returns:
             CreateUserResult with user or error
         """
+        # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.repository import DuplicateEntityError
+
         try:
             # Check for existing user
             existing = await self._user_repo.get_by_email(email)
@@ -298,27 +314,32 @@ class UserService:
                 email_verification_token=verification_token,
             )
 
-            # Persist user
-            saved_user = await self._user_repo.save(user)
-
-            # Create default preferences. Registration has no authenticated request, and
-            # user_preferences is under per-user RLS, so the row is written as the new user (MVP-034).
-            preferences = UserPreferences(user_id=saved_user.user_id)
-            with acting_as_user(saved_user.user_id):
-                await self._prefs_repo.save(preferences)
+            # Persist the user with default preferences, in one transaction. Registration has no
+            # authenticated request, and user_preferences is under per-user RLS, so both rows are
+            # written as the new user (MVP-034, MVP-106).
+            with acting_as_user(user.user_id):
+                saved_user = await self._user_repo.save_with_preferences(
+                    user,
+                    UserPreferences(user_id=user.user_id),
+                    preferences_repository=self._prefs_repo,
+                )
 
             # Update statistics
             self._stats["users_created"] += 1
 
-            # Publish domain event
+            # Publish domain event. The account is committed by now, so an event failure is logged and
+            # not returned: CREATE_FAILED must always mean that no account exists.
             if self._event_publisher:
-                await self._event_publisher.publish_user_created(saved_user)
+                try:
+                    await self._event_publisher.publish_user_created(saved_user)
+                except Exception as e:
+                    logger.error(
+                        "user_created_event_failed",
+                        user_id=str(saved_user.user_id),
+                        error_type=type(e).__name__,
+                    )
 
-            logger.info(
-                "user_created",
-                user_id=str(saved_user.user_id),
-                email=saved_user.email,
-            )
+            logger.info("user_created", user_id=str(saved_user.user_id))
 
             # Send verification email
             email_sent = await self._send_verification_email(
@@ -331,15 +352,20 @@ class UserService:
                 logger.warning(
                     "initial_verification_email_failed",
                     user_id=str(saved_user.user_id),
-                    email=saved_user.email,
                 )
 
             return CreateUserResult(success=True, user=saved_user)
 
-        except Exception as e:
-            logger.error("user_creation_failed", error=str(e))
+        except DuplicateEntityError:
+            # Lost a race with another signup for the same address; the unique index decided it.
             return CreateUserResult(
-                error=f"Failed to create user: {str(e)}",
+                error="Email already registered",
+                error_code="EMAIL_EXISTS",
+            )
+        except Exception as e:
+            logger.error("user_creation_failed", error_type=type(e).__name__)
+            return CreateUserResult(
+                error=REGISTRATION_FAILED,
                 error_code="CREATE_FAILED",
             )
 
@@ -423,11 +449,13 @@ class UserService:
             return UpdateUserResult(success=True, user=updated_user)
 
         except ValueError as e:
-            return UpdateUserResult(error=str(e), error_code="VALIDATION_ERROR")
+            # A ValueError's text quotes the rejected value (pydantic), so it is not passed on.
+            logger.warning("user_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
+            return UpdateUserResult(error=PROFILE_UPDATE_FAILED, error_code="VALIDATION_ERROR")
         except Exception as e:
-            logger.error("user_update_failed", user_id=str(user_id), error=str(e))
+            logger.error("user_update_failed", user_id=str(user_id), error_type=type(e).__name__)
             return UpdateUserResult(
-                error=f"Failed to update user: {str(e)}",
+                error=PROFILE_UPDATE_FAILED,
                 error_code="UPDATE_FAILED",
             )
 
@@ -510,9 +538,9 @@ class UserService:
             return DeleteUserResult(success=True)
 
         except Exception as e:
-            logger.error("user_deletion_failed", user_id=str(user_id), error=str(e))
+            logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
             return DeleteUserResult(
-                error=f"Failed to delete user: {str(e)}",
+                error=ACCOUNT_DELETION_FAILED,
                 error_code="DELETE_FAILED",
             )
 
@@ -581,9 +609,9 @@ class UserService:
             return PasswordChangeResult(success=True)
 
         except Exception as e:
-            logger.error("password_change_failed", user_id=str(user_id), error=str(e))
+            logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
             return PasswordChangeResult(
-                error=f"Failed to change password: {str(e)}",
+                error=PASSWORD_CHANGE_FAILED,
                 error_code="CHANGE_FAILED",
             )
 
@@ -653,9 +681,9 @@ class UserService:
             return EmailVerificationResult(success=True)
 
         except Exception as e:
-            logger.error("email_verification_failed", user_id=str(user_id), error=str(e))
+            logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
             return EmailVerificationResult(
-                error=f"Failed to verify email: {str(e)}",
+                error=EMAIL_VERIFICATION_FAILED,
                 error_code="VERIFICATION_FAILED",
             )
 
@@ -701,15 +729,14 @@ class UserService:
                 logger.warning(
                     "verification_email_send_failed",
                     user_id=str(user_id),
-                    email=user.email,
                 )
                 # Token is saved, email failed - user can retry or use token directly
 
             return new_token, None
 
         except Exception as e:
-            logger.error("verification_resend_failed", user_id=str(user_id), error=str(e))
-            return None, str(e)
+            logger.error("verification_resend_failed", user_id=str(user_id), error_type=type(e).__name__)
+            return None, VERIFICATION_EMAIL_FAILED
 
     async def resend_verification_email_by_email(self, email: str) -> None:
         """Resend a verification email by ADDRESS, enumeration-safe (REV-31).
@@ -774,33 +801,20 @@ class UserService:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
 
-                logger.info(
-                    "verification_email_sent",
-                    email=email,
-                    template="email_verification",
-                )
+                logger.info("verification_email_sent", template="email_verification")
                 return True
 
         except httpx.TimeoutException:
-            logger.warning(
-                "notification_service_timeout",
-                email=email,
-                url=url,
-            )
+            logger.warning("notification_service_timeout", url=url)
             return False
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "notification_service_http_error",
-                email=email,
                 status_code=e.response.status_code,
             )
             return False
         except Exception as e:
-            logger.error(
-                "verification_email_send_error",
-                email=email,
-                error=str(e),
-            )
+            logger.error("verification_email_send_error", error_type=type(e).__name__)
             return False
 
     # --- Login Tracking ---
@@ -834,7 +848,7 @@ class UserService:
             logger.error(
                 "login_attempt_record_failed",
                 user_id=str(user_id),
-                error=str(e),
+                error_type=type(e).__name__,
             )
 
     # --- Preferences Management ---
@@ -867,20 +881,22 @@ class UserService:
             UpdatePreferencesResult with updated preferences or error
         """
         try:
-            preferences = await self._prefs_repo.get_by_user_id(user_id)
-            if not preferences:
-                # Create default preferences if not exists, as their owner (per-user RLS, MVP-034).
-                preferences = UserPreferences(user_id=user_id)
-                with acting_as_user(user_id):
+            # Every step runs as the preferences' owner (per-user RLS, MVP-034). Read as anyone else, an
+            # existing row is hidden, and the default create below would reset the user's stored choices.
+            with acting_as_user(user_id):
+                preferences = await self._prefs_repo.get_by_user_id(user_id)
+                if not preferences:
+                    # Create default preferences if not exists
+                    preferences = UserPreferences(user_id=user_id)
                     await self._prefs_repo.save(preferences)
 
-            # Apply updates
-            filtered_updates = {k: v for k, v in updates.items() if v is not None}
-            if filtered_updates:
-                preferences.update(**filtered_updates)
+                # Apply updates
+                filtered_updates = {k: v for k, v in updates.items() if v is not None}
+                if filtered_updates:
+                    preferences.update(**filtered_updates)
 
-            # Persist changes
-            updated_prefs = await self._prefs_repo.update(preferences)
+                # Persist changes
+                updated_prefs = await self._prefs_repo.update(preferences)
 
             logger.info(
                 "preferences_updated",
@@ -891,11 +907,12 @@ class UserService:
             return UpdatePreferencesResult(success=True, preferences=updated_prefs)
 
         except ValueError as e:
-            return UpdatePreferencesResult(error=str(e), error_code="VALIDATION_ERROR")
+            logger.warning("preferences_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
+            return UpdatePreferencesResult(error=PREFERENCES_UPDATE_FAILED, error_code="VALIDATION_ERROR")
         except Exception as e:
-            logger.error("preferences_update_failed", user_id=str(user_id), error=str(e))
+            logger.error("preferences_update_failed", user_id=str(user_id), error_type=type(e).__name__)
             return UpdatePreferencesResult(
-                error=f"Failed to update preferences: {str(e)}",
+                error=PREFERENCES_UPDATE_FAILED,
                 error_code="UPDATE_FAILED",
             )
 
@@ -974,9 +991,9 @@ class UserService:
             return ConsentResult(success=True, consent=saved_consent)
 
         except Exception as e:
-            logger.error("consent_record_failed", user_id=str(user_id), error=str(e))
+            logger.error("consent_record_failed", user_id=str(user_id), error_type=type(e).__name__)
             return ConsentResult(
-                error=f"Failed to record consent: {str(e)}",
+                error=CONSENT_RECORD_FAILED,
                 error_code="RECORD_FAILED",
             )
 
@@ -1030,7 +1047,7 @@ class UserService:
                 for clinician in clinicians
             ]
         except Exception as e:
-            logger.error("get_on_call_clinicians_failed", error=str(e))
+            logger.error("get_on_call_clinicians_failed", error_type=type(e).__name__)
             return []
 
     async def set_on_call_status(
@@ -1076,9 +1093,9 @@ class UserService:
             return UpdateUserResult(success=True, user=updated_user)
 
         except Exception as e:
-            logger.error("set_on_call_status_failed", user_id=str(user_id), error=str(e))
+            logger.error("set_on_call_status_failed", user_id=str(user_id), error_type=type(e).__name__)
             return UpdateUserResult(
-                error=f"Failed to update on-call status: {str(e)}",
+                error=ON_CALL_UPDATE_FAILED,
                 error_code="UPDATE_FAILED",
             )
 
@@ -1216,7 +1233,7 @@ class UserService:
             logger.error(
                 "therapy_progress_fetch_failed",
                 user_id=str(user_id),
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return {}
 

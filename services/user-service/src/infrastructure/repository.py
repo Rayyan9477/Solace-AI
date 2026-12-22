@@ -124,6 +124,33 @@ class UserRepository(ABC):
         pass
 
     @abstractmethod
+    async def save_with_preferences(
+        self,
+        user: User,
+        preferences: UserPreferences,
+        *,
+        preferences_repository: UserPreferencesRepository,
+    ) -> User:
+        """
+        Save a new user and their preferences: both are stored, or neither (MVP-106).
+
+        Call it inside ``acting_as_user(user.user_id)``: preferences are under per-user RLS.
+
+        Args:
+            user: User entity to save
+            preferences: The new user's preferences
+            preferences_repository: Where an in-memory implementation stores the preferences.
+                SQL implementations write both rows in one transaction and ignore it.
+
+        Returns:
+            Saved user
+
+        Raises:
+            DuplicateEntityError: If email already exists
+        """
+        pass
+
+    @abstractmethod
     async def get_by_id(self, user_id: UUID) -> User | None:
         """
         Get user by ID.

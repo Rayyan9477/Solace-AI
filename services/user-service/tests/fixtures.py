@@ -52,12 +52,24 @@ class InMemoryUserRepository(UserRepository):
             self._users[user.user_id] = user
             self._users_by_email[email_lower] = user.user_id
 
-            logger.debug(
-                "user_saved",
-                user_id=str(user.user_id),
-                email=user.email,
-            )
+            logger.debug("user_saved", user_id=str(user.user_id))
             return user
+
+    async def save_with_preferences(
+        self,
+        user: User,
+        preferences: UserPreferences,
+        *,
+        preferences_repository: UserPreferencesRepository,
+    ) -> User:
+        """Save a new user and their preferences; a preferences failure removes the user again."""
+        saved = await self.save(user)
+        try:
+            await preferences_repository.save(preferences)
+        except BaseException:
+            await self.delete(user.user_id)
+            raise
+        return saved
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         """Get user by ID."""

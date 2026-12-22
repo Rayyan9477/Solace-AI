@@ -19,6 +19,7 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
+import asyncpg
 import structlog
 
 from solace_infrastructure.database import ConnectionPoolManager
@@ -39,6 +40,101 @@ logger = structlog.get_logger(__name__)
 # plaintext until the PHI codec lands (WS-14.10), and this id says so.
 PLAINTEXT_KEY_ID = "none"
 
+# Signup writes both rows in one transaction; the single-row saves share the same SQL (MVP-106).
+USER_INSERT_SQL = """
+    INSERT INTO {schema}.users (
+        id, email, password_hash, display_name, role, status,
+        is_on_call, phone_number, timezone, locale, avatar_url, bio,
+        email_verified, email_verification_token, login_attempts,
+        locked_until, created_at, updated_at, last_login, deleted_at,
+        encryption_key_id
+    ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+        $13, $14, $15, $16, $17, $18, $19, $20, $21
+    )
+    RETURNING *
+"""
+
+PREFERENCES_INSERT_SQL = """
+    INSERT INTO {schema}.user_preferences (
+        id, user_id, notification_email, notification_sms, notification_push,
+        notification_channels, session_reminders, progress_updates,
+        marketing_emails, data_sharing_research, data_sharing_improvement,
+        theme, language, accessibility_high_contrast, accessibility_large_text,
+        accessibility_screen_reader, created_at, updated_at
+    ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+    )
+    ON CONFLICT (user_id) DO UPDATE SET
+        notification_email = EXCLUDED.notification_email,
+        notification_sms = EXCLUDED.notification_sms,
+        notification_push = EXCLUDED.notification_push,
+        notification_channels = EXCLUDED.notification_channels,
+        session_reminders = EXCLUDED.session_reminders,
+        progress_updates = EXCLUDED.progress_updates,
+        marketing_emails = EXCLUDED.marketing_emails,
+        data_sharing_research = EXCLUDED.data_sharing_research,
+        data_sharing_improvement = EXCLUDED.data_sharing_improvement,
+        theme = EXCLUDED.theme,
+        language = EXCLUDED.language,
+        accessibility_high_contrast = EXCLUDED.accessibility_high_contrast,
+        accessibility_large_text = EXCLUDED.accessibility_large_text,
+        accessibility_screen_reader = EXCLUDED.accessibility_screen_reader,
+        updated_at = EXCLUDED.updated_at
+    RETURNING *
+"""
+
+
+def _user_insert_args(user: User) -> tuple[Any, ...]:
+    """The bind values of ``USER_INSERT_SQL``, in order."""
+    return (
+        user.user_id,
+        user.email,
+        user.password_hash,
+        user.display_name,
+        user.role.value,
+        user.status.value,
+        user.is_on_call,
+        user.phone_number,
+        user.timezone,
+        user.locale,
+        user.avatar_url,
+        user.bio,
+        user.email_verified,
+        user.email_verification_token,
+        user.login_attempts,
+        user.locked_until,
+        user.created_at,
+        user.updated_at,
+        user.last_login,
+        user.deleted_at,
+        PLAINTEXT_KEY_ID,
+    )
+
+
+def _preferences_insert_args(preferences: UserPreferences) -> tuple[Any, ...]:
+    """The bind values of ``PREFERENCES_INSERT_SQL``, in order."""
+    return (
+        uuid4(),
+        preferences.user_id,
+        preferences.notification_email,
+        preferences.notification_sms,
+        preferences.notification_push,
+        preferences.notification_channels,
+        preferences.session_reminders,
+        preferences.progress_updates,
+        preferences.marketing_emails,
+        preferences.data_sharing_research,
+        preferences.data_sharing_improvement,
+        preferences.theme,
+        preferences.language,
+        preferences.accessibility_high_contrast,
+        preferences.accessibility_large_text,
+        preferences.accessibility_screen_reader,
+        preferences.created_at,
+        preferences.updated_at,
+    )
+
 
 class PostgresUserRepository(UserRepository):
     """PostgreSQL implementation of user repository."""
@@ -54,51 +150,37 @@ class PostgresUserRepository(UserRepository):
 
     async def save(self, user: User) -> User:
         """Save a new user to PostgreSQL."""
-        query = f"""
-            INSERT INTO {self._table} (
-                id, email, password_hash, display_name, role, status,
-                is_on_call, phone_number, timezone, locale, avatar_url, bio,
-                email_verified, email_verification_token, login_attempts,
-                locked_until, created_at, updated_at, last_login, deleted_at,
-                encryption_key_id
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21
-            )
-            RETURNING *
-        """
         try:
             async with self._acquire() as conn:
-                await conn.fetchrow(
-                    query,
-                    user.user_id,
-                    user.email,
-                    user.password_hash,
-                    user.display_name,
-                    user.role.value,
-                    user.status.value,
-                    user.is_on_call,
-                    user.phone_number,
-                    user.timezone,
-                    user.locale,
-                    user.avatar_url,
-                    user.bio,
-                    user.email_verified,
-                    user.email_verification_token,
-                    user.login_attempts,
-                    user.locked_until,
-                    user.created_at,
-                    user.updated_at,
-                    user.last_login,
-                    user.deleted_at,
-                    PLAINTEXT_KEY_ID,
-                )
-                logger.debug("user_saved_postgres", user_id=str(user.user_id), email=user.email)
+                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *_user_insert_args(user))
+                logger.debug("user_saved_postgres", user_id=str(user.user_id))
                 return user
         except Exception as e:
             if "unique" in str(e).lower() or "duplicate" in str(e).lower():
                 raise DuplicateEntityError("User", user.email)
             raise
+
+    async def save_with_preferences(
+        self,
+        user: User,
+        preferences: UserPreferences,
+        *,
+        preferences_repository: UserPreferencesRepository,
+    ) -> User:
+        """Save a new user and their preferences in one transaction; ``preferences_repository`` is not used."""
+        try:
+            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *_user_insert_args(user))
+                await conn.fetchrow(
+                    PREFERENCES_INSERT_SQL.format(schema=self._schema),
+                    *_preferences_insert_args(preferences),
+                )
+        except asyncpg.UniqueViolationError:
+            # ``from None``: asyncpg's detail quotes the address.
+            raise DuplicateEntityError("User", user.email) from None
+        logger.debug("user_saved_postgres", user_id=str(user.user_id))
+        logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
+        return user
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         """Get user by ID from PostgreSQL."""
@@ -377,55 +459,10 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
 
     async def save(self, preferences: UserPreferences) -> UserPreferences:
         """Save user preferences to PostgreSQL."""
-        query = f"""
-            INSERT INTO {self._table} (
-                id, user_id, notification_email, notification_sms, notification_push,
-                notification_channels, session_reminders, progress_updates,
-                marketing_emails, data_sharing_research, data_sharing_improvement,
-                theme, language, accessibility_high_contrast, accessibility_large_text,
-                accessibility_screen_reader, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
-            )
-            ON CONFLICT (user_id) DO UPDATE SET
-                notification_email = EXCLUDED.notification_email,
-                notification_sms = EXCLUDED.notification_sms,
-                notification_push = EXCLUDED.notification_push,
-                notification_channels = EXCLUDED.notification_channels,
-                session_reminders = EXCLUDED.session_reminders,
-                progress_updates = EXCLUDED.progress_updates,
-                marketing_emails = EXCLUDED.marketing_emails,
-                data_sharing_research = EXCLUDED.data_sharing_research,
-                data_sharing_improvement = EXCLUDED.data_sharing_improvement,
-                theme = EXCLUDED.theme,
-                language = EXCLUDED.language,
-                accessibility_high_contrast = EXCLUDED.accessibility_high_contrast,
-                accessibility_large_text = EXCLUDED.accessibility_large_text,
-                accessibility_screen_reader = EXCLUDED.accessibility_screen_reader,
-                updated_at = EXCLUDED.updated_at
-            RETURNING *
-        """
         async with self._acquire() as conn:
             await conn.fetchrow(
-                query,
-                uuid4(),
-                preferences.user_id,
-                preferences.notification_email,
-                preferences.notification_sms,
-                preferences.notification_push,
-                preferences.notification_channels,
-                preferences.session_reminders,
-                preferences.progress_updates,
-                preferences.marketing_emails,
-                preferences.data_sharing_research,
-                preferences.data_sharing_improvement,
-                preferences.theme,
-                preferences.language,
-                preferences.accessibility_high_contrast,
-                preferences.accessibility_large_text,
-                preferences.accessibility_screen_reader,
-                preferences.created_at,
-                preferences.updated_at,
+                PREFERENCES_INSERT_SQL.format(schema=self._schema),
+                *_preferences_insert_args(preferences),
             )
             logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
             return preferences

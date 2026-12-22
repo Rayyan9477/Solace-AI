@@ -106,6 +106,20 @@ class ConsentResponse(BaseModel):
 
 # --- Helper Functions ---
 
+# Messages for the service error codes a client can act on; any other code gets the route's own fixed text.
+_ERROR_MESSAGES = {
+    "USER_NOT_FOUND": "User not found",
+    "INVALID_ROLE": "Only clinicians can be set on-call",
+}
+
+
+def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
+    """The ``detail`` of a failed service result: its code and a fixed text, never ``result.error`` (MVP-327)."""
+    return {
+        "code": error_code or "UNKNOWN_ERROR",
+        "message": _ERROR_MESSAGES.get(error_code or "", message),
+    }
+
 
 def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
     """Convert UserPreferences entity to PreferencesResponse DTO."""
@@ -168,7 +182,7 @@ async def update_current_user_profile(
     if not result.success or not result.user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND if result.error_code == "USER_NOT_FOUND" else status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to update profile",
+            detail=_error_detail(result.error_code, "Profile update failed"),
         )
 
     logger.info("profile_updated", user_id=str(current_user.user_id), fields=list(updates.keys()))
@@ -222,7 +236,7 @@ async def update_preferences(
     if not result.success or not result.preferences:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to update preferences",
+            detail=_error_detail(result.error_code, "Preferences update failed"),
         )
 
     logger.info("preferences_updated", user_id=str(current_user.user_id), fields=list(updates.keys()))
@@ -292,7 +306,7 @@ async def record_consent(
     if not result.success or not result.consent:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to record consent",
+            detail=_error_detail(result.error_code, "Consent could not be recorded"),
         )
 
     logger.info(
@@ -433,16 +447,16 @@ async def set_on_call_status(
         if result.error_code == "USER_NOT_FOUND":
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=result.error or "User not found",
+                detail=_error_detail(result.error_code, "On-call update failed"),
             )
         if result.error_code == "INVALID_ROLE":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=result.error or "Only clinicians can be set on-call",
+                detail=_error_detail(result.error_code, "On-call update failed"),
             )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=result.error or "Failed to update on-call status",
+            detail=_error_detail(result.error_code, "On-call update failed"),
         )
 
     logger.info(
