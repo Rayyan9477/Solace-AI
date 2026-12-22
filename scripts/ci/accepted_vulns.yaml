@@ -12,7 +12,8 @@
 # WS-01.F1 bumped within the same major version only; it fixed 60 of the 92 advisories found across both locks.
 # WS-01.F2 (2026-11-03, D-16 security bumps) fixed 12 more: the checkpoint path (langgraph, langgraph-checkpoint,
 # langgraph-checkpoint-postgres, langgraph-sdk, langchain-core), pydantic-settings, and starlette through fastapi.
-# The 20 entries below stay open: 9 are in the runtime lock (and therefore also in the dev lock), 11 are dev-only.
+# WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
+# The 21 entries below stay open: 12 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
 # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
 # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
 accepted:
@@ -85,26 +86,39 @@ accepted:
       0.4.x (1.1.0 still requires <0.4.0).
     owner: controller
     expires: 2027-01-31
+  - id: PYSEC-2026-4403
+    target: orjson
+    reason: >-
+      loads() key-cache hash collision can assign a value to the wrong field. No fixed release exists (2.0.10 through
+      3.13.0, the latest on 2026-12-22, are affected). No repo code imports orjson (grep 2026-12-22); it arrives via
+      langsmith, langgraph-sdk, langgraph-checkpoint-postgres and optionally bm25s, whose orjson paths (LangSmith
+      tracing, RemoteGraph, PostgresStore, BM25 save/load) the repo does not use. Bump once orjson publishes a fix.
+    owner: controller
+    expires: 2027-01-31
+  - id: PYSEC-2026-4405
+    target: orjson
+    reason: >-
+      loads() reads a released memoryview. No fixed release exists (3.5.0 through 3.13.0 are affected). Needs a caller
+      that passes a released memoryview; no repo code imports orjson (grep 2026-12-22). Bump once orjson
+      publishes a fix.
+    owner: controller
+    expires: 2027-01-31
+  - id: PYSEC-2026-4406
+    target: orjson
+    reason: >-
+      dumps() writes closing brackets of nested arrays past the output buffer (heap overflow). No fixed release exists
+      (3.10.6 through 3.13.0 are affected), and langgraph-checkpoint-postgres 3.1.1 needs orjson>=3.11.5. No repo code
+      imports orjson (grep 2026-12-22); the library paths that call dumps (LangSmith tracing, RemoteGraph,
+      PostgresStore, BM25 save) are not used. Do not turn on LangSmith tracing while this is open. Bump once orjson
+      publishes a fix.
+    owner: controller
+    expires: 2027-01-31
   # --- dev lock only (requirements-dev.lock) ------------------------------------------------------------------
   - id: PYSEC-2026-1325
     target: ecdsa
     reason: >-
       Minerva timing side channel on P-256 signing; there is no fixed release. Dev lock only, via python-jose for the
       frozen Kong auth_plugin tests (D-19); never in requirements.lock or an image.
-    owner: controller
-    expires: 2027-01-31
-  - id: GHSA-8mx5-7m5m-r77g
-    target: filelock
-    reason: >-
-      Windows FileLock ignores mode. Fixed only in 4.2.1, a new major version; 3.20.3, which fixes the two 3.x
-      advisories, is pinned. Dev lock only (cachecontrol for pip-audit).
-    owner: controller
-    expires: 2027-01-31
-  - id: GHSA-69hj-f68j-2879
-    target: filelock
-    reason: >-
-      UnixFileLock truncates an existing file at the lock path. Fixed only in 4.2.1, a new major version (3.20.3
-      pinned). Dev lock only (cachecontrol for pip-audit).
     owner: controller
     expires: 2027-01-31
   - id: PYSEC-2026-196

@@ -28,7 +28,7 @@ python-jose[cryptography]==3.5.0  # test-only: frozen Kong auth_plugin tests (D-
 
 # WS-01.F1 security floors for dev-only transitive dependencies (MVP-359, pip-audit of 2026-11-02): the lowest
 # same-major fixed version; advisories that stay open are listed in scripts/ci/accepted_vulns.yaml.
-filelock==3.20.3  # PYSEC-2026-1374, PYSEC-2026-1375 (via cachecontrol for pip-audit); 4.x-only fixes accepted
+filelock==4.3.0  # WS-01.F5: lowest release without an open advisory (4.2.12 has 30); cachecontrol for pip-audit needs only >=3.8.0, so 4.x is allowed
 msgpack==1.2.3  # PYSEC-2026-3625, GHSA-j586-36cw-2gc2 (via cachecontrol)
 pyasn1==0.6.5  # nine pyasn1 advisories, fixed by 0.6.5 (via python-jose and rsa)
 pygments==2.20.0  # PYSEC-2026-2987 (via rich)

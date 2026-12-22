@@ -102,3 +102,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-07.7) WS-04.6: do not let install_rate_limiting go live on the orchestrator before that hook exists.
 - [ ] (from WS-07.7) WS-11 and docs/API-HANDOFF.md: a 429 on /chat and /batch carries top-level crisis_resources and resources_version; clients must show them.
 - [ ] (from WS-07.7) WS-11.21 / WS-07.12: the 429 serves the en-US resources until the access token carries the loc claim.
+- [ ] (from WS-01.F5) Controller: when no lane is running pytest, run `uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock` from /home/user/Solace-AI. A dry run changes exactly filelock and orjson.
+- [ ] (from WS-01.F5) WS-01 lock owner: bump orjson and delete its three accepted entries as soon as a fixed release appears, or renew them by 2027-01-31.
+- [ ] (from WS-01.F5) WS-03 (compose/env owners): keep LangSmith tracing off in every environment while PYSEC-2026-4406 is open; it would make the orjson dumps() path live and send prompts to a third party.
+- [ ] (from WS-01.F5) WS-13.F2 (aiosmtplib 5): recompile both locks with the header command plus --no-annotate and --custom-compile-command "<header command>", writing onto the existing lock files so that every other pin is kept.
