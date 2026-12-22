@@ -8,14 +8,18 @@ import os
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 import structlog
 
 from .config import KafkaSettings, ProducerSettings, SolaceTopic
+from .errors import EventPublishError
 from .schemas import BaseEvent, get_topic_for_event
+
+if TYPE_CHECKING:
+    import asyncpg
 
 logger = structlog.get_logger(__name__)
 
@@ -105,8 +109,14 @@ class OutboxRecord(BaseModel):
 class OutboxStore(Protocol):
     """Protocol for outbox persistence."""
 
-    async def save(self, record: OutboxRecord) -> None:
-        """Save outbox record."""
+    async def save(
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+    ) -> None:
+        """Save outbox record, on ``conn`` when given so it joins the caller's transaction.
+
+        A store that cannot write on ``conn`` must raise rather than save outside the
+        caller's transaction (MVP-132).
+        """
         ...
 
     async def get_pending(
@@ -215,8 +225,15 @@ class InMemoryOutboxStore:
         self._records: dict[UUID, OutboxRecord] = {}
         self._lock = asyncio.Lock()
 
-    async def save(self, record: OutboxRecord) -> None:
-        """Save outbox record, stamping an unset ``source_service`` with this store's."""
+    async def save(
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+    ) -> None:
+        """Save outbox record, stamping an unset ``source_service`` with this store's.
+
+        Refuses ``conn``: a record kept in memory would survive the caller's rollback.
+        """
+        if conn is not None:
+            raise EventPublishError("transactional publish requires the Postgres outbox")
         async with self._lock:
             if record.source_service is None:
                 record.source_service = self._source_service
@@ -442,13 +459,32 @@ class EventPublisher:
         self._started = False
         logger.info("Event publisher stopped")
 
-    async def publish(self, event: BaseEvent, topic: str | None = None) -> UUID:
-        """Publish event to Kafka."""
+    async def publish(
+        self,
+        event: BaseEvent,
+        topic: str | None = None,
+        *,
+        conn: asyncpg.Connection | None = None,
+    ) -> UUID:
+        """Publish event to Kafka, through the outbox when enabled.
+
+        With ``conn`` the outbox row is written on that connection, so it commits or rolls
+        back with the caller's transaction (MVP-132), which must already be open.
+
+        Raises:
+            EventPublishError: the outbox write failed (the store's error is the cause), or
+                ``conn`` was given and the event cannot join its transaction (none is open
+                on it, in-memory outbox, or direct mode without an outbox). Let it
+                propagate out of the transaction block, so the caller's rows never commit
+                without the event.
+        """
         if not self._started:
             raise RuntimeError("Publisher not started")
         resolved_topic = topic or get_topic_for_event(event)
         if self._use_outbox:
-            return await self._publish_via_outbox(event, resolved_topic)
+            return await self._publish_via_outbox(event, resolved_topic, conn)
+        if conn is not None:
+            raise EventPublishError("transactional publish requires the outbox (use_outbox=True)")
         return await self._publish_direct(event, resolved_topic)
 
     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
@@ -463,10 +499,21 @@ class EventPublisher:
         )
         return event.metadata.event_id
 
-    async def _publish_via_outbox(self, event: BaseEvent, topic: str) -> UUID:
+    async def _publish_via_outbox(
+        self, event: BaseEvent, topic: str, conn: asyncpg.Connection | None = None
+    ) -> UUID:
         """Publish event via outbox pattern."""
         record = OutboxRecord.from_event(event, topic)
-        await self._outbox_store.save(record)
+        try:
+            await self._outbox_store.save(record, conn=conn)
+        except EventPublishError:
+            raise
+        except Exception as e:
+            # Name the error's type only: a driver message can quote the payload (PHI).
+            raise EventPublishError(
+                f"outbox write failed for event {event.metadata.event_id} "
+                f"({event.event_type}): {type(e).__name__}"
+            ) from e
         logger.info(
             "Event queued in outbox",
             event_id=str(event.metadata.event_id),
@@ -597,7 +644,9 @@ class EventPublisher:
                 "outbox_dlq_route_failed",
                 record_id=str(record.id),
                 event_id=str(record.event_id),
-                error=str(dlq_error),
+                # Type only: asyncpg quotes the start of an argument it cannot encode,
+                # and that argument is the event payload (PHI).
+                error_type=type(dlq_error).__name__,
             )
 
 

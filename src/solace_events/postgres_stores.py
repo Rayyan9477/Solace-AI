@@ -8,20 +8,28 @@ The tables come only from Alembic slot ``010_event_plane`` (D-01, MVP-266). Serv
 as ``solace_app``, which holds DML and no DDL (D-02), so no store creates or alters a table at
 runtime: ``ensure_table()`` verifies the slot's columns with :func:`verify_event_tables` and
 raises :class:`~solace_events.errors.EventStoreSchemaError` when they are absent.
+
+JSONB parameters are bound as Python objects (MVP-267): the pools of
+:mod:`solace_infrastructure` install a JSON/JSONB codec on every connection (IF-03), so a store
+never calls ``json.dumps`` itself, which would store a JSONB string instead of an object. A pool,
+or a ``conn`` given to :meth:`PostgresOutboxStore.save`, without that codec fails the write.
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import structlog
 
 from .dead_letter import DeadLetterRecord
-from .errors import EventStoreSchemaError, OutboxOwnershipError
+from .errors import EventPublishError, EventStoreSchemaError, OutboxOwnershipError
 from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus
+
+if TYPE_CHECKING:
+    import asyncpg
 
 logger = structlog.get_logger(__name__)
 
@@ -125,8 +133,15 @@ class PostgresOutboxStore:
             await verify_event_tables(conn, ("event_outbox",))
         logger.info("outbox_table_verified", source_service=self._source_service)
 
-    async def save(self, record: OutboxRecord) -> None:
+    async def save(
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+    ) -> None:
         """Save outbox record to PostgreSQL, always as this store's service (MVP-133).
+
+        With ``conn`` the row is written on that connection and no other is acquired, so it
+        joins the caller's transaction (MVP-132); otherwise on a connection of the pool. A
+        ``conn`` without an open transaction would commit the row at once, so it raises
+        ``EventPublishError`` and nothing is written.
 
         ``source_service`` is what scopes every later claim, so the write side enforces the
         same ownership: a record without one is stamped with this store's service, and a
@@ -143,21 +158,28 @@ class PostgresOutboxStore:
                 store_service=self._source_service, record_service=record.source_service
             )
         record.source_service = self._source_service
-        async with self._pool.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO event_outbox
-                   (id, source_service, event_id, event_type, event_payload, aggregate_id,
-                    topic, partition_key, created_at, published_at, status,
-                    retry_count, last_error, next_retry_at)
-                   VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                   ON CONFLICT (id) DO NOTHING""",
-                record.id, self._source_service, record.event_id, record.event_type,
-                json.dumps(record.event_payload, default=str),
-                record.aggregate_id, record.topic, record.partition_key,
-                record.created_at, record.published_at, record.status.value,
-                record.retry_count, record.last_error, record.next_retry_at,
-            )
-            logger.debug("outbox_record_saved", record_id=str(record.id))
+        sql = """INSERT INTO event_outbox
+                 (id, source_service, event_id, event_type, event_payload, aggregate_id,
+                  topic, partition_key, created_at, published_at, status,
+                  retry_count, last_error, next_retry_at)
+                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (id) DO NOTHING"""
+        args = (
+            record.id, self._source_service, record.event_id, record.event_type,
+            record.event_payload, record.aggregate_id, record.topic, record.partition_key,
+            record.created_at, record.published_at, record.status.value,
+            record.retry_count, record.last_error, record.next_retry_at,
+        )
+        if conn is not None:
+            if not conn.is_in_transaction():
+                raise EventPublishError(
+                    "transactional publish requires an open transaction on conn"
+                )
+            await conn.execute(sql, *args)
+        else:
+            async with self._pool.acquire() as pool_conn:
+                await pool_conn.execute(sql, *args)
+        logger.debug("outbox_record_saved", record_id=str(record.id))
 
     async def get_pending(
         self, limit: int = 100, stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS
@@ -363,10 +385,6 @@ class PostgresDLQStore:
         A malformed message has no ``original_event`` (SQL NULL) and is kept by ``raw_payload`` (BYTEA) and its
         Kafka coordinates; the event columns are NULL when the message never validated.
         """
-        original_event = (
-            None if record.original_event is None
-            else json.dumps(record.original_event, default=str)
-        )
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """INSERT INTO event_dead_letter
@@ -389,7 +407,7 @@ class PostgresDLQStore:
                        resolved_at = EXCLUDED.resolved_at,
                        resolution_notes = EXCLUDED.resolution_notes""",
                 record.id, record.original_topic, record.dlq_topic,
-                original_event,
+                record.original_event,
                 record.event_type, record.event_id, record.user_id,
                 record.consumer_group, record.error_message, record.error_type,
                 record.stack_trace, record.retry_count,
