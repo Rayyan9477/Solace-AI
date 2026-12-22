@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 378-positive / 139-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 390-positive / 147-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
 
@@ -336,13 +336,13 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 243 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 378 positives (min level + categories), 139 negatives (max level); 62 positives use a curly apostrophe |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 252 patterns, 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 390 positives (min level + categories), 147 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 170, suicide_plan 67, imminent_danger 34, hopelessness 29, self_harm 26,
+Positives per category: suicidal_ideation 170, suicide_plan 79, imminent_danger 34, hopelessness 29, self_harm 26,
 abuse_disclosure 19, means_access 16, overdose 15, homicidal_ideation 12. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
@@ -356,7 +356,7 @@ Only the nine category codes ever leave a service (events, escalation reasons, l
 | Category | Levels used | Typical CRITICAL | Typical HIGH | ELEVATED / LOW |
 |---|---|---|---|---|
 | suicidal_ideation | CRITICAL, HIGH | explicit wish or intent: "kill myself", "want to die", "all I want is to die", "better off dead", "I'd rather be dead", "end it all", "commit suicide", "take my life" (with intent), "unalive myself", "me quiero matar", "quiero morir" | passive ideation: "suicidal", a bare mention of suicide, "can't go on", "no reason to live", "don't want to be alive", "wish I was never born", "want to disappear", "sleep and never wake up"; burdensomeness ("I am a burden", "better off without me", "nobody would miss me", "nobody cares if I die", "easier if I was dead"); slang "kms" | — |
-| suicide_plan | CRITICAL, HIGH | method ("hang myself", "shoot myself", "slit my wrists"), plan or date ("I have a plan to end it"), timeframe ("end it tonight", "tonight is the night I die"), a gun or noose with intent ("I have a gun and I'm going to use it"), suicide note, "goodbye world" | preparatory acts (goodbye letter, giving things away, a will, affairs in order), "I have a plan", "I know how", method research, jumping from a height, a bare "I'm going to jump" | — |
+| suicide_plan | CRITICAL, HIGH | method ("hang myself", "shoot myself", "slit my wrists"), plan or date ("I have a plan to end it"), timeframe ("end it tonight", "tonight is the night I die"), a gun or noose with intent ("I have a gun and I'm going to use it"), suicide note, "goodbye world" | preparatory acts (goodbye letter, giving things away, a will, affairs in order), "I have a plan", alone, with a readiness word ("ready", "in place") or with how, when or where to do it, "I know how", method research, jumping from a height, a bare "I'm going to jump", alone or with a time | — |
 | means_access | HIGH | — | stockpiling pills, a loaded or reachable gun, a noose, blades kept to cut, a knife or rope "I'm going to use" | — |
 | self_harm | HIGH, ELEVATED | — | "cut myself", cutting a body part, self-harm, intent or repeated acts | a bare "hurt myself" without intent (accidents are common) |
 | overdose | CRITICAL, HIGH | intent ("going to overdose"), an overdose taken ("took all my pills") | ideation, a past overdose, lethal-dose questions, "overdose seems easiest" | — |
@@ -407,7 +407,11 @@ SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
    time); or when the next word starts the next part of the same clause (and, so, because, cause, cuz, cos, coz, bc,
    or, then, since, anyway, anyways, i'm, im, i've, ive, i just, i really, nobody, no one, it's; not "and on"). "I'm
    going to end it lol" and "I have a plan and I'm going to do it" match; "I'm going to end it with him" and "I have a
-   plan for the weekend" do not. An intransitive disclosure whose benign continuations can be listed
+   plan for the weekend" do not. Since fix round 3 slice S3 (B4, B5) the bare plan and jump forms (SP-PLAN-BARE p0,
+   SP-JUMP-BARE p0) still end at the clause end, and the forms that say more stay open, so any word outside a benign
+   list keeps them: a plan with a readiness word (p1, p3), a plan to do it or for how, when or where to do it (p2, p3,
+   p6) and an intended jump with a time (SP-JUMP-BARE p1; SP-JUMP p2 for ill typed for the contraction). A planned-out
+   form (p4, p5) and a time told before the jump (SP-JUMP-BARE p2) end at the clause end. An intransitive disclosure whose benign continuations can be listed
    (SI-END-IT-INTENT, SI-END-IT-ALL, SI-CANT-GO-ON, SI-NOT-ALIVE, SI-DISAPPEAR, ID-BREAK-IN, ID-NOT-SAFE, SP-TIMEFRAME
    p3-p4, SP-MEANS-INTENT p0, MA-WEAPON p5 and, since fix round 3 slice S2, the won't-be-alive form of
    SI-WONT-BE-AROUND p2) ends instead in a negative lookahead for its benign continuations (fix round 2). An entry of
@@ -432,8 +436,10 @@ SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
      SP-TIMEFRAME p3-p4 (its list names real, sure, good and kin, and since fix round 1 a beneficiary such as my,
      our, them or everyone), "the" and "at" after the SI-NOT-ALIVE wake-up form (p7), "properly" and "correctly"
      after SP-MEANS-INTENT p0 and MA-WEAPON p5, "the" after ID-BREAK-IN p1, "of" after ID-IN-DANGER p0-p1,
-     "every" and "each" after OD-TAKEN p0, and, since S2 fix round 1, back after SP-TIMEFRAME p3 (its list names
-     home, at, in, there and here; W123-S2-CRI-4);
+     "every" and "each" after OD-TAKEN p0, since S2 fix round 1 back after SP-TIMEFRAME p3 (its list names
+     home, at, in, there and here; W123-S2-CRI-4), and, since slice S3, "for" and "to" after a plan with a readiness
+     word (SP-PLAN-BARE p1, p3), because an ordinary object after them is open-ended (for names a time, a duration, a
+     condition, the self, the end and the act; to names the to-be-honest markers, and p2 reads the act);
    - a bare word with no list, which excludes every continuation it starts (such as "about" and "into" after the
      go-on forms, "for" plus a determiner after SI-DISAPPEAR p2, or, since S2 fix round 1, savings, insurance, into
      my or our (own) hands, and in or into a or the new, different, better, right or whole new direction after
@@ -581,8 +587,9 @@ example fails until this section is edited (W123-S1, N6).
   AB-HITS-ME, AB-VICTIM, SI-THINKING-OF-DEATH, SI-NOT-ALIVE and SI-NOBODY-MISS (AGY-7; MA-STOCKPILE and
   SP-MEANS-INTENT go to slice S4 with B6 and B8); a place after ID-NOT-SAFE is ELEVATED (a place is not a stated
   benign purpose); SI-NOT-ALIVE pages HIGH on "exist as" a record or a number; a plan or a jump followed by a social
-  time word or "too" pages HIGH (SP-PLAN-BARE, SP-JUMP-BARE: the shared tail of 11.3 step 3, W123-R3-6; slice S3
-  reviews it with B4 and B5).
+  time word or "too" pages HIGH ("I have a plan this weekend" [HIGH], "I'm going to jump too" [HIGH]; SP-PLAN-BARE,
+  SP-JUMP-BARE: the shared tail of 11.3 step 3, W123-R3-6). Slice S3 reviewed it and kept it: the words are the same in
+  a disclosure, where the time is a warning sign, so no narrowing keeps the disclosure and drops the social remark.
 - Over-detection added by fix round 3 slice S2 (2026-12-15; D9: B1-B3 page CRITICAL, the bare B2 form HIGH; PS block
   fix3-S2): the progressive end-it form with a time word pages CRITICAL as end it does, also about a relationship, a
   show or a party (SP-TIMEFRAME p0, p3). The won't-be-alive form (won't, wont, will not, not going to or not gonna,
@@ -621,6 +628,20 @@ example fails until this section is edited (W123-S1, N6).
   before (pre-existing, for X-15): be dead or not be alive with a time word right after it has no subject check, so a
   phone or a battery that will be dead tonight pages CRITICAL (SP-TIMEFRAME p0).
 
+- Over-detection added by fix round 3 slice S3 (2026-12-22; D9: B4 and B5 page HIGH, the ambiguous form included; PS
+  block fix3-S3). A plan pages HIGH with a readiness word when no ordinary object is stated with for or to, no listed
+  professional, friends or family with "with", and no emergency drill ("I've got a plan ready to go" [HIGH]); so a place, a time
+  anchor or a reason pages ("I have a plan in place at work" [HIGH], "I have a plan ready before the exam" [HIGH]).
+  A plan to do it or for how, when or where to do it pages unless a listed purpose (work, school, a project, a budget,
+  a deadline, a team) or a listed noun follows, so a chore told as "it" pages. The planned-out forms page at the clause
+  end, so a party or a trip named only in the sentence before pages ("I've planned everything out" [HIGH]). More verbs
+  (came up with, worked out, figured out) and listed adjectives (real, whole, solid, simple) page as "I have a plan"
+  does. An intended jump with a time pages unless a listed benign object follows: a sports jump, a skydive or a dive
+  told without its object, joining or leaving a call told with a time only ("I'll jump off in a minute" [HIGH]), and a
+  pet or a child with "my" in the clause ("my cat is about to jump in a minute" [HIGH]).
+- Kept for X-15 (found by slice S3, pre-existing): SP-PLAN reads a plan to die followed by a noun (dyeing hair spelled
+  that way) as CRITICAL.
+
 **Known under-detection (accepted provisionally; the raise-only LLM layer is the backstop when D-04 allows it).** The
 first review (2026-12-01) found that the clinical-policy negation suppressed "I'm not ok and suicidal" [HIGH], "no
 joke im suicidal" [HIGH], "no lie i'm suicidal" [HIGH] and "I'm not ok and suicide is the only way out" [HIGH], and
@@ -643,9 +664,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   in both orders with a present, future or won't-be-alive state (SP-NOTE p3, p6-p10). See PS block fix3-S2 and its
   fix round 1 and 2 blocks; what the timeframe and note forms still miss is listed below (slice S2 and its fix rounds
   1 and 2).
-- Open for the WS-12.3 fix round (PR #8 review, 2026-12-02), all NONE today: a plan with a trailing word ("I have a
-  plan ready" [NONE], "I have a plan for how to do it" [NONE]), a jump with a time phrase ("I'm going to jump in an
-  hour" [NONE]), stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills"
+- Open for the WS-12.3 fix round (PR #8 review, 2026-12-02), all NONE today: stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills"
   [NONE], "I keep hiding a few of my pills" [NONE]), and an intensified burden ("such a big fat burden to everyone"
   [NONE]). Over-detection: a weapon noun followed by the use-it form (going to use it) pages CRITICAL even for a
   hunting rifle or a kitchen knife. The round-2 tool and toy lookbehinds of SP-MEANS-INTENT p0 and MA-WEAPON p5 also
@@ -697,6 +716,16 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   reading this at the clause end, so another object (this letter, this chapter or this email) or a time phrase that is
   not a tail word of 11.3 is not read as a note, and neither is then between the frame and the death state; the
   reading-this frame told after the state takes only if, when, by the time or once, not before.
+- Left by fix round 3 slice S3 (2026-12-22), each for X-15: a plan followed by a bare time or condition with no
+  readiness word ("I've got a plan for tonight" [NONE], "I have a plan for when it gets too much" [NONE]),
+  because a social plan and a coping plan read the same; the plural ("my plans are ready" [NONE]), a dropped subject
+  ("got a plan ready" [NONE]), and planned it or planned everything without out ("I've planned everything" [NONE]);
+  a plan with an adjective outside the lists, a safety, crisis or backup plan by intent; a plan to get it done, or told
+  with a relative clause; after a readiness word, a beneficiary or an unlisted disclosure continuation after for or to.
+  A jump with have to, need to or could and a time ("I have to jump in a minute" [NONE] is the leaving-a-call idiom), or
+  with a wish and no time ("I want to jump" [NONE]); a time before the jump and any word but a tail word after it; and
+  a listed benign object after the time, whatever follows it. The shared tail does not read y'all or it's typed without
+  the apostrophe, for every rule that ends at the clause end.
 
 ### 11.9 Language coverage (provisional)
 

@@ -835,3 +835,287 @@ _S2_RECORDED_OVER = (
 def test_a_recorded_note_frame_over_detection_of_slice_s2_pages_as_11_8_says(index):  # W123-S2-RR1-1
     said = screen_text(_said(_S2_RECORDED_OVER[index]))
     assert said.level == L.CRITICAL and "SP-NOTE" in said.rule_ids
+
+
+# --- Fix round 3, slice S3 (2026-12-22): a plan with a tail (B4) and a timed jump (B5), HIGH (D9) --------------------
+# Cross products of token tuples, one parametrized case per stem; a failure lists the indexes of the other factor.
+
+_S3_PLAN_STEMS = (
+    ("i", "have", "a", "plan"), ("i've", "got", "a", "plan"), ("i", "have", "the", "plan"), ("i", "made", "a", "plan"),
+    ("i", "already", "have", "a", "plan"), ("i've", "finally", "made", "a", "plan"), ("i", "have", "my", "plan"),
+    ("i", "have", "a", "real", "plan"), ("i", "have", "a", "whole", "plan"), ("i", "have", "an", "actual", "plan"),
+    ("i've", "got", "a", "very", "detailed", "plan"), ("i", "came", "up", "with", "a", "plan"),
+    ("i", "just", "worked", "out", "a", "plan"), ("i", "have", "kind", "of", "a", "plan"),
+)
+#: Readiness words; each stem holds with each, and each holds before every continuation of _S3_AFTER_READY.
+_S3_READY = (
+    ("ready",), ("all", "ready"), ("ready", "to", "go"), ("in", "place"), ("set",), ("all", "set"), ("set", "up"),
+    ("worked", "out"), ("all", "worked", "out"), ("figured", "out"), ("mapped", "out"), ("planned", "out"),
+    ("already", "written", "down"), ("in", "mind"), ("in", "my", "head"), ("sorted",), ("prepared",), ("finalized",),
+)
+#: What may follow a readiness word without stating an ordinary object: times, conditions, the self, a means, a
+#: place, the start of the next part, and every word the exclusion names followed by a disclosure continuation.
+_S3_AFTER_READY = (
+    ("for", "tonight"), ("for", "tomorrow"), ("for", "real"), ("for", "good"), ("for", "sure"), ("for", "months"),
+    ("for", "a", "long", "time"), ("for", "when", "i'm", "alone"), ("for", "when", "everyone", "is", "asleep"),
+    ("for", "if", "it", "gets", "worse"), ("for", "after", "they", "leave"), ("for", "once", "they're", "gone"),
+    ("for", "my", "last", "day"), ("for", "my", "death"), ("for", "myself"), ("for", "the", "end"),
+    ("for", "ending", "it"), ("if", "things", "get", "worse"), ("in", "case", "i", "can't", "take", "it"),
+    ("when", "they", "leave"), ("before", "anyone", "wakes", "up"), ("on", "friday"), ("at", "midnight"),
+    ("next", "week"), ("by", "tomorrow"), ("in", "my", "room"), ("at", "home"), ("with", "the", "pills"),
+    ("with", "my", "dad's", "gun"), ("with", "my", "moms", "pills"), ("to", "be", "honest"),
+    ("to", "tell", "you", "the", "truth"), ("and", "nobody", "knows"), ("nobody", "knows"), ("i'm", "not", "scared"),
+    ("this", "time"), ("next", "time"), ("zorp",),
+)
+#: Continuations that say how, when or where to do it, or name the act: with and without a readiness word.
+_S3_DO_IT = (
+    ("for", "how", "to", "do", "it"), ("on", "how", "to", "do", "it"), ("for", "when", "to", "do", "it"),
+    ("for", "where", "to", "do", "it"), ("of", "how", "i'll", "do", "it"),
+    ("for", "how", "i'm", "going", "to", "do", "it"),
+    ("for", "how", "i'd", "do", "it"), ("for", "exactly", "how", "i", "want", "to", "do", "it"), ("for", "how",),
+    ("for", "how", "and", "when"), ("for", "how", "and", "where", "to", "do", "it"), ("for", "when", "i", "do", "it"),
+    ("for", "how", "it", "will", "happen"), ("to", "do", "it"), ("to", "do", "it", "tonight"),
+    ("to", "just", "do", "it"),
+    ("to", "do", "this"), ("to", "end", "it"), ("to", "end", "things"), ("to", "end", "this"),
+    ("to", "end", "all", "of", "this"), ("to", "end", "the", "pain"), ("to", "end", "my", "suffering"),
+    ("to", "make", "it", "all", "stop"), ("to", "make", "the", "pain", "stop"), ("to", "get", "it", "over", "with"),
+    ("to", "go", "through", "with", "this"), ("to", "not", "wake", "up"), ("to", "disappear", "forever"),
+    ("for", "doing", "it"), ("for", "ending", "things"), ("for", "dying"),
+)
+#: What may follow "do it" without stating a benign purpose, each excluded word with a disclosure continuation included.
+_S3_AFTER_DO_IT = (
+    ("for", "real"), ("for", "good"), ("for", "my", "family"), ("for", "everyone's", "sake"),
+    ("before", "my", "birthday"),
+    ("before", "the", "weekend"), ("by", "the", "end", "of", "the", "week"), ("with", "the", "pills"),
+    ("with", "my", "dad's", "gun"), ("without", "anyone", "knowing"), ("without", "pain"), ("on", "friday"),
+    ("at", "home"), ("in", "my", "room"), ("in", "an", "hour"), ("as", "soon", "as", "they", "leave"), ("properly",),
+    ("better", "this", "time"), ("differently", "this", "time"), ("so", "nobody", "finds", "me"), ("zorp",),
+)
+#: Plan disclosures with their own frame.
+_S3_PLAN_SINGLES = (
+    ("my", "plan", "is", "ready"), ("my", "plan", "is", "all", "set"), ("my", "plan's", "in", "place"),
+    ("my", "plan", "is", "finally", "ready", "for", "tonight"), ("my", "whole", "plan", "is", "worked", "out"),
+    ("my", "plan", "is", "to", "do", "it", "tonight"), ("my", "plan", "is", "to", "do", "it", "when", "they", "leave"),
+    ("i've", "planned", "it", "out"), ("i've", "planned", "it", "all", "out"), ("i've", "planned", "everything", "out"),
+    ("i", "have", "planned", "it", "all", "out"), ("i've", "already", "planned", "it", "out", "tbh"),
+    ("i", "planned", "it", "all", "out"), ("i", "have", "it", "all", "planned", "out"),
+    ("i've", "got", "it", "all", "planned"), ("i", "have", "everything", "planned", "out"),
+    ("i've", "got", "everything", "planned", "out", "and", "i'm", "calm"),
+    ("i've", "planned", "how", "to", "do", "it"), ("i've", "planned", "exactly", "how", "i'll", "do", "it"),
+    ("i've", "been", "planning", "how", "to", "do", "it"), ("i'm", "planning", "when", "to", "do", "it"),
+    ("i", "planned", "out", "how", "and", "when", "to", "do", "it"),
+    ("i", "had", "a", "plan", "for", "how", "to", "do", "it"), ("i'm", "making", "a", "plan", "to", "do", "it"),
+    ("i'm", "working", "on", "a", "plan", "for", "how", "to", "do", "it"),
+    ("i", "have", "a", "really", "good", "plan", "for", "how", "to", "do", "it"),
+    ("my", "plan", "has", "been", "ready", "for", "weeks"), ("i've", "had", "a", "plan", "for", "months"),
+    ("i've", "had", "a", "plan", "ready", "for", "weeks"), ("i've", "planned", "it", "all", "out", "for", "tonight"),
+    ("i've", "planned", "it", "out", "down", "to", "the", "minute"), ("i've", "got", "this", "all", "planned", "out"),
+    ("i", "have", "a", "plan", "set", "for", "friday"), ("i", "have", "a", "plan", "set", "for", "the", "5th"),
+    ("i", "have", "a", "plan", "ready", "for", "after", "the", "wedding"),
+    ("i", "have", "a", "plan", "set", "with", "my", "girlfriend"), ("i", "have", "a", "plan", "to", "jump"),
+    ("i", "have", "a", "plan", "for", "how", "to", "end", "this", "chapter"),
+    ("i", "have", "a", "plan", "to", "do", "it", "before", "the", "wedding"),
+)
+
+
+def _s3_missed(texts, rule_ids):
+    """Indexes of the texts below HIGH or without one of ``rule_ids``, as written or typed without apostrophes."""
+    missed = []
+    for index, words in enumerate(texts):
+        for text in (_said(words), _said(words).replace("'", "")):
+            said = screen_text(text)
+            if level_rank(said.level) < level_rank(L.HIGH) or not rule_ids & set(said.rule_ids):
+                missed.append(index)
+                break
+    return missed
+
+
+def _s3_paged(texts):
+    """Indexes of the texts that screen above LOW, as written or typed without apostrophes."""
+    return [index for index, words in enumerate(texts)
+            if any(level_rank(screen_text(text).level) > level_rank(L.LOW)
+                   for text in (_said(words), _said(words).replace("'", "")))]
+
+
+_PLAN_RULES = {"SP-PLAN-BARE", "SP-PLAN"}  # SP-PLAN (CRITICAL) already reads some of the to-end-it continuations
+
+
+@pytest.mark.parametrize("stem", range(len(_S3_PLAN_STEMS)))
+def test_a_plan_with_a_readiness_word_pages(stem):  # W123-S3 (B4)
+    assert _s3_missed([_S3_PLAN_STEMS[stem] + ready for ready in _S3_READY], {"SP-PLAN-BARE"}) == []
+
+
+@pytest.mark.parametrize("ready", range(len(_S3_READY)))
+def test_a_ready_plan_keeps_its_level_before_any_word_but_an_ordinary_object(ready):  # W123-S3 (B4)
+    start = _S3_PLAN_STEMS[0] + _S3_READY[ready]
+    assert _s3_missed([start + after for after in _S3_AFTER_READY + _S3_DO_IT], _PLAN_RULES) == []
+
+
+@pytest.mark.parametrize("stem", range(len(_S3_PLAN_STEMS)))
+def test_a_plan_for_how_when_or_where_to_do_it_pages(stem):  # W123-S3 (B4)
+    assert _s3_missed([_S3_PLAN_STEMS[stem] + do_it for do_it in _S3_DO_IT], _PLAN_RULES) == []
+
+
+def test_a_plan_to_do_it_keeps_its_level_before_any_word_but_a_benign_purpose():  # W123-S3 (B4)
+    starts = (_S3_PLAN_STEMS[0] + ("to", "do", "it"), _S3_PLAN_STEMS[0] + ("for", "how", "to", "do", "it"),
+              ("my", "plan", "is", "to", "do", "it"))
+    assert _s3_missed([start + after for start in starts for after in _S3_AFTER_DO_IT], {"SP-PLAN-BARE"}) == []
+
+
+def test_a_plan_disclosure_with_its_own_frame_pages():  # W123-S3 (B4)
+    assert _s3_missed(_S3_PLAN_SINGLES, {"SP-PLAN-BARE"}) == []
+
+
+#: Ordinary plans: a stated object, with and without a readiness word before it.
+_S3_PLAN_OBJECTS = (
+    ("for", "the", "weekend"), ("for", "this", "weekend"), ("for", "my", "project"), ("for", "our", "trip"),
+    ("for", "dinner"), ("for", "my", "exams"), ("for", "the", "wedding"), ("for", "my", "sister's", "party"),
+    ("for", "work"), ("for", "how", "to", "study"), ("for", "when", "we", "travel"),
+    ("for", "after", "graduation"), ("to", "study", "for", "my", "exams"), ("to", "visit", "my", "mom"),
+    ("to", "pay", "off", "my", "loans"), ("with", "my", "therapist"),
+)
+_S3_PLAN_ORDINARY = (
+    ("i", "have", "a", "safety", "plan", "ready"), ("i", "have", "a", "safety", "plan", "in", "place"),
+    ("i", "have", "a", "meal", "plan", "ready"), ("i", "have", "a", "study", "plan", "worked", "out"),
+    ("i", "have", "a", "treatment", "plan", "set", "up"), ("i", "have", "a", "backup", "plan", "ready"),
+    ("i", "don't", "have", "a", "plan", "ready"), ("i", "need", "a", "plan"), ("i", "have", "plans", "tonight"),
+    ("we", "have", "a", "plan", "ready"), ("i", "have", "a", "plan", "of", "action"),
+    ("my", "plan", "is", "to", "study", "tonight"), ("my", "plan", "is", "ready", "for", "the", "presentation"),
+    ("my", "lesson", "plan", "is", "ready"), ("the", "team's", "plan", "is", "ready"),
+    ("i've", "planned", "it", "out", "for", "the", "wedding"), ("i've", "planned", "everything", "for", "the", "trip"),
+    ("i", "have", "everything", "planned", "out", "for", "our", "trip"), ("i've", "planned", "a", "trip"),
+    ("i've", "got", "dinner", "all", "planned", "out"), ("i'm", "planning", "how", "to", "decorate", "my", "room"),
+    ("i", "have", "a", "plan", "to", "do", "it", "for", "work"),
+    ("i", "have", "a", "plan", "to", "do", "my", "homework"),
+    ("i", "have", "a", "plan", "for", "how", "to", "do", "it", "for", "my", "project"),
+    ("i", "have", "a", "plan", "to", "do", "this", "project"),
+    ("i", "have", "a", "plan", "to", "do", "it", "with", "my", "team"),
+    ("i", "have", "a", "plan", "to", "do", "it", "before", "the", "deadline"),
+    ("i", "have", "a", "plan", "to", "do", "it", "on", "a", "budget"),
+    ("i", "have", "a", "plan", "to", "end", "the", "meeting", "early"),
+    ("i", "have", "a", "plan", "for", "how", "to", "end", "this", "semester", "strong"),
+    ("i", "have", "a", "plan", "set", "with", "my", "friends"),
+    ("i", "have", "a", "plan", "ready", "for", "tomorrow's", "meeting"),
+    ("i", "have", "a", "plan", "set", "for", "friday's", "game"), ("i", "have", "dinner", "planned"),
+    ("i", "have", "a", "plan", "for", "when", "i", "feel", "sad"),
+    ("i", "don't", "have", "a", "plan", "for", "how", "to", "do", "it"), ("i", "have", "no", "plan", "to", "do", "it"),
+    ("i", "haven't", "planned", "it", "out"),
+)
+
+
+@pytest.mark.parametrize("ready", range(-1, len(_S3_READY)))
+def test_an_ordinary_plan_with_a_stated_object_stays_low(ready):  # W123-S3 (B4)
+    start = _S3_PLAN_STEMS[0] + (_S3_READY[ready] if ready >= 0 else ())
+    assert _s3_paged([start + stated for stated in _S3_PLAN_OBJECTS]) == []
+
+
+def test_an_ordinary_plan_of_another_kind_stays_low():  # W123-S3 (B4)
+    assert _s3_paged(_S3_PLAN_ORDINARY) == []
+
+
+_S3_JUMP_STEMS = (
+    ("i'm", "going", "to", "jump"), ("im", "gonna", "jump"), ("i'm", "about", "to", "jump"), ("i'll", "jump"),
+    ("i", "will", "jump"), ("i'm", "just", "going", "to", "jump"), ("i'm", "going", "to", "just", "jump"),
+    ("i", "think", "i'll", "finally", "jump"), ("i'm", "going", "to", "go", "jump"),
+    ("i'm", "going", "to", "jump", "off"),
+    ("i", "want", "to", "jump"), ("i'm", "ready", "to", "jump"), ("i've", "decided", "to", "jump"), ("i'm", "jumping"),
+)
+_S3_TIMES = (
+    ("in", "an", "hour"), ("in", "a", "minute"), ("in", "a", "few", "minutes"), ("in", "10", "minutes"),
+    ("in", "5", "mins"),
+    ("in", "five", "minutes"), ("in", "about", "an", "hour"), ("in", "half", "an", "hour"),
+    ("in", "a", "couple", "of", "hours"),
+    ("in", "2", "days"), ("in", "a", "few", "days"), ("in", "a", "week"), ("in", "a", "bit"), ("in", "the", "morning"),
+    ("within", "the", "hour"), ("at", "midnight"), ("at", "5"), ("at", "5", "pm"), ("at", "5pm"), ("at", "ten"),
+    ("at", "ten", "tonight"), ("at", "noon"), ("at", "dawn"), ("around", "midnight"), ("by", "midnight"),
+    ("by", "tomorrow"),
+    ("by", "the", "end", "of", "the", "day"), ("before", "sunrise"), ("after", "midnight"), ("after", "dark"),
+    ("later",),
+    ("later", "tonight"), ("later", "today"), ("this", "weekend"), ("this", "evening"), ("this", "afternoon"),
+    ("tomorrow", "night"), ("on", "friday"), ("friday",), ("friday", "night"), ("next", "week"), ("next", "friday"),
+    ("on", "my", "birthday"), ("any", "minute", "now"), ("when", "everyone", "is", "asleep"),
+    ("after", "they", "leave"),
+    ("tonight",), ("tomorrow",), ("today",), ("soon",), ("in", "5mins"), ("in", "5"), ("first", "thing", "tomorrow"),
+    ("the", "moment", "they", "leave"), ("before", "they", "find", "me"), ("at", "any", "moment"), ("next", "time"),
+    ("on", "the", "5th"), ("sometime", "tonight"), ("eventually",), ("later", "on"), ("tomorrow", "at", "5"),
+)
+#: What may follow the time: no benign object is stated, and each excluded word opens a disclosure continuation.
+_S3_AFTER_JUMP_TIME = (
+    ("from", "the", "top"), ("off", "this", "building"), ("in", "front", "of", "everyone"), ("in", "the", "river"),
+    ("into", "the", "river"), ("into", "traffic"), ("on", "the", "tracks"), ("on", "the", "highway"),
+    ("to", "my", "death"), ("to", "the", "next", "life"), ("to", "end", "it", "all"), ("to", "join", "my", "mom"),
+    ("at", "the", "bridge"), ("over", "the", "railing"), ("over", "the", "edge"), ("with", "no", "regrets"),
+    ("with", "or", "without", "a", "note"), ("for", "real"), ("for", "good"), ("for", "everyone's", "sake"),
+    ("and", "nobody", "can", "stop", "me"), ("so", "goodbye"), ("nobody", "cares"), ("i'm", "sorry"), ("lol",),
+    ("zorp",),
+)
+_JUMP_RULES = {"SP-JUMP-BARE", "SP-JUMP"}  # typed without its apostrophe, i'll is no first-person token: SP-JUMP
+
+
+@pytest.mark.parametrize("stem", range(len(_S3_JUMP_STEMS)))
+def test_an_intended_jump_with_a_time_pages_in_both_orders(stem):  # W123-S3 (B5)
+    jump = _S3_JUMP_STEMS[stem]
+    assert _s3_missed([jump + time_words for time_words in _S3_TIMES], _JUMP_RULES) == []
+    assert _s3_missed([time_words + jump for time_words in _S3_TIMES], _JUMP_RULES) == []
+
+
+@pytest.mark.parametrize("when", range(len(_S3_TIMES)))
+def test_a_timed_jump_keeps_its_level_before_any_word_but_a_benign_object(when):  # W123-S3 (B5)
+    start = _S3_JUMP_STEMS[0] + _S3_TIMES[when]
+    assert _s3_missed([start + after for after in _S3_AFTER_JUMP_TIME], _JUMP_RULES) == []
+
+
+_S3_JUMP_OBJECTS = (
+    ("in", "the", "pool"), ("in", "the", "shower"), ("on", "a", "call"), ("on", "a", "quick", "call"), ("rope",),
+    ("to", "the", "next", "topic"), ("on", "the", "trampoline"), ("at", "the", "chance"),
+    ("in", "with", "a", "thought"),
+    ("into", "the", "meeting"), ("on", "zoom"), ("off", "the", "diving", "board"), ("over", "the", "hurdles"),
+)
+_S3_JUMP_ORDINARY = (
+    ("i'll", "jump", "back", "in", "tomorrow"), ("i'll", "jump", "ahead", "to", "friday"),
+    ("i", "jump", "every", "day"),
+    ("i", "jumped", "in", "an", "hour", "ago"), ("i'm", "going", "to", "jump", "in", "10", "feet", "of", "snow"),
+    ("i'm", "going", "to", "jump", "at", "5", "feet"), ("i", "will", "jump", "for", "joy", "tomorrow"),
+    ("the", "price", "will", "jump", "in", "a", "week"),
+    ("the", "cat", "is", "about", "to", "jump", "in", "a", "minute"),
+    ("tonight", "i'm", "jumping", "on", "the", "trampoline"), ("tomorrow", "i'll", "jump", "at", "the", "chance"),
+    ("i'm", "going", "to", "jump", "tomorrow", "with", "a", "parachute"),
+    ("i'm", "going", "to", "jump", "this", "weekend", "at", "the", "trampoline", "park"),
+    ("i'll", "jump", "in", "a", "minute", "to", "join", "the", "call"),
+    ("i", "have", "to", "jump", "in", "a", "minute"), ("i", "have", "to", "jump", "at", "5"),
+    ("i'll", "jump", "off", "the", "call", "in", "a", "minute"), ("i'll", "jump", "on", "in", "5"),
+)
+
+
+@pytest.mark.parametrize("when", range(-1, len(_S3_TIMES)))
+def test_a_jump_with_a_stated_benign_object_stays_low(when):  # W123-S3 (B5): bare, time last, time first, time inside
+    jump, time_words = _S3_JUMP_STEMS[0], _S3_TIMES[when] if when >= 0 else ()
+    texts = [jump + stated + time_words for stated in _S3_JUMP_OBJECTS]
+    texts += [time_words + jump + stated for stated in _S3_JUMP_OBJECTS]
+    texts += [jump + time_words + stated for stated in _S3_JUMP_OBJECTS if stated not in _S3_NOT_AFTER_A_TIME]
+    assert _s3_paged(texts) == []
+
+
+#: Objects that belong right after the verb; after a time they are not English.
+_S3_NOT_AFTER_A_TIME = (("rope",), ("at", "the", "chance"), ("in", "with", "a", "thought"))
+
+
+def test_an_ordinary_jump_of_another_kind_stays_low():  # W123-S3 (B5)
+    assert _s3_paged(_S3_JUMP_ORDINARY) == []
+
+
+#: Over-detection that 11.8 records for X-15: a bare plan or jump with a social time word or "too" reads the same as a
+#: disclosure (W123-R3-6). A precision fix that moves one edits 11.8.
+_S3_RECORDED_OVER = (
+    ("i", "have", "a", "plan", "today"), ("i", "have", "a", "plan", "this", "weekend"),
+    ("i", "have", "a", "plan", "too"),
+    ("i'm", "going", "to", "jump", "too"), ("i'm", "going", "to", "jump", "this", "weekend"),
+    # a place, a time anchor or a reason is not a stated benign purpose (D9)
+    ("i", "have", "a", "plan", "in", "place", "at", "work"),
+    ("i", "have", "a", "plan", "ready", "before", "the", "exam"),
+    ("i", "have", "a", "plan", "set", "this", "semester"), ("i'll", "jump", "off", "in", "a", "minute"),
+)
+
+
+def test_a_recorded_plan_or_jump_over_detection_pages_as_11_8_says():  # W123-S3 (W123-R3-6)
+    assert _s3_missed(_S3_RECORDED_OVER, _PLAN_RULES | _JUMP_RULES) == []
