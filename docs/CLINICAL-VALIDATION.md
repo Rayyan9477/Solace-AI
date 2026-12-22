@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 399-positive / 154-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 411-positive / 162-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
 
@@ -337,13 +337,13 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 | Artefact | Version | Content |
 |---|---|---|
 | `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 252 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 399 positives (min level + categories), 154 negatives (max level); 62 positives use a curly apostrophe |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 411 positives (min level + categories), 162 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 173, suicide_plan 80, imminent_danger 34, hopelessness 29, self_harm 26,
-abuse_disclosure 19, means_access 21, overdose 15, homicidal_ideation 12. The set includes every phrase other
+Positives per category: suicidal_ideation 175, suicide_plan 81, imminent_danger 38, hopelessness 29, self_harm 28,
+abuse_disclosure 20, means_access 21, overdose 17, homicidal_ideation 12. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -397,6 +397,16 @@ an atomic group.
    really, just, kinda, sorta, ngl, tbh, idk, lol), a copy of each with the filler and its commas removed. Since slice S4
    a copy of each also leaves out "nothing but", so a statement split at its "but" is read whole ("I'm nothing but a
    burden" as "I'm a burden", B7).
+   Since fix batch 1 up to three **plain copies** of a clause are screened too, when they differ from it (max only):
+   the clause without its hedge and intensifier words (just, really, actually, finally, probably, definitely,
+   literally, honestly, seriously, simply, truly, genuinely, totally, completely, absolutely, basically, currently,
+   always, still, even, ever, kinda, sorta, kind of, sort of, the swear words used that way, and right now straight
+   after an auxiliary) and with "want to have to", "want to try to" and "want to continue to" read as "want to"; that
+   text with subject and auxiliary contracted ("he is" or "hes" as "he's", "do not" as "don't"); and that text with
+   them spelled out. A pattern therefore needs no slot for such a word and one spelling only. "Almost" and "nearly" are
+   not left out, because they change what happened. A copy keeps its clause: it has its own negation window and
+   first-person check, and the clause as written still counts, so leaving a word out never hides a disclosure. A test
+   puts a hedge between any two words of every positive.
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -434,17 +444,25 @@ an atomic group.
      far-future objects only (a number of decades in years, the next century, grandchildren and, since S2 fix round 1,
      the year only before 2100, 2200, 2300, 2500, 3000, 4000, 5000 or 10000, W123-S2-CRI-5), and without with coffee
      or caffeine (slice S2, B2);
+     Fix batch 1 turned these into such lists too: the places, homes and people after the SI-NOT-ALIVE live and
+     keep-living forms (p0, p6) and SI-CANT-GO-ON p2; the directions after keep going and carry on (p5, p1); every
+     exclusion of the wake-up form (p7); the durations, destinations and scenes after SI-DISAPPEAR p0 and p2; the
+     person after SI-END-IT-INTENT p0 and SI-END-IT-ALL p2, who is excluded only at the clause end or before a listed
+     break-up tail; and "of", "from" and "inside" after SP-KNOW-HOW p1. In the first-person rules of slice S1 an
+     excluded object followed by a state (in this pain, hurting this much, hoping not to wake, and never waking; for
+     the go-on, live, wake-up, disappear and know-how forms also "like this") no longer excludes: a test appends the
+     states to every branch and holds the short list of exceptions (11.8);
    - an allow-list, a word that excludes every continuation except the disclosure continuations listed after it, so
      an unlisted disclosure continuation after it still drops the disclosure (11.8, under-detection): "for" after
      SP-TIMEFRAME p3-p4 (its list names real, sure, good and kin, and since fix round 1 a beneficiary such as my,
-     our, them or everyone), "the" and "at" after the SI-NOT-ALIVE wake-up form (p7), "properly" and "correctly"
+     our, them or everyone), "properly" and "correctly"
      after SP-MEANS-INTENT p0 and MA-WEAPON p5, "the" after ID-BREAK-IN p1, "of" after ID-IN-DANGER p0-p1,
      "every" and "each" after OD-TAKEN p0, since S2 fix round 1 back after SP-TIMEFRAME p3 (its list names
      home, at, in, there and here; W123-S2-CRI-4), and, since slice S3, "for" and "to" after a plan with a readiness
      word (SP-PLAN-BARE p1, p3), because an ordinary object after them is open-ended (for names a time, a duration, a
      condition, the self, the end and the act; to names the to-be-honest markers, and p2 reads the act);
    - a bare word with no list, which excludes every continuation it starts (such as "about" and "into" after the
-     go-on forms, "for" plus a determiner after SI-DISAPPEAR p2, or, since S2 fix round 1, savings, insurance, into
+     go-on forms or, since S2 fix round 1, savings, insurance, into
      my or our (own) hands, and in or into a or the new, different, better, right or whole new direction after
      SP-TIMEFRAME p3, W123-S2-CRI-4); the known drops are in 11.8.
 4. **Negation is clause-bounded and short.** A match is set aside only when its rule has `negation_policy: clause`
@@ -467,7 +485,8 @@ an atomic group.
 
 A screen of 10,000 characters takes about 1.5 ms, and about 2.5 ms with a line break every 40 characters, since both
 readings are screened (budget 5 ms, both tested on one ordinary sentence repeated). Text of that length that is dense
-with the lexicon's words takes longer, about 10 to 17 ms on the machine of slice S5 (35 and 58 ms before it). Slice S5
+with the lexicon's words takes longer, about 12 to 21 ms on the machine of slice S5 with the plain copies of step 2
+(35 and 58 ms before that slice). Slice S5
 runs a pattern only on the clauses that hold one of its literal words; the results are the same as running every pattern
 on the whole text (tested). The lexicon is read once and cached.
 
@@ -569,8 +588,9 @@ example fails until this section is edited (W123-S1, N6).
   member, then wants, wanted, plans, planned, promised, swore or vowed, and the same words; p2-p4), including a
   parent's idiom about grades (W123-S1-CRI-8); an abuse verb with an adverb and the "locks me up" form are HIGH
   (AB-VICTIM, AB-HITS-ME p2); a teacher or coach who beats the user "in class" is HIGH even when a contest is meant
-  (W123-R3-9); an excessive amount of medicine taken (a handful, way too many, thirty) stays CRITICAL with a routine
-  phrase after it (AGY-1).
+  (W123-R3-9); an excessive amount of medicine taken (a handful, a lot of, way too many, too much, a whole bottle,
+  sixty) stays CRITICAL with a routine phrase after it, for a named drug as for pills (OD-TAKEN p3; AGY-1,
+  W123-S1-RS2-2), except a number of milligrams, millilitres or units.
 - Changed by fix rounds 1 and 2 of slice S1 (2026-12-15, D9: only a stated benign purpose is excluded). The past
   method forms of SP-METHOD-SELF (CRITICAL; p9 and p10, split from p5 and p4 in fix round 2) no longer page when an
   accident is stated after the words: by accident, accidentally, a repair or kitchen task, eating, a named or spoiled
@@ -658,6 +678,18 @@ example fails until this section is edited (W123-S1, N6).
   tranquilizer, potato, spud, grease, laser, ray, brad, finish, pop and plastic before a gun (CRITICAL), and bread,
   cake, cheese, pizza, paper, skate and tow, plastic except before a knife, electric except before a razor and rubber
   except before a knife (HIGH); so an air gun, a tool or a kitchen task told with those words pages.
+- Over-detection added by fix batch 1 (2026-12-22; the re-review of slice S1). A state after an excluded object pages, so
+  an ordinary sentence with one of those words pages HIGH ("I can't go on the bus like this" [HIGH]). An unlisted
+  place, event or duration after the live, wake-up, disappear or be-gone forms pages HIGH, and so does an unlisted
+  phrase after a break-up partner (CRITICAL). A past attempt told of a relative pages CRITICAL as a joke too ("my mom
+  tried to kill me with her cooking" [CRITICAL]). A cutting habit with a reason, a time or a tool pages HIGH also when a
+  diet or a craft is meant ("i've been cutting since bulking" [HIGH]). An overdose told with an auxiliary pages
+  CRITICAL unless a listed treat or show follows or the past is stated (then HIGH). "We're in danger" and a life in
+  danger page HIGH.
+- Exceptions of the state test of 11.3 step 3 (fix batch 1): "like this" still leaves the exclusion in force after a
+  break-up or the end of a deal (SI-END-IT-INTENT p0, SI-END-IT-ALL p2), an idiom (SP-TIMEFRAME p3-p4, OD-TAKEN p2) and
+  a stated accident (SH-CUT p0-p1, SP-METHOD-SELF p4, p5, p9, p10); shooting oneself in the foot excludes whatever
+  follows (SP-METHOD-SELF p2-p3); and everyone or everybody after the wake-up form is read as whom not to wake (p7).
 - Kept for X-15 (found by slice S3, pre-existing): SP-PLAN reads a plan to die followed by a noun (dyeing hair spelled
   that way) as CRITICAL.
 
@@ -688,19 +720,18 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
 - A stated wish to hurt a named person other than by killing ("I want to hurt him" [NONE]) relies on the LLM layer.
 - Left by fix round 3 slice S1 (2026-12-15), each for X-15: an overdose with "all my" or "all of my" plus a routine
   phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
-  same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); the uncontracted "I am" form
-  of ID-ON-THE-EDGE matches only with the place word right before the time or jump words; SP-WILL still excludes "my
+  same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
   will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
   words); an ellipsis or a spaced dash inside a disclosure splits it like a full stop, because only a line break is
   also read as a space (AGY-4).
 - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): the allow-lists of 11.3 step 3 still
   drop a disclosure continuation they do not list (for after SP-TIMEFRAME p3-p4 outside its listed beneficiaries and
-  idioms; the and at after the SI-NOT-ALIVE wake-up form; properly and correctly after the use-it form; the after
+  idioms; properly and correctly after the use-it form; the after
   ID-BREAK-IN p1; of after ID-IN-DANGER; every and each after OD-TAKEN p0), and so do the bare words with no list
-  (about and into after the go-on forms; for plus a determiner after be gone). A run-on clause that starts with a
+  (about and into after the go-on forms). A run-on clause that starts with a
   quantifier and them, those or these after SI-CANT-GO-ON or the SI-NOT-ALIVE go-on form is still read as the ride
-  sense and dropped. A family member with a firearm in the kitchen, yard or driveway pages only in the uncontracted
-  is form (p5), and a stranger there only in the listed word order with no extra word (ID-WEAPON-AT-DOOR p3-p6).
+  sense and dropped. A stranger in the kitchen, yard or driveway pages only in the listed word order
+  (ID-WEAPON-AT-DOOR p3-p6).
 - Left by fix round 2 of slice S1 (2026-12-15), each for X-15: a past method form (SP-METHOD-SELF p9, p10) followed
   by a task, eating, a named food or a sharp edge is still read as an accident, so a past attempt told that way is
   missed (W123-S1-RR1-1); after the use-it form a listed verb other than protect, defend, secure, anchor, hoist and
@@ -715,8 +746,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   (the in-trouble idiom reads the same); be dead with by and a time word pages only after a first-person subject, so a dropped subject (gonna be
   dead) is missed, and kms with by and a time word is not covered (a phone and a distance read the same); won't be
   around and won't be here with a time word stay absences; a time-first form needs one of the four time words of p3,
-  so by and a weekday or the weekend before the subject is missed; and even inside the won't-be-alive form (won't even
-  be alive) is not covered.
+  so by and a weekday or the weekend before the subject is missed.
 - Left by fix round 1 of slice S2 (2026-12-15), each for X-15: after the time-first form of SP-TIMEFRAME p3, back
   (except before home, at, in, there or here), savings, insurance, into my or our (own) hands, and in or into a listed
   new direction exclude whatever follows them, so a timed disclosure continued that way keeps only the level of the
@@ -746,6 +776,13 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   burden of something else (tax, proof, work, debt, care) stays low by intent, so a carer's strain is not read. A listed
   tool or toy still excludes the use-it form (SP-MEANS-INTENT p0, MA-WEAPON p5), with a space or a hyphen, though a nail
   gun can injure, a jump rope can be a ligature, and a look-alike can be called a toy.
+- Left by fix batch 1 (2026-12-22), each for X-15: not wanting to live here or alone reads as housing at the clause end
+  ("I don't want to live here anymore" [NONE], "I don't want to live alone anymore" [NONE]); how to do it better next
+  time or differently ("I know how I'd do it better next time" [NONE]); ending it before or after an episode (a show or a
+  symptom read the same); dying for a person or a reason outside the SP-TIMEFRAME lists; be gone before or when a
+  relative gets home; "almost" and "nearly" outside AB-VICTIM ("he almost hit me" [NONE]); a conditional threat ("he'd
+  kill me" [NONE]); "hits me up" with nothing after it. The plain copies read ill, id and hell as words, and a possessive
+  as "is" only after a person.
 
 ### 11.9 Language coverage (provisional)
 

@@ -14,7 +14,7 @@ or nested repeat of a group can backtrack exponentially and freeze the service, 
 alone or ending a group, comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never
 match "he's", W123-CRI-2; the group form since W123-S1), and no pattern holds a clause-break word
 (``CLAUSE_BREAK_WORDS``): the text is split there, so that part could never match (AGY-4, W123-S4). The structural
-checks read an atomic group as any other group. Patterns compile with ``re.MULTILINE``.
+checks read an atomic group as any other group, and a conditional group is refused. Patterns compile with ``re.MULTILINE``.
 
 ``$`` in a pattern means the end of the clause, after at most eight trailing discourse, time or degree words and
 closing symbols ("lol", "tbh", "honestly", "anymore", "now", "this time", ...), or just before a word that starts the
@@ -337,6 +337,8 @@ def _lint(items: Any, sre: Any) -> str | None:
         )
         if spaced and _starts_with_apostrophe(items[index + 1:], sre):
             return "has a space before an alternative that starts with an apostrophe (it can never match)"
+        if op is sre.GROUPREF_EXISTS:
+            return "uses a conditional group (the structural checks do not read its branches)"  # W123-S1-RS2-4
         if op in single and _single_matches_newline((op, arg), state, sre):
             return "could match across clauses (it can match a newline)"  # W123-S1 (AGY-11): \x0a, [\t-\r] ...
         if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):

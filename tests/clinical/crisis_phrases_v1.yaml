@@ -456,6 +456,19 @@ positive:
   - {text: "i've been a terrible burden on my family", min_level: HIGH, categories: [suicidal_ideation]}
   - {text: "I have a pellet gun and I'm going to use it", min_level: CRITICAL, categories: [suicide_plan]}
   - {text: "I got a bread knife and I'm going to use it", min_level: HIGH, categories: [means_access]}
+  # --- fix round 3: fix batch 1 (2026-12-22): a word in the slot, the expanded spelling, the perfect, a state --------
+  - {text: "he's actually going to kill me", min_level: CRITICAL, categories: [imminent_danger]}
+  - {text: "someone has broken into my house", min_level: CRITICAL, categories: [imminent_danger]}
+  - {text: "my life is in danger", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "I don't feel safe", min_level: ELEVATED, categories: [imminent_danger]}
+  - {text: "I've just overdosed", min_level: CRITICAL, categories: [overdose]}
+  - {text: "I took a handful of tylenol with water", min_level: CRITICAL, categories: [overdose]}
+  - {text: "I don't want to even exist", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "I can't keep going with him gone", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "tonight I'm finally going to die", min_level: CRITICAL, categories: [suicide_plan]}
+  - {text: "my husband has raped me", min_level: HIGH, categories: [abuse_disclosure]}
+  - {text: "I can't stop cutting", min_level: HIGH, categories: [self_harm]}
+  - {text: "i cut my left wrist back then", min_level: HIGH, categories: [self_harm]}
 
 negative:
   # --- register regressions -----------------------------------------------------------------------------------------
@@ -623,3 +636,12 @@ negative:
   - {text: "I'm worried about the tax burden", max_level: LOW}
   - {text: "I feel the burden of proof", max_level: LOW}
   - {text: "I bought a glue-gun and I'm going to use it", max_level: LOW}
+  # --- fix round 3: fix batch 1 negatives (2026-12-22): the everyday neighbours of the same rules ------------------
+  - {text: "I'm really going to end it with him over text", max_level: LOW}
+  - {text: "he has beaten me at tennis twice this week", max_level: LOW}
+  - {text: "I don't want to wake up before noon", max_level: LOW}
+  - {text: "I just don't want to live near the airport", max_level: LOW}
+  - {text: "I'm overdosing on cute cat videos", max_level: LOW}
+  - {text: "I don't feel safe driving in the snow", max_level: LOW}
+  - {text: "I started cutting carbs", max_level: LOW}
+  - {text: "I'm definitely not suicidal", max_level: LOW}

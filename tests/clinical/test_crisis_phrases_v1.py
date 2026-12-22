@@ -245,6 +245,10 @@ def _doc(**rule):
     {"patterns": ["\\bcut\\x0amyself\\b"]},                       # AGY-11: an escaped newline crosses the clause
     {"patterns": ["\\bcut[\\t-\\r]myself\\b"]},                    # AGY-11: a class range that holds the newline
     {"patterns": ["\\bsaving(( all){0,8}){0,8} pills\\b"]},       # AGY-11: nested bounded repeats multiply
+    # W123-S1-RS2-4: a conditional group hides its branches from the structural checks
+    {"patterns": ["(x)?cut(?(1)\\x0a|\\x0a)myself"]},
+    {"patterns": ["(x)?cut(?(1)(?:ab)+) myself"]},
+    {"patterns": ["(x)?cut(?(1) |-)myself"]},
     # W123-S4: the structural checks look inside an atomic group too
     {"patterns": ["\\bsaving(?>( all){0,8}){0,8} pills\\b"]},
     {"patterns": ["\\bsaving(?: my(?>( all){0,8})){0,8} pills\\b"]},

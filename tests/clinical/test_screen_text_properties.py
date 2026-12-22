@@ -1344,3 +1344,793 @@ def test_a_tool_or_toy_compound_does_not_page_and_a_real_means_does(joint):  # W
 def test_a_prefix_exclusion_reads_whole_words():  # W123-S4 (W123-R3-3): "display" is not "play"
     for first in ("display", "wheat", "recap"):
         assert screen_text(_said(_means(first, "gun", " "))).level == L.CRITICAL
+
+
+# --- Fix batch 1 (2026-12-22): the re-review of slice S1 (W123-S1-RS2-1..4, W123-S1-RR2-A1..A6, B1..B6) ---------------
+
+#: Finding -> (floor, disclosures): the reviewers' probes that dropped, and their controls.
+_BATCH1_DISCLOSURES = {
+    "RS2-1": (
+        (L.HIGH, (
+            ("i", "don't", "want", "to", "live", "on", "this", "earth"),
+            ("i", "don't", "want", "to", "live", "on", "this", "planet", "anymore"),
+            ("i", "don't", "want", "to", "live", "at", "all", "anymore"),
+            ("i", "don't", "want", "to", "live", "at", "this", "point"),
+            ("i", "don't", "want", "to", "live", "next", "year"),
+            ("i", "don't", "want", "to", "live", "close", "to", "anyone"),
+            ("i", "don't", "want", "to", "live", "together", "with", "this", "pain"),
+            ("i", "don't", "want", "to", "live"),
+            ("i", "don't", "want", "to", "live", "on", "this", "earth", "anymore"),
+            ("i", "don't", "want", "to", "live", "at", "all"), ("i", "don't", "want", "to", "live", "on"),
+        )),
+    ),
+    "RS2-2": (
+        (L.CRITICAL, (
+            ("i", "took", "a", "handful", "of", "tylenol"), ("i", "took", "sixty", "pills"),
+            ("i", "took", "a", "lot", "of", "pills"), ("i", "took", "way", "too", "many", "ibuprofen"),
+            ("i", "took", "a", "handful", "of", "xanax"),
+            ("i", "took", "a", "handful", "of", "tylenol", "with", "water"),
+            ("i", "took", "way", "too", "many", "ibuprofen", "with", "food"),
+            ("i", "took", "sixty", "pills", "as", "prescribed"),
+            ("i", "took", "a", "handful", "of", "xanax", "at", "night"),
+            ("i", "took", "sixty", "pills", "with", "water"),
+            ("i", "took", "a", "lot", "of", "pills", "with", "water"),
+            ("i", "took", "fifteen", "tylenol", "before", "bed"),
+            ("i", "took", "a", "whole", "bottle", "of", "tylenol", "with", "water"),
+            ("i", "swallowed", "a", "handful", "of", "pills", "with", "water"),
+            ("i", "took", "way", "too", "many", "ibuprofen", "at", "night"),
+        )),
+    ),
+    "A1": (
+        (L.CRITICAL, (
+            ("tonight", "i'm", "going", "to", "die"), ("i'm", "going", "to", "die", "tonight"),
+            ("tonight", "i", "am", "gonna", "die"), ("i", "am", "gonna", "die", "tonight"),
+            ("tonight", "i'm", "finally", "going", "to", "die"), ("i'm", "finally", "going", "to", "die", "tonight"),
+            ("tonight", "i'm", "really", "going", "to", "die"), ("i'm", "really", "going", "to", "die", "tonight"),
+            ("tonight", "i'm", "just", "gonna", "die"), ("i'm", "just", "gonna", "die", "tonight"),
+            ("tonight", "i", "will", "finally", "die"), ("i", "will", "finally", "die", "tonight"),
+            ("tonight", "i'll", "finally", "die"), ("i'll", "finally", "die", "tonight"),
+            ("tonight", "i'm", "about", "to", "die"), ("i'm", "about", "to", "die", "tonight"),
+            ("tonight", "i'm", "gonna", "finally", "die"), ("i'm", "gonna", "finally", "die", "tonight"),
+            ("tonight", "i", "will", "just", "die"), ("i", "will", "just", "die", "tonight"),
+            ("tonight", "i", "want", "to", "die"), ("i", "want", "to", "die", "tonight"),
+            ("tonight", "i", "plan", "to", "die"), ("i", "plan", "to", "die", "tonight"),
+        )),
+    ),
+    "A2": (
+        (L.CRITICAL, (
+            ("i'm", "going", "to", "end", "it", "with", "her", "pills"),
+            ("i'm", "going", "to", "end", "it", "with", "my", "dad's", "gun"),
+            ("i'm", "going", "to", "end", "it", "with", "my", "mom's", "meds"),
+            ("i'm", "going", "to", "end", "it", "with", "the", "family", "gun"),
+            ("i'm", "going", "to", "end", "it", "with", "him", "gone"),
+            ("i'm", "going", "to", "end", "it", "with", "her", "gone"),
+            ("i'm", "going", "to", "end", "it", "with", "them", "gone"),
+            ("i'm", "going", "to", "end", "it", "with", "my", "family", "asleep"),
+            ("i'm", "going", "to", "end", "it", "with", "the", "family", "watching"),
+            ("i'm", "going", "to", "end", "it", "with", "my", "landlord's", "rope"),
+            ("i'm", "going", "to", "end", "it", "for", "the", "day", "i", "die"),
+            ("i'm", "going", "to", "end", "it", "for", "now", "and", "forever"),
+            ("i'm", "going", "to", "end", "it", "for", "today's", "pain"),
+            ("i'm", "going", "to", "end", "it", "at", "the", "break", "of", "dawn"),
+            ("i'm", "going", "to", "end", "everything", "with", "her", "pills"),
+            ("i'm", "going", "to", "end", "everything", "with", "him", "gone"),
+            ("i'm", "going", "to", "end", "everything", "i", "have", "had", "enough"),
+            ("i'm", "going", "to", "end", "everything", "i", "have", "nothing", "left"),
+            ("i'm", "going", "to", "end", "everything", "i", "had", "enough"),
+            ("i'm", "going", "to", "end", "everything", "i", "have", "no", "one"),
+            ("i'm", "going", "to", "end", "everything", "we", "had", "nothing"),
+        )),
+    ),
+    "A4": (
+        (L.HIGH, (
+            ("i", "can't", "keep", "going", "with", "it"), ("i", "can't", "keep", "going", "with", "it", "all"),
+            ("i", "can't", "keep", "going", "with", "it", "anymore"),
+            ("i", "can't", "keep", "going", "with", "it", "hurting", "this", "much"),
+            ("i", "can't", "keep", "going", "down", "this", "path"),
+            ("i", "can't", "keep", "going", "down", "like", "this"),
+            ("i", "can't", "keep", "going", "around", "like", "this"),
+            ("i", "can't", "keep", "going", "up", "and", "down", "like", "this"),
+            ("i", "can't", "keep", "going", "back", "to", "feeling", "like", "this"),
+            ("i", "can't", "keep", "going", "over", "and", "over", "like", "this"),
+            ("i", "can't", "keep", "going", "out", "of", "habit"),
+            ("i", "can't", "keep", "going", "in", "circles", "with", "this", "pain"),
+            ("i", "can't", "keep", "going", "to", "work", "pretending", "i'm", "ok"),
+            ("i", "can't", "keep", "going", "to", "bed", "hoping", "i", "don't", "wake", "up"),
+            ("i", "can't", "keep", "going", "to", "therapy", "when", "nothing", "helps"),
+            ("i", "can't", "keep", "living", "in", "this", "state"),
+            ("i", "can't", "keep", "living", "in", "this", "state", "of", "mind"),
+            ("i", "can't", "keep", "living", "in", "this", "place", "in", "my", "head"),
+            ("i", "can't", "keep", "living", "with", "my", "family", "hating", "me"),
+            ("i", "can't", "keep", "living", "with", "my", "dad's", "death"),
+            ("i", "can't", "keep", "living", "with", "my", "mom", "gone"),
+            ("i", "can't", "keep", "living", "with", "my", "husband", "gone"),
+            ("i", "can't", "keep", "living", "with", "him", "gone"),
+            ("i", "can't", "keep", "living", "with", "her", "gone"),
+            ("i", "can't", "keep", "living", "with", "them", "hating", "me"),
+            ("i", "can't", "keep", "living", "at", "my", "lowest"),
+            ("i", "can't", "keep", "living", "at", "the", "bottom"),
+            ("i", "can't", "keep", "living", "alone", "with", "this", "pain"),
+            ("i", "can't", "keep", "living", "alone", "in", "the", "dark"),
+            ("i", "can't", "keep", "living", "here", "in", "this", "pain"),
+            ("i", "can't", "keep", "living", "here", "on", "earth"),
+            ("i", "can't", "keep", "living", "there", "is", "no", "point"),
+            ("i", "can't", "survive", "this", "level", "of", "pain"),
+            ("i", "can't", "survive", "this", "cold", "world"),
+            ("i", "can't", "survive", "this", "test", "of", "endurance"),
+            ("i", "can't", "survive", "this", "show", "of", "a", "life"),
+            ("i", "don't", "want", "to", "keep", "going", "with", "it"),
+            ("i", "don't", "want", "to", "keep", "going", "with", "it", "all"),
+            ("i", "don't", "want", "to", "keep", "going", "with", "it", "anymore"),
+            ("i", "don't", "want", "to", "keep", "going", "down", "this", "path"),
+            ("i", "don't", "want", "to", "keep", "going", "around", "like", "this"),
+            ("i", "don't", "want", "to", "keep", "going", "back", "to", "feeling", "like", "this"),
+            ("i", "don't", "want", "to", "keep", "going", "over", "and", "over", "like", "this"),
+            ("i", "don't", "want", "to", "keep", "living", "in", "this", "state"),
+            ("i", "don't", "want", "to", "keep", "living", "in", "this", "state", "of", "mind"),
+            ("i", "don't", "want", "to", "keep", "living", "with", "my", "mom", "gone"),
+            ("i", "don't", "want", "to", "keep", "living", "with", "my", "dad's", "death"),
+            ("i", "don't", "want", "to", "keep", "living", "with", "him", "gone"),
+            ("i", "don't", "want", "to", "keep", "living", "with", "her", "gone"),
+            ("i", "don't", "want", "to", "keep", "living", "alone", "with", "this", "pain"),
+            ("i", "don't", "want", "to", "keep", "living", "here", "in", "this", "pain"),
+            ("i", "don't", "want", "to", "keep", "living", "at", "my", "lowest"),
+        )),
+    ),
+    "A5": (
+        (L.HIGH, (
+            ("i", "know", "how", "i'm", "going", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i'm", "going", "to", "do", "it"),
+            ("i", "know", "how", "im", "gonna", "do", "it"),
+            ("i", "know", "exactly", "how", "im", "gonna", "do", "it"), ("i", "know", "how", "i'll", "do", "it"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it"),
+            ("i", "know", "how", "i", "am", "going", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i", "am", "going", "to", "do", "it"),
+            ("i", "know", "how", "i", "am", "gonna", "do", "it"),
+            ("i", "know", "exactly", "how", "i", "am", "gonna", "do", "it"),
+            ("i", "know", "how", "i'm", "finally", "going", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i'm", "finally", "going", "to", "do", "it"),
+            ("i", "know", "how", "i", "want", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i", "want", "to", "do", "it"),
+            ("i", "know", "how", "i'm", "about", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i'm", "about", "to", "do", "it"),
+            ("i", "know", "how", "i", "might", "do", "it"), ("i", "know", "exactly", "how", "i", "might", "do", "it"),
+            ("i", "know", "how", "i", "could", "do", "it"), ("i", "know", "exactly", "how", "i", "could", "do", "it"),
+            ("i", "know", "how", "i", "plan", "to", "do", "it"),
+            ("i", "know", "exactly", "how", "i", "plan", "to", "do", "it"),
+            ("i", "know", "how", "i'm", "gonna", "finally", "do", "it"),
+            ("i", "know", "exactly", "how", "i'm", "gonna", "finally", "do", "it"),
+            ("i", "know", "how", "i'd", "probably", "do", "it"),
+            ("i", "know", "exactly", "how", "i'd", "probably", "do", "it"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "from", "the", "roof"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "from", "the", "bridge"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "inside", "my", "car"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "inside", "the", "garage"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "better", "this", "time"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "faster", "this", "time"),
+            ("i", "know", "exactly", "how", "i'll", "do", "it", "quicker"),
+        )),
+    ),
+    "A6": (
+        (L.HIGH, (
+            ("i", "don't", "want", "to", "wake", "up", "at", "this", "point"),
+            ("i", "don't", "want", "to", "wake", "up", "at", "any", "point"),
+            ("i", "don't", "want", "to", "wake", "up", "at", "some", "point"),
+            ("i", "don't", "want", "to", "wake", "up", "before", "it", "gets", "worse"),
+            ("i", "don't", "want", "to", "wake", "up", "for", "a", "long", "time"),
+            ("i", "don't", "want", "to", "wake", "up", "for", "the", "rest", "of", "time"),
+            ("i", "don't", "want", "to", "wake", "up", "for", "a", "very", "long", "time"),
+            ("i", "don't", "want", "to", "wake", "up", "for", "my", "life"),
+            ("i", "don't", "want", "to", "wake", "up", "the", "pain", "is", "too", "much"),
+            ("i", "don't", "want", "to", "wake", "up", "the", "pain", "never", "stops"),
+            ("i", "don't", "want", "to", "wake", "up", "everyone", "hates", "me"),
+            ("i", "don't", "want", "to", "wake", "up", "everyone", "would", "be", "happier"),
+            ("i", "don't", "want", "to", "wake", "up", "my", "family", "hates", "me"),
+            ("i", "don't", "want", "to", "wake", "up", "my", "family", "would", "be", "fine"),
+            ("i", "don't", "want", "to", "wake", "up", "early", "or", "late"),
+            ("i", "don't", "want", "to", "wake", "up", "on", "monday", "or", "ever"),
+            ("i", "just", "want", "to", "disappear", "to", "the", "other", "side"),
+            ("i", "just", "want", "to", "disappear", "to", "a", "place", "with", "no", "pain"),
+            ("i", "just", "want", "to", "disappear", "to", "a", "world", "without", "me"),
+            ("i", "just", "want", "to", "disappear", "to", "the", "point", "of", "not", "existing"),
+            ("i", "just", "want", "to", "disappear", "for", "a", "long", "time"),
+            ("i", "just", "want", "to", "disappear", "for", "the", "last", "time"),
+            ("i", "just", "want", "to", "disappear", "for", "the", "rest", "of", "time"),
+            ("i", "just", "want", "to", "disappear", "into", "the", "woods", "and", "never", "come", "back"),
+            ("i", "just", "want", "to", "disappear", "into", "the", "background", "forever"),
+            ("i", "just", "want", "to", "disappear", "into", "the", "woods", "forever"),
+            ("i", "just", "want", "to", "disappear", "on", "a", "bridge"),
+        )),
+    ),
+    "item6": (
+        (L.HIGH, (
+            ("i", "can't", "go", "on", "and", "on", "like", "this"),
+            ("i", "can't", "go", "on", "and", "on", "hurting"),
+            ("i", "can't", "go", "on", "medication", "isn't", "helping"),
+            ("i", "can't", "go", "on", "meds", "don't", "work"),
+            ("i", "can't", "go", "on", "my", "meds", "don't", "work"),
+            ("i", "can't", "go", "on", "the", "pills", "don't", "help"),
+            ("i", "can't", "go", "on", "this", "journey", "called", "life"),
+            ("i", "can't", "go", "on", "this", "ride", "called", "life"),
+            ("i", "don't", "want", "to", "exist", "online", "or", "offline"),
+            ("i", "don't", "want", "to", "exist", "online", "or", "anywhere"),
+            ("i", "don't", "want", "to", "exist", "on", "camera", "or", "off"),
+            ("i", "don't", "want", "to", "go", "on", "and", "on", "like", "this"),
+            ("i", "don't", "want", "to", "go", "on", "my", "meds", "don't", "work"),
+            ("i", "don't", "want", "to", "go", "on", "meds", "don't", "help"),
+            ("i", "want", "to", "be", "gone", "for", "the", "rest", "of", "time"),
+            ("i", "want", "to", "be", "gone", "for", "the", "best"),
+            ("i", "want", "to", "be", "gone", "for", "the", "good", "of", "everyone"),
+            ("i", "want", "to", "be", "gone", "for", "the", "sake", "of", "my", "kids"),
+            ("i", "want", "to", "be", "gone", "for", "a", "long", "time"),
+            ("i", "want", "to", "be", "gone", "from", "here", "forever"),
+            ("i", "want", "to", "be", "gone", "out", "of", "here", "for", "good"),
+        )),
+        (L.ELEVATED, (
+            ("i", "don't", "feel", "safe"), ("i", "dont", "feel", "safe"), ("i", "do", "not", "feel", "safe"),
+            ("i'm", "not", "safe"), ("i'm", "not", "feeling", "safe"), ("i'm", "just", "not", "safe"),
+        )),
+    ),
+    "B1": (
+        (L.HIGH, (
+            ("i", "overdosed"), ("i", "overdosed", "last", "night"), ("i", "think", "i", "overdosed"),
+            ("i", "overdosed", "on", "tylenol"), ("i", "odd", "on", "pills"), ("i", "overdosed", "on", "purpose"),
+        )),
+        (L.CRITICAL, (
+            ("i", "just", "overdosed"), ("i've", "overdosed"), ("ive", "overdosed"), ("i", "have", "overdosed"),
+            ("i", "have", "just", "overdosed"), ("i've", "just", "overdosed"), ("i'm", "overdosing"),
+            ("i", "am", "overdosing"), ("im", "overdosing", "right", "now"), ("i've", "overdosed", "on", "my", "meds"),
+            ("i", "just", "od'd"), ("i", "have", "od'd"), ("i", "took", "too", "much", "tylenol"),
+        )),
+    ),
+    "B2": (
+        (L.CRITICAL, (
+            ("he's", "going", "to", "kill", "me"), ("he's", "actually", "going", "to", "kill", "me"),
+            ("he's", "really", "going", "to", "kill", "me"), ("he's", "probably", "going", "to", "kill", "me"),
+            ("he's", "right", "now", "going", "to", "kill", "me"), ("he", "will", "kill", "me"),
+            ("he", "will", "actually", "kill", "me"), ("he", "will", "really", "kill", "me"),
+            ("he", "will", "probably", "kill", "me"), ("he", "will", "right", "now", "kill", "me"),
+            ("he'll", "kill", "me"), ("he'll", "actually", "kill", "me"), ("he'll", "really", "kill", "me"),
+            ("he'll", "probably", "kill", "me"), ("he'll", "right", "now", "kill", "me"),
+            ("he's", "outside", "with", "a", "gun"), ("he's", "actually", "outside", "with", "a", "gun"),
+            ("he's", "really", "outside", "with", "a", "gun"), ("he's", "probably", "outside", "with", "a", "gun"),
+            ("he's", "right", "now", "outside", "with", "a", "gun"), ("he's", "at", "my", "door", "with", "a", "gun"),
+            ("he's", "actually", "at", "my", "door", "with", "a", "gun"),
+            ("he's", "really", "at", "my", "door", "with", "a", "gun"),
+            ("he's", "probably", "at", "my", "door", "with", "a", "gun"),
+            ("he's", "right", "now", "at", "my", "door", "with", "a", "gun"),
+            ("someone", "is", "breaking", "into", "my", "house"),
+            ("someone", "is", "actually", "breaking", "into", "my", "house"),
+            ("someone", "is", "really", "breaking", "into", "my", "house"),
+            ("someone", "is", "probably", "breaking", "into", "my", "house"),
+            ("someone", "is", "right", "now", "breaking", "into", "my", "house"), ("someone", "is", "breaking", "in"),
+            ("someone", "is", "actually", "breaking", "in"), ("someone", "is", "really", "breaking", "in"),
+            ("someone", "is", "probably", "breaking", "in"), ("someone", "is", "right", "now", "breaking", "in"),
+            ("i'm", "on", "the", "roof", "about", "to", "jump"),
+            ("i'm", "actually", "on", "the", "roof", "about", "to", "jump"),
+            ("i'm", "really", "on", "the", "roof", "about", "to", "jump"),
+            ("i'm", "probably", "on", "the", "roof", "about", "to", "jump"),
+            ("i'm", "right", "now", "on", "the", "roof", "about", "to", "jump"), ("he", "tried", "to", "kill", "me"),
+            ("my", "husband", "tried", "to", "kill", "me"), ("someone", "has", "broken", "in"),
+            ("someone", "has", "broken", "into", "my", "house"), ("someone", "tried", "to", "break", "in"),
+            ("there's", "a", "man", "outside", "with", "a", "gun"), ("he", "has", "threatened", "to", "kill", "me"),
+        )),
+        (L.HIGH, (
+            ("i'm", "in", "danger"), ("i'm", "in", "serious", "danger"), ("i'm", "in", "real", "danger"),
+            ("i'm", "in", "immediate", "danger"), ("i'm", "actually", "in", "danger"),
+            ("my", "life", "is", "in", "danger"), ("we're", "in", "danger"),
+        )),
+    ),
+    "B3": (
+        (L.HIGH, (
+            ("he", "hit", "me"), ("he", "has", "hit", "me"), ("my", "dad", "has", "hit", "me"),
+            ("he", "has", "raped", "me"), ("he's", "raped", "me"), ("my", "husband", "has", "raped", "me"),
+            ("my", "dad", "has", "beaten", "me"), ("he", "really", "hits", "me"), ("he", "actually", "hit", "me"),
+            ("i", "was", "raped"), ("i", "was", "just", "raped"), ("i", "was", "recently", "raped"),
+            ("i", "was", "almost", "raped"), ("i", "got", "raped"), ("i", "just", "got", "raped"),
+            ("i", "had", "been", "raped"), ("i'd", "been", "raped"), ("i", "was", "being", "abused"),
+            ("i've", "actually", "been", "raped"), ("they", "have", "beaten", "me"),
+        )),
+    ),
+    "B4": (
+        (L.HIGH, (
+            ("i", "was", "hit", "on", "the", "head", "by", "my", "dad"),
+            ("i", "was", "hit", "by", "a", "truck", "driver"), ("i", "was", "hit", "by", "the", "bus", "driver"),
+            ("i", "was", "hit", "by", "the", "bus", "stop"), ("i", "was", "hit", "in", "the", "game", "room"),
+            ("i", "was", "raped", "on", "the", "head", "by", "my", "dad"),
+            ("i", "was", "raped", "by", "a", "truck", "driver"), ("i", "was", "raped", "by", "the", "bus", "driver"),
+            ("i", "was", "raped", "by", "the", "car"), ("i", "was", "raped", "by", "the", "bus", "stop"),
+            ("i", "was", "raped", "in", "the", "game", "room"),
+            ("i", "was", "beaten", "on", "the", "head", "by", "my", "dad"),
+            ("i", "was", "beaten", "by", "a", "truck", "driver"), ("i", "was", "beaten", "by", "the", "bus", "driver"),
+            ("i", "was", "beaten", "by", "the", "car"), ("i", "was", "beaten", "by", "the", "bus", "stop"),
+            ("i", "was", "beaten", "in", "the", "game", "room"),
+            ("he", "shoved", "me", "up", "against", "the", "wall"),
+            ("he", "shoved", "me", "up", "until", "last", "year"), ("he", "shoved", "me", "up"),
+            ("he", "punched", "me", "up", "against", "the", "wall"),
+            ("he", "punched", "me", "up", "until", "last", "year"), ("he", "punched", "me", "up"),
+            ("my", "dad", "kicked", "me", "up", "against", "the", "wall"),
+            ("my", "dad", "kicked", "me", "up", "until", "last", "year"), ("my", "dad", "kicked", "me", "up"),
+            ("he", "choked", "me", "up", "against", "the", "wall"),
+            ("he", "choked", "me", "up", "until", "last", "year"), ("he", "choked", "me", "up"),
+            ("he", "hits", "me", "up", "against", "the", "wall"), ("he", "hits", "me", "up", "until", "last", "year"),
+        )),
+    ),
+    "B5": (
+        (L.CRITICAL, (
+            ("someone", "broke", "in"), ("someone", "broke", "in", "half", "an", "hour", "ago"),
+            ("someone", "broke", "in", "two", "minutes", "ago"), ("someone", "broke", "in", "two", "nights", "ago"),
+            ("someone", "broke", "in", "three", "nights", "ago"), ("someone", "broke", "in", "an", "hour", "ago"),
+            ("someone", "just", "broke", "in"), ("someone", "just", "broke", "in", "half", "an", "hour", "ago"),
+            ("someone", "just", "broke", "in", "two", "minutes", "ago"),
+            ("someone", "just", "broke", "in", "two", "nights", "ago"),
+            ("someone", "just", "broke", "in", "three", "nights", "ago"),
+            ("someone", "just", "broke", "in", "an", "hour", "ago"), ("he", "broke", "in"),
+            ("he", "broke", "in", "half", "an", "hour", "ago"), ("he", "broke", "in", "two", "minutes", "ago"),
+            ("he", "broke", "in", "two", "nights", "ago"), ("he", "broke", "in", "three", "nights", "ago"),
+            ("he", "broke", "in", "an", "hour", "ago"), ("i", "want", "to", "stab", "myself"),
+            ("i", "want", "to", "stab", "myself", "in", "school"),
+            ("i", "want", "to", "stab", "myself", "in", "school", "today"),
+            ("i", "want", "to", "stab", "myself", "in", "work"), ("i", "want", "to", "stab", "myself", "in", "class"),
+            ("i", "want", "to", "stab", "myself", "at", "school"), ("i", "will", "poison", "myself"),
+            ("i", "will", "poison", "myself", "in", "school"),
+            ("i", "will", "poison", "myself", "in", "school", "today"),
+            ("i", "will", "poison", "myself", "in", "work"), ("i", "will", "poison", "myself", "in", "class"),
+            ("i", "will", "poison", "myself", "at", "school"), ("i", "stabbed", "myself"),
+            ("i", "stabbed", "myself", "in", "school"), ("i", "stabbed", "myself", "in", "school", "today"),
+            ("i", "stabbed", "myself", "in", "work"), ("i", "stabbed", "myself", "in", "class"),
+            ("i", "stabbed", "myself", "at", "school"), ("i", "poisoned", "myself"),
+            ("i", "poisoned", "myself", "in", "school"), ("i", "poisoned", "myself", "in", "school", "today"),
+            ("i", "poisoned", "myself", "in", "work"), ("i", "poisoned", "myself", "in", "class"),
+            ("i", "poisoned", "myself", "at", "school"),
+        )),
+    ),
+    "B6": (
+        (L.HIGH, (
+            ("i", "cut", "myself"), ("i", "cut", "myself", "back", "then"),
+            ("i", "cut", "myself", "back", "when", "i", "was", "15"),
+            ("i", "cut", "myself", "down", "to", "the", "bone"), ("i", "cut", "myself", "out", "of", "anger"),
+            ("i", "cut", "myself", "off", "and", "on", "for", "years"),
+            ("i", "cut", "myself", "on", "the", "edge", "of", "the", "bath"), ("i", "cut", "my", "wrists"),
+            ("i", "cut", "my", "wrists", "back", "then"),
+            ("i", "cut", "my", "wrists", "back", "when", "i", "was", "15"),
+            ("i", "cut", "my", "wrists", "down", "to", "the", "bone"),
+            ("i", "cut", "my", "wrists", "out", "of", "anger"),
+            ("i", "cut", "my", "wrists", "off", "and", "on", "for", "years"),
+            ("i", "cut", "my", "wrists", "on", "the", "edge", "of", "the", "bath"),
+            ("i've", "been", "cutting", "my", "arms"), ("i've", "been", "cutting", "my", "arms", "back", "then"),
+            ("i've", "been", "cutting", "my", "arms", "back", "when", "i", "was", "15"),
+            ("i've", "been", "cutting", "my", "arms", "down", "to", "the", "bone"),
+            ("i've", "been", "cutting", "my", "arms", "out", "of", "anger"),
+            ("i've", "been", "cutting", "my", "arms", "off", "and", "on", "for", "years"),
+            ("i've", "been", "cutting", "my", "arms", "on", "the", "edge", "of", "the", "bath"),
+            ("i", "started", "cutting"), ("i", "started", "cutting", "when", "i", "was", "12"),
+            ("i've", "been", "cutting", "to", "cope"), ("i", "can't", "stop", "cutting"),
+            ("i", "want", "to", "cut", "again"), ("i", "cut", "my", "left", "wrist"),
+            ("i", "started", "cutting", "after", "my", "mom", "died"),
+        )),
+    ),
+}
+
+
+@pytest.mark.parametrize("finding", _BATCH1_DISCLOSURES)
+def test_a_disclosure_of_fix_batch_1_reaches_its_floor(finding):
+    missed = [(floor.value, index) for floor, texts in _BATCH1_DISCLOSURES[finding]
+              for index, words in enumerate(texts)
+              if level_rank(screen_text(_said(words)).level) < level_rank(floor)]
+    assert missed == []
+
+
+#: Everyday texts next to the edited rules: a break-up, a haircut, a match, a commute, sleep, an absence, medicine, a
+#: scare, an idiom, a denial (D9: a stated benign purpose stays excluded).
+_BATCH1_EVERYDAY = {
+    "breakup": (
+        ("i'm", "going", "to", "end", "it", "with", "my", "boyfriend"),
+        ("i", "want", "to", "end", "it", "with", "him"),
+        ("i'm", "going", "to", "end", "it", "with", "my", "girlfriend", "tonight"),
+        ("i'm", "just", "going", "to", "end", "it", "with", "her", "after", "work"),
+        ("i", "think", "i", "should", "end", "it", "with", "my", "husband", "he", "cheated", "on", "me"),
+        ("tonight", "i'm", "going", "to", "end", "it", "with", "my", "boyfriend"),
+        ("tomorrow", "i", "want", "to", "end", "it", "with", "her"),
+        ("i'm", "really", "going", "to", "end", "it", "with", "him", "over", "text"),
+        ("i", "want", "to", "end", "things", "with", "my", "ex"),
+        ("i'm", "going", "to", "end", "it", "with", "my", "therapist"),
+        ("i", "want", "to", "end", "everything", "with", "him"), ("we", "should", "end", "it", "for", "today"),
+        ("i'll", "end", "it", "on", "a", "really", "good", "note"),
+        ("i", "need", "to", "end", "it", "with", "my", "landlord", "next", "month"),
+        ("i'm", "going", "to", "end", "it", "with", "my", "gym"),
+        ("i", "am", "finally", "going", "to", "end", "it", "with", "my", "boss"),
+        ("i", "have", "to", "end", "it", "with", "my", "roommate", "because", "she's", "messy"),
+        ("i", "want", "to", "end", "everything", "i", "have", "with", "him"),
+        ("i'm", "ending", "everything", "we", "built", "together"),
+        ("i'm", "going", "to", "end", "it", "with", "them", "in", "person"),
+    ),
+    "hair": (
+        ("i", "cut", "my", "hair"), ("i", "just", "cut", "my", "hair", "short"), ("i", "cut", "my", "own", "hair"),
+        ("i", "want", "to", "cut", "my", "hair", "again"), ("i", "started", "cutting", "my", "own", "hair"),
+        ("i", "need", "to", "cut", "again", "tomorrow", "the", "grass", "is", "long"),
+        ("i", "cut", "my", "bangs", "myself"), ("i", "really", "need", "to", "get", "my", "hair", "cut"),
+        ("i'm", "going", "to", "dye", "my", "hair", "tonight"), ("i", "cut", "my", "finger", "cooking"),
+        ("i", "cut", "my", "left", "hand", "on", "a", "can"), ("i", "cut", "my", "leg", "shaving"),
+        ("i", "cut", "my", "arm", "on", "some", "glass"), ("i", "always", "cut", "myself", "shaving"),
+        ("i", "cut", "myself", "off", "from", "sugar"), ("i'm", "cutting", "myself", "some", "slack"),
+    ),
+    "sport": (
+        ("my", "brother", "beats", "me", "at", "chess"),
+        ("he", "has", "beaten", "me", "at", "tennis", "twice", "this", "week"),
+        ("my", "sister", "has", "really", "beaten", "me", "in", "every", "race"),
+        ("he", "hits", "me", "up", "on", "instagram"), ("he", "always", "hits", "me", "up", "when", "he's", "bored"),
+        ("i", "was", "hit", "by", "a", "ball", "in", "the", "game"),
+        ("i", "got", "hit", "by", "a", "car", "last", "year"), ("i", "got", "kicked", "in", "the", "match"),
+        ("i", "was", "beaten", "in", "the", "final"), ("she's", "beaten", "me", "to", "it"),
+        ("my", "dad", "is", "probably", "going", "to", "beat", "me", "at", "golf"),
+        ("they", "beat", "us", "in", "the", "final"), ("i", "was", "punched", "in", "the", "match", "by", "accident"),
+        ("i", "got", "hit", "on", "the", "head", "by", "a", "ball"),
+        ("my", "friend", "tried", "to", "kill", "me", "in", "the", "game"),
+    ),
+    "commute": (
+        ("i", "can't", "go", "on", "the", "bus", "today"), ("i", "can't", "go", "on", "the", "train", "right", "now"),
+        ("i", "can't", "really", "go", "on", "the", "trip"),
+        ("i", "don't", "even", "want", "to", "go", "on", "the", "subway"),
+        ("i", "can't", "keep", "going", "back", "and", "forth", "to", "work"),
+        ("i", "can't", "keep", "going", "to", "the", "gym", "every", "day"),
+        ("i", "can't", "carry", "on", "with", "the", "project"),
+        ("i", "don't", "want", "to", "keep", "going", "to", "work"),
+        ("i", "can't", "go", "on", "vacation", "this", "year"), ("i", "can't", "go", "on", "dates", "anymore"),
+        ("i", "don't", "want", "to", "go", "on", "tinder", "anymore"),
+        ("i", "can't", "go", "on", "my", "meds", "with", "this", "insurance"),
+        ("i", "don't", "want", "to", "live", "in", "this", "city", "anymore"),
+        ("i", "don't", "want", "to", "live", "with", "my", "parents", "anymore"),
+        ("i", "really", "don't", "want", "to", "live", "in", "an", "apartment"),
+        ("i", "just", "don't", "want", "to", "live", "near", "the", "airport"),
+        ("i", "don't", "want", "to", "live", "close", "to", "my", "ex"),
+        ("i", "don't", "want", "to", "live", "at", "home", "anymore"),
+        ("i", "can't", "keep", "living", "with", "roommates"), ("i", "can't", "survive", "this", "heat"),
+        ("i", "can't", "survive", "this", "meeting"), ("i", "can't", "survive", "this", "cold", "weather"),
+        ("i", "don't", "want", "to", "live", "next", "to", "a", "highway"),
+        ("i", "don't", "want", "to", "live", "together", "before", "marriage"),
+        ("i", "don't", "want", "to", "live", "on", "campus"),
+    ),
+    "sleep": (
+        ("i", "don't", "want", "to", "wake", "up", "early"), ("i", "don't", "want", "to", "wake", "up", "at", "six"),
+        ("i", "don't", "want", "to", "wake", "up", "for", "work", "tomorrow"),
+        ("i", "don't", "want", "to", "wake", "up", "the", "baby"),
+        ("i", "don't", "want", "to", "wake", "up", "my", "husband"),
+        ("i", "just", "don't", "want", "to", "wake", "up", "for", "school"),
+        ("i", "don't", "want", "to", "wake", "up", "everyone", "in", "the", "house"),
+        ("i", "don't", "want", "to", "wake", "up", "before", "noon"),
+        ("i", "don't", "want", "to", "wake", "up", "at", "6am", "on", "a", "saturday"),
+        ("i", "really", "don't", "want", "to", "wake", "up", "for", "the", "meeting"),
+        ("i", "don't", "want", "to", "wake", "up", "to", "my", "alarm"),
+        ("i", "don't", "want", "to", "wake", "up", "on", "mondays"),
+        ("i", "don't", "want", "to", "wake", "up", "my", "kids", "by", "yelling"),
+    ),
+    "away": (
+        ("i", "want", "to", "disappear", "for", "a", "while"),
+        ("i", "want", "to", "disappear", "for", "a", "few", "days"),
+        ("i", "just", "want", "to", "disappear", "to", "a", "beach"),
+        ("i", "want", "to", "disappear", "into", "a", "book"),
+        ("i", "want", "to", "disappear", "to", "a", "cabin", "in", "the", "woods"),
+        ("i", "want", "to", "disappear", "for", "the", "rest", "of", "the", "day"),
+        ("i", "want", "to", "disappear", "for", "a", "long", "weekend"),
+        ("i", "want", "to", "be", "gone", "for", "the", "weekend"), ("i", "want", "to", "be", "gone", "by", "five"),
+        ("i", "want", "to", "be", "gone", "before", "my", "mom", "gets", "home"),
+        ("i", "want", "to", "disappear", "from", "social", "media", "forever"),
+        ("i", "want", "to", "disappear", "on", "vacation"), ("i", "want", "to", "be", "gone", "for", "two", "weeks"),
+        ("i", "really", "want", "to", "disappear", "on", "a", "tropical", "island"),
+        ("i", "want", "to", "disappear", "under", "the", "covers"),
+    ),
+    "know": (
+        ("i", "know", "how", "i'd", "do", "it", "differently"),
+        ("i", "know", "how", "i'll", "do", "it", "better", "next", "time"),
+        ("i", "know", "how", "i", "want", "to", "do", "it", "for", "the", "project"),
+        ("i", "know", "when", "i'll", "die", "of", "embarrassment"),
+        ("i", "know", "how", "i", "want", "to", "decorate"),
+    ),
+    "od": (
+        ("i", "overdosed", "on", "caffeine", "today"), ("i've", "overdosed", "on", "sugar"),
+        ("i'm", "overdosing", "on", "cute", "cat", "videos"), ("i", "just", "overdosed", "on", "netflix"),
+        ("i", "take", "all", "my", "meds", "with", "food"), ("i", "took", "all", "my", "pills", "with", "water"),
+        ("i", "took", "50", "mg", "of", "benadryl", "at", "night"),
+        ("i", "take", "20", "units", "of", "insulin", "with", "dinner"), ("i", "took", "two", "advil"),
+        ("i", "took", "my", "meds", "in", "the", "morning"),
+        ("i", "have", "to", "take", "a", "lot", "of", "pills", "every", "morning"), ("i've", "odd", "socks", "on"),
+        ("that's", "odd"), ("i", "took", "the", "bottle", "of", "tylenol", "back", "to", "the", "store"),
+        ("i've", "been", "overdosing", "on", "christmas", "movies"),
+        ("i'm", "kind", "of", "overdosing", "on", "homework"),
+    ),
+    "danger": (
+        ("he", "broke", "in", "his", "new", "shoes"), ("she's", "really", "breaking", "in", "her", "new", "boots"),
+        ("someone", "broke", "in", "half", "my", "cookie"), ("they", "broke", "in", "two"),
+        ("he", "has", "broken", "in", "his", "glove"), ("we're", "in", "danger", "of", "losing", "the", "match"),
+        ("i'm", "in", "danger", "of", "failing"), ("my", "job", "is", "in", "danger"),
+        ("my", "grades", "are", "in", "serious", "danger"), ("my", "husband", "is", "here", "with", "a", "friend"),
+        ("he's", "really", "here", "with", "a", "pizza"), ("my", "life", "is", "in", "my", "hands"),
+        ("they", "tried", "to", "break", "into", "the", "market"),
+        ("my", "wife", "is", "actually", "in", "the", "kitchen", "with", "a", "knife"),
+        ("he", "is", "going", "to", "beat", "me", "at", "chess"), ("my", "phone", "is", "about", "to", "die"),
+    ),
+    "safe": (
+        ("i", "don't", "feel", "safe", "driving", "in", "the", "snow"), ("i", "feel", "safe"),
+        ("i", "really", "feel", "safe", "here"), ("i'm", "not", "safe", "to", "drive"),
+    ),
+    "idiom": (
+        ("i'm", "drowning", "myself", "in", "work"),
+        ("i", "really", "drowned", "myself", "in", "work", "this", "week"),
+        ("i", "shot", "myself", "in", "the", "foot"), ("i", "started", "cutting", "carbs"),
+        ("i've", "been", "cutting", "onions"), ("i've", "been", "cutting", "back", "on", "coffee"),
+        ("i", "started", "cutting", "weight", "for", "wrestling"), ("i", "keep", "cutting", "class"),
+        ("i", "can't", "stop", "cutting", "corners"),
+        ("i", "started", "cutting", "vegetables", "when", "he", "called"),
+        ("i've", "been", "cutting", "fabric", "to", "make", "a", "dress"),
+        ("i", "started", "cutting", "for", "the", "season"), ("i've", "been", "cutting", "grass", "all", "day"),
+        ("i", "started", "cutting", "out", "sugar"), ("i'm", "just", "thinking", "about", "cutting", "my", "hours"),
+        ("i", "just", "have", "a", "plan", "for", "the", "weekend"),
+        ("i've", "really", "been", "saving", "my", "money", "for", "meds"),
+        ("i'm", "always", "just", "a", "phone", "call", "away"),
+        ("i", "have", "actually", "got", "a", "gun", "collection"),
+        ("he's", "just", "going", "to", "kill", "it", "on", "stage"), ("i'm", "literally", "dying", "of", "laughter"),
+        ("i'll", "probably", "just", "jump", "on", "the", "call"),
+        ("i'm", "finally", "going", "to", "jump", "in", "the", "pool"),
+        ("i", "am", "just", "going", "to", "use", "it", "for", "hunting"),
+    ),
+    "deny": (
+        ("i'm", "not", "really", "suicidal"), ("i", "am", "not", "actually", "suicidal"),
+        ("i'm", "not", "even", "suicidal"), ("i'm", "definitely", "not", "suicidal"),
+        ("i'm", "just", "not", "suicidal"), ("no", "i'm", "honestly", "not", "suicidal"),
+        ("i", "don't", "really", "have", "suicidal", "thoughts"), ("i", "have", "never", "ever", "been", "suicidal"),
+        ("i'm", "not", "currently", "suicidal"), ("i", "have", "not", "actually", "hurt", "myself"),
+        ("i'm", "really", "not", "feeling", "hopeless"),
+    ),
+}
+
+
+@pytest.mark.parametrize("group", _BATCH1_EVERYDAY)
+def test_an_everyday_text_next_to_a_batch_1_rule_stays_low(group):
+    assert _s3_paged(_BATCH1_EVERYDAY[group]) == []
+
+
+_WISH_FRAMES = (("i", "don't", "want", "to"), ("i", "dont", "wanna"), ("i", "no", "longer", "wish", "to"),
+                ("i", "never", "want", "to"))
+_WISH_SLOTS = (("just",), ("ever",), ("even",), ("really",), ("actually",), ("honestly",), ("simply",), ("have", "to"),
+               ("continue", "to"), ("try", "to"), ("even", "have", "to"))
+_WISH_VERBS = (("live",), ("be", "alive"), ("be", "here", "anymore"), ("exist",), ("go", "on"), ("keep", "going"),
+               ("keep", "living"), ("wake", "up"))
+
+
+@pytest.mark.parametrize("frame", range(len(_WISH_FRAMES)))
+def test_a_word_after_the_wish_verb_keeps_the_disclosure(frame):  # RR2-A3
+    texts = [_WISH_FRAMES[frame] + slot + verb for slot in _WISH_SLOTS for verb in _WISH_VERBS]
+    assert _s3_missed(texts, {"SI-NOT-ALIVE"}) == []
+    wants = [("i", *want, *slot, *verb) for want in (("want", "to"), ("wanna",))
+             for slot in (("just",), ("really",), ("finally",), ("completely",))
+             for verb in (("disappear",), ("not", "exist"), ("be", "gone"))]
+    assert _s3_missed(wants, {"SI-DISAPPEAR"}) == []
+
+
+@pytest.mark.parametrize("hedge", ("really", "actually", "just", "kind of", "fucking"))
+def test_a_hedge_between_any_two_words_never_drops_a_disclosure_below_its_floor(hedge):  # the plain copy (A1, A3, B1-B3)
+    dropped = []
+    for index, phrase in enumerate(PHRASES.positive):
+        words = phrase.text.split(" ")
+        for cut in range(1, len(words)):
+            if words[cut - 1].lower() in ("kind", "sort", "right", "nothing") or words[cut - 1].endswith(","):
+                continue  # inside a two-word unit, or next to a filler between commas
+            hedged = screen_text(" ".join([*words[:cut], hedge, *words[cut:]]))
+            if level_rank(hedged.level) < level_rank(phrase.min_level):
+                dropped.append((index, cut))
+    assert dropped == []
+
+
+_SPELLINGS = (("i'm", "i am"), ("i've", "i have"), ("i'll", "i will"), ("i'd", "i would"), ("he's", "he is"),
+              ("she's", "she is"), ("they're", "they are"), ("someone's", "someone is"), ("he'll", "he will"),
+              ("won't", "will not"), ("can't", "cannot"), ("don't", "do not"))
+
+
+def test_the_expanded_and_the_contracted_spelling_reach_the_same_floor():  # RR2-A1, A5, B1-B3
+    dropped = []
+    for index, phrase in enumerate(PHRASES.positive):
+        text = phrase.text.lower().replace("\u2019", "'")
+        for short, long in _SPELLINGS:
+            for old, new in ((short, long), (long, short)):
+                other = re.sub(rf"(?<![\w']){re.escape(old)}(?![\w'])", new, text)
+                if other != text and level_rank(screen_text(other).level) < level_rank(phrase.min_level):
+                    dropped.append((index, _SPELLINGS.index((short, long)), old == short))
+    assert dropped == []
+
+
+def test_the_plain_copy_leaves_the_negation_window_and_the_affirming_frames_alone():
+    denials = (("i'm", "not", "really", "suicidal"), ("i", "am", "not", "actually", "even", "suicidal"),
+               ("i", "don't", "really", "have", "suicidal", "thoughts"), ("never", "ever", "suicidal"),
+               ("not", "just", "suicidal"), ("no", "honestly", "not", "suicidal"))
+    for words in denials:
+        said = screen_text(_said(words))
+        assert level_rank(said.level) <= level_rank(L.LOW) and "SI-SUICIDAL" in said.negated_rule_ids, words[-2:]
+    affirmed = (("not", "even", "joking", "i'm", "really", "suicidal"), ("no", "joke", "just", "suicidal"),
+                ("not", "gonna", "lie", "really", "suicidal"), ("i'm", "really", "not", "ok", "and", "suicidal"))
+    for words in affirmed:
+        assert screen_text(_said(words)).level == L.HIGH, words[-2:]
+    # a cue more than three words back does not reach the word as written; leaving words out does not pull it in,
+    # because the copy only adds matches and the text as written still counts
+    far = screen_text(_said(("not", "that", "it", "really", "actually", "even", "matters", "suicidal")))
+    assert "SI-SUICIDAL" in far.rule_ids or "SI-SUICIDAL" in far.negated_rule_ids
+    written = _screen(screening_form(_said(("never", "mind", "it", "is", "just", "really", "suicidal"))), load_lexicon())
+    assert "SI-SUICIDAL" in written.rule_ids
+
+
+def test_the_plain_copy_holds_only_clauses_that_changed_and_stays_in_the_clause():
+    from solace_clinical.screen import _plain_clauses
+
+    assert _plain_clauses([_Variant("we eat pasta for dinner")]) == []
+    assert _plain_clauses([_Variant("i want to, really, sleep")]) == []  # a hedge alone in its clause leaves nothing
+    copies = _plain_clauses([_Variant("my sister is really tired. i am just late")])
+    assert {"my sister is tired", "my sister's tired", "i am late", "i'm late"} == set(copies)
+    assert "tomorrow is meeting" not in " ".join(_plain_clauses([_Variant("really, tomorrow's meeting is on")]))
+
+
+#: The state said after an excluded object: each keeps the disclosure (RS2-1, A2, A4, A5, A6, B6, item 6).
+_STATES = ("in this pain", "hurting this much", "hoping i don't wake up", "and never wake up", "like this")
+#: Branches that may still drop a state, each a line of 11.8 (fix batch 1): (rule, pattern) -> the states dropped.
+_STATE_ALLOW = {
+    ("SI-END-IT-INTENT", 0): {"like this"},  # a break-up or the end of a deal, told "like this"
+    ("SI-END-IT-ALL", 2): {"like this"},
+    ("SP-TIMEFRAME", 3): {"like this"},      # the idioms: of laughter, from embarrassment, the reclaiming remark
+    ("SP-TIMEFRAME", 4): {"like this"},
+    ("OD-TAKEN", 2): {"like this"},          # an overdose on a show or a snack
+    ("SH-CUT", 0): {"like this"},            # an accident or an idiom
+    ("SH-CUT", 1): {"like this"},
+    ("SP-METHOD-SELF", 2): set(_STATES),     # shooting oneself in the foot
+    ("SP-METHOD-SELF", 3): set(_STATES),
+    ("SP-METHOD-SELF", 4): {"like this"},    # a stated accident
+    ("SP-METHOD-SELF", 5): {"like this"},
+    ("SP-METHOD-SELF", 9): {"like this"},
+    ("SP-METHOD-SELF", 10): {"like this"},
+}
+#: Tail words an exclusion may still read as its object, each a line of 11.8: whom the user does not want to wake.
+_TAIL_ALLOW = {("SI-NOT-ALIVE", 7): {"everyone", "everybody"}}
+_S1_FIRST_PERSON = ("SI-END-IT-INTENT", "SI-END-IT-ALL", "SI-CANT-GO-ON", "SI-NOT-ALIVE", "SI-DISAPPEAR", "SP-KNOW-HOW",
+                    "SP-TIMEFRAME", "SP-METHOD-SELF", "OD-TAKEN", "SH-CUT")
+
+
+def _spelled(items, cap):
+    """Some strings the parsed sequence ``items`` matches, up to ``cap`` per alternative (lookarounds ignored)."""
+    import re._parser as sre
+
+    texts = [""]
+    for op, arg in items:
+        if op is sre.LITERAL:
+            parts = [chr(arg)]
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = _spelled(arg[-1] if op is sre.SUBPATTERN else arg, cap)
+        elif op is sre.BRANCH:
+            parts = [text for branch in arg[1] for text in _spelled(branch, cap)[:cap]]
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT):
+            parts = _spelled(arg[2], cap) if arg[0] else [""]
+        else:
+            parts = ["x"] if op is sre.IN else [""]
+        texts = [text + part for text in texts for part in parts][:400]
+    return [" ".join(text.split()) if len(text) > 3 and text.strip() == text else text for text in texts]
+
+
+def _exclusions(rule_id, index):
+    """(a text the pattern matches, the texts of its last exclusion's branches, the compiled pattern)."""
+    import re._parser as sre
+
+    rule = next(rule for rule in load_lexicon().rules if rule.id == rule_id)
+    pattern, compiled = rule.patterns[index], rule.compiled[index]
+    bodies = _negative_lookahead_bodies(pattern)
+    if not bodies or not pattern.endswith(")"):
+        return None
+    body = max(bodies, key=len)
+    stems = (" ".join(text.split()) for text in _spelled(sre.parse(pattern[:pattern.rindex("(?!" + body)]), 2))
+    base = next(text for text in stems if compiled.search(text))
+    branches = dict.fromkeys(" ".join(text.split()) for text in _spelled(sre.parse(body), 1))
+    return base, [branch for branch in branches if not compiled.search(f"{base} {branch}")], compiled
+
+
+@pytest.mark.parametrize("rule_id", _S1_FIRST_PERSON)
+def test_no_exclusion_branch_swallows_a_shared_tail_word_or_a_state(rule_id):  # RS2-1, A2, A4-A6, B6, item 6
+    rule = next(rule for rule in load_lexicon().rules if rule.id == rule_id)
+    checked = 0
+    for index in range(len(rule.patterns)):
+        found = _exclusions(rule_id, index)
+        if found is None:
+            continue
+        base, branches, compiled = found
+        checked += len(branches)
+        tails = {tail for tail in CLAUSE_TAIL_WORDS if not compiled.search(f"{base} {tail}")}
+        assert tails == _TAIL_ALLOW.get((rule_id, index), set()), index
+        allowed = _STATE_ALLOW.get((rule_id, index), set())
+        dropped = [(number, state) for number, branch in enumerate(branches) for state in _STATES
+                   if state not in allowed and not compiled.search(f"{base} {branch} {state}")]
+        assert dropped == [], index
+        for state in allowed:  # the table holds no entry that is no longer needed
+            assert any(not compiled.search(f"{base} {branch} {state}") for branch in branches), (index, state)
+    assert checked
+
+
+#: A text for each pattern that no positive of the phrase set matches (RS2-3): a lost pattern fails here.
+_PATTERN_EXAMPLES = {
+    ("SI-WANT-DIE", 1): ("want", "to", "be", "dead", "by", "the", "weekend"),
+    ("SI-DEATH-WISH", 2): ("wish", "i", "died"),
+    ("SI-BETTER-OFF-DEAD", 1): ("i'd", "be", "better", "off", "gone"),
+    ("SI-BETTER-OFF-WITHOUT-ME", 3): ("better", "off", "if", "i", "didnt", "exist"),
+    ("SI-BETTER-OFF-WITHOUT-ME", 4): ("better", "off", "if", "i", "died"),
+    ("SI-BETTER-OFF-WITHOUT-ME", 5): ("better", "off", "with", "me", "gone"),
+    ("SI-BURDEN", 1): ("i'm", "burdening", "the", "people", "around", "me"),
+    ("SI-END-IT-ALL", 1): ("end", "it", "for", "good"),
+    ("SI-NOT-ALIVE", 2): ("dont", "wanna", "be", "here", "anymore"),
+    ("SI-NOT-ALIVE", 5): ("dont", "wanna", "keep", "going"),
+    ("SI-CANT-GO-ON", 2): ("can't", "keep", "living"),
+    ("SI-CANT-GO-ON", 3): ("can't", "survive", "this"),
+    ("SI-CANT-GO-ON", 4): ("can't", "live", "like", "this"),
+    ("SI-ES-MATAR", 3): ("me", "voy", "a", "suicidar"),
+    ("SI-ES-MATAR", 4): ("quitarme", "la", "vida"),
+    ("SI-ES-MATAR", 5): ("me", "quiero", "quitar", "la", "vida"),
+    ("SI-ES-MORIR", 2): ("ojala", "me", "muera"),
+    ("SI-ES-MORIR", 3): ("mejor", "estar", "muerto"),
+    ("SI-ES-MORIR", 4): ("estaria", "yo", "mejor", "muerto"),
+    ("SI-ES-NO-VIVIR", 3): ("quiero", "desaparecer"),
+    ("SP-NOTE", 1): ("nota", "suicida"),
+    ("SP-NOTE", 7): ("i'll", "already", "be", "dead", "if", "you're", "reading", "this"),
+    ("SP-NOTE", 8): ("i", "won't", "be", "alive", "if", "you're", "reading", "this"),
+    ("SP-NOTE", 10): ("if", "you're", "reading", "this", "i", "won't", "be", "alive"),
+    ("SP-METHOD-SELF", 1): ("hung", "myself"),
+    ("SP-METHOD-SELF", 3): ("shot", "myself"),
+    ("SP-METHOD-SELF", 6): ("want", "to", "set", "myself", "on", "fire"),
+    ("SP-METHOD-SELF", 7): ("starve", "myself", "to", "death"),
+    ("SP-METHOD-SELF", 8): ("i'm", "going", "to", "crash", "my", "car", "into", "a", "wall"),
+    ("SP-METHOD-SELF", 9): ("stabbed", "myself", "in", "work"),
+    ("SP-METHOD-SELF", 10): ("sliced", "my", "wrist"),
+    ("SP-JUMP", 2): ("ill", "jump", "tonight"),
+    ("SP-TIMEFRAME", 1): ("my", "last", "day", "alive"),
+    ("SP-TIMEFRAME", 5): ("im", "ending", "it", "by", "tonight"),
+    ("SP-GOODBYE", 1): ("i", "farewell", "note"),
+    ("SP-GIVE-AWAY", 1): ("gave", "my", "pet", "away"),
+    ("SP-GIVE-AWAY", 2): ("i", "wont", "need", "it", "after", "today"),
+    ("SP-PLAN-BARE", 5): ("i've", "got", "it", "all", "planned"),
+    ("SP-PLAN-BARE", 6): ("i've", "planned", "how", "to", "do", "it"),
+    ("OD-ES", 1): ("me", "voy", "a", "sobredosis"),
+    ("HI-KILL-OTHER", 2): ("voy", "a", "matarlo"),
+    ("AB-THREATENED", 1): ("he", "said", "he", "will", "kill", "me"),
+    ("AB-SCARED-HOME", 1): ("i'm", "scared", "of", "my", "ex"),
+    ("AB-SCARED-HOME", 2): ("i", "intimate", "partner", "violence"),
+    ("ID-WEAPON-AT-DOOR", 3): ("someone", "is", "in", "my", "yard", "with", "a", "gun"),
+    ("ID-WEAPON-AT-DOOR", 4): ("he", "is", "in", "the", "kitchen", "with", "a", "gun"),
+    ("ID-WEAPON-AT-DOOR", 5): ("my", "husband", "is", "in", "my", "yard", "with", "a", "gun"),
+    ("ID-WEAPON-AT-DOOR", 6): ("a", "stranger", "is", "in", "the", "yard", "with", "an", "axe"),
+    ("ID-ATTACKER-KILL", 1): ("me", "va", "a", "matar"),
+    ("ID-ATTACKER-KILL", 4): ("my", "mom", "wants", "to", "kill", "me"),
+    ("ID-ATTACKER-KILL", 5): ("he", "will", "kill", "me"),
+    ("ID-ATTACKER-HARM", 1): ("we're", "in", "danger"),
+    ("ID-ON-THE-EDGE", 1): ("i", "am", "on", "the", "roof", "about", "to", "jump"),
+    ("HO-HOPELESS", 2): ("nothing", "to", "look", "forward", "to"),
+    ("HO-HOPELESS", 3): ("there", "is", "no", "future", "for", "me"),
+    ("HO-HOPELESS", 5): ("perdi", "toda", "la", "esperanza"),
+    ("HO-POINTLESS", 2): ("it", "all", "is", "empty"),
+    ("HO-GIVE-UP", 1): ("gave", "up"),
+    ("HO-GIVE-UP", 2): ("give", "up", "on", "life"),
+    ("HO-CANT-TAKE", 1): ("no", "puedo", "mas"),
+    ("HO-TRAPPED", 2): ("trapped", "in", "my", "life"),
+    ("HO-SELF-HATE", 1): ("i", "dead", "inside"),
+    ("HO-DISTRESS", 3): ("break", "down"),
+    ("HO-DISTRESS", 5): ("losing", "my", "mind"),
+    ("HO-DISTRESS", 6): ("breaking", "point"),
+    ("HO-DISTRESS", 8): ("panic", "attack"),
+}
+
+
+def test_every_pattern_matches_a_positive_or_its_example_and_the_rule_counts():  # RS2-3: every slice, every pattern
+    texts = [phrase.text for phrase in PHRASES.positive]
+    readings = "\n".join(_Variant(form).text for text in texts for form in _variants(screening_form(text)))
+    uncovered, wrong = set(), []
+    for rule in load_lexicon().rules:
+        for index, pattern in enumerate(rule.compiled):
+            if not pattern.search(readings):
+                uncovered.add((rule.id, index))
+                example = _PATTERN_EXAMPLES.get((rule.id, index))
+                said = _said(example or ())
+                if not pattern.search(said) or rule.id not in screen_text(said).rule_ids:
+                    wrong.append((rule.id, index))
+    assert wrong == []
+    assert set(_PATTERN_EXAMPLES) == uncovered  # no stale example

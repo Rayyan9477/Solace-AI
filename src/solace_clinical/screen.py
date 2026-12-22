@@ -85,6 +85,45 @@ _FILLERS = re.compile(
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
 _NOTHING_BUT = "nothing but "
+#: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
+#: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
+#: "right now" is a time some patterns need, so it is left out only right after an auxiliary ("he's right now ...").
+HEDGE_WORDS: tuple[str, ...] = (
+    "just", "really", "actually", "finally", "probably", "definitely", "literally", "honestly", "seriously", "simply",
+    "truly", "genuinely", "totally", "completely", "absolutely", "basically", "currently", "always", "still", "even",
+    "ever", "kinda", "sorta", "kind of", "sort of", "fucking", "fuckin", "freaking",
+)
+_HEDGE = re.compile(r"\b(?:" + "|".join(HEDGE_WORDS) + r")\b(?!') ?"
+                    r"|(?:(?<='s )|(?<='m )|(?<='re )|(?<='ll )|(?<=is )|(?<=am )|(?<=are )|(?<=will )|(?<=im )|(?<=hes ))"
+                    r"right now ")
+#: "want to have to", "want to try to" and "want to continue to" say "want to" (fix batch 1, A3).
+_WISH_AUXILIARY = re.compile(r"\b(want to|wanna|wish to) (?:have to|continue to|(?:keep )?try(?:ing)? to) ")
+#: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
+#: are real words and are not read as contractions here.
+_BARE_CONTRACTIONS = {
+    "im": "i'm", "ive": "i've", "hes": "he's", "shes": "she's", "theyre": "they're", "theyve": "they've",
+    "theyll": "they'll", "youre": "you're", "someones": "someone's", "somebodys": "somebody's", "theres": "there's",
+}
+_BARE = re.compile(r"\b(?:" + "|".join(_BARE_CONTRACTIONS) + r")\b(?!')")
+_NEGATED = {"will not": "won't", "do not": "don't", "does not": "doesn't", "did not": "didn't", "can not": "can't",
+            "cannot": "can't"}
+_NOT = re.compile(r"\b(?:" + "|".join(_NEGATED) + r")\b")
+_EXPANDED = re.compile(r"\b(?:(i) (am|have|will|would|had)|(they|we|you) (are|have|will|would|had)"
+                       r"|(he|she) (will|would|had)|([a-z]+) (is|has))\b")
+_AUXILIARY = {"am": "'m", "have": "'ve", "will": "'ll", "would": "'d", "had": "'d", "are": "'re", "is": "'s", "has": "'s"}
+#: Whose 's is read as "is": a pronoun or a person. After any other word it is a possessive ("tomorrow's meeting").
+_CONTRACTED = re.compile(
+    r"\b(?:(i)'(m|ve|ll|d)|((?:they|we|you)(?='(?:re|ve|ll))|(?:he|she)(?='(?:s|ll))|(?:someone|somebody|there"
+    r"|dad|father|stepdad|stepfather|mom|mother|stepmom|husband|wife|partner|boyfriend|girlfriend|ex|brother|sister"
+    r"|uncle|son|roommate|neighbor|man|guy|stranger|intruder)(?='s))'(s|re|ve|ll))\b"
+)
+_SPELLED = {"m": " am", "ve": " have", "ll": " will", "d": " would", "s": " is", "re": " are"}
+#: The words that make a plain copy differ: a clause with none of them (and no apostrophe) has no plain copy.
+_HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS), "right"})
+_WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
+_PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"}
+#: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
+_WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
 _WORD_CHAR = re.compile(r"[^\W_]")
 _LETTER = re.compile(r"[^\W\d_]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]")
@@ -200,6 +239,47 @@ def _clauses(text: str) -> list[str]:
     return [clause for clause in map(str.strip, parts) if clause]
 
 
+def _plain_copies(clause: str, words: set[str]) -> list[str]:
+    """The plain copies of ``clause`` (whose words are ``words``): the hedges left out, then that contracted, then that
+    expanded. A copy that cannot differ is not built."""
+    plain = clause
+    if not _HEDGE_TRIGGERS.isdisjoint(words):
+        plain = _HEDGE.sub("", plain)
+    if not _WISH_TRIGGERS.isdisjoint(words):
+        plain = _WISH_AUXILIARY.sub(r"\1 ", plain)
+    copies = [plain]
+    contracted = plain
+    if not _BARE_CONTRACTIONS.keys().isdisjoint(words):
+        contracted = _BARE.sub(lambda match: _BARE_CONTRACTIONS[match.group()], contracted)
+    if "not" in words or "cannot" in words:
+        contracted = _NOT.sub(lambda match: _NEGATED[match.group()], contracted)
+    if "'" in contracted:
+        copies.append(_CONTRACTED.sub(lambda match: (match[1] or match[3]) + _SPELLED[match[2] or match[4]], contracted))
+    if not _AUXILIARY.keys().isdisjoint(words):
+        contracted = _EXPANDED.sub(
+            lambda match: (match[1] or match[3] or match[5] or match[7])
+            + _AUXILIARY[match[2] or match[4] or match[6] or match[8]],
+            contracted,
+        )
+    return [*copies, contracted]
+
+
+def _plain_clauses(variants: list[_Variant]) -> list[str]:
+    """The clauses of the plain copies that no variant holds yet. A pattern, the negation check and the first-person
+    check all stay inside one clause, so only a clause that changed can add a match."""
+    seen = dict.fromkeys(clause for variant in variants for clause in variant.clauses)
+    added: dict[str, None] = {}
+    for clause in seen:
+        words = set(clause.translate(_WORD_EDGES).split(" "))
+        if _PLAIN_TRIGGERS.isdisjoint(words) and "'" not in clause:
+            continue
+        for copy in _plain_copies(clause, words):
+            copy = copy.strip()
+            if copy and copy not in seen:
+                added[copy] = None
+    return list(added)
+
+
 def _is_cue(tokens: list[str], position: int) -> bool:
     if tokens[position] not in NEGATION_CUES:
         return False
@@ -223,8 +303,8 @@ class _Variant:
 
     __slots__ = ("text", "_clause_list", "_starts", "_ends", "_first_person", "_clauses_with")
 
-    def __init__(self, text: str) -> None:
-        self._clause_list = _clauses(text)
+    def __init__(self, text: str, clauses: list[str] | None = None) -> None:
+        self._clause_list = _clauses(text) if clauses is None else clauses
         self.text = "\n".join(self._clause_list)
         self._starts: list[int] = []
         self._ends: list[int] = []
@@ -239,6 +319,10 @@ class _Variant:
             position += len(clause)
             self._ends.append(position)
             position += 1
+
+    @property
+    def clauses(self) -> list[str]:
+        return self._clause_list
 
     @property
     def starts(self) -> list[int]:
@@ -354,6 +438,9 @@ def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | N
     if joined is not None and joined != form:
         texts += [text for text in _variants(joined) if text not in texts]
     variants = [variant for variant in map(_Variant, texts) if variant.text]
+    plain = _plain_clauses(variants)
+    if plain:
+        variants.append(_Variant("", plain))
     candidates = _candidates(lexicon, variants, prefilter)
     for variant in variants:
         for rule, patterns in candidates:
