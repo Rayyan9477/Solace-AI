@@ -61,7 +61,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - WS-12.3 (lexicon v1) is `blocked` in the tracker and in fix round 3: slices 1 and 2 are committed (`6c1ea6b`), slice 1 has 4 open re-review findings, and slices 3 and 4 are pending.
   - Step 0 of the next-steps plan (the workflow rework and state tools) is committed (`3b004d6`).
   - Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9.
-  - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. No phase-B task starts before phase A closes (R-2), even when `pick_ready.py` shows it as free. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.
+  - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. R-2 (no phase-B task before phase A closes) is relaxed in cloud runs: a phase-B task may run in its own git worktree once its real dependencies are done. Those are listed in `briefs/W1-readiness.md`, not in `pick_ready.py`; that file also corrects each brief against the code, so read a task's section before you dispatch it. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
 - **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):
