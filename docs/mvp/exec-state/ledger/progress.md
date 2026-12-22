@@ -661,3 +661,7 @@
 - 2026-12-22T23:41:02 Ruling: WS-14.5 An event publish failure after the signup commit is logged (user_created_event_failed) and the signup still succeeds - CREATE_FAILED with a stored account would lock the user out behind EMAIL_EXISTS - cost if wrong: a lost user.created event shows only in the logs (no publisher is wired today).
 - 2026-12-22T23:41:02 Task WS-14.5: complete (315fd0a; 0 fix round(s), outcome clean; user-service 402, realinfra accounts 13 passed)
 - 2026-12-22T23:41:03 start WS-14.8 (cloud lane in a worktree)
+- 2026-12-22T23:43:05 Ruling: WS-12.4 correlation_id stays nullable and NULL rows stay outside the unique index - today's writer names neither new column and EscalationManager.escalate swallows a failed save, so a tighter rule would lose crisis records - cost if wrong: escalations without a turn id are not deduplicated until WS-12.9.
+- 2026-12-22T23:43:05 Ruling: WS-12.4 Three tests beyond the brief (exact schema, ON CONFLICT inference, today's writer) - they pin the contract WS-12.9 relies on and the writer that runs today - cost if wrong: three redundant tests.
+- 2026-12-22T23:43:05 Task WS-12.4: complete (c55f111; 0 fix round(s), outcome clean; migrations 141, realinfra slot 014 5 passed)
+- 2026-12-22T23:43:06 start WS-13.3 (cloud lane in a worktree)

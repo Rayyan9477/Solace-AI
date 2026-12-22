@@ -1,4 +1,4 @@
-"""Slot 014: safety. Empty until filled.
+"""Slot 014: safety (escalation decision columns).
 
 Revision ID: 014_safety
 Revises: 013_identity_mfa
@@ -20,8 +20,9 @@ is created ``WITH (security_invoker = true)``.
 """
 from __future__ import annotations
 
-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
+import sqlalchemy as sa
+from alembic import context, op
+from sqlalchemy.dialects import postgresql
 
 # Alembic identifiers
 revision = "014_safety"
@@ -36,8 +37,30 @@ def _is_postgres() -> bool:
 
 
 def upgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # MVP-088: what decided an escalation, and for which turn. A writer that names none of these columns still
+    # saves its row: a refused crisis row would be lost. escalations stays non-RLS (IF-03).
+    op.add_column("escalations", sa.Column("correlation_id", postgresql.UUID(as_uuid=True), nullable=True))
+    op.add_column("escalations", sa.Column("source", sa.String(16), nullable=False, server_default=sa.text("'auto'")))
+    op.add_column("escalations", sa.Column("categories", postgresql.ARRAY(sa.Text()), nullable=False,
+                                           server_default=sa.text("'{}'")))
+    op.add_column("escalations", sa.Column("detection_layer", sa.SmallInteger(), nullable=True))
+    op.add_column("escalations", sa.Column("encryption_key_id", sa.String(64), nullable=True))
+    op.add_column("escalations", sa.Column("pseudonymized_at", sa.DateTime(timezone=True), nullable=True))
+    op.create_check_constraint("ck_escalations_source", "escalations", "source IN ('auto','manual')")
+    op.create_index("ix_escalations_correlation_id", "escalations", ["correlation_id"])
+    # MVP-177: one auto decision per turn. ON CONFLICT infers this index, so its column and predicate are a contract.
+    op.create_index("ux_escalations_auto_correlation", "escalations", ["correlation_id"], unique=True,
+                    postgresql_where=sa.text("source = 'auto' AND correlation_id IS NOT NULL"))
 
 
 def downgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    op.drop_index("ux_escalations_auto_correlation", table_name="escalations")
+    op.drop_index("ix_escalations_correlation_id", table_name="escalations")
+    op.drop_constraint("ck_escalations_source", "escalations", type_="check")
+    for column in ("pseudonymized_at", "encryption_key_id", "detection_layer", "categories", "source",
+                   "correlation_id"):
+        op.drop_column("escalations", column)

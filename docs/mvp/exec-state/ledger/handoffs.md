@@ -126,3 +126,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.5) WS-08 (identity) and WS-14 (consent): api_auth.py, api_deps.py line 148, auth.py, jwt_service.py, event_bridge.py and domain/consent.py still put str(e) in results or logs.
 - [ ] (from WS-14.5) WS-14.6, WS-14.8, WS-14.9: any new UserRepository implementation must provide save_with_preferences, and the api.py error detail is now {code, message}.
 - [ ] (from WS-14.5) WS-14.16: publish user.created through the outbox, inside the signup transaction.
+- [ ] (from WS-12.4) WS-12.9 (patient safety): ON CONFLICT DO NOTHING plus publishing only when a row was created would drop a second /check for the same turn at a HIGHER level, although IF-09 says a rise always escalates. WS-12.9 must raise the stored row and publish on a rise.
+- [ ] (from WS-12.4) WS-12.9: use exactly ON CONFLICT (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL, and write source='manual' explicitly for manual escalations.
+- [ ] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
+- [ ] (from WS-12.4) WS-12.F1: put the RLS policies after these blocks in upgrade() and before them in downgrade().

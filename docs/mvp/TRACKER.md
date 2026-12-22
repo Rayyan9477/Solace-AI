@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 243 | 7 | 0 | 1 | 83 | 0 | 0 | 334 |
+| Tasks | 242 | 7 | 0 | 1 | 84 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 15 / 34 | 2 / 35 | 8 | 0 |
+| W1 | 16 / 34 | 2 / 35 | 8 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -37,7 +37,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-09 | 7 / 19 |
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
-| WS-12 | 3 / 19 |
+| WS-12 | 4 / 19 |
 | WS-13 | 3 / 19 |
 | WS-14 | 5 / 22 |
 | WS-15 | 3 / 23 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 20 partly done.
+**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 23 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -171,7 +171,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-076-bounded-self-sweeping-in-memory-rate-limit-store) | Bounded, self-sweeping in-memory rate-limit store | low | security-critical | Sonnet | no | - | MVP-311 | `done` | 2164084; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.6-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `done` | 30d5bbd; report docs/mvp/exec-state/reports/WS-09.4-report.md; review PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `fixing` | fix round 3: S1-S2 committed (6c1ea6b); S3, S4, S5 and the S1 re-review run in the cloud session |
-| [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `in-progress` | cloud lane 2026-12-22 (worktree) |
+| [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `done` | tree c55f111; 0 fix round(s); migrations 141, realinfra slot 014 5 passed |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `todo` |  |
 | [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
 | [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `todo` | From WS-04.5: scraped metrics' service label becomes exported_service - use honor_labels: true or relabel; prom/prometheus:v2.47.0 must be pulled again |
@@ -184,7 +184,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-075-one-shared-revocation-store-redis-in-strict-environments-url-never-logged-no-500-on-a-redis-error-session-revocation) | One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation | medium | security-critical | Opus | yes | WS-07.2 | MVP-186, MVP-188 | `todo` |  |
 | [WS-07.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-077-install_rate_limiting-real-client-keying-behind-caddy-auth-route-policies-redis-backend-and-the-d-26-failure-policy) | install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy | high | security-critical | Opus | yes | WS-07.6 | MVP-101, MVP-185 | `done` | tree d0ea766; 1 fix round(s); solace_security 506, api_gateway 68, user 378, orchestrator 320, realinfra service-auth 2 passed |
 | [WS-09.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-095-gateway-caching-off-by-default-and-never-shared-across-users) | Gateway caching off by default and never shared across users | high | security-critical | Opus | no | WS-09.4 | MVP-056 | `done` | 26bdbe1; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.5-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
-| [WS-13.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-133-slot-015-crisis-episodes-one-time-acknowledgement-tokens-risk-windows-and-body-less-delivery-records) | Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records | high | safety-critical | Opus | yes | WS-12.4 | MVP-082, MVP-150 | `todo` |  |
+| [WS-13.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-133-slot-015-crisis-episodes-one-time-acknowledgement-tokens-risk-windows-and-body-less-delivery-records) | Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records | high | safety-critical | Opus | yes | WS-12.4 | MVP-082, MVP-150 | `in-progress` | cloud lane 2026-12-22 (worktree) |
 | [WS-14.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-144-slot-012-w1-body-backup-on-call-flag-and-the-account_tokens-table) | Slot 012 (W1 body): backup on-call flag and the account_tokens table | high | standard | Sonnet | yes | - | MVP-105, MVP-230 | `done` | tree d1b4a05; 1 fix round(s); migrations 141, realinfra accounts 10 passed |
 
 ### W1 Phase B (services): 35 tasks
