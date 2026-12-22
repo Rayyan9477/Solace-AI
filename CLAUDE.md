@@ -35,13 +35,10 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 - Real-infrastructure tests (Postgres, Kafka or Redis in Docker) run with `SOLACE_REQUIRE_REALINFRA=1`.
 - Remove images by tag (`docker rmi <tag>`, never `-f <id>`), and leave no containers or volumes behind.
 - `.venv/bin/python scripts/ci/run_suites.py --tier unit` runs every unit suite, one process each (about 5 minutes).
-- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`, plus the cloud and CI cases ruled on 2026-12-22). Any other red is a regression: fix it, or log a Ruling before you list it here.
+- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`, plus the safety case ruled on 2026-12-22; WS-03.F2 and WS-01.F5 cleared the others). Any other red is a regression: fix it, or log a Ruling before you list it here.
   - `tests/solace_infrastructure/kafka/test_topics.py`: 12 cases (owner WS-06.14).
-  - `tests/security/test_config_secrets_hardening.py::test_p2_15_env_debug_disabled`: red where there is no `.env` file, so in CI and cloud sessions (owner WS-03.F2). Do not create a `.env` to turn it green.
   - `services/safety_service/tests/test_events.py::TestSafetyEventPublishing::test_no_events_emitted_without_publisher`: red in CI and cloud sessions, green on the owner's machine (B-1, owner WS-12.6).
-  - `tests/build/test_mvp_359_lock_has_no_unaccepted_advisories.py`: 2 cases in the CI real-infra job (new advisories in the locks; the supply-chain gate is WS-01.10).
   - 4 cases in `tests/migrations` (TLS against a real Postgres): red only when Docker is off, so start Docker before you read them as a failure.
-- Not accepted, still to be settled: `tests/clinical/test_screen_text_properties.py::test_budget_holds_with_a_line_break_about_every_forty_characters` took 6.3 to 7.7 ms against its 5 ms budget in a cloud session on 2026-12-22, but passes in CI. Check it in the WS-12.3 fix round; do not raise the budget to get green.
 - `main` is red in CI and has no branch protection, so compare failures with this list by test name. The E2E job runs only on manual dispatch.
 
 ## The MVP remediation program (current work)

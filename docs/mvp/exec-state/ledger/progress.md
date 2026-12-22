@@ -634,3 +634,13 @@
 - 2026-12-22T23:28:49 Ruling: WS-14.4 Ruling: RED for these two coverage gaps was shown by mutation in a scratch copy - the shipped slot was already correct and other lanes read the shared tree - cost if wrong: none to the shipped code.
 - 2026-12-22T23:28:49 Task WS-14.4: complete (d1b4a05; 1 fix round(s), outcome clean; migrations 141, realinfra accounts 10 passed)
 - 2026-12-22T23:28:50 start WS-12.4 (cloud lane in a worktree)
+- 2026-12-22T23:30:10 Ruling: WS-03.F2 The test also checks the `debug` field defaults in services/*/src - no committed env source sets debug, so 'off by default' rests on them - cost if wrong: a service needing debug on by default must change this test
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 LOG_LEVEL DEBUG/TRACE and --reload/--debug/--log-level debug in compose commands count as debug on - fail closed, debug logs can carry PHI - cost if wrong: a deliberate dev-only setting fails CI
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 Any variable name containing DEBUG with a value that is not an explicit off word counts as on - fail closed - cost if wrong: a harmless variable such as a debug port must be excluded by hand
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 .env.example left unchanged - no real gap, and it is generated from env-contract.yaml, which WS-03.6 is editing - cost if wrong: no explicit DEBUG=false line in the example
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 Proposed: a literal reload=True directly under `if __name__ == "__main__":` is not reported - images and compose start uvicorn on the app object, so that block never runs there - cost if wrong: an image that starts `python main.py` would run with reload unnoticed.
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 Proposed: NOTSET counts as a debug level - the runtime accepts it and it logs everything - cost if wrong: a deliberate NOTSET default fails CI.
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 Proposed: ARG, ENV, CMD and ENTRYPOINT of every Dockerfile stage count, not only the final one - a later stage can inherit an earlier one - cost if wrong: a debug setting used only in a builder stage fails CI.
+- 2026-12-22T23:30:11 Ruling: WS-03.F2 Ruling: any variable name ending in _RELOAD with a value that is not an explicit off word counts as debug on - uvicorn reads UVICORN_RELOAD as --reload, and the scan fails closed - cost if wrong: a harmless *_RELOAD setting must be excluded by hand.
+- 2026-12-22T23:30:11 Task WS-03.F2: complete (85c48d2; 2 fix round(s), outcome clean; tests/security 65 passed on a clean checkout)
+- 2026-12-22T23:30:11 start WS-14.5 (cloud lane in a worktree)
