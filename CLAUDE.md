@@ -2,7 +2,7 @@
 
 Solace-AI is a mental-health AI companion backend. It has 10 FastAPI microservices: orchestrator, user, safety, notification, diagnosis, memory, therapy, personality, config (frozen by D-19) and analytics. The stack is Python 3.12, LangGraph, Kafka with a transactional outbox, PostgreSQL with FORCE row level security, Redis, optional Weaviate and ClickHouse. It uses structlog, Pydantic and async throughout.
 
-Shared packages live in `src/`: `solace_events`, `solace_security`, `solace_infrastructure` (including the IF-01 runtime) and `solace_testing`. The services live in `services/`.
+Shared packages live in `src/`: `solace_clinical` (crisis lexicon and screen; no service uses it yet), `solace_common`, `solace_events`, `solace_security`, `solace_infrastructure` (including the IF-01 runtime) and `solace_testing`. The services live in `services/`.
 
 ## Standing rules (owner-set, binding)
 
@@ -18,7 +18,7 @@ Shared packages live in `src/`: `solace_events`, `solace_security`, `solace_infr
 - **Security fails closed:** strict environments (staging, production) refuse to start on unsafe settings. Dev and test must boot with the compose defaults.
 - **Edits:** keep to a task's declared files, and match the surrounding code's style.
 - **Git:**
-  - The program's work lives on `main` up to `eb5eb26` (the owner's commits of 2026-11-03), plus this kit on branch `mvp-remediation`. Cloud sessions work from `mvp-remediation`, or the branch the owner names.
+  - The program's work and this kit live on `main` (PRs #6, #7 and #8 are merged; the old branches `mvp-remediation`, `w0-barrier` and `w1-crisis-path` are gone from origin). Cloud sessions start from `main` and work on the session's branch, or the branch the owner names.
   - Commit at every task checkpoint, with messages such as `WS-12.1: fix round 2 (...)`, and push so nothing is lost if the cloud VM is reclaimed.
   - Never force-push, never delete branches, and never push to `main` without the owner.
 - **First step in a cloud session:** if `.venv/bin/python` is missing, run `bash scripts/cloud/setup.sh` (about 3-5 minutes). It builds the Python 3.12 venv from the hash-pinned locks.
@@ -34,13 +34,19 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 
 - Real-infrastructure tests (Postgres, Kafka or Redis in Docker) run with `SOLACE_REQUIRE_REALINFRA=1`.
 - Remove images by tag (`docker rmi <tag>`, never `-f <id>`), and leave no containers or volumes behind.
-- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`). Any other red is a regression: fix it, or log a Ruling before you list it here.
-  - `tests/solace_infrastructure/kafka/test_topics.py`: 12 cases.
+- `.venv/bin/python scripts/ci/run_suites.py --tier unit` runs every unit suite, one process each (about 5 minutes).
+- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`, plus the cloud and CI cases ruled on 2026-12-22). Any other red is a regression: fix it, or log a Ruling before you list it here.
+  - `tests/solace_infrastructure/kafka/test_topics.py`: 12 cases (owner WS-06.14).
+  - `tests/security/test_config_secrets_hardening.py::test_p2_15_env_debug_disabled`: red where there is no `.env` file, so in CI and cloud sessions (owner WS-03.F2). Do not create a `.env` to turn it green.
+  - `services/safety_service/tests/test_events.py::TestSafetyEventPublishing::test_no_events_emitted_without_publisher`: red in CI and cloud sessions, green on the owner's machine (B-1, owner WS-12.6).
+  - `tests/build/test_mvp_359_lock_has_no_unaccepted_advisories.py`: 2 cases in the CI real-infra job (new advisories in the locks; the supply-chain gate is WS-01.10).
   - 4 cases in `tests/migrations` (TLS against a real Postgres): red only when Docker is off, so start Docker before you read them as a failure.
+- Not accepted, still to be settled: `tests/clinical/test_screen_text_properties.py::test_budget_holds_with_a_line_break_about_every_forty_characters` took 6.3 to 7.7 ms against its 5 ms budget in a cloud session on 2026-12-22, but passes in CI. Check it in the WS-12.3 fix round; do not raise the budget to get green.
+- `main` is red in CI and has no branch protection, so compare failures with this list by test name. The E2E job runs only on manual dispatch.
 
 ## The MVP remediation program (current work)
 
-- **Plan:** `docs/superpowers/plans/2026-10-18-mvp-remediation.md`, with 18 workstream plans in `docs/superpowers/plans/2026-10-18-mvp-remediation/`. There are 330 tasks in waves W0 to W5.
+- **Plan:** `docs/superpowers/plans/2026-10-18-mvp-remediation.md`, with 18 workstream plans in `docs/superpowers/plans/2026-10-18-mvp-remediation/`. There are 334 tasks in waves W0 to W5 (`TRACKER.md` has the live count).
 - **Tracking:**
   - `docs/mvp/TRACKER.md` holds task statuses. Update it with `python docs/mvp/tools/mvp_docs.py set WS-NN.K <status> --note "..."`.
   - Also see `docs/mvp/README.md`, `DECISIONS.md`, `OPEN-ITEMS.md` and `LOG.md`.
@@ -51,14 +57,19 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
   - `snapshots/snapshots.log`: checkpoint tree ids.
   - `plan/` holds the schedule DAG.
-- **State (2026-12-01):** W0 is 55/55 done (barrier tree `fe7022d`). W1 phase A closed on branch `w1-crisis-path` (draft PR), run without Docker: 12 of 13 dispatched tasks done; WS-12.3 (lexicon v1) is blocked with 5 open findings; 19 real-infra tasks skipped.
-  - Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9; the 12 kafka `test_topics` cases stay red.
-  - Next: a WS-12.3 fix round, then the skipped real-infra tasks once Docker is allowed (see `reports/W1-phase-A-report.md`). Read `plan/W1-preflight-scan.md` rulings R-1 to R-13 first.
+- **State (2026-12-22, `main` at `1a720d3`):** 78 of 334 tasks are done. W0 is 55/55 (barrier tree `fe7022d`). W1 phase A is 12/34, run without Docker and merged in PR #8; W1 phase B has not started.
+  - WS-12.3 (lexicon v1) is `blocked` in the tracker and in fix round 3: slices 1 and 2 are committed (`6c1ea6b`), slice 1 has 4 open re-review findings, and slices 3 and 4 are pending.
+  - Step 0 of the next-steps plan (the workflow rework and state tools) is committed (`3b004d6`).
+  - Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9.
+  - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. No phase-B task starts before phase A closes (R-2), even when `pick_ready.py` shows it as free. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
-  - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.- **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):
-  - `mvp_exec.py` with the subcommands `checkpoint`, `review-package`, `extract-brief` and `ledger`;
+  - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
+- **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):
+  - `mvp_exec.py` with the subcommands `checkpoint`, `review-package`, `extract-brief`, `ledger` and `handoff`;
   - `pick_ready.py`: the dependency-ready tasks and their mutex conflicts;
-  - `review-wf.js` and `review-batch-wf.js`: review workflows.
+  - `review-wf.js` and `review-batch-wf.js`: review workflows;
+  - `w1-phase-wf.js`: the W1 phase workflow (makes no git writes), with `build_w1_schedule.py` for its schedule and `append_commit_cmds.py` for the owner's commit script;
+  - `restore_from_tree.py`: restores files from a checkpoint tree (controller only).
 
 ### Execution protocol (how the controller works)
 
