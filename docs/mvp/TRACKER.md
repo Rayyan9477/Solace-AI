@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 242 | 7 | 0 | 1 | 84 | 0 | 0 | 334 |
+| Tasks | 241 | 7 | 0 | 1 | 85 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 16 / 34 | 2 / 35 | 8 | 0 |
+| W1 | 17 / 34 | 2 / 35 | 8 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -38,14 +38,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 4 / 19 |
-| WS-13 | 3 / 19 |
+| WS-13 | 4 / 19 |
 | WS-14 | 5 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 23 partly done.
+**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 25 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -184,14 +184,14 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-075-one-shared-revocation-store-redis-in-strict-environments-url-never-logged-no-500-on-a-redis-error-session-revocation) | One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation | medium | security-critical | Opus | yes | WS-07.2 | MVP-186, MVP-188 | `todo` |  |
 | [WS-07.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-077-install_rate_limiting-real-client-keying-behind-caddy-auth-route-policies-redis-backend-and-the-d-26-failure-policy) | install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy | high | security-critical | Opus | yes | WS-07.6 | MVP-101, MVP-185 | `done` | tree d0ea766; 1 fix round(s); solace_security 506, api_gateway 68, user 378, orchestrator 320, realinfra service-auth 2 passed |
 | [WS-09.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-095-gateway-caching-off-by-default-and-never-shared-across-users) | Gateway caching off by default and never shared across users | high | security-critical | Opus | no | WS-09.4 | MVP-056 | `done` | 26bdbe1; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.5-report.md; review PASS/APPROVED, PASS/APPROVED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
-| [WS-13.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-133-slot-015-crisis-episodes-one-time-acknowledgement-tokens-risk-windows-and-body-less-delivery-records) | Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records | high | safety-critical | Opus | yes | WS-12.4 | MVP-082, MVP-150 | `in-progress` | cloud lane 2026-12-22 (worktree) |
+| [WS-13.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-133-slot-015-crisis-episodes-one-time-acknowledgement-tokens-risk-windows-and-body-less-delivery-records) | Slot 015: crisis episodes, one-time acknowledgement tokens, risk windows and body-less delivery records | high | safety-critical | Opus | yes | WS-12.4 | MVP-082, MVP-150 | `done` | tree 278fb3f; 0 fix round(s); migrations 141, realinfra slot 015 12 passed |
 | [WS-14.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-144-slot-012-w1-body-backup-on-call-flag-and-the-account_tokens-table) | Slot 012 (W1 body): backup on-call flag and the account_tokens table | high | standard | Sonnet | yes | - | MVP-105, MVP-230 | `done` | tree d1b4a05; 1 fix round(s); migrations 141, realinfra accounts 10 passed |
 
 ### W1 Phase B (services): 35 tasks
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| [WS-13.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-134-episode-token-risk-window-and-delivery-repositories-with-per-recipient-idempotency) | Episode, token, risk-window and delivery repositories with per-recipient idempotency | medium | safety-critical | Opus | yes | - | MVP-150, MVP-151 | `todo` |  |
+| [WS-13.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-134-episode-token-risk-window-and-delivery-repositories-with-per-recipient-idempotency) | Episode, token, risk-window and delivery repositories with per-recipient idempotency | medium | safety-critical | Opus | yes | - | MVP-150, MVP-151 | `in-progress` | cloud lane 2026-12-22 (worktree) |
 | [WS-13.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-135-real-recipients-through-if-08-with-a-service-token-strict-alert-settings-and-the-notification__user-contract) | Real recipients through IF-08 with a service token, strict alert settings and the notification__user contract | blocker | safety-critical | Opus | no | - | MVP-011, MVP-064 | `in-progress` | cloud lane 2026-12-22 (worktree) |
 | [WS-13.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-137-crisis-alert-content-plain-text-rendering-date-and-message-id-tls-mode-and-bounded-single-attempts) | Crisis alert content, plain-text rendering, Date and Message-ID, TLS mode and bounded single attempts | high | safety-critical | Opus | no | - | MVP-064, MVP-154, MVP-290, MVP-292 | `todo` | Ruling 2026-11-02: bump aiosmtplib to 5.x (CR/LF injection advisories; accepted until then) |
 | [WS-13.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-136-crisis-episodes-and-paging-coalescing-care-team-then-on-call-then-fallback-one-bounded-attempt-per-recipient-pending-pages-retried-by-the-pager) | Crisis episodes and paging: coalescing, care team then on-call then fallback, one bounded attempt per recipient, pending pages retried by the pager | blocker | safety-critical | Opus | no | WS-13.4, WS-13.5, WS-13.7 | MVP-011, MVP-064, MVP-151, MVP-299 | `todo` |  |

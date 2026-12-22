@@ -130,3 +130,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.4) WS-12.9: use exactly ON CONFLICT (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL, and write source='manual' explicitly for manual escalations.
 - [ ] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
 - [ ] (from WS-12.4) WS-12.F1: put the RLS policies after these blocks in upgrade() and before them in downgrade().
+- [ ] (from WS-13.3) WS-13.4: set first_detected_at on insert from the event's detection time, carry it in CrisisEpisode, and never overwrite it in save().
+- [ ] (from WS-13.3) WS-13.4: refuse kind='crisis_page' without both page_seq and recipient_hash, because NULLs get no duplicate protection. Hashes must be exactly 64 characters: char(64) pads shorter values with blanks.
+- [ ] (from WS-13.3) WS-13.6: print 'Detected at' from first_detected_at. When it is NULL, say the time shown is when the alert was opened. Do not base re-paging on it.
+- [ ] (from WS-13.3) WS-07.8: crisis_alerts.max_level has no default; pass max_level and status explicitly.
+- [ ] (from WS-13.3) Erasure owner (WS-12.12 or WS-13, to be assigned): pseudonymize crisis_alerts.user_id and notifications.subject_user_id, and delete the user's risk_alert_windows row.
+- [ ] (from WS-13.3) Unassigned: purge expired crisis_alert_ack_tokens rows.
+- [ ] (from WS-13.3) WS-12.F1: re-run tests/migrations and tests/realinfra/notification-alert-delivery after the slot 014 edit.

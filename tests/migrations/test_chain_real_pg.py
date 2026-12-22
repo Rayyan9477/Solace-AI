@@ -236,6 +236,8 @@ RLS_DEFERRED: frozenset[str] = frozenset({
     "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
     "notifications",            # non-RLS by design (IF-03); WS-13.3 keeps the slot 015 notification tables non-RLS
     "oauth_accounts",           # non-RLS by design (IF-03): written before authentication (WS-08.12)
+    "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
+    "risk_alert_windows",       # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers and the digest sweep have no user context; no message text
     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
     "session_summaries",        # WS-17.3 puts it under RLS in slot 018
     "therapeutic_events",       # WS-17.3 puts it under RLS in slot 018

@@ -665,3 +665,9 @@
 - 2026-12-22T23:43:05 Ruling: WS-12.4 Three tests beyond the brief (exact schema, ON CONFLICT inference, today's writer) - they pin the contract WS-12.9 relies on and the writer that runs today - cost if wrong: three redundant tests.
 - 2026-12-22T23:43:05 Task WS-12.4: complete (c55f111; 0 fix round(s), outcome clean; migrations 141, realinfra slot 014 5 passed)
 - 2026-12-22T23:43:06 start WS-13.3 (cloud lane in a worktree)
+- 2026-12-22T23:58:22 Ruling: WS-13.3 first_detected_at is nullable with no default - a default of now() would show processing time as detection time after an outage, and an insert that omits it must still save the episode - cost if wrong: a later slot sets NOT NULL.
+- 2026-12-22T23:58:22 Ruling: WS-13.3 NULLs stay distinct in ux_notifications_alert_page_recipient - crisis updates carry no page_seq and a second one must not be dropped as a duplicate - cost if wrong: a page row without page_seq or recipient_hash has no duplicate protection (handed to WS-13.4).
+- 2026-12-22T23:58:22 Ruling: WS-13.3 No CHECK on risk_alert_windows.max_level - the brief gives none and WS-13.8 owns the values - cost if wrong: one CHECK in a later slot.
+- 2026-12-22T23:58:22 Ruling: WS-13.3 Five tests beyond the brief - they pin the contract WS-13.4 and WS-13.6 write against, and the downgrade with live rows that the readiness file wanted proven by hand - cost if wrong: five redundant tests.
+- 2026-12-22T23:58:23 Task WS-13.3: complete (278fb3f; 0 fix round(s), outcome clean; migrations 141, realinfra slot 015 12 passed)
+- 2026-12-22T23:58:23 start WS-13.4 (cloud lane in a worktree)
