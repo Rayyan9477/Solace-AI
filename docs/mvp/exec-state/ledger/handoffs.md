@@ -93,3 +93,12 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.5) WS-06.6: the WS-06.1 guard test requires the only INSERT INTO event_outbox to stay inside PostgresOutboxStore.save, so do not move that SQL to a helper.
 - [ ] (from WS-06.5) WS-12, WS-14, WS-06.8: publish(conn=) now refuses a connection without an open transaction. Use ConnectionPoolManager.transaction(), or acquire() plus conn.transaction(), publish inside the block, and let EventPublishError leave the block.
 - [ ] (from WS-06.5) WS-06.4, WS-06.6, WS-06.8, WS-12, WS-14: any test fake passed as conn needs is_in_transaction(). No signature or public name changed in this round.
+- [ ] (from WS-07.7) WS-04.6: call install_rate_limiting(app, spec) between adding RequestBodyLimitMiddleware and RequestContextMiddleware. It keeps itself inside CORS and uses app.state.runtime.redis, but it does not correct its position relative to the request context.
+- [ ] (from WS-07.7) WS-14.7: delete user-service's _register_rate_limiting; only then does login answer 503 on a Redis outage.
+- [ ] (from WS-07.7) WS-04.7: add an alert rule on solace_rate_limit_backend_errors_total{service} (D-26).
+- [ ] (from WS-07.7) WS-05.21 / env contract: RATE_LIMIT_OVERRIDES_JSON has no row in deploy/env/env-contract.yaml. Unknown route names or limits below 1 stop the boot.
+- [ ] (from WS-07.7) WS-11.3: when the orchestrator adopts install_rate_limiting, drop the old event name rate_limiter_backend_error and ORCHESTRATOR_TRUSTED_PROXY_HOPS, and update test_mvp_016_runtime_adoption.py.
+- [ ] (from WS-07.7) WS-11.3 or WS-11.17 (REST half of crisis-review F3): add a hook in RateLimitMiddleware for refused /chat and /batch requests that calls crisis_for_refused_message, so HIGH and CRITICAL page.
+- [ ] (from WS-07.7) WS-04.6: do not let install_rate_limiting go live on the orchestrator before that hook exists.
+- [ ] (from WS-07.7) WS-11 and docs/API-HANDOFF.md: a 429 on /chat and /batch carries top-level crisis_resources and resources_version; clients must show them.
+- [ ] (from WS-07.7) WS-11.21 / WS-07.12: the 429 serves the en-US resources until the access token carries the loc claim.

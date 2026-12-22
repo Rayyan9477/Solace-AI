@@ -360,7 +360,7 @@ class RateLimiter:
         if not policy:
             return False
         self._store.reset(policy, identifier)
-        logger.info("rate_limit_reset", policy=policy_name, identifier=identifier)
+        logger.info("rate_limit_reset", policy=policy_name)  # never the identifier: it is a user or an address
         return True
 
 
@@ -374,16 +374,16 @@ def create_solace_rate_limiter(
     (``RedisRateLimitStore``), so limits are enforced across ALL instances via the
     atomic async path. Without one, enforcement silently degrades to a per-process
     in-memory counter — acceptable for dev/test but a security hole in production
-    (each replica gets its own budget). So in production (``ENVIRONMENT=production``)
-    a missing Redis client is a FAIL-LOUD error rather than a silent fallback.
+    (each replica gets its own budget). So in a strict environment (``ENVIRONMENT`` is
+    staging or production) a missing Redis client is a FAIL-LOUD error rather than a
+    silent fallback.
     """
-    import os
+    from solace_security.production_guards import is_strict_environment
 
-    env = os.getenv("ENVIRONMENT", "development").lower()
-    if redis_client is None and env == "production":
+    if redis_client is None and is_strict_environment():
         raise RuntimeError(
-            "Rate limiter requires a shared Redis client in production "
-            "(ENVIRONMENT=production): multi-instance limits cannot be enforced with a "
+            "Rate limiter requires a shared Redis client in strict environments "
+            "(ENVIRONMENT=staging or production): multi-instance limits cannot be enforced with a "
             "per-process in-memory store. Pass redis_client=<shared Redis> to "
             "create_solace_rate_limiter()."
         )
