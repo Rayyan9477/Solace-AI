@@ -556,3 +556,9 @@
 - 2026-12-22T22:52:58 Ruling: real-infra lanes are capped at 3 for testcontainers-only tasks (plan D5, second value) - 15 GB RAM and 59 GB disk are free; one full stack at a time still holds - cost if wrong: slower runs or flaky timeouts, seen in the reports.
 - 2026-12-22T22:52:58 Ruling: owner away for several hours (2026-12-22): no questions, no pushes to main, no scheduled tasks, no deletions; tasks that need an owner decision stay pending (WS-07.5 waits for D13, WS-12.3 sign-off waits for X-15) - owner instruction - cost if wrong: those tasks wait.
 - 2026-12-22T22:52:58 start WS-06.5, WS-07.7, WS-03.6 (cloud lanes; base trees in the reports)
+- 2026-12-22T23:03:02 Real-infra baseline 2026-12-22 (cloud, Docker): tests/realinfra 37 passed, tests/migrations 68 passed (both equal the W0 barrier); tests/build 12 failed = 10 image builds (blob host refused by the network policy) + 2 mvp_359 advisories.
+- 2026-12-22T23:03:02 Ruling: service images are built in the cloud VM through a BuildKit source policy kept outside the repo (stand-in python base with curl from buildpack-deps and the VM's CA bundle; uv from docker.io/astral/uv at the pinned digest) - ghcr blobs and deb.debian.org are refused here - cost if wrong: these images are for local tests only, never pushed, never used for scans or release evidence; the dev boot smoke passed 25 of 25 on them.
+- 2026-12-22T23:03:02 start WS-14.4 (cloud lane; base tree in the report)
+- 2026-12-22T23:03:45 Ruling: WS-03.F2 is pulled forward from the barrier (phase F) - it is file-disjoint from every running lane and keeps CI red - cost if wrong: none, its test is re-run at the barrier.
+- 2026-12-22T23:03:45 Ruling: WS-01.F5 is opened for the new orjson and filelock advisories (hand-off 'WS-01 lock owner', D-16) - the CI real-infra job cannot turn green without it - cost if wrong: one extra lock change to review.
+- 2026-12-22T23:03:45 start WS-03.F2, WS-01.F5 (cloud lanes)
