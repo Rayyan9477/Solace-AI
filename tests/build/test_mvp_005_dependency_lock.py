@@ -117,6 +117,12 @@ def test_mvp_359_312_security_floor() -> None:
     assert Version(dev.get("python-jose", "3.5.0")) >= Version("3.4.0")
 
 
+def test_r30_lock_pins_a_fixed_aiosmtplib() -> None:
+    # WS-13.F2 (R-30): 5.1.2 is the lowest release that clears PYSEC-2026-2338 and PYSEC-2026-3805
+    for path in (LOCK, DEV_LOCK):
+        assert Version(_pins(path)["aiosmtplib"]) >= Version("5.1.2"), path.name
+
+
 def test_mvp_005_required_runtime_packages_are_locked() -> None:
     pins = _pins(LOCK)
     for name in ("email-validator", "aiokafka", "langgraph-checkpoint-postgres", "psycopg", "psycopg-pool",

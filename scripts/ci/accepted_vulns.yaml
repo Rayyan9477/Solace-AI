@@ -13,25 +13,12 @@
 # WS-01.F2 (2026-11-03, D-16 security bumps) fixed 12 more: the checkpoint path (langgraph, langgraph-checkpoint,
 # langgraph-checkpoint-postgres, langgraph-sdk, langchain-core), pydantic-settings, and starlette through fastapi.
 # WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
-# The 21 entries below stay open: 12 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
+# WS-13.F2 (2026-12-22, R-30) fixed both aiosmtplib advisories (5.1.3).
+# The 19 entries below stay open: 10 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
 # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
 # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
 accepted:
   # --- runtime lock (requirements.lock) ----------------------------------------------------------------------
-  - id: PYSEC-2026-2338
-    target: aiosmtplib
-    reason: >-
-      CR/LF injection in MAIL/RCPT addresses. Fixed only in 5.1.1, a new major version (pinned 3.0.2); WS-01.F1 bumps
-      within the same major only. Needs an aiosmtplib 5.x upgrade with the notification-service email channel tests.
-    owner: controller
-    expires: 2027-01-31
-  - id: PYSEC-2026-3805
-    target: aiosmtplib
-    reason: >-
-      STARTTLS response-buffer injection. Fixed only in 5.1.2, a new major version (pinned 3.0.2). Needs an
-      aiosmtplib 5.x upgrade with the notification-service email channel tests.
-    owner: controller
-    expires: 2027-01-31
   - id: PYSEC-2026-3552
     target: cryptography
     reason: >-

@@ -111,3 +111,6 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.4) WS-14 consumers: users.is_backup exists only in the database; no entity or repository maps it yet.
 - [ ] (from WS-14.4) WS-12.4, WS-13.3, WS-12.F1 and every later slot owner (012 to 021): test_mvp_105_downgrade_to_011_removes_everything_later_slots_added now fails if your downgrade() leaves behind or loses any relation, RLS flag, column, constraint, index or policy. It does not check grants, functions, triggers or data, so test those in your own task.
 - [ ] (from WS-03.F2) services/user-service/src/main.py:423 has a literal reload=True on host 0.0.0.0 under the __main__ guard (direct runs only). Other services use settings.debug or an environment check. Not edited because it is not a declared file; its owner should align it.
+- [ ] (from WS-13.F2) Controller: sync the shared .venv when no lane is running pytest.
+- [ ] (from WS-13.F2) WS-13.7: require TLS in strict environments (set start_tls or use_tls explicitly) and fix the use_tls=True / port 587 default.
+- [ ] (from WS-13.F2) WS-13.7: docker-compose.test.yml sets EMAIL_SMTP_TLS_MODE, but EmailSettings has no such field yet.

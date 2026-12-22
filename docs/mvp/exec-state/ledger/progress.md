@@ -644,3 +644,5 @@
 - 2026-12-22T23:30:11 Ruling: WS-03.F2 Ruling: any variable name ending in _RELOAD with a value that is not an explicit off word counts as debug on - uvicorn reads UVICORN_RELOAD as --reload, and the scan fails closed - cost if wrong: a harmless *_RELOAD setting must be excluded by hand.
 - 2026-12-22T23:30:11 Task WS-03.F2: complete (85c48d2; 2 fix round(s), outcome clean; tests/security 65 passed on a clean checkout)
 - 2026-12-22T23:30:11 start WS-14.5 (cloud lane in a worktree)
+- 2026-12-22T23:32:15 Ruling: WS-13.F2 Ruling: aiosmtplib moves a major version, to 5.1.3, with no code change - the calls channels.py makes behaved the same on 3.0.2 and 5.1.3 against mailpit and the notification suite passes - if wrong, crisis e-mail fails to send; it raises DeliveryError, and reverting the pin restores 3.0.2.
+- 2026-12-22T23:32:15 Task WS-13.F2: complete (3645e8d; 0 fix round(s), outcome clean; mvp_005 and mvp_359 27, notification 168 passed on 5.1.3)
