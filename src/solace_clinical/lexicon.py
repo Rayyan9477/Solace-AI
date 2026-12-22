@@ -12,7 +12,9 @@ pattern uses a construct that can match the newline between clauses (an escaped 
 included), every repeated group has an upper bound of at most eight and holds no other repeated group (an unbounded
 or nested repeat of a group can backtrack exponentially and freeze the service, W123-CRI-1), and no literal space,
 alone or ending a group, comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never
-match "he's", W123-CRI-2; the group form since W123-S1). Patterns compile with ``re.MULTILINE``.
+match "he's", W123-CRI-2; the group form since W123-S1), and no pattern holds a clause-break word
+(``CLAUSE_BREAK_WORDS``): the text is split there, so that part could never match (AGY-4, W123-S4). The structural
+checks read an atomic group as any other group. Patterns compile with ``re.MULTILINE``.
 
 ``$`` in a pattern means the end of the clause, after at most eight trailing discourse, time or degree words and
 closing symbols ("lol", "tbh", "honestly", "anymore", "now", "this time", ...), or just before a word that starts the
@@ -25,7 +27,9 @@ lookahead for its benign objects, so any other word keeps it (fix round 2).
 For speed, each pattern gets literal anchors at load: a set of literals one of which every match must contain (a
 literal run, or the alternatives of a required group such as ``(gun|knife)``). ``screen_text`` runs a pattern only
 when one of its anchors occurs in the text. Anchors are derived from the parsed pattern, never written by hand, so
-the prefilter can skip a pattern only when the pattern cannot match.
+the prefilter can skip a pattern only when the pattern cannot match. ``Lexicon.anchors_by_word`` files each distinct
+anchor under its longest word: an anchor can occur in a text only when that word does, so ``screen_text`` rules most
+anchors out by looking at the distinct words of the text (W123-S5).
 """
 
 from __future__ import annotations
@@ -56,6 +60,9 @@ _RULE_ID = re.compile(r"^[A-Z0-9][A-Z0-9_-]*$")
 #: Constructs that can match the newline that separates clauses in the screening text; a pattern using one could
 #: match across clauses, so the loader refuses it (spaces are written as a literal " ").
 _CLAUSE_CROSSING = re.compile(r"\\[sSWDn]|\[\^|\(\?[a-z]*s")
+
+#: The words ``screen_text`` splits a clause at (``screen.py`` builds its splitter from this tuple).
+CLAUSE_BREAK_WORDS: tuple[str, ...] = ("but", "however", "though", "although", "yet")
 
 #: The largest upper bound a repeated group may have (single characters such as ``\w+`` or ``.{0,60}`` are exempt).
 MAX_GROUP_REPEAT: int = 8
@@ -122,6 +129,14 @@ class Lexicon:
     @property
     def version(self) -> str:
         return str(self.metadata["version"])
+
+    @functools.cached_property
+    def anchors_by_word(self) -> Mapping[str, tuple[str, ...]]:
+        """Every distinct anchor, filed under its longest space-separated word."""
+        filed: dict[str, list[str]] = {}
+        for anchor in sorted({anchor for rule in self.rules for group in rule.anchors for anchor in group}):
+            filed.setdefault(max(anchor.split(" "), key=len), []).append(anchor)
+        return MappingProxyType({word: tuple(anchors) for word, anchors in filed.items()})
 
 
 def _parser() -> Any:
@@ -202,6 +217,11 @@ def expand_clause_end(pattern: str) -> str:
     return "".join(out)
 
 
+def _group_body(op: Any, arg: Any, sre: Any) -> Any:
+    """The sequence inside a plain or an atomic group."""
+    return arg if op is sre.ATOMIC_GROUP else arg[-1]
+
+
 def _nullable(items: Any, sre: Any) -> bool:
     """Whether the parsed sequence ``items`` can match the empty string (a conservative answer)."""
     for op, arg in items:
@@ -211,8 +231,8 @@ def _nullable(items: Any, sre: Any) -> bool:
             if arg[0] == 0 or _nullable(arg[2], sre):
                 continue
             return False
-        if op is sre.SUBPATTERN:
-            if _nullable(arg[-1], sre):
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            if _nullable(_group_body(op, arg, sre), sre):
                 continue
             return False
         if op is sre.BRANCH:
@@ -230,8 +250,8 @@ def _starts_with_apostrophe(items: Any, sre: Any) -> bool:
             continue
         if op is sre.LITERAL:
             return bool(arg == ord("'"))
-        if op is sre.SUBPATTERN:
-            body = [arg[-1]]
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            body = [_group_body(op, arg, sre)]
         elif op is sre.BRANCH:
             body = list(arg[1])
         elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
@@ -252,8 +272,8 @@ def _always_ends_with_space(items: Any, sre: Any) -> bool:
             continue
         if op is sre.LITERAL:
             return bool(arg == ord(" "))
-        if op is sre.SUBPATTERN:
-            return _always_ends_with_space(arg[-1], sre)
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            return _always_ends_with_space(_group_body(op, arg, sre), sre)
         if op is sre.BRANCH:
             return all(_always_ends_with_space(branch, sre) for branch in arg[1])
         if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
@@ -291,8 +311,8 @@ def _has_group_repeat(items: Any, sre: Any) -> bool:
     for op, arg in items:
         if _repeats_a_group(op, arg, sre):
             return True
-        if op is sre.SUBPATTERN:
-            parts = [arg[-1]]
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = [_group_body(op, arg, sre)]
         elif op is sre.BRANCH:
             parts = list(arg[1])
         elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
@@ -313,7 +333,7 @@ def _lint(items: Any, sre: Any) -> str | None:
     for index, (op, arg) in enumerate(items):
         # W123-S1 (AGY-11): a group that always ends with a space counts as the space ("(he |she )('s|is)").
         spaced = (op is sre.LITERAL and arg == ord(" ")) or (
-            op is sre.SUBPATTERN and _always_ends_with_space([(op, arg)], sre)
+            op in (sre.SUBPATTERN, sre.ATOMIC_GROUP) and _always_ends_with_space([(op, arg)], sre)
         )
         if spaced and _starts_with_apostrophe(items[index + 1:], sre):
             return "has a space before an alternative that starts with an apostrophe (it can never match)"
@@ -328,14 +348,12 @@ def _lint(items: Any, sre: Any) -> str | None:
             if _repeats_a_group(op, arg, sre) and _has_group_repeat(body, sre):
                 return "repeats a group inside a repeated group (the bounds multiply)"  # W123-S1 (AGY-11)
             parts = [body]
-        elif op is sre.SUBPATTERN:
-            parts = [arg[-1]]
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = [_group_body(op, arg, sre)]
         elif op is sre.BRANCH:
             parts = list(arg[1])
         elif op in (sre.ASSERT, sre.ASSERT_NOT):
             parts = [arg[1]]
-        elif op is sre.ATOMIC_GROUP:
-            parts = [arg]
         else:
             continue
         for part in parts:
@@ -343,6 +361,75 @@ def _lint(items: Any, sre: Any) -> str | None:
             if problem:
                 return problem
     return None
+
+
+def _may_touch_a_word(items: Any, sre: Any, last: bool, beyond: bool) -> bool:
+    """Whether some match of ``items`` can put a word character at its start (its end when ``last``).
+
+    ``beyond`` is the answer for what lies past ``items``, used when all of ``items`` can be empty. An unknown item
+    counts as a word character, so the caller refuses only what is certain.
+    """
+    for op, arg in (reversed(list(items)) if last else items):
+        if op is sre.AT:
+            return bool(arg is sre.AT_NON_BOUNDARY)  # a boundary or a line end: no word character on the other side
+        if op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        if op is sre.LITERAL:
+            return chr(arg).isalnum() or arg == ord("_")
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = [_group_body(op, arg, sre)]
+        elif op is sre.BRANCH:
+            parts = list(arg[1])
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            parts = [arg[2]]
+        else:
+            return True
+        if any(_may_touch_a_word(part, sre, last, False) for part in parts):
+            return True
+        if not _nullable([(op, arg)], sre):
+            return False
+    return beyond
+
+
+_BREAK_WORD = re.compile(r"(?<!\w)(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")(?!\w)")
+
+
+def _holds_a_break_word(items: Any, sre: Any, before: bool = False, after: bool = False) -> bool:
+    """Whether the parsed sequence ``items`` holds a whole clause-break word as literal text.
+
+    ``before`` and ``after``: whether a word character may stand right before or after ``items`` in the pattern.
+    """
+    sequence = list(items)
+    index = 0
+    while index < len(sequence):
+        op, arg = sequence[index]
+        end = index + 1
+        while op is sre.LITERAL and end < len(sequence) and sequence[end][0] is sre.LITERAL:
+            end += 1
+        left = _may_touch_a_word(sequence[:index], sre, True, before)
+        right = _may_touch_a_word(sequence[end:], sre, False, after)
+        if op is sre.LITERAL:
+            text = "".join(chr(code) for _, code in sequence[index:end])
+            if _BREAK_WORD.search(("a" if left else " ") + text + ("a" if right else " ")):
+                return True
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            if _holds_a_break_word(_group_body(op, arg, sre), sre, left, right):
+                return True
+        elif op is sre.BRANCH:
+            if any(_holds_a_break_word(part, sre, left, right) for part in arg[1]):
+                return True
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            again = arg[1] != 1  # another round may stand on either side
+            body = arg[2]
+            if _holds_a_break_word(body, sre, left or (again and _may_touch_a_word(body, sre, True, left)),
+                                   right or (again and _may_touch_a_word(body, sre, False, right))):
+                return True
+        elif op in (sre.ASSERT, sre.ASSERT_NOT):
+            behind = arg[0] < 0
+            if _holds_a_break_word(arg[1], sre, not behind and left, behind and right):
+                return True
+        index = end
+    return False
 
 
 def _fail(message: str) -> LexiconError:
@@ -386,9 +473,12 @@ def _parse_rule(raw: Any, index: int) -> Rule:
             compiled.append(re.compile(expanded, re.MULTILINE))
         except re.error as exc:
             raise _fail(f"rule {rule_id} has a pattern that does not compile") from exc
-        problem = _lint(_parser().parse(expanded), _parser())
+        parsed = _parser().parse(expanded)
+        problem = _lint(parsed, _parser())
         if problem:
             raise _fail(f"rule {rule_id} has a pattern that {problem}")
+        if _holds_a_break_word(parsed, _parser()):
+            raise _fail(f"rule {rule_id} has a pattern that holds a clause-break word (the text is split there)")
         anchors.append(literal_anchors(expanded))
     return Rule(
         id=rule_id,
@@ -443,6 +533,7 @@ def load_lexicon(path: str | Path | None = None) -> Lexicon:
 
 
 __all__ = [
+    "CLAUSE_BREAK_WORDS",
     "CLAUSE_CONTINUATIONS",
     "CLAUSE_END",
     "CLAUSE_TAIL_MAX",

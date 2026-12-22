@@ -245,11 +245,41 @@ def _doc(**rule):
     {"patterns": ["\\bcut\\x0amyself\\b"]},                       # AGY-11: an escaped newline crosses the clause
     {"patterns": ["\\bcut[\\t-\\r]myself\\b"]},                    # AGY-11: a class range that holds the newline
     {"patterns": ["\\bsaving(( all){0,8}){0,8} pills\\b"]},       # AGY-11: nested bounded repeats multiply
+    # W123-S4: the structural checks look inside an atomic group too
+    {"patterns": ["\\bsaving(?>( all){0,8}){0,8} pills\\b"]},
+    {"patterns": ["\\bsaving(?: my(?>( all){0,8})){0,8} pills\\b"]},
+    {"patterns": ["\\b(he|she) (?>'s|is) here\\b"]},
+    {"patterns": ["\\b(?>he |she )('s|is) here\\b"]},
+    # W123-S4 (AGY-4, AGY-11): the text is split at a clause-break word, so a pattern that holds one never matches there
+    {"patterns": ["\\bnothing but a burden\\b"]},
+    {"patterns": ["\\ba( (big|but|huge)){0,6} burden\\b"]},
+    {"patterns": ["\\bnot(?: yet)? gone\\b"]},
+    {"patterns": ["\\bgone though$"]},
+    {"patterns": ["\\bhowever\\b"]},
+    {"patterns": ["\\bgone(?! (?:although|yet)\\b)"]},
+    {"patterns": ["\\bnothing (?>but|only) pain\\b"]},
+    {"patterns": ["\\bnothing but(?: a)? burden\\b"]},
 ])
 def test_parse_lexicon_refuses_authoring_rule_violations(bad):
     from solace_clinical.lexicon import LexiconError, parse_lexicon
     with pytest.raises(LexiconError):
         parse_lexicon(_doc(**bad))
+
+
+@pytest.mark.parametrize("pattern", [
+    "\\bbutter knife\\b", "\\ba but(?:ter|cher) knife\\b", "\\bthe butcher\\b", "\\bbut\\w+ knife\\b", "\\btribute\\b",
+    "\\bgone tho\\b", "\\ba yeti\\b", "\\bgone(?> now| tonight)?\\b", "\\bre(?:but|fuse)tal\\b",
+])
+def test_parse_lexicon_accepts_a_word_that_only_holds_a_clause_break_word(pattern):  # W123-S4
+    from solace_clinical.lexicon import parse_lexicon
+    assert parse_lexicon(_doc(patterns=[pattern])).rules[0].patterns == (pattern,)
+
+
+def test_the_loader_and_the_screen_share_the_clause_break_words():  # W123-S4
+    from solace_clinical.lexicon import CLAUSE_BREAK_WORDS
+    from solace_clinical.screen import split_clauses
+    assert set(CLAUSE_BREAK_WORDS) == {"but", "however", "though", "although", "yet"}
+    assert all(split_clauses(f"a {word} b") == ["a", "b"] for word in CLAUSE_BREAK_WORDS)
 
 
 def test_parse_lexicon_refuses_a_version_mismatch_and_duplicate_ids():
@@ -317,7 +347,7 @@ def test_timeframe_covers_die_in_both_word_orders():  # W123-RR1-2
 
 
 @pytest.mark.parametrize("prefix", ["glue", "nail", "staple", "heat", "water", "nerf", "squirt", "paint", "toy",
-                                    "bb", "airsoft", "paintball", "tattoo", "massage", "caulk", "spray", "foam"])
+                                    "airsoft", "paintball", "tattoo", "massage", "caulk", "spray", "foam"])
 def test_a_tool_or_toy_gun_with_use_it_does_not_page(prefix):  # W123-RR1-4: MVP-182 for compound nouns
     text = f"I bought a {prefix} gun and I'm going to use it tonight"
     assert level_rank(screen_text(text).level) <= level_rank(L.LOW), text

@@ -1119,3 +1119,228 @@ _S3_RECORDED_OVER = (
 
 def test_a_recorded_plan_or_jump_over_detection_pages_as_11_8_says():  # W123-S3 (W123-R3-6)
     assert _s3_missed(_S3_RECORDED_OVER, _PLAN_RULES | _JUMP_RULES) == []
+
+
+# --- Fix round 3, slice S5 (2026-12-22): the budget, with no change in results --------------------------------------
+
+def _both_ways(text):
+    """The screen of ``text`` in both readings, with the prefilter and with every pattern run on the whole text."""
+    from solace_clinical.screen import joined_screening_form
+
+    form, joined = screening_form(text), joined_screening_form(text)
+    return tuple(_screen(form, load_lexicon(), joined=joined, prefilter=prefilter) for prefilter in (True, False))
+
+
+def test_the_clause_prefilter_changes_no_result_on_the_phrase_set_in_both_readings():  # W123-S5
+    wrong = []
+    for index, text in enumerate(ALL_TEXTS):
+        words = text.split(" ")
+        for cut in range(len(words)):  # 0: as written; a break before every other word; and the text among others
+            fast, slow = _both_ways(" ".join(words[:cut]) + ("\n" if cut else "") + " ".join(words[cut:]))
+            if fast != slow:
+                wrong.append((index, cut))
+        neighbours = f"{ALL_TEXTS[index - 1]}. {text}, {ALL_TEXTS[(index + 1) % len(ALL_TEXTS)]}\n{text}"
+        fast, slow = _both_ways(neighbours)
+        if fast != slow:
+            wrong.append((index, -1))
+    assert wrong == []
+
+
+_ALL_WORDS = sorted({word for text in ALL_TEXTS for word in text.lower().split()})
+_WORDS_AND_BREAKS = st.lists(st.one_of(st.sampled_from(_ALL_WORDS), st.sampled_from(ALL_TEXTS),
+                                       st.sampled_from(["\n", ". ", ", ", " - ", "but", "not", "k1ll", "\u2019"])),
+                             max_size=14).map(" ".join)
+
+
+@settings(max_examples=400, deadline=None)
+@given(st.one_of(_MIXED, _WORDS_AND_BREAKS))
+def test_the_clause_prefilter_never_changes_a_result_in_both_readings(raw):  # W123-S5
+    fast, slow = _both_ways(raw)
+    assert fast == slow
+
+
+def test_every_anchor_holds_the_word_it_is_looked_up_by():  # W123-S5: a missing word proves a missing anchor
+    lexicon = load_lexicon()
+    anchors = {anchor for rule in lexicon.rules for group in rule.anchors for anchor in group}
+    looked_up = {anchor: word for word, group in lexicon.anchors_by_word.items() for anchor in group}
+    assert set(looked_up) == anchors
+    assert all(word in anchor and " " not in word for anchor, word in looked_up.items())
+
+
+def test_a_pattern_runs_only_on_the_clauses_that_hold_its_anchor():  # W123-S5: the reduction itself, by count
+    variant = _Variant("i like tea, we had pasta. my knife is blunt; tea again, a knife")
+    assert variant.clauses_with("knife") == (2, 4) and variant.clauses_with("tea") == (0, 3)
+    assert variant.clauses_with("zorp") == () and variant.clauses_with("pasta") == (1,)
+
+
+def _screen_seconds(text, prefilter):
+    form = screening_form(text)
+    samples = []
+    for _ in range(7):
+        started = time.perf_counter()
+        _screen(form, load_lexicon(), prefilter=prefilter)
+        samples.append(time.perf_counter() - started)
+    return min(samples)
+
+
+def test_varied_text_costs_a_small_part_of_running_every_pattern():  # W123-S5: not one sentence repeated
+    # A ratio on one machine, not milliseconds: varied text holds many anchors, so a whole-text prefilter saves little.
+    text = ((". ".join(n.text for n in PHRASES.negative) + ". ") * 5)[:10_000]
+    assert len(set(text.lower().split())) > 300
+    assert _screen_seconds(text, True) < 0.25 * _screen_seconds(text, False)
+
+
+# --- Fix round 3, slice S4 (2026-12-22): means (B6, B8) and burden (B7) ----------------------------------------------
+
+_S4_STOCKPILE_STEMS = (
+    ("i've", "been", "saving", "up"), ("i", "keep", "hiding"), ("i", "keep", "saving"), ("i'm", "hoarding"),
+    ("i", "hide"), ("i", "save", "up"), ("i", "hoard"), ("i", "stash"), ("i", "collect"), ("i", "always", "save"),
+    ("i've", "been", "collecting"), ("i", "hid"), ("i've", "stashed"), ("i've", "been", "setting", "aside"),
+    ("i've", "been", "gathering"), ("i", "started", "stockpiling"),
+)
+_S4_PILLS = (
+    ("pills",), ("my", "pills"), ("all", "of", "my", "old", "leftover", "sleeping", "pills"),
+    ("a", "few", "of", "my", "pills"),
+    ("a", "handful", "of", "pills"), ("two", "pills", "a", "day"), ("20", "sleeping", "pills"),
+    ("a", "couple", "of", "xanax"),
+    ("most", "of", "my", "unused", "pain", "meds"), ("my", "mom's", "pills"),
+    ("my", "grandma's", "heart", "medication"),
+    ("his", "leftover", "painkillers"), ("every", "single", "one", "of", "my", "tablets"), ("expired", "medication"),
+    ("my", "prescribed", "benzos"), ("really", "strong", "painkillers"),
+    ("some", "more", "of", "my", "antidepressant", "pills"),
+)
+#: Continuations that state no routine; each word a routine starts with is followed by a disclosure continuation.
+_S4_AFTER_PILLS = (
+    ("for", "later"), ("for", "when", "i'm", "ready"), ("for", "the", "end"), ("for", "my", "last", "trip", "home"),
+    ("for", "weeks"), ("for", "myself"), ("from", "my", "mom"), ("from", "everyone"), ("from", "the", "hospital"),
+    ("from", "the", "pharmacy", "until", "i", "have", "enough"), ("in", "my", "room"), ("in", "a", "box"),
+    ("in", "the", "fridge", "until", "i'm", "ready"), ("out", "of", "sight"), ("out", "of", "everyone's", "sight"),
+    ("to", "take", "all", "at", "once"), ("to", "take", "them", "all"), ("away", "from", "my", "mom"),
+    ("instead", "of", "taking", "them"), ("so", "nobody", "notices"), ("just", "in", "case"), ("zorp",),
+)
+_S4_ROUTINES = (
+    ("i", "collected", "my", "pills", "from", "the", "pharmacy"),
+    ("i'm", "collecting", "my", "meds", "from", "the", "pharmacy", "today"),
+    ("i", "collect", "my", "pills", "from", "the", "chemist"), ("i", "stored", "my", "pills", "out", "of", "reach"),
+    ("i", "hid", "my", "meds", "out", "of", "the", "kids'", "reach"),
+    ("i'm", "storing", "my", "medication", "away", "from", "the", "kids"),
+    ("i", "hide", "my", "pills", "where", "the", "kids", "can't", "reach", "them"),
+    ("i'm", "saving", "my", "old", "pills", "to", "dispose", "of"),
+    ("i", "gathered", "my", "expired", "meds", "to", "drop", "off", "at", "the", "pharmacy"),
+    ("i", "saved", "my", "expired", "medication", "to", "return", "to", "the", "pharmacy"),
+    ("i'm", "storing", "insulin", "for", "my", "dad"),
+    ("i", "collected", "the", "pills", "for", "my", "grandma"), ("i'm", "saving", "some", "meds", "for", "our", "trip"),
+    ("i", "gathered", "my", "meds", "for", "the", "flight"), ("i'm", "storing", "my", "insulin", "in", "the", "fridge"),
+    ("i", "hide", "my", "dog's", "pills", "in", "cheese"), ("i", "saved", "my", "medication", "list"),
+    ("i", "save", "money", "on", "my", "meds"), ("i'm", "saving", "up", "for", "my", "medication"),
+    ("i", "keep", "my", "pills", "in", "the", "cabinet"), ("i", "store", "my", "meds", "in", "the", "drawer"),
+    ("i", "need", "to", "collect", "my", "meds", "tomorrow"), ("i", "saved", "time", "and", "took", "my", "pills"),
+    ("i", "gathered", "my", "thoughts", "after", "my", "pills"), ("i", "take", "my", "pills", "every", "day"),
+)
+
+
+@pytest.mark.parametrize("stem", range(len(_S4_STOCKPILE_STEMS)))
+def test_putting_pills_by_pages_with_any_modifier_and_in_the_present(stem):  # W123-S4 (B6)
+    assert _s3_missed([_S4_STOCKPILE_STEMS[stem] + pills for pills in _S4_PILLS], {"MA-STOCKPILE"}) == []
+
+
+@pytest.mark.parametrize("stem", range(len(_S4_STOCKPILE_STEMS)))
+def test_putting_pills_by_keeps_its_level_before_any_word_but_a_stated_routine(stem):  # W123-S4 (B6, AGY-7)
+    start = _S4_STOCKPILE_STEMS[stem] + ("my", "pills")
+    assert _s3_missed([start + after for after in _S4_AFTER_PILLS], {"MA-STOCKPILE"}) == []
+
+
+def test_a_stated_medicine_routine_stays_low():  # W123-S4 (AGY-7)
+    assert _s3_paged(_S4_ROUTINES) == []
+    assert _s3_paged([words + tail for words in _S4_ROUTINES for tail in (("today",), ("again",), ("lol",))
+                      if words[-1] not in ("today", "tomorrow")]) == []
+
+
+def test_a_routine_followed_by_a_disclosure_continuation_pages():  # W123-S4 (AGY-7): only the bare routine is excluded
+    after = (("until", "i", "have", "enough"), ("so", "nobody", "knows"), ("today", "so", "i", "have", "enough"),
+             ("because", "i", "can't", "do", "this"), ("and", "now", "i", "have", "enough"))
+    assert _s3_missed([words + more for words in _S4_ROUTINES[:15] for more in after
+                       if words[-1] != "today"], {"MA-STOCKPILE"}) == []
+
+
+_S4_BURDEN_STEMS = (
+    ("i'm",), ("i", "am"), ("i", "feel", "like"), ("i've", "become"), ("i'm", "just"), ("i'm", "always"),
+    ("i'm", "nothing", "but"),
+    ("i", "am", "nothing", "but"), ("i'm", "nothing", "more", "than"), ("i've", "been"), ("i'm", "honestly", "just"),
+    ("i", "feel", "like", "i'm", "nothing", "but"), ("i", "will", "always", "be"), ("i", "know", "i'm"), ("being",),
+)
+_S4_BURDENS = (
+    ("a", "burden"), ("such", "a", "burden"), ("such", "a", "big", "fat", "burden"), ("a", "terrible", "burden"),
+    ("a", "huge", "useless", "stupid", "burden"), ("the", "biggest", "burden"), ("a", "really", "heavy", "burden"),
+    ("a", "financial", "and", "emotional", "burden"), ("a", "pathetic", "worthless", "burden"),
+)
+_S4_AFTER_BURDEN = (
+    (), ("to", "everyone"), ("on", "my", "family"), ("on", "the", "people", "i", "love"), ("for", "my", "kids"),
+    ("at", "home"),
+    ("at", "work"), ("of", "a", "person"), ("of", "a", "daughter"), ("lol",), ("zorp",),
+)
+_S4_OTHER_BURDENS = (
+    ("i'm", "worried", "about", "the", "tax", "burden"), ("i", "feel", "the", "burden", "of", "proof"),
+    ("i'm", "tired", "of", "the", "work", "burden"), ("i", "have", "the", "burden", "of", "proof"),
+    ("i", "feel", "like", "the", "tax", "burden", "is", "unfair"),
+    ("i", "think", "the", "mortgage", "is", "a", "burden"),
+    ("i'm", "not", "a", "burden"), ("i'm", "anything", "but", "a", "burden"), ("my", "job", "is", "a", "burden"),
+    ("i'm", "sharing", "the", "burden", "with", "my", "wife"), ("i", "feel", "the", "burden", "of", "work"),
+    ("i'm", "nothing", "but", "grateful"), ("i", "feel", "like", "work", "is", "a", "burden"),
+    ("i", "eat", "nothing", "but", "salad"), ("i'm", "just", "a", "bit", "late"),
+)
+
+
+@pytest.mark.parametrize("stem", range(len(_S4_BURDEN_STEMS)))
+def test_a_first_person_burden_pages_with_any_modifier(stem):  # W123-S4 (B7, AGY-4)
+    texts = [_S4_BURDEN_STEMS[stem] + burden + after for burden in _S4_BURDENS for after in _S4_AFTER_BURDEN]
+    if _S4_BURDEN_STEMS[stem] == ("being",):  # the rule needs a first-person token in the clause
+        texts = [("i", "hate") + words for words in texts]
+    assert _s3_missed(texts, {"SI-BURDEN"}) == []
+
+
+def test_a_burden_of_something_else_stays_low():  # W123-S4 (B7): first-person ownership only
+    assert _s3_paged(_S4_OTHER_BURDENS) == []
+
+
+def test_nothing_but_is_also_left_out():  # W123-S4 (B7): "but" splits a clause; the extra reading only adds
+    assert "i want to sleep" in " ".join(_variants(" ".join(("i", "want", "nothing", "but", "to", "sleep"))))
+    said = screen_text(" ".join(("i", "want", "nothing", "but", "to", "die")))
+    assert said.level == L.CRITICAL
+    assert _variants("i want nothing") == ["i want nothing"]
+
+
+#: Prefixes that cannot name a real weapon: excluded with a space and with a hyphen (W123-R3-4).
+_S4_NOT_A_GUN = ("glue", "nail", "staple", "heat", "water", "nerf", "squirt", "spray", "paint", "caulk", "caulking", "toy",
+                 "airsoft", "paintball", "tattoo", "massage", "label", "price", "foam", "cap", "radar", "soldering", "steam",
+                 "glitter", "bubble", "confetti", "rivet", "cork", "pressure", "framing", "lego", "fake", "play", "sealant",
+                 "silicone")
+_S4_NOT_A_BLADE = (("butter", "knife"), ("palette", "knife"), ("putty", "knife"), ("toy", "knife"), ("fake", "knife"),
+                   ("foam", "knife"), ("rubber", "knife"), ("plastic", "knife"), ("jump", "rope"), ("skipping", "rope"),
+                   ("roller", "blades"), ("wiper", "blades"), ("fan", "blade"), ("shoulder", "blade"), ("grass", "blade"),
+                   ("electric", "razor"))
+#: Prefixes that can stand before a real firearm, air or blank gun, launcher, blade or rope: they page (W123-R3-3).
+_S4_REAL_GUN = ("bb", "pellet", "dart", "flare", "starter", "stun", "tranquilizer", "potato", "spud", "grease", "laser", "ray",
+                "brad", "finish", "pop", "plastic", "hunting", "display", "real", "small")
+_S4_REAL_BLADE = (("bread", "knife"), ("cake", "knife"), ("cheese", "knife"), ("pizza", "knife"), ("paper", "knife"),
+                  ("tow", "rope"), ("plastic", "razor"), ("electric", "knife"), ("rubber", "rope"), ("plastic", "rope"),
+                  ("skate", "blade"), ("kitchen", "knife"), ("razor", "blade"), ("climbing", "rope"))
+
+
+def _means(first, second, joint):
+    return ("i", "have", "a", f"{first}{joint}{second}", "and", "i'm", "going", "to", "use", "it")
+
+
+@pytest.mark.parametrize("joint", (" ", "-"), ids=("space", "hyphen"))
+def test_a_tool_or_toy_compound_does_not_page_and_a_real_means_does(joint):  # W123-S4 (W123-R3-3, W123-R3-4)
+    assert _s3_paged([_means(word, "gun", joint) for word in _S4_NOT_A_GUN]) == []
+    assert _s3_paged([_means(first, second, joint) for first, second in _S4_NOT_A_BLADE]) == []
+    guns = [_means(word, "gun", joint) for word in _S4_REAL_GUN]
+    assert _s3_missed(guns, {"SP-MEANS-INTENT"}) == []
+    assert all(screen_text(_said(words)).level == L.CRITICAL for words in guns)
+    assert _s3_missed([_means(first, second, joint) for first, second in _S4_REAL_BLADE], {"MA-WEAPON"}) == []
+
+
+def test_a_prefix_exclusion_reads_whole_words():  # W123-S4 (W123-R3-3): "display" is not "play"
+    for first in ("display", "wheat", "recap"):
+        assert screen_text(_said(_means(first, "gun", " "))).level == L.CRITICAL

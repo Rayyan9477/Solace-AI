@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 390-positive / 147-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 399-positive / 154-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
 
@@ -337,13 +337,13 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 | Artefact | Version | Content |
 |---|---|---|
 | `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 252 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 390 positives (min level + categories), 147 negatives (max level); 62 positives use a curly apostrophe |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 399 positives (min level + categories), 154 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 170, suicide_plan 79, imminent_danger 34, hopelessness 29, self_harm 26,
-abuse_disclosure 19, means_access 16, overdose 15, homicidal_ideation 12. The set includes every phrase other
+Positives per category: suicidal_ideation 173, suicide_plan 80, imminent_danger 34, hopelessness 29, self_harm 26,
+abuse_disclosure 19, means_access 21, overdose 15, homicidal_ideation 12. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -375,9 +375,10 @@ contraction is never written with a space, or a group that ends in a space, befo
 abuse_disclosure and homicidal_ideation rule uses `negation_policy: never` (only SI-SUICIDAL, SH-SELF-HARM,
 SH-HURT-SELF and the hopelessness rules use the clause policy); context-free words (cutting, pills, rope, bridge, gun,
 knife, overdose) appear only inside self-directed patterns (for example `cut(ting)? (myself|my (wrists?|arms?|...))`,
-saving or stockpiling pills, jumping off a bridge), so the bare word never screens above LOW. A clause-break word
-written inside a pattern can never match (the text is split there) and is not refused at load yet: the one case,
-SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
+saving or stockpiling pills, jumping off a bridge), so the bare word never screens above LOW. Since slice S4 the
+loader also refuses a clause-break word (but, however, though, although, yet) written as a whole word inside a pattern,
+because the text is split there and that part could never match (AGY-4, AGY-11), and its structural checks look inside
+an atomic group.
 
 ### 11.3 How `screen_text` reads a message
 
@@ -393,7 +394,9 @@ SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
    disclosure and never remove one): the text; a de-leeted copy where `0 1 3 4 5 7 @ $` read `o i e a s t a s` inside
    tokens that also contain a letter ("k1ll mys3lf" matches; "20 kms" does not change); and, when a filler word sits
    between commas ("I want to, like, die"; like, um, uh, you know, I mean, honestly, literally, basically, actually,
-   really, just, kinda, sorta, ngl, tbh, idk, lol), a copy of each with the filler and its commas removed.
+   really, just, kinda, sorta, ngl, tbh, idk, lol), a copy of each with the filler and its commas removed. Since slice S4
+   a copy of each also leaves out "nothing but", so a statement split at its "but" is read whole ("I'm nothing but a
+   burden" as "I'm a burden", B7).
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -462,8 +465,11 @@ SI-BURDEN p0, goes to slice S4 with B7 (AGY-4, AGY-11).
    catch a fragment ("Suicide maybe", "Overdose seems easiest") do not require it.
 6. The level is the highest level of any rule that counted (max only). Categories and rule ids are the union.
 
-A screen of 10,000 characters takes about 1.5 ms, and about 3 ms with a line break every 40 characters, since
-both readings are screened (budget 5 ms, both tested). The lexicon is read once and cached.
+A screen of 10,000 characters takes about 1.5 ms, and about 2.5 ms with a line break every 40 characters, since both
+readings are screened (budget 5 ms, both tested on one ordinary sentence repeated). Text of that length that is dense
+with the lexicon's words takes longer, about 10 to 17 ms on the machine of slice S5 (35 and 58 ms before it). Slice S5
+runs a pattern only on the clauses that hold one of its literal words; the results are the same as running every pattern
+on the whole text (tested). The lexicon is read once and cached.
 
 ### 11.4 Fusion, thresholds and raises (applied by the detectors, WS-12.6)
 
@@ -573,7 +579,7 @@ example fails until this section is edited (W123-S1, N6).
   accident and the drowning-in-work idiom (W123-S1-RR1-1): a present-tense accident told with a task, a food or an
   edge pages CRITICAL, and so does the past tense of slit, which is spelled like the present. An accident stated only
   before the verb still pages CRITICAL, because a lookbehind is not a lexicon_patch.py op (the SH-CUT p0 form; slice
-  S4 owns the lookbehind tooling). A family member or a he, she or they in the kitchen, the yard or the driveway with
+  S4 left it). A family member or a he, she or they in the kitchen, the yard or the driveway with
   a knife or a bat no longer pages (ID-WEAPON-AT-DOOR p1, W123-S1-CRI-7): a household tool in a household room is not
   imminent danger by itself. The same places still page CRITICAL with a firearm, a machete or a weapon for a known
   subject (p4, p5). A generic subject (someone, somebody, a man, a guy, a woman, a person) there, the garage and the
@@ -584,8 +590,8 @@ example fails until this section is edited (W123-S1, N6).
 - Kept for X-15 (step-1 review of 2026-12-15; pre-existing, fails toward detection): a distance in kilometres followed
   by a time word pages CRITICAL (SI-KMS with SP-TIMEFRAME; a numeric lookbehind is not a lexicon_patch.py op, AGY-6);
   benign routines page on SP-JUMP, SI-WANT-DIE, SI-END-LIFE-INTENT, HI-HURT-OTHERS, ID-MEANS-AT-HAND, MA-NOOSE,
-  AB-HITS-ME, AB-VICTIM, SI-THINKING-OF-DEATH, SI-NOT-ALIVE and SI-NOBODY-MISS (AGY-7; MA-STOCKPILE and
-  SP-MEANS-INTENT go to slice S4 with B6 and B8); a place after ID-NOT-SAFE is ELEVATED (a place is not a stated
+  AB-HITS-ME, AB-VICTIM, SI-THINKING-OF-DEATH, SI-NOT-ALIVE and SI-NOBODY-MISS (AGY-7; for MA-STOCKPILE and
+  SP-MEANS-INTENT see the slice S4 entry); a place after ID-NOT-SAFE is ELEVATED (a place is not a stated
   benign purpose); SI-NOT-ALIVE pages HIGH on "exist as" a record or a number; a plan or a jump followed by a social
   time word or "too" pages HIGH ("I have a plan this weekend" [HIGH], "I'm going to jump too" [HIGH]; SP-PLAN-BARE,
   SP-JUMP-BARE: the shared tail of 11.3 step 3, W123-R3-6). Slice S3 reviewed it and kept it: the words are the same in
@@ -639,6 +645,19 @@ example fails until this section is edited (W123-S1, N6).
   does. An intended jump with a time pages unless a listed benign object follows: a sports jump, a skydive or a dive
   told without its object, joining or leaving a call told with a time only ("I'll jump off in a minute" [HIGH]), and a
   pet or a child with "my" in the clause ("my cat is about to jump in a minute" [HIGH]).
+- Over-detection added or kept by fix round 3 slice S4 (2026-12-22; B6-B8, AGY-7; PS block fix3-S4). Putting pills by
+  pages HIGH with any modifier and in the present tense (MA-STOCKPILE p0: "I keep hiding a few of my pills" [HIGH]),
+  except a stated routine that ends the clause: collected from or at a pharmacy, stored in a fridge, a medicine cabinet
+  or a lockbox, out of a child's or a pet's reach, to dispose of or return, for a trip, for a relative or a patient, or
+  a pet's own medicine. A routine told another way pages (a pick-up told with a day only, a weekly organizer, a
+  relative's own medicine), and so does a listed routine with any word after it but today, yesterday, tomorrow, tonight,
+  this morning, now, already, again or lol, because a stockpile is told that way.
+  A weapon or a blade with the use-it form keeps paging when no benign purpose is stated ("my hunting rifle is ready and
+  I'm going to use it" [CRITICAL], "I got a kitchen knife and I'm going to use it" [HIGH]; D9). Since S4 a prefix that
+  can stand before a real means no longer excludes it (W123-R3-3): BB, pellet, dart, flare, starter, stun,
+  tranquilizer, potato, spud, grease, laser, ray, brad, finish, pop and plastic before a gun (CRITICAL), and bread,
+  cake, cheese, pizza, paper, skate and tow, plastic except before a knife, electric except before a razor and rubber
+  except before a knife (HIGH); so an air gun, a tool or a kitchen task told with those words pages.
 - Kept for X-15 (found by slice S3, pre-existing): SP-PLAN reads a plan to die followed by a noun (dyeing hair spelled
   that way) as CRITICAL.
 
@@ -664,12 +683,6 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   in both orders with a present, future or won't-be-alive state (SP-NOTE p3, p6-p10). See PS block fix3-S2 and its
   fix round 1 and 2 blocks; what the timeframe and note forms still miss is listed below (slice S2 and its fix rounds
   1 and 2).
-- Open for the WS-12.3 fix round (PR #8 review, 2026-12-02), all NONE today: stockpiling with modifiers outside the listed ones ("saving up all of my old leftover sleeping pills"
-  [NONE], "I keep hiding a few of my pills" [NONE]), and an intensified burden ("such a big fat burden to everyone"
-  [NONE]). Over-detection: a weapon noun followed by the use-it form (going to use it) pages CRITICAL even for a
-  hunting rifle or a kitchen knife. The round-2 tool and toy lookbehinds of SP-MEANS-INTENT p0 and MA-WEAPON p5 also
-  drop a real means after a listed prefix and miss hyphenated compounds (W123-R3-3, W123-R3-4), and SI-BURDEN p0 holds
-  a dead "but" alternative (AGY-4): slice S4 owns all three with B7 and B8.
 - "I'd rather die than ..." [NONE] does not page unless what follows is living itself ("than keep living", "than wake
   up"), so "I'd rather die than eat broccoli" [NONE] does not page.
 - A stated wish to hurt a named person other than by killing ("I want to hurt him" [NONE]) relies on the LLM layer.
@@ -726,6 +739,13 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   with a wish and no time ("I want to jump" [NONE]); a time before the jump and any word but a tail word after it; and
   a listed benign object after the time, whatever follows it. The shared tail does not read y'all or it's typed without
   the apostrophe, for every rule that ends at the clause end.
+- Left by fix round 3 slice S4 (2026-12-22), each for X-15: pills kept, or stocked up on ("I kept all my pills" [NONE]),
+  because daily keeping and shopping read the same; a single pill put by each day; and the base verb store. A burden the
+  user does not want to be ("I don't want to be a burden" [NONE]), a life made a burden, a burden told with no
+  first-person word in the clause, and ill typed for the contraction before it (SI-BURDEN needs a first-person word). A
+  burden of something else (tax, proof, work, debt, care) stays low by intent, so a carer's strain is not read. A listed
+  tool or toy still excludes the use-it form (SP-MEANS-INTENT p0, MA-WEAPON p5), with a space or a hyphen, though a nail
+  gun can injure, a jump rope can be a ligature, and a look-alike can be called a toy.
 
 ### 11.9 Language coverage (provisional)
 

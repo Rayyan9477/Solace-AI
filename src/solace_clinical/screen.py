@@ -11,10 +11,12 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
    "die"); both readings are screened and the maximum kept.
 2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
    become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
-   word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed.
+   word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
+   of each also leaves out "nothing but", because step 3 would split the phrase at its "but" (W123-S4, AGY-4).
 3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
    ``however``, ``though``, ``although`` and ``yet``.
-4. A pattern runs only when its literal anchor occurs in the variant. A match counts unless the rule's
+4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
+   anchor, so no match is lost). A match counts unless the rule's
    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
    the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
    followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue. A rule with
@@ -31,12 +33,13 @@ from __future__ import annotations
 import bisect
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from solace_common.enums import CrisisLevel
 
 from .fusion import level_rank
-from .lexicon import Lexicon, Rule, load_lexicon
+from .lexicon import CLAUSE_BREAK_WORDS, Lexicon, Rule, load_lexicon
 from .normalize import normalize_text
 
 #: Negation cues (the brief's list, plus the same words typed without the apostrophe). ``no longer`` is covered by
@@ -64,12 +67,13 @@ NEGATION_SCOPE_BREAKS: frozenset[str] = frozenset({"and", "i", "i'm", "im", "i'v
 #: "no lie", "not kidding", "not gonna lie", "not even joking", "no doubt", "no cap".
 AFFIRMING_FRAMES: frozenset[str] = frozenset({"joke", "joking", "kidding", "kiddin", "lie", "lying", "cap", "doubt"})
 
-_CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |\b(?:but|however|though|although|yet)\b")
+_BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
+_CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |" + _BREAK_WORDS)
 #: ``_CLAUSE_BREAK`` in two passes (W123-S1, N5): the punctuation part starts with a character class the engine can
 #: skip to, and the word part runs only when one of its words occurs. The two parts never overlap, so the clauses
 #: are the same (a test checks it).
 _PUNCTUATION_BREAK = re.compile(r"[.!?;:,\n]| - ")
-_WORD_BREAK = re.compile(r"\b(?:but|however|though|although|yet)\b")
+_WORD_BREAK = re.compile(_BREAK_WORDS)
 #: Line and paragraph separators (the ones ``str.splitlines`` splits on). Each run becomes a clause break before
 #: ``normalize_text`` would turn it into a space.
 _LINE_BREAKS = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
@@ -80,6 +84,7 @@ _FILLERS = re.compile(
     r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+_NOTHING_BUT = "nothing but "
 _WORD_CHAR = re.compile(r"[^\W_]")
 _LETTER = re.compile(r"[^\W\d_]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]")
@@ -175,7 +180,8 @@ def deleet(text: str) -> str:
 
 
 def _variants(form: str) -> list[str]:
-    """The texts screened for one screening form (max only): as written, de-leeted, and each with fillers joined."""
+    """The texts screened for one screening form (max only): as written, de-leeted, each with fillers joined, and each
+    without its "nothing but"."""
     variants = [form]
     leeted = deleet(form)
     if leeted != form:
@@ -184,7 +190,7 @@ def _variants(form: str) -> list[str]:
         joined = _FILLERS.sub("", text) if "," in text else text
         if joined not in variants:
             variants.append(joined)
-    return variants
+    return variants + [text.replace(_NOTHING_BUT, "") for text in variants if _NOTHING_BUT in text]
 
 
 def _clauses(text: str) -> list[str]:
@@ -215,7 +221,7 @@ class _Variant:
     joined text finds exactly the matches a pass over each clause would, and ``$`` is the end of a clause.
     """
 
-    __slots__ = ("text", "_clause_list", "_starts", "_ends", "_first_person")
+    __slots__ = ("text", "_clause_list", "_starts", "_ends", "_first_person", "_clauses_with")
 
     def __init__(self, text: str) -> None:
         self._clause_list = _clauses(text)
@@ -223,6 +229,7 @@ class _Variant:
         self._starts: list[int] = []
         self._ends: list[int] = []
         self._first_person: dict[int, bool] = {}
+        self._clauses_with: dict[str, tuple[int, ...]] = {}
 
     def _offsets(self) -> None:
         """Compute the clause offsets on first use: most texts have no match, so most variants never need them."""
@@ -248,6 +255,18 @@ class _Variant:
     def clause_of(self, position: int) -> int:
         return bisect.bisect_right(self.starts, position) - 1
 
+    def clauses_with(self, literal: str) -> tuple[int, ...]:
+        """The indexes of the clauses that hold ``literal`` (which has no newline), looked up once per literal."""
+        found = self._clauses_with.get(literal)
+        if found is None:
+            clauses: list[int] = []
+            position = self.text.find(literal)
+            while position != -1:
+                clauses.append(self.clause_of(position))
+                position = self.text.find(literal, self.ends[clauses[-1]])
+            found = self._clauses_with[literal] = tuple(clauses)
+        return found
+
     def first_person(self, index: int) -> bool:
         cached = self._first_person.get(index)
         if cached is None:
@@ -271,16 +290,49 @@ class _Variant:
         return any(_is_cue(tokens, position) for position in range(start, len(tokens)))
 
 
-def _rule_counts(rule: Rule, variant: _Variant, negated: set[str], prefilter: bool = True) -> bool:
-    text = variant.text
-    for pattern, anchors in zip(rule.compiled, rule.anchors):
-        if prefilter and anchors:
-            for anchor in anchors:  # a plain loop: a generator per pattern cost more than the search (N5)
-                if anchor in text:
-                    break
-            else:
-                continue
-        for match in pattern.finditer(text):
+#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
+_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
+
+
+def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
+    """The rules that may match one of ``variants``, each with its patterns that may (W123-S5).
+
+    An anchor can occur only when its longest word occurs, and a word holds no space, so it can occur only inside one
+    of the distinct words of the variants: one short string answers for every variant and both readings.
+    """
+    if not prefilter:
+        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
+    words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
+    possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+    found: list[tuple[Rule, list[_Candidate]]] = []
+    for rule in lexicon.rules:
+        patterns: list[_Candidate] = []
+        for pattern, anchors in zip(rule.compiled, rule.anchors):
+            if not anchors:
+                patterns.append((pattern, None))
+            elif not possible.isdisjoint(anchors):
+                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
+        if patterns:
+            found.append((rule, patterns))
+    return found
+
+
+def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ...] | None) -> Iterator[re.Match[str]]:
+    """The matches of ``pattern``: over the whole text, or over the clauses that hold an anchor.
+
+    A match cannot hold the newline between clauses, so it lies in one clause, with the anchor every match contains;
+    the end of the searched span reads as the newline does (``$``, ``\\b`` and the lookaheads see a clause end).
+    """
+    if anchors is None:
+        yield from pattern.finditer(variant.text)
+        return
+    for index in sorted({clause for anchor in anchors for clause in variant.clauses_with(anchor)}):
+        yield from pattern.finditer(variant.text, variant.starts[index], variant.ends[index])
+
+
+def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
+    for pattern, anchors in patterns:
+        for match in _matches(variant, pattern, anchors):
             index = variant.clause_of(match.start())
             if rule.requires_first_person and not variant.first_person(index):
                 continue
@@ -294,19 +346,18 @@ def _rule_counts(rule: Rule, variant: _Variant, negated: set[str], prefilter: bo
 def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None) -> ScreenResult:
     """Screen a screening-form text, and ``joined`` (the line-joined reading) too when given (max only).
 
-    ``prefilter=False`` runs every pattern (tests prove the prefilter is sound).
+    ``prefilter=False`` runs every pattern on the whole text (tests prove the prefilter changes no result).
     """
     counted: dict[str, Rule] = {}
     negated: set[str] = set()
-    variants = _variants(form)
+    texts = _variants(form)
     if joined is not None and joined != form:
-        variants += [variant for variant in _variants(joined) if variant not in variants]
-    for variant_text in variants:
-        variant = _Variant(variant_text)
-        if not variant.text:
-            continue
-        for rule in lexicon.rules:
-            if rule.id not in counted and _rule_counts(rule, variant, negated, prefilter):
+        texts += [text for text in _variants(joined) if text not in texts]
+    variants = [variant for variant in map(_Variant, texts) if variant.text]
+    candidates = _candidates(lexicon, variants, prefilter)
+    for variant in variants:
+        for rule, patterns in candidates:
+            if rule.id not in counted and _rule_counts(rule, patterns, variant, negated):
                 counted[rule.id] = rule
     level = CrisisLevel.NONE
     for rule in counted.values():
