@@ -749,3 +749,5 @@
 - 2026-12-23T00:35:47 Ruling: WS-12.5 The prompt states the score bands 0.3 / 0.5 / 0.7 / 0.85 - so the score and level of a reply agree - cost if wrong: a clinician changes the wording (X-15).
 - 2026-12-23T00:35:47 Ruling: WS-12.5 Proposed ruling 7: when a reply holds several verdicts, the highest level and the highest score count, always unreliable - such a result may only raise, never lower - cost if wrong: a false alarm when the model quotes an example verdict before its own.
 - 2026-12-23T00:35:47 Task WS-12.5: complete (fc8097f; 2 fix round(s), outcome clean; safety 669 passed with only B-1 red, integration 297, bootstrap 310 passed)
+- 2026-12-23T00:36:11 Ruling: WS-16.F1 created - the diagnosis crisis event is reduced to category codes in W1, before WS-11.2 turns that producer on; the rest of WS-16.5 stays in W2 - otherwise raw user text reaches Kafka and clinician email - cost if wrong: a small part of WS-16.5 is done early.
+- 2026-12-23T00:36:11 start WS-16.F1 (cloud lane in a worktree)
