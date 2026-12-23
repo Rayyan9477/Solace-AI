@@ -1226,3 +1226,4 @@
 - 2026-12-23T13:55:14 Ruling: WS-18.11 evicted records are counted in records_evicted and not logged - a full store evicts a window in normal running, so a log line would be noise - cost if wrong: one log line to add.
 - 2026-12-23T13:55:14 Task WS-18.11: built, held (edfc794; 1 fix round(s), outcome clean; Held patch pending/WS-18.11.patch until the W1 barrier.; services/analytics-service/tests: 399 passed;tests/bootstrap/test_service_conformance.py: 21 passed;)
 - 2026-12-23T13:55:15 Started: WS-17.F1 (worktree ws174, on WS-17.6)
+- 2026-12-23T13:56:15 Ruling: WS-12.3-D may run tests/clinical in four parts at once (shard by test index, every test exactly once; checked: the parts add up) - 45 minutes in one process on the critical path - cost if wrong: timing cases fail under load and are run again alone.
