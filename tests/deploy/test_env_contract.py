@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import pytest
 import yaml
-from deploy.env.registry import APP_SERVICES, FORMATS
+from deploy.env.registry import APP_SERVICES, DENIED_NAMES, FORMATS
 from deploy.env.render_env_example import render_env_example
 from deploy.env.env_readers import collect_env_readers
 from deploy.env.compose_render import ComposeRenderError
@@ -29,6 +29,7 @@ def test_registry_entries_are_well_formed(registry):
     seen = set()
     for v in registry:
         assert v.format in FORMATS and v.services and v.group, v.name
+        assert not {v.name, v.source} & DENIED_NAMES, v.name   # D-04: no static AWS credentials
         for s in v.services:
             assert (v.name, s) not in seen, (v.name, s)
             seen.add((v.name, s))

@@ -108,7 +108,14 @@ x-live-healthcheck: &live-healthcheck
   start_period: 60s
 
 # Shared by the five LLM services (orchestrator, safety, therapy, diagnosis, personality; D-04).
+# Dev may choose portkey (synthetic data only) or bedrock; the strict overlay pins bedrock and removes
+# BEDROCK_ENDPOINT_URL and the Portkey and direct Anthropic settings. An empty BEDROCK_MODEL_ID keeps Bedrock off.
 x-llm-environment: &llm-env
+  LLM_PROVIDER: ${LLM_PROVIDER:-portkey}
+  BEDROCK_REGION: ${BEDROCK_REGION:-us-east-1}
+  BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
+  BEDROCK_ENDPOINT_URL: ${BEDROCK_ENDPOINT_URL:-}
+  BEDROCK_TIMEOUT_SECONDS: ${BEDROCK_TIMEOUT_SECONDS:-20}
   LLM_PORTKEY_API_KEY: ${LLM_PORTKEY_API_KEY:-}
   LLM_PORTKEY_GATEWAY_URL: ${LLM_PORTKEY_GATEWAY_URL:-https://api.portkey.ai/v1}
   LLM_ANTHROPIC_API_KEY: ${LLM_ANTHROPIC_API_KEY:-}

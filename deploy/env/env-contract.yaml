@@ -311,28 +311,69 @@ variables:
     notes: base of verification and set-password links; never localhost in strict.
 
   # --- LLM (the five LLM services, existing LLM_ prefix; D-04) -------------------------------
+  # Strict traffic goes only to Bedrock, with the host's instance role (never static AWS keys:
+  # deploy.env.registry.DENIED_NAMES). The dev-profile rows are removed from strict containers.
+  - name: LLM_PROVIDER
+    source: LLM_PROVIDER
+    services: *llm
+    dev_default: portkey
+    strict_default: bedrock
+    group: llm
+    notes: "bedrock or portkey (synthetic data only); dev and test choose, strict is always bedrock and ignores this value"
+  - name: BEDROCK_REGION
+    source: BEDROCK_REGION
+    services: *llm
+    dev_default: us-east-1
+    strict_default: us-east-1
+    group: llm
+  - name: BEDROCK_MODEL_ID
+    source: BEDROCK_MODEL_ID
+    services: *llm
+    dev_default: ""   # blank in .env.example, so a copied file keeps the LLM off
+    example: REPLACE_AT_DEPLOY_FROM_LIST_FOUNDATION_MODELS
+    group: llm
+    notes: >-
+      no default; choose it at deploy after checking availability with bedrock:ListFoundationModels and the
+      inference profiles. Empty keeps the LLM off; strict startup requires it once LLM_PHI_EGRESS_APPROVED=true.
+  - name: BEDROCK_ENDPOINT_URL
+    source: BEDROCK_ENDPOINT_URL
+    services: *llm
+    profiles: [dev]
+    format: url
+    dev_default: ""
+    group: llm
+    notes: empty for AWS; only test and E2E point it at the fake LLM, and strict refuses it.
+  - name: BEDROCK_TIMEOUT_SECONDS
+    source: BEDROCK_TIMEOUT_SECONDS
+    services: *llm
+    format: int
+    dev_default: "20"
+    strict_default: "20"
+    group: llm
   - name: LLM_PORTKEY_API_KEY
     source: LLM_PORTKEY_API_KEY
     services: *llm
+    profiles: [dev]
     secret: true
     format: urlsafe48
     group: llm
-    notes: Portkey gateway key; empty keeps the LLM off.
+    notes: Portkey gateway key, synthetic data only; empty keeps the Portkey route off.
   - name: LLM_PORTKEY_GATEWAY_URL
     source: LLM_PORTKEY_GATEWAY_URL
     services: *llm
+    profiles: [dev]
     format: url
     dev_default: https://api.portkey.ai/v1
-    strict_default: https://api.portkey.ai/v1
     group: llm
     notes: the test harness points it at fake-llm.
   - name: LLM_ANTHROPIC_API_KEY
     source: LLM_ANTHROPIC_API_KEY
     services: *llm
+    profiles: [dev]
     secret: true
     format: urlsafe48
     group: llm
-    notes: provider key passed through the gateway; empty keeps the LLM off.
+    notes: provider key passed through the Portkey gateway, synthetic data only; optional.
   - {name: LLM_ENABLE_CACHING, services: *llm, format: bool, dev_default: "false", strict_default: "false", group: llm, notes: never cache PHI-bearing prompts (D-04)}
   - {name: LLM_TIMEOUT_SECONDS, services: *llm, format: int, dev_default: "30", strict_default: "30", group: llm, notes: the client default}
   - name: LLM_PHI_EGRESS_APPROVED

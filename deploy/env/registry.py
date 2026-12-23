@@ -40,6 +40,22 @@ APP_SERVICES: tuple[str, ...] = (
     "analytics-service",
 )
 
+# The services that call the LLM (D-04): exactly these get the LLM_* and BEDROCK_* settings.
+LLM_SERVICES: tuple[str, ...] = (
+    "orchestrator-service",
+    "safety-service",
+    "therapy-service",
+    "diagnosis-service",
+    "personality-service",
+)
+
+# D-04: AWS credentials come from the host's instance role, never from env or secrets. No registry row may
+# name one of these and no container may receive one. The bearer token is a static Bedrock API key that
+# botocore prefers over the role.
+DENIED_NAMES: frozenset[str] = frozenset({
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_BEARER_TOKEN_BEDROCK",
+})
+
 PROFILES: tuple[str, ...] = ("dev", "strict")
 
 FORMATS: frozenset[str] = frozenset({
