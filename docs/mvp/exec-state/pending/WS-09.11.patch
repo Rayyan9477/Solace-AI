@@ -1,0 +1,2140 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.11-report.md b/docs/mvp/exec-state/reports/WS-09.11-report.md
+new file mode 100644
+index 0000000..85d70a5
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.11-report.md
+@@ -0,0 +1,132 @@
++# WS-09.11 report: audit runtime, one HMAC chain, verify_chain
++
++Status: done, held patch (early W3), on top of WS-09.9 and WS-09.10. Base tree `eb93ad75bef228a50c277a7cbd0f955cf0c9e284`.
++The head tree is in `snapshots.log` under `WS-09.11:head`.
++
++## Files
++
++- `src/solace_security/audit_runtime.py` (new)
++- `src/solace_security/audit.py`: `hmac_retired_keys_json`; both key fields are now left out of `repr()`
++- `tests/solace_security/test_mvp_091_audit_runtime.py` (new, 107 cases; 133 after fix round 1)
++- `tests/realinfra/phi-codec-audit-llm/test_mvp_346_audit_chain_concurrency.py` (new, 41 cases; 55 after fix round 1)
++
++## Beyond the brief (from the readiness notes unless marked)
++
++- `configure_service_audit(..., strict=None)`; `bounded()`; server-side limits, a 2 s acquire and a 4.5 s total for
++  `audit()`; the write runs as its own task; every value is made to fit its column; gauges start as NaN.
++- Mine: a retry reuses the event id, so a lost answer to COMMIT does not write the event twice.
++- Mine: at most 2 writes per process wait at once. Each holds a pooled connection, and a held chain lock would
++  otherwise take the service's whole pool.
++- Mine: `AuditChainError` when the sequence is behind the last row (a careless restore).
++- Mine: the verifier reads the time as text, so a tampered value that asyncpg cannot decode is reported as broken.
++
++## RED
++
++Both files first failed on import: `ModuleNotFoundError: No module named 'solace_security.audit_runtime'` and
++`ImportError: cannot import name 'audit_runtime'`. That proves only that the module was missing, so the single
++behaviours were shown to fail by mutation on a copy (since removed): 33 mutants, of which 32 now fail at least one test.
++Three survived at first:
++
++- no `lock_timeout`, and no strong reference to the task: a test was added for each, and both now fail.
++- `SET` instead of `SET LOCAL`: asyncpg resets the connection on release, so nothing can differ. My test for it could
++  never fail and was replaced by one that reads the limits inside the transaction.
++
++The write limit was added after its test. The first form of that test passed without the limit; it was corrected, and
++then failed without the limit and passes with it.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `tests/solace_security` | 3918 passed |
++| `tests/integration` | 297 passed |
++| `tests/realinfra/phi-codec-audit-llm` (real PostgreSQL) | 49 passed |
++| `tests/test_syntax_and_imports.py tests/bootstrap` | 438 passed, 23 skipped (`SOLACE_REQUIRE_REALINFRA` not set) |
++| the 5 test files that mention the env contract | 311 passed, 4 skipped, 1 failed |
++
++The failure is `tests/build/test_mvp_008_git_visibility.py` `[.venv/x]`: git refuses a path below `.venv`, which is a
++symbolic link in this worktree. It does not touch this change.
++
++ruff: clean on the three new files; `audit.py` has the same 4 findings as before.
++
++## Differences from the brief
++
++- The brief's tests keep their assertions. Setup only: the pool double takes keyword arguments, the async fixtures use
++  the session loop, and the real-infra tests run in a private database, because they tamper with the chain.
++- "A strict runtime without the key refuses to start": proven here is that `configure_service_audit` raises for a
++  missing, blank or short key in every environment. The refusal of the service itself is WS-04.10.
++
++## Proposed rulings
++
++1. A failed write never fails the request; it shows as CRITICAL (strict) and on the counter - a login or a page must
++   not depend on it - cost if wrong: a missing row, with an alert.
++2. An unknown `actor_type` is stored as `system` with `reason_code` `actor_type_unknown`, and a missing required value as
++   `unknown` - a marked row is better than none - cost if wrong: a wrong actor kind on a row that says so.
++3. `subject_not_a_uuid` is appended to the caller's `reason_code`, not put in its place - the caller's reason is evidence -
++   cost if wrong: a query on `reason_code` must use LIKE.
++4. `AUDIT_ENABLED=false` does not switch this trail off - it must not be possible to lose it by a flag - cost if wrong:
++   one condition.
++5. Blanks at the ends of a key do not count towards the 32 bytes, but stay part of the key - cost if wrong: none expected.
++6. At most 2 waiting writes per process - cost if wrong: under a held lock some more rows miss the deadline; one constant.
++
++## Hand-offs
++
++- WS-04.10: call `configure_service_audit(name, pool, strict=spec_is_strict(spec))`; it refuses `pool=None`. Its part of
++  `handoffs.md:48` (the key as a required strict secret, the wiring) is open. No closer is needed.
++- WS-03.7: `AUDIT_HMAC_RETIRED_KEYS_JSON` is a JSON array of strings; blank means none. For a rotation, give every
++  service the new key and the retired list in the same rollout: a verifier that has not got the new key yet
++  reports `unknown_key`.
++- WS-09.12: set `AUDIT_CHAIN_VERIFY_OK` and `AUDIT_CHAIN_TIP_SEQ` (module level). `verify_chain()` does not set them and
++  raises on a database error. `tip_seq` and `tip_hash` are the last row in range, also when the chain is broken.
++- WS-13.15, 15.15, 16.14: `await bounded(audit(...))`.
++- Every caller: not while holding a pooled connection.
++
++## Known limits and not verified
++
++- Rows deleted from the end do not show in the table alone (WS-09.12 remembers the tip).
++- Whoever holds a retired key can still sign rows with it: the verifier accepts it at any place in the chain.
++- After a hard kill or a lost network at the deadline, a row can be counted as lost and still have landed.
++- No service calls this yet; no run of the whole stack, no load test, no pgbouncer.
++
++## Fix round 1
++
++All eight findings are closed. The head tree is in `snapshots.log` under `WS-09.11:fix1-head`.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1, DB-1 | A write that does not end well sends no ROLLBACK. It terminates its connection at once, whatever the step and the error, and its slot is free again. |
++| DB-2 | `idle_in_transaction_session_timeout` is 1 s (was 5 s), below the `lock_timeout` and the deadline of the writers behind. |
++| SPEC-1 | Literal hashes, computed by a script outside the module: HMAC input, key id, details, and two literal rows in PostgreSQL that must verify. |
++| SPEC-2 | `verify_chain(start_seq, end_seq)` on a trail with one bad row. |
++| SPEC-3 | Keys of exactly 32 and 31 bytes, one-byte and two-byte characters, active and retired. |
++| SPEC-4 | `ALLOWED_DETAIL_KEYS` equals the literal set. |
++| SPEC-5 | The acquire limits are asserted: 2 s for a write, 10 s for a check of the chain. |
++
++Cause of CRITICAL-1 and DB-1: asyncpg waits for the answer to the cancel request before it sends ROLLBACK, without a
++limit. The same wait followed a `command_timeout` in a direct `AuditWriter.write`, so the fix covers every error and not
++only a cancellation. If the connection is gone already, the original error is kept.
++
++RED on the code before the fix (real PostgreSQL, a TCP proxy that silences connections): 10 failed, 44 passed. The failed
++ones were the lock wait, 5 of the 7 statements, the pool timeout, the frozen writer (strict and not) and the limits. The
++lost connection at BEGIN and at COMMIT passed before too; they stay as a guard. The test for the kept error failed on the
++first form of the fix, with `InterfaceError` in place of the real one.
++
++The code already met the SPEC findings, so their tests were shown to fail by mutation on a copy (since removed): 16
++mutants, all fail. "No terminate" and "terminate only on a cancellation" passed the proxy tests at first, because the
++pool's own reset ends after 2 s; a test with a pool double was added, and both now fail.
++
++GREEN and regression: `tests/solace_security` 3944 passed; `tests/integration` 297 passed;
++`tests/realinfra/phi-codec-audit-llm` 63 passed; the concurrency file alone once more, 55 passed.
++
++ruff: clean on the three files.
++
++Proposed rulings:
++
++7. The server limit for an idle transaction is 1 s, not the 5 s of the readiness notes - at 5 s a frozen writer costs the
++   rows of every service behind it - cost if wrong: a process whose event loop stalls for more than 1 s inside a write
++   loses that try (strict tries again); one constant.
++8. A failed write costs its connection, also after an error the server did answer - one rule without an unbounded wait -
++   cost if wrong: one new connection per failed write.
++
++Known limit: a pooled connection that went silent while idle still costs the audit that picks it one row (4.5 s, counted
++and logged). It is then closed, so each such connection costs at most one.
+diff --git a/src/solace_security/audit.py b/src/solace_security/audit.py
+index 9cd65b9..2f2e9e4 100644
+--- a/src/solace_security/audit.py
++++ b/src/solace_security/audit.py
+@@ -89,8 +89,14 @@ class AuditSettings(BaseSettings):
+     async_logging: bool = Field(default=False)
+     hmac_key: str = Field(
+         default="",
++        repr=False,
+         description="HMAC key for audit chain integrity. Set via AUDIT_HMAC_KEY env var.",
+     )
++    hmac_retired_keys_json: str = Field(
++        default="[]",
++        repr=False,
++        description="JSON array of earlier HMAC keys, which only verify. Set via AUDIT_HMAC_RETIRED_KEYS_JSON.",
++    )
+     model_config = SettingsConfigDict(env_prefix="AUDIT_", env_file=".env", extra="ignore")
+ 
+     def validate_hmac_key_for_environment(self) -> None:
+diff --git a/src/solace_security/audit_runtime.py b/src/solace_security/audit_runtime.py
+new file mode 100644
+index 0000000..bc64102
+--- /dev/null
++++ b/src/solace_security/audit_runtime.py
+@@ -0,0 +1,667 @@
++"""The audit trail every service writes (IF-14, D-10): one HMAC chain in ``audit_events`` (slot 011).
++
++    await configure_service_audit("user-service", runtime.pg_pool, strict=spec_is_strict(spec))
++    await audit(AuditEventType.PHI_READ, actor_id=..., actor_type="user", action="GET /x/{id}",
++                outcome=AuditOutcome.SUCCESS, resource_type="therapy_notes")
++
++All services share one chain: each write takes one advisory lock, reads the tip and adds a row whose HMAC covers every
++column and the hash of the row before. ``verify_chain`` recomputes it. Rows hold ids and codes only, never free text.
++
++``audit()`` never raises: a login or a crisis page must not depend on it. A lost row shows as the log line
++``audit_write_failed`` and on ``solace_audit_write_failures_total``.
++
++This module is not exported by ``solace_security/__init__.py``: ``python -m`` would load it twice.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import hashlib
++import hmac
++import json
++import re
++from collections.abc import Awaitable, Iterable, Mapping, Sequence
++from dataclasses import dataclass
++from datetime import UTC, datetime
++from enum import Enum
++from typing import TYPE_CHECKING, Any, Literal
++from uuid import UUID, uuid4
++
++import structlog
++from prometheus_client import REGISTRY, Gauge
++
++from .audit import AuditEventType, AuditOutcome, AuditSettings
++from .production_guards import is_strict_environment
++
++if TYPE_CHECKING:
++    import asyncpg
++
++logger = structlog.get_logger(__name__)
++
++MIN_KEY_BYTES = 32
++REDACTED = "[REDACTED]"
++ALLOWED_DETAIL_KEYS = frozenset({
++    "route", "method", "status_code", "reason_code", "count", "stores", "service", "channel", "template_id", "level",
++    "categories", "attempt", "mfa", "amr", "erasure_request_id", "alert_id", "kid", "role", "on_call", "backup",
++    "consent_type", "consent_version", "granted", "via_service", "sid",
++})
++
++_MAX_DETAIL_CHARS = 128
++_DETAIL_TEXT = re.compile(rf"[A-Za-z0-9_.:/{{}}=,\-]{{0,{_MAX_DETAIL_CHARS}}}")
++_MAX_INT = 2**63 - 1
++_MIN_INT = -(2**63)
++_UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")  # PostgreSQL text holds neither NUL nor a lone surrogate
++_ACTOR_TYPES = frozenset({"user", "service", "system"})
++
++# audit() ends within 5 s, retries included. The server-side limits keep one stuck writer from stopping all services:
++# every writer waits for the same lock, and the server frees it when its holder goes silent. That limit is the shortest,
++# so that the writers behind it still get their turn before their own lock_timeout and deadline.
++_DEADLINE_S = 4.5
++_STRICT_BACKOFF_S = (0.05, 0.1, 0.2)
++_ACQUIRE_TIMEOUT_S = 2.0
++_MAX_WRITES_PER_PROCESS = 2  # a write that waits for the lock holds a connection the service needs
++_VERIFY_ACQUIRE_TIMEOUT_S = 10.0
++_SET_LIMITS = (
++    "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';"
++    " SET LOCAL idle_in_transaction_session_timeout = '1s'"
++)
++_LOCK_CHAIN = "SELECT pg_advisory_xact_lock(hashtext('solace_audit_chain'))"
++_NEXT_SEQ = "SELECT nextval('audit_events_chain_seq_seq')"
++_TIP = "SELECT chain_seq, event_hash::text AS event_hash FROM audit_events ORDER BY chain_seq DESC LIMIT 1"
++_TIP_UP_TO = (
++    "SELECT chain_seq, event_hash::text AS event_hash FROM audit_events WHERE chain_seq <= $1"
++    " ORDER BY chain_seq DESC LIMIT 1"
++)
++_PREDECESSOR = "SELECT event_hash::text FROM audit_events WHERE chain_seq < $1 ORDER BY chain_seq DESC LIMIT 1"
++# No ON CONFLICT: PostgreSQL refuses it on a table with an UPDATE rule.
++_INSERT = (
++    "INSERT INTO audit_events (chain_seq, event_id, occurred_at, writer_service, event_type, actor_id, actor_type,"
++    " action, outcome, resource_type, resource_id, subject_user_id, request_id, correlation_id, details_sha256,"
++    " hmac_key_id, details, previous_hash, event_hash) VALUES ($1, $2::text::uuid, $3::text::timestamptz, $4, $5, $6,"
++    " $7, $8, $9, $10, $11, $12::text::uuid, $13, $14, $15, $16, $17::text::jsonb, $18, $19)"
++)
++# The fields under the HMAC, in the order of _INSERT; previous_hash is added by compute_event_hash.
++_HASHED_FIELDS = (
++    "chain_seq", "event_id", "occurred_at", "writer_service", "event_type", "actor_id", "actor_type", "action",
++    "outcome", "resource_type", "resource_id", "subject_user_id", "request_id", "correlation_id", "details_sha256",
++    "hmac_key_id",
++)
++# The time is read as text, in the form datetime.isoformat(timespec="microseconds") gives: asyncpg cannot decode every
++# value a tampered row can hold.
++_ROWS = (
++    "SELECT chain_seq, event_id::text AS event_id,"
++    " CASE WHEN occurred_at >= '0001-01-01 00:00:00+00' THEN"
++    " to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"') END AS occurred_at,"
++    " writer_service, event_type, actor_id, actor_type, action, outcome, resource_type, resource_id,"
++    " subject_user_id::text AS subject_user_id, request_id, correlation_id, details::text AS details,"
++    " details_sha256::text AS details_sha256, hmac_key_id, previous_hash::text AS previous_hash,"
++    " event_hash::text AS event_hash"
++    " FROM audit_events WHERE chain_seq >= $1 AND chain_seq <= $2 ORDER BY chain_seq LIMIT $3"
++)
++
++ActorType = Literal["user", "service", "system"]
++VerifyReason = Literal["ok", "details_mismatch", "unknown_key", "hash_mismatch", "link_mismatch", "not_configured"]
++
++
++class AuditConfigError(RuntimeError):
++    """The audit trail cannot be configured. The text names a variable, never a value."""
++
++
++class AuditChainError(RuntimeError):
++    """A row cannot be added without breaking the chain."""
++
++
++def _gauge(name: str, documentation: str) -> Gauge:
++    """A gauge that starts as NaN ("unknown"), or the one an earlier import of this module made.
++
++    A new gauge exports 0, which here means "chain broken", and most services never verify the chain.
++    """
++    try:
++        gauge = Gauge(name, documentation)
++    except ValueError:
++        existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name)
++        if isinstance(existing, Gauge):
++            return existing
++        raise
++    gauge.set(float("nan"))
++    return gauge
++
++
++AUDIT_CHAIN_VERIFY_OK = _gauge(
++    "solace_audit_chain_verify_ok", "1 when the audit chain verified at the last check, 0 when not, NaN when unknown.")
++AUDIT_CHAIN_TIP_SEQ = _gauge(
++    "solace_audit_chain_tip_seq", "Sequence number of the last audit row at the last check, NaN when unknown.")
++
++
++# --- keys ----------------------------------------------------------------------------------------------------------
++
++
++def _key_bytes(key: str) -> bytes | None:
++    """The key as bytes, or None when it is too short, blank-padded to length, or not encodable."""
++    try:
++        long_enough = len(key.strip().encode()) >= MIN_KEY_BYTES
++        return key.encode() if long_enough else None
++    except UnicodeEncodeError:
++        return None
++
++
++class AuditKeyring:
++    """The active HMAC key and the retired ones, which only verify. Not a dataclass: its repr must show no key."""
++
++    __slots__ = ("_keys", "active_key_id")
++
++    def __init__(self, active_key_id: str, keys: Mapping[str, bytes]) -> None:
++        self.active_key_id = active_key_id
++        self._keys = dict(keys)
++
++    @classmethod
++    def from_keys(cls, active: str, retired: Sequence[str] = ()) -> AuditKeyring:
++        """Build the keyring.
++
++        Raises:
++            AuditConfigError: when a key has fewer than 32 UTF-8 bytes, not counting blanks at its ends.
++        """
++        active_key = _key_bytes(active)
++        if active_key is None:
++            raise AuditConfigError(f"AUDIT_HMAC_KEY must have at least {MIN_KEY_BYTES} bytes")
++        keys: dict[str, bytes] = {}
++        for old in retired:
++            old_key = _key_bytes(old)
++            if old_key is None:
++                raise AuditConfigError(
++                    f"every key in AUDIT_HMAC_RETIRED_KEYS_JSON must have at least {MIN_KEY_BYTES} bytes")
++            keys[cls.key_id_for(old)] = old_key
++        active_key_id = cls.key_id_for(active)
++        keys[active_key_id] = active_key
++        return cls(active_key_id, keys)
++
++    @staticmethod
++    def key_id_for(key: str) -> str:
++        """The public id of a key, stored in every row it signs."""
++        return hashlib.sha256(b"solace-audit-key-id:" + key.encode()).hexdigest()[:12]
++
++    @property
++    def active_key(self) -> bytes:
++        return self._keys[self.active_key_id]
++
++    def key_for(self, key_id: str) -> bytes | None:
++        return self._keys.get(key_id)
++
++    def __repr__(self) -> str:
++        return f"AuditKeyring(active_key_id={self.active_key_id!r}, key_ids={sorted(self._keys)!r})"
++
++
++def _parse_retired_keys(raw: str) -> list[str]:
++    """The keys of ``AUDIT_HMAC_RETIRED_KEYS_JSON``: a JSON array of strings; blank means none."""
++    if not raw.strip():
++        return []
++    keys: Any = None
++    with contextlib.suppress(ValueError, RecursionError):
++        keys = json.loads(raw)
++    # Raised outside the except block: a JSON error keeps the whole document.
++    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
++        raise AuditConfigError("AUDIT_HMAC_RETIRED_KEYS_JSON must be a JSON array of strings")
++    return keys
++
++
++def _keyring_from_environment() -> AuditKeyring:
++    settings: AuditSettings | None = None
++    with contextlib.suppress(Exception):
++        settings = AuditSettings()
++    # Raised outside the except block: a settings error quotes its input, which holds the key.
++    if settings is None:
++        raise AuditConfigError("the AUDIT_* settings are not valid")
++    return AuditKeyring.from_keys(settings.hmac_key, _parse_retired_keys(settings.hmac_retired_keys_json))
++
++
++# --- one record ----------------------------------------------------------------------------------------------------
++
++
++def _text(value: Any, limit: int) -> str:
++    """``value`` as text that fits a column of ``limit`` characters."""
++    if isinstance(value, Enum):
++        value = value.value
++    text = str.__str__(value) if isinstance(value, str) else str(value)
++    return _UNSTORABLE.sub("\ufffd", text[:limit])
++
++
++def _required(value: Any, limit: int) -> str:
++    return "unknown" if value is None else _text(value, limit)
++
++
++def _optional(value: Any, limit: int) -> str | None:
++    return None if value is None else _text(value, limit)
++
++
++def _uuid_or_none(value: Any) -> str | None:
++    """The canonical form of a UUID, or None. Strict: ``UUID()`` alone also takes texts such as ``1_1...``."""
++    text = str(value).lower()
++    try:
++        parsed = UUID(text)
++    except ValueError:
++        return None
++    return str(parsed) if text in (str(parsed), parsed.hex) else None
++
++
++def sanitize_details(details: Mapping[str, Any] | None) -> dict[str, str | int | bool]:
++    """Keep the allowed keys with a code, a number or a flag.
++
++    A text that is not a code (or is too long) and a number beyond 64 bits become ``"[REDACTED]"``. Other keys and
++    other types are dropped, with a warning that names the keys only.
++    """
++    kept: dict[str, str | int | bool] = {}
++    if not isinstance(details, Mapping):
++        return kept
++    dropped: list[str] = []
++    for key, value in details.items():
++        if key not in ALLOWED_DETAIL_KEYS or not isinstance(value, str | int):
++            dropped.append(key if isinstance(key, str) and _DETAIL_TEXT.fullmatch(key) else REDACTED)
++        elif isinstance(value, bool):
++            kept[key] = value
++        elif isinstance(value, int):
++            kept[key] = int(value) if _MIN_INT <= value <= _MAX_INT else REDACTED
++        else:
++            kept[key] = str.__str__(value) if _DETAIL_TEXT.fullmatch(value) else REDACTED
++    if dropped:
++        logger.warning("audit_details_key_dropped", keys=dropped[:10], count=len(dropped))
++    return kept
++
++
++def _add_reason(details: dict[str, str | int | bool], reason: str) -> None:
++    """Add ``reason`` to the caller's ``reason_code``, which it does not replace."""
++    given = details.get("reason_code")
++    if given is not None:
++        reason = f"{str(given)[:_MAX_DETAIL_CHARS - len(reason) - 1]},{reason}"
++    details["reason_code"] = reason
++
++
++def _canonical(value: Any) -> str:
++    return json.dumps(value, sort_keys=True, separators=(",", ":"))
++
++
++def compute_event_hash(fields: Mapping[str, Any], previous_hash: str | None, key: bytes) -> str:
++    """HMAC-SHA256 over the canonical JSON of ``fields`` and the hash of the row before."""
++    message = _canonical({**fields, "previous_hash": previous_hash})
++    return hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
++
++
++class AuditWriter:
++    """Adds rows to the chain in the name of one service."""
++
++    def __init__(self, service_name: str, pool: asyncpg.Pool, keyring: AuditKeyring) -> None:
++        self.service_name = _text(service_name, 64)
++        self._pool = pool
++        self._keyring = keyring
++        self._slots = asyncio.Semaphore(_MAX_WRITES_PER_PROCESS)
++
++    async def write(
++        self,
++        event_type: AuditEventType,
++        *,
++        actor_id: str,
++        actor_type: ActorType,
++        action: str,
++        outcome: AuditOutcome,
++        resource_type: str,
++        resource_id: str | None = None,
++        subject_user_id: str | None = None,
++        details: Mapping[str, str | int | bool] | None = None,
++        request_id: str | None = None,
++        correlation_id: str | None = None,
++    ) -> int:
++        """Write one row and return its ``chain_seq``. Raises when it could not be written.
++
++        Services call ``audit()``, which bounds the time, retries, and survives a cancelled caller.
++        """
++        return await self._append(self._prepare(
++            event_type, actor_id=actor_id, actor_type=actor_type, action=action, outcome=outcome,
++            resource_type=resource_type, resource_id=resource_id, subject_user_id=subject_user_id, details=details,
++            request_id=request_id, correlation_id=correlation_id,
++        ))
++
++    def _prepare(
++        self,
++        event_type: AuditEventType,
++        *,
++        actor_id: Any,
++        actor_type: Any,
++        action: Any,
++        outcome: Any,
++        resource_type: Any,
++        resource_id: Any = None,
++        subject_user_id: Any = None,
++        details: Mapping[str, Any] | None = None,
++        request_id: Any = None,
++        correlation_id: Any = None,
++    ) -> dict[str, Any]:
++        """The row without its place in the chain.
++
++        Every value fits its column: ids come from callers, and none of them may keep a row out of the trail. The event
++        id is fixed here, so a retry after a lost answer to COMMIT cannot write the event twice.
++        """
++        clean = sanitize_details(details)
++        subject = None
++        if subject_user_id is not None:
++            subject = _uuid_or_none(subject_user_id)
++            if subject is None:
++                _add_reason(clean, "subject_not_a_uuid")
++        actor_kind = _required(actor_type, 16)
++        if actor_kind not in _ACTOR_TYPES:
++            actor_kind = "system"
++            _add_reason(clean, "actor_type_unknown")
++        canonical_details = _canonical(clean)
++        return {
++            "event_id": str(uuid4()),
++            "occurred_at": datetime.now(UTC).isoformat(timespec="microseconds"),
++            "writer_service": self.service_name,
++            "event_type": _required(event_type, 64),
++            "actor_id": _required(actor_id, 128),
++            "actor_type": actor_kind,
++            "action": _required(action, 128),
++            "outcome": _required(outcome, 16),
++            "resource_type": _required(resource_type, 64),
++            "resource_id": _optional(resource_id, 128),
++            "subject_user_id": subject,
++            "request_id": _optional(request_id, 128),
++            "correlation_id": _optional(correlation_id, 128),
++            "details_sha256": hashlib.sha256(canonical_details.encode()).hexdigest(),
++            "details": canonical_details,
++        }
++
++    async def _append(self, record: Mapping[str, Any]) -> int:
++        """Add the row at the tip of the chain, in one transaction under the chain lock.
++
++        A write that does not end well gives its connection up: no ROLLBACK, whose answer may never come. asyncpg waits
++        for that without a limit, and the write would keep its slot; two of them would end the trail of this process.
++        The server rolls back when the connection closes, or after its own limits.
++        """
++        async with self._slots, self._pool.acquire(timeout=_ACQUIRE_TIMEOUT_S) as conn:
++            try:
++                # Named: with a snapshot older than the lock, two writers would read the same tip.
++                transaction = conn.transaction(isolation="read_committed")
++                await transaction.start()
++                sequence = await self._insert(conn, record)
++                await transaction.commit()
++            except BaseException:  # a cancellation above all
++                with contextlib.suppress(Exception):  # it raises when the connection is gone already
++                    conn.terminate()
++                raise
++        return sequence
++
++    async def _insert(self, conn: Any, record: Mapping[str, Any]) -> int:
++        await conn.execute(_SET_LIMITS)
++        await conn.execute(_LOCK_CHAIN)
++        sequence = int(await conn.fetchval(_NEXT_SEQ))
++        tip = await conn.fetchrow(_TIP)
++        if tip is not None and sequence <= tip["chain_seq"]:
++            raise AuditChainError("audit_events_chain_seq_seq is behind the last row of audit_events")
++        previous_hash = tip["event_hash"] if tip is not None else None
++        row = {**record, "chain_seq": sequence, "hmac_key_id": self._keyring.active_key_id}
++        fields = {name: row[name] for name in _HASHED_FIELDS}
++        event_hash = compute_event_hash(fields, previous_hash, self._keyring.active_key)
++        await conn.execute(_INSERT, *fields.values(), row["details"], previous_hash, event_hash)
++        return sequence
++
++
++# --- verification --------------------------------------------------------------------------------------------------
++
++
++@dataclass(frozen=True)
++class ChainVerification:
++    """The result of a check. ``tip_*`` is the last row in range when the check began, also when the chain is broken.
++
++    ``checked`` counts the rows looked at, the bad one included: the check stops there.
++    """
++
++    ok: bool
++    checked: int
++    first_bad_seq: int | None
++    reason: VerifyReason
++    tip_seq: int | None
++    tip_hash: str | None
++
++
++def _row_fault(row: Mapping[str, Any], previous_hash: str | None, keyring: AuditKeyring) -> VerifyReason | None:
++    """Why the row is not the one that was written after ``previous_hash``, or None. Never raises on stored content."""
++    try:
++        details = _canonical(json.loads(row["details"]))
++    except (ValueError, RecursionError):
++        return "details_mismatch"
++    if hashlib.sha256(details.encode()).hexdigest() != row["details_sha256"]:
++        return "details_mismatch"
++    key = keyring.key_for(row["hmac_key_id"])
++    if key is None:
++        return "unknown_key"
++    expected = compute_event_hash({name: row[name] for name in _HASHED_FIELDS}, row["previous_hash"], key)
++    if not hmac.compare_digest(expected.encode(), row["event_hash"].encode()):
++        return "hash_mismatch"
++    return None if row["previous_hash"] == previous_hash else "link_mismatch"
++
++
++async def verify_chain_on(
++    pool: asyncpg.Pool,
++    keyring: AuditKeyring,
++    *,
++    start_seq: int | None = None,
++    end_seq: int | None = None,
++    batch_size: int = 1000,
++) -> ChainVerification:
++    """Recompute the chain from ``start_seq`` to ``end_seq``, both included; the whole trail by default.
++
++    Rows added after the start are left for the next check. A gap in the numbers is no fault, since a failed write
++    leaves one. Rows deleted from the end do not show: compare the tip with an earlier one for that. Raises when the
++    database cannot be read.
++    """
++    if batch_size < 1:
++        raise ValueError("batch_size must be at least 1")
++    async with pool.acquire(timeout=_VERIFY_ACQUIRE_TIMEOUT_S) as conn:
++        tip = await conn.fetchrow(_TIP_UP_TO, _MAX_INT if end_seq is None else end_seq)
++        previous_hash = None if start_seq is None else await conn.fetchval(_PREDECESSOR, start_seq)
++    if tip is None:
++        return ChainVerification(True, 0, None, "ok", None, None)
++    tip_seq, tip_hash = tip["chain_seq"], tip["event_hash"]
++    next_seq = _MIN_INT if start_seq is None else start_seq
++    checked = 0
++    while next_seq <= tip_seq:
++        async with pool.acquire(timeout=_VERIFY_ACQUIRE_TIMEOUT_S) as conn:
++            rows = await conn.fetch(_ROWS, next_seq, tip_seq, batch_size)
++        if not rows:
++            break
++        for row in rows:
++            checked += 1
++            fault = _row_fault(row, previous_hash, keyring)
++            if fault is not None:
++                return ChainVerification(False, checked, row["chain_seq"], fault, tip_seq, tip_hash)
++            previous_hash = row["event_hash"]
++        next_seq = rows[-1]["chain_seq"] + 1
++    return ChainVerification(True, checked, None, "ok", tip_seq, tip_hash)
++
++
++# --- the service-wide runtime --------------------------------------------------------------------------------------
++
++
++@dataclass(frozen=True)
++class _AuditRuntime:
++    pool: Any
++    keyring: AuditKeyring
++    writer: AuditWriter
++    strict: bool
++
++
++_runtime: _AuditRuntime | None = None
++_unconfigured_logged = False
++_running: set[asyncio.Future[Any]] = set()  # the event loop keeps only weak references
++
++
++def _finished(work: asyncio.Future[Any]) -> None:
++    _running.discard(work)
++    if not work.cancelled():
++        work.exception()  # retrieved, or asyncio logs its text
++
++
++def _spawn(awaitable: Awaitable[Any]) -> asyncio.Future[Any]:
++    """Run ``awaitable`` as its own task, which a cancelled caller does not take down."""
++    work = asyncio.ensure_future(awaitable)
++    _running.add(work)
++    work.add_done_callback(_finished)
++    return work
++
++
++def _failure_counter(service: str) -> Any:
++    # Imported here: solace_infrastructure imports solace_security.
++    from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
++
++    return AUDIT_WRITE_FAILURES.labels(service=service)
++
++
++def _report_lost(runtime: _AuditRuntime, event_type: str, error_type: str, attempts: int) -> None:
++    """Count and log a lost row. No ids and no error text: a database error can quote the row."""
++    service = runtime.writer.service_name
++    with contextlib.suppress(Exception):
++        _failure_counter(service).inc()
++    with contextlib.suppress(Exception):
++        log = logger.critical if runtime.strict else logger.warning
++        log("audit_write_failed", service=service, event_type=event_type, error_type=error_type, attempts=attempts)
++
++
++def _report_unconfigured() -> None:
++    global _unconfigured_logged
++    with contextlib.suppress(Exception):
++        _failure_counter("unconfigured").inc()
++    if _unconfigured_logged:
++        return
++    _unconfigured_logged = True
++    with contextlib.suppress(Exception):
++        log = logger.critical if is_strict_environment() else logger.warning
++        log("audit_unconfigured", detail="no audit row is written until configure_service_audit() has run")
++
++
++def _already_written(error: BaseException) -> bool:
++    """Whether an earlier attempt did commit: its event id is in the table."""
++    return (
++        getattr(error, "sqlstate", None) == "23505"
++        and getattr(error, "constraint_name", None) == "audit_events_event_id_key"
++    )
++
++
++async def _deliver(runtime: _AuditRuntime, record: Mapping[str, Any]) -> None:
++    """Write the record, with retries in strict, before the deadline; report it when that fails."""
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + _DEADLINE_S
++    pauses: Iterable[float] = (0.0, *_STRICT_BACKOFF_S) if runtime.strict else (0.0,)
++    error_type, attempts = "TimeoutError", 0
++    try:
++        for pause in pauses:
++            if pause:
++                await asyncio.sleep(pause)
++            remaining = deadline - loop.time()
++            if remaining <= 0:
++                break
++            attempts += 1
++            # Its own task: the caller does not wait for a cancelled attempt to give its connection back.
++            attempt = _spawn(runtime.writer._append(record))
++            await asyncio.wait({attempt}, timeout=remaining)
++            if not attempt.done():
++                attempt.cancel()
++                error_type = "TimeoutError"
++                break
++            error = attempt.exception()
++            if error is None or (attempts > 1 and _already_written(error)):
++                return
++            error_type = type(error).__name__
++    except asyncio.CancelledError:  # the event loop is closing
++        _report_lost(runtime, record["event_type"], "CancelledError", attempts)
++        raise
++    _report_lost(runtime, record["event_type"], error_type, attempts)
++
++
++async def configure_service_audit(service_name: str, pool: asyncpg.Pool, *, strict: bool | None = None) -> None:
++    """Let ``audit()`` write as ``service_name`` through ``pool``. Runs no query.
++
++    Reads ``AUDIT_HMAC_KEY`` and ``AUDIT_HMAC_RETIRED_KEYS_JSON``. The writes are strict when ``strict`` is true or the
++    bare ``ENVIRONMENT`` is staging or production. ``AUDIT_ENABLED`` does not switch this trail off.
++
++    Raises:
++        AuditConfigError: in every environment, when the key is missing or shorter than 32 bytes, the retired keys are
++            not valid, or there is no service name or pool. The text holds no value.
++    """
++    global _runtime
++    if not service_name.strip():
++        raise AuditConfigError("the audit trail needs a service name")
++    if pool is None:
++        raise AuditConfigError("the audit trail needs a PostgreSQL pool")
++    keyring = _keyring_from_environment()
++    writer = AuditWriter(service_name, pool, keyring)
++    _runtime = _AuditRuntime(pool, keyring, writer, strict=bool(strict) or is_strict_environment())
++    # At 0 from the start: increase() misses the first failure of a series that is born at 1.
++    _failure_counter(writer.service_name)
++
++
++async def audit(
++    event_type: AuditEventType,
++    *,
++    actor_id: str,
++    actor_type: ActorType,
++    action: str,
++    outcome: AuditOutcome,
++    resource_type: str,
++    resource_id: str | None = None,
++    subject_user_id: str | None = None,
++    details: Mapping[str, str | int | bool] | None = None,
++) -> None:
++    """Write one audit row; the request and correlation ids come from the log context.
++
++    Never raises, except ``CancelledError`` when the caller is cancelled; the write then goes on without it. Returns
++    within 5 seconds: strict makes 4 attempts, other environments 1. Pass ids, codes and the route template, never free
++    text. A caller that cannot wait uses ``await bounded(audit(...))``.
++
++    Do not call this while holding a pooled connection. The write needs one of its own, so as many requests as the pool
++    has connections would wait for each other.
++    """
++    runtime = _runtime
++    if runtime is None:
++        _report_unconfigured()
++        return
++    try:
++        context = structlog.contextvars.get_contextvars()
++        record = runtime.writer._prepare(
++            event_type, actor_id=actor_id, actor_type=actor_type, action=action, outcome=outcome,
++            resource_type=resource_type, resource_id=resource_id, subject_user_id=subject_user_id, details=details,
++            request_id=context.get("request_id"), correlation_id=context.get("correlation_id"),
++        )
++    except Exception as exc:
++        code = event_type.value if isinstance(event_type, AuditEventType) else "unknown"
++        _report_lost(runtime, code, type(exc).__name__, 0)
++        return
++    await asyncio.wait({_spawn(_deliver(runtime, record))})
++
++
++def _log_failed_work(work: asyncio.Future[Any]) -> None:
++    if not work.cancelled() and (error := work.exception()) is not None:
++        logger.warning("bounded_task_failed", error_type=type(error).__name__)
++
++
++async def bounded(awaitable: Awaitable[Any], *, seconds: float = 1.0) -> None:
++    """Wait at most ``seconds`` for ``awaitable``, which runs on as its own task and is never cancelled.
++
++    ``await bounded(audit(...))`` keeps an audit from delaying a crisis page or reply. An error in the work is logged by
++    type, not raised.
++    """
++    work = _spawn(awaitable)
++    work.add_done_callback(_log_failed_work)
++    await asyncio.wait({work}, timeout=seconds)
++
++
++async def verify_chain(start_seq: int | None = None, end_seq: int | None = None) -> ChainVerification:
++    """``verify_chain_on`` with the configured pool and keys; ``not_configured`` before configuration."""
++    runtime = _runtime
++    if runtime is None:
++        return ChainVerification(False, 0, None, "not_configured", None, None)
++    return await verify_chain_on(runtime.pool, runtime.keyring, start_seq=start_seq, end_seq=end_seq)
++
++
++def reset_audit_runtime() -> None:
++    """Forget the configuration (tests, and the verify command). Writes already under way finish."""
++    global _runtime, _unconfigured_logged
++    _runtime = None
++    _unconfigured_logged = False
+diff --git a/tests/realinfra/phi-codec-audit-llm/test_mvp_346_audit_chain_concurrency.py b/tests/realinfra/phi-codec-audit-llm/test_mvp_346_audit_chain_concurrency.py
+new file mode 100644
+index 0000000..5e0a9bb
+--- /dev/null
++++ b/tests/realinfra/phi-codec-audit-llm/test_mvp_346_audit_chain_concurrency.py
+@@ -0,0 +1,637 @@
++"""MVP-091/345/346/351: one unforked chain under three writers; tamper and key-rotation verification.
++
++The tests tamper with the trail, so they use a private database: the chain in the session's shared one stays intact.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import time
++import uuid
++from urllib.parse import urlsplit
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from prometheus_client import REGISTRY
++
++from solace_security import audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import AuditKeyring, AuditWriter, verify_chain_on
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.asyncio(loop_scope="session")]
++KEY_A = "audit-key-A-" + "a" * 32
++KEY_B = "audit-key-B-" + "b" * 32
++SUBJECT = "11111111-2222-4333-8444-555555555555"
++_RULES = ("CREATE RULE audit_events_no_update AS ON UPDATE TO audit_events DO INSTEAD NOTHING;"
++          " CREATE RULE audit_events_no_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING")
++_CHAIN_LOCKS = ("FROM pg_locks WHERE locktype = 'advisory'"
++                " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
++_BLOCKED = f"{_CHAIN_LOCKS} AND NOT granted"
++_LOCK = "SELECT pg_advisory_xact_lock(hashtext('solace_audit_chain'))"
++
++
++@pytest_asyncio.fixture(scope="module", loop_scope="session")
++async def db(pg_migrated):
++    return await pg_migrated.create_database(f"audit346_{uuid.uuid4().hex[:8]}")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def su(db):
++    conn = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        await conn.execute("ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_truncate;"
++                           " TRUNCATE audit_events RESTART IDENTITY;"
++                           " ALTER TABLE audit_events ENABLE TRIGGER audit_events_no_truncate")
++        yield conn
++    finally:
++        await conn.close()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def configured(db, su, monkeypatch):
++    """audit() of 'user-service' on the private database, with the strict policy."""
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY_A)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("user-service", db.app_pool, strict=True)
++    yield
++    ar.reset_audit_runtime()
++
++
++async def _tamper(su, statement, *args):
++    await su.execute("DROP RULE audit_events_no_update ON audit_events; DROP RULE audit_events_no_delete ON audit_events")
++    try:
++        await su.execute(statement, *args)
++    finally:
++        await su.execute(_RULES)
++
++
++async def _write(writer, n, actor):
++    for i in range(n):
++        await writer.write(AuditEventType.PHI_READ, actor_id=f"{actor}-{i}", actor_type="user",
++                           action="GET /api/v1/memory/context", outcome=AuditOutcome.SUCCESS,
++                           resource_type="memory_context",
++                           details={"route": "/api/v1/memory/context", "status_code": 200})
++
++
++async def _audit(**overrides):
++    kwargs = {"actor_id": "u-1", "actor_type": "user", "action": "GET /x", "outcome": AuditOutcome.SUCCESS,
++              "resource_type": "t", **overrides}
++    await ar.audit(AuditEventType.PHI_READ, **kwargs)
++
++
++def _failures(service="user-service"):
++    return REGISTRY.get_sample_value("solace_audit_write_failures_total", {"service": service}) or 0.0
++
++
++async def _wait_for_rows(su, count, seconds=10):
++    async with asyncio.timeout(seconds):
++        while await su.fetchval("SELECT count(*) FROM audit_events") < count:
++            await asyncio.sleep(0.05)
++
++
++async def _wait_for_two_blocked(su):
++    async with asyncio.timeout(5):
++        while await su.fetchval(f"SELECT count(*) {_BLOCKED}") < 2:
++            await asyncio.sleep(0.02)
++
++
++# --- one chain -----------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_346_three_writers_produce_one_unforked_chain(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    pools = [await asyncpg.create_pool(db.dsn_app, min_size=1, max_size=3) for _ in range(3)]
++    try:
++        writers = [AuditWriter(f"svc-{i}", pool, keyring) for i, pool in enumerate(pools)]
++        await asyncio.gather(*(_write(w, 50, w.service_name) for w in writers))
++        result = await verify_chain_on(pools[0], keyring)
++        assert (result.ok, result.checked, result.reason) == (True, 150, "ok")
++        counts = dict(await su.fetch("SELECT writer_service, count(*) FROM audit_events GROUP BY writer_service"))
++        assert counts == {"svc-0": 50, "svc-1": 50, "svc-2": 50}
++        assert await su.fetchval("SELECT count(*) FROM audit_events WHERE previous_hash IS NULL") == 1
++    finally:
++        for pool in pools:
++            await pool.close()
++
++
++async def test_mvp_346_the_chain_does_not_fork_under_a_repeatable_read_default(db, su):
++    """With a snapshot older than the lock, two writers would read the same tip."""
++    keyring = AuditKeyring.from_keys(KEY_A)
++    pool = await asyncpg.create_pool(db.dsn_app, min_size=4, max_size=4,
++                                     server_settings={"default_transaction_isolation": "repeatable read"})
++    try:
++        await asyncio.gather(*(_write(AuditWriter(f"svc-{i}", pool, keyring), 10, "a") for i in range(4)))
++        result = await verify_chain_on(pool, keyring, batch_size=7)
++        assert (result.ok, result.checked, result.reason) == (True, 40, "ok")
++    finally:
++        await pool.close()
++
++
++async def test_mvp_346_a_failed_write_leaves_a_gap_and_the_chain_holds(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    writer = AuditWriter("svc-0", db.app_pool, keyring)
++    await _write(writer, 2, "a")
++    await su.fetchval("SELECT nextval('audit_events_chain_seq_seq')")
++    sequence = await writer.write(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                                  outcome=AuditOutcome.SUCCESS, resource_type="t")
++    assert sequence == 4
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.checked, result.tip_seq) == (True, 3, 4)
++    assert result.tip_hash == await su.fetchval("SELECT event_hash FROM audit_events WHERE chain_seq = 4")
++
++
++async def test_mvp_346_a_sequence_behind_the_tip_is_refused_not_forked(db, su):
++    """After a careless restore the next number can be lower than the tip; such a row would break the chain."""
++    keyring = AuditKeyring.from_keys(KEY_A)
++    writer = AuditWriter("svc-0", db.app_pool, keyring)
++    await _write(writer, 1, "a")
++    await su.execute("SELECT setval('audit_events_chain_seq_seq', 50)")
++    await _write(writer, 1, "a")  # 51
++    await su.execute("SELECT setval('audit_events_chain_seq_seq', 20)")
++    with pytest.raises(ar.AuditChainError):
++        await _write(writer, 1, "a")
++    assert (await verify_chain_on(db.app_pool, keyring)).ok is True
++
++
++# --- tampering -----------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_345_edited_row_is_detected(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 20, "actor")
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'someone-else' WHERE chain_seq = 10")
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, 10, "hash_mismatch")
++    assert (result.checked, result.tip_seq) == (10, 20)
++
++
++async def test_mvp_345_deleted_row_with_relinked_successor_is_detected(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 20, "actor")
++    previous = await su.fetchval("SELECT event_hash FROM audit_events WHERE chain_seq = 9")
++    await _tamper(su, "DELETE FROM audit_events WHERE chain_seq = 10")
++    await _tamper(su, "UPDATE audit_events SET previous_hash = $1 WHERE chain_seq = 11", previous)
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, 11, "hash_mismatch")
++
++
++async def test_mvp_345_details_edit_is_detected(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 10, "actor")
++    await _tamper(su, "UPDATE audit_events SET details = '{\"route\": \"/other\"}'::jsonb WHERE chain_seq = 5")
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, 5, "details_mismatch")
++
++
++@pytest.mark.parametrize("batch_size", [1, 4, 5, 1000])
++@pytest.mark.parametrize("deleted", [1, 5])  # the first row, and a row at a batch edge
++async def test_mvp_345_deleted_row_is_detected_by_the_link(db, su, deleted, batch_size):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 10, "actor")
++    await _tamper(su, "DELETE FROM audit_events WHERE chain_seq = $1", deleted)
++    result = await verify_chain_on(db.app_pool, keyring, batch_size=batch_size)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, deleted + 1, "link_mismatch")
++
++
++@pytest.mark.parametrize(("change", "reason"), [
++    ("occurred_at = occurred_at + interval '1 microsecond'", "hash_mismatch"),
++    ("occurred_at = 'infinity'", "hash_mismatch"),  # asyncpg cannot decode a year above 9999
++    ("occurred_at = '20000-01-01'", "hash_mismatch"),
++    ("details = ('{\"count\": ' || repeat('9', 5000) || '}')::jsonb", "details_mismatch"),
++    ("details = '{\"route\": \"/api/v1/memory/context\", \"status_code\": 200.0}'::jsonb", "details_mismatch"),
++    ("details = '[]'::jsonb", "details_mismatch"),
++    ("details_sha256 = repeat('0', 64)", "details_mismatch"),
++    ("event_hash = repeat('\u00e9', 64)", "hash_mismatch"),
++    ("hmac_key_id = 'other'", "unknown_key"),
++    ("subject_user_id = gen_random_uuid()", "hash_mismatch"),
++    ("event_id = gen_random_uuid()", "hash_mismatch"),
++    ("writer_service = 'svc-9'", "hash_mismatch"),
++    ("previous_hash = NULL", "hash_mismatch"),
++])
++async def test_mvp_345_an_edit_is_reported_whatever_the_value(db, su, change, reason):
++    """verify answers for any stored value; an error would read as "unknown", not as "broken"."""
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 4, "actor")
++    await _tamper(su, f"UPDATE audit_events SET {change} WHERE chain_seq = 3")  # noqa: S608 - fixed texts
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, 3, reason)
++
++
++async def test_mvp_345_a_part_of_the_chain_can_be_verified(db, su):
++    keyring = AuditKeyring.from_keys(KEY_A)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 10, "actor")
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'x' WHERE chain_seq = 5")
++
++    async def verify(**kwargs):
++        result = await verify_chain_on(db.app_pool, keyring, **kwargs)
++        return result.ok, result.checked, result.first_bad_seq
++
++    assert await verify(start_seq=6) == (True, 5, None)
++    assert await verify(end_seq=4) == (True, 4, None)
++    assert await verify(start_seq=2, end_seq=8, batch_size=2) == (False, 4, 5)
++    assert await verify(start_seq=11) == (True, 0, None)
++    with pytest.raises(ValueError, match="batch_size"):
++        await verify(batch_size=0)
++    # The predecessor of the first row is read as well.
++    await _tamper(su, "DELETE FROM audit_events WHERE chain_seq = 6")
++    result = await verify_chain_on(db.app_pool, keyring, start_seq=7)
++    assert (result.ok, result.first_bad_seq, result.reason) == (False, 7, "link_mismatch")
++
++
++async def test_mvp_345_an_empty_trail_and_a_deleted_last_row_verify(db, su):
++    """A known limit: the table alone cannot show that its last rows are gone. WS-09.12 remembers the tip."""
++    keyring = AuditKeyring.from_keys(KEY_A)
++    empty = await verify_chain_on(db.app_pool, keyring)
++    assert (empty.ok, empty.checked, empty.tip_seq, empty.tip_hash) == (True, 0, None, None)
++    await _write(AuditWriter("svc-0", db.app_pool, keyring), 5, "actor")
++    await _tamper(su, "DELETE FROM audit_events WHERE chain_seq = 5")
++    result = await verify_chain_on(db.app_pool, keyring)
++    assert (result.ok, result.checked, result.tip_seq) == (True, 4, 4)
++
++
++async def test_mvp_351_rotated_hmac_key_still_verifies_old_rows(db, su):
++    pool = db.app_pool
++    await _write(AuditWriter("svc-0", pool, AuditKeyring.from_keys(KEY_A)), 5, "a")
++    rotated = AuditKeyring.from_keys(KEY_B, retired=[KEY_A])
++    await _write(AuditWriter("svc-0", pool, rotated), 5, "b")
++    assert (await verify_chain_on(pool, rotated)).ok is True
++    assert await su.fetchval("SELECT count(DISTINCT hmac_key_id) FROM audit_events") == 2
++    without_old = await verify_chain_on(pool, AuditKeyring.from_keys(KEY_B))
++    assert (without_old.ok, without_old.first_bad_seq, without_old.reason) == (False, 1, "unknown_key")
++
++
++async def test_mvp_345_rows_already_stored_still_verify(db, su):
++    """Two rows with literal hashes, computed outside this module: a change of the stored format fails here."""
++    digest = "afcf42a8b26a217650edbed32c1bc0df2bc39c9efae846972cf8786925871a81"
++    first = "60677f074d1b7011abdc7944efe32f066b5644bb40fd59786ea82ec85af33a37"
++    second = "cd4e99b692923e3d69924b194da48f2309f516497c6705176ebf9521e58f0e3a"
++    insert = (
++        "INSERT INTO audit_events (chain_seq, event_id, occurred_at, writer_service, event_type, actor_id, actor_type,"
++        " action, outcome, resource_type, subject_user_id, request_id, details, details_sha256, hmac_key_id,"
++        " previous_hash, event_hash) VALUES ($1, $2::text::uuid, '2026-10-18 09:08:07.0006+00', 'svc-0', 'phi_read',"
++        " 'u-1', 'user', 'GET /api/v1/x/{id}', 'success', 'memory_context', $3::text::uuid, $4,"
++        " '{\"status_code\": 200, \"route\": \"/api/v1/x/{id}\", \"mfa\": true}', $5, 'aa6e9dbf9175', $6, $7)"
++    )
++    await su.execute(insert, 1, "00000000-0000-4000-8000-000000000001", None, None, digest, None, first)
++    await su.execute(insert, 2, "00000000-0000-4000-8000-000000000002", SUBJECT, "r-\u00e9", digest, first, second)
++    result = await verify_chain_on(db.app_pool, AuditKeyring.from_keys(KEY_A))
++    assert (result.ok, result.checked, result.reason, result.tip_hash) == (True, 2, "ok", second)
++
++
++# --- audit() -------------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_091_configured_audit_writes_and_verifies(db, su, monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY_A)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    from solace_security.audit_runtime import (
++        audit,
++        configure_service_audit,
++        reset_audit_runtime,
++        verify_chain,
++    )
++
++    reset_audit_runtime()
++    await configure_service_audit("user-service", db.app_pool)
++    await audit(AuditEventType.AUTH_LOGIN_SUCCEEDED, actor_id="u-1", actor_type="user", action="login",
++                outcome=AuditOutcome.SUCCESS, resource_type="session",
++                subject_user_id="11111111-2222-4333-8444-555555555555", details={"amr": "pwd"})
++    row = await su.fetchrow("SELECT writer_service, event_type, subject_user_id FROM audit_events")
++    assert (row["writer_service"], row["event_type"]) == ("user-service", "auth_login_succeeded")
++    assert str(row["subject_user_id"]) == "11111111-2222-4333-8444-555555555555"
++    assert (await verify_chain()).ok is True
++    reset_audit_runtime()
++
++
++async def test_mvp_345_the_configured_check_covers_the_range_it_is_given(su, configured):
++    for number in range(1, 7):
++        await _audit(actor_id=f"u-{number}")
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'x' WHERE chain_seq = 3")
++
++    async def verify(**kwargs):
++        result = await ar.verify_chain(**kwargs)
++        return result.ok, result.checked, result.first_bad_seq, result.tip_seq
++
++    assert await verify() == (False, 3, 3, 6)
++    assert await verify(end_seq=2) == (True, 2, None, 2)
++    assert await verify(start_seq=4) == (True, 3, None, 6)
++    assert await verify(start_seq=5, end_seq=5) == (True, 1, None, 5)
++    assert await verify(start_seq=2, end_seq=4) == (False, 2, 3, 4)
++
++
++async def test_mvp_351_a_key_retired_through_the_environment_still_verifies(db, su, configured, monkeypatch):
++    await _audit()
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY_B)
++    await ar.configure_service_audit("user-service", db.app_pool)
++    assert (await ar.verify_chain()).reason == "unknown_key"
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", f'["{KEY_A}"]')
++    await ar.configure_service_audit("user-service", db.app_pool)
++    await _audit()
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_091_no_input_loses_its_row(su, configured):
++    await _audit(action="a" * 200, actor_id="p\x00q\ud800" + "r" * 200, resource_id="x" * 500,
++                 subject_user_id="not-a-uuid", details={"route": "/x", "count": 10**5000})
++    row = await su.fetchrow("SELECT action, actor_id, resource_id, subject_user_id, details::text AS d FROM audit_events")
++    assert row["action"] == "a" * 128
++    assert row["actor_id"] == "p\ufffdq\ufffd" + "r" * 124
++    assert (len(row["resource_id"]), row["subject_user_id"]) == (128, None)
++    assert "subject_not_a_uuid" in row["d"]
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_091_a_request_id_of_128_characters_is_stored(su, configured):
++    from structlog.contextvars import bound_contextvars
++
++    with bound_contextvars(request_id="r" * 128, correlation_id="c" * 128):
++        await _audit()
++    row = await su.fetchrow("SELECT request_id, correlation_id FROM audit_events")
++    assert tuple(row) == ("r" * 128, "c" * 128)
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_346_a_held_chain_lock_does_not_hold_the_caller(su, configured):
++    """One stuck writer must not stop every service."""
++    before = _failures()
++    async with su.transaction():
++        await su.execute(_LOCK)
++        started = time.monotonic()
++        await _audit(actor_id="blocked")
++        assert time.monotonic() - started < 5.0
++        assert _failures() == before + 1
++    await _audit(actor_id="after")
++    assert _failures() == before + 1
++    assert [r[0] for r in await su.fetch("SELECT actor_id FROM audit_events")] == ["after"]
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_346_waiting_writers_leave_the_pool_to_the_service(db, su, configured):
++    """Each waiting write holds a connection; without a limit, a held lock would stop the service's own queries."""
++    async with su.transaction():
++        await su.execute(_LOCK)
++        waiting = [asyncio.create_task(_audit(actor_id=f"w-{i}")) for i in range(8)]  # the pool has 4 connections
++        await asyncio.sleep(0.3)
++        async with db.app_pool.acquire(timeout=1), db.app_pool.acquire(timeout=1) as conn:
++            assert await conn.fetchval("SELECT 1") == 1
++    await asyncio.gather(*waiting)
++    assert await su.fetchval("SELECT count(*) FROM audit_events") == 8
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_091_a_caller_that_hangs_up_does_not_lose_the_row(su, configured):
++    async with su.transaction():
++        await su.execute(_LOCK)
++        caller = asyncio.create_task(_audit(actor_id="gone"))
++        await asyncio.sleep(0.3)
++        caller.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await caller
++    await _wait_for_rows(su, 1)
++    assert await su.fetchval("SELECT actor_id FROM audit_events") == "gone"
++
++
++class _ProxyPool:
++    """The real pool, with one method of the connection or the transaction changed for the first acquire."""
++
++    def __init__(self, pool, wrap):
++        self._pool, self._wrap, self.calls = pool, wrap, 0
++
++    @contextlib.asynccontextmanager
++    async def acquire(self, **kwargs):
++        self.calls += 1
++        first = self.calls == 1
++        async with self._pool.acquire(**kwargs) as conn:
++            yield self._wrap(conn) if first else conn
++        if first and self._wrap is _same:
++            raise ConnectionError("the answer to COMMIT was lost")
++
++
++def _same(conn):
++    return conn
++
++
++class _HangsAfterTheLock:
++    def __init__(self, conn):
++        self._conn = conn
++
++    def __getattr__(self, name):
++        return getattr(self._conn, name)
++
++    async def fetchval(self, query, *args, **kwargs):
++        if "nextval" in query:
++            await asyncio.Event().wait()
++        return await self._conn.fetchval(query, *args, **kwargs)
++
++
++async def test_mvp_091_a_lost_commit_answer_does_not_write_the_row_twice(db, su, configured):
++    pool = _ProxyPool(db.app_pool, _same)
++    await ar.configure_service_audit("user-service", pool, strict=True)
++    before = _failures()
++    await _audit()
++    assert pool.calls == 2
++    assert _failures() == before
++    assert await su.fetchval("SELECT count(*) FROM audit_events") == 1
++
++
++async def test_mvp_346_the_server_frees_the_lock_of_a_stuck_writer(db, su):
++    """The writer takes the lock and then its process stops answering; no client-side limit helps there."""
++    stuck = AuditWriter("svc-stuck", _ProxyPool(db.app_pool, _HangsAfterTheLock), AuditKeyring.from_keys(KEY_A))
++    task = asyncio.create_task(_write(stuck, 1, "a"))
++    try:
++        await asyncio.sleep(0.5)
++        assert await su.fetchval("SELECT pg_try_advisory_lock(hashtext('solace_audit_chain'))") is False
++        async with asyncio.timeout(8):
++            while not await su.fetchval("SELECT pg_try_advisory_lock(hashtext('solace_audit_chain'))"):
++                await asyncio.sleep(0.2)
++        await su.fetchval("SELECT pg_advisory_unlock(hashtext('solace_audit_chain'))")
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
++@pytest.mark.parametrize("strict", [True, False])
++async def test_mvp_346_a_writer_that_freezes_with_the_lock_costs_no_other_row(db, su, configured, strict):
++    """The server frees the lock before the writers behind it give up, also when they try only once."""
++    await ar.configure_service_audit("user-service", db.app_pool, strict=strict)
++    before = _failures()
++    frozen = AuditWriter("svc-frozen", _ProxyPool(db.app_pool, _HangsAfterTheLock), AuditKeyring.from_keys(KEY_A))
++    task = asyncio.create_task(_write(frozen, 1, "a"))
++    try:
++        async with asyncio.timeout(10):
++            while not await su.fetchval(f"SELECT EXISTS (SELECT 1 {_CHAIN_LOCKS} AND granted)"):
++                await asyncio.sleep(0.01)
++        await asyncio.gather(_audit(actor_id="b-1"), _audit(actor_id="b-2"))
++        assert {r[0] for r in await su.fetch("SELECT actor_id FROM audit_events")} == {"b-1", "b-2"}
++        assert _failures() == before
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
++# --- connections that go silent ------------------------------------------------------------------------------------
++
++
++class _SilentNetwork:
++    """A TCP proxy to the server. A silenced connection stays open and carries nothing more, as after a failover."""
++
++    def __init__(self, dsn):
++        self._target = urlsplit(dsn)
++        self._links = []
++        self._pumps = set()
++        self._statement, self._left = b"", 0
++
++    async def __aenter__(self):
++        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
++        self.port = self._server.sockets[0].getsockname()[1]
++        return self
++
++    async def __aexit__(self, *exc):
++        self._server.close()
++        for pump in self._pumps:
++            pump.cancel()
++        await asyncio.gather(*self._pumps, return_exceptions=True)
++        for link in self._links:
++            for writer in link["writers"]:
++                writer.close()
++
++    def silence(self):
++        """Every connection of now goes silent; later ones work."""
++        for link in self._links:
++            link["silent"] = True
++
++    def silence_at(self, statement, connections):
++        """The next ``connections`` connections that send ``statement`` go silent with it."""
++        self._statement, self._left = statement, connections
++
++    async def _serve(self, client_reader, client_writer):
++        reader, writer = await asyncio.open_connection(self._target.hostname, self._target.port)
++        link = {"silent": False, "writers": (client_writer, writer)}
++        self._links.append(link)
++        for source, sink, from_client in ((client_reader, writer, True), (reader, client_writer, False)):
++            pump = asyncio.create_task(self._pump(link, source, sink, from_client))
++            self._pumps.add(pump)
++
++    async def _pump(self, link, source, sink, from_client):
++        with contextlib.suppress(OSError):
++            while data := await source.read(65536):
++                if from_client and self._left and self._statement in data:
++                    self._left -= 1
++                    link["silent"] = True
++                if not link["silent"]:
++                    sink.write(data)
++                    await sink.drain()
++        if not link["silent"]:
++            sink.close()
++
++
++@contextlib.asynccontextmanager
++async def _pool_through(network, dsn, **options):
++    pool = await asyncpg.create_pool(dsn, host="127.0.0.1", port=network.port, ssl=False,
++                                     **{"min_size": 2, "max_size": 4, "command_timeout": 60, **options})
++    try:
++        yield pool
++    finally:
++        pool.terminate()
++
++
++async def _two_more_audits_land(su):
++    """Both write slots of the process work again, without a wait for the old connections."""
++    before = _failures()
++    started = time.monotonic()
++    await asyncio.gather(_audit(actor_id="after-1"), _audit(actor_id="after-2"))
++    assert time.monotonic() - started < 4.0
++    assert _failures() == before
++    rows = await su.fetch("SELECT actor_id FROM audit_events WHERE actor_id LIKE 'after-%'")
++    assert {row[0] for row in rows} == {"after-1", "after-2"}
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_346_connections_lost_while_waiting_for_the_lock_do_not_stop_the_trail(db, su, configured):
++    """A failover without a reset: the old connections never answer again, new ones work."""
++    async with _SilentNetwork(db.dsn_app) as network, _pool_through(network, db.dsn_app) as pool:
++        await ar.configure_service_audit("user-service", pool, strict=True)
++        async with su.transaction():
++            await su.execute(_LOCK)
++            lost = [asyncio.create_task(_audit(actor_id=f"lost-{i}")) for i in range(2)]
++            await _wait_for_two_blocked(su)
++            network.silence()
++        started = time.monotonic()
++        await asyncio.gather(*lost)
++        assert time.monotonic() - started < 5.0
++        await _two_more_audits_land(su)
++
++
++@pytest.mark.parametrize("statement", [b"BEGIN", b"SET LOCAL", b"pg_advisory_xact_lock", b"nextval",
++                                       b"ORDER BY chain_seq DESC", b"INSERT INTO audit_events", b"COMMIT"])
++async def test_mvp_346_a_connection_lost_at_any_step_gives_its_slot_back(db, su, configured, statement):
++    async with _SilentNetwork(db.dsn_app) as network, _pool_through(network, db.dsn_app) as pool:
++        await ar.configure_service_audit("user-service", pool, strict=True)
++        before = _failures()
++        network.silence_at(statement, connections=2)
++        await asyncio.gather(_audit(actor_id="lost-1"), _audit(actor_id="lost-2"))
++        assert _failures() == before + 2
++        await _two_more_audits_land(su)
++
++
++async def test_mvp_346_a_write_that_the_pool_times_out_ends_too(db, su):
++    """AuditWriter.write has no deadline of its own: the pool's command_timeout ends it, and nothing may wait after."""
++    async with (_SilentNetwork(db.dsn_app) as network,
++                _pool_through(network, db.dsn_app, command_timeout=1) as pool):
++        writer = AuditWriter("svc-0", pool, AuditKeyring.from_keys(KEY_A))
++        network.silence_at(b"nextval", connections=1)
++        write = asyncio.create_task(_write(writer, 1, "a"))
++        done, _ = await asyncio.wait({write}, timeout=8)
++        write.cancel()
++        assert done == {write}
++        with pytest.raises(TimeoutError):
++            await write
++        await _write(writer, 1, "after")
++    assert await su.fetchval("SELECT actor_id FROM audit_events") == "after-0"
++
++
++async def test_mvp_346_a_connection_the_server_ends_shows_its_own_error(db, su, configured):
++    """The clean-up of a connection that is gone must not put its error in the place of the real one."""
++    end_waiting = f"SELECT count(pg_terminate_backend(pid)) {_BLOCKED}"
++    before = _failures()
++    async with su.transaction():
++        await su.execute(_LOCK)
++        write = asyncio.create_task(_write(AuditWriter("svc-0", db.app_pool, AuditKeyring.from_keys(KEY_A)), 1, "a"))
++        retried = asyncio.create_task(_audit(actor_id="retried"))
++        await _wait_for_two_blocked(su)
++        assert await su.fetchval(end_waiting) == 2
++    with pytest.raises(asyncpg.PostgresError) as error:
++        await write
++    assert isinstance(error.value, asyncpg.AdminShutdownError | asyncpg.ConnectionDoesNotExistError)
++    await retried
++    assert _failures() == before
++    assert [r[0] for r in await su.fetch("SELECT actor_id FROM audit_events")] == ["retried"]
++
++
++class _ReadsTheLimits:
++    """Notes the limits in force at the moment the writer holds the lock."""
++
++    def __init__(self, conn, seen):
++        self._conn, self._seen = conn, seen
++
++    def __getattr__(self, name):
++        return getattr(self._conn, name)
++
++    async def fetchval(self, query, *args, **kwargs):
++        for name in ("lock_timeout", "statement_timeout", "idle_in_transaction_session_timeout"):
++            self._seen[name] = await self._conn.fetchval(f"SHOW {name}")
++        return await self._conn.fetchval(query, *args, **kwargs)
++
++
++async def test_mvp_346_every_write_has_server_side_limits(db, su):
++    seen = {}
++    pool = _ProxyPool(db.app_pool, lambda conn: _ReadsTheLimits(conn, seen))
++    writer = AuditWriter("svc-0", pool, AuditKeyring.from_keys(KEY_A))
++    await _write(writer, 1, "a")
++    assert seen == {"lock_timeout": "2s", "statement_timeout": "3s", "idle_in_transaction_session_timeout": "1s"}
++    async with su.transaction():
++        await su.execute(_LOCK)
++        with pytest.raises(asyncpg.LockNotAvailableError):
++            await _write(writer, 1, "a")
+diff --git a/tests/solace_security/test_mvp_091_audit_runtime.py b/tests/solace_security/test_mvp_091_audit_runtime.py
+new file mode 100644
+index 0000000..df8fae7
+--- /dev/null
++++ b/tests/solace_security/test_mvp_091_audit_runtime.py
+@@ -0,0 +1,661 @@
++"""MVP-091 / MVP-345: audit() details allow-list, full-field hash, never-raise and strict retry policy."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import enum
++import gc
++import importlib
++import json
++import math
++import subprocess
++import sys
++import time
++import uuid
++import weakref
++
++import pytest
++from prometheus_client import REGISTRY
++from structlog.contextvars import bound_contextvars
++from structlog.testing import capture_logs
++
++import solace_security.audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome, AuditSettings
++
++KEY = "audit-key-A-" + "a" * 32
++OLD_KEY = "audit-key-B-" + "b" * 32
++
++
++def _failures(service):
++    return REGISTRY.get_sample_value("solace_audit_write_failures_total", {"service": service}) or 0.0
++
++
++async def _audit(**overrides):
++    kwargs = {"actor_id": "u", "actor_type": "user", "action": "GET /x", "outcome": AuditOutcome.SUCCESS,
++              "resource_type": "t", **overrides}
++    return await ar.audit(AuditEventType.PHI_READ, **kwargs)
++
++
++@pytest.fixture(autouse=True)
++def _clean_runtime(monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    ar.reset_audit_runtime()
++    yield
++    ar.reset_audit_runtime()
++
++
++class _BrokenPool:
++    def __init__(self):
++        self.calls = 0
++        self.at = []
++
++    def acquire(self, **_kw):
++        self.calls += 1
++        self.at.append(time.monotonic())
++        raise ConnectionError("db down at 10.0.0.1")
++
++
++class _HungPool:
++    """acquire() ignores its timeout and never gives a connection."""
++
++    def __init__(self):
++        self.calls = 0
++
++    def acquire(self, **_kw):
++        self.calls += 1
++        return self
++
++    async def __aenter__(self):
++        await asyncio.Event().wait()
++
++    async def __aexit__(self, *exc):
++        return None
++
++
++# --- details -------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_091_details_allow_list_drops_and_redacts():
++    details = {"route": "/api/v1/x/{id}", "status_code": 200, "mfa": True,
++               "message": "I want to die", "reason_code": "has a space"}
++    assert ar.sanitize_details(details) == {
++        "route": "/api/v1/x/{id}", "status_code": 200, "mfa": True, "reason_code": "[REDACTED]",
++    }
++
++
++def test_mvp_091_the_allowed_detail_keys_are_the_agreed_ones():
++    """A lost key drops evidence without a trace; a new one can let free text in. Both need a decision."""
++    assert ar.ALLOWED_DETAIL_KEYS == {
++        "route", "method", "status_code", "reason_code", "count", "stores", "service", "channel", "template_id",
++        "level", "categories", "attempt", "mfa", "amr", "erasure_request_id", "alert_id", "kid", "role", "on_call",
++        "backup", "consent_type", "consent_version", "granted", "via_service", "sid",
++    }
++
++
++class _Level(str, enum.Enum):
++    HIGH = "HIGH"
++
++
++@pytest.mark.parametrize(("value", "stored"), [
++    ("ok\n", "[REDACTED]"),  # "$" would accept the newline
++    ("a" * 128, "a" * 128),
++    ("a" * 129, "[REDACTED]"),
++    ("caf\u00e9", "[REDACTED]"),
++    ("\ud800", "[REDACTED]"),
++    ("", ""),
++    (_Level.HIGH, "HIGH"),
++    (2**63 - 1, 2**63 - 1),
++    pytest.param(10**5000, "[REDACTED]", id="huge"),  # json.dumps refuses it, which would lose the row
++])
++def test_mvp_091_detail_values_are_codes_and_bounded_numbers(value, stored):
++    result = ar.sanitize_details({"level": value})
++    assert result == {"level": stored}
++    assert type(result["level"]) is type(stored)
++
++
++@pytest.mark.parametrize("value", [None, 1.5, float("nan"), ["a"], {"a": 1}, b"a"])
++def test_mvp_091_other_types_are_dropped_and_only_the_key_is_logged(value):
++    with capture_logs() as logs:
++        assert ar.sanitize_details({"route": "/x", "count": value, "I want to die": "secret-value"}) == {"route": "/x"}
++    [line] = [entry for entry in logs if entry["event"] == "audit_details_key_dropped"]
++    assert line["log_level"] == "warning"
++    assert "count" in line["keys"]
++    assert "secret-value" not in repr(line) and "want to die" not in repr(line)
++
++
++@pytest.mark.parametrize("details", [None, {}, "text", 3])
++def test_mvp_091_no_details_is_an_empty_object(details):
++    assert ar.sanitize_details(details) == {}
++
++
++# --- hash and keys -------------------------------------------------------------------------------------------------
++
++
++def test_mvp_345_event_hash_covers_every_field():
++    key = b"k" * 32
++    base = {
++        "chain_seq": 1, "event_id": "e", "occurred_at": "2026-10-18T00:00:00.000000+00:00",
++        "writer_service": "s", "event_type": "phi_read", "actor_id": "a", "actor_type": "user",
++        "action": "GET /x", "outcome": "success", "resource_type": "r", "resource_id": None,
++        "subject_user_id": None, "request_id": None, "correlation_id": None,
++        "details_sha256": "0" * 64, "hmac_key_id": "kid",
++    }
++    digest = ar.compute_event_hash(base, None, key)
++    for field in base:
++        changed = dict(base, **{field: 2 if field == "chain_seq" else "changed"})
++        assert ar.compute_event_hash(changed, None, key) != digest, field
++    assert ar.compute_event_hash(base, "f" * 64, key) != digest
++    assert ar.compute_event_hash(base, None, b"x" * 32) != digest
++
++
++def test_mvp_345_the_stored_format_is_fixed():
++    """Literal values, computed outside this module: with another format, no row already stored would verify."""
++    fields = {
++        "chain_seq": 1, "event_id": "00000000-0000-4000-8000-000000000001",
++        "occurred_at": "2026-10-18T09:08:07.000600+00:00", "writer_service": "svc-0", "event_type": "phi_read",
++        "actor_id": "u-1", "actor_type": "user", "action": "GET /api/v1/x/{id}", "outcome": "success",
++        "resource_type": "memory_context", "resource_id": None, "subject_user_id": None, "request_id": None,
++        "correlation_id": None, "hmac_key_id": "aa6e9dbf9175",
++        "details_sha256": "afcf42a8b26a217650edbed32c1bc0df2bc39c9efae846972cf8786925871a81",
++    }
++    first = "60677f074d1b7011abdc7944efe32f066b5644bb40fd59786ea82ec85af33a37"
++    assert ar.AuditKeyring.key_id_for(KEY) == "aa6e9dbf9175"
++    assert ar.compute_event_hash(fields, None, KEY.encode()) == first
++    second = {**fields, "chain_seq": 2, "event_id": "00000000-0000-4000-8000-000000000002",
++              "request_id": "r-\u00e9", "subject_user_id": "11111111-2222-4333-8444-555555555555"}
++    assert ar.compute_event_hash(second, first, KEY.encode()) == (
++        "cd4e99b692923e3d69924b194da48f2309f516497c6705176ebf9521e58f0e3a")
++
++
++async def test_mvp_345_the_details_are_stored_in_the_fixed_format():
++    writer = ar.AuditWriter("svc-0", _BrokenPool(), ar.AuditKeyring.from_keys(KEY))
++    record = writer._prepare(AuditEventType.PHI_READ, actor_id="u-1", actor_type="user", action="GET /x",
++                             outcome=AuditOutcome.SUCCESS, resource_type="t",
++                             details={"status_code": 200, "route": "/api/v1/x/{id}", "mfa": True})
++    assert record["details"] == '{"mfa":true,"route":"/api/v1/x/{id}","status_code":200}'
++    assert record["details_sha256"] == "afcf42a8b26a217650edbed32c1bc0df2bc39c9efae846972cf8786925871a81"
++
++
++@pytest.mark.parametrize("key", ["k" * 32, "\u00e9" * 16, " " + "k" * 32])
++def test_mvp_091_a_key_of_32_bytes_is_long_enough(key):
++    """The limit counts UTF-8 bytes, not characters, for the active key and for a retired one."""
++    keyring = ar.AuditKeyring.from_keys(key, retired=[OLD_KEY])
++    assert keyring.active_key == key.encode()
++    assert ar.AuditKeyring.from_keys(OLD_KEY, retired=[key]).key_for(ar.AuditKeyring.key_id_for(key)) == key.encode()
++
++
++@pytest.mark.parametrize("key", ["k" * 31, "\u00e9" * 15 + "k"])
++def test_mvp_091_a_key_of_31_bytes_is_too_short(key):
++    with pytest.raises(ar.AuditConfigError):
++        ar.AuditKeyring.from_keys(key)
++    with pytest.raises(ar.AuditConfigError):
++        ar.AuditKeyring.from_keys(OLD_KEY, retired=[key])
++
++
++def test_mvp_351_keyring_names_keys_without_showing_them():
++    keyring = ar.AuditKeyring.from_keys(KEY, retired=[OLD_KEY])
++    assert keyring.active_key_id == keyring.key_id_for(KEY)
++    assert len(keyring.active_key_id) == 12
++    assert keyring.key_for(keyring.key_id_for(OLD_KEY)) == OLD_KEY.encode()
++    assert keyring.key_for("0" * 12) is None
++    for text in (repr(keyring), str(keyring), repr(ar.AuditWriter("svc-x", None, keyring))):
++        assert KEY not in text and OLD_KEY not in text
++
++
++def test_mvp_351_settings_read_the_retired_keys_and_do_not_show_keys(monkeypatch):
++    assert AuditSettings.model_fields["hmac_retired_keys_json"].default == "[]"
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", f'["{OLD_KEY}"]')
++    settings = AuditSettings()
++    assert settings.hmac_retired_keys_json == f'["{OLD_KEY}"]'
++    assert KEY not in repr(settings) and OLD_KEY not in repr(settings)
++
++
++# --- configuration -------------------------------------------------------------------------------------------------
++
++
++def _assert_no_secret(exc: BaseException, *secrets: str) -> None:
++    text = str(exc) + repr(exc) + repr(exc.__cause__) + repr(exc.__context__)
++    for secret in secrets:
++        assert secret not in text
++
++
++async def test_mvp_091_short_hmac_key_is_a_config_error(monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "short")
++    with pytest.raises(ar.AuditConfigError) as exc:
++        await ar.configure_service_audit("svc-x", _BrokenPool())
++    assert "short" not in str(exc.value)
++
++
++@pytest.mark.parametrize("environment", ["production", "staging", "development", "test"])
++@pytest.mark.parametrize("key", [None, "", " " * 40, "Zq" * 15 + "Z", "Zq" * 15 + "Z" + " " * 9])
++async def test_mvp_091_no_environment_starts_audit_without_a_real_key(monkeypatch, tmp_path, environment, key):
++    """C-4: this task's half. The runtime refuses to start on this error (WS-04.10)."""
++    monkeypatch.chdir(tmp_path)  # AuditSettings also reads ./.env
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    if key is None:
++        monkeypatch.delenv("AUDIT_HMAC_KEY")
++    else:
++        monkeypatch.setenv("AUDIT_HMAC_KEY", key)
++    with pytest.raises(ar.AuditConfigError, match="AUDIT_HMAC_KEY") as exc:
++        await ar.configure_service_audit("svc-x", _BrokenPool())
++    _assert_no_secret(exc.value, "ZqZq")
++    assert (await ar.verify_chain()).reason == "not_configured"
++
++
++@pytest.mark.parametrize("value", ["", "  ", "[]"])
++async def test_mvp_351_blank_retired_keys_mean_none(monkeypatch, value):
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", value)
++    pool = _BrokenPool()
++    await ar.configure_service_audit("svc-x", pool)
++    assert pool.calls == 0  # it runs no query
++
++
++@pytest.mark.parametrize("value", [
++    "[\"ZqZqZq", "{\"a\": \"ZqZqZq\"}", "\"ZqZqZq\"", "[\"ZqZqZq\"]", "[1]", "[null]", "null",
++    pytest.param("[" * 100_000, id="nested"),
++    '["' + "Zq" * 20 + '\\ud800"]',
++])
++async def test_mvp_351_invalid_retired_keys_are_a_config_error(monkeypatch, value):
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", value)
++    with pytest.raises(ar.AuditConfigError, match="AUDIT_HMAC_RETIRED_KEYS_JSON") as exc:
++        await ar.configure_service_audit("svc-x", _BrokenPool())
++    _assert_no_secret(exc.value, "ZqZq")
++
++
++async def test_mvp_091_a_bad_audit_setting_does_not_echo_the_key(monkeypatch):
++    """The settings error quotes its input, which holds the key."""
++    monkeypatch.setenv("AUDIT_RETENTION_DAYS", "ZqZqZq")
++    with pytest.raises(ar.AuditConfigError) as exc:
++        await ar.configure_service_audit("svc-x", _BrokenPool())
++    _assert_no_secret(exc.value, KEY, "ZqZq")
++
++
++@pytest.mark.parametrize(("name", "pool"), [("svc-x", None), ("", _BrokenPool()), ("  ", _BrokenPool())])
++async def test_mvp_091_audit_needs_a_service_name_and_a_pool(name, pool):
++    with pytest.raises(ar.AuditConfigError):
++        await ar.configure_service_audit(name, pool)
++
++
++async def test_mvp_091_the_trail_cannot_be_switched_off_by_the_legacy_flag(monkeypatch):
++    monkeypatch.setenv("AUDIT_ENABLED", "false")
++    pool = _BrokenPool()
++    await ar.configure_service_audit("svc-x", pool)
++    await _audit()
++    assert pool.calls == 1
++
++
++async def test_mvp_353_failure_series_exists_before_the_first_failure():
++    """increase() misses the first failure of a series that is born at 1."""
++    await ar.configure_service_audit("svc-born-at-zero", _BrokenPool())
++    assert REGISTRY.get_sample_value("solace_audit_write_failures_total", {"service": "svc-born-at-zero"}) == 0.0
++
++
++# --- audit() never raises ------------------------------------------------------------------------------------------
++
++
++async def test_mvp_091_audit_never_raises_when_unconfigured():
++    ar.reset_audit_runtime()
++    before = _failures("unconfigured")
++    result = await ar.audit(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                            outcome=AuditOutcome.SUCCESS, resource_type="t")
++    assert result is None
++    assert _failures("unconfigured") == before + 1
++
++
++async def test_mvp_091_unconfigured_is_counted_every_time_and_logged_once():
++    before = _failures("unconfigured")
++    with capture_logs() as logs:
++        for _ in range(3):
++            await _audit()
++    assert _failures("unconfigured") == before + 3
++    assert [entry["event"] for entry in logs] == ["audit_unconfigured"]
++
++
++@pytest.mark.parametrize(("env", "attempts"), [("production", 4), ("test", 1)])
++async def test_mvp_091_failure_policy_by_environment(monkeypatch, env, attempts):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "k" * 40)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    pool = _BrokenPool()
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("svc-x", pool)
++    before = _failures("svc-x")
++    await ar.audit(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                   outcome=AuditOutcome.SUCCESS, resource_type="t")
++    assert pool.calls == attempts
++    assert _failures("svc-x") == before + 1
++    ar.reset_audit_runtime()
++
++
++@pytest.mark.parametrize(("env", "strict", "attempts"), [
++    ("test", True, 4),  # the service's own environment is strict
++    ("staging", False, 4),  # the bare one is: an argument cannot relax it
++    ("staging", None, 4),
++    ("test", False, 1),
++])
++async def test_mvp_091_strict_is_the_argument_or_the_environment(monkeypatch, env, strict, attempts):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    pool = _BrokenPool()
++    await ar.configure_service_audit("svc-x", pool, strict=strict)
++    await _audit()
++    assert pool.calls == attempts
++
++
++async def test_mvp_091_strict_backs_off_between_attempts():
++    pool = _BrokenPool()
++    await ar.configure_service_audit("svc-x", pool, strict=True)
++    await _audit()
++    gaps = [later - earlier for earlier, later in zip(pool.at, pool.at[1:], strict=False)]
++    assert len(gaps) == 3
++    for gap, wanted in zip(gaps, (0.05, 0.1, 0.2), strict=True):
++        assert gap >= wanted - 0.005
++
++
++@pytest.mark.parametrize(("strict", "level"), [(True, "critical"), (False, "warning")])
++async def test_mvp_091_a_lost_row_is_logged_without_the_error_text_or_the_ids(strict, level):
++    await ar.configure_service_audit("svc-x", _BrokenPool(), strict=strict)
++    with capture_logs() as logs:
++        await _audit(actor_id="actor-7", resource_id="resource-7")
++    [line] = logs
++    assert (line["event"], line["log_level"], line["service"]) == ("audit_write_failed", level, "svc-x")
++    assert (line["error_type"], line["event_type"]) == ("ConnectionError", "phi_read")
++    for text in ("10.0.0.1", "actor-7", "resource-7"):
++        assert text not in repr(line)
++
++
++class _Unprintable:
++    def __str__(self):
++        raise ValueError("no text")
++
++
++async def test_mvp_091_input_that_cannot_be_read_is_counted_not_raised():
++    await ar.configure_service_audit("svc-x", _BrokenPool())
++    before = _failures("svc-x")
++    assert await _audit(actor_id=_Unprintable()) is None
++    assert _failures("svc-x") == before + 1
++
++
++async def test_mvp_091_a_hung_database_does_not_hold_the_caller():
++    await ar.configure_service_audit("svc-x", _HungPool(), strict=True)
++    before = _failures("svc-x")
++    started = time.monotonic()
++    await _audit()
++    assert time.monotonic() - started < 5.0
++    assert _failures("svc-x") == before + 1
++
++
++class _NotesTheTimeout:
++    def __init__(self):
++        self.timeouts = []
++
++    def acquire(self, *, timeout=None):
++        self.timeouts.append(timeout)
++        raise ConnectionError("exhausted")
++
++
++async def test_mvp_091_no_acquire_waits_without_a_limit():
++    """An exhausted pool must not hold a direct AuditWriter.write or a check of the chain for ever."""
++    pool, keyring = _NotesTheTimeout(), ar.AuditKeyring.from_keys(KEY)
++    with pytest.raises(ConnectionError):
++        await ar.AuditWriter("svc-x", pool, keyring).write(
++            AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x", outcome=AuditOutcome.SUCCESS,
++            resource_type="t")
++    with pytest.raises(ConnectionError):
++        await ar.verify_chain_on(pool, keyring)
++    assert pool.timeouts == [2.0, 10.0]
++
++
++class _FailsAt:
++    """A pool with one connection that notes its calls; the call named ``step`` fails."""
++
++    def __init__(self, step, error):
++        self._step, self._error, self.calls = step, error, []
++
++    def _note(self, name):
++        self.calls.append(name)
++        if name == self._step:
++            raise self._error
++
++    @contextlib.asynccontextmanager
++    async def acquire(self, **_kw):
++        try:
++            yield self
++        finally:
++            self.calls.append("release")
++
++    def transaction(self, **_kw):
++        return self
++
++    async def start(self):
++        self._note("start")
++
++    async def commit(self):
++        self._note("commit")
++
++    async def rollback(self):
++        self._note("rollback")
++
++    async def execute(self, *_args):
++        self._note("execute")
++
++    async def fetchval(self, *_args):
++        self._note("fetchval")
++        return 1
++
++    async def fetchrow(self, *_args):
++        return None
++
++    def terminate(self):
++        self.calls.append("terminate")
++
++
++@pytest.mark.parametrize("error", [asyncio.CancelledError, TimeoutError, ConnectionError, ValueError])
++@pytest.mark.parametrize("step", ["start", "execute", "fetchval", "commit"])
++async def test_mvp_346_a_write_that_fails_gives_its_connection_up_at_once(step, error):
++    """No ROLLBACK, whose answer may never come, and no reset by the pool, which waits up to 2 s for one."""
++    pool = _FailsAt(step, error())
++    writer = ar.AuditWriter("svc-x", pool, ar.AuditKeyring.from_keys(KEY))
++    with pytest.raises(error):
++        await writer.write(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                           outcome=AuditOutcome.SUCCESS, resource_type="t")
++    assert pool.calls[-3:] == [step, "terminate", "release"]
++
++
++async def test_mvp_346_a_write_that_lands_keeps_its_connection():
++    pool = _FailsAt(None, None)
++    writer = ar.AuditWriter("svc-x", pool, ar.AuditKeyring.from_keys(KEY))
++    assert await writer.write(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                              outcome=AuditOutcome.SUCCESS, resource_type="t") == 1
++    assert pool.calls[-2:] == ["commit", "release"]
++
++
++async def test_mvp_091_a_cancelled_caller_does_not_cancel_the_write():
++    pool = _BrokenPool()
++    await ar.configure_service_audit("svc-x", pool, strict=True)
++    before = _failures("svc-x")
++    caller = asyncio.create_task(_audit())
++    while not pool.calls:
++        await asyncio.sleep(0)
++    caller.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await caller
++    async with asyncio.timeout(5):
++        while _failures("svc-x") == before:
++            await asyncio.sleep(0.01)
++    assert pool.calls == 4  # the retries went on without the caller
++
++
++def test_mvp_091_a_write_cut_off_by_the_loop_closing_is_counted():
++    before = _failures("svc-x")
++
++    async def serve():
++        await ar.configure_service_audit("svc-x", _HungPool())
++        caller = asyncio.create_task(_audit())
++        await asyncio.sleep(0.05)
++        caller.cancel()
++
++    asyncio.run(serve())  # cancels what is still running
++    assert _failures("svc-x") == before + 1
++
++
++# --- record --------------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_091_ids_come_from_the_log_context(monkeypatch):
++    seen = {}
++
++    async def append(self, record):
++        seen.update(record)
++        return 1
++
++    monkeypatch.setattr(ar.AuditWriter, "_append", append)
++    await ar.configure_service_audit("svc-x", _BrokenPool())
++    with bound_contextvars(request_id="req-1", correlation_id="cor-1"):
++        await _audit()
++    assert (seen["request_id"], seen["correlation_id"]) == ("req-1", "cor-1")
++
++
++@pytest.mark.parametrize(("overrides", "field", "stored"), [
++    ({"action": "a" * 200}, "action", "a" * 128),
++    ({"actor_id": "a" * 200}, "actor_id", "a" * 128),
++    ({"resource_type": "a" * 200}, "resource_type", "a" * 64),
++    ({"resource_id": "a" * 200}, "resource_id", "a" * 128),
++    ({"request_id": "a" * 200}, "request_id", "a" * 128),
++    ({"correlation_id": "a" * 200}, "correlation_id", "a" * 128),
++    ({"outcome": "a" * 200}, "outcome", "a" * 16),
++    ({"resource_id": "a\x00b\ud800c"}, "resource_id", "a\ufffdb\ufffdc"),
++    ({"actor_id": uuid.UUID(int=5)}, "actor_id", str(uuid.UUID(int=5))),
++    ({"actor_id": None}, "actor_id", "unknown"),
++    ({"resource_id": None}, "resource_id", None),
++    ({"actor_type": "robot"}, "actor_type", "system"),
++    ({"outcome": AuditOutcome.DENIED}, "outcome", "denied"),
++])
++async def test_mvp_091_every_text_fits_its_column(overrides, field, stored):
++    writer = ar.AuditWriter("svc-x", _BrokenPool(), ar.AuditKeyring.from_keys(KEY))
++    kwargs = {"actor_id": "u", "actor_type": "user", "action": "GET /x", "outcome": AuditOutcome.SUCCESS,
++              "resource_type": "t", **overrides}
++    assert writer._prepare(AuditEventType.PHI_READ, **kwargs)[field] == stored
++
++
++@pytest.mark.parametrize(("subject", "details", "stored", "reason"), [
++    ("11111111-2222-4333-8444-555555555555", None, "11111111-2222-4333-8444-555555555555", None),
++    (uuid.UUID(int=5), None, str(uuid.UUID(int=5)), None),
++    (None, None, None, None),
++    ("ana@example.test", None, None, "subject_not_a_uuid"),
++    ("", None, None, "subject_not_a_uuid"),
++    # int() accepts the underscore, so uuid.UUID() alone would name another person.
++    ("1_111111-2222-4333-8444-555555555555", None, None, "subject_not_a_uuid"),
++    ("x", {"reason_code": "bad_password"}, None, "bad_password,subject_not_a_uuid"),
++    ("x", {"reason_code": "r" * 128}, None, "r" * 109 + ",subject_not_a_uuid"),
++])
++async def test_mvp_091_a_subject_that_is_no_uuid_does_not_lose_the_row(subject, details, stored, reason):
++    writer = ar.AuditWriter("svc-x", _BrokenPool(), ar.AuditKeyring.from_keys(KEY))
++    record = writer._prepare(AuditEventType.PHI_READ, actor_id="u", actor_type="user", action="GET /x",
++                             outcome=AuditOutcome.SUCCESS, resource_type="t", subject_user_id=subject,
++                             details=details)
++    assert record["subject_user_id"] == stored
++    assert json.loads(record["details"]).get("reason_code") == reason
++    assert "ana@example.test" not in repr(record)
++
++
++# --- verify_chain, gauges, module ----------------------------------------------------------------------------------
++
++
++async def test_mvp_091_verify_chain_unconfigured_is_not_ok():
++    assert await ar.verify_chain() == ar.ChainVerification(
++        ok=False, checked=0, first_bad_seq=None, reason="not_configured", tip_seq=None, tip_hash=None)
++
++
++def test_mvp_091_gauges_start_as_unknown_and_survive_a_second_import():
++    """0 means "chain broken": the services that import this module and never verify must not export it."""
++    code = (
++        "import importlib, math, sys\n"
++        "from prometheus_client import REGISTRY\n"
++        "import solace_security\n"
++        "assert 'solace_security.audit_runtime' not in sys.modules, 'python -m would load it twice'\n"
++        "import solace_security.audit_runtime as ar\n"
++        "names = ('solace_audit_chain_verify_ok', 'solace_audit_chain_tip_seq')\n"
++        "assert all(math.isnan(REGISTRY.get_sample_value(n)) for n in names)\n"
++        "ar.AUDIT_CHAIN_VERIFY_OK.set(1)\n"
++        "importlib.reload(ar)\n"
++        "assert REGISTRY.get_sample_value(names[0]) == 1.0\n"
++    )
++    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
++    assert done.returncode == 0, done.stderr
++
++
++async def test_mvp_091_a_failing_counter_does_not_reach_the_caller(monkeypatch):
++    metrics = importlib.import_module("solace_infrastructure.runtime.metrics")
++    await ar.configure_service_audit("svc-x", _BrokenPool())
++    monkeypatch.setattr(metrics, "AUDIT_WRITE_FAILURES", None)
++    assert await _audit() is None
++    ar.reset_audit_runtime()
++    assert await _audit() is None
++    assert math.isfinite(_failures("svc-x"))
++
++
++# --- bounded() -----------------------------------------------------------------------------------------------------
++
++
++async def test_bounded_returns_in_time_and_lets_the_work_finish():
++    finished = asyncio.Event()
++
++    async def slow():
++        await asyncio.sleep(0.3)
++        finished.set()
++
++    started = time.monotonic()
++    assert await ar.bounded(slow(), seconds=0.05) is None
++    assert time.monotonic() - started < 0.25
++    assert not finished.is_set()
++    await asyncio.wait_for(finished.wait(), 5)
++
++
++async def test_bounded_keeps_the_work_alive():
++    """The event loop itself keeps only weak references to its tasks."""
++    task = None
++
++    async def parked():
++        nonlocal task
++        task = weakref.ref(asyncio.current_task())
++        await asyncio.get_running_loop().create_future()
++
++    await ar.bounded(parked(), seconds=0.01)
++    gc.collect()
++    assert task() is not None
++    task().cancel()
++
++
++async def test_bounded_returns_as_soon_as_the_work_is_done():
++    started = time.monotonic()
++    await ar.bounded(asyncio.sleep(0), seconds=5)
++    assert time.monotonic() - started < 1
++
++
++async def test_bounded_lets_a_cancellation_out_and_keeps_the_work():
++    release, finished = asyncio.Event(), asyncio.Event()
++
++    async def work():
++        await release.wait()
++        finished.set()
++
++    caller = asyncio.create_task(ar.bounded(work(), seconds=5))
++    await asyncio.sleep(0.01)
++    caller.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await caller
++    release.set()
++    await asyncio.wait_for(finished.wait(), 5)
++
++
++async def test_bounded_swallows_and_logs_an_error_by_type_only():
++    async def broken():
++        raise ValueError("patient text")
++
++    with capture_logs() as logs:
++        await ar.bounded(broken())
++        await asyncio.sleep(0)
++    [line] = logs
++    assert (line["event"], line["log_level"], line["error_type"]) == ("bounded_task_failed", "warning", "ValueError")
++    assert "patient text" not in repr(line)

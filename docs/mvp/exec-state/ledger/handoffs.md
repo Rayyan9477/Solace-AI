@@ -508,3 +508,16 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.F1) WS-03 (rotation runbook): Redis values carry a key id for up to 24 h. Keep a retired key pair at least that long, or /retrieve of live sessions answers 503.
 - [ ] (from WS-17.F1) First real deployment: start on an empty Redis, because snapshots and append-only files could hold old clear text.
 - [ ] (from WS-17.F1) WS-17.7, WS-17.9, WS-17.11: get_working_memory, get_session_state, get_active_session, get_cached_context, add_session_topic and increment_session_message_count can raise PHIDecryptError. A new caller must not turn it into a miss.
+- [ ] (from WS-18.7) A-3 (WS-15.11 and WS-18.7): tick WS-18.7's half; personality api.py responses and logs are clean, and the analytics exception text is in logs only (WS-18.13).
+- [ ] (from WS-18.7) WS-11.11: send lower-case enum values in the /detect sources list.
+- [x] (from WS-18.7) Personality events.py:240 error=str(e) needs an owner task. (done by the controller at the hold of WS-18.7)
+- [x] (from WS-18.7) Personality src/ml/llm_detector.py lines 125, 253, 256 and 257 log str(e) or str(last_error), and a parse error there can quote model output about the user. src/events.py:240 has the same defect. Both files need an owner. (done by the controller at the hold of WS-18.7)
+- [ ] (from WS-18.7) A-3 (WS-15.11 and WS-18.7): the personality api.py half, responses and logs, is now done and can be ticked. The shared erasure_store_failed line keeps its own open hand-off from WS-14.5.
+- [x] (from WS-18.7) R0-SPEC-1: the controller either declares src/ml/multimodal.py and tests/test_multimodal.py for WS-18.7 (the one-line fix and test cases are in the report's 'Fix round 2' section), or assigns an owner for the parked item. No plan or brief names a task that wires MultimodalFusion. (done by the controller at the hold of WS-18.7)
+- [ ] (from WS-18.7) If the finding is parked: add to the 'Voice modality' row of docs/POST-MVP-BACKLOG.md that MultimodalFusion._build_trait_scores must return [] when modalities_used is empty, with one test, before anything calls fuse_with_metadata.
+- [x] (from WS-18.7) Still open from earlier rounds: personality src/events.py:240 and src/ml/llm_detector.py:125, 253, 256, 257 log exception text. Neither file is declared here, and both need an owner. (done by the controller at the hold of WS-18.7)
+- [ ] (from WS-09.11) WS-04.10: call configure_service_audit(name, pool, strict=spec_is_strict(spec)). It refuses pool=None. The wiring and the key as a required strict secret (its half of handoffs.md:48) are still open. No shutdown closer is needed.
+- [ ] (from WS-09.11) WS-03.7: AUDIT_HMAC_RETIRED_KEYS_JSON is a JSON array of strings; blank means none. In a rotation, give every service the new key and the retired list in the same rollout, or a verifier without the new key reports unknown_key.
+- [ ] (from WS-09.11) WS-09.12: set the module-level gauges AUDIT_CHAIN_VERIFY_OK and AUDIT_CHAIN_TIP_SEQ. verify_chain() does not set them and raises on a database error. tip_seq and tip_hash are the last row in range, also when the chain is broken.
+- [ ] (from WS-09.11) WS-13.15, WS-15.15, WS-16.14: use await bounded(audit(...)).
+- [ ] (from WS-09.11) Every caller of audit(): never call it while holding a pooled connection.
