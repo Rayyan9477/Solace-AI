@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 161 | 5 | 51 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 159 | 7 | 51 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 13 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 27 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 29 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 17 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -247,7 +247,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-15.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-153-slot-019-creates-outcome_measures-with-forced-nullif-row-level-security) | Slot 019 creates `outcome_measures` with forced NULLIF row-level security | high | security-critical | Opus | yes | WS-17.3 | MVP-096, MVP-097 | `review` | built and reviewed clean, tree 79bcbc6; held patch until the W1 barrier |
 | [WS-02.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-029-a-leak-detector-that-actually-runs-and-query-timeouts-reported-as-query-timeouts) | A leak detector that actually runs, and query timeouts reported as query timeouts | low | standard | Sonnet | no | WS-02.8 | MVP-272, MVP-274 | `todo` |  |
 | [WS-04.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-048-phi-codec-warm-up-in-the-bootstrap) | PHI codec warm-up in the bootstrap | high | security-critical | Opus | yes | - | MVP-055 | `review` | built and reviewed clean, tree 33d05cb; held patch until the W1 barrier |
-| [WS-04.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-049-edge-services-render-httpexception-as-the-uniform-error-envelope) | Edge services render HTTPException as the uniform error envelope | medium | standard | Sonnet | no | - | support | `todo` |  |
+| [WS-04.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-049-edge-services-render-httpexception-as-the-uniform-error-envelope) | Edge services render HTTPException as the uniform error envelope | medium | standard | Sonnet | no | - | support | `in-progress` | stacked on held patches |
 | [WS-05.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0510-rest-contracts-client-protocol-contracts-and-the-contract-coverage-guard) | REST contracts: client protocol contracts and the contract-coverage guard | medium | standard | Sonnet | no | - | MVP-357 | `todo` |  |
 | [WS-05.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0511-w2-chat-journey-e2e-written-red) | W2 chat journey E2E written red | high | safety-critical | Opus | yes | - | MVP-039 | `todo` |  |
 | [WS-09.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-096-history-trimming-keeps-system-messages-and-pinned-context) | History trimming keeps system messages and pinned context | medium | standard | Sonnet | no | - | MVP-205 | `review` | built and reviewed clean, tree 8531d2a; held patch until the W1 barrier |
@@ -312,7 +312,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-10.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1016-orchestrator-to-safety-check-contract-if-11) | Orchestrator-to-safety /check contract (IF-11) | blocker | standard | Sonnet | no | - | MVP-017 | `todo` |  |
 | [WS-11.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-1113-agent-failures-surface-as-degraded-reasons-and-a-fallback-metric) | Agent failures surface as degraded reasons and a fallback metric | high | safety-critical | Opus | no | WS-11.10, WS-11.11, WS-11.12, WS-11.9 | MVP-076 | `todo` |  |
 | [WS-11.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-1115-api-handoff-and-the-client-contract-match-the-code-if-12) | API-HANDOFF and the client contract match the code (IF-12) | high | standard | Sonnet | no | WS-08.7, WS-11.12, WS-11.14, WS-11.7 | MVP-072 | `todo` |  |
-| [WS-14.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1412-consent-records-store-and-return-their-document-version-notifications-contracts-verify-against-the-internal-api) | Consent records store and return their document version; notification's contracts verify against the internal API | medium | standard | Sonnet | yes | WS-14.10 | MVP-220 | `todo` |  |
+| [WS-14.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1412-consent-records-store-and-return-their-document-version-notifications-contracts-verify-against-the-internal-api) | Consent records store and return their document version; notification's contracts verify against the internal API | medium | standard | Sonnet | yes | WS-14.10 | MVP-220 | `in-progress` | stacked on held patches |
 | [WS-15.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1512-no-invented-depression-plan-and-no-diagnosis-in-therapy-greetings) | No invented "Depression" plan and no diagnosis in therapy greetings | medium | standard | Sonnet | no | WS-15.11 | MVP-202 | `review` | built and reviewed clean, tree 25f95b9; held patch until the W1 barrier |
 | [WS-15.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1522-therapys-shared-llm-client-tests-follow-if-15-cr-5-of-ws-09) | Therapy's shared-LLM-client tests follow IF-15 (CR-5 of WS-09) | medium | standard | Sonnet | no | - | MVP-056, MVP-139 | `done` | pulled forward in PR #8 review, 9db8904; therapy 526 passed |
 | [WS-16.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1612-diagnosis-satisfies-the-orchestrator-contracts-and-status-requires-servicereaddiagnosis) | Diagnosis satisfies the orchestrator contracts and `/status` requires `service:read:diagnosis` | blocker | standard | Sonnet | no | WS-11.10, WS-16.11 | MVP-022, MVP-314 | `todo` |  |
