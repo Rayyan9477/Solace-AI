@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+from collections.abc import Collection
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -41,6 +42,7 @@ from .repository import (
     ConsentRepository,
     DuplicateEntityError,
     EntityNotFoundError,
+    RepositoryError,
     UserPreferencesRepository,
     UserRepository,
 )
@@ -760,6 +762,49 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
         """
         async with self._acquire() as conn:
             return await conn.fetchval(query, self._hash(token), purpose, user_id)
+
+    async def complete_account_setup(
+        self,
+        token: str,
+        password_hash: str,
+        *,
+        roles: Collection[UserRole],
+        user_repository: UserRepository,
+    ) -> UUID | None:
+        """Use the token up and store the password in one transaction; ``user_repository`` is not used."""
+        # Locks the account first, so that its role, status and deletion cannot change before the commit. A call
+        # that waited here sees the changed account, but still the unused token: only the UPDATE decides who wins.
+        account_sql = """
+            SELECT u.id, u.role = ANY($2::text[]) AND u.status = $3 AND u.deleted_at IS NULL AS allowed
+            FROM public.account_tokens t JOIN public.users u ON u.id = t.user_id
+            WHERE t.token_hash = $1 AND t.purpose = 'account_setup' AND t.used_at IS NULL AND t.expires_at > now()
+            FOR NO KEY UPDATE OF u
+        """
+        consume_sql = """
+            UPDATE public.account_tokens SET used_at = now()
+            WHERE token_hash = $1 AND purpose = 'account_setup' AND used_at IS NULL AND expires_at > now()
+            RETURNING user_id
+        """
+        store_sql = "UPDATE public.users SET password_hash = $2, updated_at = now() WHERE id = $1"
+        token_hash = self._hash(token)
+        try:
+            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+                account = await conn.fetchrow(
+                    account_sql, token_hash, [role.value for role in roles], AccountStatus.ACTIVE.value)
+                if account is None:
+                    return None
+                if not account["allowed"]:
+                    logger.warning("account_setup_refused", user_id=str(account["id"]))
+                    return None
+                if await conn.fetchval(consume_sql, token_hash) is None:
+                    return None
+                if await conn.execute(store_sql, account["id"], password_hash) != "UPDATE 1":
+                    raise EntityNotFoundError("User", account["id"])  # rolls the used token back
+        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+            logger.error("account_setup_write_failed_postgres", error_type=type(e).__name__)
+            # ``from None``: asyncpg's text can quote the whole row or the bind value, and so the hash.
+            raise RepositoryError("Account setup could not be stored") from None
+        return account["id"]
 
     async def revoke(self, user_id: UUID, purpose: AccountTokenPurpose) -> int:
         """Mark the user's unused tokens of this purpose used."""

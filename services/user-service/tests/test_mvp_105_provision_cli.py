@@ -508,7 +508,7 @@ def test_mvp_105_a_store_failure_is_not_reported_as_a_bad_link(env, monkeypatch)
     assert "store down" not in response.text
 
 
-@pytest.mark.parametrize("step", ["get_by_id", "update"])
+@pytest.mark.parametrize("step", ["get_by_id", "set_password_hash"])
 def test_mvp_105_a_failed_password_write_is_a_500_and_sets_no_password(env, monkeypatch, step) -> None:
     _, lines = _run(env, *REQUIRED)
 

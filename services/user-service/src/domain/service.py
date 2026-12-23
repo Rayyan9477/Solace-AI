@@ -801,6 +801,7 @@ class UserService:
 
         Business Rules:
         - The token works once, for 72 hours, and only for an ACTIVE clinician or admin
+        - The token is used up only if the password is stored: after a failure or a refusal it still works
         - Every other case is INVALID_TOKEN: the caller cannot tell which
         - The caller checks the password policy first, so a weak password does not use the token up
 
@@ -816,17 +817,11 @@ class UserService:
             if self._account_tokens is None:
                 logger.warning("account_setup_tokens_unavailable")
                 return invalid_token
-            user_id = await self._account_tokens.consume(token, "account_setup")
+            user_id = await self._account_tokens.complete_account_setup(
+                token, new_password_hash, roles=PRIVILEGED_ROLES, user_repository=self._user_repo,
+            )
             if user_id is None:
                 return invalid_token
-            user = await self._user_repo.get_by_id(user_id)
-            if not user or user.role not in PRIVILEGED_ROLES or user.status != AccountStatus.ACTIVE:
-                logger.warning("account_setup_refused", user_id=str(user_id))
-                return invalid_token
-
-            user.password_hash = new_password_hash
-            user.updated_at = datetime.now(timezone.utc)
-            await self._user_repo.update(user)
 
             self._stats["password_changes"] += 1
             logger.info("account_setup_completed", user_id=str(user_id))

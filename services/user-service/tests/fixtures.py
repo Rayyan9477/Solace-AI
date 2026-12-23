@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -263,6 +263,18 @@ class InMemoryUserRepository(UserRepository):
                 self._backup.discard(user_id)
             return True
 
+    async def set_password_hash(self, user_id: UUID, password_hash: str, *, roles: Collection[UserRole]) -> bool:
+        """Write only the password of an ACTIVE, undeleted account with one of ``roles``."""
+        async with self._lock:
+            if await self.get_by_id(user_id) is None:
+                return False
+            user = self._users[user_id]  # the stored row: a change made since the read counts
+            if user.role not in roles or user.status != AccountStatus.ACTIVE or user.deleted_at is not None:
+                return False
+            user.password_hash = password_hash
+            user.updated_at = datetime.now(timezone.utc)
+            return True
+
     # --- Testing Utilities ---
 
     def clear(self) -> None:
@@ -415,6 +427,7 @@ class InMemoryAccountTokenRepository(AccountTokenRepository):
         self._now = now
         self._rows: dict[str, dict[str, Any]] = {}
         self.issued: list[tuple[UUID, str, str]] = []  # user id, purpose, raw token
+        self._setup_lock = asyncio.Lock()
 
     @staticmethod
     def _hash(token: str) -> str:
@@ -438,6 +451,30 @@ class InMemoryAccountTokenRepository(AccountTokenRepository):
             return None
         row["used_at"] = now
         return row["user_id"]
+
+    async def complete_account_setup(
+        self,
+        token: str,
+        password_hash: str,
+        *,
+        roles: Collection[UserRole],
+        user_repository: InMemoryUserRepository,
+    ) -> UUID | None:
+        """Use the token up and store the password; a refusal or a failure makes the token usable again."""
+        async with self._setup_lock:
+            user_id = await self.consume(token, "account_setup")
+            if user_id is None:
+                return None
+            stored = False
+            try:
+                stored = await user_repository.set_password_hash(user_id, password_hash, roles=roles)
+            finally:
+                if not stored:
+                    self._rows[self._hash(token)]["used_at"] = None
+            if not stored:
+                logger.warning("account_setup_refused", user_id=str(user_id))
+                return None
+            return user_id
 
     async def revoke(self, user_id: UUID, purpose: str) -> int:
         """Mark the user's unused tokens of this purpose used."""

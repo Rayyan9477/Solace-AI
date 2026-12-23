@@ -63,9 +63,12 @@ If the two result lines were printed, the account is complete.
   password does not use the link up.
 - The link's page calls `POST /api/v1/users/account-setup` with `{"token": "...", "new_password": "..."}`. It
   answers 204, or 400 with the code `INVALID_TOKEN` (used, expired or unknown) or `WEAK_PASSWORD`.
-- A 500 with the code `CHANGE_FAILED` means that the database failed and no password change was confirmed. The link can
-  be used up all the same. Ask the clinician to try the link once more, then to try to log in with the password they
-  chose. If both fail, follow the next section.
+- `INVALID_TOKEN` also covers an account that is suspended, deleted or no longer a clinician or admin. That does not use
+  the link up: for a suspended account it works again, within its 72 hours, once the account is active.
+- A 500 with the code `CHANGE_FAILED` means that the database failed. The link is used up only together with the password
+  change, so ask the clinician to try the same link again. If it now answers `INVALID_TOKEN`, the first try may have
+  been stored just before the connection broke: ask them to log in with the password they chose then. If that fails
+  too, follow the next section.
 - Ask the clinician to confirm that they can log in. Someone on call who never used the link still gets pages, but
   cannot log in.
 

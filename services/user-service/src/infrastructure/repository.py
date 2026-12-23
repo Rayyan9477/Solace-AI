@@ -10,6 +10,7 @@ Principles: Repository Pattern, Dependency Inversion, Interface Segregation
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import UUID
@@ -19,7 +20,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from ..domain.entities import User, UserPreferences
-from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType
+from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 logger = structlog.get_logger(__name__)
 
@@ -492,6 +493,36 @@ class AccountTokenRepository(ABC):
 
         Returns:
             The token's user id, or None for an unknown, used, expired or refused token
+        """
+        pass
+
+    @abstractmethod
+    async def complete_account_setup(
+        self,
+        token: str,
+        password_hash: str,
+        *,
+        roles: Collection[UserRole],
+        user_repository: UserRepository,
+    ) -> UUID | None:
+        """
+        Use an ``account_setup`` token up and store the password it sets, both or neither (WS-14.F1).
+
+        Only the password hash and the update time are written, so a change made to the account in between is
+        kept. After a refusal or a failure the token still works. Of several concurrent calls at most one gets
+        the user id.
+
+        Args:
+            token: Raw token
+            password_hash: New password (pre-hashed)
+            roles: The account must have one of these roles, be ACTIVE and not be deleted
+            user_repository: Store of the account; a database implementation writes the row itself
+
+        Returns:
+            The user id, or None for an unknown, used or expired token or a refused account
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes neither the token nor the hash.
         """
         pass
 
