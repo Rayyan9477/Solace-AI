@@ -65,7 +65,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] WS-13.8 (from lane A, CR-2): notification `/ready` says the crisis consumer runs while it polls nothing; readiness must reflect poll progress (last successful poll age) via WS-06.8's `plane.readiness()`. WS-04.7 CrisisConsumerStalled stays the backstop.
 - [ ] WS-04.10 (from lane A, SEC-4 audit half): `src/solace_security/audit.py:80-81` uses a plain-hash fallback in production when `AUDIT_HMAC_KEY` is unset; make the key a required strict secret and refuse the fallback in staging too.
 - [ ] WS-03.15 (from lane A): `docs/STAGING-BRINGUP.md:116` still curls `/health` on direct ports; external monitors use `/live` because `/ready` and `/health` are 404 at the edge; document the strict `ENVIRONMENT` rule and the https-only CORS rule.
-- [ ] WS-05.8 (from lane A, CR-3): when WS-14.9 lands the provisioning CLI, move the 8 crisis entries out of `tests/e2e/expected_failures.yaml` (they pin `No module named scripts\.provision_clinician`).
+- [x] WS-05.8 (from lane A, CR-3; done in WS-14.9): when WS-14.9 lands the provisioning CLI, move the 8 crisis entries out of `tests/e2e/expected_failures.yaml` (they pin `No module named scripts\.provision_clinician`).
 - [ ] WS-01 lock owner (D-16, from lane A): `tests/build/test_mvp_359` fails 2 cases on new advisories GHSA-vvf4-9x63-8xvv (dnspython 2.9.0) and GHSA-mf5v-w3w3-f6cg (opentelemetry-api 1.45.1) in `requirements.lock` and `requirements-dev.lock`; each needs a bump or an accepted-advisory entry. Feed drift, not caused by W0. Do before the W0 barrier regression is called green.
 
 ### Earlier hand-offs, still open
@@ -249,3 +249,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.6) WS-13.10: _in_flight keys are still (alert_id, page_seq), with 0 for an update. _last_tried is now keyed by the same pair.
 - [ ] (from WS-13.6) WS-12.F2 (D-06 clinical packet): record that an update the acknowledger does not get goes to the other primary and on-call clinicians and the fallback mailbox.
 - [ ] WS-13.10 (controller ruling 2026-12-23): when neither the care team nor the primary on-call tier has a reachable clinician, page 1 goes to the backup clinicians and the fallback mailbox at once. crisis_paging.py is declared for this. Own RED.
+- [x] (from WS-14.9) WS-05.8 / ledger: the 8 crisis entries are re-pinned (6 at rest_crisis_object, 2 at ws_connect), so handoffs.md:68 can be closed.
+- [ ] (from WS-14.9) WS-10/WS-11: the next reds are the missing crisis object in the REST chat response, and the WebSocket handshake the orchestrator refuses with 403.
+- [x] (from WS-14.9; met by WS-03.6 and WS-05.21) WS-03 (R-14-3) and WS-05 (R-14-6): add USER_SERVICE_FRONTEND_URL to the env contract, compose, prod and test overlays.
+- [ ] (from WS-14.9) WS-05: if strict moves to *_FILE secrets, provision_clinician in src/solace_testing/e2e.py must run through /app/docker/entrypoint.sh, because docker compose exec skips it. Today's compose files set none for user-service.
+- [ ] (from WS-14.9) Web client: add a /set-password?token= page that posts to /api/v1/users/account-setup.
+- [ ] (from WS-14.9) New task, owner decision: a way to reissue a lost or expired account-setup link.
+- [ ] (from WS-14.9) WS-14 (W3): the IF-08 audit event for provisioning.
+- [ ] (from WS-14.9) WS-14 (with the link-reissue task): add one repository method that, in one transaction, consumes the account_setup token and updates only password_hash, guarded by role, status and deleted_at. It also stops the full-row update from overwriting an on-call or status change made in between.
+- [ ] (from WS-14.9) WS-05: tests/e2e/test_crisis_alert_e2e.py:97-98 must assert r.status_code == 200 before it reads 'crisis'; then re-pin the 6 rest_crisis_object entries if the observed cause changes.
+- [ ] (from WS-14.9) Owner of src/solace_security/phi_protection.py: the country-code phone pattern starts with \b\+1, which never matches after a space or at the start of a line, and non-US numbers have no match either. E.164 numbers therefore reach the logs unmasked.

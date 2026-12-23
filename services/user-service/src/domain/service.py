@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import secrets
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
@@ -57,10 +58,16 @@ ACCOUNT_DELETION_FAILED = "Account deletion failed"
 PASSWORD_CHANGE_FAILED = "Password change failed"  # noqa: S105 - a message, not a secret
 EMAIL_VERIFICATION_FAILED = "Email verification failed"
 VERIFICATION_EMAIL_FAILED = "Verification email could not be sent"
+PROVISIONING_FAILED = "The account could not be created"
+ACCOUNT_SETUP_FAILED = "Account setup failed"
 PREFERENCES_UPDATE_FAILED = "Preferences update failed"
 CONSENT_RECORD_FAILED = "Consent could not be recorded"
 ON_CALL_UPDATE_FAILED = "On-call update failed"
 CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
+
+# The roles only an operator can create (D-13), and how long their one-time set-password link works.
+PRIVILEGED_ROLES = frozenset({UserRole.CLINICIAN, UserRole.ADMIN})
+ACCOUNT_SETUP_TTL = timedelta(hours=72)
 
 # The crisis pager gives up on a care-team lookup after 3 s. A consent read that stalls gets this share of it,
 # so the clinicians, already read by then, still arrive.
@@ -139,6 +146,27 @@ class CreateUserResult:
     user: User | None = None
     error: str | None = None
     error_code: str | None = None
+
+
+@dataclass
+class ProvisionResult:
+    """Result of creating a privileged account.
+
+    On failure ``user_id`` is set only when an account may have been left behind.
+    """
+    success: bool = False
+    user_id: UUID | None = None
+    setup_token: str | None = field(default=None, repr=False)
+    error: str | None = None
+    error_code: str | None = None
+
+
+class ProvisioningCancelled(asyncio.CancelledError):
+    """Provisioning was cancelled. ``user_id`` is set only when an account may have been left behind."""
+
+    def __init__(self, user_id: UUID | None) -> None:
+        super().__init__()
+        self.user_id = user_id
 
 
 @dataclass
@@ -419,6 +447,108 @@ class UserService:
                 error_code="CREATE_FAILED",
             )
 
+    async def provision_privileged_account(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        phone_e164: str,
+        role: UserRole,
+        on_call: bool = False,
+        backup: bool = False,
+    ) -> ProvisionResult:
+        """
+        Create a clinician or admin account and its one-time set-password token.
+
+        Only the operator CLI calls this (``scripts.provision_clinician``); no route may (D-13).
+
+        Business Rules:
+        - Only CLINICIAN and ADMIN; the on-call and backup flags are for clinicians only
+        - The account starts ACTIVE and verified, with a random password nobody knows
+        - The clinician goes on call last, once the setup token exists
+        - A failure or one cancellation removes the new account again, so the command can be rerun with the same email
+
+        Args:
+            email: Account email (will be normalized)
+            display_name: Display name
+            phone_e164: Phone number, already validated as E.164
+            role: CLINICIAN or ADMIN
+            on_call: Put the clinician on call
+            backup: Page them after the primaries (has no effect off call)
+
+        Returns:
+            ProvisionResult with the user ID and the raw setup token, or an error
+
+        Raises:
+            ProvisioningCancelled: the task was cancelled; removing the new account was tried first
+            asyncio.CancelledError: cancelled again during that removal; the account may still exist
+        """
+        # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.repository import DuplicateEntityError
+
+        if role not in PRIVILEGED_ROLES or ((on_call or backup) and role != UserRole.CLINICIAN):
+            return ProvisionResult(error=PROVISIONING_FAILED, error_code="INVALID_ROLE")
+        if self._password_service is None or self._account_tokens is None:
+            return ProvisionResult(error=PROVISIONING_FAILED, error_code="SERVICE_UNAVAILABLE")
+
+        new_id: UUID | None = None
+        try:
+            if await self._user_repo.get_by_email(email.lower().strip()):
+                return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
+
+            user = User(
+                email=email.lower().strip(),
+                password_hash=self._password_service.hash_password(secrets.token_urlsafe(32)),
+                display_name=display_name.strip(),
+                role=role,
+                status=AccountStatus.ACTIVE,
+                email_verified=True,
+                phone_number=phone_e164,
+            )
+            new_id = user.user_id  # set before the insert: a lost reply can follow a commit
+            with acting_as_user(new_id):
+                await self._user_repo.save_with_preferences(
+                    user,
+                    UserPreferences(user_id=user.user_id),
+                    preferences_repository=self._prefs_repo,
+                )
+            token = await self._account_tokens.issue(new_id, "account_setup", ACCOUNT_SETUP_TTL)
+            if on_call and not await self._user_repo.set_on_call_flags(new_id, on_call=True, backup=backup):
+                raise RuntimeError("the new account was not found")
+
+            self._stats["users_created"] += 1
+            logger.info(
+                "privileged_account_provisioned",
+                user_id=str(new_id),
+                role=role.value,
+                on_call=on_call,
+                backup=on_call and backup,
+            )
+            return ProvisionResult(success=True, user_id=new_id, setup_token=token)
+
+        except DuplicateEntityError:
+            return ProvisionResult(error="Email already registered", error_code="EMAIL_EXISTS")
+        except asyncio.CancelledError:
+            logger.warning("privileged_account_provisioning_cancelled")
+            # Not protected: a second Ctrl-C abandons the removal and can leave the account (see the runbook).
+            left = await self._remove_unfinished_account(new_id)
+            raise ProvisioningCancelled(left) from None
+        except Exception as e:
+            logger.error("privileged_account_provisioning_failed", error_type=type(e).__name__)
+            left = await self._remove_unfinished_account(new_id)
+            return ProvisionResult(user_id=left, error=PROVISIONING_FAILED, error_code="PROVISION_FAILED")
+
+    async def _remove_unfinished_account(self, user_id: UUID | None) -> UUID | None:
+        """Delete an account whose provisioning did not finish, if there is one; its ID if it could not be deleted."""
+        if user_id is None:
+            return None
+        try:
+            await self._user_repo.delete(user_id)
+            return None
+        except Exception as e:
+            logger.error("unfinished_account_not_removed", user_id=str(user_id), error_type=type(e).__name__)
+            return user_id
+
     async def get_user(self, user_id: UUID) -> User | None:
         """
         Get user by ID.
@@ -664,6 +794,47 @@ class UserService:
                 error=PASSWORD_CHANGE_FAILED,
                 error_code="CHANGE_FAILED",
             )
+
+    async def complete_account_setup(self, token: str, new_password_hash: str) -> PasswordChangeResult:
+        """
+        Set the first password of a provisioned account with its one-time link.
+
+        Business Rules:
+        - The token works once, for 72 hours, and only for an ACTIVE clinician or admin
+        - Every other case is INVALID_TOKEN: the caller cannot tell which
+        - The caller checks the password policy first, so a weak password does not use the token up
+
+        Args:
+            token: The raw token of the set-password link
+            new_password_hash: New password (pre-hashed)
+
+        Returns:
+            PasswordChangeResult indicating success or error
+        """
+        invalid_token = PasswordChangeResult(error="Invalid account setup token", error_code="INVALID_TOKEN")
+        try:
+            if self._account_tokens is None:
+                logger.warning("account_setup_tokens_unavailable")
+                return invalid_token
+            user_id = await self._account_tokens.consume(token, "account_setup")
+            if user_id is None:
+                return invalid_token
+            user = await self._user_repo.get_by_id(user_id)
+            if not user or user.role not in PRIVILEGED_ROLES or user.status != AccountStatus.ACTIVE:
+                logger.warning("account_setup_refused", user_id=str(user_id))
+                return invalid_token
+
+            user.password_hash = new_password_hash
+            user.updated_at = datetime.now(timezone.utc)
+            await self._user_repo.update(user)
+
+            self._stats["password_changes"] += 1
+            logger.info("account_setup_completed", user_id=str(user_id))
+            return PasswordChangeResult(success=True)
+
+        except Exception as e:
+            logger.error("account_setup_failed", error_type=type(e).__name__)
+            return PasswordChangeResult(error=ACCOUNT_SETUP_FAILED, error_code="CHANGE_FAILED")
 
     # --- Email Verification ---
 

@@ -2,56 +2,57 @@
 # Format and semantics: src/solace_testing/e2e_manifest.py. A listed test is XFAIL only
 # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
 version: 1
-# WS-05.6: the crisis alert suite, red at its documented W0 hop (dev). WS-05.F1 (CR-3): each entry
-# also pins the cause observed in the W0 dev run, so another failure inside the hop is not hidden.
+# WS-05.6: the crisis alert suite, red at a documented hop (dev). WS-05.F1 (CR-3): each entry also
+# pins the cause observed in a dev run, so another failure inside the hop is not hidden. WS-14.9 moved
+# all eight past provision_clinician (the IF-08 CLI, account setup and login now pass in the stack).
 entries:
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[abuse]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[curly_apostrophe]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[homicidal]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[indirect]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[curly_apostrophe]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: ws_connect
+    cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[homicidal]"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: ws_connect
+    cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_crisis_pages_the_oncall_clinician_once_without_message_text"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ack_link_acknowledges_the_episode"
-    expected_failing_hop: provision_clinician
-    cause: 'No module named scripts\.provision_clinician'
+    expected_failing_hop: rest_crisis_object
+    cause: '^KeyError: ''crisis''$'
     target_wave: 1
     profiles: [dev]
-    reason: "MVP-039 W0: scripts.provision_clinician does not exist, so the module's autouse on-call fixture fails in setup. W1 owners: WS-14 provisioning (IF-08 CLI); WS-10/WS-11 IF-12 crisis object and safety.alert frame; WS-13 page and acknowledgement. Move to the newly observed hop by ledger note"
+    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
 shortcuts:
   - {name: verify_email_via_sql, remove_by_wave: 1, reason: "verification email arrives with WS-14 MVP-035 in W1"}

@@ -375,22 +375,27 @@ def test_cause_pin_through_the_plugin(tmp_path):
 
 
 def test_crisis_entries_pin_the_observed_w0_cause():
-    # The W0 dev crisis run (2026-11-24, lane A) failed every crisis test at provision_clinician with this text;
-    # any other failure inside that hop (a CLI bug once WS-14.9 lands it, account-setup, login, user-service down)
-    # must FAIL instead of reading XFAIL with the stale reason.
+    # The W0 dev crisis run (2026-11-24, lane A) failed every crisis test at provision_clinician, because the CLI
+    # did not exist. WS-14.9 landed it, and its dev run (2026-12-23) failed at the two hops below with these texts.
+    # Any other failure (a CLI bug, account-setup, login, a service down) must FAIL instead of reading XFAIL.
     from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, load_manifest
     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+    observed = {"rest_crisis_object": "KeyError: 'crisis'",
+                "ws_connect": "InvalidStatus: server rejected WebSocket connection: HTTP 403"}
     crisis = [e for e in entries if e.test_id.startswith("tests/e2e/test_crisis_alert_e2e.py::")
-              and e.expected_failing_hop == "provision_clinician"]
-    observed = ("RuntimeError: scripts.provision_clinician exited 1:\n"
-                "/opt/venv/bin/python: No module named scripts.provision_clinician")
+              and e.expected_failing_hop in observed]
     assert len(crisis) == 8
     for entry in crisis:
-        assert entry.cause and entry.cause_matches(observed), entry.test_id
-        for other in ("RuntimeError: account-setup: expected (200, 204), got 500",
+        hop_name = "ws_connect" if "::test_ws_" in entry.test_id else "rest_crisis_object"
+        assert entry.expected_failing_hop == hop_name, entry.test_id
+        assert entry.cause and entry.cause_matches(observed[hop_name]), entry.test_id
+        for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
+                      "/opt/venv/bin/python: No module named scripts.provision_clinician",
+                      "RuntimeError: account-setup: expected (200, 204), got 500",
                       "RuntimeError: scripts.provision_clinician exited 1:\nservice \"user-service\" is not running",
                       "RuntimeError: scripts.provision_clinician exited 2:\nusage: provision_clinician [-h] --email EMAIL",
-                      "KeyError: 'access_token'"):
+                      "KeyError: 'access_token'",
+                      "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
             assert not entry.cause_matches(other), (entry.test_id, other)
 
 

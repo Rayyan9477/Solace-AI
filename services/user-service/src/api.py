@@ -20,9 +20,10 @@ import structlog
 from solace_security.middleware import AuthenticatedUser, require_roles
 
 from .domain.entities import UserPreferences
-from .domain.value_objects import ConsentType
+from .domain.value_objects import ConsentType, PasswordPolicy
 from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
 from .infrastructure.jwt_service import TokenPayload
+from .infrastructure.password_service import PasswordService
 # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
 # until WS-08 re-points it; tests import get_current_user).
 from .api_deps import (  # noqa: F401
@@ -88,6 +89,12 @@ class UpdatePreferencesRequest(BaseModel):
     accessibility_screen_reader: bool | None = None
 
 
+class AccountSetupRequest(BaseModel):
+    """Set the first password of a provisioned account."""
+    token: str = Field(..., min_length=1, max_length=256, description="Token of the one-time set-password link")
+    new_password: str = Field(..., max_length=128, description="New password")
+
+
 class ConsentRequest(BaseModel):
     """Record consent request."""
     consent_type: str = Field(..., description="Type of consent")
@@ -114,7 +121,11 @@ _ERROR_MESSAGES = {
     "INVALID_ROLE": "Only clinicians can be set on-call",
     "NOT_FOUND": "Clinician or patient not found",
     "CLINICIAN_NOT_ACTIVE": CLINICIAN_NOT_ACTIVE,
+    "INVALID_TOKEN": "This link is not valid, was already used or has expired",
 }
+
+# The rules of registration, which needs no special character.
+_ACCOUNT_SETUP_PASSWORD_POLICY = PasswordPolicy(require_special=False)
 
 
 def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
@@ -192,6 +203,39 @@ async def update_current_user_profile(
     logger.info("profile_updated", user_id=str(current_user.user_id), fields=list(updates.keys()))
 
     return user_to_response(result.user)
+
+
+# --- Account Setup Endpoint ---
+
+
+@router.post(
+    "/users/account-setup",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Users"],
+)
+async def complete_account_setup(
+    request_data: AccountSetupRequest,
+    user_service: UserService = Depends(get_user_service),
+    password_service: PasswordService = Depends(get_password_service),
+) -> None:
+    """Set a provisioned account's password with its one-time link (no login: the token is the credential)."""
+    # Checked first, so a refused password does not use the link up.
+    acceptable, reason = _ACCOUNT_SETUP_PASSWORD_POLICY.validate_password(request_data.new_password)
+    if not acceptable:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_error_detail("WEAK_PASSWORD", reason or "Password is not acceptable"),
+        )
+
+    result = await user_service.complete_account_setup(
+        request_data.token, password_service.hash_password(request_data.new_password),
+    )
+    if not result.success:
+        raise HTTPException(
+            status_code=(status.HTTP_400_BAD_REQUEST if result.error_code == "INVALID_TOKEN"
+                         else status.HTTP_500_INTERNAL_SERVER_ERROR),
+            detail=_error_detail(result.error_code, "Account setup failed"),
+        )
 
 
 # --- Preferences Endpoints ---
