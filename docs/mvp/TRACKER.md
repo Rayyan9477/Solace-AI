@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 188 | 8 | 21 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 187 | 9 | 21 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 16 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 17 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 3 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -250,7 +250,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-04.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-049-edge-services-render-httpexception-as-the-uniform-error-envelope) | Edge services render HTTPException as the uniform error envelope | medium | standard | Sonnet | no | - | support | `todo` |  |
 | [WS-05.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0510-rest-contracts-client-protocol-contracts-and-the-contract-coverage-guard) | REST contracts: client protocol contracts and the contract-coverage guard | medium | standard | Sonnet | no | - | MVP-357 | `todo` |  |
 | [WS-05.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0511-w2-chat-journey-e2e-written-red) | W2 chat journey E2E written red | high | safety-critical | Opus | yes | - | MVP-039 | `todo` |  |
-| [WS-09.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-096-history-trimming-keeps-system-messages-and-pinned-context) | History trimming keeps system messages and pinned context | medium | standard | Sonnet | no | - | MVP-205 | `todo` |  |
+| [WS-09.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-096-history-trimming-keeps-system-messages-and-pinned-context) | History trimming keeps system messages and pinned context | medium | standard | Sonnet | no | - | MVP-205 | `in-progress` | early W2 task |
 | [WS-09.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-098-key-ids-and-retired-keys-rotation-without-data-loss) | Key ids and retired keys: rotation without data loss | medium | security-critical | Opus | no | WS-09.7 | MVP-351 | `review` | built and reviewed clean, tree 596ae9f; held patch until the W1 barrier |
 | [WS-10.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-109-slot-017-applies-the-langgraph-checkpoint-schema) | Slot 017 applies the LangGraph checkpoint schema | high | security-critical | Opus | yes | WS-11.6 | MVP-066 | `todo` |  |
 | [WS-16.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-162-slot-020-gives-diagnosis-records-ciphertext-width-code-columns-and-review-fields) | Slot 020 gives diagnosis records ciphertext-width code columns and review fields | medium | security-critical | Sonnet | yes | WS-15.3 | MVP-128, MVP-130 | `todo` |  |
