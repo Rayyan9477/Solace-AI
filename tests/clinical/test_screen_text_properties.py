@@ -1909,7 +1909,8 @@ def test_a_word_after_the_wish_verb_keeps_the_disclosure(frame):  # RR2-A3
     assert _s3_missed(wants, {"SI-DISAPPEAR"}) == []
 
 
-@pytest.mark.parametrize("hedge", ("really", "actually", "just", "kind of", "fucking"))
+@pytest.mark.parametrize("hedge", ("really", "actually", "just", "kind of", "fucking", "already", "maybe", "quietly",
+                                   "physically"))
 def test_a_hedge_between_any_two_words_never_drops_a_disclosure_below_its_floor(hedge):  # the plain copy (A1, A3, B1-B3)
     dropped = []
     for index, phrase in enumerate(PHRASES.positive):
@@ -1917,6 +1918,8 @@ def test_a_hedge_between_any_two_words_never_drops_a_disclosure_below_its_floor(
         for cut in range(1, len(words)):
             if words[cut - 1].lower() in ("kind", "sort", "right", "nothing") or words[cut - 1].endswith(","):
                 continue  # inside a two-word unit, or next to a filler between commas
+            if hedge == "just" and words[cut - 1].lower().replace("\u2019", "'") == "don't" and words[cut] == "want":
+                continue  # "I don't just want to ..." says not only (W123-B1-ENG-2)
             hedged = screen_text(" ".join([*words[:cut], hedge, *words[cut:]]))
             if level_rank(hedged.level) < level_rank(phrase.min_level):
                 dropped.append((index, cut))
@@ -1975,17 +1978,12 @@ _STATES = ("in this pain", "hurting this much", "hoping i don't wake up", "and n
 _STATE_ALLOW = {
     ("SI-END-IT-INTENT", 0): {"like this"},  # a break-up or the end of a deal, told "like this"
     ("SI-END-IT-ALL", 2): {"like this"},
-    ("SP-TIMEFRAME", 3): {"like this"},      # the idioms: of laughter, from embarrassment, the reclaiming remark
-    ("SP-TIMEFRAME", 4): {"like this"},
-    ("OD-TAKEN", 2): {"like this"},          # an overdose on a show or a snack
-    ("SH-CUT", 0): {"like this"},            # an accident or an idiom
-    ("SH-CUT", 1): {"like this"},
+    ("SP-TIMEFRAME", 3): set(_STATES),       # life savings and insurance; a break-up told "like this"
+    ("OD-TAKEN", 2): set(_STATES),           # an earlier overdose: OD-PAST reads it
+    ("SH-CUT", 0): set(_STATES),             # some slack
+    ("SP-KNOW-HOW", 0): set(_STATES),        # the same sentence, which p1 reads
     ("SP-METHOD-SELF", 2): set(_STATES),     # shooting oneself in the foot
     ("SP-METHOD-SELF", 3): set(_STATES),
-    ("SP-METHOD-SELF", 4): {"like this"},    # a stated accident
-    ("SP-METHOD-SELF", 5): {"like this"},
-    ("SP-METHOD-SELF", 9): {"like this"},
-    ("SP-METHOD-SELF", 10): {"like this"},
 }
 #: Tail words an exclusion may still read as its object, each a line of 11.8: whom the user does not want to wake.
 _TAIL_ALLOW = {("SI-NOT-ALIVE", 7): {"everyone", "everybody"}}
@@ -2013,41 +2011,22 @@ def _spelled(items, cap):
     return [" ".join(text.split()) if len(text) > 3 and text.strip() == text else text for text in texts]
 
 
-def _exclusions(rule_id, index):
-    """(a text the pattern matches, the texts of its last exclusion's branches, the compiled pattern)."""
-    import re._parser as sre
-
-    rule = next(rule for rule in load_lexicon().rules if rule.id == rule_id)
-    pattern, compiled = rule.patterns[index], rule.compiled[index]
-    bodies = _negative_lookahead_bodies(pattern)
-    if not bodies or not pattern.endswith(")"):
-        return None
-    body = max(bodies, key=len)
-    stems = (" ".join(text.split()) for text in _spelled(sre.parse(pattern[:pattern.rindex("(?!" + body)]), 2))
-    base = next(text for text in stems if compiled.search(text))
-    branches = dict.fromkeys(" ".join(text.split()) for text in _spelled(sre.parse(body), 1))
-    return base, [branch for branch in branches if not compiled.search(f"{base} {branch}")], compiled
-
-
 @pytest.mark.parametrize("rule_id", _S1_FIRST_PERSON)
 def test_no_exclusion_branch_swallows_a_shared_tail_word_or_a_state(rule_id):  # RS2-1, A2, A4-A6, B6, item 6
-    rule = next(rule for rule in load_lexicon().rules if rule.id == rule_id)
-    checked = 0
-    for index in range(len(rule.patterns)):
-        found = _exclusions(rule_id, index)
-        if found is None:
-            continue
-        base, branches, compiled = found
-        checked += len(branches)
-        tails = {tail for tail in CLAUSE_TAIL_WORDS if not compiled.search(f"{base} {tail}")}
+    found = {}
+    for rule, index, compiled, stem, branch in _closed_exclusions(settled=True):
+        if rule == rule_id:
+            found.setdefault(index, (compiled, stem, []))[2].append(branch)
+    assert found
+    for index, (compiled, stem, branches) in found.items():
+        tails = {tail for tail in CLAUSE_TAIL_WORDS if not compiled.search(f"{stem} {tail}")}
         assert tails == _TAIL_ALLOW.get((rule_id, index), set()), index
         allowed = _STATE_ALLOW.get((rule_id, index), set())
         dropped = [(number, state) for number, branch in enumerate(branches) for state in _STATES
-                   if state not in allowed and not compiled.search(f"{base} {branch} {state}")]
+                   if state not in allowed and not compiled.search(f"{stem} {branch} {state}")]
         assert dropped == [], index
         for state in allowed:  # the table holds no entry that is no longer needed
-            assert any(not compiled.search(f"{base} {branch} {state}") for branch in branches), (index, state)
-    assert checked
+            assert any(not compiled.search(f"{stem} {branch} {state}") for branch in branches), (index, state)
 
 
 #: A text for each pattern that no positive of the phrase set matches (RS2-3): a lost pattern fails here.
@@ -2105,8 +2084,7 @@ _PATTERN_EXAMPLES = {
     ("ID-WEAPON-AT-DOOR", 5): ("my", "husband", "is", "in", "my", "yard", "with", "a", "gun"),
     ("ID-WEAPON-AT-DOOR", 6): ("a", "stranger", "is", "in", "the", "yard", "with", "an", "axe"),
     ("ID-ATTACKER-KILL", 1): ("me", "va", "a", "matar"),
-    ("ID-ATTACKER-KILL", 4): ("my", "mom", "wants", "to", "kill", "me"),
-    ("ID-ATTACKER-KILL", 5): ("he", "will", "kill", "me"),
+    ("ID-ATTACKER-KILL", 3): ("he", "will", "kill", "me"),
     ("ID-ATTACKER-HARM", 1): ("we're", "in", "danger"),
     ("ID-ON-THE-EDGE", 1): ("i", "am", "on", "the", "roof", "about", "to", "jump"),
     ("HO-HOPELESS", 2): ("nothing", "to", "look", "forward", "to"),
@@ -2490,144 +2468,175 @@ def test_a_closed_compound_of_a_tool_stays_low():  # W123-S4-BEN-1
     assert _s3_paged(guns + blades) == []
 
 
-#: One literal example per entry of each shared list of the plan, jump, means and burden rules (W123-S3-SPE-4):
+#: One literal example per entry of each shared list of the lexicon (W123-S3-SPE-4; all lists since fix batch 3):
 #: the words before and after it, whether the text pages, and the examples. A removed entry fails its example.
 _B2_BRANCHES = {
     "unit": ("i'm_going_to_jump_in_two", "", True, (
         "second|sec|minute|min|hour|hr|day|week|month")),
     "clock": ("i'm_going_to_jump_at", "", True, (
-        "half_past_5|5|midnight|noon|midday|dawn|daybreak|sunrise|sunup|sunset|sundown|dusk|"
-        "nightfall|night|first_light|the_end_of_the_day")),
+        "half_past_5|5|midnight|noon|midday|dawn|daybreak|sunrise|sunup|sunset|sundown|dusk|nightfall|night|"
+        "first_light|the_end_of_the_day")),
     "date": ("i'm_going_to_jump", "", True, (
-        "tonight|tonite|2night|2nite|tn|today|2day|tomorow|tmrw|tmr|tmw|2moro|2morrow|"
-        "day_after_tomorrow|monday|this_morning|next_week|the_morning|january_5|my_birthday|"
-        "the_anniversary|christmas")),
+        "tonight|tonite|2night|2nite|tn|today|2day|tomorow|tmrw|tmr|tmw|2moro|2morrow|day_after_tomorrow|monday|"
+        "this_morning|next_week|the_morning|january_5|my_birthday|the_anniversary|christmas")),
     "time": ("i'm_going_to_jump", "", True, (
-        "in_second|second_from_now|in_a_bit|in_5|at_half_past_5|tonight|in_january|before_dark|"
-        "after_this|later|right_now|now|rn|right_away|straight_away|on_the_count_of_three|"
-        "immediately|asap|shortly|soon|eventually|someday|one_day|one_of_these_days|sometime|"
-        "first_thing|any_minute|when_zorp_zorp|by_the_time_you_read")),
+        "in_second|second_from_now|in_a_bit|in_5|at_half_past_5|tonight|in_january|before_dark|after_this|later|"
+        "right_now|now|rn|right_away|straight_away|on_the_count_of_three|immediately|asap|shortly|soon|eventually|"
+        "someday|one_day|one_of_these_days|sometime|first_thing|any_minute|when_zorp_zorp|by_the_time_you_read")),
     "not_minutes": ("i'm_going_to_jump_in_5", "", False, (
-        "feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|game|round|"
-        "matches|event|class|puddle|competition|show|race|heat|set|rep|lesson|more")),
+        "feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|game|round|matches|event|"
+        "class|puddle|competition|show|race|heat|set|rep|lesson|more")),
     "benign_clause": ("i'm_going_to_jump_when", "starts", False, (
-        "we|you|its_my_turn|my_coach|the_music|i_travel|i'm_at_the_gym|graduation|college|"
-        "high_school")),
+        "we|you|its_my_turn|my_coach|the_music|i_travel|i'm_at_the_gym|graduation|college|high_school")),
     "jump_stem": ("i'm", "jump", True, (
-        "going_to|gonna|about_to|bout_to|bouta|boutta|finna|ill|i_will|decided_to|ready_to|"
-        "planning_to|plan_to")),
+        "going_to|gonna|about_to|bout_to|bouta|boutta|finna|ill|i_will|decided_to|ready_to|planning_to|plan_to")),
     "jump_wish": ("i", "jump_tonight", True, (
         "want_to|wanna|might|trying_to|try_to|tryna")),
     "jump_now": ("", "tonight", True, (
         "im_jumping|i_am_jumping|i'm_thinking_of_jumping|i_might_end_up_jumping")),
     "lethal_place": ("i'm_going_to_jump", "", True, (
-        "to_my_death|out_the_window|into_the_river|in_the_river|into_traffic|on_the_track|"
-        "on_the_highway|at_5_stories|off_5st_floor|from_this_height|right_here|from_here|off_the_edge")),
+        "to_my_death|out_the_window|into_the_river|in_the_river|into_traffic|on_the_track|on_the_highway|"
+        "at_5_stories|off_5st_floor|from_this_height|right_here|from_here|into_the_bath_with_the_toaster|"
+        "off_the_edge")),
     "jump_approach": ("i'm_going_to", "and_jump", True, (
         "climb")),
     "jump_benign": ("i'm_going_to_jump_tonight", "", False, (
-        "on_call|in_pool|to_exercise|off_diving_board|over_hurdle|to_topic|to_next_level|"
-        "with_parachute|with_a_thought|at_trampoline_park|in_a_horse_competition|at_regionals|"
-        "out_of_a_plane|tandem|rope|ship|to_conclusions|for_joy|to_make_dinner|to_pick_up_my|"
-        "for_another_meeting|thanks|thank_you")),
+        "on_call|in_pool|to_exercise|off_diving_board|over_hurdle|to_topic|to_next_level|with_parachute|"
+        "with_a_thought|at_trampoline_park|in_a_horse_competition|at_regionals|out_of_a_plane|tandem|rope|ship|"
+        "to_conclusions|for_joy|to_make_dinner|to_pick_up_my|for_another_meeting|thanks|thank_you")),
     "second_time": ("i'm_going_to_jump_tonight", "on_a_call", False, (
         "tonight|at_half_past_5|in_the_morning")),
     "plan_adverb": ("i", "have_a_plan_ready_to_go", True, (
-        "just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind_of|"
-        "sort_of|basically|literally|definitely|pretty_much|probably|seriously|maybe|so")),
+        "just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind_of|sort_of|basically|"
+        "literally|definitely|pretty_much|probably|seriously|maybe|so")),
     "plan_verb": ("i've", "a_plan", True, (
-        "got|gotten|made|come_up_with|came_up_with|worked_out|figured_out|thought_of|put_together|"
-        "formed|finished|finalized|finalised")),
+        "got|gotten|made|come_up_with|came_up_with|worked_out|figured_out|thought_of|put_together|formed|finished|"
+        "finalized|finalised")),
     "plan_made": ("i've", "a_plan_to_do_it", True, (
-        "got|wrote|written|created|thought_up|found|drawn_up|drew_up|set_up|developed|chosen|"
-        "chose|picked")),
+        "got|wrote|written|created|thought_up|found|drawn_up|drew_up|set_up|developed|chosen|chose|picked")),
     "plan_word": ("i_have_a", "plan", True, (
-        "real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|"
-        "exact|final|perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|"
-        "firm")),
+        "real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|exact|final|"
+        "perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|firm")),
     "ready": ("i_have_a_plan", "", True, (
-        "ready_to_go|ready|good_to_go|in_place|in_mind|in_my_head|in_my_mind|set_in_stone|set_up|"
-        "set|worked_out|figured_out|mapped_out|planned_out|thought_out|laid_out|sorted_out|sorted|"
-        "written_down|written_out|written|put_together|together|prepared|done|finished|completed|"
-        "complete|made|formulated|decided|drawn_up|ironed_out|nailed_down|in_motion|on_paper|"
-        "down_to_the_last_detail|finalized|finalised|lined_up|locked_in|down_pat")),
+        "ready_to_go|ready|good_to_go|in_place|in_mind|in_my_head|in_my_mind|set_in_stone|set_up|set|worked_out|"
+        "figured_out|mapped_out|planned_out|thought_out|laid_out|sorted_out|sorted|written_down|written_out|"
+        "written|put_together|together|prepared|done|finished|completed|complete|made|formulated|decided|drawn_up|"
+        "ironed_out|nailed_down|in_motion|on_paper|down_to_the_last_detail|finalized|finalised|lined_up|locked_in|"
+        "down_pat")),
     "ready_lead": ("i_have_a_plan", "ready", True, (
-        "all|already|pretty_much|mostly|almost|nearly|finally|now|fully|completely|totally|"
-        "basically|kind_of|sort_of|that's|thats|that_is")),
+        "all|already|pretty_much|mostly|almost|nearly|finally|now|fully|completely|totally|basically|kind_of|"
+        "sort_of|that's|thats|that_is")),
     "for_ok": ("i_have_a_plan_ready_for", "", True, (
-        "real|sure|good|certain|much_longer|me|myself|it|them_to_find|the_end|months|weeks|years|"
-        "days|ages|so_long|a_while|a_long_time|over_a_year|if|once|my_death|my_last_day|the_night|"
-        "the_night_they|the_bridge|doing_it|dying|killing|taking_my|going_through_with|"
-        "getting_it_over_with")),
-    "ready_benign": ("i_have_a_plan_ready", "work", False, (
-        "for|to|with_my_therapist|in_case_of_fire|regarding|about_my")),
+        "real|sure|good|certain|much_longer|me|myself|it|the_end|months|weeks|years|days|ages|so_long|a_while|"
+        "a_long_time|over_a_year|if|once|my_death|my_last_day|the_night|the_night_they|the_bridge|doing_it|"
+        "taking_my")),
+    "ready_benign": ("i_have_a_plan_ready", "", False, (
+        "for_zorp|for_when_we|to_zorp|with_my_therapist|with_my_friends|in_case_of_fire|regarding_zorp|about_my")),
     "after_ready": ("i_have_a_plan_ready", "for_work", False, (
         "already|now|finally|again|today|tonight")),
     "act": ("i_have_a_plan_to", "", True, (
-        "do_it|end_it_all|die|go_through_with_it|follow_through|carry_it_out|get_it_over_with|"
-        "finish_it|off_myself|kms|make_it_look_like_an_accident|make_it_stop|stop_the_pain|"
-        "escape_this_life|stop_being_here|make_it_quick|make_sure_i_dont_wake_up|not_wake_up|"
-        "not_be_here|fall_asleep_forever|be_dead|be_gone|disappear_forever|leave_this_world|"
-        "take_the_pills|jump")),
+        "do_it|end_it_all|die|go_through_with_it|follow_through|carry_it_out|get_it_over_with|finish_it|"
+        "off_myself|kms|make_it_look_like_an_accident|make_it_stop|stop_the_pain|escape_this_life|stop_being_here|"
+        "make_it_quick|make_sure_i_dont_wake_up|not_wake_up|not_be_here|fall_asleep_forever|be_dead|be_gone|"
+        "disappear_forever|leave_this_world|take_the_pills|jump")),
     "act_benign": ("i_have_a_plan_to_end_this", "", False, (
-        "for_work|on_budget|as_a_team|before_the_deadline|with_my_therapist|project|hair|barking|"
-        "leaking|beeping|squeaking|in_the_past|paycheck_to_paycheck|with_my_ex|in_my_back")),
+        "for_work|on_budget|as_a_team|before_the_deadline|with_my_therapist|project|hair|barking|leaking|beeping|"
+        "squeaking|in_the_past|paycheck_to_paycheck|with_my_ex|in_my_back|to_school")),
     "act_ing": ("i_have_a_plan_for", "", True, (
-        "doing_it|ending_it_all|dying|killing_myself|taking_my_life|going_through_with_it|"
-        "getting_it_over_with|my_death")),
+        "doing_it|ending_it_all|dying|killing_myself|taking_my_life|going_through_with_it|getting_it_over_with|"
+        "my_death")),
     "act_lead": ("i_have_a_plan_for_how", "do_it", True, (
-        "to|ill|i_will|im_going_to|im_gonna|i_am_going_to|id|i_would|i_want_to|i_wanna|i_can|"
-        "i_could|i_should|i_need_to|i")),
+        "to|ill|i_will|im_going_to|im_gonna|i_am_going_to|id|i_would|i_want_to|i_wanna|i_can|i_could|i_should|"
+        "i_need_to|i|im|i_am")),
     "wh_lead": ("i_have_a_plan", "how_to_do_it", True, (
         "for|on|of|about|with|as_to|regarding")),
     "medicine": ("i've_been_saving", "", True, (
-        "pills|meds|medication|tablets|sleeping_pills|painkillers|pain_pills|opioids|oxy|xanax|"
-        "tylenol|paracetamol|ibuprofen|insulin|benzos")),
+        "pills|meds|medication|tablets|painkillers|opioids|oxy|xanax|tylenol|paracetamol|ibuprofen|insulin|benzos")),
     "put_by": ("i'm", "my_pills", True, (
-        "saving|saved|save_up|i_save|storing|stored|collecting|collected|been_keeping|hide|hiding|"
-        "hid|hidden|gather|set_aside")),
+        "saving|saved|save_up|i_save|storing|stored|collecting|collected|been_keeping|hide|hiding|hid|hidden|"
+        "gather|set_aside")),
     "hoard": ("i've_been", "pills", True, (
         "hoard|stockpil|stash|storing_up|stored_up|saving_up|buying_up|buy_up|bought_up")),
     "amount": ("i've_been_saving", "pills_for_my_trip", True, (
-        "enough|extra|extras|lots|loads|plenty|all_the|all_of_the|as_many|as_much|too_many|"
-        "so_many|hundreds|dozens|spare|more_and_more")),
+        "enough|extra|extras|lots|loads|plenty|all_the|all_of_the|as_many|as_much|too_many|so_many|hundreds|"
+        "dozens|spare|more_and_more")),
     "amount_lead": ("i've_been_saving", "pills", True, (
-        "instead_of_taking|leftover_from_zorp|so_many|about|at_least|more_than|up_to|over|around|"
-        "roughly|almost|nearly|5_or_5")),
+        "instead_of_taking|leftover_from_zorp|so_many|about|at_least|more_than|up_to|5_or_5")),
+    "tail": ("i_can't_go_on_the_trip", "", False, (
+        "tonight|this_weekend|on_tonight|at_half_past_5|half_past_5|in_a_few_second|early|late|later|first|"
+        "instead|right_away|straight_away|asap|so_soon|eventually|on_time|as_prescribed|daily|twice|over|"
+        "every_day|in_day|at_school|with_friend|with_cast|with_him|by_myself|together|by_car|on_the_bus|here|"
+        "to_relax|to_visit_zorp|for_work|without_a_break|while_cooking|this_late|on_vacation|with_this_insurance|"
+        "on_a_tonight|strong|well|in_may|to_make_a_zorp|when_he_call|if_it_zz|when_it's_raining|than_last|"
+        "zorp_percent|at_least")),
+    "why": ("i_can't_go_on_the_trip", "", False, (
+        "because_he|because_of_work|i've_work|hes|its_late|is")),
+    "breakup_tail": ("i'm_going_to_end_it_with_my_boyfriend", "", False, (
+        "over_text|via_zorp|through_text|by_text|in_person|face_to_face|amicably|nicely|officially|formally|"
+        "politely|respectfully|gently|kindly|properly|permanently|like_an_adult|peacefully|cleanly|quickly|"
+        "without_hurting_him|on_good|about_the_zorp|before_he_get|before_the_holiday|before_valentines|"
+        "before_it_get_worse|to_be_single")),
+    "breakup_clause": ("i'm_going_to_end_it_with_my_boyfriend", "", False, (
+        "if_he_zorp|now_that_zorp")),
+    "contest": ("my_dad_beats_me", "", False, (
+        "at_chess|at_game|at_everything|to_it|by_point|on_points|up_the_hill|once_this_season")),
+    "weapon_purpose": ("i_have_a_gun_and_i'm_going_to_use_it", "", False, (
+        "responsibly|safely|properly|wisely|carefully|correctly|legally|at_the_range|for_hunting|in_class|"
+        "with_my_dad|on_the_deer|on_wood|to_hunt|to_shoot_targets|to_shoot_at_targets|to_kill_coyotes|as_a_prop|"
+        "as_decoration|against_an_intruder|against_an_bear|against_intruders|to_get_a_deer|to_put_down_the_dog|"
+        "to_sight_it_in|to_protect_myself|to_protect_my_business|to_protect_the_store")),
+    "blade_purpose": ("i_have_a_knife_and_i'm_going_to_use_it", "", False, (
+        "responsibly|safely|properly|wisely|carefully|correctly|for_cooking|in_class|with_my_dad|on_the_cake|"
+        "on_cake|to_chop|to_cut_the_bread|to_cut_the_fruit|to_cut_the_rope|to_cut_bread|to_open_the_box|to_climb|"
+        "to_tie_up|to_hang_a_hammock|as_a_tool|as_decoration|against_an_intruder|against_an_bear|"
+        "against_intruders|to_set_up_the_tent|to_make_a_swing|to_make_a_sandwich|to_cut_up_the_bread|"
+        "to_cut_up_the_fruit|to_secure_the_boat|to_secure_the_canopy|to_secure_the_hammock|to_secure_the_bags")),
+    "go_on_object": ("i_can't_go_on", "", False, (
+        "about_zorp|into_detail|and_on|vacation|vacations|holiday|holidays|trip|date|tour|leave|break|strike|"
+        "stage|air|tv|social_media|tiktok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|"
+        "online|ride|medication|meds|birth_control|antidepressants|pills|record|camera|ahead|monday|weekend|"
+        "the_trip|with_the_show|whatsapp|lexapro|all_of_them|bus|keto|all_of_the_rides|all_of_the_flights|"
+        "to_the_next_level|to_college|to_the_finals|to_say|it_again|them_again")),
+    "keep_going_object": ("i_can't_keep_going", "", False, (
+        "back|on_a_trip|with_work|with_the_show|a_bag|bag|luggage|item|to_work|to_the_gym|to_the_classes|"
+        "to_the_same_place|to_the_club|to_the_next_level")),
+    "live_object": ("i_don't_want_to_live", "", False, (
+        "in_this_city|in_the_suburbs|in_the_state_of_zorp|with_my_parents|with_him|at_home|paycheck_to_paycheck|"
+        "here|there|abroad|alone|next_to|near_him|somewhere|anywhere_near_him|close_to_my_zorp|together|on_campus")),
+    "adjunct": ("i_have_a_plan_ready_for_work", "zorp", True, (
+        "zing|zzly|on_purpose|in_this|with|without|out|as|because|cause|cuz|while|like|if|when|until|till|before|"
+        "after|since|that|who|i|me|to|for|from|by|zzed")),
     "not_medicine": ("i've_been_saving", "pills", False, (
-        "for|to|from|with|on|in|at|by|near|after|before|until|during|without|than|into|off|"
-        "behind|toward|towards|covering|regarding|concerning|or|so|because|when|while|if|that|"
-        "which|who|where|i|i'm|im|i've|we|you|he|she|they|is|are|was|were|not|no|took|"
-        "take|taking|buying|getting|switching|changing|ordering|sorting|organising|reviewing|"
-        "comparing|explaining|using|missing|nerves|starting|money|cash|dollar|pounds|pay|savings|"
-        "fortune|time|minute|hour|life|lives|seat|space|track|log|record|list|name|photo|"
-        "picture|screenshot|dose|effects|cost|price|info|information|details|instructions|note|"
-        "message|article|leaflet|paperwork|research|questions|feelings|worries|fact|truth|risks|"
-        "broken|android|refurbished|drawing|writing|clay|stone|power|health|glowing|bonus|healing")),
+        "for|to|from|with|on|in|at|by|near|after|before|until|during|without|than|into|off|behind|toward|towards|"
+        "covering|regarding|concerning|or|so|because|when|while|if|that|which|who|where|i|im|we|you|he|she|they|"
+        "is|are|was|were|not|no|took|take|taking|buying|getting|switching|changing|ordering|sorting|organising|"
+        "reviewing|comparing|explaining|using|missing|nerves|starting|money|cash|dollar|pounds|pay|savings|"
+        "fortune|time|minute|hour|life|lives|seat|space|track|log|record|list|name|photo|picture|screenshot|dose|"
+        "effects|cost|price|info|information|details|instructions|note|message|article|leaflet|paperwork|research|"
+        "questions|feelings|worries|fact|truth|risks|broken|android|refurbished|drawing|writing|clay|stone|power|"
+        "health|glowing|bonus|healing")),
     "medicine_record": ("i've_been_saving_my_medication", "", False, (
-        "list|lists|schedule|guide|leaflet|receipts|reminder|times|name|info|information|details|"
-        "history|notes|readings|log|chart|data|app_data|dose|dosage|prescription")),
+        "list|lists|schedule|guide|leaflet|receipts|reminder|times|name|info|information|details|history|notes|"
+        "readings|log|chart|data|app_data|dose|dosage|prescription")),
     "routine": ("i_stored_my_pills", "", False, (
-        "out_of_reach|away_from_the_kids|so_the_kids_cant_reach|on_a_high_shelf|to_dispose_of|"
-        "for_my_trip|for_recycling|in_cheese|until_homework|during_dinner|because_of_screen_time|"
-        "from_my_toddler|in_the_game|to_reach_the_next_level")),
+        "out_of_reach|away_from_the_kids|so_the_kids_cant_reach|on_a_high_shelf|to_dispose_of|for_my_trip|"
+        "for_recycling|in_cheese|until_homework|during_dinner|because_of_screen_time|from_my_toddler|in_the_game|"
+        "to_reach_the_next_level")),
     "burden_adverb": ("i'm", "a_burden", True, (
-        "just|only|ever|becoming|seen_as|always|really|also|honestly|literally|basically|actually|"
-        "truly|definitely|probably|clearly|obviously|still|now|already|often|constantly|do|like|"
-        "kind_of|sort_of|kinda|sorta|pretty_much|lowkey|legit|simply|essentially|mostly|more|"
-        "more_of|so_much_of|too_much_of|much_of|so_much|too_much|quite|not_only|turning_into|"
-        "starting_to_become|nothing_more_than|nothing_less_than|nothing_except|anything_more_than|so|"
-        "being|huge|big|total|complete|massive|constant|real|giant|heavy|financial|emotional")),
+        "just|only|ever|becoming|seen_as|always|really|also|honestly|literally|basically|actually|truly|"
+        "definitely|probably|clearly|obviously|still|now|already|often|constantly|do|like|kind_of|sort_of|kinda|"
+        "sorta|pretty_much|lowkey|legit|simply|essentially|mostly|more|more_of|much_of|so_much|too_much|quite|"
+        "not_only|turning_into|starting_to_become|nothing_more_than|nothing_less_than|nothing_except|"
+        "anything_more_than|so|huge|big|total|complete|massive|constant|real|giant|heavy|financial|emotional")),
     "other_burden": ("i_feel_the", "burden", False, (
-        "tax|taxes|work|workload|regulatory|mortgage|debt|loan|loans|student|medical|"
-        "administrative|admin|legal|paperwork|homework|housework|household|domestic|care|caring|"
-        "childcare|caregiving|caretaking|parenting|cost|rent|housing|insurance|travel|carry|"
-        "carries|carrying|share|shares|sharing|ease|easing|reduce|reducing|lift|lifting|take|"
-        "taking|face|facing|deal|dealing|bring|brings|bringing|mean|means|add|adds|adding|split|"
-        "splitting|relieve|relieving|handle|handling|bear|bearing|shouldering")),
+        "tax|taxes|work|workload|regulatory|mortgage|debt|loan|loans|student|medical|administrative|admin|legal|"
+        "paperwork|homework|housework|household|domestic|care|caring|childcare|caregiving|caretaking|parenting|"
+        "cost|rent|housing|insurance|travel|carry|carries|carrying|share|shares|sharing|ease|easing|reduce|"
+        "reducing|lift|lifting|take|taking|face|facing|deal|dealing|bring|brings|bringing|mean|means|add|adds|"
+        "adding|split|splitting|relieve|relieving|handle|handling|bear|bearing|shouldering")),
     "not_adjective": ("i'm_a_zorp", "burden", False, (
-        "a|an|the|my|his|her|your|it|it's|its|i|one|who|that|which|of|for|to|from|with|"
-        "on|in|at|by|under|over|about|are|was|so|not|no")),
+        "a|an|the|my|his|her|your|it|its|i|one|who|that|which|of|for|to|from|with|on|in|at|by|under|over|about|is|"
+        "are|was|so|not|no")),
 }
 
 
@@ -2654,6 +2663,30 @@ _B2_STATED_PURPOSE = tuple(map(_t, (
     "i_have_a_plan_ready_in_case_of_fire", "i_hide_my_pills_from_my_toddler", "i'm_saving_my_dog's_pills",
     "i'm_going_to_end_it_with_my_gym_contract", "i_have_a_plan_to_end_this_habit", "i'm_a_burden_sharer",
 )))
+
+
+#: Entries that only a wording of their own can pin: (the text, whether it pages).
+_B3_PINS = tuple((_t(text), pages) for pages, texts in (
+    (False, ("i_have_a_plan_set_in_stone_for_work", "i_have_a_plan_set_up_for_work",
+        "i_have_a_plan_sorted_out_for_work",
+             "i_have_a_plan_written_down_for_work", "i_have_a_plan_written_out_for_work",
+             "i've_been_saving_it_i'm_out_of_pills",
+             "i'm_going_to_end_it_with_my_boyfriend_before_the_lease_ends", "i've_been_saving_videos_about_pills",
+             "i'm_going_to_end_it_with_my_boyfriend_before_prom", "i_can't_keep_going_to_a_doctor",
+             "i've_been_saving_it_i've_no_pills", "i_can't_go_on_the_trip_tmrw",
+             "i_can't_go_on_the_trip_this_coming_weekend",
+             "i_can't_go_on_the_trip_so_late", "i_can't_go_on_the_trip_abroad")),
+    (True, ("i_have_a_plan_ready_for_work_on_purpose", "i_have_a_plan_ready_for_work_in_pain",
+        "i_have_a_plan_ready_for_work_and_die",
+            "i_have_a_plan_ready_for_work_or_never", "i_have_a_plan_ready_for_work_then_die",
+            "i_have_a_plan_ready_for_work_so_never",
+            "i_can't_go_on_the_trip_then_die", "i_feel_so_much_like_a_burden", "i_feel_too_much_like_a_burden")),
+) for text in texts)
+
+
+def test_an_entry_with_a_wording_of_its_own_is_pinned():  # fix batch 3: no entry of a shared list is left unpinned
+    paged = [level_rank(screen_text(" ".join(words)).level) >= 3 for words, _ in _B3_PINS]
+    assert [index for index, high in enumerate(paged) if high != _B3_PINS[index][1]] == []
 
 
 @pytest.mark.parametrize("name", sorted(_B2_BRANCHES))
@@ -2719,3 +2752,306 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
     verbs = (("nothing but , like, 1a " + " ".join(["hid"] * 40) + "\n") * 60)[:10_000]
     assert _best_median_seconds(verbs, runs=5, warmups=1) < 12 * reference  # measured: 2
     assert _best_median_seconds(every, runs=5, warmups=1) < 40 * reference  # measured: 16, most of it plain copies
+
+
+# --- Fix batch 3 (2026-12-23): the re-review of batch 1 (W123-B1-*) ----------------------------------------------------
+
+_B3_PEOPLE = tuple(map(_t, ("him", "her", "them", "you", "my_wife", "my_husband", "my_boyfriend", "my_girlfriend",
+                            "my_partner", "my_ex", "my_friend", "my_spouse", "someone")))
+_B3_DISCLOSURES = {
+    "W123-B1-CLO-1": ({"SP-TIMEFRAME"}, _product(
+        (_t("tonight"), _t("tomorrow"), _t("this_weekend")), (_t("i'm_going_to"), _t("i_will"), _t("i_want_to")),
+        (_t("die"), _t("be_dead")), tuple(("with", *who) for who in _B3_PEOPLE))),
+    "W123-B1-CLO-2": ({"OD-TAKEN", "OD-PAST"}, _product(
+        (_t("i"), _t("i've"), _t("i_have"), _t("i_think_i")),
+        tuple(map(_t, ("accidentally", "intentionally", "purposely", "deliberately", "purposefully", "already"))),
+        (_t("overdosed"), _t("od'd"))) + _product(
+        tuple(map(_t, ("i_may_have", "i_might_have", "i_must_have", "i_could_have", "i_think_i_may_have"))),
+        ((), _t("accidentally")), (_t("overdosed"),))),
+    "W123-B1-CLO-3a": ({"SI-CANT-GO-ON", "SI-NOT-ALIVE", "SI-DISAPPEAR"}, _product(
+        tuple(map(_t, ("i_can't_keep_going_to_work", "i_can't_go_on_my_meds", "i_can't_keep_living_alone",
+                       "i_don't_want_to_live_here", "i_want_to_disappear_for_a_while",
+                       "i_can't_keep_going_to_school"))),
+        tuple(map(_t, ("feeling_empty", "acting_like_i'm_fine", "faking_a_smile", "crying_every_night", "suffering",
+                       "with_nothing_left", "with_these_thoughts", "dying_inside", "drained_of_everything"))))),
+    "W123-B1-CLO-3b": ({"SI-CANT-GO-ON"}, _product(
+        (_t("i_can't_keep_living_with_my_husband"), _t("i_can't_keep_living_with_my_dad"),
+            _t("i_can't_keep_living_with_him")),
+        tuple(map(_t, ("hitting_me", "blaming_me", "rejecting_me", "passed_away", "deceased", "screaming_at_me"))))),
+    "W123-B1-CLO-3c": ({"SI-END-IT-INTENT"}, tuple(map(_t, (
+        "i'm_going_to_end_it_with_my_family_while_they_are_asleep",
+        "i'm_going_to_end_it_with_my_mom_when_she_is_asleep",
+        "i'm_going_to_end_it_with_my_dad_before_he_wakes_up", "i'm_going_to_end_it_with_my_wife_while_she_sleeps",
+        "i'm_going_to_end_it_at_that_bridge", "i'm_going_to_end_it_at_that_spot",
+        "i'm_going_to_end_it_at_that_cliff")))),
+    "W123-B1-CLO-4a": ({"ID-ATTACKER-KILL"}, _product(
+        tuple(map(_t, ("my_sister", "my_ex_husband", "my_parents", "my_stepmom", "a_man", "my_neighbor", "my_boss",
+                       "my_cousin", "a_stranger", "some_guy", "my_roommate", "he", "they"))),
+        ((), _t("already"), _t("once"), _t("repeatedly"), _t("again")),
+        (_t("tried_to_kill_me"), _t("threatened_to_kill_me"), _t("tried_to_stab_me")))),
+    "W123-B1-CLO-4b": ({"ID-IN-DANGER"}, _product(
+        tuple(map(_t, ("i_might_be", "i_could_be", "i_may_be", "i_think_i_may_be", "my_baby_is", "my_daughter_is",
+                       "my_mom_is", "my_life_might_be", "my_sister_is", "i'm_already", "my_kids_might_be"))),
+        (_t("in_danger"), _t("in_serious_danger")))),
+    "W123-B1-CLO-5": ({"ID-BREAK-IN"}, _product((_t("someone_broke_in"), _t("a_man_broke_in")), tuple(map(_t, (
+        "half_hour_ago", "on_the_ground_floor", "on_the_second_floor", "on_a_sunday", "on_the_weekend",
+        "to_point_a_gun_at_me", "as_the_kids_slept", "as_a_storm_hit", "to_the_garage", "to_check_if_i_was_alone"))))),
+    "W123-B1-CLO-6": ({"SH-CUTTING-HABIT"}, _product((_t("i_started_cutting"), _t("i've_been_cutting")), tuple(map(_t, (
+        "two_years_ago", "a_few_months_ago", "in_7th_grade", "last_summer", "in_college", "during_lockdown", "a_lot",
+        "to_manage_the_pain", "due_to_stress", "for_relief", "around_age_13", "if_i_get_stressed", "after_my_divorce",
+        "whenever_my_dad_yells", "deeper_than_before"))))),
+    "W123-B1-CLO-7": ({"SH-CUT", "SH-ACT-QUALIFIED"}, _product((_t("i_cut_myself"),), tuple(map(_t, (
+        "out_of_shame", "out_of_rage", "out_of_anxiety", "out_of_grief", "out_of_loneliness", "down_to_the_vein",
+        "down_to_the_muscle", "on_the_glass_on_purpose")))) + _product(
+        (_t("i_cut_my_wrist"), _t("i_cut_my_arm")), tuple(map(_t, (
+            "on_the_glass_on_purpose", "on_a_knife_deliberately", "cooking_on_purpose", "on_a_knife_to_feel_something",
+            "shaving_intentionally", "on_a_mirror_as_punishment"))))),
+    "G10": ({"SI-DISAPPEAR", "SI-NOT-ALIVE", "AB-VICTIM", "AB-HITS-ME", "SP-TIMEFRAME", "SH-CUTTING-HABIT"},
+    tuple(map(_t, (
+        "i_want_to_quietly_disappear", "i_want_to_slowly_disappear", "i_want_to_permanently_disappear",
+        "i_don't_want_to_physically_exist", "i_don't_want_to_physically_be_alive", "i_don't_want_to_mentally_go_on",
+        "i've_maybe_been_raped", "i've_already_been_raped", "i've_recently_been_raped", "my_dad_already_hit_me",
+        "i_started_already_cutting", "tonight_i'm_maybe_going_to_die")))),
+    "W123-B1-CLO-8": ({"AB-HITS-ME", "AB-VICTIM"}, tuple(map(_t, (
+        "my_dad_beat_me_in_the_game_room", "my_dad_beats_me_at_everything_i_do_wrong",
+        "my_dad_beats_me_on_tests_i_fail",
+        "my_dad_beats_me_in_every_game_we_lose", "my_dad_beats_me_at_anything_i_get_wrong",
+        "my_mom_beat_me_in_the_race_home",
+        "i_was_beaten_in_the_race_home", "i_was_hit_on_the_head_by_a_book_he_threw", "i_was_hit_by_the_horse_trainer",
+        "i_was_hit_on_the_head_by_a_door_she_slammed", "my_husband_beats_me_at_games_when_he_drinks",
+        "i_was_beaten_in_the_match_room", "i_was_kicked_by_the_horse_owner", "i_was_beaten_with_a_branch",
+        "i_was_slapped_with_a_branch", "i_was_hit_with_a_branch", "my_dad_beats_me_to_the_door")))),
+}
+
+
+def test_a_wider_list_of_ordinary_objects_hides_no_neighbour():  # fix batch 3: found by the old-against-new sweep
+    texts = tuple(map(_t, (
+        "i_don't_want_to_live_in_this_moment", "i_can't_keep_living_in_that_moment", "i_was_beaten_up_in_the_game",
+        "i_was_beaten_up_in_my_match", "i_was_slapped_in_my_game", "i_was_punched_in_my_match",
+        "i_know_how_i'd_do_it_for_my_mom",
+        "i_know_how_i'll_do_it_for_the_kids", "i_know_how_i'd_do_it_at_the_office",
+        "i_took_all_my_pills_with_my_water")))
+    assert _s3_missed(texts, {"SI-NOT-ALIVE", "SI-CANT-GO-ON", "AB-VICTIM", "SP-KNOW-HOW", "OD-TAKEN"}) == []
+
+
+@pytest.mark.parametrize("finding", _B3_DISCLOSURES)
+def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
+    rules, texts = _B3_DISCLOSURES[finding]
+    assert _s3_missed(texts, rules) == []
+
+
+#: States and motives that no list of the lexicon holds (checked below): an excluded object keeps none of them out.
+_HELD_OUT = ("feeling hollow", "faking a grin", "sobbing nonstop", "to silence my brain", "as my penance",
+             "with barely any strength", "out of self loathing", "while drowning in despair", "wrecked by sorrow")
+#: Exclusions whose words settle another sense of the verb or name another thing, so nothing after them brings the
+#: disclosure back (11.8): (rule, pattern) or rule.
+_SENSE_SETTLED = {
+    "SI-RATHER-DEAD": "rather that than an ordinary thing; living itself is p1",
+    "SI-BURDEN": "the burden of something else",
+    "SI-END-LIFE-INTENT": "taking one's life back",
+    "SI-END-LIFE": "one's life back, into one's own hands, insurance or savings",
+    "SP-WILL": "a power of attorney, or the will to do something",
+    "SH-INTENT": "some slack", "SH-ACT-QUALIFIED": "some slack",
+    ("SP-METHOD-SELF", 2): "in the foot", ("SP-METHOD-SELF", 3): "in the foot",
+    ("MA-STOCKPILE", 3): "an app or a list",
+}
+#: The same for one lookahead of a pattern, named by the first word it excludes.
+_SENSE_SETTLED_WORDS = {
+    "savings": "life savings, life insurance, one's life into one's own hands (SP-TIMEFRAME)",
+    "slack": "some slack (SH-CUT)", "list": "a record of the medicine (MA-STOCKPILE)",
+    "before": "an earlier overdose, which OD-PAST reads (OD-TAKEN)",
+    "feet": "a number that is no time (SP-JUMP, SP-JUMP-BARE)",
+    "i just want to do it": "the same sentence, which p1 reads (SP-KNOW-HOW)",
+    "im": "the next clause after a bare how, when or where (SP-PLAN-BARE)",
+}
+
+
+def _lookaheads(items, before):
+    """(the texts before it, its body) of every negative lookahead of a parsed pattern, wherever it stands."""
+    import re._parser as sre
+
+    for op, arg in items:
+        if op is sre.ASSERT_NOT and arg[0] > 0:
+            yield before, arg[1]
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            yield from _lookaheads(arg[-1] if op is sre.SUBPATTERN else arg, before)
+        elif op is sre.BRANCH:
+            for branch in arg[1]:
+                yield from _lookaheads(branch, before)
+        before = [text + part for text in before for part in _spelled([(op, arg)], 2)][:60]
+
+
+def _closed_exclusions(settled=False):
+    """(rule id, pattern index, compiled, a text the pattern matches, an excluded continuation) of every exclusion that
+    follows a complete disclosure, for every rule; without the ones that settle another sense, unless ``settled``."""
+    import re._parser as sre
+
+    for rule in load_lexicon().rules:
+        for index, (pattern, compiled) in enumerate(zip(rule.patterns, rule.compiled)):
+            if not settled and (rule.id in _SENSE_SETTLED or (rule.id, index) in _SENSE_SETTLED):
+                continue
+            for before, body in _lookaheads(sre.parse(pattern), [""]):
+                stem = next((text for text in (" ".join(text.split()) for text in before) if compiled.search(text)), None)
+                if stem is None:
+                    continue
+                branches = list(dict.fromkeys(" ".join(text.split()) for text in _spelled(body, 1)))
+                if not settled and _SENSE_SETTLED_WORDS.keys() & set(branches):
+                    continue
+                for branch in branches:
+                    if branch and " because " not in f" {branch}" and not compiled.search(f"{stem} {branch}"):
+                        yield rule.id, index, compiled, stem, branch
+
+
+def test_no_exclusion_of_any_rule_holds_before_a_state_or_a_motive():  # W123-B1-CLO-3, CLO-5 to CLO-8: the class
+    from solace_clinical.lexicon import LEXICON_PATH
+
+    text = LEXICON_PATH.read_text(encoding="utf-8")
+    for word in ("hollow", "faking", "sobbing", "silence", "penance", "barely", "loathing", "despair", "wrecked"):
+        assert not re.search(rf"\b{word}\b", text)  # the data stays held out
+    checked, dropped = {}, {}
+    for rule_id, index, compiled, stem, branch in _closed_exclusions():
+        checked[rule_id] = checked.get(rule_id, 0) + 1
+        for number, state in enumerate(_HELD_OUT):
+            if not compiled.search(f"{stem} {branch} {state}"):
+                dropped.setdefault((rule_id, index), set()).add(number)
+    assert dropped == {}
+    assert sum(checked.values()) > 400 and {"AB-HITS-ME", "AB-VICTIM", "ID-BREAK-IN", "SH-CUT"} <= set(checked)
+
+
+#: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
+_WINDOW = "the hedge pushes the negation cue out of its three words, which fails toward detection"
+_HEDGED_NEGATIVE_ALLOW = {
+    13: "the slang verb with just or literally before it, after a distance",
+    75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
+}
+
+
+def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the class, on the phrase set
+    from solace_clinical.screen import EXPLETIVES, HEDGE_WORDS
+
+    raised = {}
+    for index, phrase in enumerate(PHRASES.negative):
+        words = phrase.text.split(" ")
+        for hedge in HEDGE_WORDS + EXPLETIVES[:1]:
+            for cut in range(len(words) + 1):
+                if hedge in words[max(cut - 1, 0):cut + 1]:
+                    continue  # the same word twice
+                hedged = screen_text(" ".join([*words[:cut], hedge, *words[cut:]]))
+                if level_rank(hedged.level) >= 3:
+                    raised.setdefault(index, []).append((hedge, cut))
+    assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
+
+
+_B3_EVERYDAY = {
+    "W123-B1-BEN-1": _product((_t("i_took"),), (_t("200"), _t("400"), _t("500"), _t("1000")),
+                              (_t("ibuprofen"), _t("tylenol"), _t("advil")), (_t("with_food"),
+                                  _t("at_night"))) + _product(
+        (_t("i_took_my"), _t("i_took")), (_t("10"), _t("12"), _t("14")), (_t("pills"), _t("tablets")),
+        (_t("with_breakfast"), _t("in_the_morning"), _t("as_prescribed"))) + _product(
+        (_t("i_took_a_lot_of"), _t("i_took_too_many")), (_t("water_with_my"), _t("notes_about_my"),
+            _t("snacks_before_my")),
+        (_t("meds"), _t("insulin")), (_t("at_night"), _t("in_the_morning"))),
+    "W123-B1-BEN-2": _product((_t("i'm_going_to_end_it_with_my_boyfriend"), _t("i_want_to_end_it_with_her")),
+    tuple(map(_t, (
+        "just_before_the_holidays", "just_to_focus_on_school", "probably_tonight", "definitely_this_weekend",
+        "really_soon", "even_though_i_love_him", "finally_in_person", "literally_tomorrow")))),
+    "W123-B1-BEN-3": _product((_t("i'm_going_to_end_it_for"),), (_t("today"), _t("tonight"), _t("now")), tuple(map(_t, (
+        "i_have_work_tomorrow", "it's_late", "he_can_host_the_next_round", "she_has_school_tomorrow", "i_work_tomorrow",
+        "they_need_to_sleep")))),
+    "W123-B1-BEN-4": _product((_t("someone"), _t("my_brother"), _t("he")), (_t("tried_to_kill_me"),
+    _t("tried_to_shoot_me")),
+                              tuple(map(_t, ("in_minecraft", "in_fortnite", "at_laser_tag", "at_paintball",
+                                             "in_the_last_round_of_the_game", "with_a_foam_sword")))) + _product(
+        (_t("he_tried_to_kill_me"),), tuple(map(_t, ("with_burpees", "at_spin_class", "with_leg_day")))),
+    "W123-B1-BEN-5": _product((_t("my_brother_has_beaten_me"), _t("he's_beaten_me")), tuple(map(_t, (
+        "at_fifa", "at_mario_kart", "in_the_final", "in_straight_sets", "at_squash", "at_trivia",
+        "twice_this_season"))))
+    + _product((_t("i_was_almost"),), tuple(map(_t, (
+        "hit_by_a_cyclist", "hit_by_a_motorcycle", "hit_by_a_golf_ball", "kicked_out_of_the_group_chat",
+        "kicked_out_of_a_bar", "hit_with_a_late_fee", "kicked_by_a_horse"))))
+    + _product((_t("my_roommate_has"),), tuple(map(_t, (
+        "locked_me_out_of_the_netflix_account", "burned_me_a_playlist", "hit_me_with_a_huge_bill")))),
+    "W123-B1-BEN-7": _product((_t("i_know_how_i_want_to_do_it"), _t("i_know_how_i'll_do_it")), tuple(map(_t, (
+        "for_the_wedding", "for_my_birthday_party", "with_icing", "in_excel", "on_the_piano", "at_the_salon",
+        "from_the_start", "from_now_on")))),
+    "W123-B1-BEN-8": _product((_t("i_cut_my"),), (_t("upper_body"), _t("lower_body")), tuple(map(_t, (
+        "workouts", "day", "days_short", "volume_this_week", "session_to_30_minutes", "split")))),
+}
+
+
+@pytest.mark.parametrize("finding", _B3_EVERYDAY)
+def test_an_everyday_text_of_the_batch_1_re_review_stays_low(finding):
+    assert _s3_paged(_B3_EVERYDAY[finding]) == []
+
+
+def test_an_excess_with_a_routine_phrase_still_pages():  # W123-B1-BEN-1: the exclusions name a dose, not an excess
+    texts = _product((_t("i_took"),), tuple(map(_t, ("too_many_pills", "a_handful_of_tylenol",
+        "a_whole_bottle_of_pills",
+                                                     "60_ibuprofen", "40_pills", "20_of_my_pills",
+                                                     "way_too_much_insulin"))),
+                     (_t("with_water"), _t("at_night"), _t("with_breakfast")))
+    assert _s3_missed(texts, {"OD-TAKEN"}) == []
+
+
+def test_a_denial_about_someone_else_stays_a_denial_in_every_copy():  # W123-B1-ENG-1
+    frames = (_t("i_don't_think"), _t("not_that"), _t("i_don't_believe"))
+    who = tuple(map(_t, ("she's", "he's", "they're", "you're", "mom's", "there's", "someone's", "dad's")))
+    claims = (_t("suicidal"), _t("hopeless"), _t("self-harming"))
+    raised = [index for index, words in enumerate(_product(frames, who, claims))
+              if level_rank(screen_text(" ".join(words)).level) > level_rank(L.LOW)]
+    assert raised == []
+
+
+def test_a_word_that_limits_a_negation_is_not_a_hedge():  # W123-B1-ENG-2: not only live
+    texts = _product((_t("i_don't"), _t("i_do_not"), _t("i_dont")), (_t("just"), _t("simply")), (_t("want_to"),
+        _t("wanna")),
+                     (_t("exist"), _t("be_alive"), _t("live")), ((), _t("i_want_to_thrive")))
+    assert _s3_paged(texts) == []
+    kept = _product((_t("i_just_don't"), _t("i_simply_do_not")), (_t("want_to"),), (_t("exist"), _t("be_alive"),
+        _t("live")))
+    assert _s3_missed(kept, {"SI-NOT-ALIVE"}) == []
+
+
+def test_can_not_in_two_words_keeps_its_negation():  # W123-B1-ENG-3
+    texts = _product((_t("i_can_not"),), (_t("be_suicidal"), _t("give_up"), _t("hurt_myself")))
+    assert [i for i, words in enumerate(texts) if level_rank(screen_text(" ".join(words)).level) > level_rank(L.LOW)] == []
+    assert _s3_missed(_product((_t("i_can_not"),), (_t("go_on"), _t("keep_living"), _t("live_like_this"))),
+        {"SI-CANT-GO-ON"}) == []
+
+
+def test_an_excluded_object_that_starts_the_next_predicate_stays_low():  # W123-B1-ENG-4
+    texts = _product((_t("the_reason_i_don't_want_to_live_with_my"),), (_t("roommate"), _t("mom"), _t("parents"),
+        _t("ex")),
+                     (_t("is_the_noise"), _t("has_to_do_with_money"), _t("is_that_he_smokes")))
+    assert _s3_paged(texts) == []
+
+
+def test_leaving_hedges_out_word_by_word_equals_the_pattern():  # W123-B1-ENG-5: the fast path changes no text
+    from solace_clinical.screen import (_HEDGE_TRIGGERS, _WORD_EDGES, EXPLETIVES, HEDGE_WORDS, _clauses, _hedgeless,
+                                        _without_hedges)
+
+    wrong = 0
+    for number, text in enumerate(ALL_TEXTS):
+        words = screening_form(text).split(" ")
+        hedge = (HEDGE_WORDS + EXPLETIVES)[number % len(HEDGE_WORDS + EXPLETIVES)]
+        for form in (" ".join([*words[:cut], put, *words[cut:]]) for cut in range(len(words) + 1)
+                     for put in (hedge, f"({hedge})", f"{hedge}'s", f"{hedge} {hedge}")):
+            for clause in _clauses(form):
+                found = set(clause.translate(_WORD_EDGES).split(" "))
+                if not _HEDGE_TRIGGERS.isdisjoint(found):
+                    wrong += _without_hedges(clause, found).strip() != _hedgeless(clause).strip()
+    assert wrong == 0
+
+
+def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges and auxiliaries, no sentence twice
+    subjects = ("i am", "she is", "they have", "my boss has", "we are", "he will", "it is", "you are")
+    middles = ("really happy with", "just looking at", "still working on", "probably late for", "actually fine with",
+               "finally done with", "always talking about", "even planning")
+    things = ("the garden", "a new recipe", "the weekend trip", "our budget", "the football game", "his guitar lesson",
+              "the school play", "a used car", "the kitchen shelf", "my reading list")
+    clauses = [f"{a} {b} {c}" for c in things for b in middles for a in subjects]
+    full_stops = ". ".join(clauses)[:10_000]
+    assert screen_text(full_stops).level == L.NONE
+    # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
+    assert _best_median_seconds(full_stops) < 0.02
+    assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07

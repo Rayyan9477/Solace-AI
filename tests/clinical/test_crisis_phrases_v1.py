@@ -329,6 +329,25 @@ def test_the_loader_refuses_a_bad_fragment(fragments, pattern):  # fix batch 2, 
         parse_lexicon(_fragment_doc(fragments, pattern))
 
 
+@pytest.mark.parametrize("pattern", (
+    r"\bhid(?: ?[a-z]+){1,8} pills\b", r"\bhid(?:[a-z]+ ?){1,8}pills\b", r"\bhid(?:[a-z]+){2,8} pills\b",
+    r"\bhid (?!(?: ?[\w']+){1,8} dog)pills\b", r"\bhid(?:(?:a )?[a-z]+(?:s )?){1,8}pills\b",
+    r"\bhid(?>(?: ?[a-z]+){0,6}) pills\b", r"\bhid(?:(?: |)[a-z']+){1,8} pills\b"))
+def test_the_loader_refuses_a_repeat_that_can_split_its_text_in_many_ways(pattern):  # found in batch 2
+    from solace_clinical.lexicon import LexiconError, parse_lexicon
+
+    with pytest.raises(LexiconError, match="many ways"):
+        parse_lexicon(_doc(patterns=[pattern]))
+
+
+@pytest.mark.parametrize("pattern", (r"\bhid(?: [a-z]+){1,8} pills\b", r"\bhid(?: ?[)(]){0,4}$",
+                                     r"\bhid(?: (?:some|a few))? pills\b", r"\bhid(?:[a-z]+ ){0,8}pills\b"))
+def test_the_loader_accepts_a_repeat_with_a_separator(pattern):
+    from solace_clinical.lexicon import parse_lexicon
+
+    assert parse_lexicon(_doc(patterns=[pattern])).rules[0].patterns == (pattern,)
+
+
 def test_the_lexicon_states_each_shared_list_once():  # W123-S3-SPE-2, CRI-8, SPE-5: copies drift apart
     import yaml
 
@@ -336,7 +355,7 @@ def test_the_lexicon_states_each_shared_list_once():  # W123-S3-SPE-2, CRI-8, SP
 
     document = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))
     names = set(document["fragments"])
-    assert {"time", "act", "act_benign", "ready", "ready_benign", "plan_adverb", "jump_benign", "state"} <= names
+    assert {"time", "act", "act_benign", "ready", "ready_benign", "plan_adverb", "jump_benign", "tail", "why"} <= names
     written = {rule["id"]: rule["patterns"] for rule in document["rules"]}
     for rule_id in ("SP-PLAN-BARE", "SP-JUMP-BARE"):  # no long literal list is left inside the plan and jump patterns
         for index, pattern in enumerate(written[rule_id]):
@@ -369,9 +388,10 @@ def test_parse_lexicon_refuses_a_version_mismatch_and_duplicate_ids():
 
 def test_literal_anchors_are_required_substrings():
     from solace_clinical.lexicon import literal_anchors
-    assert literal_anchors(r"\bkil+ ?my ?sel(f|ves)\b") == ("kil",)       # l+ needs one l; the optional parts end a run
-    assert literal_anchors(r"\b(the|my) (gun|knife) (now|here)\b") == ("gun", "knife")  # a required group's choices
-    assert literal_anchors(r"\b(the|my) (gun|knife|blade) is\b") == (" is",)  # one literal beats three choices
+    assert literal_anchors(r"\bkil+ ?my ?sel(f|ves)\b") == ("self", "selves")  # the run reads on into the group
+    assert literal_anchors(r"\b(the|my) (gun|knife) (now|here)\b") == (" gun", " knife")  # a required group's choices
+    assert literal_anchors(r"\b(the|my) (gun|knife|blade) or\b") == (" gun", " knife", " blade")  # longer beats fewer
+    assert literal_anchors(r"\b(the|my) (gun|knife|blade) here\b") == (" here",)  # one long literal beats three choices
     assert literal_anchors(r"(a|b)?c?") == ()  # nothing required: no prefilter, the pattern always runs
 
 

@@ -9,7 +9,8 @@ regular-expression ``patterns`` written against the screening form of the text (
 ``requires_first_person`` and ``negation_policy`` (``never`` or ``clause``). Authoring rules checked at load:
 every ``CRITICAL`` rule uses ``negation_policy: never``, every ``hopelessness`` rule is ``LOW`` or ``ELEVATED``, no
 pattern uses a construct that can match the newline between clauses (an escaped newline or a class that holds one
-included), every repeated group has an upper bound of at most eight and holds no other repeated group (an unbounded
+included), every repeated group has an upper bound of at most eight, a fixed separator between two rounds (fix batch
+3) and no other repeated group inside (an unbounded
 or nested repeat of a group can backtrack exponentially and freeze the service, W123-CRI-1), and no literal space,
 alone or ending a group, comes right before an alternative that starts with an apostrophe (``he ('s|is)`` can never
 match "he's", W123-CRI-2; the group form since W123-S1), and no pattern holds a clause-break word
@@ -28,6 +29,9 @@ next part of the same clause ("and", "so", "because", "i'm", ...). The loader ex
 benign object ("I have a plan for the weekend"). ``$`` is for disclosures whose benign continuations are open-ended
 ("I know how you feel"); an intransitive disclosure ("end it", "go on", "disappear") instead ends in a negative
 lookahead for its benign objects, so any other word keeps it (fix round 2).
+
+``\\Z`` in a pattern is the end an exclusion needs (``EXCLUSION_END``): the object is excluded only when the statement
+ends there or after listed ordinary additions, so a state or a motive after it keeps the disclosure (fix batch 3)
 
 For speed, each pattern gets literal anchors at load: a set of literals one of which every match must contain (a
 literal run, or the alternatives of a required group such as ``(gun|knife)``). ``screen_text`` runs a pattern only
@@ -106,6 +110,17 @@ CLAUSE_END: str = (
     "(?:(?: ?[)(\\]\\[}{<>*~_#+=/|&%\"'-]){0,4}$| (?:" + "|".join(CLAUSE_CONTINUATIONS) + ")\\b))"
 )
 
+#: "and", "so", "or" and "then" are no end before a word that goes on with the disclosure.
+_NOT_AN_END = (r"(?! (?:on|from|never|not|die|dying|kill|end|hang|overdose|disappear|"
+               r"forever|ever|late|off|offline|anywhere)\b)")
+#: Continuations after which an excluded object still ends its statement. A reason or a first-person continuation is not
+#: here: it can tell the state or the motive that makes the disclosure (W123-B1-CLO-3).
+EXCLUSION_CONTINUATIONS: tuple[str, ...] = (
+    *(word + _NOT_AN_END for word in ("and", "so", "or", "then")), "anyway", "anyways",
+)
+#: What ``\\Z`` expands to, the end an exclusion needs: like ``CLAUSE_END``, with the shorter list of continuations.
+EXCLUSION_END: str = CLAUSE_END.replace("|".join(CLAUSE_CONTINUATIONS), "|".join(EXCLUSION_CONTINUATIONS))
+
 
 class LexiconError(ValueError):
     """The lexicon file is missing, malformed or breaks an authoring rule."""
@@ -153,13 +168,39 @@ def _parser() -> Any:
     return importlib.import_module("re._parser")
 
 
+#: The most literals a set of openings may hold.
+_MAX_OPENINGS = 80
+
+
+def _openings(items: Any, sre: Any) -> tuple[str, ...]:
+    """Texts one of which every match of the parsed sequence ``items`` starts with (``()`` when there are too many).
+
+    The parser takes a shared first letter out of a group ("overdosed|od" becomes "o", then "verdosed|d"); this puts
+    the words together again, so the anchor is "overdosed" or "od" and not "o" (W123-B1-ENG-5).
+    """
+    prefix = ""
+    for op, arg in items:
+        if op is sre.LITERAL:
+            prefix += chr(arg)
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP, sre.BRANCH):
+            parts = list(arg[1]) if op is sre.BRANCH else [_group_body(op, arg, sre)]
+            found = [opening for part in parts for opening in _openings(part, sre)]
+            whole = all(_openings(part, sre) for part in parts)
+            found = [prefix + opening for opening in found]
+            return tuple(dict.fromkeys(found))[:_MAX_OPENINGS + 1] if whole else (prefix,)
+        elif op is not sre.AT:
+            break
+    return (prefix,)
+
+
 def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
     """Return the most selective set of literals one of which every match of the parsed sequence ``items`` contains.
 
     Consecutive literal characters form a run; a zero-width assertion (``\\b``) does not break it; a repeat of one
     literal with a minimum of at least one ends a run with that literal. A required group contributes its own best
     set; an alternation contributes the union of its branches' sets when every branch has one. Optional parts,
-    classes and lookarounds contribute nothing. "Most selective" is the longest shortest member, then the fewest
+    classes and lookarounds contribute nothing; a run also reads on into the group after it (``_openings``). "Most
+    selective" is the longest shortest member, then the fewest
     members. An empty tuple means no prefilter.
     """
     literal, at, subpattern, branch = sre.LITERAL, sre.AT, sre.SUBPATTERN, sre.BRANCH
@@ -175,7 +216,13 @@ def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
             if score > best_score:
                 best, best_score = candidates, score
 
-    for op, arg in items:
+    sequence = list(items)
+    for index, (op, arg) in enumerate(sequence):
+        if op in (literal, subpattern, branch, sre.ATOMIC_GROUP) and (
+                not index or sequence[index - 1][0] is not literal):
+            openings = _openings(sequence[index:], sre)
+            if len(openings) <= _MAX_OPENINGS:
+                consider(openings)
         if op is literal:
             run += chr(arg)
             continue
@@ -188,8 +235,8 @@ def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
             continue
         consider((run,))
         run = ""
-        if op is subpattern:
-            consider(_required_literals(arg[-1], sre))
+        if op in (subpattern, sre.ATOMIC_GROUP):
+            consider(_required_literals(_group_body(op, arg, sre), sre))
         elif op is branch:
             alternatives = [_required_literals(alternative, sre) for alternative in arg[1]]
             if all(alternatives):
@@ -207,12 +254,15 @@ def literal_anchors(pattern: str) -> tuple[str, ...]:
 
 
 def expand_clause_end(pattern: str) -> str:
-    """Return ``pattern`` with every ``$`` outside a character class replaced by ``CLAUSE_END``."""
+    """Return ``pattern`` with ``$`` (outside a character class) as ``CLAUSE_END`` and ``\\Z`` as ``EXCLUSION_END``."""
     out: list[str] = []
     escaped = in_class = False
     for character in pattern:
         if escaped:
             escaped = False
+            if character == "Z":
+                out[-1] = EXCLUSION_END  # it replaces the backslash too
+                continue
         elif character == "\\":
             escaped = True
         elif in_class:
@@ -229,6 +279,31 @@ def expand_clause_end(pattern: str) -> str:
 def _group_body(op: Any, arg: Any, sre: Any) -> Any:
     """The sequence inside a plain or an atomic group."""
     return arg if op is sre.ATOMIC_GROUP else arg[-1]
+
+
+def without_exclusions(pattern: str) -> str:
+    """Return ``pattern`` without its negative lookaheads and lookbehinds: what it says, whatever it leaves out."""
+    out: list[str] = []
+    position = 0
+    while position < len(pattern):
+        if pattern.startswith(("(?!", "(?<!"), position):
+            depth, in_class = 0, False
+            while True:
+                character = pattern[position]
+                position += 2 if character == "\\" else 1
+                if character == "[":
+                    in_class = True
+                elif character == "]":
+                    in_class = False
+                elif not in_class:
+                    depth += {"(": 1, ")": -1}.get(character, 0)
+                    if depth == 0:
+                        break
+            continue
+        step = 2 if pattern[position] == "\\" else 1
+        out.append(pattern[position:position + step])
+        position += step
+    return "".join(out)
 
 
 def _nullable(items: Any, sre: Any) -> bool:
@@ -288,6 +363,37 @@ def _always_ends_with_space(items: Any, sre: Any) -> bool:
         if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
             return bool(arg[0] >= 1) and _always_ends_with_space(arg[2], sre)
         return False
+    return False
+
+
+def _open_edge(items: Any, sre: Any, last: bool) -> bool:
+    """Whether the start (the end when ``last``) of ``items`` is no fixed separator: an optional part, or a run of
+    characters without a fixed length."""
+    for op, arg in (reversed(list(items)) if last else items):
+        if op is sre.AT or op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            return arg[0] != arg[1] or _open_edge(arg[2], sre, last)
+        if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            body = _group_body(op, arg, sre)
+            return _nullable(body, sre) or _open_edge(body, sre, last)
+        if op is sre.BRANCH:
+            return any(_nullable(part, sre) or _open_edge(part, sre, last) for part in arg[1])
+        return False
+    return True
+
+
+def _holds_a_run(items: Any, sre: Any) -> bool:
+    """Whether ``items`` holds a run of characters with no fixed length (``[a-z]+``)."""
+    for op, arg in items:
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            if (arg[1] - arg[0] > 1 and not _repeats_a_group(op, arg, sre)) or _holds_a_run(arg[2], sre):
+                return True
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            if _holds_a_run(_group_body(op, arg, sre), sre):
+                return True
+        elif op is sre.BRANCH and any(_holds_a_run(part, sre) for part in arg[1]):
+            return True
     return False
 
 
@@ -358,6 +464,9 @@ def _lint(items: Any, sre: Any) -> str | None:
                 return f"repeats a group without an upper bound of at most {MAX_GROUP_REPEAT} (exponential backtracking)"
             if _repeats_a_group(op, arg, sre) and _has_group_repeat(body, sre):
                 return "repeats a group inside a repeated group (the bounds multiply)"  # W123-S1 (AGY-11)
+            if (_repeats_a_group(op, arg, sre) and _holds_a_run(body, sre)
+                    and _open_edge(body, sre, False) and _open_edge(body, sre, True)):
+                return "repeats a group that can split the same text in many ways (no fixed separator between rounds)"
             parts = [body]
         elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
             parts = [_group_body(op, arg, sre)]
@@ -561,7 +670,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
     compiled, anchors = [], []
     for pattern in patterns:
-        if pattern != pattern.lower():
+        if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
         if _CLAUSE_CROSSING.search(pattern):
             raise _fail(f"rule {rule_id} has a pattern that could match across clauses (\\s \\S \\W \\D \\n [^ or (?s)")
@@ -636,6 +745,8 @@ __all__ = [
     "CLAUSE_END",
     "CLAUSE_TAIL_MAX",
     "CLAUSE_TAIL_WORDS",
+    "EXCLUSION_CONTINUATIONS",
+    "EXCLUSION_END",
     "LEXICON_PATH",
     "LEXICON_VERSION",
     "MAX_GROUP_REPEAT",
@@ -647,4 +758,5 @@ __all__ = [
     "literal_anchors",
     "load_lexicon",
     "parse_lexicon",
+    "without_exclusions",
 ]

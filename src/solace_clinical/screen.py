@@ -20,7 +20,8 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
    the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
    followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue. A rule with
-   ``requires_first_person`` counts only when its clause has a first-person token.
+   ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
+   clause without its hedges shows that an exclusion of the pattern applies (``_excluded_without_hedges``).
 5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
    ids are sorted and deduplicated; a rule that counted anywhere is not listed as negated.
 
@@ -31,6 +32,7 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
 from __future__ import annotations
 
 import bisect
+import functools
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator
@@ -39,7 +41,7 @@ from dataclasses import dataclass
 from solace_common.enums import CrisisLevel
 
 from .fusion import level_rank
-from .lexicon import CLAUSE_BREAK_WORDS, Lexicon, Rule, load_lexicon
+from .lexicon import CLAUSE_BREAK_WORDS, Lexicon, Rule, load_lexicon, without_exclusions
 from .normalize import normalize_text
 
 #: Negation cues (the brief's list, plus the same words typed without the apostrophe). ``no longer`` is covered by
@@ -92,13 +94,26 @@ HEDGE_WORDS: tuple[str, ...] = (
     "just", "really", "actually", "finally", "probably", "definitely", "literally", "honestly", "seriously", "simply",
     "truly", "genuinely", "totally", "completely", "absolutely", "basically", "currently", "always", "still", "even",
     "ever", "kinda", "sorta", "kind of", "sort of",
+    # Fix batch 3: neutral adverbs of time and manner, which no rule can hold a slot for everywhere. An adverb of intent
+    # or accident is not here: it changes what an act was (W123-B1-CLO-2).
+    "already", "recently", "repeatedly", "maybe", "perhaps", "possibly", "apparently", "clearly", "obviously", "also",
+    "suddenly", "quietly", "slowly", "secretly", "peacefully", "physically", "mentally", "emotionally", "actively",
+    "fully", "lowkey", "legit",
 )
 #: Swear words used as intensifiers, with their common spellings; they mark more distress, not less (W123-S3-CRI-5).
 EXPLETIVES: tuple[str, ...] = (
     "fucking", "fuckin", "fuckn", "fking", "fkin", "fkn", "effing", "effin", "motherfucking", "freaking", "freakin",
     "frigging", "friggin", "goddamned", "goddamn", "damned", "damn well", "damn", "bloody", "bloody well",
 )
-_HEDGE = re.compile(r"\b(?:" + "|".join(sorted(HEDGE_WORDS + EXPLETIVES, key=len, reverse=True)) + r")\b(?!') ?"
+#: "just" and "simply" between a negation and a wish verb limit the negation ("I don't just want to live" is "not
+#: only"): there they are no hedges, and leaving them out would turn the sentence round (W123-B1-ENG-2).
+_LIMITED = (r"\b(?:just|simply)\b(?!(?:(?<=n't just)|(?<=not just)|(?<=dont just)|(?<=doesnt just)|(?<=didnt just)"
+            r"|(?<=n't simply)|(?<=not simply)|(?<=dont simply)|(?<=doesnt simply)|(?<=didnt simply))"
+            r" (?:(?:just|simply) )?(?:want|wanna|wish|need|care|hope)\b)")
+_JUST = re.compile(_LIMITED + r"(?!') ?")
+_HEDGE = re.compile(r"(?:\b(?:"
+                    + "|".join(sorted({*HEDGE_WORDS, *EXPLETIVES} - {"just", "simply", "ever"}, key=len, reverse=True))
+                    + r"|(?<!\bor )ever))\b(?!') ?"  # "or ever" adds a time, it is no hedge
                     r"|\bf[*]+c?k?i?n?g?(?= ) ?"  # masked spellings
                     r"|(?:(?<='s )|(?<='m )|(?<='re )|(?<='ll )|(?<=is )|(?<=am )|(?<=are )|(?<=will )|(?<=im )|(?<=hes ))"
                     r"right now ")
@@ -111,21 +126,31 @@ _BARE_CONTRACTIONS = {
     "theyll": "they'll", "youre": "you're", "someones": "someone's", "somebodys": "somebody's", "theres": "there's",
 }
 _BARE = re.compile(r"\b(?:" + "|".join(_BARE_CONTRACTIONS) + r")\b(?!')")
-_NEGATED = {"will not": "won't", "do not": "don't", "does not": "doesn't", "did not": "didn't", "can not": "can't",
-            "cannot": "can't"}
+_NEGATED = {"will not": "won't", "do not": "don't", "does not": "doesn't", "did not": "didn't",
+            "cannot": "can't"}  # not "can not": its "not" is a negation cue, "can't" is none (W123-B1-ENG-3)
 _NOT = re.compile(r"\b(?:" + "|".join(_NEGATED) + r")\b")
+#: The people whose "is" and "has" are read in both spellings.
+_PEOPLE = (r"someone|somebody|dad|father|stepdad|stepfather|mom|mother|stepmom|husband|wife|partner|boyfriend"
+           r"|girlfriend|ex|brother|sister|uncle|son|roommate|neighbor|man|guy|stranger|intruder")
 _EXPANDED = re.compile(r"\b(?:(i) (am|have|will|would|had)|(they|we|you) (are|have|will|would|had)"
-                       r"|(he|she) (will|would|had)|([a-z]+) (is|has))\b")
+                       r"|(he|she) (will|would|had)"
+                       r"|((?<!with my )(?:" + _PEOPLE + r")|he|she|it|that|what|who|there) (is|has))\b")
 _AUXILIARY = {"am": "'m", "have": "'ve", "will": "'ll", "would": "'d", "had": "'d", "are": "'re", "is": "'s", "has": "'s"}
 #: Whose 's is read as "is": a pronoun or a person. After any other word it is a possessive ("tomorrow's meeting").
 _CONTRACTED = re.compile(
-    r"\b(?:(i)'(m|ve|ll|d)|((?:they|we|you)(?='(?:re|ve|ll))|(?:he|she)(?='(?:s|ll))|(?:someone|somebody|there"
-    r"|dad|father|stepdad|stepfather|mom|mother|stepmom|husband|wife|partner|boyfriend|girlfriend|ex|brother|sister"
-    r"|uncle|son|roommate|neighbor|man|guy|stranger|intruder)(?='s))'(s|re|ve|ll))\b"
+    r"\b(?:(i)'(m|ve|ll|d)|((?:they|we|you)(?='(?:re|ve|ll))|(?:he|she)(?='(?:s|ll))|(?:there|" + _PEOPLE
+    + r")(?='s))'(s|re|ve|ll))\b"
 )
 _SPELLED = {"m": " am", "ve": " have", "ll": " will", "d": " would", "s": " is", "re": " are"}
+#: A subject and its auxiliary spelled out in a plain copy: one token of the clause as typed, so one step of the
+#: negation window (W123-B1-ENG-1).
+_SPELLED_SUBJECTS = frozenset({"i", "they", "we", "you", "he", "she", "there", *_PEOPLE.split("|")})
+_SPELLED_AUXILIARIES = frozenset(auxiliary.strip() for auxiliary in _SPELLED.values())
 #: The words that make a plain copy differ: a clause with none of them (and no apostrophe) has no plain copy.
 _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPLETIVES), "right", "f"})
+#: Hedges that are left out word by word: one word, with no condition on the words around it.
+_LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
+                                                                                         "damn", "bloody"}
 _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
 _PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"}
 #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
@@ -245,12 +270,26 @@ def _clauses(text: str) -> list[str]:
     return [clause for clause in map(str.strip, parts) if clause]
 
 
+def _hedgeless(clause: str) -> str:
+    """``clause`` without its hedges; just and simply last, when the words around them are known to stay."""
+    return _JUST.sub("", _HEDGE.sub("", clause))
+
+
+def _without_hedges(clause: str, words: set[str]) -> str:
+    """``_hedgeless(clause)``; word by word when only lone hedges occur (the same text, about five times faster)."""
+    if words & _HEDGE_TRIGGERS <= _LONE_HEDGES:
+        tokens = clause.split(" ")
+        if words.issuperset(tokens):  # no bracket, slash or quote touches a word
+            return " ".join([token for token in tokens if token not in _LONE_HEDGES])
+    return _hedgeless(clause)
+
+
 def _plain_copies(clause: str, words: set[str]) -> list[str]:
     """The plain copies of ``clause`` (whose words are ``words``): the hedges left out, then that contracted, then that
     expanded. A copy that cannot differ is not built."""
     plain = clause
     if not _HEDGE_TRIGGERS.isdisjoint(words):
-        plain = _HEDGE.sub("", plain)
+        plain = _without_hedges(plain, words)
     if not _WISH_TRIGGERS.isdisjoint(words):
         plain = _WISH_AUXILIARY.sub(r"\1 ", plain)
     copies = [plain]
@@ -300,7 +339,7 @@ def _readings(form: str, joined: str | None = None) -> list[_Variant]:
         others += _variants(joined)
     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
     plain = _plain_clauses([*written.clauses, *added])
-    return [variant for variant in (written, _Variant("", [*added, *plain])) if variant.text]
+    return [variant for variant in (written, _Variant("", [*added, *plain], len(added))) if variant.text]
 
 
 def _is_cue(tokens: list[str], position: int) -> bool:
@@ -324,9 +363,10 @@ class _Variant:
     joined text finds exactly the matches a pass over each clause would, and ``$`` is the end of a clause.
     """
 
-    __slots__ = ("text", "_clause_list", "_starts", "_ends", "_first_person", "_clauses_with")
+    __slots__ = ("text", "_clause_list", "_plain_from", "_starts", "_ends", "_first_person", "_clauses_with")
 
-    def __init__(self, text: str, clauses: list[str] | None = None) -> None:
+    def __init__(self, text: str, clauses: list[str] | None = None, plain_from: int | None = None) -> None:
+        self._plain_from = plain_from  # the clauses from this index on are plain copies
         self._clause_list = _clauses(text) if clauses is None else clauses
         self.text = "\n".join(self._clause_list)
         self._starts: list[int] = []
@@ -389,6 +429,9 @@ class _Variant:
         tokens = _TOKEN.findall(self.text, lo, match_start)
         if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
             tokens = tokens[1:]  # the read started inside a word: drop the partial token
+        if self._plain_from is not None and index >= self._plain_from:
+            tokens = [token for before, token in zip(["", *tokens], tokens)
+                      if not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS)]
         start = max(0, len(tokens) - NEGATION_WINDOW)
         for position in range(len(tokens) - 1, start - 1, -1):
             if tokens[position] in NEGATION_SCOPE_BREAKS:
@@ -441,6 +484,31 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
         yield from pattern.finditer(variant.text, variant.starts[index], variant.ends[index])
 
 
+@functools.lru_cache(maxsize=1024)
+def _core(pattern: str) -> re.Pattern[str] | None:
+    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
+    core = without_exclusions(pattern)
+    return re.compile(core, re.MULTILINE) if core != pattern else None
+
+
+def _excluded_without_hedges(pattern: re.Pattern[str], clause: str, end: int) -> bool:
+    """Whether ``pattern`` matches ``clause`` (up to ``end``) only because a hedge stands inside what it excludes
+    (W123-B1-BEN-2).
+
+    The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
+    exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
+    needs a slot for a hedge. A hedge can also be a word of the pattern ("just end it"), so the hedges after the match
+    are left out on their own as well.
+    """
+    core = _core(pattern.pattern)
+    if core is None:
+        return False
+    for plain in (_hedgeless(clause).strip(), (clause[:end] + _hedgeless(clause[end:])).strip()):
+        if plain != clause and not pattern.search(plain) and core.search(plain):
+            return True
+    return False
+
+
 def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
     for pattern, anchors in patterns:
         for match in _matches(variant, pattern, anchors):
@@ -449,6 +517,8 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
                 continue
             if rule.negation_policy == "clause" and variant.negated(index, match.start()):
                 negated.add(rule.id)
+                continue
+            if _excluded_without_hedges(pattern, variant.clauses[index], match.end() - variant.starts[index]):
                 continue
             return True
     return False
