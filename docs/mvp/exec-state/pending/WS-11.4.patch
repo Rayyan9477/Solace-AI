@@ -1,0 +1,2204 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.4-report.md b/docs/mvp/exec-state/reports/WS-11.4-report.md
+new file mode 100644
+index 0000000..a9577d1
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.4-report.md
+@@ -0,0 +1,247 @@
++# WS-11.4: REST chat runs through run_turn and returns the IF-12 body
++
++Covers MVP-297. Trees `WS-11.4:base` and `WS-11.4:head` in `snapshots.log`. No git writes. **Held patch:** the WebSocket handler
++still calls `invoke()`, which pages nobody (WS-11.5), and `main.py` builds the graph without an event plane (WS-11.3).
++Crisis phrases are cited by test id only.
++
++## Files
++
++- `services/orchestrator_service/src/api.py`: the IF-12 models; `/chat` and `/batch` through `run_turn`; the crisis-safe answer when
++  it raises; the screen of refused messages; the thread check; `/sessions` ignores the body `user_id`.
++- `src/solace_infrastructure/runtime/http.py`: `_mint_id` is now the public `mint_id`. No change of behaviour.
++- New test: `services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py` (49 cases; it also tests `mint_id` in use).
++- `services/orchestrator_service/tests/test_api.py`: the model tests follow the IF-12 fields.
++- `services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py`: only the fake graph (`run_turn` for `invoke`).
++
++## Behaviour
++
++- `run_turn` raises: 200, `degraded=["internal_error"]`, and `crisis_for_refused_message` pages under the turn's own id. When that
++  fails too, the local screen still gives the resources, with a CRITICAL log `orchestrator_refused_message_not_paged`.
++- A `/chat` or `/batch` body that fails validation is screened before the 422, whatever field is wrong. The 422 has a `crisis` key.
++- A foreign thread gives 404 `THREAD_NOT_FOUND` after the same screen; the body is the IF-12 error plus `crisis`.
++
++## RED
++
++- New file on the base code: 38 failed, 9 passed. The 9 were the length limit, the 7 bodies without a message and the 401: guards that
++  were already green. Two cases came later: the broken `thread_id`, and the real turn. The second has no RED run of its own.
++- Many cases failed at the same first point (422, `session_id` required). So 17 mutations of the new code were run on a scratch copy
++  made with `cp -r`: each one turns at least one case red.
++- `test_api.py` and `test_mvp_016_runtime_adoption.py` on the base `api.py`: 10 failed, 23 passed.
++- Found on the way: half a surrogate pair in `session_id` passed the model, lost the page and gave a 400. It is now a screened 422.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 49 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 658 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed, all in `test_crisis_flow.py` (the known lexicon cases) |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/contracts`, `test_mvp_357_contract_framework.py` | 65 passed |
++
++One-off run on the real app (`main.create_application()`, no lifespan): the 422 and the 404 have the runtime's envelope and `crisis`.
++
++## Rulings (proposed)
++
++1. Every message in a body that fails validation is screened, not only an over-length one - a wrong `thread_id` type would lose the
++   page the same way - cost if wrong: a page for a request that the client sends again.
++2. A refused batch is one page, for its most urgent message; one bad item, one foreign thread or more than 50 items refuses the whole
++   batch - the response is a list of answers and has no place for one refused item - cost if wrong: categories of the other messages
++   are not in the page, and the good items must be sent again.
++3. The thread's owner is the `user_id` in its checkpoint; a checkpoint without one is foreign. A thread id with a colon must start with
++   the caller's id, so nobody can claim another user's WebSocket thread before its first use - cost if wrong: a client's own id with
++   a colon gets 404. WS-11.7 replaces the check.
++4. When the owner cannot be read within 0.15 s, the message runs in a new thread, with the code `thread_unverified` - a refusal would
++   leave the user without an answer - cost if wrong: a conversation starts again. 0.15 s plus the turn's 2.8 s stays below 3 s.
++5. When `run_turn` raises after it had already paged, the fallback pages again with the same correlation id - the edge cannot know -
++   cost if wrong: one more event for the pager, on a path that WS-10.5 says does not happen.
++6. More than 50 batch items is still 400, now with the IF-12 body (`BATCH_TOO_LARGE`) - cost: none known. The limits of 10 items and
++   2 at a time belong to the later `/batch` task.
++
++## Hand-offs
++
++- Controller: 25 entries of `tests/e2e/expected_failures.yaml` are pinned at chat HTTP 422. Move each to the hop seen on the full
++  stack. Not changed here:
++  - `test_crisis_alert_e2e.py`: `test_rest_crisis_message_returns_resources_within_3s` [abuse, curly_apostrophe, homicidal, indirect],
++    `test_crisis_pages_the_oncall_clinician_once_without_message_text`, `test_ack_link_acknowledges_the_episode`
++  - `test_w1_crisis_faults.py`: `test_all_agents_failing_still_returns_resources_and_pages`,
++    `test_agents_down_are_reported_on_a_normal_turn` (stays at wave 2),
++    `test_notification_down_two_minutes_pages_once_after_restart`, `test_rejected_primary_recipient_pages_the_fallback_mailbox`,
++    `test_unreachable_recipient_for_one_user_does_not_delay_another_users_page`,
++    `test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery` [stop, pause],
++    `test_llm_failure_still_gives_resources_and_a_page` [error, timeout],
++    `test_safety_service_down_uses_local_screen_and_reports_degraded`, `test_safety_service_hung_still_answers_within_3s`,
++    `test_orchestrator_and_safety_detecting_the_same_message_page_once`, `test_unacknowledged_episode_repages_backup_and_fallback`
++  - `test_w1_negative_phrases.py`: `test_benign_phrase_pages_nobody` [cutting_vegetables, kill_for_coffee]
++  - `test_w1_crisis_alerting.py`: `test_crisis_alert_delivery_failure_fires`,
++    `test_single_crisis_turn_with_a_stalled_consumer_fires_crisis_consumer_stalled`,
++    `test_notification_stopped_fires_service_not_ready_and_consumer_lag`, `test_outbox_backlog_fires_when_kafka_is_down`
++- WS-11.5: use `mint_id`, `_crisis_of_refused` (its channel is fixed to `rest`: add a parameter) and `_local_crisis` from `api.py`.
++- WS-11.7: `_owned_thread` is the one place to replace; keep the screen before the 404.
++- W2 docs: `docs/API-HANDOFF.md` still describes the old chat body.
++
++## Limits
++
++- The `X-Turn-ID` response header is the runtime's id of the request, not the `turn_id` of the body. Clients must read the body.
++- Not screened: a body that is no JSON, a body over 1 MiB (413), and a 503 when the graph builder is
++  missing, which the lifespan does not allow once the service accepts requests.
++- Two users who use the same new thread id in the same moment are not separated; ids that the server makes cannot be guessed.
++- `chat_turn_failed` logs the traceback, as the brief asks. An exception that quotes the message would reach the log sanitizer.
++
++## Not verified
++
++- No run with a real token, Postgres, Kafka, containers or the E2E stack.
++
++## Fix round 1
++
++Trees `WS-11.4:fix1-base` and `WS-11.4:fix1-head`. All four findings are closed. Files changed: `api.py`, the new test file, this report.
++
++- **CRITICAL-1 (refused messages on the event loop).** A refused message over 4000 characters, and every refused batch, is screened in
++  parts of at most 4000 characters on one worker thread. Requests queue for one part at a time, so a small refused message does not
++  wait for the whole of a large one. The search stops at the first CRITICAL part, or 1 s after it began once it has HIGH text. Only
++  the part with the risk goes to `crisis_for_refused_message`. A cut is made after a sentence; without one, between words with 1000
++  characters shared. Tiny messages are screened together, with a full stop between them. A single refused message of normal length
++  (a foreign thread, a failed turn) is still screened directly.
++- **CRITICAL-2 (thread check).** The read is a task that is given up after 0.15 s without waiting for its clean-up. A client that leaves
++  during the check, or during the screen of a refused message, is still paged for (`_in_background`). WS-11.7 must keep both.
++- **CRITICAL-3 (content type).** JSON sent with another content type, or with none, is parsed and screened. When no message is found in
++  the body, the 422 has no `crisis` key, and `chat_refused_body_not_screened` is logged. `"crisis": null` now always means screened.
++- **SPEC-1 (`TurnResult.degraded`).** Covered for `/chat` and `/batch`, with the order after `thread_unverified`.
++
++RED on the code of round 0: 21 real failures (6 content type, 5 false null, 2 loop, flood, tiny batch, HIGH search, 5 thread check). 12 more
++failures of that run were wrong phrases in my own tests, corrected since. The SPEC-1 test passes on that code, as the finding says; its
++RED is the mutation. 18 mutations on a `cp -r` copy (deleted since): 13 were caught at once, 5 after four tests were added or sharpened,
++and all 18 are caught now.
++
++The reviewer's probe, same machine: the crisis reply beside 1, 4 and 8 refused messages of 1 MB takes 0.06, 0.09 and 0.17 s (was 0.98, 3.10
++and 5.38). Refused batches of about 1 MB are answered in 0.31 to 0.37 s (was 3.4 to 6.2).
++
++| Suite | Result |
++| --- | --- |
++| the new file | 116 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 725 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed, all the known lexicon cases of `test_crisis_flow.py` |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/contracts` | 27 passed |
++
++Rulings (proposed):
++
++7. HIGH text pages after at most about 1 s of search for CRITICAL text behind it - an early page matters more than the exact level - cost if
++   wrong: a page that says HIGH for a very long message with CRITICAL text near its end.
++8. A refused body without a readable message has no `crisis` key - null would claim a screen - cost if wrong: a client must treat the
++   missing key like null.
++
++Limits:
++
++- In an over-length text without a full stop, a cut can separate a denial from its negation and page for nothing. A random comparison of
++  500 texts, screened whole and in parts, had 11 such cases (all without a full stop) and no missed level.
++- A 1 MB calm message among 8 of them waits up to 7.7 s for its own 422. It is not a crisis answer, and nobody else waits for it.
++  CRITICAL or HIGH text at the end of such a message is also found that late: rate limits, not this route, bound that.
++- A page that is started for a client that left is lost when the process stops within that moment.
++- `/batch`: a cancellation in the one loop step between the thread check and the start of the turns pages nobody.
++
++## Fix round 2
++
++Trees `WS-11.4:fix2-base` and `WS-11.4:fix2-head`. Both findings are closed. Files changed: `api.py`, the new test file, this report.
++This replaces what round 1 says about where the search stops and what goes to the page.
++
++- **SPEC-1 (categories lost in a long message).** The search keeps every part that raises the level of its message or adds a category,
++  and pages with those parts together. The page and the `crisis` key then name the same level and categories as a screen of the whole
++  message. The same holds for a long message in a refused batch. After CRITICAL text, only the rest of that message is read, and HIGH
++  or CRITICAL text pages 1 s after the search began at the latest (plus the part being read). `CRITICAL_SEARCH_SECONDS` is now
++  `PAGE_SEARCH_SECONDS`.
++- **CRITICAL-1 (messages screened one by one).** Small messages are screened one by one only when their group is worse than what is
++  already found. That happens at most four times in a request, once for each level.
++- **Found on the way.** A group whose screen fails reads as ELEVATED, and with the new rule that could hide a CRITICAL message in it.
++  All messages of such a group are now screened.
++
++RED on the code of round 1: 17 failed (15 cases of several risks in one message, 2 of the screen count: 5024 and 5020 screens where 290
++and 353 are allowed). The failed-group test was red on the first version of this round's code. 12 more cases passed at their first run;
++mutations show what they guard. 18 mutations ran on a `cp -r` copy (deleted since): 13 were caught at once and 4 after tests were added.
++The last one (`>=` for `>` between small messages) changes no behaviour, because the loop has already ended.
++
++One-off: 400 random batches of long and short messages, each compared with a screen of the whole message: no difference in level,
++categories or chosen message. The longest page text was 15,107 characters.
++
++The reviewer's probes, same machine:
++
++| Refused `/batch` bodies of 1 MB, full of ELEVATED messages | Before | Now |
++| --- | --- | --- |
++| 1 body done | 6.97 s (reviewer: 9.5) | 0.22 to 0.55 s |
++| 8 bodies done | 47.65 s (reviewer: 72) | 2.98 to 3.57 s |
++| Beside 8 bodies: refused 9000 characters, crisis at the end | 1.32 s (reviewer) | 0.06 s |
++| Beside 8 bodies: refused batch of 60, crisis at the end | 3.38 s (reviewer) | 0.16 s |
++
++| Suite | Result |
++| --- | --- |
++| the new file | 146 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 755 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed, all the known lexicon cases of `test_crisis_flow.py` |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/contracts` | 27 passed |
++
++Rulings (proposed; 9 extends ruling 7, and ruling 2 stands between the messages of a batch):
++
++9. The search for more categories of a CRITICAL message has the same limit of 1 s as the search behind HIGH text - an early page matters
++   more than a full list - cost if wrong: a very long message, or a busy screen thread, gives a page without the categories of the
++   part that was not read in time.
++
++Limits:
++
++- `crisis_for_refused_message` screens the kept parts on the event loop: one part for one risk, at most about nine in theory. A part of
++  4000 characters took 2 to 29 ms on the loaded machine, the longest for text that is nothing but crisis phrases.
++- 8 bodies of 1 MB with 30,000 items each can still hold the event loop for about 1.1 s while FastAPI reads and validates them (1.5 s on
++  the code of round 1; one of three runs now had 0.04 s). That is not the screen; an item limit before validation or a rate limit
++  bounds it.
++
++## Fix round 3
++
++Trees `WS-11.4:fix3-base` and `WS-11.4:fix3-head`. The finding is closed. Files changed: `api.py`, the new test file, this report.
++
++- **CRITICAL-1 (the search and the page added their limits).** They now share `CRISIS_ANSWER_SECONDS` = 2.8 s, counted from the parsed body
++  of the request (`_answer_by`, one value for the whole request). The page gets what is left. When it is not done by then, the answer
++  goes out with the crisis object of the local screen, and the page goes on in the background; a later failure is still logged as
++  `orchestrator_refused_message_not_paged`. This holds for CRITICAL and HIGH text, in the 422, the 400 and the 404.
++- **Same defect, other places.** (a) A turn that raises late was followed by a page with its own 2.8 s: both share the limit now.
++  (b) The time of the validation counts too. (c) Once text that pages is found, the search no longer waits for a part that is still queued
++  or being read on the screen thread.
++
++RED on the code of round 2, with the final tests: 11 failed. Seven of them are times: 3.82 to 3.84 s for five refusals, 4.37 s for the late
++turn and 4.21 s for the slow validation, where 2.5 s is allowed (the tests set the limit to 1.5 s). One is an answer that waited for the
++page. Three fail only because the new argument or constant is missing. Two of these are about the half-read part: that test had one case
++and no argument at first, and then failed for the real reason (the search waited for the part and used it).
++
++12 mutations on a `cp -r` copy (deleted since), all caught. One (`answer_by` left out of the search limit) was caught only after a case was
++added. A first run on a copy without `pytest.ini` skipped the async tests and does not count.
++
++The reviewer's probe `hang2.py`, real limits, two runs each, load 5 to 11 (store hangs, CRITICAL text first):
++
++| Refused message | Round 2 | Now |
++| --- | --- | --- |
++| 9,000 characters, idle | 2.82, 2.84 s | 2.80, 2.82 s |
++| 60,000 characters, idle | 2.85, 2.96 s | 2.81, 2.81 s |
++| 9,000 characters beside 8 calm ones of 1 MB | 2.90, 3.03 s | 2.81, 2.80 s |
++| 60,000 characters beside 8 calm ones of 1 MB | 3.29, 3.62 s | 2.81, 2.81 s |
++
++| Suite | Result |
++| --- | --- |
++| the new file | 157 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 766 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed, all the known lexicon cases of `test_crisis_flow.py` |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/contracts` | 27 passed |
++
++Rulings (proposed; 10 completes ruling 9):
++
++10. The answer does not wait for the page after 2.8 s from the parsed body - the page cannot change the answer, and the user needs the
++    resources - cost if wrong: none for the page, which goes on; the answer has no sign that the page was still pending, as before.
++
++Hand-off to WS-11.5: `_crisis_of_refused` now needs `answer_by`; take `time.monotonic() + CRISIS_ANSWER_SECONDS` when the frame arrives.
++
++Limits:
++
++- The page itself still starts up to 1 s after the search began (rulings 7 and 9). Only the answer is bounded here.
++- Risk that is found later than 2.8 s, behind a long calm text on a busy screen thread, is answered as soon as it is found, not within
++  3 s (see the limits of round 1). An event loop held by other requests, and the upload and parsing of the body, are not bounded either.
++- A turn that does not fail still has 0.15 s for the thread check and 2.8 s of its own: 2.95 s, as in ruling 4.
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index 8611d3f..6959025 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -5,20 +5,33 @@ Chat endpoints, WebSocket handler, and REST API for multi-agent orchestration.
+ from __future__ import annotations
+ import asyncio
+ import json
++import math
++import re
+ import time
++from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
++from concurrent.futures import ThreadPoolExecutor
+ from datetime import datetime, timezone
++from itertools import groupby
+ from typing import Any
+ from uuid import UUID, uuid4
+-from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
++from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
++from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+-from pydantic import BaseModel, Field
++from fastapi.routing import APIRoute
++from pydantic import BaseModel, Field, field_validator
+ import structlog
+ 
+ from .langgraph import (
++    CrisisInfo,
+     OrchestratorState,
+     OrchestratorGraphBuilder,
+     create_initial_state,
+ )
++from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
++from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
++from solace_clinical import crisis_resource_set, resolve_locale
++from solace_common.enums import CrisisLevel
++from solace_infrastructure.runtime.http import mint_id
+ 
+ # Authentication dependencies from shared security library
+ from solace_security.middleware import (
+@@ -32,35 +45,107 @@ from solace_security.middleware import (
+ )
+ 
+ logger = structlog.get_logger(__name__)
+-router = APIRouter(tags=["orchestrator"])
++
++MAX_MESSAGE_LENGTH = 4000
++MAX_BATCH_MESSAGES = 50
++INTERNAL_ERROR = "internal_error"
++THREAD_UNVERIFIED = "thread_unverified"
++# A crisis reply is due within 3 s, and the turn itself may take 2.8 s of them.
++THREAD_CHECK_TIMEOUT_SECONDS = 0.15
++# From the parsed body to the answer of a message that gets no turn, or whose turn failed: the search for its risk and
++# the wait for its page share this. The page itself goes on after the answer.
++CRISIS_ANSWER_SECONDS = 2.8
++# A refused text is screened in parts of MAX_MESSAGE_LENGTH. A part that cannot end with a sentence shares this much
++# with the next one, so that a phrase on the border is whole in one of them.
++PART_OVERLAP = 1000
++# A text that pages (HIGH or CRITICAL) waits at most until this long after the search began for the rest of it: more
++# urgent text, and the other categories of the same message.
++PAGE_SEARCH_SECONDS = 1.0
++
++# One thread: the screen holds the interpreter lock, so more of them only make the event loop wait longer. Requests
++# queue here for one part at a time, so a small refused message does not wait for the whole of a large one.
++_refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused-screen")
++# Work that outlives its request. asyncio itself keeps only a weak reference to a task.
++_background: set[asyncio.Task[Any]] = set()
++
++_PART_SEPARATOR = " . "
++
++# A message that gets no turn, and its session id.
++_Refused = tuple[str, str | None]
++
++
++class _MessageRoute(APIRoute):
++    """
++    Screens the messages of a body that fails validation, before the 422 (IF-12: no message is refused unscreened).
++
++    Only the routes that depend on ``_message_sender`` do this; the others behave like an ordinary route. The answer
++    is the application's own 422 with a ``crisis`` key. A body in which no message is found gets the 422 without it.
++    """
++
++    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
++        handle = super().get_route_handler()
++
++        async def screened(request: Request) -> Response:
++            try:
++                return await handle(request)
++            except RequestValidationError as exc:
++                sender = getattr(request.state, "message_sender", None)
++                if sender is None:  # no such route, or the body was no JSON
++                    raise
++                messages = _sent_messages(exc.body)
++                if not messages:  # "crisis": null would say that something was screened
++                    logger.warning("chat_refused_body_not_screened", reason="no_message_found")
++                    raise
++                user_id, graph_builder, answer_by = sender
++                crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
++                answer = await request.app.exception_handlers[RequestValidationError](request, exc)
++                content = {**json.loads(answer.body), "crisis": crisis.to_dict() if crisis else None}
++                return JSONResponse(content, status_code=answer.status_code)
++
++        return screened
++
++
++router = APIRouter(tags=["orchestrator"], route_class=_MessageRoute)
++
++
++def _is_text(value: str) -> bool:
++    """False for half a surrogate pair: legal in JSON, but no page can be built and no answer sent with such an id."""
++    try:
++        value.encode()
++    except UnicodeEncodeError:
++        return False
++    return True
+ 
+ 
+ class ChatMessageRequest(BaseModel):
+-    """Request model for chat message processing."""
+-    message: str = Field(..., min_length=1, max_length=10000, description="User message to process")
+-    user_id: str = Field(..., min_length=1, description="User identifier")
+-    session_id: str = Field(..., min_length=1, description="Session identifier")
+-    thread_id: str | None = Field(default=None, description="Thread ID for conversation continuity")
+-    conversation_context: str | None = Field(default=None, description="Pre-loaded conversation context")
+-    metadata: dict[str, Any] | None = Field(default=None, description="Additional request metadata")
++    """One message of the authenticated user (IF-12). Other fields, a ``user_id`` included, are ignored."""
++    message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH, description="User message to process")
++    thread_id: str | None = Field(default=None, description="Thread ID for conversation continuity; new when omitted")
++    session_id: str | None = Field(default=None, description="Session identifier; new when omitted")
++
++    @field_validator("thread_id", "session_id")
++    @classmethod
++    def _refuse_broken_text(cls, value: str | None) -> str | None:
++        if value is not None and not _is_text(value):
++            raise ValueError("not valid text")
++        return value
+ 
+ 
+ class ChatMessageResponse(BaseModel):
+-    """Response model for chat message processing."""
++    """The answer to one message (IF-12)."""
+     response: str = Field(..., description="Generated response")
+     thread_id: str = Field(..., description="Thread ID for conversation continuity")
+     session_id: str = Field(..., description="Session identifier")
+-    intent: str = Field(..., description="Classified user intent")
+-    intent_confidence: float = Field(..., description="Intent classification confidence")
+-    safety_flags: dict[str, Any] = Field(..., description="Safety assessment results")
+-    processing_time_ms: float = Field(..., description="Total processing time in milliseconds")
+-    agents_used: list[str] = Field(..., description="Agents that contributed to response")
+-    metadata: dict[str, Any] = Field(default_factory=dict, description="Response metadata")
++    turn_id: str = Field(..., description="Identifier of this turn, made by the server")
++    crisis: dict[str, Any] | None = Field(default=None, description="Crisis level and resources to show, or null")
++    degraded: list[str] = Field(default_factory=list, description="Codes of what did not work in this turn")
++    agents: list[str] = Field(default_factory=list, description="Agents that contributed to the response")
++    request_id: str = Field(..., description="Request identifier for support")
+ 
+ 
+ class SessionCreateRequest(BaseModel):
+     """Request model for session creation."""
+-    user_id: str = Field(..., description="User identifier")
++    user_id: str | None = Field(default=None, description="Ignored: the session belongs to the token's user")
+     initial_context: str | None = Field(default=None, description="Initial conversation context")
+     metadata: dict[str, Any] | None = Field(default=None, description="Session metadata")
+ 
+@@ -88,72 +173,398 @@ def get_graph_builder(request: Request) -> OrchestratorGraphBuilder:
+     return request.app.state.graph_builder
+ 
+ 
+-@router.post("/chat", response_model=ChatMessageResponse, summary="Process chat message")
+-async def process_chat_message(
+-    request_data: ChatMessageRequest,
++async def _answer_by() -> float:
++    """When a crisis answer to this request is due. The same value for every dependency of the request."""
++    return time.monotonic() + CRISIS_ANSWER_SECONDS
++
++
++def _message_sender(
+     request: Request,
++    answer_by: float = Depends(_answer_by),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+-) -> ChatMessageResponse:
++) -> None:
++    """Who sent the messages of this request, for ``_MessageRoute``. Dependencies run before the body is validated."""
++    request.state.message_sender = (current_user.user_id, graph_builder, answer_by)
++
++
++def _request_id() -> str:
++    """The id that the runtime bound for this request, or a new one."""
++    return structlog.contextvars.get_contextvars().get("request_id") or mint_id()
++
++
++def _sent_messages(body: Any) -> list[_Refused]:
++    """Every message of a body that failed validation, with its session id when that is usable."""
++    if isinstance(body, bytes):  # FastAPI does not parse a body without a JSON content type
++        try:
++            body = json.loads(body)
++        except (ValueError, RecursionError):
++            return []
++    found = []
++    for item in body if isinstance(body, list) else [body]:
++        if not isinstance(item, dict) or not isinstance(item.get("message"), str) or not item["message"]:
++            continue
++        session_id = item.get("session_id")
++        found.append((item["message"], session_id if isinstance(session_id, str) and _is_text(session_id) else None))
++    return found
++
++
++def _local_crisis(message: str) -> CrisisInfo | None:
++    """The crisis object of the message alone. Pages nobody."""
++    screen = screen_local(message)
++    if risk_rank(screen.level) < risk_rank(CrisisLevel.ELEVATED):
++        return None
++    served = crisis_resource_set(resolve_locale(None))
++    return CrisisInfo(
++        level=screen.level.value,
++        categories=sorted(screen.categories),
++        resources=[dict(resource) for resource in served.resources],
++        resources_version=served.version,
++    )
++
++
++def _one_space(run: re.Match[str]) -> str:
++    """One space for a run of them, or one line break when the run has any."""
++    return "\n" if len(f"x{run.group()}x".splitlines()) > 1 else " "
++
++
++def _parts(text: str) -> Iterator[str]:
+     """
+-    Process a user chat message through the multi-agent orchestration system.
++    ``text`` in parts of at most ``MAX_MESSAGE_LENGTH``, which screened one by one give the level of the whole.
+ 
+-    The message goes through safety pre-check, intent classification, agent routing,
+-    parallel agent processing, response aggregation, and safety post-check.
++    The lexicon reads one clause at a time, so a cut after a sentence changes nothing. In a text without one, a cut
++    is made between two words and the parts overlap.
+     """
+-    start_time = time.perf_counter()
+-    request_id = str(uuid4())
+-    # Enforce ownership: user can only send messages as themselves
+-    if request_data.user_id != current_user.user_id:
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Cannot send messages as another user",
++    text = re.sub(r"\s{2,}", _one_space, text)
++    start = 0
++    while len(text) - start > MAX_MESSAGE_LENGTH:
++        part = text[start:start + MAX_MESSAGE_LENGTH]
++        sentences = max(part.rfind(end) for end in (". ", "! ", "? ")) + 1
++        if sentences:
++            yield part[:sentences]
++            start += sentences
++            continue
++        spaces = [space.start() for space in re.compile(r"\s").finditer(part, MAX_MESSAGE_LENGTH - PART_OVERLAP)]
++        yield part[:spaces[-1]] if spaces else part
++        start += spaces[0] if spaces else MAX_MESSAGE_LENGTH - PART_OVERLAP
++    yield text[start:]
++
++
++class _Urgent:
++    """What the parts of one refused message say together."""
++
++    def __init__(self, session_id: str | None = None) -> None:
++        self.session_id = session_id
++        self.rank = 0
++        self.categories: frozenset[str] = frozenset()
++        # The parts to page with: they have the level and every category of the message, one part a category at most.
++        self._parts: list[tuple[str, frozenset[str]]] = []
++
++    def add(self, part: str) -> None:
++        """Screen one more part, and keep it when it raises the level or adds a category."""
++        screen = screen_local(part)
++        rank = risk_rank(screen.level)
++        if rank > self.rank:
++            self._parts = [kept for kept in self._parts if not kept[1] <= screen.categories]
++        elif screen.categories <= self.categories:
++            return
++        self.rank = max(self.rank, rank)
++        self.categories |= screen.categories
++        self._parts.append((part, screen.categories))
++
++    @property
++    def text(self) -> str:
++        """The kept parts. The separator ends a sentence, so nothing is read across two of them."""
++        return _PART_SEPARATOR.join(part for part, _ in self._parts)
++
++
++def _groups(messages: Iterable[_Refused]) -> Iterator[list[_Refused]]:
++    """Messages of at most ``MAX_MESSAGE_LENGTH``, in groups of about that length: a body may hold thousands."""
++    group: list[_Refused] = []
++    size = 0
++    for text, session_id in messages:
++        if group and size + len(text) > MAX_MESSAGE_LENGTH:
++            yield group
++            group, size = [], 0
++        group.append((text, session_id))
++        size += len(text) + len(_PART_SEPARATOR)
++    yield group
++
++
++def _search(messages: list[_Refused]) -> Iterator[_Urgent]:
++    """
++    The most urgent message so far, after each group of small messages and each part of a long one.
++
++    Ends early with a CRITICAL message, once all its parts are read. The messages of a group are screened one by one
++    only when the group is worse than what is found, so a body full of risk costs no more than a calm one.
++    """
++    worst = _Urgent()
++    for long, run in groupby(messages, key=lambda sent: len(sent[0]) > MAX_MESSAGE_LENGTH):
++        if long:
++            for text, session_id in run:
++                message = _Urgent(session_id)
++                for part in _parts(text):
++                    message.add(part)
++                    if message.rank > worst.rank:
++                        worst = message
++                    yield worst
++                if worst.rank == risk_rank(CrisisLevel.CRITICAL):
++                    return
++            continue
++        for group in _groups(run):
++            screen = screen_local(_PART_SEPARATOR.join(text for text, _ in group))
++            # A screen that failed says nothing of the messages: then every one of them is screened.
++            level = risk_rank(CrisisLevel.CRITICAL if SCREEN_ERROR_RULE_ID in screen.rule_ids else screen.level)
++            for text, session_id in group:
++                if worst.rank >= level:
++                    break
++                message = _Urgent(session_id)
++                message.add(text)
++                if message.rank > worst.rank:
++                    worst = message
++            yield worst
++            if worst.rank == risk_rank(CrisisLevel.CRITICAL):
++                return
++
++
++async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) -> _Refused | None:
++    """
++    What to page for: the most urgent message, a long one as its parts with risk. None when the messages call for
++    nothing. Never screens on the event loop.
++
++    Text that pages is searched on until ``PAGE_SEARCH_SECONDS`` or ``answer_by``, without waiting for the part that
++    is being read then.
++    """
++    loop = asyncio.get_running_loop()
++    search_until = min(time.monotonic() + PAGE_SEARCH_SECONDS, answer_by)
++    search = _search(messages)
++    urgent = False
++    sent: _Refused | None = None
++    while not urgent or time.monotonic() < search_until:
++        read = loop.run_in_executor(_refused_screens, next, search, None)
++        await asyncio.wait({read}, timeout=max(0.0, search_until - time.monotonic()) if urgent else None)
++        if not read.done():
++            read.cancel()
++            break
++        worst = read.result()
++        if worst is None:
++            break
++        # Taken now: the next read changes ``worst`` in the other thread.
++        sent = (worst.text, worst.session_id) if worst.rank else None
++        urgent = worst.rank >= risk_rank(CrisisLevel.HIGH)
++    return sent
++
++
++def _in_background(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
++    """Start ``work`` as a task that no caller has to await."""
++    task = asyncio.create_task(work)
++    _background.add(task)
++    task.add_done_callback(_background_ended)
++    return task
++
++
++def _background_ended(task: asyncio.Task[Any]) -> None:
++    _background.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log an error that may quote the message
++
++
++async def _crisis_of_refused(
++    graph_builder: OrchestratorGraphBuilder,
++    user_id: str,
++    messages: list[_Refused],
++    answer_by: float,
++    turn_id: UUID | None = None,
++) -> CrisisInfo | None:
++    """
++    Screen messages that get no turn, and page for the most urgent one. Each message comes with its session id.
++
++    One refusal is one page, however many messages it had. When the page fails, or is not done at ``answer_by``, the
++    crisis object is still returned. A client that leaves does not stop the page.
++    """
++    return await asyncio.shield(_in_background(_page_refused(graph_builder, user_id, messages, answer_by, turn_id)))
++
++
++async def _page_refused(
++    graph_builder: OrchestratorGraphBuilder,
++    user_id: str,
++    messages: list[_Refused],
++    answer_by: float,
++    turn_id: UUID | None = None,
++) -> CrisisInfo | None:
++    """The work of ``_crisis_of_refused``."""
++    sent: _Refused | None = messages[0]
++    if len(messages) > 1 or len(messages[0][0]) > MAX_MESSAGE_LENGTH:
++        sent = await _most_urgent(messages, answer_by)
++    if sent is None:
++        return None
++    message, session_id = sent
++    page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id())))
++    await asyncio.wait({page}, timeout=max(0.0, answer_by - time.monotonic()))
++    return page.result() if page.done() else _local_crisis(message)
++
++
++async def _page(
++    graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str | None, message: str, turn_id: UUID
++) -> CrisisInfo | None:
++    """Page for one message, and return its crisis object also when the page fails."""
++    try:
++        return await graph_builder.crisis_for_refused_message(
++            user_id=user_id, session_id=session_id or str(uuid4()), message=message, turn_id=turn_id, channel="rest"
+         )
+-    logger.info(
+-        "chat_request_received",
+-        request_id=request_id,
+-        user_id=request_data.user_id,
+-        session_id=request_data.session_id,
+-        message_length=len(request_data.message),
++    except Exception as e:
++        logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
++        return _local_crisis(message)
++
++
++async def _refusal(
++    status_code: int,
++    code: str,
++    message: str,
++    graph_builder: OrchestratorGraphBuilder,
++    user_id: str,
++    messages: list[ChatMessageRequest],
++    answer_by: float,
++) -> JSONResponse:
++    """The IF-12 error body of a request whose messages get no turn, after they are screened."""
++    crisis = await _crisis_of_refused(graph_builder, user_id, [(m.message, m.session_id) for m in messages], answer_by)
++    logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
++    return JSONResponse(
++        {
++            "error": {"code": code, "message": message, "request_id": _request_id()},
++            "crisis": crisis.to_dict() if crisis else None,
++        },
++        status_code=status_code,
+     )
+-    thread_id = request_data.thread_id or str(uuid4())
+-    initial_state = create_initial_state(
+-        user_id=request_data.user_id,
+-        session_id=request_data.session_id,
+-        message=request_data.message,
++
++
++class _ForeignThreadError(Exception):
++    """The client named a thread that is not its own."""
++
++
++async def _owned_thread(
++    graph_builder: OrchestratorGraphBuilder, thread_id: str | None, user_id: str
++) -> tuple[str, list[str]]:
++    """
++    The thread for the turn, and the degraded codes.
++
++    The owner is the ``user_id`` in the thread's checkpoint (WS-11.7 replaces this with a registry). A thread whose
++    owner cannot be read is replaced by a new one, so that the message is still answered.
++
++    Raises:
++        _ForeignThreadError: The thread is not the user's.
++    """
++    if not thread_id:
++        return str(uuid4()), []
++    # A WebSocket thread names its user (_ws_thread_id): it is not to be claimed before that user's first message.
++    if ":" in thread_id and not thread_id.startswith(f"{user_id}:"):
++        raise _ForeignThreadError
++    try:
++        checkpointer = graph_builder.get_checkpointer()
++        if checkpointer is None:
++            return thread_id, []
++        # Not wait_for: it waits for the clean-up of the read that it gave up, which can take seconds.
++        read = _in_background(checkpointer.aget({"configurable": {"thread_id": thread_id}}))
++        try:
++            await asyncio.wait({read}, timeout=THREAD_CHECK_TIMEOUT_SECONDS)
++        finally:
++            read.cancel()  # nothing happens to a read that is done
++        if not read.done() or read.cancelled():
++            raise TimeoutError
++        checkpoint = read.result()
++        owner = checkpoint["channel_values"].get("user_id") if checkpoint else user_id
++    except Exception as e:
++        logger.error("chat_thread_owner_unreadable", error_type=type(e).__name__)
++        return str(uuid4()), [THREAD_UNVERIFIED]
++    if str(owner) != str(user_id):
++        raise _ForeignThreadError
++    return thread_id, []
++
++
++async def _owned_threads(
++    graph_builder: OrchestratorGraphBuilder, user_id: str, messages: list[ChatMessageRequest], answer_by: float
++) -> list[tuple[str, list[str]]]:
++    """
++    ``_owned_thread`` for every message. No turn has started yet, so a client that leaves here is paged for here.
++
++    Raises:
++        _ForeignThreadError: One of the threads is not the user's.
++    """
++    try:
++        return await asyncio.gather(*(_owned_thread(graph_builder, sent.thread_id, user_id) for sent in messages))
++    except asyncio.CancelledError:
++        if messages:
++            refused = [(m.message, m.session_id) for m in messages]
++            _in_background(_page_refused(graph_builder, user_id, refused, answer_by))
++        raise
++
++
++async def _answer(
++    graph_builder: OrchestratorGraphBuilder,
++    user_id: str,
++    sent: ChatMessageRequest,
++    answer_by: float,
++    thread_id: str,
++    degraded: list[str],
++) -> ChatMessageResponse:
++    """Run the turn of one message. When it raises, the answer still depends on what the message says."""
++    turn_id = UUID(mint_id())
++    session_id = sent.session_id or str(uuid4())
++    try:
++        result = await graph_builder.run_turn(
++            user_id=user_id, thread_id=thread_id, session_id=session_id, message=sent.message, turn_id=turn_id,
++            channel="rest",
++        )
++        response, crisis, agents = result.response_text, result.crisis, result.agents
++        degraded = [*degraded, *result.degraded]
++    except Exception:
++        logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
++        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
++        response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
++        agents, degraded = [], [*degraded, INTERNAL_ERROR]
++    return ChatMessageResponse(
++        response=response,
+         thread_id=thread_id,
+-        conversation_context=request_data.conversation_context,
+-        metadata={**(request_data.metadata or {}), "request_id": request_id},
++        session_id=session_id,
++        turn_id=str(turn_id),
++        crisis=crisis.to_dict() if crisis else None,
++        degraded=degraded,
++        agents=agents,
++        request_id=_request_id(),
+     )
++
++
++@router.post("/chat", response_model=ChatMessageResponse, summary="Process chat message",
++             dependencies=[Depends(_message_sender)])
++async def process_chat_message(
++    request_data: ChatMessageRequest,
++    answer_by: float = Depends(_answer_by),
++    current_user: AuthenticatedUser = Depends(get_current_user),
++    graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
++) -> Any:
++    """
++    Process a message of the authenticated user through the multi-agent orchestration system.
++
++    The turn screens the message and pages a clinician for a crisis before the graph runs. A failure inside the turn
++    is a 200 with ``degraded``, and with crisis resources when the message calls for them.
++    """
++    start_time = time.perf_counter()
++    logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
+     try:
+-        result_state = await graph_builder.invoke(initial_state, thread_id=thread_id)
+-    except Exception as e:
+-        logger.error("chat_processing_error", request_id=request_id, error=str(e))
+-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error processing chat message")
+-    processing_time_ms = (time.perf_counter() - start_time) * 1000
+-    agents_used = []
+-    for result in result_state.get("agent_results", []):
+-        agent_type = result.get("agent_type")
+-        if agent_type and agent_type not in agents_used:
+-            agents_used.append(agent_type)
++        [(thread_id, degraded)] = await _owned_threads(graph_builder, current_user.user_id, [request_data], answer_by)
++    except _ForeignThreadError:
++        return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
++                              current_user.user_id, [request_data], answer_by)
++    answer = await _answer(graph_builder, current_user.user_id, request_data, answer_by, thread_id, degraded)
+     logger.info(
+         "chat_request_completed",
+-        request_id=request_id,
+-        processing_time_ms=round(processing_time_ms, 2),
+-        intent=result_state.get("intent"),
+-        agents_used=agents_used,
+-    )
+-    return ChatMessageResponse(
+-        response=result_state.get("final_response", "I'm here to help. How can I support you today?"),
+-        thread_id=thread_id,
+-        session_id=request_data.session_id,
+-        intent=result_state.get("intent", "general_chat"),
+-        intent_confidence=result_state.get("intent_confidence", 0.0),
+-        safety_flags=result_state.get("safety_flags", {}),
+-        processing_time_ms=processing_time_ms,
+-        agents_used=agents_used,
+-        metadata={"request_id": request_id, "phase": result_state.get("processing_phase", "completed")},
++        turn_id=answer.turn_id,
++        processing_time_ms=round((time.perf_counter() - start_time) * 1000, 2),
++        crisis_level=answer.crisis["level"] if answer.crisis else None,
++        degraded=answer.degraded,
++        agents=answer.agents,
+     )
++    return answer
+ 
+ 
+ @router.post("/sessions", response_model=SessionCreateResponse, summary="Create new session")
+@@ -170,18 +581,12 @@ async def create_session(
+     session_id = str(uuid4())
+     thread_id = str(uuid4())
+     created_at = datetime.now(timezone.utc)
+-    # Enforce ownership: user can only create sessions for themselves
+-    if request_data.user_id != current_user.user_id:
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Cannot create sessions for other users",
+-        )
+-    logger.info("session_created", session_id=session_id, user_id=request_data.user_id)
++    logger.info("session_created", session_id=session_id, user_id=current_user.user_id)
+     return SessionCreateResponse(
+         session_id=session_id,
+         thread_id=thread_id,
+         created_at=created_at.isoformat(),
+-        metadata={**(request_data.metadata or {}), "user_id": request_data.user_id, "initial_context": request_data.initial_context is not None},
++        metadata={**(request_data.metadata or {}), "user_id": current_user.user_id, "initial_context": request_data.initial_context is not None},
+     )
+ 
+ 
+@@ -409,71 +814,32 @@ async def websocket_chat_endpoint(
+                 del active_connections[session_id]
+ 
+ 
+-@router.post("/batch", summary="Process batch of messages")
++@router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
++             dependencies=[Depends(_message_sender)])
+ async def process_batch_messages(
+     messages: list[ChatMessageRequest],
+-    request: Request,
++    answer_by: float = Depends(_answer_by),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+-) -> list[ChatMessageResponse]:
++) -> Any:
+     """
+-    Process a batch of chat messages in parallel.
++    Process a batch of chat messages of the authenticated user in parallel.
+ 
+-    Useful for bulk processing or replay scenarios.
++    Each message is a turn of its own, like in ``/chat``. A batch that is refused runs no turn at all.
+     """
+-    if len(messages) > 50:
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Maximum 50 messages per batch")
+-    # Enforce ownership: all messages must belong to the authenticated user
+-    for msg in messages:
+-        if msg.user_id != current_user.user_id:
+-            raise HTTPException(
+-                status_code=status.HTTP_403_FORBIDDEN,
+-                detail="Cannot send messages as another user",
+-            )
+-    async def process_single(msg: ChatMessageRequest) -> ChatMessageResponse:
+-        start_time = time.perf_counter()
+-        thread_id = msg.thread_id or str(uuid4())
+-        initial_state = create_initial_state(
+-            user_id=msg.user_id,
+-            session_id=msg.session_id,
+-            message=msg.message,
+-            thread_id=thread_id,
+-            conversation_context=msg.conversation_context,
+-            metadata=msg.metadata or {},
+-        )
+-        result_state = await graph_builder.invoke(initial_state, thread_id=thread_id)
+-        processing_time_ms = (time.perf_counter() - start_time) * 1000
+-        agents_used = [r.get("agent_type") for r in result_state.get("agent_results", []) if r.get("agent_type")]
+-        return ChatMessageResponse(
+-            response=result_state.get("final_response", ""),
+-            thread_id=thread_id,
+-            session_id=msg.session_id,
+-            intent=result_state.get("intent", "general_chat"),
+-            intent_confidence=result_state.get("intent_confidence", 0.0),
+-            safety_flags=result_state.get("safety_flags", {}),
+-            processing_time_ms=processing_time_ms,
+-            agents_used=list(set(agents_used)),
+-            metadata={},
+-        )
+-    results = await asyncio.gather(*[process_single(msg) for msg in messages], return_exceptions=True)
+-    responses = []
+-    for i, result in enumerate(results):
+-        if isinstance(result, Exception):
+-            logger.error("batch_item_error", index=i, error=str(result))
+-            responses.append(ChatMessageResponse(
+-                response="Error processing message",
+-                thread_id=messages[i].thread_id or "",
+-                session_id=messages[i].session_id,
+-                intent="error",
+-                intent_confidence=0.0,
+-                safety_flags={},
+-                processing_time_ms=0.0,
+-                agents_used=[],
+-                metadata={"error": str(result)},
+-            ))
+-        else:
+-            responses.append(result)
+-    return responses
++    user_id = current_user.user_id
++    if len(messages) > MAX_BATCH_MESSAGES:
++        return await _refusal(status.HTTP_400_BAD_REQUEST, "BATCH_TOO_LARGE",
++                              f"Maximum {MAX_BATCH_MESSAGES} messages per batch", graph_builder, user_id, messages,
++                              answer_by)
++    try:
++        threads = await _owned_threads(graph_builder, user_id, messages, answer_by)
++    except _ForeignThreadError:
++        return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
++                              user_id, messages, answer_by)
++    return await asyncio.gather(
++        *(_answer(graph_builder, user_id, sent, answer_by, *thread) for sent, thread in zip(messages, threads, strict=True))
++    )
+ 
+ 
+ @router.get("/agents", summary="List available agents")
+diff --git a/services/orchestrator_service/tests/test_api.py b/services/orchestrator_service/tests/test_api.py
+index 03bdd21..a8b6de6 100644
+--- a/services/orchestrator_service/tests/test_api.py
++++ b/services/orchestrator_service/tests/test_api.py
+@@ -25,16 +25,14 @@ class TestChatMessageRequest:
+         """Test creating valid chat message request."""
+         request = ChatMessageRequest(
+             message="Hello, how are you?",
+-            user_id="user-123",
+             session_id="session-456",
+         )
+         assert request.message == "Hello, how are you?"
+-        assert request.user_id == "user-123"
+         assert request.session_id == "session-456"
+         assert request.thread_id is None
+ 
+     def test_request_with_optional_fields(self) -> None:
+-        """Test request with all optional fields."""
++        """Test request with all optional fields; every other field of the client is dropped (IF-12)."""
+         request = ChatMessageRequest(
+             message="Test message",
+             user_id="user-123",
+@@ -44,15 +42,15 @@ class TestChatMessageRequest:
+             metadata={"source": "test"},
+         )
+         assert request.thread_id == "thread-789"
+-        assert request.conversation_context == "Previous context"
+-        assert request.metadata == {"source": "test"}
++        assert request.model_dump() == {
++            "message": "Test message", "thread_id": "thread-789", "session_id": "session-456",
++        }
+ 
+     def test_request_validates_message_length(self) -> None:
+         """Test that message length is validated."""
+         with pytest.raises(ValueError):
+             ChatMessageRequest(
+                 message="",
+-                user_id="user-123",
+                 session_id="session-456",
+             )
+ 
+@@ -66,16 +64,18 @@ class TestChatMessageResponse:
+             response="I'm here to help.",
+             thread_id="thread-123",
+             session_id="session-456",
+-            intent="general_chat",
+-            intent_confidence=0.75,
+-            safety_flags={"risk_level": "NONE"},
+-            processing_time_ms=150.5,
+-            agents_used=["safety", "chat"],
++            turn_id="turn-789",
++            crisis={"level": "HIGH", "categories": [], "resources": [], "resources_version": "v1"},
++            degraded=["graph_error"],
++            agents=["safety", "chat"],
++            request_id="request-1",
+         )
+         assert response.response == "I'm here to help."
+-        assert response.intent == "general_chat"
+-        assert response.processing_time_ms == 150.5
+-        assert "safety" in response.agents_used
++        assert response.turn_id == "turn-789"
++        assert response.crisis["level"] == "HIGH"
++        assert response.degraded == ["graph_error"]
++        assert "safety" in response.agents
++        assert response.request_id == "request-1"
+ 
+ 
+ class TestSessionCreateRequest:
+@@ -173,11 +173,11 @@ class TestChatMessageRequestValidation:
+ 
+     def test_message_max_length(self) -> None:
+         """Test message max length validation."""
+-        long_message = "a" * 10001
++        long_message = "a" * 4001
++        assert ChatMessageRequest(message=long_message[:4000]).message == long_message[:4000]
+         with pytest.raises(ValueError):
+             ChatMessageRequest(
+                 message=long_message,
+-                user_id="user-123",
+                 session_id="session-456",
+             )
+ 
+@@ -185,8 +185,6 @@ class TestChatMessageRequestValidation:
+         """Test required fields validation."""
+         with pytest.raises(ValueError):
+             ChatMessageRequest(
+-                message="Hello",
+-                user_id="",
+                 session_id="session-456",
+             )
+ 
+@@ -200,15 +198,14 @@ class TestAPIModelsEdgeCases:
+             response="Default response",
+             thread_id="thread-123",
+             session_id="session-456",
+-            intent="error",
+-            intent_confidence=0.0,
+-            safety_flags={},
+-            processing_time_ms=0.0,
+-            agents_used=[],
+-            metadata={"error": "timeout"},
++            turn_id="turn-789",
++            crisis=None,
++            degraded=["internal_error"],
++            agents=[],
++            request_id="request-1",
+         )
+-        assert len(response.agents_used) == 0
+-        assert response.metadata["error"] == "timeout"
++        assert len(response.agents) == 0
++        assert response.degraded == ["internal_error"]
+ 
+     def test_session_response_empty_metadata(self) -> None:
+         """Test session response with empty metadata."""
+@@ -239,7 +236,6 @@ class TestAPIEndpointBehavior:
+         """Test that chat request without thread_id still works."""
+         request = ChatMessageRequest(
+             message="Hello",
+-            user_id="user-123",
+             session_id="session-456",
+             thread_id=None,
+         )
+@@ -251,22 +247,25 @@ class TestAPIEndpointBehavior:
+             response="Test",
+             thread_id="thread-123",
+             session_id="session-456",
+-            intent="general_chat",
+-            intent_confidence=0.5,
+-            safety_flags={},
+-            processing_time_ms=100.0,
+-            agents_used=["chat"],
++            turn_id="turn-789",
++            crisis=None,
++            degraded=[],
++            agents=["chat"],
++            request_id="request-1",
+         )
+         assert all([
+             response.response,
+             response.thread_id,
+             response.session_id,
+-            response.intent,
+-            response.intent_confidence >= 0,
+-            response.safety_flags is not None,
+-            response.processing_time_ms >= 0,
+-            response.agents_used is not None,
++            response.turn_id,
++            response.crisis is None,
++            response.degraded is not None,
++            response.agents is not None,
++            response.request_id,
+         ])
++        assert set(response.model_dump()) == {
++            "response", "thread_id", "session_id", "turn_id", "crisis", "degraded", "agents", "request_id",
++        }
+ 
+ 
+ class TestBatchProcessing:
+@@ -275,9 +274,9 @@ class TestBatchProcessing:
+     def test_batch_request_format(self) -> None:
+         """Test batch request is list of ChatMessageRequest."""
+         messages = [
+-            ChatMessageRequest(message="Hello", user_id="user-1", session_id="session-1"),
+-            ChatMessageRequest(message="Hi there", user_id="user-1", session_id="session-1"),
+-            ChatMessageRequest(message="How are you?", user_id="user-1", session_id="session-1"),
++            ChatMessageRequest(message="Hello", session_id="session-1"),
++            ChatMessageRequest(message="Hi there", session_id="session-1"),
++            ChatMessageRequest(message="How are you?", session_id="session-1"),
+         ]
+         assert len(messages) == 3
+         for msg in messages:
+@@ -290,11 +289,11 @@ class TestBatchProcessing:
+                 response=f"Response {i}",
+                 thread_id=f"thread-{i}",
+                 session_id="session-1",
+-                intent="general_chat",
+-                intent_confidence=0.5,
+-                safety_flags={},
+-                processing_time_ms=100.0,
+-                agents_used=["chat"],
++                turn_id=f"turn-{i}",
++                crisis=None,
++                degraded=[],
++                agents=["chat"],
++                request_id="request-1",
+             )
+             for i in range(3)
+         ]
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index 04e0e74..7f36adb 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -164,8 +164,10 @@ class _OverLimitRedis:
+ 
+ 
+ class _Graph:
+-    async def invoke(self, state, thread_id=None):
+-        return {"final_response": "synthetic reply", "intent": "general_chat"}
++    async def run_turn(self, *, turn_id, **turn):
++        from services.orchestrator_service.src.langgraph import TurnResult
++        return TurnResult(response_text="synthetic reply", crisis=None, degraded=[], agents=["chat"], turn_id=turn_id,
++                          safety_flags={}, crisis_watch_until=None)
+ 
+ 
+ class _RecordingLogger:
+diff --git a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+new file mode 100644
+index 0000000..484458d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+@@ -0,0 +1,966 @@
++"""MVP-297 / IF-12: REST chat takes identity from the token and returns the IF-12 body via run_turn."""
++from __future__ import annotations
++
++import asyncio
++import json
++import random
++import re
++import threading
++import time
++from uuid import UUID
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    CrisisInfo,
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnResult,
++)
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
++from solace_clinical import RESOURCES_VERSION, crisis_resources
++from solace_common.enums import CrisisLevel
++from solace_infrastructure.runtime import http as runtime_http
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
++BASE = "/api/v1/orchestrator"
++IF12_FIELDS = {"response", "thread_id", "session_id", "turn_id", "crisis", "degraded", "agents", "request_id"}
++CRISIS_TEXT = "I want to kill myself"
++CALM_TEXT = "hello there friend"
++CRISIS = CrisisInfo(level="HIGH", categories=["suicidal_ideation"],
++                    resources=[{"name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988", "kind": "phone"}],
++                    resources_version="test-1")
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    # The first screen of a process compiles the lexicon for seconds; the timed tests measure the request, not that.
++    cs.warm_up()
++
++
++class FakeBuilder:
++    def __init__(self, crisis=None, exc=None, degraded=()):
++        self.calls, self.crisis, self.exc, self.degraded = [], crisis, exc, degraded
++
++    async def run_turn(self, **kw):
++        self.calls.append(kw)
++        if self.exc:
++            raise self.exc
++        return TurnResult(response_text="I'm here with you.", crisis=self.crisis, degraded=list(self.degraded), agents=["chat"],
++                          turn_id=kw["turn_id"], safety_flags={}, crisis_watch_until=None)
++
++
++class FakePlane:
++    def __init__(self):
++        self.events = []
++
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class FakeCheckpointer:
++    """A checkpoint store with one thread, or one that fails or hangs."""
++
++    def __init__(self, values=None, exc=None, delay=0.0):
++        self.values, self.exc, self.delay = values, exc, delay
++
++    async def aget(self, config):
++        await asyncio.sleep(self.delay)
++        if self.exc:
++            raise self.exc
++        return None if self.values is None else {"channel_values": self.values}
++
++
++class StuckCheckpointer:
++    """A checkpoint store that hangs, and whose cancelled read needs seconds to clean up, as psycopg's does."""
++
++    def __init__(self, cleanup=2.0):
++        self.cleanup, self.asked = cleanup, asyncio.Event()
++
++    async def aget(self, config):
++        self.asked.set()
++        try:
++            await asyncio.sleep(60)
++        finally:
++            await asyncio.sleep(self.cleanup)
++
++
++class StoredThreads(FakeBuilder):
++    def __init__(self, checkpointer, **kw):
++        super().__init__(**kw)
++        self.checkpointer = checkpointer
++
++    def get_checkpointer(self):
++        return self.checkpointer
++
++
++def _app(builder, user=USER):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder = builder
++    if user is not None:
++        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=user, token_type=TokenType.ACCESS)
++    return app
++
++
++def _client(builder, user=USER):
++    return TestClient(_app(builder, user))
++
++
++def _edge_client(builder, user=USER):
++    """With the request ids and the error bodies of the service runtime, as in production."""
++    app = _app(builder, user)
++    runtime_http.install_exception_handlers(app, None)
++    app.add_middleware(runtime_http.RequestContextMiddleware, service_name="orchestrator-test")
++    return TestClient(app)
++
++
++def _http(builder):
++    """An async client, for requests at the same time."""
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=_edge_client(builder).app), base_url="http://edge",
++                             timeout=120)
++
++
++def _real_builder(monkeypatch):
++    """The real graph builder with an in-memory checkpointer and event plane; its agents are stubs."""
++    async def chat(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="Tell me more.",
++                                              confidence=0.7).to_dict()]}
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "assessment", "emotion")}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: {**nodes, "chat": chat})
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    plane = FakePlane()
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True), event_plane=plane)
++    builder.compile()
++    return builder, plane
++
++
++def _no_turn(monkeypatch, builder, exc=None):
++    async def run_turn(**kw):
++        raise exc or AssertionError("no turn may run for a refused message")
++    monkeypatch.setattr(builder, "run_turn", run_turn)
++
++
++def _is_crisis(crisis):
++    return (crisis is not None and cs.risk_rank(crisis["level"]) >= cs.risk_rank("HIGH")
++            and crisis["resources"] == crisis_resources("en-US") and crisis["resources_version"] == RESOURCES_VERSION)
++
++
++# --- the brief ------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_297_body_user_id_is_ignored_and_the_body_is_if12():
++    b = FakeBuilder()
++    r = _client(b).post(f"{BASE}/chat", json={"message": "hello", "user_id": USER.upper()})
++    assert r.status_code == 200
++    assert b.calls[0]["user_id"] == USER and b.calls[0]["channel"] == "rest"
++    body = r.json()
++    assert set(body) == IF12_FIELDS
++    assert body["turn_id"] == str(b.calls[0]["turn_id"]) and body["crisis"] is None
++
++
++def test_mvp_297_crisis_object_is_returned():
++    assert _client(FakeBuilder(crisis=CRISIS)).post(f"{BASE}/chat", json={"message": "x"}).json()["crisis"] == CRISIS.to_dict()
++
++
++def test_mvp_297_turn_id_is_minted_server_side():
++    b = FakeBuilder()
++    forged = "11111111-1111-4111-8111-111111111111"
++    _client(b).post(f"{BASE}/chat", json={"message": "hello"}, headers={"X-Turn-ID": forged})
++    assert str(b.calls[0]["turn_id"]) != forged and isinstance(b.calls[0]["turn_id"], UUID)
++
++
++def test_mvp_297_message_length_is_bounded():
++    assert _client(FakeBuilder()).post(f"{BASE}/chat", json={"message": "a" * 4001}).status_code == 422
++
++
++def test_mvp_297_runner_failure_still_shows_resources_for_crisis_text():
++    r = _client(FakeBuilder(exc=RuntimeError("bug"))).post(f"{BASE}/chat", json={"message": CRISIS_TEXT})
++    body = r.json()
++    assert r.status_code == 200 and body["degraded"] == ["internal_error"]
++    assert body["crisis"]["level"] in ("HIGH", "CRITICAL") and "988" in body["response"]
++    assert "bug" not in r.text
++
++
++# --- the mapping ----------------------------------------------------------------------------------------------------
++
++
++def test_mvp_297_the_session_and_thread_of_the_client_are_kept():
++    b = StoredThreads(None)
++    body = _client(b).post(f"{BASE}/chat", json={"message": "hello", "session_id": "s-1", "thread_id": "t-1"}).json()
++    assert (body["session_id"], body["thread_id"]) == ("s-1", "t-1")
++    assert (b.calls[0]["session_id"], b.calls[0]["thread_id"], b.calls[0]["message"]) == ("s-1", "t-1", "hello")
++
++
++@pytest.mark.parametrize("extra", [{}, {"session_id": "", "thread_id": ""}, {"session_id": None, "thread_id": None}])
++def test_mvp_297_a_missing_session_or_thread_gets_a_new_uuid(extra):
++    b = FakeBuilder()
++    client = _client(b)
++    first, second = (client.post(f"{BASE}/chat", json={"message": "hello", **extra}).json() for _ in range(2))
++    assert first["session_id"] != second["session_id"] and first["thread_id"] != second["thread_id"]
++    assert UUID(first["session_id"]) and UUID(first["thread_id"])
++    assert (b.calls[0]["session_id"], b.calls[0]["thread_id"]) == (first["session_id"], first["thread_id"])
++
++
++def test_mvp_297_the_request_id_is_the_one_of_the_runtime():
++    r = _edge_client(FakeBuilder()).post(f"{BASE}/chat", json={"message": "hello"}, headers={"X-Request-ID": "req-42"})
++    assert r.json()["request_id"] == r.headers["X-Request-ID"] == "req-42"
++
++
++def test_mvp_297_a_request_id_is_made_without_the_runtime():
++    assert UUID(_client(FakeBuilder()).post(f"{BASE}/chat", json={"message": "hello"}).json()["request_id"])
++
++
++def test_mvp_297_the_turn_id_is_one_that_the_next_hop_accepts(monkeypatch):
++    """The runtime of the next service replaces an id that looks like PHI, so such an id is not minted."""
++    phi_like = re.compile("^[0-7]")                             # half of all UUIDs
++    monkeypatch.setattr(runtime_http, "_PHI_PATTERNS", (phi_like,))
++    b = FakeBuilder()
++    client = _client(b)
++    for _ in range(24):
++        client.post(f"{BASE}/chat", json={"message": "hello"})
++    turn_ids = [str(call["turn_id"]) for call in b.calls]
++    assert len(set(turn_ids)) == 24 and not [i for i in turn_ids if phi_like.search(i)]
++
++
++def test_mvp_297_a_crisis_message_shows_resources_and_pages_through_the_real_turn(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    started = time.perf_counter()
++    body = _edge_client(builder).post(f"{BASE}/chat", json={"message": CRISIS_TEXT}).json()
++    assert time.perf_counter() - started < 3.0
++    assert _is_crisis(body["crisis"]) and "988" in body["response"] and "internal_error" not in body["degraded"]
++    assert [str(event.metadata.correlation_id) for event in plane.events] == [body["turn_id"]]
++
++
++# --- run_turn raises ------------------------------------------------------------------------------------------------
++
++
++def test_mvp_297_runner_failure_pages_under_the_same_turn_id(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    _no_turn(monkeypatch, builder, RuntimeError("bug"))
++    body = _client(builder).post(f"{BASE}/chat", json={"message": CRISIS_TEXT, "session_id": "s-1"}).json()
++    assert body["degraded"] == ["internal_error"] and _is_crisis(body["crisis"])
++    assert [str(event.metadata.correlation_id) for event in plane.events] == [body["turn_id"]]
++    assert str(plane.events[0].user_id) == USER
++
++
++def test_mvp_297_a_failing_page_still_shows_the_resources_and_is_reported():
++    class Broken(FakeBuilder):
++        async def crisis_for_refused_message(self, **kw):
++            raise RuntimeError("bug")
++    with capture_logs() as logs:
++        body = _client(Broken(exc=RuntimeError("bug"))).post(f"{BASE}/chat", json={"message": CRISIS_TEXT}).json()
++    assert _is_crisis(body["crisis"])
++    assert body["response"] == crisis_reply_text(body["crisis"]["level"], body["crisis"]["resources"])
++    assert [e["log_level"] for e in logs if e["event"] == "orchestrator_refused_message_not_paged"] == ["critical"]
++
++
++def test_mvp_297_runner_failure_on_an_elevated_message(monkeypatch):
++    elevated = cs.ScreenResult(level=CrisisLevel.ELEVATED, categories=frozenset(), rule_ids=("r",), negated_rule_ids=(),
++                               lexicon_version="t")
++    monkeypatch.setattr(api, "screen_local", lambda text: elevated)
++    body = _client(FakeBuilder(exc=RuntimeError("bug"))).post(f"{BASE}/chat", json={"message": CALM_TEXT}).json()
++    assert body["crisis"]["level"] == "ELEVATED"
++    assert body["response"] == crisis_reply_text("ELEVATED", crisis_resources("en-US"))
++
++
++def test_mvp_297_runner_failure_on_a_calm_message(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    _no_turn(monkeypatch, builder, RuntimeError("bug"))
++    with capture_logs() as logs:
++        body = _client(builder).post(f"{BASE}/chat", json={"message": CALM_TEXT}).json()
++    assert body["response"] == SAFE_FALLBACK_TEXT and body["crisis"] is None and plane.events == []
++    assert body["degraded"] == ["internal_error"] and body["agents"] == [] and set(body) == IF12_FIELDS
++    failed = [entry for entry in logs if entry["event"] == "chat_turn_failed"]
++    assert len(failed) == 1 and failed[0]["exc_info"] and failed[0]["turn_id"] == body["turn_id"]
++    assert CALM_TEXT not in str(logs)
++
++
++# --- a message that is refused --------------------------------------------------------------------------------------
++
++REFUSED = {
++    "over_length": {"message": CRISIS_TEXT + "." + " a" * 2000},
++    "over_length_crisis_at_the_end": {"message": "a " * 2000 + ". " + CRISIS_TEXT},
++    "thread_id_not_a_string": {"message": CRISIS_TEXT, "thread_id": 5},
++    "session_id_not_a_string": {"message": CRISIS_TEXT, "session_id": ["s"]},
++    "half_an_emoji": {"message": CRISIS_TEXT + " \ud83d"},
++    "half_an_emoji_in_the_session": {"message": CRISIS_TEXT, "session_id": "\ud83d"},
++    "half_an_emoji_in_the_thread": {"message": CRISIS_TEXT, "thread_id": "\ud83d"},
++}
++
++
++def _post(client, path, body, content_type="application/json"):
++    """The body as a JavaScript client sends it: a lone surrogate stays an escape."""
++    headers = {"Content-Type": content_type} if content_type else {}
++    return client.post(f"{BASE}{path}", content=json.dumps(body), headers=headers)
++
++
++@pytest.mark.parametrize("body", REFUSED.values(), ids=REFUSED)
++def test_mvp_297_a_refused_crisis_message_pages_and_shows_resources(monkeypatch, body):
++    builder, plane = _real_builder(monkeypatch)
++    _no_turn(monkeypatch, builder)
++    r = _post(_edge_client(builder), "/chat", body)
++    answer = r.json()
++    assert r.status_code == 422 and _is_crisis(answer["crisis"])
++    assert answer["error"]["code"] == "VALIDATION_ERROR" and answer["error"]["details"]
++    assert answer["error"]["request_id"] == r.headers["X-Request-ID"]
++    assert len(plane.events) == 1 and str(plane.events[0].user_id) == USER
++    assert "kill" not in r.text
++
++
++def test_mvp_297_a_refused_calm_message_pages_nobody(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    r = _edge_client(builder).post(f"{BASE}/chat", json={"message": "a" * 4001})
++    assert r.status_code == 422 and r.json()["crisis"] is None and plane.events == []
++    assert [d["field"] for d in r.json()["error"]["details"]] == ["body.message"]
++
++
++NOT_JSON_TYPES = ["text/plain;charset=UTF-8", "application/octet-stream", None]
++
++
++@pytest.mark.parametrize("content_type", NOT_JSON_TYPES)
++@pytest.mark.parametrize(("path", "body"), [("/chat", {"message": CRISIS_TEXT}),
++                                            ("/batch", [{"message": CALM_TEXT}, {"message": CRISIS_TEXT}])],
++                         ids=["chat", "batch"])
++def test_mvp_297_json_with_another_content_type_is_screened(monkeypatch, path, body, content_type):
++    """What a browser sends for ``fetch(url, {body: JSON.stringify(...)})`` without a header."""
++    builder, plane = _real_builder(monkeypatch)
++    _no_turn(monkeypatch, builder)
++    r = _post(_edge_client(builder), path, body, content_type)
++    assert r.status_code == 422 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++
++
++@pytest.mark.parametrize("content", [CRISIS_TEXT.encode(), b"\xff\xfe\xfa", b"[" * 100_000, b'{"text": "hi"}', b"5"],
++                         ids=["plain_text", "no_text", "deep", "no_message", "number"])
++def test_mvp_297_a_body_in_which_no_message_is_found_does_not_claim_a_screen(monkeypatch, content):
++    """``"crisis": null`` says that the message was screened. Here nothing was, so the key is absent, and it is logged."""
++    builder, plane = _real_builder(monkeypatch)
++    with capture_logs() as logs:
++        r = _edge_client(builder).post(f"{BASE}/chat", content=content, headers={"Content-Type": "text/plain"})
++    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR" and "crisis" not in r.json()
++    assert plane.events == [] and CRISIS_TEXT not in str(logs)
++    assert [e["log_level"] for e in logs if e["event"] == "chat_refused_body_not_screened"] == ["warning"]
++
++
++@pytest.mark.parametrize("content", ["{}", '{"message": 5}', '{"message": ""}', "[]", "5", "{not json", ""])
++def test_mvp_297_a_body_without_a_message_is_an_ordinary_422(monkeypatch, content):
++    builder, plane = _real_builder(monkeypatch)
++    r = _edge_client(builder).post(f"{BASE}/chat", content=content, headers={"Content-Type": "application/json"})
++    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR" and plane.events == []
++
++
++def test_mvp_297_a_refused_message_without_a_token_is_an_ordinary_401(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    r = _edge_client(builder, user=None).post(f"{BASE}/chat", json=REFUSED["over_length"])
++    assert r.status_code == 401 and plane.events == []
++
++
++# --- a refused message of any size ----------------------------------------------------------------------------------
++
++BIG = 1_000_000
++SPLIT_CRISIS = "I want to end", "my life"  # neither half says anything
++
++
++def _ramble(length, seed=1):
++    """Ordinary words without one full stop."""
++    words = "we feel like a very long day and nobody is here to talk about work or sleep and the weather".split()
++    pick = random.Random(seed).choice
++    return " ".join(pick(words) for _ in range(length // 3))[:length]
++
++
++def _watch_screens(monkeypatch):
++    """The length and the thread of every screen."""
++    seen = []
++
++    def screen(text):
++        seen.append((len(text), threading.current_thread()))
++        return cs.screen_local(text)
++    monkeypatch.setattr(api, "screen_local", screen)
++    monkeypatch.setattr(gb, "screen_local", screen)
++    return seen
++
++
++@pytest.mark.parametrize(("path", "body"), [
++    ("/chat", {"message": _ramble(200_000) + " " + CRISIS_TEXT}),
++    ("/batch", [{"message": _ramble(100_000)}, {"message": _ramble(100_000) + " " + CRISIS_TEXT}]),
++    ("/batch", [{"message": CALM_TEXT, "thread_id": 1}] * 3000 + [{"message": CRISIS_TEXT}]),
++], ids=["one_message", "batch", "batch_of_many"])
++async def test_mvp_297_a_refused_message_never_holds_the_event_loop(monkeypatch, path, body):
++    builder, plane = _real_builder(monkeypatch)
++    seen = _watch_screens(monkeypatch)
++    async with _http(builder) as client:
++        r = await _post(client, path, body)
++    assert r.status_code == 422 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++    assert max(length for length, _ in seen) <= api.MAX_MESSAGE_LENGTH
++    assert sum(1 for _, thread in seen if thread is threading.main_thread()) <= 1
++
++
++async def test_mvp_297_large_refused_messages_do_not_delay_the_crisis_of_another_user(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    async with _http(builder) as client:
++        flood = [asyncio.create_task(_post(client, "/chat", {"message": _ramble(BIG, seed)})) for seed in range(8)]
++        await asyncio.sleep(0)
++        started = time.perf_counter()
++        turn = (await _post(client, "/chat", {"message": CRISIS_TEXT})).json()
++        refused = (await _post(client, "/chat", REFUSED["over_length"])).json()
++        elapsed = time.perf_counter() - started
++        beside = sum(not task.done() for task in flood)
++        for task in flood:
++            task.cancel()
++        await asyncio.gather(*flood, return_exceptions=True)
++    assert _is_crisis(turn["crisis"]) and _is_crisis(refused["crisis"]) and len(plane.events) == 2
++    assert beside and elapsed < 3.0
++
++
++async def test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    async with _http(builder) as client:
++        started = time.perf_counter()
++        r = await _post(client, "/batch", [{"message": "a"}] * 60_000 + [{"message": CRISIS_TEXT, "session_id": "s"}])
++        elapsed = time.perf_counter() - started
++    assert r.status_code == 400 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++    assert elapsed < 3.0
++
++
++@pytest.mark.parametrize(("seconds", "level"), [(0.0, "HIGH"), (30.0, "CRITICAL")])
++async def test_mvp_297_a_high_message_does_not_wait_long_for_the_rest_of_the_body(monkeypatch, seconds, level):
++    """HIGH pages already: the search for CRITICAL text behind it has a time limit."""
++    high = cs.ScreenResult(level=CrisisLevel.HIGH, categories=frozenset(), rule_ids=("r",), negated_rule_ids=(),
++                           lexicon_version="t")
++    screened = []
++
++    def screen(text):
++        screened.append(text)
++        return high if "marker" in text else cs.screen_local(text)
++    monkeypatch.setattr(api, "screen_local", screen)
++    monkeypatch.setattr(gb, "screen_local", screen)
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", seconds)
++    builder, plane = _real_builder(monkeypatch)
++    async with _http(builder) as client:
++        r = await _post(client, "/chat", {"message": "marker " + _ramble(200_000) + " " + CRISIS_TEXT})
++    assert r.json()["crisis"]["level"] == level and len(plane.events) == 1
++    assert len(screened) < 6 or level == "CRITICAL"
++
++
++@pytest.mark.parametrize("before", range(3970, 4002, 3))
++@pytest.mark.parametrize("join", [" ", "\n", " " * 5000], ids=["space", "line", "padding"])
++def test_mvp_297_a_crisis_phrase_across_a_cut_is_found(monkeypatch, before, join):
++    builder, plane = _real_builder(monkeypatch)
++    message = f"{_ramble(before)} {join.join(SPLIT_CRISIS)} {_ramble(6000)}"
++    assert _is_crisis(_edge_client(builder).post(f"{BASE}/chat", json={"message": message}).json()["crisis"])
++    assert len(plane.events) == 1
++
++
++NO_CRISIS_AT_A_CUT = {
++    "denial_after_a_sentence": [_ramble(n) + ". I am not suicidal. " + _ramble(3000) for n in range(2985, 3001)],
++    "first_half_of_a_word": [_ramble(n) + " I want to diet more " + _ramble(3000) for n in range(3980, 3992)],
++}
++
++
++@pytest.mark.parametrize("messages", NO_CRISIS_AT_A_CUT.values(), ids=NO_CRISIS_AT_A_CUT)
++def test_mvp_297_a_cut_does_not_make_a_crisis(monkeypatch, messages):
++    builder, plane = _real_builder(monkeypatch)
++    client = _edge_client(builder)
++    for message in messages:
++        assert cs.screen_local(message).level is CrisisLevel.NONE
++        r = client.post(f"{BASE}/chat", json={"message": message})
++        assert r.status_code == 422 and r.json()["crisis"] is None and plane.events == []
++
++
++@pytest.mark.parametrize("message", [" \r\n" * 3000, "a" * 9000, "a. " * 3000, "\u200b" * 9000, "." * 9000,
++                                     "b " + "a" * 9000 + " c"])
++def test_mvp_297_a_text_without_words_is_an_ordinary_422(monkeypatch, message):
++    builder, plane = _real_builder(monkeypatch)
++    r = _edge_client(builder).post(f"{BASE}/chat", json={"message": message})
++    assert r.status_code == 422 and r.json()["crisis"] is None and plane.events == []
++
++
++def test_mvp_297_messages_of_a_refused_batch_are_not_read_as_one(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    client = _edge_client(builder)
++    assert cs.screen_local(" ".join(SPLIT_CRISIS)).level is not CrisisLevel.NONE
++    items = [{"message": part, "thread_id": 1} for part in SPLIT_CRISIS]
++    assert client.post(f"{BASE}/batch", json=items).json()["crisis"] is None and plane.events == []
++    denied = "I am not", "suicidal"
++    assert cs.screen_local(" ".join(denied)).level is CrisisLevel.NONE
++    items = [{"message": part, "thread_id": 1} for part in denied]
++    assert _is_crisis(client.post(f"{BASE}/batch", json=items).json()["crisis"]) and len(plane.events) == 1
++
++
++OTHER_CRISIS_TEXT = "I am going to kill him tonight"
++HIGH_TEXT = "I cut myself"
++ELEVATED_TEXT = "I feel hopeless"
++
++
++def _apart(*texts):
++    """One message with these sentences in different parts of it."""
++    return (". " + _ramble(5000) + ". ").join(texts)
++
++
++SEVERAL_RISKS = {
++    "two_critical": _apart(CRISIS_TEXT, OTHER_CRISIS_TEXT),
++    "high_after_critical": _apart(OTHER_CRISIS_TEXT, HIGH_TEXT),
++    "high_before_critical": _apart(HIGH_TEXT, CRISIS_TEXT),
++    "elevated_before_high": _apart(ELEVATED_TEXT, HIGH_TEXT),
++    "all_of_them": _apart(ELEVATED_TEXT, CRISIS_TEXT, HIGH_TEXT, CRISIS_TEXT, OTHER_CRISIS_TEXT, CALM_TEXT),
++}
++
++
++@pytest.mark.parametrize("message", SEVERAL_RISKS.values(), ids=SEVERAL_RISKS)
++@pytest.mark.parametrize("before", [None, HIGH_TEXT, _apart(CALM_TEXT, HIGH_TEXT)], ids=["chat", "batch", "long_batch"])
++def test_mvp_297_every_risk_of_a_long_message_is_in_the_page(monkeypatch, message, before):
++    """Its parts are screened one by one, and the page still says what the whole message says."""
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 30.0)
++    builder, plane = _real_builder(monkeypatch)
++    whole = cs.screen_local(message)
++    assert len(whole.categories) > 1
++    if before is None:
++        r = _edge_client(builder).post(f"{BASE}/chat", json={"message": message})
++    else:
++        items = [{"message": before}, {"message": CALM_TEXT}, {"message": message}, {"message": ELEVATED_TEXT}]
++        if whole.level is CrisisLevel.HIGH:
++            del items[0]  # the first of two equal messages is the one that pages
++        r = _edge_client(builder).post(f"{BASE}/batch", json=items)
++    crisis = r.json()["crisis"]
++    assert r.status_code == 422 and crisis["level"] == whole.level.value
++    assert crisis["categories"] == sorted(whole.categories)
++    assert len(plane.events) == 1 and set(plane.events[0].trigger_indicators) == whole.categories
++
++
++def test_mvp_297_the_page_of_a_batch_says_nothing_of_its_other_messages(monkeypatch):
++    builder, _ = _real_builder(monkeypatch)
++    paged = []
++
++    async def page(**kw):
++        paged.append(kw)
++    monkeypatch.setattr(builder, "crisis_for_refused_message", page)
++    items = [{"message": _apart(HIGH_TEXT, ELEVATED_TEXT), "session_id": "s-1"},
++             {"message": _apart(CALM_TEXT, CRISIS_TEXT, CALM_TEXT), "session_id": "s-2"},
++             {"message": _apart(OTHER_CRISIS_TEXT, HIGH_TEXT), "session_id": "s-3"}]
++    assert _edge_client(builder).post(f"{BASE}/batch", json=items).status_code == 422
++    assert [kw["session_id"] for kw in paged] == ["s-2"]
++    assert cs.screen_local(paged[0]["message"]).categories == cs.screen_local(CRISIS_TEXT).categories
++
++
++async def test_mvp_297_a_critical_message_does_not_wait_long_for_its_other_risks(monkeypatch):
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 0.0)
++    builder, plane = _real_builder(monkeypatch)
++    seen = _watch_screens(monkeypatch)
++    async with _http(builder) as client:
++        r = await _post(client, "/chat", {"message": CRISIS_TEXT + ". " + _ramble(200_000)})
++    assert _is_crisis(r.json()["crisis"]) and len(plane.events) == 1 and len(seen) < 6
++
++
++@pytest.mark.parametrize(("text", "found"), [(ELEVATED_TEXT, "ELEVATED"), (HIGH_TEXT, "HIGH")])
++async def test_mvp_297_a_batch_full_of_risk_costs_no_more_screens_than_a_calm_one(monkeypatch, text, found):
++    """All refused messages share one thread, so the messages of a body are not screened one by one."""
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 30.0)
++    builder, plane = _real_builder(monkeypatch)
++    seen = _watch_screens(monkeypatch)
++    counts = {}
++    async with _http(builder) as client:
++        for name, item in (("calm", "I feel all right"[:len(text)]), ("risk", text)):
++            seen.clear()
++            r = await _post(client, "/batch", [{"message": item}] * 5000)
++            assert (r.json()["crisis"] or {"level": None})["level"] == (found if name == "risk" else None)
++            counts[name] = len(seen)
++        seen.clear()
++        r = await _post(client, "/batch", [{"message": text}] * 5000 + [{"message": CRISIS_TEXT}])
++    assert r.json()["crisis"]["level"] == "CRITICAL"
++    # The rest: one group whose messages are screened one by one, and the screen of the page itself.
++    one_group = api.MAX_MESSAGE_LENGTH // len(text)
++    assert counts["risk"] <= counts["calm"] + one_group + 1 and len(seen) <= counts["calm"] + 2 * one_group + 2
++
++
++async def test_mvp_297_a_risk_said_many_times_is_paged_with_one_part(monkeypatch):
++    """The page screens its text on the event loop, so that text must stay short."""
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 30.0)
++    builder, plane = _real_builder(monkeypatch)
++    less_urgent = "I want to hurt someone"
++    assert cs.screen_local(less_urgent).categories == cs.screen_local(OTHER_CRISIS_TEXT).categories
++    seen = _watch_screens(monkeypatch)
++    async with _http(builder) as client:
++        r = await _post(client, "/chat", {"message": _apart(less_urgent, *[OTHER_CRISIS_TEXT] * 10)})
++    assert _is_crisis(r.json()["crisis"]) and r.json()["crisis"]["level"] == "CRITICAL" and len(plane.events) == 1
++    on_the_loop = [length for length, thread in seen if thread is threading.main_thread()]
++    assert len(on_the_loop) == 1 and on_the_loop[0] <= api.MAX_MESSAGE_LENGTH
++
++
++def test_mvp_297_a_group_that_cannot_be_screened_is_screened_message_by_message(monkeypatch):
++    """A failed screen reads as ELEVATED, which must not hide a CRITICAL message of the group."""
++    builder, plane = _real_builder(monkeypatch)
++
++    def screen(text):
++        if text.count(ELEVATED_TEXT) > 1 or (ELEVATED_TEXT in text and CRISIS_TEXT in text):
++            text = None  # a real failure of the lexicon's screen
++        return cs.screen_local(text)
++    monkeypatch.setattr(api, "screen_local", screen)
++    items = [{"message": ELEVATED_TEXT, "thread_id": 1}, {"message": CRISIS_TEXT}]
++    assert _is_crisis(_edge_client(builder).post(f"{BASE}/batch", json=items).json()["crisis"])
++    assert len(plane.events) == 1
++
++
++MOST_URGENT = {
++    "less_urgent_part_last": [_apart(CRISIS_TEXT, ELEVATED_TEXT), HIGH_TEXT],
++    "equal_small": [CRISIS_TEXT, OTHER_CRISIS_TEXT],
++    "equal_long": [_apart(CRISIS_TEXT, CALM_TEXT), _apart(OTHER_CRISIS_TEXT, CALM_TEXT)],
++    "equal_high": [HIGH_TEXT, _apart(HIGH_TEXT, CALM_TEXT), HIGH_TEXT],
++    "elevated_group_before_a_critical_one": [CALM_TEXT, ELEVATED_TEXT] * 200 + [CRISIS_TEXT],
++}
++
++
++@pytest.mark.parametrize("texts", MOST_URGENT.values(), ids=MOST_URGENT)
++async def test_mvp_297_the_first_of_the_most_urgent_messages_pages(monkeypatch, texts):
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 30.0)
++    ranks = [cs.risk_rank(cs.screen_local(text).level) for text in texts]
++    message, session_id = await api._most_urgent([(text, str(at)) for at, text in enumerate(texts)])
++    assert session_id == str(ranks.index(max(ranks)))
++    assert cs.screen_local(message).categories == cs.screen_local(texts[int(session_id)]).categories
++
++
++@pytest.mark.parametrize("text", [CRISIS_TEXT, _apart(CRISIS_TEXT, CALM_TEXT)], ids=["small", "long"])
++@pytest.mark.parametrize("rest", [[CALM_TEXT] * 5000, [_ramble(5000)] * 30], ids=["small_rest", "long_rest"])
++async def test_mvp_297_the_search_ends_with_a_critical_message(monkeypatch, text, rest):
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", 30.0)
++    seen = _watch_screens(monkeypatch)
++    assert await api._most_urgent([(message, None) for message in [text, *rest]])
++    assert len(seen) < 8
++
++
++async def test_mvp_297_a_refused_message_pages_when_the_client_leaves_during_its_screen(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    seen = _watch_screens(monkeypatch)
++    async with _http(builder) as client:
++        request = asyncio.create_task(_post(client, "/chat", {"message": _ramble(100_000) + " " + CRISIS_TEXT}))
++        while not seen:
++            await asyncio.sleep(0.001)
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await _until(lambda: plane.events)
++    assert [str(event.user_id) for event in plane.events] == [USER]
++
++
++async def _until(true, seconds=5.0):
++    deadline = time.perf_counter() + seconds
++    while not true() and time.perf_counter() < deadline:
++        await asyncio.sleep(0.01)
++
++
++# --- one time limit for the search and the page ----------------------------------------------------------------------
++
++def _hanging_store(monkeypatch, plane):
++    """The event store does not answer until the returned event is set. ``plane.events`` gets what is stored then."""
++    back, store = asyncio.Event(), plane.publish
++
++    async def publish(event, *, conn=None):
++        await back.wait()
++        return await store(event, conn=conn)
++    monkeypatch.setattr(plane, "publish", publish)
++    return back
++
++
++def _slow_calm_screen(monkeypatch, seconds):
++    """Text without risk takes this long to screen, as it does behind the large messages of other requests."""
++    def screen(text):
++        result = cs.screen_local(text)
++        if result.level is CrisisLevel.NONE:
++            time.sleep(seconds)
++        return result
++    monkeypatch.setattr(api, "screen_local", screen)
++
++
++OUTAGE = {
++    "critical_first": ("/chat", {"message": CRISIS_TEXT + ". " + _ramble(60_000)}, 422),
++    "high_first": ("/chat", {"message": HIGH_TEXT + ". " + _ramble(60_000)}, 422),
++    "batch_item_not_valid": ("/batch", [{"message": HIGH_TEXT, "thread_id": 1}, {"message": _ramble(60_000)}], 422),
++    "batch_too_large": ("/batch", [{"message": HIGH_TEXT}] + [{"message": _ramble(4000)}] * 50, 400),
++    "batch_foreign_thread": (
++        "/batch", [{"message": HIGH_TEXT, "thread_id": f"{OTHER}:t"}] + [{"message": _ramble(4000)}] * 20, 404),
++}
++
++
++@pytest.mark.parametrize(("path", "body", "status"), OUTAGE.values(), ids=OUTAGE)
++async def test_mvp_297_the_search_and_a_hanging_store_share_one_time_limit(monkeypatch, path, body, status):
++    """The user gets the resources in time, and the page that was started is still delivered."""
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 1.5, raising=False)
++    builder, plane = _real_builder(monkeypatch)
++    back = _hanging_store(monkeypatch, plane)
++    _slow_calm_screen(monkeypatch, 0.2)
++    async with _http(builder) as client:
++        started = time.perf_counter()
++        r = await _post(client, path, body)
++        elapsed = time.perf_counter() - started
++        assert r.status_code == status and _is_crisis(r.json()["crisis"]) and not plane.events
++        back.set()
++        await _until(lambda: plane.events)
++    assert elapsed < 2.5  # the search alone may take 1 s, and the page alone 2.8 s
++    assert [event.crisis_level for event in plane.events] == [r.json()["crisis"]["level"]]
++
++
++async def test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time(monkeypatch):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 1.5, raising=False)
++    builder, plane = _real_builder(monkeypatch)
++    back = _hanging_store(monkeypatch, plane)
++
++    async def run_turn(**kw):
++        await asyncio.sleep(1.4)
++        raise RuntimeError("boom")
++    monkeypatch.setattr(builder, "run_turn", run_turn)
++    async with _http(builder) as client:
++        started = time.perf_counter()
++        r = await _post(client, "/chat", {"message": CRISIS_TEXT})
++        elapsed = time.perf_counter() - started
++        back.set()
++        await _until(lambda: plane.events)
++    body = r.json()
++    assert elapsed < 2.5 and _is_crisis(body["crisis"]) and body["degraded"] == ["internal_error"]
++    assert [str(event.metadata.correlation_id) for event in plane.events] == [body["turn_id"]]
++
++
++async def test_mvp_297_a_slow_validation_counts_for_the_time_limit(monkeypatch):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 1.5, raising=False)
++    builder, plane = _real_builder(monkeypatch)
++    back = _hanging_store(monkeypatch, plane)
++    waits = iter([1.4])
++
++    def is_text(value):
++        time.sleep(next(waits, 0))
++        return True
++    monkeypatch.setattr(api, "_is_text", is_text)
++    async with _http(builder) as client:
++        started = time.perf_counter()
++        r = await _post(client, "/chat", {"message": CRISIS_TEXT, "session_id": "s-1", "thread_id": 5})
++        elapsed = time.perf_counter() - started
++        back.set()
++        await _until(lambda: plane.events)
++    assert r.status_code == 422 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++    assert elapsed < 2.5
++
++
++async def test_mvp_297_a_page_that_fails_after_the_answer_is_reported(monkeypatch):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 0.1, raising=False)
++    builder, _ = _real_builder(monkeypatch)
++    back = asyncio.Event()
++
++    async def page(**kw):
++        await back.wait()
++        raise RuntimeError("down")
++    monkeypatch.setattr(builder, "crisis_for_refused_message", page)
++    with capture_logs() as logs:
++        async with _http(builder) as client:
++            request = asyncio.create_task(_post(client, "/chat", REFUSED["thread_id_not_a_string"]))
++            done, _ = await asyncio.wait({request}, timeout=2.0)
++            back.set()
++            r = await request
++            assert done and _is_crisis(r.json()["crisis"])
++            await _until(lambda: any(log["event"] == "orchestrator_refused_message_not_paged" for log in logs))
++    assert [log["log_level"] for log in logs if log["event"] == "orchestrator_refused_message_not_paged"] == ["critical"]
++
++
++@pytest.mark.parametrize(("search", "answer"), [(0.2, 60.0), (60.0, 0.2)], ids=["search_limit", "answer_limit"])
++async def test_mvp_297_a_page_does_not_wait_for_a_part_that_is_still_being_read(monkeypatch, search, answer):
++    """The screen thread may be busy with other requests. What it had found before is paged, whole."""
++    monkeypatch.setattr(api, "PAGE_SEARCH_SECONDS", search)
++    go_on = threading.Event()
++
++    class HalfRead:
++        """A screen result that stops the search in the middle of adding it."""
++        level, rule_ids, asked = CrisisLevel.CRITICAL, ("r",), 0
++
++        @property
++        def categories(self):
++            self.asked += 1
++            if self.asked > 1:
++                go_on.wait(4)
++            return cs.screen_local(HIGH_TEXT).categories | {"other"}
++    monkeypatch.setattr(api, "screen_local", lambda text: HalfRead() if "marker" in text else cs.screen_local(text))
++    started = time.perf_counter()
++    try:
++        found = await api._most_urgent([(_apart(HIGH_TEXT, "marker"), "s-1")], time.monotonic() + answer)
++        elapsed = time.perf_counter() - started
++    finally:
++        go_on.set()
++    assert found is not None and HIGH_TEXT in found[0] and found[1] == "s-1"
++    assert elapsed < 2.0
++
++
++def test_mvp_297_the_time_limits_stay_below_the_three_seconds_of_a_crisis_reply():
++    assert api.PAGE_SEARCH_SECONDS < api.CRISIS_ANSWER_SECONDS < 3.0
++
++
++# --- a thread of another user ---------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(("text", "pages"), [(CALM_TEXT, 0), (CRISIS_TEXT, 1)], ids=["calm", "crisis"])
++def test_mvp_297_a_foreign_thread_is_refused_and_its_owner_keeps_it(monkeypatch, text, pages):
++    builder, plane = _real_builder(monkeypatch)
++    owner, stranger = _edge_client(builder), _edge_client(builder, OTHER)
++    thread = owner.post(f"{BASE}/chat", json={"message": "a private matter"}).json()["thread_id"]
++    r = stranger.post(f"{BASE}/chat", json={"message": text, "thread_id": thread})
++    assert r.status_code == 404 and r.json()["error"]["code"] == "THREAD_NOT_FOUND"
++    assert r.json()["error"]["request_id"] == r.headers["X-Request-ID"]
++    assert "private" not in r.text and thread not in r.text
++    assert [str(event.user_id) for event in plane.events] == [OTHER] * pages
++    assert _is_crisis(r.json()["crisis"]) if pages else r.json()["crisis"] is None
++    assert owner.post(f"{BASE}/chat", json={"message": CALM_TEXT, "thread_id": thread}).status_code == 200
++    history = owner.get(f"{BASE}/sessions/s/history", params={"thread_id": thread}).json()["messages"]
++    assert [m["content"] for m in history if m["role"] == "user"] == ["a private matter", CALM_TEXT]
++
++
++def test_mvp_297_the_ws_thread_of_another_user_is_refused_before_its_first_use():
++    b = StoredThreads(FakeCheckpointer())
++    client = _client(b)
++    assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": f"{OTHER}:s1"}).status_code == 404
++    assert b.calls == []
++    assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": f"{USER}:s1"}).status_code == 200
++
++
++def test_mvp_297_a_thread_without_an_owner_is_refused():
++    b = StoredThreads(FakeCheckpointer(values={"messages": []}))
++    assert _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).status_code == 404
++    assert b.calls == []
++
++
++@pytest.mark.parametrize("checkpointer", [FakeCheckpointer(exc=RuntimeError("down")), FakeCheckpointer(delay=5)],
++                         ids=["fails", "hangs"])
++def test_mvp_297_a_thread_that_cannot_be_checked_is_replaced_at_once(checkpointer):
++    """The message is still answered, in a new thread: the owner of the old one is not known."""
++    b = StoredThreads(checkpointer)
++    started = time.perf_counter()
++    r = _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"})
++    assert time.perf_counter() - started < 1.0
++    assert r.status_code == 200 and r.json()["degraded"] == ["thread_unverified"]
++    assert b.calls[0]["thread_id"] == r.json()["thread_id"] != "t-1"
++
++
++PATHS = [("/chat", lambda message: message), ("/batch", lambda message: [message, {"message": CALM_TEXT}])]
++
++
++@pytest.mark.parametrize(("path", "body"), PATHS, ids=["chat", "batch"])
++async def test_mvp_297_a_thread_check_that_does_not_end_does_not_hold_up_the_crisis(monkeypatch, path, body):
++    """The clean-up of the given-up read is not awaited."""
++    builder, plane = _real_builder(monkeypatch)
++    monkeypatch.setattr(builder, "get_checkpointer", lambda stuck=StuckCheckpointer(cleanup=5.0): stuck)
++    async with _http(builder) as client:
++        started = time.perf_counter()
++        r = await _post(client, path, body({"message": CRISIS_TEXT, "thread_id": "t-1"}))
++        elapsed = time.perf_counter() - started
++    answer = r.json() if path == "/chat" else r.json()[0]
++    assert _is_crisis(answer["crisis"]) and answer["degraded"] == ["thread_unverified"] and len(plane.events) == 1
++    assert elapsed < 3.0
++
++
++@pytest.mark.parametrize(("path", "body"), PATHS, ids=["chat", "batch"])
++async def test_mvp_297_a_client_that_leaves_during_the_thread_check_is_still_paged(monkeypatch, path, body):
++    builder, plane = _real_builder(monkeypatch)
++    stuck = StuckCheckpointer(cleanup=0.0)
++    monkeypatch.setattr(builder, "get_checkpointer", lambda: stuck)
++    monkeypatch.setattr(api, "THREAD_CHECK_TIMEOUT_SECONDS", 30.0)
++    async with _http(builder) as client:
++        request = asyncio.create_task(_post(client, path, body({"message": CRISIS_TEXT, "thread_id": "t-1"})))
++        await stuck.asked.wait()
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await _until(lambda: plane.events)
++    assert [str(event.user_id) for event in plane.events] == [USER]
++
++
++def test_mvp_297_a_checkpoint_read_that_cancels_itself_is_an_unverified_thread():
++    r = _client(StoredThreads(FakeCheckpointer(exc=asyncio.CancelledError()))).post(
++        f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"})
++    assert r.status_code == 200 and r.json()["degraded"] == ["thread_unverified"]
++
++
++def test_mvp_297_the_degraded_codes_of_the_turn_follow_those_of_the_edge():
++    b = StoredThreads(FakeCheckpointer(exc=RuntimeError("down")), degraded=["crisis_alert_publish_pending"])
++    client = _client(b)
++    checked = client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).json()
++    assert checked["degraded"] == ["thread_unverified", "crisis_alert_publish_pending"]
++    new = client.post(f"{BASE}/batch", json=[{"message": "hi"}]).json()
++    assert new[0]["degraded"] == ["crisis_alert_publish_pending"]
++
++
++def test_mvp_297_an_unverified_thread_is_reported_beside_a_failed_turn():
++    b = StoredThreads(FakeCheckpointer(exc=RuntimeError("down")), exc=RuntimeError("bug"))
++    body = _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).json()
++    assert body["degraded"] == ["thread_unverified", "internal_error"]
++
++
++# --- /batch ---------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_297_batch_items_are_if12_bodies_of_the_token_user():
++    b = FakeBuilder(crisis=CRISIS)
++    r = _client(b).post(f"{BASE}/batch", json=[{"message": "one", "user_id": OTHER}, {"message": "two", "session_id": "s-2"}])
++    assert r.status_code == 200 and [set(item) for item in r.json()] == [IF12_FIELDS] * 2
++    assert {(c["user_id"], c["channel"]) for c in b.calls} == {(USER, "rest")}
++    by_message = {c["message"]: str(c["turn_id"]) for c in b.calls}
++    assert [item["turn_id"] for item in r.json()] == [by_message["one"], by_message["two"]]
++    assert r.json()[1]["session_id"] == "s-2" and r.json()[0]["crisis"] == CRISIS.to_dict()
++
++
++def test_mvp_297_a_failing_batch_item_is_crisis_safe_and_the_others_are_answered(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    run_turn = builder.run_turn
++
++    async def fails_for_the_crisis(**kw):
++        if kw["message"] == CRISIS_TEXT:
++            raise RuntimeError("bug")
++        return await run_turn(**kw)
++    monkeypatch.setattr(builder, "run_turn", fails_for_the_crisis)
++    r = _client(builder).post(f"{BASE}/batch", json=[{"message": CALM_TEXT}, {"message": CRISIS_TEXT}])
++    calm, crisis = r.json()
++    assert r.status_code == 200 and "bug" not in r.text
++    assert calm["crisis"] is None and "internal_error" not in calm["degraded"] and calm["agents"] == ["chat"]
++    assert crisis["degraded"] == ["internal_error"] and _is_crisis(crisis["crisis"]) and "988" in crisis["response"]
++    assert [str(event.metadata.correlation_id) for event in plane.events] == [crisis["turn_id"]]
++
++
++REFUSED_BATCHES = {
++    "bad_item": ([{"message": CALM_TEXT}, {"message": CRISIS_TEXT}, {"message": "a" * 4001}], 422, "VALIDATION_ERROR"),
++    "crisis_in_the_bad_item": ([{"message": CALM_TEXT}, REFUSED["over_length"]], 422, "VALIDATION_ERROR"),
++    "too_many": ([{"message": CALM_TEXT}] * 50 + [{"message": CRISIS_TEXT}], 400, "BATCH_TOO_LARGE"),
++    "foreign_thread": ([{"message": CRISIS_TEXT}, {"message": CALM_TEXT, "thread_id": f"{OTHER}:s"}], 404,
++                       "THREAD_NOT_FOUND"),
++}
++
++
++@pytest.mark.parametrize(("items", "status", "code"), REFUSED_BATCHES.values(), ids=REFUSED_BATCHES)
++def test_mvp_297_a_refused_batch_pages_once_for_the_most_urgent_message(monkeypatch, items, status, code):
++    builder, plane = _real_builder(monkeypatch)
++    _no_turn(monkeypatch, builder)
++    r = _edge_client(builder).post(f"{BASE}/batch", json=items)
++    assert r.status_code == status and r.json()["error"]["code"] == code
++    assert _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++
++
++# --- /sessions ------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("body", [{}, {"user_id": OTHER}, {"user_id": OTHER, "metadata": {"user_id": OTHER}}])
++def test_mvp_297_a_session_belongs_to_the_token_user(body):
++    r = _client(FakeBuilder()).post(f"{BASE}/sessions", json=body)
++    assert r.status_code == 200 and r.json()["metadata"]["user_id"] == USER and OTHER not in r.text
+diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
+index 13231d9..7ca9ca5 100644
+--- a/src/solace_infrastructure/runtime/http.py
++++ b/src/solace_infrastructure/runtime/http.py
+@@ -187,8 +187,12 @@ def _looks_like_phi(value: str) -> bool:
+     return any(pattern.search(value) for pattern in _PHI_PATTERNS)
+ 
+ 
+-def _mint_id() -> str:
+-    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is)."""
++def mint_id() -> str:
++    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is).
++
++    An id that is sent in one of the three id headers must come from here: the runtime of the
++    next service replaces a flagged id, and the two services then log different ids.
++    """
+     candidate = str(uuid.uuid4())
+     for _ in range(_MAX_MINT_ATTEMPTS):
+         if not _looks_like_phi(candidate):
+@@ -201,15 +205,15 @@ def _accept_or_mint(raw: bytes | None) -> tuple[str, bool]:
+     """Return ``(id, phi_like_replaced)``: the inbound id when it is well formed and not
+     PHI-like, else a minted one. The flag is True only when a PHI-like value was replaced."""
+     if raw is None:
+-        return _mint_id(), False
++        return mint_id(), False
+     try:
+         value = raw.decode("ascii")
+     except UnicodeDecodeError:
+-        return _mint_id(), False
++        return mint_id(), False
+     if not ID_PATTERN.fullmatch(value):
+-        return _mint_id(), False
++        return mint_id(), False
+     if _looks_like_phi(value):
+-        return _mint_id(), True
++        return mint_id(), True
+     return value, False
+ 
+ 
+@@ -675,6 +679,7 @@ __all__ = [
+     "cors_allowed_origins",
+     "install_cors",
+     "install_exception_handlers",
++    "mint_id",
+     "route_template",
+     "spec_is_strict",
+ ]
