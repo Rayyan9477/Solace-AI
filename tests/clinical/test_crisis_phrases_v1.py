@@ -263,6 +263,15 @@ def _doc(**rule):
     {"patterns": ["\\bgone(?! (?:although|yet)\\b)"]},
     {"patterns": ["\\bnothing (?>but|only) pain\\b"]},
     {"patterns": ["\\bnothing but(?: a)? burden\\b"]},
+    # W123-S4-ENG-1: alternatives with one first letter (the parser factors it out), a space-or-hyphen class beside it
+    {"patterns": ["\\ba (but|big) burden\\b"]},
+    {"patterns": ["\\ba (?:big|but|bad|bold) burden\\b"]},
+    {"patterns": ["\\bis (however|hot) gone\\b"]},
+    {"patterns": ["\\bis (?:though|too|tired)$"]},
+    {"patterns": ["\\bnot (yet|young) gone\\b"]},
+    {"patterns": ["\\b(?:although|always|all) gone\\b"]},
+    {"patterns": ["\\bnothing[ -]but[ -]pain\\b"]},
+    {"patterns": ["(?<!\\bbut[ -])gun\\b"]},
 ])
 def test_parse_lexicon_refuses_authoring_rule_violations(bad):
     from solace_clinical.lexicon import LexiconError, parse_lexicon
@@ -272,11 +281,70 @@ def test_parse_lexicon_refuses_authoring_rule_violations(bad):
 
 @pytest.mark.parametrize("pattern", [
     "\\bbutter knife\\b", "\\ba but(?:ter|cher) knife\\b", "\\bthe butcher\\b", "\\bbut\\w+ knife\\b", "\\btribute\\b",
+    "\\ba (?:butter|big|bread) knife\\b", "\\b(?:thoughts|though\\w+|tired) gone\\b", "\\bbut[a-z]+ knife\\b",
     "\\bgone tho\\b", "\\ba yeti\\b", "\\bgone(?> now| tonight)?\\b", "\\bre(?:but|fuse)tal\\b",
 ])
 def test_parse_lexicon_accepts_a_word_that_only_holds_a_clause_break_word(pattern):  # W123-S4
     from solace_clinical.lexicon import parse_lexicon
     assert parse_lexicon(_doc(patterns=[pattern])).rules[0].patterns == (pattern,)
+
+
+def _fragment_doc(fragments, *patterns):
+    document = _doc(patterns=list(patterns))
+    document["fragments"] = fragments
+    return document
+
+
+def test_a_named_fragment_is_expanded_before_the_checks():  # fix batch 2, item 1: a shared list is stated once
+    from solace_clinical.lexicon import parse_lexicon
+
+    fragments = {"day": ["monday", "tues ?day"], "time": ["tonight", "on {{day}}"], "limb": ["wrists?", "arms?"]}
+    rule = parse_lexicon(_fragment_doc(fragments, "\\bcut my {{limb}} {{time}}\\b", "\\bcut {{day}}$")).rules[0]
+    assert rule.patterns == ("\\bcut my (?:wrists?|arms?) (?:tonight|on (?:monday|tues ?day))\\b",
+                             "\\bcut (?:monday|tues ?day)$")
+    assert rule.compiled[0].search("i cut my wrist on monday") and not rule.compiled[0].search("i cut my wrist monday")
+    assert rule.anchors[0] and "{{" not in "".join(rule.patterns)
+    assert parse_lexicon(_doc()).rules[0].patterns == ("\\bcut myself\\b",)  # the mapping is optional
+
+
+@pytest.mark.parametrize("fragments,pattern", [
+    ({"day": ["monday"]}, "\\bcut {{night}}\\b"),                                     # an unknown name
+    ({"day": ["monday"], "night": ["tonight"]}, "\\bcut {{day}}\\b"),                 # an unused name
+    ({"a": ["x"], "b": ["{{a}}"], "c": ["{{b}}"]}, "\\bcut {{c}}\\b"),                 # nested two levels deep
+    ({"a": ["{{a}}"]}, "\\bcut {{a}}\\b"),                                             # a fragment of itself
+    ({"day": []}, "\\bcut {{day}}\\b"),                                                # an empty list
+    ({"day": "monday"}, "\\bcut {{day}}\\b"),                                          # not a list
+    ({"day": ["monday", 3]}, "\\bcut {{day}}\\b"),                                     # not a text
+    ({"day": ["monday", "monday"]}, "\\bcut {{day}}\\b"),                              # the same entry twice
+    ({"Day": ["monday"]}, "\\bcut {{Day}}\\b"),                                        # a name that is not lower case
+    ({"day": ["monday"]}, "\\bcut {{ day }}\\b {{day}}"),                              # a reference that is not a name
+    ({"day": ["monday"]}, "\\bcut {{day\\b {{day}}"),                                  # an unfinished reference
+    ({"day": ["(?: on){0,8}"]}, "\\bcut(?: my{{day}}){0,8} arm\\b"),                   # the checks see the expansion
+    ({"day": ["mon\\x0aday"]}, "\\bcut {{day}}\\b"),
+    ({"day": ["yet", "you"]}, "\\bcut {{day}} gone\\b"),
+])
+def test_the_loader_refuses_a_bad_fragment(fragments, pattern):  # fix batch 2, item 1
+    from solace_clinical.lexicon import LexiconError, parse_lexicon
+    with pytest.raises(LexiconError):
+        parse_lexicon(_fragment_doc(fragments, pattern))
+
+
+def test_the_lexicon_states_each_shared_list_once():  # W123-S3-SPE-2, CRI-8, SPE-5: copies drift apart
+    import yaml
+
+    from solace_clinical.lexicon import LEXICON_PATH
+
+    document = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))
+    names = set(document["fragments"])
+    assert {"time", "act", "act_benign", "ready", "ready_benign", "plan_adverb", "jump_benign", "state"} <= names
+    written = {rule["id"]: rule["patterns"] for rule in document["rules"]}
+    for rule_id in ("SP-PLAN-BARE", "SP-JUMP-BARE"):  # no long literal list is left inside the plan and jump patterns
+        for index, pattern in enumerate(written[rule_id]):
+            assert len(pattern) < 700, (rule_id, index, len(pattern))
+    text = "\n".join(pattern for patterns in written.values() for pattern in patterns)
+    for name, entries in document["fragments"].items():
+        if len(entries) >= 8:
+            assert "|".join(entries) not in text, name  # a copy of the list next to the fragment
 
 
 def test_the_loader_and_the_screen_share_the_clause_break_words():  # W123-S4

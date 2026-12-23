@@ -16,6 +16,11 @@ match "he's", W123-CRI-2; the group form since W123-S1), and no pattern holds a 
 (``CLAUSE_BREAK_WORDS``): the text is split there, so that part could never match (AGY-4, W123-S4). The structural
 checks read an atomic group as any other group, and a conditional group is refused. Patterns compile with ``re.MULTILINE``.
 
+A list that several patterns share is stated once, in the document's optional ``fragments`` mapping (name -> list of
+alternatives), and a pattern writes ``{{name}}`` where the list belongs; the loader replaces it by ``(?:one|two|...)``
+before every check, so ``Rule.patterns`` holds the expanded text and a check sees what will run (fix batch 2). An entry
+may use other fragments that use none themselves; an unknown, unused, empty, repeated or misspelled one is refused.
+
 ``$`` in a pattern means the end of the clause, after at most eight trailing discourse, time or degree words and
 closing symbols ("lol", "tbh", "honestly", "anymore", "now", "this time", ...), or just before a word that starts the
 next part of the same clause ("and", "so", "because", "i'm", ...). The loader expands it to ``CLAUSE_END`` (W123-CRI-4:
@@ -52,6 +57,10 @@ LEXICON_VERSION: str = "1.0.0"
 
 #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
 LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+
+#: A reference to a named fragment inside a pattern or inside another fragment.
+_FRAGMENT_REF = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
+_FRAGMENT_NAME = re.compile(r"[a-z][a-z0-9_]*")
 
 NEGATION_POLICIES: frozenset[str] = frozenset({"never", "clause"})
 _REQUIRED_METADATA = ("version", "approved_by", "approved_at", "jurisdiction")
@@ -365,6 +374,29 @@ def _lint(items: Any, sre: Any) -> str | None:
     return None
 
 
+def _class_holds_a_word_character(members: Any, sre: Any) -> bool:
+    """Whether a character class can match a letter, a digit or an underscore (``True`` when that is not certain)."""
+    for op, arg in members:
+        if op is sre.LITERAL:
+            if chr(arg).isalnum() or arg == ord("_"):
+                return True
+        elif op is sre.RANGE:
+            if any(chr(code).isalnum() or code == ord("_") for code in range(arg[0], min(arg[1], arg[0] + 128) + 1)):
+                return True
+        elif not (op is sre.CATEGORY and arg is sre.CATEGORY_SPACE):
+            return True
+    return False
+
+
+def _choices(op: Any, arg: Any, sre: Any) -> list[list[Any]] | None:
+    """The alternatives of a branch, or of a class of plain characters (the parser turns "yet|yes" into "ye[ts]")."""
+    if op is sre.BRANCH:
+        return [list(part) for part in arg[1]]
+    if op is sre.IN and all(member[0] is sre.LITERAL for member in arg):
+        return [[member] for member in arg]
+    return None
+
+
 def _may_touch_a_word(items: Any, sre: Any, last: bool, beyond: bool) -> bool:
     """Whether some match of ``items`` can put a word character at its start (its end when ``last``).
 
@@ -384,6 +416,8 @@ def _may_touch_a_word(items: Any, sre: Any, last: bool, beyond: bool) -> bool:
             parts = list(arg[1])
         elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
             parts = [arg[2]]
+        elif op is sre.IN:
+            return _class_holds_a_word_character(arg, sre)
         else:
             return True
         if any(_may_touch_a_word(part, sre, last, False) for part in parts):
@@ -399,7 +433,9 @@ _BREAK_WORD = re.compile(r"(?<!\w)(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")(?!\w
 def _holds_a_break_word(items: Any, sre: Any, before: bool = False, after: bool = False) -> bool:
     """Whether the parsed sequence ``items`` holds a whole clause-break word as literal text.
 
-    ``before`` and ``after``: whether a word character may stand right before or after ``items`` in the pattern.
+    ``before`` and ``after``: whether a word character may stand right before or after ``items`` in the pattern. The
+    parser takes a shared first letter out of a group ("big|but" becomes "b", then "ig|ut"), so each alternative is read
+    with the plain letters that stand right before and right after its group (W123-S4-ENG-1).
     """
     sequence = list(items)
     index = 0
@@ -417,8 +453,16 @@ def _holds_a_break_word(items: Any, sre: Any, before: bool = False, after: bool 
         elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
             if _holds_a_break_word(_group_body(op, arg, sre), sre, left, right):
                 return True
-        elif op is sre.BRANCH:
-            if any(_holds_a_break_word(part, sre, left, right) for part in arg[1]):
+        elif (choices := _choices(op, arg, sre)) is not None:
+            start, stop = index, end
+            while start and sequence[start - 1][0] is sre.LITERAL:
+                start -= 1
+            while stop < len(sequence) and sequence[stop][0] is sre.LITERAL:
+                stop += 1
+            left = _may_touch_a_word(sequence[:start], sre, True, before)
+            right = _may_touch_a_word(sequence[stop:], sre, False, after)
+            head, tail = sequence[start:index], sequence[end:stop]
+            if any(_holds_a_break_word(head + choice + tail, sre, left, right) for choice in choices):
                 return True
         elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
             again = arg[1] != 1  # another round may stand on either side
@@ -438,7 +482,57 @@ def _fail(message: str) -> LexiconError:
     return LexiconError(f"crisis lexicon: {message}")
 
 
-def _parse_rule(raw: Any, index: int) -> Rule:
+def _expand_fragments(text: str, fragments: Mapping[str, str], where: str) -> str:
+    """Replace every ``{{name}}`` of ``text``; an unknown name or an unfinished reference is refused."""
+
+    def expand(match: re.Match[str]) -> str:
+        if match[1] not in fragments:
+            raise _fail(f"{where} uses the unknown fragment {match[1]}")
+        return fragments[match[1]]
+
+    expanded = _FRAGMENT_REF.sub(expand, text)
+    if "{{" in expanded or "}}" in expanded:
+        raise _fail(f"{where} has a fragment reference that is not a lower-case name in double braces")
+    return expanded
+
+
+def _parse_fragments(raw: Any, raw_rules: list[Any]) -> dict[str, str]:
+    """Validate the ``fragments`` mapping and return name -> ``(?:one|two|...)``, one level of references expanded."""
+    if not isinstance(raw, dict):
+        raise _fail("fragments must be a mapping of names to lists")
+    plain: dict[str, str] = {}
+    nested: dict[str, str] = {}
+    used: set[str] = set()
+    for name, entries in raw.items():
+        if not isinstance(name, str) or not _FRAGMENT_NAME.fullmatch(name):
+            raise _fail("a fragment name must be lower-case letters, digits and underscores")
+        if not isinstance(entries, list) or not entries or not all(isinstance(e, str) and e for e in entries):
+            raise _fail(f"fragment {name} must be a non-empty list of texts")
+        if len(entries) != len(set(entries)):
+            raise _fail(f"fragment {name} lists an entry twice")
+        body = "(?:" + "|".join(entries) + ")"
+        references = _FRAGMENT_REF.findall(body)
+        used.update(references)
+        (nested if references else plain)[name] = body
+    expanded = dict(plain)
+    for name, body in nested.items():
+        deep = set(_FRAGMENT_REF.findall(body)) & nested.keys()
+        if deep:
+            raise _fail(f"fragment {name} uses a fragment that uses another one ({sorted(deep)})")
+        expanded[name] = _expand_fragments(body, plain, f"fragment {name}")
+    for name, body in expanded.items():
+        _expand_fragments(body, {}, f"fragment {name}")
+    for rule in raw_rules:
+        patterns = rule.get("patterns") if isinstance(rule, dict) else None
+        for pattern in patterns if isinstance(patterns, list) else []:
+            used.update(_FRAGMENT_REF.findall(str(pattern)))
+    unused = sorted(raw.keys() - used)
+    if unused:
+        raise _fail(f"fragments nothing uses: {unused}")
+    return expanded
+
+
+def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
     if not isinstance(raw, dict) or set(raw) != _RULE_KEYS:
         raise _fail(f"rule {index} must have exactly the keys {sorted(_RULE_KEYS)}")
     rule_id = raw["id"]
@@ -464,6 +558,7 @@ def _parse_rule(raw: Any, index: int) -> Rule:
     patterns = raw["patterns"]
     if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+    patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
     compiled, anchors = [], []
     for pattern in patterns:
         if pattern != pattern.lower():
@@ -507,7 +602,8 @@ def parse_lexicon(document: Any) -> Lexicon:
     raw_rules = document.get("rules")
     if not isinstance(raw_rules, list) or not raw_rules:
         raise _fail("the document needs a non-empty rules list")
-    rules = tuple(_parse_rule(raw, index) for index, raw in enumerate(raw_rules))
+    fragments = _parse_fragments(document.get("fragments", {}), raw_rules)
+    rules = tuple(_parse_rule(raw, index, fragments) for index, raw in enumerate(raw_rules))
     ids = [rule.id for rule in rules]
     if len(ids) != len(set(ids)):
         raise _fail("rule ids must be unique")

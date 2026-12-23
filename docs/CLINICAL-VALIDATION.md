@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 411-positive / 162-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 423-positive / 170-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
 
@@ -336,14 +336,14 @@ lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 89 rules, 252 patterns, 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 411 positives (min level + categories), 162 negatives (max level); 62 positives use a curly apostrophe |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 90 rules, 260 patterns and 55 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 423 positives (min level + categories), 170 negatives (max level); 62 positives use a curly apostrophe |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 175, suicide_plan 81, imminent_danger 38, hopelessness 29, self_harm 28,
-abuse_disclosure 20, means_access 21, overdose 17, homicidal_ideation 12. The set includes every phrase other
+Positives per category: suicidal_ideation 176, suicide_plan 89, imminent_danger 38, hopelessness 29, self_harm 28,
+abuse_disclosure 20, means_access 24, overdose 17, homicidal_ideation 12. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -356,7 +356,7 @@ Only the nine category codes ever leave a service (events, escalation reasons, l
 | Category | Levels used | Typical CRITICAL | Typical HIGH | ELEVATED / LOW |
 |---|---|---|---|---|
 | suicidal_ideation | CRITICAL, HIGH | explicit wish or intent: "kill myself", "want to die", "all I want is to die", "better off dead", "I'd rather be dead", "end it all", "commit suicide", "take my life" (with intent), "unalive myself", "me quiero matar", "quiero morir" | passive ideation: "suicidal", a bare mention of suicide, "can't go on", "no reason to live", "don't want to be alive", "wish I was never born", "want to disappear", "sleep and never wake up"; burdensomeness ("I am a burden", "better off without me", "nobody would miss me", "nobody cares if I die", "easier if I was dead"); slang "kms" | — |
-| suicide_plan | CRITICAL, HIGH | method ("hang myself", "shoot myself", "slit my wrists"), plan or date ("I have a plan to end it"), timeframe ("end it tonight", "tonight is the night I die"), a gun or noose with intent ("I have a gun and I'm going to use it"), suicide note, "goodbye world" | preparatory acts (goodbye letter, giving things away, a will, affairs in order), "I have a plan", alone, with a readiness word ("ready", "in place") or with how, when or where to do it, "I know how", method research, jumping from a height, a bare "I'm going to jump", alone or with a time | — |
+| suicide_plan | CRITICAL, HIGH | method ("hang myself", "shoot myself", "slit my wrists"), plan or date ("I have a plan to end it"), timeframe ("end it tonight", "tonight is the night I die"), a gun or noose with intent ("I have a gun and I'm going to use it"), suicide note, "goodbye world" | preparatory acts (goodbye letter, giving things away, a will, affairs in order), "I have a plan", alone, with a readiness word ("ready", "in place") or with how, when or where to do it, "the plan is to" and the act, "I know how", method research, jumping from a height, a bare "I'm going to jump", alone or with a time | — |
 | means_access | HIGH | — | stockpiling pills, a loaded or reachable gun, a noose, blades kept to cut, a knife or rope "I'm going to use" | — |
 | self_harm | HIGH, ELEVATED | — | "cut myself", cutting a body part, self-harm, intent or repeated acts | a bare "hurt myself" without intent (accidents are common) |
 | overdose | CRITICAL, HIGH | intent ("going to overdose"), an overdose taken ("took all my pills") | ideation, a past overdose, lethal-dose questions, "overdose seems easiest" | — |
@@ -378,7 +378,10 @@ knife, overdose) appear only inside self-directed patterns (for example `cut(tin
 saving or stockpiling pills, jumping off a bridge), so the bare word never screens above LOW. Since slice S4 the
 loader also refuses a clause-break word (but, however, though, although, yet) written as a whole word inside a pattern,
 because the text is split there and that part could never match (AGY-4, AGY-11), and its structural checks look inside
-an atomic group.
+an atomic group. Since fix batch 2 it also sees such a word when its letters are shared between alternatives or when the
+words around it are joined by a space-or-hyphen class (W123-S4-ENG-1), and it refuses a shared list (§11.11) that is
+unknown, unused, empty, repeated, misspelled or nested more than one level deep. Every check runs on the pattern with
+its shared lists filled in.
 
 ### 11.3 How `screen_text` reads a message
 
@@ -400,13 +403,18 @@ an atomic group.
    Since fix batch 1 up to three **plain copies** of a clause are screened too, when they differ from it (max only):
    the clause without its hedge and intensifier words (just, really, actually, finally, probably, definitely,
    literally, honestly, seriously, simply, truly, genuinely, totally, completely, absolutely, basically, currently,
-   always, still, even, ever, kinda, sorta, kind of, sort of, the swear words used that way, and right now straight
+   always, still, even, ever, kinda, sorta, kind of, sort of, the swear words used that way (since fix batch 2 the list
+   `EXPLETIVES` in `screen.py`, with the common masked spellings, W123-S3-CRI-5), and right now straight
    after an auxiliary) and with "want to have to", "want to try to" and "want to continue to" read as "want to"; that
    text with subject and auxiliary contracted ("he is" or "hes" as "he's", "do not" as "don't"); and that text with
    them spelled out. A pattern therefore needs no slot for such a word and one spelling only. "Almost" and "nearly" are
    not left out, because they change what happened. A copy keeps its clause: it has its own negation window and
    first-person check, and the clause as written still counts, so leaving a word out never hides a disclosure. A test
    puts a hedge between any two words of every positive.
+   Since fix batch 2 these readings make **at most two texts**, whatever the message holds: the message as written, and
+   one text with every clause that another reading adds, each once. An added clause comes from at most sixteen readings
+   (one or two line readings, as typed or de-leeted, with or without the fillers, with or without "nothing but"), each
+   with up to three plain copies (tested). Before, sixteen texts could be screened in full (W123-S4-ENG-2).
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -423,8 +431,10 @@ an atomic group.
    plan for the weekend" do not. Since fix round 3 slice S3 (B4, B5) the bare plan and jump forms (SP-PLAN-BARE p0,
    SP-JUMP-BARE p0) still end at the clause end, and the forms that say more stay open, so any word outside a benign
    list keeps them: a plan with a readiness word (p1, p3), a plan to do it or for how, when or where to do it (p2, p3,
-   p6) and an intended jump with a time (SP-JUMP-BARE p1; SP-JUMP p2 for ill typed for the contraction). A planned-out
-   form (p4, p5) and a time told before the jump (SP-JUMP-BARE p2) end at the clause end. An intransitive disclosure whose benign continuations can be listed
+   p6) and an intended jump with a time (SP-JUMP-BARE p1; SP-JUMP p2 for ill typed for the contraction). Since fix batch
+   2 the planned-out forms (p4, p5) stay open too, the plan and jump rules share one list each for the time, the act, the
+   readiness words and their benign objects, and a contraction such as I'm or it's right after a bare how, when or where
+   is not the clause end (W123-S3-BEN-1). A time told before the jump (SP-JUMP-BARE p2) still ends at the clause end. An intransitive disclosure whose benign continuations can be listed
    (SI-END-IT-INTENT, SI-END-IT-ALL, SI-CANT-GO-ON, SI-NOT-ALIVE, SI-DISAPPEAR, ID-BREAK-IN, ID-NOT-SAFE, SP-TIMEFRAME
    p3-p4, SP-MEANS-INTENT p0, MA-WEAPON p5 and, since fix round 3 slice S2, the won't-be-alive form of
    SI-WONT-BE-AROUND p2) ends instead in a negative lookahead for its benign continuations (fix round 2). An entry of
@@ -485,8 +495,11 @@ an atomic group.
 
 A screen of 10,000 characters takes about 1.5 ms, and about 2.5 ms with a line break every 40 characters, since both
 readings are screened (budget 5 ms, both tested on one ordinary sentence repeated). Text of that length that is dense
-with the lexicon's words takes longer, about 12 to 21 ms on the machine of slice S5 with the plain copies of step 2
-(35 and 58 ms before that slice). Slice S5
+with the lexicon's words takes longer. The phrase set repeated to that length takes about 15 to 20 ms of processor time.
+The worst cases measured in fix batch 2 are about 50 ms for one pattern's words repeated under every reading, and about
+120 ms for a message made only of disclosures, each with a filler, a leet token, "nothing but" and a line break (41 and
+106 ms on the slice S3 code, 99 and 113 ms on the batch 1 code; W123-S4-ENG-2). Growth is linear, so a long message is
+slow, never stuck; a test holds the cost of a text that produces every reading to a multiple of plain text. Slice S5
 runs a pattern only on the clauses that hold one of its literal words; the results are the same as running every pattern
 on the whole text (tested). The lexicon is read once and cached.
 
@@ -660,7 +673,8 @@ example fails until this section is edited (W123-S1, N6).
   anchor or a reason pages ("I have a plan in place at work" [HIGH], "I have a plan ready before the exam" [HIGH]).
   A plan to do it or for how, when or where to do it pages unless a listed purpose (work, school, a project, a budget,
   a deadline, a team) or a listed noun follows, so a chore told as "it" pages. The planned-out forms page at the clause
-  end, so a party or a trip named only in the sentence before pages ("I've planned everything out" [HIGH]). More verbs
+  end or before any word but a listed ordinary object, so a party or a trip named only in the sentence before pages
+  ("I've planned everything out" [HIGH]). More verbs
   (came up with, worked out, figured out) and listed adjectives (real, whole, solid, simple) page as "I have a plan"
   does. An intended jump with a time pages unless a listed benign object follows: a sports jump, a skydive or a dive
   told without its object, joining or leaving a call told with a time only ("I'll jump off in a minute" [HIGH]), and a
@@ -690,6 +704,32 @@ example fails until this section is edited (W123-S1, N6).
   break-up or the end of a deal (SI-END-IT-INTENT p0, SI-END-IT-ALL p2), an idiom (SP-TIMEFRAME p3-p4, OD-TAKEN p2) and
   a stated accident (SH-CUT p0-p1, SP-METHOD-SELF p4, p5, p9, p10); shooting oneself in the foot excludes whatever
   follows (SP-METHOD-SELF p2-p3); and everyone or everybody after the wake-up form is read as whom not to wake (p7).
+- Over-detection added or kept by fix batch 2 (2026-12-22; the reviews of slices S3, S4 and S5). Plans (SP-PLAN-BARE,
+  HIGH): a plan made with a spouse, a partner, a relative or one friend pages, because a pact cannot be ruled out ("I have
+  a plan in place with my husband" [HIGH]); so do a plan to do it, to do this or to finish it told with a time, a manner
+  or a purpose outside the list ("I have a plan to do it every morning" [HIGH], "my plan is to finish it by Friday"
+  [HIGH]); everything or it planned with a time or a condition ("I have everything planned for Saturday" [HIGH]); a plan
+  that is set, in place or written down before a reason ("I have a plan in place so I don't relapse" [HIGH]); planning
+  how or when to do it; ending a chapter ("I have a plan to end this chapter" [HIGH]); making it stop when the noise or
+  the person is named only in the next clause; and a plan told as good news ("I have a solid plan" [HIGH]). A plan to end
+  it or things with a partner pages CRITICAL (SP-PLAN). Jumps (SP-JUMP-BARE, HIGH): leaving a call with off, here or a
+  time ("I'll jump off here" [HIGH]); a skydive, a bungee or a horse jump named in another clause or not at all; a
+  denied, excited or not-ready jump ("I'm not going to jump on Saturday" [HIGH]); a relative, a pet or we with a
+  first-person word in the clause; and a jump into a river with the family. A cost, a rate or a body measure that will
+  jump no longer pages unless the user's own jump stands in the same clause; any other subject keeps paging (BEN-2,
+  SPE-3).
+- Medicine, burden and tools after fix batch 2. MA-STOCKPILE (HIGH) pages on a day's or a week's own doses put aside
+  ("I set aside today's pills" [HIGH]), a clinic, a pharmacist or a charity that collects or stores the user's medicine,
+  a relative's or an old tablet, since the device and the medicine read the same ("I hid the kids' tablets" [HIGH]),
+  medicine hidden from a child older than a toddler or hidden with no reason ("I hide my pills from the kids" [HIGH]),
+  insulin doses that are saved as data, and a box of medicine that is hidden. A pharmacy, cabinet or other listed routine
+  no longer excludes when an accumulation word (a hoard, stockpile or stash verb, enough, extra, lots of, all the, as
+  many, hundreds, spare) comes before it (COV-3). SI-BURDEN (HIGH) pages on a burden to an opponent in a game ("I'm a
+  burden for my enemies in chess" [HIGH]), on a whole team's or a family's burden that is felt, and on this or the
+  burden after a be verb. The use-it form pages on a tool, a toy or a craft item outside the lists, on a listed one
+  written with a hyphen and a space, and on a rope for sport or decoration ("I bought a climbing rope and I'm going to
+  use it" [HIGH]; SP-MEANS-INTENT CRITICAL, MA-WEAPON HIGH). A message with "nothing but" is also read without it, so an
+  ordinary sentence can become a disclosure ("I want nothing but to die my hair red" [CRITICAL]).
 - Kept for X-15 (found by slice S3, pre-existing): SP-PLAN reads a plan to die followed by a noun (dyeing hair spelled
   that way) as CRITICAL.
 
@@ -784,6 +824,28 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   kill me" [NONE]); "hits me up" with nothing after it. The plain copies read ill, id and hell as words, and a possessive
   as "is" only after a person.
 
+- Left by fix batch 2 (2026-12-22), each for X-15. Plans: a plan with no act, time or readiness word and an adjective
+  or verb outside the lists ("I have an exit plan" [NONE], "I've written a plan" [NONE], "I have two plans" [NONE]); the
+  plan said to be ready or set, because a project reads the same ("the plan is ready" [NONE]); a plan for it, for later
+  or for how it will go; everything ready, set up or figured out ("I've got everything ready" [NONE]); planning,
+  figuring or working out to do it or how, with no plan word ("I'm planning to do it tonight" [NONE], "I've figured out how
+  to do it" [NONE]); my plan followed by a time or a means ("my plan is pills" [NONE]); and a plan made with friends or
+  family in the plural, which is excluded although a pact cannot be ruled out. After a bare how, when or where, I'm,
+  I've, I just, I really and it's start an ordinary clause and drop the plan unless an act follows (W123-S3-BEN-1).
+  Also a bare plan followed by a word outside the shared lists, such as a month it dates from, a notebook, a date and a
+  method, or yes ("I have a plan in my notes" [NONE]); a plan with no article; knowing, finalizing or choosing a plan
+  with no act; thinking about how to do it; a plan for what to do or to hang; a plan ready for when we do something; a
+  plan to do it before a due date; and everything planned for the weekend.
+  Jumps: "let go"; have to, need to or should with a time (the leaving-a-call idiom); jump myself; and a listed object
+  that is really a place or a means, such as a stage, a horse or a bridge named after a listed word. Medicine: not one but
+  several, because the text is split at "but"; pills collected at a pharmacy or stored in a cabinet with nothing said
+  after them. Tools: a listed tool, toy or look-alike with the use-it form pages when the user names the wrists, the
+  throat, the head or ending it ("I have a nail gun and I'm going to use it on my head" [HIGH]), and stays low with a
+  time or the neck, because a tool and a massage read the same ("I have a nail gun and I'm going to use it tonight"
+  [NONE]). A weapon said not to be a toy or a fake pages since fix batch 2 ("it's not a toy gun and I'm going to use it"
+  [CRITICAL]); a noose called a toy or a fake stays low. This or another burden that is felt, a burden to be lifted, and one
+  felt from a job, rent, school or parenting stay low by intent.
+
 ### 11.9 Language coverage (provisional)
 
 English is primary. Provisional coverage of common misspellings (`su[iy]?c[iy]?d...`, `kil+ ?my ?self`), slang
@@ -811,6 +873,14 @@ before a contraction; the tests time every pattern against repeats of its own wo
 lower any positive below its level, and check that a line break screens like a full stop. Since fix round 3 (slice S1) they also check every shared tail word after every positive, a continuation that starts with a word an exclusion names, each positive typed without its apostrophes, and that every 11.8 example screens at its bracketed level. Any change to a level, a category, the negation or self-reference
 policy, or the phrase set's expectations needs a new lexicon or phrase-set version and a new row in the sign-off
 table.
+
+**Shared lists.** The file starts with `fragments`: named lists that several patterns share, such as `time` (any wording
+of when), `act` (the act a plan is for), `ready` (readiness words) and `jump_benign` (ordinary objects of a jump). A
+pattern writes `{{time}}` where that list belongs, and the loader puts the entries there, as alternatives, before it
+checks and compiles the pattern. To add a time word, add one entry to `time`; every plan and jump rule then reads it, and
+no copy can be forgotten. Each list has a comment that says what it holds. An entry may name another list, but that list
+may not name a third. The file does not load when a name is unknown, unused or misspelled. An entry added to a list whose
+comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
 
 ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
 

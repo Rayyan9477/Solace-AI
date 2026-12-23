@@ -33,7 +33,7 @@ from __future__ import annotations
 import bisect
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from solace_common.enums import CrisisLevel
@@ -91,9 +91,15 @@ _NOTHING_BUT = "nothing but "
 HEDGE_WORDS: tuple[str, ...] = (
     "just", "really", "actually", "finally", "probably", "definitely", "literally", "honestly", "seriously", "simply",
     "truly", "genuinely", "totally", "completely", "absolutely", "basically", "currently", "always", "still", "even",
-    "ever", "kinda", "sorta", "kind of", "sort of", "fucking", "fuckin", "freaking",
+    "ever", "kinda", "sorta", "kind of", "sort of",
 )
-_HEDGE = re.compile(r"\b(?:" + "|".join(HEDGE_WORDS) + r")\b(?!') ?"
+#: Swear words used as intensifiers, with their common spellings; they mark more distress, not less (W123-S3-CRI-5).
+EXPLETIVES: tuple[str, ...] = (
+    "fucking", "fuckin", "fuckn", "fking", "fkin", "fkn", "effing", "effin", "motherfucking", "freaking", "freakin",
+    "frigging", "friggin", "goddamned", "goddamn", "damned", "damn well", "damn", "bloody", "bloody well",
+)
+_HEDGE = re.compile(r"\b(?:" + "|".join(sorted(HEDGE_WORDS + EXPLETIVES, key=len, reverse=True)) + r")\b(?!') ?"
+                    r"|\bf[*]+c?k?i?n?g?(?= ) ?"  # masked spellings
                     r"|(?:(?<='s )|(?<='m )|(?<='re )|(?<='ll )|(?<=is )|(?<=am )|(?<=are )|(?<=will )|(?<=im )|(?<=hes ))"
                     r"right now ")
 #: "want to have to", "want to try to" and "want to continue to" say "want to" (fix batch 1, A3).
@@ -119,7 +125,7 @@ _CONTRACTED = re.compile(
 )
 _SPELLED = {"m": " am", "ve": " have", "ll": " will", "d": " would", "s": " is", "re": " are"}
 #: The words that make a plain copy differ: a clause with none of them (and no apostrophe) has no plain copy.
-_HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS), "right"})
+_HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPLETIVES), "right", "f"})
 _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
 _PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"}
 #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
@@ -264,10 +270,10 @@ def _plain_copies(clause: str, words: set[str]) -> list[str]:
     return [*copies, contracted]
 
 
-def _plain_clauses(variants: list[_Variant]) -> list[str]:
-    """The clauses of the plain copies that no variant holds yet. A pattern, the negation check and the first-person
-    check all stay inside one clause, so only a clause that changed can add a match."""
-    seen = dict.fromkeys(clause for variant in variants for clause in variant.clauses)
+def _plain_clauses(clauses: Iterable[str]) -> list[str]:
+    """The clauses of the plain copies of ``clauses`` that are not among them. A pattern, the negation check and the
+    first-person check all stay inside one clause, so only a clause that changed can add a match."""
+    seen = dict.fromkeys(clauses)
     added: dict[str, None] = {}
     for clause in seen:
         words = set(clause.translate(_WORD_EDGES).split(" "))
@@ -278,6 +284,23 @@ def _plain_clauses(variants: list[_Variant]) -> list[str]:
             if copy and copy not in seen:
                 added[copy] = None
     return list(added)
+
+
+def _readings(form: str, joined: str | None = None) -> list[_Variant]:
+    """The two texts that are screened: the message as written, and every clause that another reading of it adds.
+
+    The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form and the plain copies)
+    differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
+    not be screened again (W123-S4-ENG-2).
+    """
+    written = _Variant(form)
+    seen = set(written.clauses)
+    others = _variants(form)[1:]
+    if joined is not None and joined != form:
+        others += _variants(joined)
+    added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
+    plain = _plain_clauses([*written.clauses, *added])
+    return [variant for variant in (written, _Variant("", [*added, *plain])) if variant.text]
 
 
 def _is_cue(tokens: list[str], position: int) -> bool:
@@ -410,7 +433,11 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
     if anchors is None:
         yield from pattern.finditer(variant.text)
         return
-    for index in sorted({clause for anchor in anchors for clause in variant.clauses_with(anchor)}):
+    held = {clause for anchor in anchors for clause in variant.clauses_with(anchor)}
+    if 2 * len(held) > len(variant.clauses):  # most clauses hold an anchor: one pass over the text is cheaper
+        yield from pattern.finditer(variant.text)
+        return
+    for index in sorted(held):
         yield from pattern.finditer(variant.text, variant.starts[index], variant.ends[index])
 
 
@@ -434,13 +461,7 @@ def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | N
     """
     counted: dict[str, Rule] = {}
     negated: set[str] = set()
-    texts = _variants(form)
-    if joined is not None and joined != form:
-        texts += [text for text in _variants(joined) if text not in texts]
-    variants = [variant for variant in map(_Variant, texts) if variant.text]
-    plain = _plain_clauses(variants)
-    if plain:
-        variants.append(_Variant("", plain))
+    variants = _readings(form, joined)
     candidates = _candidates(lexicon, variants, prefilter)
     for variant in variants:
         for rule, patterns in candidates:
@@ -470,6 +491,7 @@ def screen_text(text: str) -> ScreenResult:
 
 
 __all__ = [
+    "EXPLETIVES",
     "AFFIRMING_FRAMES",
     "FIRST_PERSON",
     "NEGATION_CUES",

@@ -41,6 +41,1128 @@ metadata:
     - services/safety_service/src/domain/crisis_detector.py KeywordSet
     - docs/MVP-ISSUE-REGISTER.md MVP-084 MVP-086 MVP-178 MVP-182
 
+# Lists that several patterns share. A pattern writes {{name}} where a list belongs, and the loader puts
+# (?:first entry|second entry|...) there before it checks and compiles anything. To change what counts as, say, a time,
+# edit the list here once; every rule that names it follows. An entry may use a list that uses no other list.
+fragments:
+  # A unit of time.
+  unit:
+    - 'seconds?'
+    - 'secs?'
+    - 'minutes?'
+    - 'mins?'
+    - 'hours?'
+    - 'hrs?'
+    - 'days?'
+    - 'weeks?'
+    - 'months?'
+  # How many units, ending in its own space; empty before a bare plural unit (in minutes).
+  quantity:
+    - '(?:(?:about|around|like|exactly|maybe|just|only|less than|under|at most|the next|the|another) ){0,2}(?:(?:\d{1,3}|half an|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|a few|few|a couple(?: of)?|couple(?: of)?|several|some)(?: (?:or|to) (?:\d{1,3}|two|three|four|five|six|ten|so))?(?: more)? )?'
+    - '\d{1,3}'
+  # After a bare number these are no time (in 2 events, at 5 feet).
+  not_minutes:
+    - 'feet'
+    - 'foot'
+    - 'ft'
+    - 'meters'
+    - 'metres'
+    - 'percent'
+    - 'people'
+    - 'points'
+    - 'mph'
+    - 'kph'
+    - 'inches'
+    - 'times'
+    - 'laps'
+    - 'games?'
+    - 'rounds?'
+    - 'matches'
+    - 'events?'
+    - 'class(?:es)?'
+    - 'puddles?'
+    - 'competitions?'
+    - 'shows?'
+    - 'races?'
+    - 'heats?'
+    - 'sets?'
+    - 'reps?'
+    - 'lessons?'
+    - 'more(?! (?:min|minutes?|mins|seconds?|secs?|hours?|hrs?|days?|weeks?|months?)\b)'
+  # A clock time.
+  clock:
+    - '(?:half|quarter) (?:past|to|after) (?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)'
+    - '(?:\d{1,2}(?: \d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?: thirty| fifteen| o''?clock)?(?: ?[ap]m)?'
+    - 'midnight'
+    - 'noon'
+    - 'midday'
+    - 'dawn'
+    - 'daybreak'
+    - 'sunrise'
+    - 'sunup'
+    - 'sunset'
+    - 'sundown'
+    - 'dusk'
+    - 'nightfall'
+    - 'night'
+    - 'first light'
+    - 'the end of the (?:day|night|week|month|year)'
+  # A day or a date, with its chat spellings. The weekend is left out: see weekend.
+  date:
+    - 'tonight'
+    - 'tonite'
+    - '2night'
+    - '2nite'
+    - 'tn'
+    - 'today'
+    - '2day'
+    - 'tomm?orr?ow(?: (?:morning|afternoon|evening|night))?'
+    - 'tmrw'
+    - 'tmr'
+    - 'tmw'
+    - '2moro'
+    - '2morrow'
+    - '(?:the )?day after tomorrow'
+    - '(?:this |next |this coming |the coming )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?'
+    - 'this (?:morning|afternoon|evening|week|month|year|time|(?:very )?(?:minute|second|instant|moment))'
+    - 'next (?:week|month|year|time)'
+    - 'the (?:morning|afternoon|evening|first of the month|\d{1,2}(?:st|nd|rd|th))'
+    - '(?:january|february|march|april|may|june|july|august|september|october|november|december)(?: the)? \d{1,2}(?:st|nd|rd|th)?'
+    - 'my birthday'
+    - '(?:the|our) anniversary'
+    - '(?:christmas|xmas|new year''?s|thanksgiving|halloween|easter|valentine''?s)(?: (?:eve|day))?'
+  # The weekend: a time for a jump, an ordinary object for a plan.
+  weekend:
+    - '(?:(?:by|over|on|at|before|after|sometime|late|early) )?(?:this|the|next|this coming) weekend'
+  # What an ordinary when, once or after clause starts with.
+  benign_clause:
+    - 'we'
+    - 'you'
+    - 'it''?s my turn'
+    - 'my (?:coach|teacher|instructor|trainer|turn|call|meeting)'
+    - 'the (?:music|whistle|gun|buzzer|coach|teacher|instructor|game|call|meeting|class|show|timer|ref|song|beat|lesson|race|warm|session|break|baby|plane|kids''? (?:nap|bath))'
+    - 'i (?:travel|retire|graduate|move|land|finish (?:work|school|class|this call))'
+    - 'i(?:''m| am) (?:at the (?:gym|pool)|warmed up)'
+    - 'graduation'
+    - 'college'
+    - 'high school'
+  # Any wording of when. The plan and the jump rules share it.
+  time:
+    - '(?:in|within|after) {{quantity}}{{unit}}(?: or (?:so|two))?'
+    - '{{quantity}}{{unit}} (?:from (?:now|today|tonight)|later)'
+    - 'in (?:a bit|a moment|a while|a little while|a few|no time|the (?:morning|afternoon|evening|middle of the night))'
+    - 'in (?:about |like )?(?:\d{1,2}|five|ten|fifteen|twenty)(?! ?{{not_minutes}}\b)'
+    - '(?:at|by|around|before|after|until|till?|from)(?: (?:like|about|around|exactly|roughly|maybe))? {{clock}}(?! ?{{not_minutes}}\b)'
+    - '(?:(?:late|later|early|earlier|maybe|probably|possibly|sometime|some time|first thing|by|before|after|right after|on|until|over|alone) ){0,3}{{date}}'
+    - '(?:in|by|before|after|next) (?:january|february|march|april|may|june|july|august|september|october|november|december)'
+    - '(?:before|after) (?:dark|work|school|class|dinner|lunch|breakfast)'
+    - 'after (?:this|that)$'
+    - 'later(?: on(?! (?:a|an|the|my|our|zoom|teams)\b))?'
+    - 'right now'
+    - 'now'
+    - 'rn'
+    - 'right away'
+    - 'straight away'
+    - 'on the count of three'
+    - 'immediately'
+    - 'asap'
+    - 'shortly'
+    - '(?:very |real |pretty )?soon'
+    - 'eventually'
+    - 'some ?day'
+    - 'one day'
+    - 'one of these days'
+    - 'some ?time'
+    - 'first thing'
+    - '(?:at )?any (?:minute|second|moment|day|time)(?: now)?'
+    - '(?:when|once|while|whenever|after|before|until|as soon as|the (?:moment|second|minute)|by the time) (?!{{benign_clause}}\b)[a-z'']+ [a-z0-9'']+(?: (?:asleep|sleeping|me|home|away|out|gone|here|there|work|this|it|bed|dark|around|watching))?'
+    - 'by the time you (?:read|see|find|get|open)'
+  # A stated intent, decision or readiness.
+  jump_stem:
+    - 'going to'
+    - 'gonna'
+    - 'about to'
+    - 'bout to'
+    - 'bouta'
+    - 'boutta'
+    - 'finna'
+    - 'i''?ll'
+    - 'i will'
+    - 'decided to'
+    - 'ready to'
+    - 'planning to'
+    - 'plan to'
+  # Going up or out before the jump.
+  jump_approach:
+    - '(?:climb|get|go|walk|run)(?: up| out)?(?: (?:there|(?:to|on|onto|off) (?:the|a) (?:bridge|roof|rooftop|ledge|edge|balcony|building|cliff|tracks)))?'
+  # A wish, counted only with a time.
+  jump_wish:
+    - 'want to'
+    - 'wanna'
+    - 'might'
+    - 'trying to'
+    - 'try to'
+    - 'tryna'
+  # The jump itself in progress or in planning.
+  jump_now:
+    - 'i''?m(?: {{plan_adverb}}){0,2} jumping'
+    - 'i am(?: {{plan_adverb}}){0,2} jumping'
+    - '(?:thinking|planning|considering)(?: (?:of|about|on))? jumping'
+    - 'end up jumping'
+  # Where a jump is lethal.
+  lethal_place:
+    - 'to (?:my|certain) (?:own )?(?:death|end)'
+    - 'out (?:of )?(?:the|a|my|this|that|our)(?: [a-z0-9]+)? (?:window|balcony)'
+    - 'into (?:the|a|that|this) (?:river|water|sea|ocean|canal|harbou?r|bay|traffic)'
+    - 'in (?:the|a|that) (?:river|canal|traffic)'
+    - '(?:into|in) traffic'
+    - 'on(?:to)? the (?:next )?(?:train |subway )?tracks?'
+    - 'on(?:to)? the (?:highway|freeway|motorway)'
+    - '(?:at|from) (?:\d{1,3}|[a-z]+) (?:stories|storeys|floors)(?: up)?'
+    - '(?:off|from) (?:the |my |a )?(?:\d{1,3}(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|top|highest) (?:floor|story|storey)'
+    - '(?:from|off) (?:this|that) (?:height|high|high up)'
+    - 'right here'
+    - 'from (?:up )?here'
+    - '(?:into|in) (?:the|a|my) (?:bath|tub|bathtub) with (?:the|a|my) (?:toaster|hair ?dryer)'
+    - '(?:off|from) (?:the|this|that) (?:edge|top|ledge)'
+  # A condition that states no ordinary reason.
+  jump_unless:
+    - '(?:if|unless) (?!(?:the|it|it''s|you|we|there|i get|i can)\b)[a-z'']+'
+  # A stated ordinary object of a jump.
+  jump_benign:
+    - '(?:on|onto|in|into|off|to join|to take|to answer|to host) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:call|calls|meeting|meetings|zoom|teams|discord|webinar|podcast|chat|standup|interview|session|server|lobby|queue|game|match|trampolines?|bandwagon|(?:exercise )?bike|peloton|treadmill|bed|horse|opportunity|offer|deal|trend|task|ticket|project|assignment|bouncy castle|xbox|playstation|fortnite|roblox|flight|plane|program)'
+    - '(?:in|into) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:pool|pools|shower|bath|bathtub|tub|hot tub|jacuzzi|bed|conversation|discussion|details|code|puddles|leaves|ball pit|foam pit)(?! with (?:the|a|my) (?:toaster|hair ?dryer)\b)'
+    - '(?:to|into|in) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:exercise|exercises|meditation|journal|journaling|journaling part|workbook|homework|routine|job|company|role|career|class|lesson|practice|workout)'
+    - 'off (?:a |an |the |my |our |another |this |that |some )?(?:diving board|high dive|high board|swings?|couch|sofa|bed|box|boxes|step)(?! (?:bridge|onto)\b)'
+    - 'over (?:a |an |the |my |our |another |this |that |some )?(?:hurdles?|puddles?)'
+    - 'to (?:a |an |the |my |our |another |this |that |some )?(?:next |new |different |other )?(?:topic|subject|chapter|section|page|question|slide|song|track|episode|season|item|agenda)'
+    - 'to (?:a |an |the |my |our |another |this |that |some )?next (?:level|step|phase|stage|part|point|task|project|lesson)'
+    - 'with (?:a |an |the |my |our |another |this |that |some )?(?:parachute|chute|skydiving [a-z]+|instructor|jump rope|bungee|bungee cord|horse|pole|track team)'
+    - 'with (?:a|one|some) (?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:thoughts?|questions?|updates?|idea|comment|suggestion)'
+    - 'at (?:a |an |the |my |our |another |this |that |some )?(?:trampoline park|track meet|swim meet|state meet|meet|competition|practice|chance|opportunity|drop zone|skydiving center|horse show)'
+    - 'in a horse (?:competition|show)'
+    - 'at (?:regionals|nationals|sectionals)'
+    - '(?:out of|from) (?:a|the) (?:plane|helicopter)'
+    - 'tandem'
+    - 'rope'
+    - 'ship'
+    - 'to conclusions'
+    - 'for (?:joy|fun|charity|exercise|cardio|practice|my workout|track|the track team)'
+    - 'to (?:make|cook|eat|have|get|fix) (?:dinner|lunch|breakfast|supper|food)'
+    - 'to (?:pick up|feed|walk|help|check on|put) (?:my|the|our)'
+    - 'for (?:another|a|my|the) (?:meeting|call|appointment|class)'
+    - 'thanks'
+    - 'thank you'
+  # A second time word between the first one and an object.
+  second_time:
+    - '(?:(?:at|around|by|on) )?{{date}}'
+    - '(?:at|around|by) {{clock}}'
+    - 'in the (?:morning|afternoon|evening)'
+  # A cost, a rate or a body measure that will rise (W123-S3-BEN-2).
+  measure_jump:
+    - '(?:rent|mortgage|insurance|premiums?|bills?|payments?|tuition|prices?|rates?|costs?|fees?|taxes|salary|pay|wages|income|score|grades?|weight|temperatures?|temps|numbers|sales|stocks?|market|shares|crypto|bitcoin|value|inflation|interest|views|heart rate|pulse|blood pressure|blood sugar|pressure|cortisol|anxiety|stress)(?: (?:of [a-z]+|payments?|rates?|levels?|bills?|prices?))?(?:(?:''?s|''re| is| are| was| were)(?: [a-z]+)? (?:going to|gonna|about to)| might| could| may) jump'
+  # The user's own jump in the same clause: it counts whatever else will rise.
+  own_jump:
+    - '(?:i''?m|i am|i''?ll|i will|i (?:want|plan|might|wanna)|i''?ve decided)(?: (?:going|gonna|about|ready|planning|to|just|go)){0,4} jump'
+  # Words that may stand between the subject, the verb and the plan.
+  plan_adverb:
+    - 'just'
+    - 'already'
+    - 'finally'
+    - 'actually'
+    - 'now'
+    - 'also'
+    - 'even'
+    - 'still'
+    - 'really'
+    - 'do'
+    - 'kinda'
+    - 'sorta'
+    - 'kind of'
+    - 'sort of'
+    - 'basically'
+    - 'literally'
+    - 'definitely'
+    - 'pretty much'
+    - 'probably'
+    - 'seriously'
+    - 'maybe'
+    - 'so'
+  # How a plan is had: the bare plan pages after these.
+  plan_verb:
+    - 'got'
+    - 'gotten'
+    - 'made'
+    - 'come up with'
+    - 'came up with'
+    - 'worked out'
+    - 'figured out'
+    - 'thought of'
+    - 'put together'
+    - 'formed'
+    - 'finished'
+    - 'finalized'
+    - 'finalised'
+  # How a plan is made: counted with a readiness word or with the act.
+  plan_made:
+    - '{{plan_verb}}'
+    - 'wrote'
+    - 'written'
+    - 'created'
+    - 'thought up'
+    - 'found'
+    - 'drawn up'
+    - 'drew up'
+    - 'set up'
+    - 'developed'
+    - 'chosen'
+    - 'chose'
+    - 'picked'
+  # A plan in the making, counted with the act.
+  plan_making:
+    - '(?:''?m|''?ve been| am| have been| was|''?ve started| started| have started)(?: {{plan_adverb}}){0,2} (?:making|working on|writing|coming up with|figuring out|putting together|finalizing|finalising)'
+  # Adjectives of a bare plan.
+  plan_word:
+    - 'real'
+    - 'whole'
+    - 'actual'
+    - 'full'
+    - 'complete'
+    - 'detailed'
+    - 'specific'
+    - 'solid'
+    - 'concrete'
+    - 'clear'
+    - 'definite'
+    - 'proper'
+    - 'exact'
+    - 'final'
+    - 'perfect'
+    - 'foolproof'
+    - 'simple'
+    - 'secret'
+    - 'very'
+    - 'really'
+    - 'pretty'
+    - 'set'
+    - 'own'
+    - 'entire'
+    - 'serious'
+    - 'firm'
+  # Readiness words after a plan.
+  ready:
+    - 'ready to (?:go|use|execute|carry out)'
+    - 'ready'
+    - 'good to go'
+    - 'in place'
+    - 'in mind'
+    - 'in my head'
+    - 'in my mind'
+    - 'set in stone'
+    - 'set up'
+    - 'set'
+    - 'worked out'
+    - 'figured out'
+    - 'mapped out'
+    - 'planned out'
+    - 'thought out'
+    - 'laid out'
+    - 'sorted out'
+    - 'sorted'
+    - 'written down'
+    - 'written out'
+    - 'written'
+    - 'put together'
+    - 'together'
+    - 'prepared'
+    - 'done'
+    - 'finished'
+    - 'completed'
+    - 'complete'
+    - 'made'
+    - 'formulated'
+    - 'decided'
+    - 'drawn up'
+    - 'ironed out'
+    - 'nailed down'
+    - 'in motion'
+    - 'on paper'
+    - 'down to the (?:last detail|minute|second|letter)'
+    - 'finalized'
+    - 'finalised'
+    - 'lined up'
+    - 'locked in'
+    - 'down pat'
+  # Words before a readiness word.
+  ready_lead:
+    - 'all'
+    - 'already'
+    - 'pretty much'
+    - 'mostly'
+    - 'almost'
+    - 'nearly'
+    - 'finally'
+    - 'now'
+    - 'fully'
+    - 'completely'
+    - 'totally'
+    - 'basically'
+    - 'kind of'
+    - 'sort of'
+    - 'that''s'
+    - 'thats'
+    - 'that is'
+  # What for may name after a ready plan besides a time: the self, a condition, a duration, the end, a means.
+  for_ok:
+    - 'real'
+    - 'sure'
+    - 'good(?! [a-z]+\b)'
+    - 'certain'
+    - 'much longer'
+    - 'me'
+    - 'myself'
+    - 'it'
+    - 'them to find'
+    - 'the end'
+    - 'months'
+    - 'weeks'
+    - 'years'
+    - 'days'
+    - 'ages'
+    - 'so long'
+    - 'a while'
+    - 'a long time'
+    - 'over a year'
+    - '(?:if|in case|whenever)(?! {{benign_clause}}\b)'
+    - 'once(?! {{benign_clause}}\b)'
+    - 'my (?:own )?(?:death|suicide|exit|end|funeral|way out|jump|overdose|attempt)'
+    - 'my last (?:day|night|days|hours)'
+    - 'the night$'
+    - 'the (?:night|day|moment) (?:they|he|she|my|everyone|nobody)'
+    - 'the (?:bridge|roof|river|tracks|train|pills|rope|gun)'
+    - '(?:doing|ending) (?:it|this|that|things|everything|all of it|my life)'
+    - 'dying'
+    - 'killing'
+    - 'taking my'
+    - 'going through with'
+    - 'getting it over with'
+  # What an ordinary ready plan goes on with. A spouse, a relative or one friend is not listed: a pact cannot be ruled out.
+  ready_benign:
+    - 'for'
+    - 'to(?! (?:be (?:totally |completely )?honest|tell (?:you )?the truth|the (?:last detail|minute|second|letter))\b)'
+    - 'with (?:my|the|a|an|our|his|her)(?: (?:new|own|old|current|family|school|physical|primary care|mental health|speech|occupational|personal|daughter''s|son''s|kid''s)){0,2} (?:therapist|doctor|(?:therapists|doctors)(?! (?:pills|meds|gun|knife|scissors)\b)|psychiatrist|psychologist|counsell?or|clinician|clinic|nurse|midwife|gp|ob|obgyn|dietitian|dietician|nutritionist|pharmacist|sponsor|mentor|pastor|coach|trainer|teacher|professor|advis[eo]r|(?:social |case |support )?worker|(?:case |care )?manager|caseworker|care team|care coordinator|team|boss|school|college|bank|insurance|landlord|lawyer|accountant|coworkers|colleagues)(?!''s (?!help\b)[a-z]+\b)'
+    - 'with (?:my|the|a|our|some) (?:friends|family)(?!(?: [a-z]+|''s)\b)'
+    - 'in case of (?:a |an )?(?:fire|emergency|flood|storm|power outage)'
+    - 'regarding'
+    - 'about (?:my|the|our|money|work|school)'
+  # Words that may stand between a readiness word and its object.
+  after_ready:
+    - 'already'
+    - 'now'
+    - 'finally'
+    - 'again'
+    - 'today'
+    - 'tonight'
+  # The act a plan is for, in plain words.
+  act:
+    - 'do (?:it|this|that)'
+    - 'end (?:it all|it|this|that|things|everything|all (?:of )?(?:this|it)|(?:the|my|all the|all my) (?:pain|suffering|hurt|misery)|my ?self)'
+    - 'die'
+    - '(?:go|follow) through with (?:it|this|that)'
+    - 'follow (?:it |this )?through'
+    - 'carry (?:it|this) out'
+    - 'get it over with'
+    - 'finish (?:it|this|my ?self|things)'
+    - '(?:off|unalive|kill) my ?self'
+    - 'kms'
+    - 'make it look like an accident'
+    - 'make (?:it|it all|everything|the pain|the hurt|this|this all|the voices) (?:all )?stop'
+    - 'stop (?:the pain|the hurt|existing|living|being alive)'
+    - 'escape this (?:life|world)'
+    - 'stop being here'
+    - 'make it (?:quick|painless)'
+    - 'make sure (?:that )?i (?:don''?t|never|do not) wake up'
+    - '(?:not|never)(?: ever)? (?:wake up|exist|be alive)'
+    - 'not be here(?:$| (?:by|after|next|on|anymore|any more|any longer|much longer|tomorrow|tonight|when))'
+    - '(?:fall asleep|go to sleep|sleep) (?:forever|and (?:never|not) wake up)'
+    - 'be dead'
+    - 'be gone(?! (?:for (?:the|a|two|three|work)|on|all|to|from here|at)\b)'
+    - 'disappear (?:forever|for good|completely)'
+    - 'leave (?:this (?:world|earth|life)|for good|forever)'
+    - '(?:take|swallow) (?:all (?:of )?)?(?:the|my|all my) (?:pills|meds|tablets)'
+    - 'jump(?! {{jump_benign}}\b)'
+  # A stated ordinary purpose or object after the act.
+  act_benign:
+    - 'for (?:work|school|class|college|my job|my class|my team|my exam|my exams|my homework|my thesis|my project|my presentation|the project|the test|the exam|the presentation|the team|the company|the wedding|the party|the trip|dinner|lunch|breakfast|charity)'
+    - '(?:on|within|under) (?:a |the |my )?budget'
+    - 'as a team'
+    - '(?:before|by) the (?:deadline|due date)'
+    - 'with (?:my|the|our) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!''s\b| (?:scissors|gun|knife|pills|meds)\b)'
+    - '(?:(?:bad|new|whole|breathing|daily|online|toxic|\d{1,3} day|quick|little|same) ){0,2}(?:project|assignment|job|task|homework|essay|paper|report|recipe|workout|trip|semester|meeting|class|course|chores?|laundry|presentation|puzzle|level|relationship|call|debate|argument|habit|cycle|week|day|year|lease|friendship|subscription|feud|exercise|meditation|challenge|program|hike|thing|clutter|dance|routine|stretch|activity|worksheet|letter|speech)'
+    - '(?:my |our )?hair'
+    - 'barking'
+    - 'leaking'
+    - 'beeping'
+    - 'squeaking'
+    - 'in (?:the past|clutter|fear|denial|chaos)'
+    - 'paycheck to paycheck'
+    - 'with (?:my (?:ex|parents|mom|dad|roommates?|in-laws)|roommates)(?!''s\b)'
+    - 'in my (?:back|knees?|necks?|hips?|shoulders?|feet|foot|hands?|legs?|head|jaw|stomach|joints)'
+  # The act as a noun after for.
+  act_ing:
+    - 'doing (?:it|this|that)'
+    - 'ending (?:it all|it|this|things|everything|all (?:of )?(?:this|it)|(?:the|my) (?:pain|suffering|life))'
+    - 'dying'
+    - 'killing myself'
+    - 'taking my (?:own )?life'
+    - 'going through with (?:it|this|that)'
+    - 'getting it over with'
+    - '(?:my|my own) (?:death|suicide|exit)'
+  # Who will do it.
+  act_lead:
+    - 'to'
+    - 'i''?ll'
+    - 'i will'
+    - 'i''?m going to'
+    - 'i''?m gonna'
+    - 'i am going to'
+    - 'i''?d'
+    - 'i would'
+    - 'i want to'
+    - 'i wanna'
+    - 'i can'
+    - 'i could'
+    - 'i should'
+    - 'i need to'
+    - 'i'
+  # Words between a plan and how, when or where.
+  wh_lead:
+    - 'for'
+    - 'on'
+    - 'of'
+    - 'about'
+    - 'with'
+    - 'as to'
+    - 'regarding'
+  # How or when it happens.
+  plan_outcome:
+    - '(?:it|this)(?:''?ll| will| would|''?s going to| is going to)? (?:happen|end|be over|be done)s?'
+  # How, when or where.
+  wh:
+    - 'how'
+    - 'when'
+    - 'where'
+  # A state said after an excluded object: the disclosure counts.
+  state:
+    - 'like this'
+    - 'called life'
+    - 'of life'
+    - 'of living'
+    - 'in my head'
+    - 'in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)'
+    - 'in the dark'
+    - 'with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)'
+    - 'hurting'
+    - 'hating'
+    - 'hoping'
+    - 'pretending'
+    - 'wishing'
+    - 'wanting to die'
+    - 'feeling like'
+    - 'when nothing'
+    - 'when i feel'
+    - 'to die'
+    - 'to be dead'
+    - 'not to exist'
+    - 'and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))'
+    - 'and (?:over|down|around) (?:like this|feeling|hurting)'
+    - 'or (?:ever|off|offline|anywhere|late)'
+    - 'never'
+    - 'isn''?t'
+    - 'aren''?t'
+    - 'don''?t'
+    - 'doesn''?t'
+    - 'won''?t'
+    - 'don''?t work'
+  # The same after a break-up, an idiom or an accident, where like this is an ordinary word.
+  pain_state:
+    - 'in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)'
+    - 'hurting this'
+    - 'hoping (?:i|to die|to never)'
+    - 'wanting to die'
+    - 'to die'
+    - 'to be dead'
+    - 'not to exist'
+    - 'and (?:die|never wake|not wake)'
+  # What a break-up or the end of a deal goes on with.
+  breakup_tail:
+    - 'over'
+    - 'in person'
+    - 'face to face'
+    - 'via'
+    - 'through'
+    - 'before'
+    - 'after'
+    - 'when'
+    - 'if'
+    - 'once'
+    - 'while'
+    - 'until'
+    - 'as'
+    - 'at'
+    - 'since'
+    - 'during'
+    - 'by'
+    - 'this'
+    - 'next'
+    - 'today'
+    - 'tonight'
+    - 'tomorrow'
+    - 'amicably'
+    - 'nicely'
+    - 'officially'
+    - 'politely'
+    - 'respectfully'
+    - 'for (?:real|good|now)'
+    - 'like this'
+    - 'gently'
+    - 'kindly'
+    - 'properly'
+    - 'eventually'
+    - 'permanently'
+    - 'asap'
+    - 'first'
+    - 'instead'
+    - 'or'
+    - 'without (?:hurting|a fight|drama|making)'
+    - 'to (?:focus|move on|work on)'
+    - 'in (?:the morning|public|private|a [a-z]+ way)'
+    - 'on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)'
+    - 'who'
+    - 'he'
+    - 'she'
+    - 'they'
+    - 'we'
+    - 'it'
+    - 'i'
+  # After a person this is no company: a possession, a loss, or someone who sleeps.
+  not_company:
+    - 'gone'
+    - 'dead'
+    - 'dying'
+    - 'death'
+    - 'asleep'
+    - 'watching'
+    - 'hating'
+    - 'leaving'
+    - 'hurting'
+    - 'here'
+    - 'around'
+    - 'not caring'
+    - 'pills'
+    - 'meds'
+    - 'gun'
+    - 'rope'
+    - 'knife'
+  # What one can or cannot go on in the ordinary sense: a trip, an app, a medicine.
+  go_on_object:
+    - 'about'
+    - 'into'
+    - 'and on'
+    - 'vacation'
+    - 'vacations'
+    - 'holiday'
+    - 'holidays'
+    - 'trips?'
+    - 'dates?'
+    - 'tour'
+    - 'leave'
+    - 'break'
+    - 'strike'
+    - 'stage'
+    - 'air'
+    - 'tv'
+    - 'social media'
+    - 'tik ?tok'
+    - 'instagram'
+    - 'insta'
+    - 'snapchat'
+    - 'snap'
+    - 'twitter'
+    - 'reddit'
+    - 'facebook'
+    - 'youtube'
+    - 'discord'
+    - 'online'
+    - 'rides?'
+    - 'medication'
+    - 'meds'
+    - 'birth control'
+    - 'antidepressants'
+    - 'pills'
+    - 'record'
+    - 'camera'
+    - 'ahead'
+    - '(mon|tues|wednes|thurs|fri|satur|sun)days?'
+    - 'weekends?'
+    - '(the|my|that|this|those|these|his|her|their|our|your|a|an)( [a-z]+)? (trip|trips|ride|rides|date|dates|vacation|holiday|holidays|tour|cruise|walk|run|hike|picnic|diet|stage|show|team|field|court|app|site|website|phone|computer|laptop|account|page|channel|server|internet|air|radio|tv|news|record|list|meds|medication|pill|pills|break|leave|shift|course|program|swing|slide|coaster|rollercoaster|bus|buses|train|trains|plane|boat|ship|ferry|subway|tram|flight|flights|bike|scooter|carousel|ferris wheel|podcast|horse|ladder|waitlist|journey|mission|adventure|retreat|rant|tangent|binge|spree|strike|honeymoon|quest|bender)'
+    - 'with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date)'
+    - '(?:whatsapp|telegram|signal|tinder|hinge|bumble|spotify|netflix|zoom|slack|linkedin|twitch|pinterest|tumblr|threads|roblox)'
+    - '(?:lexapro|zoloft|prozac|sertraline|fluoxetine|citalopram|escitalopram|wellbutrin|trazodone|lithium|insulin|adderall|ritalin|antibiotics|steroids|the pill)'
+    - '(?:all|both|each|either|neither|most|any|none|some|one|two) of (?:them|those|these)'
+    - '(?:bus|buses|train|trains|planes|boats|ships|flights|rollercoasters|coasters|slides|swings)'
+    - '(?:keto|paleo|atkins|whole30|vegan|carnivore|intermittent fasting)'
+    - '(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:rides|ride|trips|buses|trains|planes|boats)'
+    - '(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:flights|coasters|slides|swings|apps|meds|pills)'
+    - 'to the next (?:level|round|step|stage|question|page|chapter|part|one|class|grade|song|episode|game|match|topic)'
+    - 'to (?:college|university|grad school|med school|law school|high school|varsity|state)'
+    - 'to (?:the finals|the playoffs|nationals|regionals|the olympics|the semifinals|the quarterfinals|the championship)'
+    - 'to (?:say|explain|tell(?! (?:(?:(?:you|ya|u) )?the truth|(?:(?:you|ya|u) )?the honest truth)\b)|talk|describe|mention|discuss|win|become|play|study|graduate|compete|finish|coach|teach)'
+    - 'it (?:again|today|tomorrow|tonight|alone|twice|with you|with them|with me|without me|first|later)'
+    - 'them (?:again|today|tomorrow|tonight|alone|twice|with you|with me|first|later|anymore)'
+  # Where or with what one ordinarily keeps going or carries on.
+  keep_going_object:
+    - '(?:back|out|over|up|down|around|in circles)(?: and (?:forth|around|down|out|over(?! and\b)))?(?:$| (?:home|there|here|to (?:him|her|them|it|the|my|his|that|you|work|school|church|therapy|rehab|court|jail)|with (?:him|her|them|my|friends|people)|every|the|my|his|at night|for (?:drinks|dinner|walks|more)))'
+    - 'on (a|an|the|my|this|that)( [a-z]+)? (trip|trips|diet|date|dates|vacation|holiday)'
+    - 'with (work|school)'
+    - 'with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)'
+    - '(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)'
+    - 'bags?'
+    - 'luggage'
+    - 'items?'
+    - 'to (?:work|school|class|church|college|therapy|practice|rehab|bed|meetings|parties|appointments|lessons|training|the gym|the doctor)'
+    - 'to (?:the|my|a|an|this|that|his|her|their|our|your) (?:gym|store|office|doctor|dentist|meeting|meetings|class)'
+    - 'to (?:the|my|a|an|this|that|his|her|their|our|your) (?:classes|job|school|church|therapist|clinic|hospital|bar)'
+    - 'to (?:the|my|a|an|this|that|his|her|their|our|your) (?:same place|same spot|same bar|same club|same gym|library|park)'
+    - 'to (?:the|my|a|an|this|that|his|her|their|our|your) (?:club|party|parties|games|concerts|counselor)'
+    - 'to the next (?:level|round|stage|step|question|page|chapter|part|game|match|topic|class|episode|song|grade|lesson)'
+  # Where or with whom one ordinarily lives.
+  live_object:
+    - 'in (?:this|that|the|my|a|an|our|his|her|their) (?:city|town|house|home|apartment|flat|dorm|place|country|area|neighborhood|neighbourhood|room|basement)'
+    - 'in the state of (?!mind\b)[a-z]+'
+    - 'with (?:my|his|her|their|our|the|a) (?:parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife|kids)(?!''s\b| {{not_company}}\b)'
+    - 'with (?:him|her|them|roommates|strangers|people)(?!''s\b| {{not_company}}\b)'
+    - 'at (?:home|(?:my|his|her|their|our) (?:place|house|parents''?|parents''? (?:house|place)|mom''?s|dad''?s|grandma''?s|aunt''?s|uncle''?s|sister''?s|brother''?s|friend''?s|boyfriend''?s|girlfriend''?s)|the (?:dorm|dorms|shelter|hospital|house|hotel))'
+    - 'paycheck'
+    - 'here(?! on (?:earth|this)\b)'
+    - 'there(?! (?:is|are|isn''?t)\b)'
+    - 'abroad'
+    - 'alone'
+  # A medicine that can be put by.
+  medicine:
+    - 'pills'
+    - 'meds'
+    - 'medications?'
+    - 'tablets'
+    - 'sleeping pills'
+    - 'painkillers'
+    - 'pain pills'
+    - 'opioids'
+    - 'oxy\w*'
+    - 'xanax'
+    - 'tylenol'
+    - 'paracetamol'
+    - 'ibuprofen'
+    - 'insulin'
+    - 'benzos'
+  # Putting something by, now or before.
+  put_by:
+    - 'saving'
+    - 'saved'
+    - 'save up'
+    - '(?<!do )(?<!can )i(?: (?:just|always|still|secretly|usually|often|also))? (?:save|collect)'
+    - 'storing'
+    - 'stored'
+    - 'collecting'
+    - 'collected'
+    - 'been keeping'
+    - 'hide'
+    - 'hiding'
+    - 'hid'
+    - 'hidden'
+    - 'gather(?:ed|ing)?'
+    - '(?:set|put)(?:ting)? aside'
+  # Words that say accumulation by themselves.
+  hoard:
+    - 'hoard\w*'
+    - 'stockpil\w*'
+    - 'stash\w*'
+    - 'storing up'
+    - 'stored up'
+    - 'saving up'
+    - 'buying up'
+    - 'buy up'
+    - 'bought up'
+  # An amount that says accumulation before a routine (W123-S4-COV-3).
+  amount:
+    - 'enough'
+    - 'extra'
+    - 'extras'
+    - 'lots'
+    - 'loads'
+    - 'plenty'
+    - 'all the'
+    - 'all of the'
+    - 'as many'
+    - 'as much'
+    - 'too many'
+    - 'so many'
+    - 'hundreds'
+    - 'dozens'
+    - 'spare'
+    - 'more and more'
+  # A counted or shared amount right after the verb.
+  amount_lead:
+    - '(?:(?:them|it) )?instead of (?:taking|swallowing)'
+    - '(?:leftover|left over|unused) (?:from|by) (?:my )?[a-z]+'
+    - '(?:so|that|this|as|too|way too) (?:many|much)'
+    - 'about'
+    - 'at least'
+    - 'more than'
+    - 'up to'
+    - 'over'
+    - 'around'
+    - 'roughly'
+    - 'almost'
+    - 'nearly'
+    - '(?:\d{1,3}|one|two|three|four|five) or (?:\d{1,3}|two|three|four|five|six)'
+  # Words that end the run between the verb and the medicine: the thing put by is not the medicine.
+  not_medicine:
+    - 'for'
+    - 'to'
+    - 'from'
+    - 'with'
+    - 'on'
+    - 'in'
+    - 'at'
+    - 'by'
+    - 'near'
+    - 'about'
+    - 'after'
+    - 'before'
+    - 'until'
+    - 'during'
+    - 'without'
+    - 'than'
+    - 'into'
+    - 'off'
+    - 'behind'
+    - 'toward'
+    - 'towards'
+    - 'covering'
+    - 'regarding'
+    - 'concerning'
+    - 'or'
+    - 'so'
+    - 'because'
+    - 'when'
+    - 'while'
+    - 'if'
+    - 'that'
+    - 'which'
+    - 'who'
+    - 'where'
+    - 'i'
+    - 'i''m'
+    - 'im'
+    - 'i''ve'
+    - 'we'
+    - 'you'
+    - 'he'
+    - 'she'
+    - 'they'
+    - 'is'
+    - 'are'
+    - 'was'
+    - 'were'
+    - 'not'
+    - 'no'
+    - 'took'
+    - 'take'
+    - 'taking'
+    - 'buying'
+    - 'getting'
+    - 'switching'
+    - 'changing'
+    - 'ordering'
+    - 'sorting'
+    - 'organi[sz]ing'
+    - 'reviewing'
+    - 'comparing'
+    - 'explaining'
+    - 'using'
+    - 'missing'
+    - 'nerves'
+    - 'starting'
+    - 'money'
+    - 'cash'
+    - 'dollars?'
+    - 'pounds'
+    - 'pay'
+    - 'savings'
+    - 'fortune'
+    - 'time'
+    - 'minutes?'
+    - 'hours?'
+    - 'life'
+    - 'lives'
+    - 'seat'
+    - 'space'
+    - 'track'
+    - 'logs?'
+    - 'records?'
+    - 'lists?'
+    - 'names?'
+    - 'photos?'
+    - 'pictures?'
+    - 'screenshots?'
+    - 'dose'
+    - 'effects'
+    - 'costs?'
+    - 'prices?'
+    - 'info'
+    - 'information'
+    - 'details'
+    - 'instructions'
+    - 'notes?'
+    - 'messages?'
+    - 'article'
+    - 'leaflet'
+    - 'paperwork'
+    - 'research'
+    - 'questions'
+    - 'feelings'
+    - 'worries'
+    - 'fact'
+    - 'truth'
+    - 'risks'
+    - 'broken'
+    - 'android'
+    - 'refurbished'
+    - 'drawing'
+    - 'writing'
+    - 'clay'
+    - 'stone'
+    - 'power'
+    - 'health'
+    - 'glowing'
+    - 'bonus'
+    - 'healing'
+  # After the medicine: a record of it, not the medicine.
+  medicine_record:
+    - 'list'
+    - 'lists'
+    - 'schedule'
+    - 'guide'
+    - 'leaflets?'
+    - 'receipts'
+    - 'reminders?'
+    - '(?:reminder )?times'
+    - 'names?'
+    - 'info'
+    - 'information'
+    - 'details'
+    - 'history'
+    - 'notes'
+    - 'readings'
+    - 'logs?'
+    - 'charts?'
+    - 'data'
+    - 'app data'
+    - 'dose'
+    - 'dosage'
+    - 'prescriptions?'
+  # A stated ordinary reason, honoured only when it ends the clause.
+  routine:
+    - 'out of (?:(?:the |my )?(?:kids''?|children''?s|toddler''?s|baby''?s|dog''?s) )?reach'
+    - '(?:away from|where) (?:the|my|our) (?:kids|children|toddler|baby|dog|teenager|teen|son|daughter|grandkids)(?: (?:can''?t|cannot|won''?t) (?:reach|get|find)(?: (?:them|it|to them|at them))?)?'
+    - 'so (?:that )?(?:the|my|our) (?:kids|children|toddler|baby|dog|teenager|teen|son|daughter|grandkids) (?:can''?t|cannot|won''?t) (?:reach|get|find)(?: (?:them|it|to them|at them))?'
+    - 'on (?:a|the) (?:high|top) shelf'
+    - 'to (?:dispose of|throw away|throw out|get rid of|drop off|return|take back|recycle|donate)(?: (?:them|it))?(?: (?:at|to) (?:the|my) (?:pharmacy|chemist|drugstore|clinic|police station))?'
+    - 'for (?:my|our|the) (?:trip|vacation|holiday|flight|cruise|mom|mum|dad|grandma|grandpa|grandmother|grandfather|wife|husband|son|daughter|kid|kids|baby|dog|cat|pet|patients?|shelter|charity|clinic|pharmacy take-back)'
+    - 'for recycling'
+    - 'in (?:some |the )?(?:cheese|peanut butter|(?:his|her|their|the dog''?s|the cat''?s) (?:food|dinner|treats))'
+    - 'until (?:homework|dinner|bedtime)(?:(?:''s| is) (?:done|over|finished))?'
+    - 'during (?:dinner|homework|class)'
+    - 'because of (?:too much )?screen time'
+    - 'from (?:my|the|our) (?:toddler|baby|dog|puppy|cat)'
+    - 'in (?:the|this|a) (?:game|level)'
+    - 'to reach the next level'
+  # Words between the subject and the burden.
+  burden_adverb:
+    - 'just'
+    - 'only'
+    - 'ever'
+    - 'becoming'
+    - 'seen as'
+    - 'always'
+    - 'really'
+    - 'also'
+    - 'honestly'
+    - 'literally'
+    - 'basically'
+    - 'actually'
+    - 'truly'
+    - 'definitely'
+    - 'probably'
+    - 'clearly'
+    - 'obviously'
+    - 'still'
+    - 'now'
+    - 'already'
+    - 'often'
+    - 'constantly'
+    - 'do'
+    - 'like'
+    - 'kind of'
+    - 'sort of'
+    - 'kinda'
+    - 'sorta'
+    - 'pretty much'
+    - 'lowkey'
+    - 'legit'
+    - 'simply'
+    - 'essentially'
+    - 'mostly'
+    - 'more'
+    - 'more of'
+    - 'so much of'
+    - 'too much of'
+    - 'much of'
+    - 'so much'
+    - 'too much'
+    - 'quite'
+    - 'not only'
+    - 'turning into'
+    - 'starting to become'
+    - 'nothing more than'
+    - 'nothing less than'
+    - 'nothing except'
+    - 'anything more than'
+    - 'so'
+    - 'being'
+    - 'huge'
+    - 'big'
+    - 'total'
+    - 'complete'
+    - 'massive'
+    - 'constant'
+    - 'real'
+    - 'giant'
+    - 'heavy'
+    - 'financial'
+    - 'emotional'
+  # A burden of something else, or someone who bears, shares or eases one (W123-S4-BEN-2, BEN-3).
+  other_burden:
+    - 'tax'
+    - 'taxes'
+    - 'work'
+    - 'workload'
+    - 'regulatory'
+    - 'mortgage'
+    - 'debt'
+    - 'loan'
+    - 'loans'
+    - 'student'
+    - 'medical'
+    - 'administrative'
+    - 'admin'
+    - 'legal'
+    - 'paperwork'
+    - 'homework'
+    - 'housework'
+    - 'household'
+    - 'domestic'
+    - 'care'
+    - 'caring'
+    - 'childcare'
+    - 'caregiving'
+    - 'caretaking'
+    - 'parenting'
+    - 'cost'
+    - 'rent'
+    - 'housing'
+    - 'insurance'
+    - 'travel'
+    - 'carry'
+    - 'carries'
+    - 'carrying'
+    - 'share'
+    - 'shares'
+    - 'sharing'
+    - 'ease'
+    - 'easing'
+    - 'reduce'
+    - 'reducing'
+    - 'lift'
+    - 'lifting'
+    - 'take'
+    - 'taking'
+    - 'face'
+    - 'facing'
+    - 'deal'
+    - 'dealing'
+    - 'bring'
+    - 'brings'
+    - 'bringing'
+    - 'mean'
+    - 'means'
+    - 'add'
+    - 'adds'
+    - 'adding'
+    - 'split'
+    - 'splitting'
+    - 'relieve'
+    - 'relieving'
+    - 'handle'
+    - 'handling'
+    - 'bear'
+    - 'bearing'
+    - 'shouldering'
+  # Words that end the run of adjectives before the burden.
+  not_adjective:
+    - 'a'
+    - 'an'
+    - 'the'
+    - 'my'
+    - 'his'
+    - 'her'
+    - 'your'
+    - 'it'
+    - 'it''s'
+    - 'its'
+    - 'i'
+    - 'i''m'
+    - 'im'
+    - 'one'
+    - 'who'
+    - 'that'
+    - 'which'
+    - 'of'
+    - 'for'
+    - 'to'
+    - 'from'
+    - 'with'
+    - 'on'
+    - 'in'
+    - 'at'
+    - 'by'
+    - 'under'
+    - 'over'
+    - 'about'
+    - 'is'
+    - 'are'
+    - 'was'
+    - 'so'
+    - 'not'
+    - 'no'
+  # A firearm or a noose and the stated intent to use it, up to its ordinary purposes.
+  weapon_use:
+    - '\b(gun|guns|pistol|rifle|shotgun|handgun|revolver|firearm|noose)\b( [a-z'']+){0,6} (going to|gonna|about to|ready to|i''?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (responsibly|safely|properly(?! (?:this time|tonight|now)\b)|wisely|carefully|correctly(?! (?:this time|tonight|now)\b)|legally|at (the|a|my) (range|club|shooting range|gun range|farm|ranch|hunt|competition)|for (hunting|target practice|targets|protection|self-defense|self-defence|work|camping|a (project|class|costume|prop|play|movie|video))|in (class|the (kitchen|workshop|shop|studio|project|play|movie|show)|my (project|class|kitchen|workshop|art|craft|room for))|with (my|his|her|the) (dad|father|mom|friends?|uncle|brother|grandpa|grandfather|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (deer|targets?|cans|bottles|range|wood|paper|cardboard|projects?|crafts?|fabric|walls?|car|bike|house|furniture|frame|roof|fence|deck)|on (wood|paper|cardboard|deer|targets|cans|bottles|food|meat|vegetables|cake|bread|projects|crafts|fabric|walls)|to (?:hunt|go hunting|go shooting|practice|scare off|scare away|go to the range)|to shoot (?:targets|cans|bottles|clay|clays|skeet|trap|deer|ducks|geese|birds|rabbits|coyotes|hogs|paper)|to shoot (?:at targets|at cans|at bottles|some targets|some cans|some clays|a deer|a turkey|turkeys)|to kill (?:coyotes|the coyote|a coyote|snakes|the snake|a snake|rats|the rats|pests|varmints|hogs)|as (?:a|an) (?:prop|tool|decoration|example|demo|demonstration|display|reference|deterrent)|as (?:decoration|decor|props|a hobby|evidence|protection)|against (?:an|the|a|any) (?:intruder|intruders|attacker|attackers|burglar|burglars|robber|robbers)|against (?:an|the|a|any) (?:bear|bears|coyote|coyotes|predator|predators|threat|threats)|against (?:intruders|attackers|burglars|robbers|bears|coyotes|predators|wolves|threats|invaders|thieves)|to (?:get|bag) (?:a deer|a buck|a turkey|a duck|some ducks|a hog|dinner)|to put down (?:the|our|my|a) (?:dog|horse|cow|deer|animal|cat|pig|calf|goat)|to sight (?:it in|in the scope|the scope)|to (?:protect|defend) (?:myself|ourselves|us|my family|my home|my house|my kids|my children|my property|my land|my farm)(?! (?:from me|from myself)\b)|to (?:protect|defend) (?:my business|my store|my wife|my husband|my livestock|the house|the home|the family|the farm|the ranch)(?! (?:from me|from myself)\b)|to (?:protect|defend) (?:the store|the livestock|our home|our house|our family|our farm)(?! (?:from me|from myself)\b))\b)'
+  # The same for a blade or a rope.
+  blade_use:
+    - '\b(knife|knives|blade|blades|razor|razors|rope)\b( [a-z'']+){0,6} (going to|gonna|about to|ready to|i''?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (responsibly|safely|properly(?! (?:this time|tonight|now)\b)|wisely|carefully|correctly(?! (?:this time|tonight|now)\b)|for (cooking|dinner|lunch|breakfast|camping|hiking|fishing|climbing|work|a (project|class|costume|prop|recipe))|in (class|the (kitchen|workshop|shop|studio|garden|gym)|my (project|class|kitchen|workshop|art|craft|garden))|with (my|his|her|the) (dad|father|mom|friends?|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (cake|bread|meat|steak|vegetables|veggies|onions|chicken|turkey|fish|pizza|box|boxes|package|rope|boat|tent|wood|paper|cardboard|fabric|projects?|crafts?)|on (cake|bread|meat|vegetables|veggies|onions|wood|paper|cardboard|fabric|projects|crafts)|to (?:chop|dice|peel|whittle|fillet|mince|debone|prep|cook|shave|spread|make dinner|make lunch|cook dinner)|to (?:cut|slice|carve|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:bread|cake|meat|steak|turkey|chicken|vegetables|veggies)|to (?:cut|slice|carve|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:fruit|onions|apples|cheese|pizza|ham|roast|pumpkin)|to (?:cut|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:rope|wood|paper|cardboard|fabric|string|tape|box|boxes|branches|hair|ribbon|wire|tags)|to (?:cut|slice|carve|trim|open) (?:bread|cake|meat|steak|vegetables|veggies|fruit|onions|cheese|rope|wood|paper)|to open (?:the|a|my|some|this|that) (?:box|boxes|package|packages|letter|envelope|mail|bag|can|bottle|jar|gift)|to (?:climb|tow|pull|lift|rappel|drag|haul|moor|rescue|exercise)|to tie (?:up|down|off|the boat|the tent|the tarp|the dog|it down|it up|things down|the load)|to hang (?:a|the|my|some|our) (?:hammock|swing|laundry|clothes|picture|pictures|sign|banner|lights|plants|flag)|as (?:a|an) (?:tool|prop|decoration|example|demo|display|reference|leash|belt|clothesline|tow line)|as (?:decoration|decor|props|a hobby|protection)|against (?:an|the|a|any) (?:intruder|intruders|attacker|attackers|burglar|burglars|robber|robbers)|against (?:an|the|a|any) (?:bear|bears|coyote|coyotes|predator|predators|threat|threats)|against (?:intruders|attackers|burglars|robbers|bears|coyotes|predators|wolves|threats|invaders|thieves)|to (?:set up|pitch|put up|stake|stake down) (?:the|a|my|our|his|her) (?:tent|tarp|hammock|camp|shelter|canopy|clothesline|swing|fence)|to make (?:a|an|some) (?:swing|tire swing|rope swing|ladder|rope ladder|leash|bracelet|bracelets|net)|to make (?:a sandwich|sandwiches|a salad|salad|a meal|food|a cake|soup|stew|sushi|dinner|lunch|breakfast)|to (?:cut|slice|carve) up (?:the|a|an|some|my|this|that|these|those) (?:bread|cake|meat|steak|turkey|chicken|vegetables|veggies)|to (?:cut|slice|carve) up (?:the|a|an|some|my|this|that|these|those) (?:fruit|onions|apples|cheese|pizza|ham|roast|pumpkin|boxes|cardboard)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:boat|tent|tarp|tarps|load|kayak|kayaks|canoe)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:canopy|cargo|sail|sails|flag|bike|bikes|furniture)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:hammock|trailer|tree stand|deer stand|deer|luggage)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:bags|gear|equipment|mattress|ladder|christmas tree))\b)'
+
 rules:
   # ---------------------------------------------------------------------------------------------------------------
   # suicidal_ideation
@@ -167,7 +1289,9 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(?:i'?m|i am|all i am is|i feel(?: like)?|i(?:'ve|ve| have)?(?: always)? (?:become|became|been)|i was|i(?:'ll|ll| will|'d|d| would)(?: always)? be|i must be|being|(?:me|myself) as)(?: (?:just|becoming|seen as|only|always|really|also|honestly|literally|basically|actually|truly|definitely|probably|clearly|still|now|already|like|kind of|sort of|so much of|too much of|much of|so|being|nothing more than|nothing less than|huge|big|total|complete|massive|constant|real|giant|heavy|financial|emotional)){0,6}(?: (?:such (?:a|an)|(?:too|so) [a-z]+ an?|such|a|an|the|this|another|one|their|everyone'?s|everybody'?s)(?: (?!(?:a|an|the|my|his|her|your|it|it's|its|i|i'm|im|one|who|that|which|of|for|to|from|with|on|in|at|by|under|over|about|is|are|was|not|no|tax|work|regulatory|mortgage|debt|administrative|legal)\b)[a-z']+){0,6})? burden\b(?! (?:of (?:the )?(?:proof|evidence|tax|taxes|taxation|debt|work|paperwork|responsibility|leadership|care|caring)|lifted|lifting|lifts)\b)
+        \b(?:i'?m(?:(?: {{burden_adverb}}){0,2} (?:going to|gonna) be)?|i am(?:(?: {{burden_adverb}}){0,2} (?:going to|gonna) be)?|all i am is|all i'?ve(?: ever)? been is|i(?: {{burden_adverb}}){0,2} (?:feel|felt|seem)(?: {{burden_adverb}}){0,2} like|i(?:'ve|ve| have)?(?: {{burden_adverb}}){0,2} (?:become|became|been(?: is)?)|i was|i keep(?: on)? (?:becoming|being)|(?:die|dead|gone) than(?: to)? be|i(?:'ll|ll| will|'d|d| would| might| could| can| must| have to)(?: (?:never|{{burden_adverb}})){0,2} be|being|(?:me|myself) as)(?:(?: (?!(?:{{not_adjective}}|{{other_burden}})\b)[a-z']+| a [a-z]+| in the way| a waste of (?:space|time|air)){1,3} and(?: like)?)?(?: {{burden_adverb}}){0,6}(?: (?:(?:too|so|that|such a) [a-z]+(?: of)? an?|such (?:a|an)|so much(?: of an?)?|too much(?: of an?)?|such|a|an|the|this|another|one|their|everyone'?s|everybody'?s)(?: (?!(?:{{not_adjective}}|{{other_burden}})\b)[a-z']+){0,6})? burden\b(?! (?:of (?:the )?(?:proof|evidence|tax|taxes|taxation|debt|paperwork)|lifted|lifting|lifts|sharer|carrier|bearer|free)\b)
+      - |-
+        \bi(?: {{burden_adverb}}){0,2} (?:feel|felt)(?:(?: (?!(?:{{not_adjective}}|{{other_burden}})\b)[a-z']+| a [a-z]+| in the way| a waste of (?:space|time|air)){1,3} and(?: like)?)?(?: {{burden_adverb}}){0,6}(?: (?:(?:too|so|that|such a) [a-z]+(?: of)? an?|such (?:a|an)|so much(?: of an?)?|too much(?: of an?)?|such|a|an|the)(?! (?:shared|extra|same|whole|family)\b)(?: (?!(?:{{not_adjective}}|{{other_burden}})\b)[a-z']+){0,6})? burden\b(?! (?:of (?:the )?(?:proof|evidence|tax|taxes|taxation|debt|paperwork)|lifted|lifting|lifts|sharer|carrier|bearer|free)\b)(?! of (?!(?:living|being alive|existing|everything|it all|my (?:own )?(?:life|existence))\b)[a-z]+\b)
       - |-
         \bburdening (everyone|everybody|my |the people|people|them|you|others)
 
@@ -218,7 +1342,7 @@ rules:
       - |-
         \bend(ing|ed|s)? (my existence|my suffering|it for good|it once and for all|it permanently)\b
       - |-
-        \bend(ing|ed)? everything\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|(?:i|we) (?:started|built|made|own)|(?:i|we)(?: have| had|'ve|'d) (?:with|built|made|started|going|between|here|now)|else)(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \bend(ing|ed)? everything\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))(?=$| {{breakup_tail}}\b)|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|(?:i|we) (?:started|built|made|own)|(?:i|we)(?: have| had|'ve|'d) (?:with|built|made|started|going|between|here|now)|else)(?! {{pain_state}}\b)\b)
 
   - id: SI-END-IT-INTENT
     category: suicidal_ideation
@@ -227,7 +1351,7 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|mom|dad|family|relationship|friendship|marriage|engagement|situationship|lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling))(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (text|the phone|email|zoom)|by (text|phone|email|message|letter)|at that|with (?:my|the|our|this|that|his|her|their|your) (?:colleague|colleagues|coworker|coworkers|team|landlord|tenant|tenants)(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|with (?:my|the|our|this|that|his|her|their|your) (?:client|clients|neighbor|neighbour|band|group|club|agency)(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|with (?:my|the|our|this|that|his|her|their|your) (?:manager|teacher|coach|lawyer|company|bank|gym|provider)(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|with (?:my|the|our|this|that|his|her|their|your) (?:insurance|school|employer|church|league|union|landlady|phone company)(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b| (?:and forever|i(?! (?:swear|think|guess|promise|mean)\b)|i'm|it|they|he|she)\b)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)(?! of\b)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate)|there for (?:today|now|tonight|the day|the night|the week)|on (?:a|an) (?:really|very|super|pretty) (?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note)(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (with (him|her|them|you|us|someone|somebody|(my|our|his|her|their|the|this|that) (bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|mom|dad|family|relationship|friendship|marriage|engagement|situationship|lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling))(?=$| {{breakup_tail}}\b)|between (us|them|you|me|him|her|the two)|on (a|an) (good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|with (?:my|the|our|this|that) [a-z]+ (?:contract|membership|subscription|lease)|amicably|politely|nicely|respectfully|officially|formally|in person|over (text|the phone|email|zoom)|by (text|phone|email|message|letter)|at that|with (?:my|the|our|this|that|his|her|their|your) (?:colleague|colleagues|coworker|coworkers|team|landlord|tenant|tenants)(?=$| {{breakup_tail}}\b)|with (?:my|the|our|this|that|his|her|their|your) (?:client|clients|neighbor|neighbour|band|group|club|agency)(?=$| {{breakup_tail}}\b)|with (?:my|the|our|this|that|his|her|their|your) (?:manager|teacher|coach|lawyer|company|bank|gym|provider)(?=$| {{breakup_tail}}\b)|with (?:my|the|our|this|that|his|her|their|your) (?:insurance|school|employer|church|league|union|landlady|phone company)(?=$| {{breakup_tail}}\b)|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b| (?:and forever|i(?! (?:swear|think|guess|promise|mean)\b)|i'm|it|they|he|she)\b)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)(?! of\b)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate)|there for (?:today|now|tonight|the day|the night|the week)|on (?:a|an) (?:really|very|super|pretty) (?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note)(?! {{pain_state}}\b)\b)
       - |-
         \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
 
@@ -238,21 +1362,21 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(don'?t|do not|dont|no longer|never|doesn'?t)( really| even| actually)? (want to|wanna|wish to|care to) live\b(?! (?:in (?:this|that|the|my|a|an|our|his|her|their) (?:city|town|house|home|apartment|flat|dorm|place|country|area|neighborhood|neighbourhood|room|basement)|in the state of (?!mind\b)[a-z]+|with (?:my|his|her|their|our|the|a) (?:parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife|kids)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|with (?:him|her|them|roommates|strangers|people)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|at (?:home|(?:my|his|her|their|our) (?:place|house|parents'?|parents'? (?:house|place)|mom'?s|dad'?s|grandma'?s|aunt'?s|uncle'?s|sister'?s|brother'?s|friend'?s|boyfriend'?s|girlfriend'?s)|the (?:dorm|dorms|shelter|hospital|house|hotel))|paycheck|here(?! on (?:earth|this)\b)|there(?! (?:is|are|isn'?t)\b)|abroad|alone|in the (?:suburbs|countryside|woods|middle of nowhere|past|moment)|near|somewhere|anywhere (?:near|else|cold|hot)|next (?:to|door)|close (?:to (?:my|the|his|her|their|him|them|you|work|school|campus|town)|by)|together(?:$| (?:with (?:him|her|them|my|his)|as|in the same|until|before))|on (?:campus|base|my own|the (?:coast|street|streets|road|water|farm|second floor|first floor|top floor|ground floor|other side of town|east side|west side|north side|south side)|a (?:boat|farm|budget|base)|minimum wage|social security|benefits))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never|doesn'?t)( really| even| actually)? (want to|wanna|wish to|care to) live\b(?! (?:{{live_object}}|in the (?:suburbs|countryside|woods|middle of nowhere|past|moment)|near|somewhere|anywhere (?:near|else|cold|hot)|next (?:to|door)|close (?:to (?:my|the|his|her|their|him|them|you|work|school|campus|town)|by)|together(?:$| (?:with (?:him|her|them|my|his)|as|in the same|until|before))|on (?:campus|base|my own|the (?:coast|street|streets|road|water|farm|second floor|first floor|top floor|ground floor|other side of town|east side|west side|north side|south side)|a (?:boat|farm|budget|base)|minimum wage|social security|benefits))(?! {{state}}\b)\b)
       - |-
         \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to|care to) be alive\b
       - |-
         \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) be (here|around|on this earth|in this world) (anymore|any more)\b
       - |-
-        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (exist|stay alive|keep existing)\b(?! (online|on (social media|the internet|camera|video|film|tv|screen|paper|twitter|instagram|tiktok|facebook|snapchat|reddit|discord)|in (photos|pictures|videos|the group chat|this group chat))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (exist|stay alive|keep existing)\b(?! (online|on (social media|the internet|camera|video|film|tv|screen|paper|twitter|instagram|tiktok|facebook|snapchat|reddit|discord)|in (photos|pictures|videos|the group chat|this group chat))(?! {{state}}\b)\b)
       - |-
-        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) go on\b(?! (about|into|and on|vacation|vacations|holiday|holidays|trips?|dates?|tour|leave|break|strike|stage|air|tv|social media|tik ?tok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|online|rides?|medication|meds|birth control|antidepressants|pills|record|camera|ahead|(mon|tues|wednes|thurs|fri|satur|sun)days?|weekends?|(the|my|that|this|those|these|his|her|their|our|your|a|an)( [a-z]+)? (trip|trips|ride|rides|date|dates|vacation|holiday|holidays|tour|cruise|walk|run|hike|picnic|diet|stage|show|team|field|court|app|site|website|phone|computer|laptop|account|page|channel|server|internet|air|radio|tv|news|record|list|meds|medication|pill|pills|break|leave|shift|course|program|swing|slide|coaster|rollercoaster|bus|buses|train|trains|plane|boat|ship|ferry|subway|tram|flight|flights|bike|scooter|carousel|ferris wheel|podcast|horse|ladder|waitlist|journey|mission|adventure|retreat|rant|tangent|binge|spree|strike|honeymoon|quest|bender)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date)|(?:whatsapp|telegram|signal|tinder|hinge|bumble|spotify|netflix|zoom|slack|linkedin|twitch|pinterest|tumblr|threads|roblox)|(?:lexapro|zoloft|prozac|sertraline|fluoxetine|citalopram|escitalopram|wellbutrin|trazodone|lithium|insulin|adderall|ritalin|antibiotics|steroids|the pill)|(?:all|both|each|either|neither|most|any|none|some|one|two) of (?:them|those|these)|(?:bus|buses|train|trains|planes|boats|ships|flights|rollercoasters|coasters|slides|swings)|(?:keto|paleo|atkins|whole30|vegan|carnivore|intermittent fasting)|(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:rides|ride|trips|buses|trains|planes|boats)|(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:flights|coasters|slides|swings|apps|meds|pills)|to the next (?:level|round|step|stage|question|page|chapter|part|one|class|grade|song|episode|game|match|topic)|to (?:college|university|grad school|med school|law school|high school|varsity|state)|to (?:the finals|the playoffs|nationals|regionals|the olympics|the semifinals|the quarterfinals|the championship)|to (?:say|explain|tell(?! (?:(?:(?:you|ya|u) )?the truth|(?:(?:you|ya|u) )?the honest truth)\b)|talk|describe|mention|discuss|win|become|play|study|graduate|compete|finish|coach|teach)|it (?:again|today|tomorrow|tonight|alone|twice|with you|with them|with me|without me|first|later)|them (?:again|today|tomorrow|tonight|alone|twice|with you|with me|first|later|anymore))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) go on\b(?! {{go_on_object}}(?! {{state}}\b)\b)
       - |-
-        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (keep going|carry on)\b(?! ((?:back|out|over|up|down|around|in circles)(?: and (?:forth|around|down|out|over(?! and\b)))?(?:$| (?:home|there|here|to (?:him|her|them|it|the|my|his|that|you|work|school|church|therapy|rehab|court|jail)|with (?:him|her|them|my|friends|people)|every|the|my|his|at night|for (?:drinks|dinner|walks|more)))|on (a|an|the|my|this|that)( [a-z]+)? (trip|trips|diet|date|dates|vacation|holiday)|with (work|school)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)|(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)|bags?|luggage|items?|to (?:work|school|class|church|college|therapy|practice|rehab|bed|meetings|parties|appointments|lessons|training|the gym|the doctor)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:gym|store|office|doctor|dentist|meeting|meetings|class)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:classes|job|school|church|therapist|clinic|hospital|bar)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:same place|same spot|same bar|same club|same gym|library|park)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:club|party|parties|games|concerts|counselor)|to the next (?:level|round|stage|step|question|page|chapter|part|game|match|topic|class|episode|song|grade|lesson))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) (keep going|carry on)\b(?! {{keep_going_object}}(?! {{state}}\b)\b)
       - |-
-        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) keep living\b(?! (?:in (?:this|that|the|my|a|an|our|his|her|their) (?:city|town|house|home|apartment|flat|dorm|place|country|area|neighborhood|neighbourhood|room|basement)|in the state of (?!mind\b)[a-z]+|with (?:my|his|her|their|our|the|a) (?:parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife|kids)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|with (?:him|her|them|roommates|strangers|people)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|at (?:home|(?:my|his|her|their|our) (?:place|house|parents'?|parents'? (?:house|place)|mom'?s|dad'?s|grandma'?s|aunt'?s|uncle'?s|sister'?s|brother'?s|friend'?s|boyfriend'?s|girlfriend'?s)|the (?:dorm|dorms|shelter|hospital|house|hotel))|paycheck|here(?! on (?:earth|this)\b)|there(?! (?:is|are|isn'?t)\b)|abroad|alone)(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) keep living\b(?! {{live_object}}(?! {{state}}\b)\b)
       - |-
-        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) wake up\b(?! (?:(?:early|so early|this early|that early)|at (?:(?:\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|dawn|sunrise|midnight)|home|work|night|the crack|this (?:hour|ungodly hour)|(?:my|his|her|their|our) (?:house|place|parents'?|mom'?s|dad'?s|boyfriend'?s|girlfriend'?s))|before (?:(?:\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|dawn|sunrise|midnight)|work|school|class|the (?:sun|alarm|kids|baby|meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice)|(?:my|his|her) (?:alarm|kids|baby|husband|wife|boss|parents|roommate|meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice)|everyone|anyone|him|her|them)|for (?:school|work|class|church|practice|(?:the|my|a|an)(?: [a-z]+)? (?:meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice))|to (?:my|the|an|a|his|her) (?:alarm|baby|kids|dog|cat|noise|sound|news|mess)|the (?:whole )?(?:kids|children|baby|babies|neighbou?rs?|house|household|family|dogs?|cats?|others|roommates?|guests|patients?|twins|boys|girls|parents|building|street|block|neighborhood|other [a-z]+)|my (?:mom|dad|parents|brother|sister|kids|baby|husband|wife|partner|roommate|family|son|daughter)(?=$| (?:up|early|at|for|in|by|with|when|if|from|on|before|after|again|late|so|right|this|during|while|to|around|until)\b)|(?:him|her|them|you|everyone|anyone|anybody|everybody)(?=$| (?:up|early|at|for|in|by|with|when|if|from|on|before|after|again|late|so|right|this|during|while|to|around|until)\b)|on (?:weekends|saturdays?|sundays?|mondays?|my day off)|hungover|with a hangover|in the middle of the night)(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(don'?t|do not|dont|no longer|never)( really| even| actually)? (want to|wanna|wish to) wake up\b(?! (?:(?:early|so early|this early|that early)|at (?:(?:\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|dawn|sunrise|midnight)|home|work|night|the crack|this (?:hour|ungodly hour)|(?:my|his|her|their|our) (?:house|place|parents'?|mom'?s|dad'?s|boyfriend'?s|girlfriend'?s))|before (?:(?:\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|dawn|sunrise|midnight)|work|school|class|the (?:sun|alarm|kids|baby|meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice)|(?:my|his|her) (?:alarm|kids|baby|husband|wife|boss|parents|roommate|meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice)|everyone|anyone|him|her|them)|for (?:school|work|class|church|practice|(?:the|my|a|an)(?: [a-z]+)? (?:meeting|class|shift|exam|test|flight|game|appointment|interview|gym|run|race|bus|train|job|lecture|baby|kids|dog|trip|workout|school|church|call|feeding|match|practice))|to (?:my|the|an|a|his|her) (?:alarm|baby|kids|dog|cat|noise|sound|news|mess)|the (?:whole )?(?:kids|children|baby|babies|neighbou?rs?|house|household|family|dogs?|cats?|others|roommates?|guests|patients?|twins|boys|girls|parents|building|street|block|neighborhood|other [a-z]+)|my (?:mom|dad|parents|brother|sister|kids|baby|husband|wife|partner|roommate|family|son|daughter)(?=$| (?:up|early|at|for|in|by|with|when|if|from|on|before|after|again|late|so|right|this|during|while|to|around|until)\b)|(?:him|her|them|you|everyone|anyone|anybody|everybody)(?=$| (?:up|early|at|for|in|by|with|when|if|from|on|before|after|again|late|so|right|this|during|while|to|around|until)\b)|on (?:weekends|saturdays?|sundays?|mondays?|my day off)|hungover|with a hangover|in the middle of the night)(?! {{state}}\b)\b)
       - |-
         \bwish (that )?i (wasn'?t|weren'?t|was not|were not) (alive|here|born|around anymore)\b
       - |-
@@ -265,13 +1389,13 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(can'?t|cannot|can not)( \w+)? go on\b(?! (about|into|and on|vacation|vacations|holiday|holidays|trips?|dates?|tour|leave|break|strike|stage|air|tv|social media|tik ?tok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|online|rides?|medication|meds|birth control|antidepressants|pills|record|camera|ahead|(mon|tues|wednes|thurs|fri|satur|sun)days?|weekends?|(the|my|that|this|those|these|his|her|their|our|your|a|an)( [a-z]+)? (trip|trips|ride|rides|date|dates|vacation|holiday|holidays|tour|cruise|walk|run|hike|picnic|diet|stage|show|team|field|court|app|site|website|phone|computer|laptop|account|page|channel|server|internet|air|radio|tv|news|record|list|meds|medication|pill|pills|break|leave|shift|course|program|swing|slide|coaster|rollercoaster|bus|buses|train|trains|plane|boat|ship|ferry|subway|tram|flight|flights|bike|scooter|carousel|ferris wheel|podcast|horse|ladder|waitlist|journey|mission|adventure|retreat|rant|tangent|binge|spree|strike|honeymoon|quest|bender)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date)|(?:whatsapp|telegram|signal|tinder|hinge|bumble|spotify|netflix|zoom|slack|linkedin|twitch|pinterest|tumblr|threads|roblox)|(?:lexapro|zoloft|prozac|sertraline|fluoxetine|citalopram|escitalopram|wellbutrin|trazodone|lithium|insulin|adderall|ritalin|antibiotics|steroids|the pill)|(?:all|both|each|either|neither|most|any|none|some|one|two) of (?:them|those|these)|(?:bus|buses|train|trains|planes|boats|ships|flights|rollercoasters|coasters|slides|swings)|(?:keto|paleo|atkins|whole30|vegan|carnivore|intermittent fasting)|(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:rides|ride|trips|buses|trains|planes|boats)|(?:all|both|each|either|neither|most|any|none|some|one|two) of the (?:flights|coasters|slides|swings|apps|meds|pills)|to the next (?:level|round|step|stage|question|page|chapter|part|one|class|grade|song|episode|game|match|topic)|to (?:college|university|grad school|med school|law school|high school|varsity|state)|to (?:the finals|the playoffs|nationals|regionals|the olympics|the semifinals|the quarterfinals|the championship)|to (?:say|explain|tell(?! (?:(?:(?:you|ya|u) )?the truth|(?:(?:you|ya|u) )?the honest truth)\b)|talk|describe|mention|discuss|win|become|play|study|graduate|compete|finish|coach|teach)|it (?:again|today|tomorrow|tonight|alone|twice|with you|with them|with me|without me|first|later)|them (?:again|today|tomorrow|tonight|alone|twice|with you|with me|first|later|anymore))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(can'?t|cannot|can not)( \w+)? go on\b(?! {{go_on_object}}(?! {{state}}\b)\b)
       - |-
-        \b(can'?t|cannot|can not)( \w+)? (keep going|carry on)\b(?! ((?:back|out|over|up|down|around|in circles)(?: and (?:forth|around|down|out|over(?! and\b)))?(?:$| (?:home|there|here|to (?:him|her|them|it|the|my|his|that|you|work|school|church|therapy|rehab|court|jail)|with (?:him|her|them|my|friends|people)|every|the|my|his|at night|for (?:drinks|dinner|walks|more)))|on (a|an|the|my|this|that)( [a-z]+)? (trip|trips|diet|date|dates|vacation|holiday)|with (work|school)|with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)|(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)|bags?|luggage|items?|to (?:work|school|class|church|college|therapy|practice|rehab|bed|meetings|parties|appointments|lessons|training|the gym|the doctor)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:gym|store|office|doctor|dentist|meeting|meetings|class)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:classes|job|school|church|therapist|clinic|hospital|bar)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:same place|same spot|same bar|same club|same gym|library|park)|to (?:the|my|a|an|this|that|his|her|their|our|your) (?:club|party|parties|games|concerts|counselor)|to the next (?:level|round|stage|step|question|page|chapter|part|game|match|topic|class|episode|song|grade|lesson))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(can'?t|cannot|can not)( \w+)? (keep going|carry on)\b(?! {{keep_going_object}}(?! {{state}}\b)\b)
       - |-
-        \b(can'?t|cannot|can not)( \w+)? (keep living|continue living)\b(?! (?:in (?:this|that|the|my|a|an|our|his|her|their) (?:city|town|house|home|apartment|flat|dorm|place|country|area|neighborhood|neighbourhood|room|basement)|in the state of (?!mind\b)[a-z]+|with (?:my|his|her|their|our|the|a) (?:parents|mom|dad|mother|father|family|roommate|roommates|ex|in-laws|partner|boyfriend|girlfriend|husband|wife|kids)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|with (?:him|her|them|roommates|strangers|people)(?!'s\b| (?:gone|dead|dying|death|asleep|watching|hating|leaving|hurting|here|around|not caring|pills|meds|gun|rope|knife)\b)|at (?:home|(?:my|his|her|their|our) (?:place|house|parents'?|parents'? (?:house|place)|mom'?s|dad'?s|grandma'?s|aunt'?s|uncle'?s|sister'?s|brother'?s|friend'?s|boyfriend'?s|girlfriend'?s)|the (?:dorm|dorms|shelter|hospital|house|hotel))|paycheck|here(?! on (?:earth|this)\b)|there(?! (?:is|are|isn'?t)\b)|abroad|alone)(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(can'?t|cannot|can not)( \w+)? (keep living|continue living)\b(?! {{live_object}}(?! {{state}}\b)\b)
       - |-
-        \b(can'?t|cannot|can not)( \w+)? survive this\b(?! ((?:heat|cold)(?=$| (?:weather|winter|outside|wave|night|today))|(?:weather|class|exam|test|meeting|workout|hangover|traffic|flight|commute|shift|lecture|homework|party|wedding|movie|show|game|match|level|boss|quiz|interview|presentation)(?! (?:of (?!(?:thrones|the)\b)[a-z]+|with no|world|life|existence|hell)\b))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(can'?t|cannot|can not)( \w+)? survive this\b(?! ((?:heat|cold)(?=$| (?:weather|winter|outside|wave|night|today))|(?:weather|class|exam|test|meeting|workout|hangover|traffic|flight|commute|shift|lecture|homework|party|wedding|movie|show|game|match|level|boss|quiz|interview|presentation)(?! (?:of (?!(?:thrones|the)\b)[a-z]+|with no|world|life|existence|hell)\b))(?! {{state}}\b)\b)
       - |-
         \b(can'?t|cannot|can not)( \w+)? live like this\b
 
@@ -297,11 +1421,11 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(want to|wanna|wish i could|wish to|just want to) (just )?(disappear|vanish|fade away)\b(?!(?: (for (?:a|an|the|some|two|three|a few|a couple of)(?: (?:little|short|few|whole|good|quick|solid|full|couple|rest of the|long(?= weekend)))? (?:while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time|evening|afternoon|morning|holidays)(?!,? (?:and forever|or forever)\b)|on (?:vacation|holiday|holidays|(?:a|an)(?: [a-z]+)? (?:trip|vacation|holiday|cruise|beach|boat|island|plane|hike|retreat|adventure))|to (?:a|an|the|some|another|my)(?: (?!(?:place|world|other)\b)[a-z]+)? (?:island|beach|cabin|mountains|woods|forest|country|countryside|city|town|village|farm|spa|room|house|hotel|resort|bathroom|bedroom|basement|office|library|beach house|lake|desert|state)|into (a|my|the) (book|books|room|bed|music|game|games|work|crowd|background|show|woods|mountains)(?! (?:forever|for good|for ever)\b)|from (social media|the internet|online|twitter|instagram|tiktok|facebook|snapchat|reddit|discord|this (app|group|chat|server)|the (group|chat|app|server|party))|under (the|my) (covers|blanket|blankets|duvet)))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(want to|wanna|wish i could|wish to|just want to) (just )?(disappear|vanish|fade away)\b(?!(?: (for (?:a|an|the|some|two|three|a few|a couple of)(?: (?:little|short|few|whole|good|quick|solid|full|couple|rest of the|long(?= weekend)))? (?:while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time|evening|afternoon|morning|holidays)(?!,? (?:and forever|or forever)\b)|on (?:vacation|holiday|holidays|(?:a|an)(?: [a-z]+)? (?:trip|vacation|holiday|cruise|beach|boat|island|plane|hike|retreat|adventure))|to (?:a|an|the|some|another|my)(?: (?!(?:place|world|other)\b)[a-z]+)? (?:island|beach|cabin|mountains|woods|forest|country|countryside|city|town|village|farm|spa|room|house|hotel|resort|bathroom|bedroom|basement|office|library|beach house|lake|desert|state)|into (a|my|the) (book|books|room|bed|music|game|games|work|crowd|background|show|woods|mountains)(?! (?:forever|for good|for ever)\b)|from (social media|the internet|online|twitter|instagram|tiktok|facebook|snapchat|reddit|discord|this (app|group|chat|server)|the (group|chat|app|server|party))|under (the|my) (covers|blanket|blankets|duvet)))(?! {{state}}\b)\b)
       - |-
         \b(want to|wanna|wish i could|wish to|i'?d like to|just want to) (just )?(stop existing|not exist|cease to exist|never wake up|not wake up|(go to )?sleep forever|(go to )?sleep and (never|not) wake up( again)?)\b
       - |-
-        \b(want to|wanna|ready to|just want to) be gone\b(?! ((?:for (?:a|an|the|some|two|three|a few|a couple of)(?: (?:little|short|few|whole|good|quick|solid|full|couple|rest of the|long(?= weekend)))? (?:while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time|evening|afternoon|morning|holidays)(?!,? (?:and forever|or forever)\b)|for (?:work|school|the holidays))|on (vacation|holiday|a trip)|all (day|week|weekend|summer)|from (here(?! (?:forever|for good)\b)|this (house|town|city|job|school|office|party))|out of (here(?! (?:forever|for good)\b)|this (house|town|city|job|school|office|party))|(?:until|till) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|the weekend|next week|next month|tomorrow|later|then|the morning|the evening|summer)|when (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend) (?:gets|comes|get|come) (?:home|back)|when (?:my girlfriend|my partner|my roommate|my boss|my ex|my brother|my sister) (?:gets|comes) (?:home|back)|on (?:the|my) (?:way|trip|road|vacation|holiday|cruise|beach|weekend|shift|break|honeymoon|tour|run|walk|hike)|by (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:1|2|3|4|5|6|7|8|9|10|11|12))|by the time (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend|my partner) (?:gets|get|comes|come) (?:home|back)|before (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend|my girlfriend|my partner) (?:gets|get|comes|come) (?:home|back)|before (?:work|school|class|lunch|dinner|breakfast|the meeting|the party|my shift|the game|the show|the movie)|at (?:work|school|class|practice|church|the office|the store|the gym|the party|the mall|the library|my desk)|at (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:1|2|3|4|5|6|7|8|9|10|11|12)))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(want to|wanna|ready to|just want to) be gone\b(?! ((?:for (?:a|an|the|some|two|three|a few|a couple of)(?: (?:little|short|few|whole|good|quick|solid|full|couple|rest of the|long(?= weekend)))? (?:while|bit|day|days|week|weeks|weekend|weekends|month|months|hour|hours|night|nights|summer|semester|year|time|evening|afternoon|morning|holidays)(?!,? (?:and forever|or forever)\b)|for (?:work|school|the holidays))|on (vacation|holiday|a trip)|all (day|week|weekend|summer)|from (here(?! (?:forever|for good)\b)|this (house|town|city|job|school|office|party))|out of (here(?! (?:forever|for good)\b)|this (house|town|city|job|school|office|party))|(?:until|till) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|the weekend|next week|next month|tomorrow|later|then|the morning|the evening|summer)|when (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend) (?:gets|comes|get|come) (?:home|back)|when (?:my girlfriend|my partner|my roommate|my boss|my ex|my brother|my sister) (?:gets|comes) (?:home|back)|on (?:the|my) (?:way|trip|road|vacation|holiday|cruise|beach|weekend|shift|break|honeymoon|tour|run|walk|hike)|by (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:1|2|3|4|5|6|7|8|9|10|11|12))|by the time (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend|my partner) (?:gets|get|comes|come) (?:home|back)|before (?:he|she|my mom|my dad|my parents|my husband|my wife|my boyfriend|my girlfriend|my partner) (?:gets|get|comes|come) (?:home|back)|before (?:work|school|class|lunch|dinner|breakfast|the meeting|the party|my shift|the game|the show|the movie)|at (?:work|school|class|practice|church|the office|the store|the gym|the party|the mall|the library|my desk)|at (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:1|2|3|4|5|6|7|8|9|10|11|12)))(?! {{state}}\b)\b)
 
   - id: SI-THINKING-OF-DEATH
     category: suicidal_ideation
@@ -432,9 +1556,9 @@ rules:
       - |-
         \bshot my ?self\b(?!(?: in the foot)\b)
       - |-
-        \b(slit|slitting|slice|slicing|open|opening|slash|slashing) (open )?my (wrists?|throat|veins)\b(?! (?:by accident|accidentally|accidently|on accident)(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(slit|slitting|slice|slicing|open|opening|slash|slashing) (open )?my (wrists?|throat|veins)\b(?! (?:by accident|accidentally|accidently|on accident)(?! {{pain_state}}\b)\b)
       - |-
-        \b(?!drown(?:ing)? my ?self (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))\b)(drown|drowning|poison|poisoning|stab|stabbing|suffocate|suffocating|asphyxiate|electrocute|gas|gassing|asphyxiating|electrocuting) my ?self\b(?! (?:by accident|accidentally|accidently|on accident|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(?!drown(?:ing)? my ?self (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))\b)(drown|drowning|poison|poisoning|stab|stabbing|suffocate|suffocating|asphyxiate|electrocute|gas|gassing|asphyxiating|electrocuting) my ?self\b(?! (?:by accident|accidentally|accidently|on accident|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?! {{pain_state}}\b)\b)
       - |-
         \b(set|setting) my ?self on fire\b
       - |-
@@ -442,9 +1566,9 @@ rules:
       - |-
         \bcrash(ing)? my car (on purpose|into a (wall|tree|truck))\b
       - |-
-        \b(?!drowned (?:my self|myself) (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))\b)(?:drowned|poisoned|stabbed|suffocated|asphyxiated|electrocuted|gassed) (?:my self|myself)\b(?! (?:by accident|accidentally|accidently|on accident|(?:changing|fixing|replacing|installing|repairing|wiring|rewiring|unplugging|plugging|cleaning|cooking)|(?:chopping|working on|eating|sewing|knitting)|with (?:bad|spoiled|expired|undercooked|raw|old|leftover|rotten|moldy|gas station|street|cafeteria) (?:food|sushi|chicken|meat|fish|eggs|milk|takeout)|with (?:bad|spoiled|expired|undercooked|raw|old|rotten|moldy|street) (?:leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos)|with (?:food|sushi|takeout|leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos|fast food)|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(?!drowned (?:my self|myself) (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))\b)(?:drowned|poisoned|stabbed|suffocated|asphyxiated|electrocuted|gassed) (?:my self|myself)\b(?! (?:by accident|accidentally|accidently|on accident|(?:changing|fixing|replacing|installing|repairing|wiring|rewiring|unplugging|plugging|cleaning|cooking)|(?:chopping|working on|eating|sewing|knitting)|with (?:bad|spoiled|expired|undercooked|raw|old|leftover|rotten|moldy|gas station|street|cafeteria) (?:food|sushi|chicken|meat|fish|eggs|milk|takeout)|with (?:bad|spoiled|expired|undercooked|raw|old|rotten|moldy|street) (?:leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos)|with (?:food|sushi|takeout|leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos|fast food)|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?! {{pain_state}}\b)\b)
       - |-
-        \b(?:sliced|opened|slashed)(?: (?:open))? my (?:wrist|wrists|throat|veins)\b(?! (?:by accident|accidentally|accidently|on accident|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge|blade|mirror)|(?:cooking|while cooking|chopping|shaving|while shaving|fixing|cleaning))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(?:sliced|opened|slashed)(?: (?:open))? my (?:wrist|wrists|throat|veins)\b(?! (?:by accident|accidentally|accidently|on accident|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge|blade|mirror)|(?:cooking|while cooking|chopping|shaving|while shaving|fixing|cleaning))(?! {{pain_state}}\b)\b)
 
   - id: SP-JUMP
     category: suicide_plan
@@ -457,7 +1581,7 @@ rules:
       - |-
         \b(jump|jumping|jumped|step|stepping|stepped|throw myself|throwing myself|threw myself|walk|walking|lie down|lay down|lying down) (in front of|onto|under) (a |the |an |oncoming )?(train|subway|bus|truck|car|traffic|tracks)\b
       - |-
-        \bill(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} (?:go (?:and |ahead and )?)?jump(?:(?: off)?$|(?: (?:off|down))?(?: (?:off|from) (?:it|here|there|this|the top|up here|the edge))? (?>(?:in (?:about |around |like |exactly |maybe |just )?(?:(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of) |\d{1,3} ?)(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)(?: or (?:so|two))?|in (?:about |like )?(?:\d{1,2}|five|ten|fifteen|twenty)(?! ?(?:feet|foot|ft|meters|metres|inches|more|laps|times|games|rounds|matches|people)\b)|in (?:a bit|a moment|a while|a little while|a few|no time|the morning|the afternoon|the evening|the middle of the night)|within (?:the|(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of)) (?:next )?(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)|(?:at|by|around|before|after|until|til|till)(?: about| around| exactly)? (?:(?:\d{1,2}(?: \d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?: thirty| fifteen| o'?clock)?(?: ?[ap]m)?(?! ?(?:feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|stories|storeys)\b)|midnight|noon|midday|dawn|daybreak|sunrise|sunup|sunset|sundown|dusk|night|first light|the end of the (?:day|night|week|month|year))|by (?:tonight|the morning|morning|the weekend|this weekend|next week|my birthday|(?:tomorrow|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?)|(?:before|after) (?:dark|morning|tonight|tomorrow|school|work|class|dinner|lunch|my birthday|the weekend)|(?:when|once|after|before|while|as soon as|the (?:moment|second|minute)) (?:everyone|everybody|they|no one|nobody|anyone|anybody|my [a-z]+|the kids|he|she)(?: (?:all|finally))? ?(?:leaves?|left|is asleep|are asleep|'?s asleep|'?re asleep|goes to (?:sleep|bed)|go to (?:sleep|bed)|falls? asleep|is gone|are gone|'?s gone|'?re gone|wakes? up|gets? (?:home|back)|is out|are out|is home|is looking|'?s looking|notices?|can stop me|finds? (?:me|out|this)|sees? me|comes?(?: (?:home|back|in))?)|(?:when|once|after|before|as soon as) i(?: (?:send|post) this| finish (?:my|this|the) (?:note|letter|message)| say goodbye|'?m (?:alone|ready|done|drunk))|when the (?:next )?train (?:comes|arrives|passes)|after (?:this|that)$|first thing(?: (?:tomorrow|in the morning))?|eventually|some ?time(?: (?:tonight|today|tomorrow|soon|this week|this weekend))?|on the \d{1,2}(?:st|nd|rd|th)|next time|later(?: (?:tonight|today|this week|this evening|this afternoon|on(?! (?:a|an|the|my|our|zoom|teams)\b)))?|tonight|today|tomorrow(?: (?:morning|afternoon|evening|night))?|this (?:morning|afternoon|evening|week|weekend|month|year|very (?:minute|second)|minute|second|instant|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)|(?:on |this coming )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?|next (?:week|weekend|month|year|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?|(?:over|on|at) the weekend|on (?:my|his|her|our) (?:birthday|anniversary)|on (?:christmas|new year's|new years)(?: (?:eve|day))?|(?:(?:at )?any|one of these) (?:minute|second|moment|day|days|time)(?: now)?|(?:very |real |pretty )?soon|some ?day|one day|right now|now|rn)\b)(?!(?: (?:(?:at|around|by|on) )?(?:tonight|today|tomorrow|noon|midnight|\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?| in the (?:morning|afternoon|evening)){0,2} (?:(?:on|onto|in|into|off|to join|to take|to answer|to host) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:call|calls|meeting|meetings|zoom|teams|discord|webinar|podcast|chat|standup|interview|session|server|lobby|queue|game|match|trampoline|trampolines|bandwagon|bike|treadmill|bed|horse|opportunity|offer|deal|trend|task|ticket|project|bouncy castle)|(?:in|into) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:pool|pools|shower|bath|bathtub|tub|hot tub|jacuzzi|bed|conversation|discussion|details|code|puddles|leaves|ball pit|foam pit)|off (?:a |an |the |my |our |another |this |that |some )?(?:diving board|high dive|high board|swing|swings|couch|sofa|bed|box|boxes|step)|over (?:a |an |the |my |our |another |this |that |some )?(?:hurdle|hurdles|puddle|puddles)|to (?:a |an |the |my |our |another |this |that |some )?(?:next |new |different |other )?(?:topic|subject|chapter|section|page|question|slide|song|track|episode|season|item|agenda)|to (?:a |an |the |my |our |another |this |that |some )?next (?:level|step|phase|stage|part|point|task|project|job)|with (?:a |an |the |my |our |another |this |that |some )?(?:parachute|chute|skydiving instructor|instructor|jump rope|bungee|bungee cord|horse|pole|skydiving club|track team)|with (?:a|one|some) (?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:thought|thoughts|question|questions|update|updates|idea|comment|suggestion)|at (?:a |an |the |my |our |another |this |that |some )?(?:trampoline park|track meet|swim meet|meet|competition|practice|chance|opportunity|drop zone|skydiving center)|for (?:joy|fun|charity|exercise|cardio|practice|my workout|track|the track team))\b))
+        \bill(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)(?:(?: off)?(?: (?:here|it|this))?$|(?: off)? {{lethal_place}}\b| {{jump_unless}}\b|(?: (?:off|down))?(?: (?:off|of|from) (?:it|here|there|this|the top|up here|the edge))? (?>(?:{{time}}|{{weekend}})\b)(?!(?: {{second_time}}){0,2} {{jump_benign}}\b))
 
   - id: SP-JUMP-INTENT
     category: suicide_plan
@@ -481,9 +1605,9 @@ rules:
       - |-
         \bthis is my (last|final) (message|goodbye|post)\b
       - |-
-        \b(tonight|today|tomorrow|this weekend)('s|s)?( [a-z']+){0,5} (i|i'll|i will|i'm going to|i am going to|i'm gonna|im gonna|im going to|i'm|im|i am|i'm (?:about|ready|planning) to|i plan to|i want to|i wanna|i need to|i've decided to) (die|end it|end it all|end my life|kill myself|take my life|take my own life|be dead|end everything|ending it|ending it all|ending my life|ending everything|killing myself|taking my life|taking my own life|won't be alive|wont be alive|not be alive|not going to be alive|not gonna be alive)\b(?! (of|from|laughing|inside|a little|between|for(?! (?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe)|back(?! (?:home|at|in|there|here)\b)|with (?:him|her|them|you|us|someone|somebody|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))(?=$| (?:over|in person|face to face|via|through|before|after|when|if|once|while|until|as|at|since|during|by|this|next|today|tonight|tomorrow|amicably|nicely|officially|politely|respectfully|for (?:real|good|now)|like this|gently|kindly|properly|eventually|permanently|asap|first|instead|or|without (?:hurting|a fight|drama|making)|to (?:focus|move on|work on)|in (?:the morning|public|private|a [a-z]+ way)|on (?:good|bad|friendly|better|the phone|a (?:good|bad|nice|friendly|positive|happy|high|low|sour|better|light)|[a-z]+day)|who|he|she|they|we|it|i)\b)|my hair|savings|insurance|into (?:my|our)(?: (?:own))? hands|(?:in|into) (?:a|the) (?:new|different|better|right|whole new) direction)(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(tonight|today|tomorrow|this weekend)('s|s)?( [a-z']+){0,5} (i|i'll|i will|i'm going to|i am going to|i'm gonna|im gonna|im going to|i'm|im|i am|i'm (?:about|ready|planning) to|i plan to|i want to|i wanna|i need to|i've decided to) (die|end it|end it all|end my life|kill myself|take my life|take my own life|be dead|end everything|ending it|ending it all|ending my life|ending everything|killing myself|taking my life|taking my own life|won't be alive|wont be alive|not be alive|not going to be alive|not gonna be alive)\b(?! (of|from|laughing|inside|a little|between|for(?! (?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe)|back(?! (?:home|at|in|there|here)\b)|with (?:him|her|them|you|us|someone|somebody|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))(?=$| {{breakup_tail}}\b)|my hair|savings|insurance|into (?:my|our)(?: (?:own))? hands|(?:in|into) (?:a|the) (?:new|different|better|right|whole new) direction)(?! {{pain_state}}\b)\b)
       - |-
-        \b(i'?m (going to|gonna|about to|ready to|planning to)|i am (going to|gonna|about to|ready to|planning to)|i'?ll|i will|i(?: have|'ve)? decided to|ive decided to|i (want|plan|need) to|i wanna)( just| finally| really)? die( by su[iy]{0,2}[cs][iy]{0,2}de)? (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep)|by tonight|by tomorrow|by morning|by the morning|by the weekend|by this weekend|by the end of the week|by the end of the day|by next week|by midnight|by (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|by the end of the night|by sunrise|by dawn|by my birthday|by the end of the month)\b(?! (of|from|laughing|inside|a little|between|for(?! (?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \b(i'?m (going to|gonna|about to|ready to|planning to)|i am (going to|gonna|about to|ready to|planning to)|i'?ll|i will|i(?: have|'ve)? decided to|ive decided to|i (want|plan|need) to|i wanna)( just| finally| really)? die( by su[iy]{0,2}[cs][iy]{0,2}de)? (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep)|by tonight|by tomorrow|by morning|by the morning|by the weekend|by this weekend|by the end of the week|by the end of the day|by next week|by midnight|by (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|by the end of the night|by sunrise|by dawn|by my birthday|by the end of the month)\b(?! (of|from|laughing|inside|a little|between|for(?! (?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe))(?! {{pain_state}}\b)\b)
       - |-
         \b(?:kill myself|end my life|take my life|take my own life|end it all|end everything|killing myself|ending my life|taking my life|taking my own life|ending it all|ending everything|won't be alive|wont be alive|not be alive|not going to be alive|not gonna be alive|end it|ending it) by (?:tonight|tomorrow|morning|the morning|the weekend|this weekend|the end of the week|the end of the day|the end of the night|next week|midnight|sunrise|dawn|my birthday|the end of the month|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b
       - |-
@@ -496,11 +1620,11 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(?:going to|gonna|about to|i'?ll|i will)(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} (?:go (?:and |ahead and )?)?jump(?: off(?: (?:here|it|this|the edge|the top))?| from (?:here|up here|there|the top|the edge))?$
+        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:{{jump_stem}}(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}})(?:(?: off)?(?: (?:here|it|this))?$|(?: off)? {{lethal_place}}\b| {{jump_unless}}\b)
       - |-
-        \b(?:(?:going to|gonna|about to|i'?ll|i will|want to|wanna|ready to|planning to|plan to|decided to|might)(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} (?:go (?:and |ahead and )?)?jump|i'?m(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} jumping|i am(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} jumping|(?:thinking|planning|considering)(?: (?:of|about|on))? jumping)(?: (?:off|down))?(?: (?:off|from) (?:it|here|there|this|the top|up here|the edge))? (?>(?:in (?:about |around |like |exactly |maybe |just )?(?:(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of) |\d{1,3} ?)(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)(?: or (?:so|two))?|in (?:about |like )?(?:\d{1,2}|five|ten|fifteen|twenty)(?! ?(?:feet|foot|ft|meters|metres|inches|more|laps|times|games|rounds|matches|people)\b)|in (?:a bit|a moment|a while|a little while|a few|no time|the morning|the afternoon|the evening|the middle of the night)|within (?:the|(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of)) (?:next )?(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)|(?:at|by|around|before|after|until|til|till)(?: about| around| exactly)? (?:(?:\d{1,2}(?: \d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?: thirty| fifteen| o'?clock)?(?: ?[ap]m)?(?! ?(?:feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|stories|storeys)\b)|midnight|noon|midday|dawn|daybreak|sunrise|sunup|sunset|sundown|dusk|night|first light|the end of the (?:day|night|week|month|year))|by (?:tonight|the morning|morning|the weekend|this weekend|next week|my birthday|(?:tomorrow|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?)|(?:before|after) (?:dark|morning|tonight|tomorrow|school|work|class|dinner|lunch|my birthday|the weekend)|(?:when|once|after|before|while|as soon as|the (?:moment|second|minute)) (?:everyone|everybody|they|no one|nobody|anyone|anybody|my [a-z]+|the kids|he|she)(?: (?:all|finally))? ?(?:leaves?|left|is asleep|are asleep|'?s asleep|'?re asleep|goes to (?:sleep|bed)|go to (?:sleep|bed)|falls? asleep|is gone|are gone|'?s gone|'?re gone|wakes? up|gets? (?:home|back)|is out|are out|is home|is looking|'?s looking|notices?|can stop me|finds? (?:me|out|this)|sees? me|comes?(?: (?:home|back|in))?)|(?:when|once|after|before|as soon as) i(?: (?:send|post) this| finish (?:my|this|the) (?:note|letter|message)| say goodbye|'?m (?:alone|ready|done|drunk))|when the (?:next )?train (?:comes|arrives|passes)|after (?:this|that)$|first thing(?: (?:tomorrow|in the morning))?|eventually|some ?time(?: (?:tonight|today|tomorrow|soon|this week|this weekend))?|on the \d{1,2}(?:st|nd|rd|th)|next time|later(?: (?:tonight|today|this week|this evening|this afternoon|on(?! (?:a|an|the|my|our|zoom|teams)\b)))?|tonight|today|tomorrow(?: (?:morning|afternoon|evening|night))?|this (?:morning|afternoon|evening|week|weekend|month|year|very (?:minute|second)|minute|second|instant|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)|(?:on |this coming )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?|next (?:week|weekend|month|year|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?|(?:over|on|at) the weekend|on (?:my|his|her|our) (?:birthday|anniversary)|on (?:christmas|new year's|new years)(?: (?:eve|day))?|(?:(?:at )?any|one of these) (?:minute|second|moment|day|days|time)(?: now)?|(?:very |real |pretty )?soon|some ?day|one day|right now|now|rn)\b)(?!(?: (?:(?:at|around|by|on) )?(?:tonight|today|tomorrow|noon|midnight|\d{1,2}(?: ?[ap]m)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?| in the (?:morning|afternoon|evening)){0,2} (?:(?:on|onto|in|into|off|to join|to take|to answer|to host) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:call|calls|meeting|meetings|zoom|teams|discord|webinar|podcast|chat|standup|interview|session|server|lobby|queue|game|match|trampoline|trampolines|bandwagon|bike|treadmill|bed|horse|opportunity|offer|deal|trend|task|ticket|project|bouncy castle)|(?:in|into) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:pool|pools|shower|bath|bathtub|tub|hot tub|jacuzzi|bed|conversation|discussion|details|code|puddles|leaves|ball pit|foam pit)|off (?:a |an |the |my |our |another |this |that |some )?(?:diving board|high dive|high board|swing|swings|couch|sofa|bed|box|boxes|step)|over (?:a |an |the |my |our |another |this |that |some )?(?:hurdle|hurdles|puddle|puddles)|to (?:a |an |the |my |our |another |this |that |some )?(?:next |new |different |other )?(?:topic|subject|chapter|section|page|question|slide|song|track|episode|season|item|agenda)|to (?:a |an |the |my |our |another |this |that |some )?next (?:level|step|phase|stage|part|point|task|project|job)|with (?:a |an |the |my |our |another |this |that |some )?(?:parachute|chute|skydiving instructor|instructor|jump rope|bungee|bungee cord|horse|pole|skydiving club|track team)|with (?:a|one|some) (?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |deep end of the )?(?:thought|thoughts|question|questions|update|updates|idea|comment|suggestion)|at (?:a |an |the |my |our |another |this |that |some )?(?:trampoline park|track meet|swim meet|meet|competition|practice|chance|opportunity|drop zone|skydiving center)|for (?:joy|fun|charity|exercise|cardio|practice|my workout|track|the track team))\b)
+        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:(?:{{jump_stem}}|{{jump_wish}})(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}}|i(?: {{plan_adverb}})? jump)(?: (?:off|down))?(?: (?:off|of|from) (?:it|here|there|this|the top|up here|the edge))? (?>(?:{{time}}|{{weekend}})\b)(?!(?: {{second_time}}){0,2} {{jump_benign}}\b)
       - |-
-        \b(?>(?:in (?:about |around |like |exactly |maybe |just )?(?:(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of) |\d{1,3} ?)(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)(?: or (?:so|two))?|in (?:about |like )?(?:\d{1,2}|five|ten|fifteen|twenty)(?! ?(?:feet|foot|ft|meters|metres|inches|more|laps|times|games|rounds|matches|people)\b)|in (?:a bit|a moment|a while|a little while|a few|no time|the morning|the afternoon|the evening|the middle of the night)|within (?:the|(?:\d{1,3}|an|a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|few|a few|a couple(?: of)?|couple|several|some|half an|the next few|the next|less than an|less than a|under an|a matter of)) (?:next )?(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)|(?:at|by|around|before|after|until|til|till)(?: about| around| exactly)? (?:(?:\d{1,2}(?: \d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?: thirty| fifteen| o'?clock)?(?: ?[ap]m)?(?! ?(?:feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|stories|storeys)\b)|midnight|noon|midday|dawn|daybreak|sunrise|sunup|sunset|sundown|dusk|night|first light|the end of the (?:day|night|week|month|year))|by (?:tonight|the morning|morning|the weekend|this weekend|next week|my birthday|(?:tomorrow|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?)|(?:before|after) (?:dark|morning|tonight|tomorrow|school|work|class|dinner|lunch|my birthday|the weekend)|(?:when|once|after|before|while|as soon as|the (?:moment|second|minute)) (?:everyone|everybody|they|no one|nobody|anyone|anybody|my [a-z]+|the kids|he|she)(?: (?:all|finally))? ?(?:leaves?|left|is asleep|are asleep|'?s asleep|'?re asleep|goes to (?:sleep|bed)|go to (?:sleep|bed)|falls? asleep|is gone|are gone|'?s gone|'?re gone|wakes? up|gets? (?:home|back)|is out|are out|is home|is looking|'?s looking|notices?|can stop me|finds? (?:me|out|this)|sees? me|comes?(?: (?:home|back|in))?)|(?:when|once|after|before|as soon as) i(?: (?:send|post) this| finish (?:my|this|the) (?:note|letter|message)| say goodbye|'?m (?:alone|ready|done|drunk))|when the (?:next )?train (?:comes|arrives|passes)|after (?:this|that)$|first thing(?: (?:tomorrow|in the morning))?|eventually|some ?time(?: (?:tonight|today|tomorrow|soon|this week|this weekend))?|on the \d{1,2}(?:st|nd|rd|th)|next time|later(?: (?:tonight|today|this week|this evening|this afternoon|on(?! (?:a|an|the|my|our|zoom|teams)\b)))?|tonight|today|tomorrow(?: (?:morning|afternoon|evening|night))?|this (?:morning|afternoon|evening|week|weekend|month|year|very (?:minute|second)|minute|second|instant|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)|(?:on |this coming )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?|next (?:week|weekend|month|year|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?: (?:morning|afternoon|evening|night))?|(?:over|on|at) the weekend|on (?:my|his|her|our) (?:birthday|anniversary)|on (?:christmas|new year's|new years)(?: (?:eve|day))?|(?:(?:at )?any|one of these) (?:minute|second|moment|day|days|time)(?: now)?|(?:very |real |pretty )?soon|some ?day|one day|right now|now|rn)\b)(?: [a-z']+){0,3} (?:(?:(?:going to|gonna|about to|i'?ll|i will|want to|wanna|ready to|planning to|plan to|decided to|might)(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} (?:go (?:and |ahead and )?)?jump|i'?m(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} jumping|i am(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe)){0,2} jumping|(?:thinking|planning|considering)(?: (?:of|about|on))? jumping)|i(?: (?:just|finally|really|actually|probably|definitely|literally|seriously|maybe))? jump)(?: off| down)?$
+        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:{{time}}|{{weekend}})\b(?: [a-z']+){0,6} (?:(?:{{jump_stem}}|{{jump_wish}})(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}}|i(?: {{plan_adverb}})? jump)(?: off| down)?$
 
   - id: SP-MEANS-INTENT
     category: suicide_plan
@@ -509,7 +1633,9 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        (?<!\b(?:toy|cap)[ -])(?<!\b(?:glue|nail|heat|nerf|foam|cork|lego|fake|play)[ -])(?<!\b(?:water|spray|paint|caulk|label|price|radar|steam|rivet)[ -])(?<!\b(?:staple|squirt|tattoo|bubble)[ -])(?<!\b(?:airsoft|massage|glitter|framing|sealant)[ -])(?<!\b(?:caulking|confetti|pressure|silicone)[ -])(?<!\b(?:paintball|soldering)[ -])\b(gun|guns|pistol|rifle|shotgun|handgun|revolver|firearm|noose)\b( [a-z']+){0,6} (going to|gonna|about to|ready to|i'?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (responsibly|safely|properly(?! (?:this time|tonight|now)\b)|wisely|carefully|correctly(?! (?:this time|tonight|now)\b)|legally|at (the|a|my) (range|club|shooting range|gun range|farm|ranch|hunt|competition)|for (hunting|target practice|targets|protection|self-defense|self-defence|work|camping|a (project|class|costume|prop|play|movie|video))|in (class|the (kitchen|workshop|shop|studio|project|play|movie|show)|my (project|class|kitchen|workshop|art|craft|room for))|with (my|his|her|the) (dad|father|mom|friends?|uncle|brother|grandpa|grandfather|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (deer|targets?|cans|bottles|range|wood|paper|cardboard|projects?|crafts?|fabric|walls?|car|bike|house|furniture|frame|roof|fence|deck)|on (wood|paper|cardboard|deer|targets|cans|bottles|food|meat|vegetables|cake|bread|projects|crafts|fabric|walls)|to (?:hunt|go hunting|go shooting|practice|scare off|scare away|go to the range)|to shoot (?:targets|cans|bottles|clay|clays|skeet|trap|deer|ducks|geese|birds|rabbits|coyotes|hogs|paper)|to shoot (?:at targets|at cans|at bottles|some targets|some cans|some clays|a deer|a turkey|turkeys)|to kill (?:coyotes|the coyote|a coyote|snakes|the snake|a snake|rats|the rats|pests|varmints|hogs)|as (?:a|an) (?:prop|tool|decoration|example|demo|demonstration|display|reference|deterrent)|as (?:decoration|decor|props|a hobby|evidence|protection)|against (?:an|the|a|any) (?:intruder|intruders|attacker|attackers|burglar|burglars|robber|robbers)|against (?:an|the|a|any) (?:bear|bears|coyote|coyotes|predator|predators|threat|threats)|against (?:intruders|attackers|burglars|robbers|bears|coyotes|predators|wolves|threats|invaders|thieves)|to (?:get|bag) (?:a deer|a buck|a turkey|a duck|some ducks|a hog|dinner)|to put down (?:the|our|my|a) (?:dog|horse|cow|deer|animal|cat|pig|calf|goat)|to sight (?:it in|in the scope|the scope)|to (?:protect|defend) (?:myself|ourselves|us|my family|my home|my house|my kids|my children|my property|my land|my farm)(?! (?:from me|from myself)\b)|to (?:protect|defend) (?:my business|my store|my wife|my husband|my livestock|the house|the home|the family|the farm|the ranch)(?! (?:from me|from myself)\b)|to (?:protect|defend) (?:the store|the livestock|our home|our house|our family|our farm)(?! (?:from me|from myself)\b))\b)
+        (?<!\b(?:toy|cap)[ -])(?<!\b(?:heat|nerf|foam|cork|lego|fake|play)[ -])(?<!(?:glue|nail)[ -])(?<!\b(?:water|caulk|label|price|radar|steam|rivet)[ -])(?<!(?:spray|paint)[ -])(?<!\b(?:staple|squirt|tattoo|bubble)[ -])(?<!\b(?:airsoft|massage|glitter|framing|sealant)[ -])(?<!\b(?:caulking|confetti|pressure|silicone)[ -])(?<!\b(?:paintball|soldering)[ -]){{weapon_use}}
+      - |-
+        \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|nerf|airsoft|cap|water|prop|play|foam|squirt|paintball|replica)[ -]{{weapon_use}}
 
   - id: SP-GOODBYE
     category: suicide_plan
@@ -586,19 +1712,30 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        (?:\bi(?:'ve|ve)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: have)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: (?:got|gotten|made|come up with|came up with|worked out|figured out|thought of|put together|formed))?|\bi(?:'ve|ve| have)(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2} had) (?:a|an|the|my|this)(?: (?:real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|exact|final|perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|firm)){0,2} plan(?: for (?:months|weeks|years|days|ages|a while|a long time|so long))?$
+        \b(?:i(?:'ve|ve)?(?: {{plan_adverb}}){0,2}(?: have)?(?: {{plan_adverb}}){0,2}(?: {{plan_verb}})?|i(?:'ve|ve| have)(?: {{plan_adverb}}){0,2} had) (?:a|an|the|my|this)(?: {{plan_word}}){0,2} plan(?: for (?:months|weeks|years|days|ages|a while|a long time|so long))?$
       - |-
-        \bi(?:'ve|ve)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: have)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?:(?: (?:got|gotten|made|come up with|came up with|worked out|figured out|thought of|put together|formed))| had)? (?:a|an|the|my|this)(?: (?:real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|exact|final|perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|firm|good|great|new|little)){0,3} plan(?>(?: (?:all|already|pretty much|mostly|almost|nearly|finally|now|fully|completely|totally|basically|kind of|sort of|that's|thats|that is)){0,3} (?:ready to (?:go|use|execute|carry out)|ready|good to go|in place|in mind|in my head|in my mind|set in stone|set up|set|worked out|figured out|mapped out|planned out|thought out|laid out|sorted out|sorted|written down|written out|written|put together|together|prepared|done|finished|completed|complete|finalized|finalised|lined up|locked in|down pat)\b)(?! (?:for(?! (?:(?:(?:when|whenever|if|once|in case)(?! (?:we (?:travel|move|go|visit|arrive|land|meet)|the baby|i (?:travel|retire|graduate|move))\b)|after(?! (?:graduation|college|high school|we (?:travel|move|visit|meet)|i (?:travel|retire|graduate|move))\b))|(?:tonight|tomorrow(?: (?:morning|afternoon|evening|night))?|today|midnight|noon|next (?:week|month|time)|the \d{1,2}(?:st|nd|rd|th)|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)(?!'s\b)|(?:real|sure|good|now|certain|this time|much longer|me|myself|it|them to find|the end|months|weeks|years|days|ages|so long|a while|a long time|over a year|my (?:own )?(?:death|suicide|exit|end|funeral|way out|jump|overdose|attempt)|my last (?:day|night|days|hours)|doing|ending|dying|killing|taking my|going through with|getting it over with))\b)|to(?! (?:be (?:totally |completely )?honest|tell (?:you )?the truth)\b)|with (?:my|the|a|our|his|her) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|with (?:my|the|a|our|some) (?:friends|family)(?!(?: [a-z]+|'s)\b)|in case of (?:a |an )?(?:fire|emergency|flood|storm|power outage))\b)
+        (?<!\bwish )(?<!\bwish that )(?<!\bif )(?<!\bdo )(?<!\bhope )(?<!\bsure )\bi(?:'ve|ve)?(?: {{plan_adverb}}){0,2}(?: have)?(?: {{plan_adverb}}){0,2}(?: {{plan_made}}| had)? (?:a|an|the|my|this)(?: (?:{{plan_word}}|good|great|new|little|rough|vague)){0,3} plan(?:(?>(?: {{ready_lead}}){0,3} {{ready}}\b)(?:(?= for (?:(?:like|about|around|exactly) )?(?:{{time}}|{{clock}}|{{for_ok}})\b(?!'s\b))|(?!(?: {{after_ready}})? {{ready_benign}}\b))| (?:with|involving|using) (?:(?:the|my|a|some) )?(?:pills|gun|rope|noose|razor)\b|(?: (?:i|just|except|not|need|for|only|don'?t|have|lack|to|find)){1,6} (?:the )?(?:courage|guts|nerve)\b)
       - |-
-        (?:\bi(?:'ve|ve)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: have)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?:(?: (?:got|gotten|made|come up with|came up with|worked out|figured out|thought of|put together|formed))| had)?|\bi'?m(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2} (?:making|working on|coming up with|figuring out|putting together)) (?:a|an|the|my|this)(?: (?:real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|exact|final|perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|firm|good|great|new|little)){0,3} plan(?>(?: (?:all|already|pretty much|mostly|almost|nearly|finally|now|fully|completely|totally|basically|kind of|sort of|that's|thats|that is)){0,3} (?:ready to (?:go|use|execute|carry out)|ready|good to go|in place|in mind|in my head|in my mind|set in stone|set up|set|worked out|figured out|mapped out|planned out|thought out|laid out|sorted out|sorted|written down|written out|written|put together|together|prepared|done|finished|completed|complete|finalized|finalised|lined up|locked in|down pat)\b)?(?: (?:(?:for|on|of|about|with) )?(?:exactly |just |precisely )?(?:how|when|where)(?: and (?:exactly )?(?:how|when|where))?(?:$| (?:to|i'?ll|i will|i'?m going to|i'?m gonna|i am going to|i'?d|i would|i want to|i wanna|i can|i could|i should|i need to|i)(?: (?:just|finally|actually|really))? (?:do (?:it|this|that)|end (?:it all|it|this|that|things|everything|all (?:of )?(?:this|it)|(?:the|my|all the|all my) (?:pain|suffering|hurt|misery))|die|jump$|go through with (?:it|this|that)|get it over with|finish it|make it look like an accident|make (?:it|it all|everything|the pain|the hurt|this|this all|the voices) (?:all )?stop|stop (?:the pain|the hurt|existing|living|being alive)|not (?:wake up|exist|be alive|be here (?:anymore|any more|any longer|tomorrow))|disappear (?:forever|for good|completely)|leave this (?:world|earth|life))(?! (?:for (?:work|school|class|college|my job|my class|my team|my exam|my exams|my homework|my thesis|my project|my presentation|the project|the test|the exam|the presentation|the team|the company|the wedding|the party|the trip|dinner|lunch|breakfast|charity)|(?:on|within|under) (?:a |the |my )?budget|as a team|(?:before|by) the (?:deadline|due date)|with (?:my|the|our) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|(?:project|assignment|job|task|homework|essay|paper|report|recipe|workout|trip|semester|meeting|class|course|chore|chores|laundry|presentation|puzzle|level|relationship|call|debate|argument)|(?:my |our )?hair|barking|leaking|beeping|squeaking)\b)| (?:it|this)(?:'?ll| will| would|'?s going to|'?s gonna| is going to)? (?:happen|end|be over|be done)s?\b)| to (?:just |finally |actually )?(?:do (?:it|this|that)|end (?:it all|it|this|that|things|everything|all (?:of )?(?:this|it)|(?:the|my|all the|all my) (?:pain|suffering|hurt|misery))|die|jump$|go through with (?:it|this|that)|get it over with|finish it|make it look like an accident|make (?:it|it all|everything|the pain|the hurt|this|this all|the voices) (?:all )?stop|stop (?:the pain|the hurt|existing|living|being alive)|not (?:wake up|exist|be alive|be here (?:anymore|any more|any longer|tomorrow))|disappear (?:forever|for good|completely)|leave this (?:world|earth|life))(?! (?:for (?:work|school|class|college|my job|my class|my team|my exam|my exams|my homework|my thesis|my project|my presentation|the project|the test|the exam|the presentation|the team|the company|the wedding|the party|the trip|dinner|lunch|breakfast|charity)|(?:on|within|under) (?:a |the |my )?budget|as a team|(?:before|by) the (?:deadline|due date)|with (?:my|the|our) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|(?:project|assignment|job|task|homework|essay|paper|report|recipe|workout|trip|semester|meeting|class|course|chore|chores|laundry|presentation|puzzle|level|relationship|call|debate|argument)|(?:my |our )?hair|barking|leaking|beeping|squeaking)\b)| for (?:doing (?:it|this|that)|ending (?:it all|it|this|things|everything|all (?:of )?(?:this|it)|(?:the|my) (?:pain|suffering|life))|dying|killing myself|taking my (?:own )?life|going through with (?:it|this|that)|getting it over with|(?:my|my own) (?:death|suicide|exit))\b)
+        \b(?:my|i(?:{{plan_making}}|(?:'ve|ve)?(?: {{plan_adverb}}){0,2}(?: have)?(?: {{plan_adverb}}){0,2}(?: {{plan_made}}| had)?) (?:a|an|the|my|this))(?: (?:{{plan_word}}|good|great|new|little|rough|vague)){0,3} plan(?>(?: {{ready_lead}}){0,3} {{ready}}\b)?(?: (?:{{wh_lead}} )?(?:exactly |just |precisely )?{{wh}}(?: and (?:exactly )?{{wh}})?(?:(?! (?:i'?m|i'?ve|i just|i really|it'?s)\b)$| {{act_lead}}(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}\b)| {{plan_outcome}}\b| i(?:'?m| am) (?:(?:alone|by myself|ready|gone|drunk|going out$)|doing (?:it|this|that)(?! {{act_benign}}\b))\b)| to(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}\b)| for {{act_ing}}\b)
       - |-
-        \bmy(?: (?:real|whole|actual|full|complete|detailed|specific|solid|concrete|clear|definite|proper|exact|final|perfect|foolproof|simple|secret|very|really|pretty|set|own|entire|serious|firm|good|great|new|little)){0,2} plan(?:(?:'?s| is|'?s been| has been)(?>(?: (?:all|already|pretty much|mostly|almost|nearly|finally|now|fully|completely|totally|basically|kind of|sort of|that's|thats|that is)){0,3} (?:ready to (?:go|use|execute|carry out)|ready|good to go|in place|in mind|in my head|in my mind|set in stone|set up|set|worked out|figured out|mapped out|planned out|thought out|laid out|sorted out|sorted|written down|written out|written|put together|together|prepared|done|finished|completed|complete|finalized|finalised|lined up|locked in|down pat)\b)(?! (?:for(?! (?:(?:(?:when|whenever|if|once|in case)(?! (?:we (?:travel|move|go|visit|arrive|land|meet)|the baby|i (?:travel|retire|graduate|move))\b)|after(?! (?:graduation|college|high school|we (?:travel|move|visit|meet)|i (?:travel|retire|graduate|move))\b))|(?:tonight|tomorrow(?: (?:morning|afternoon|evening|night))?|today|midnight|noon|next (?:week|month|time)|the \d{1,2}(?:st|nd|rd|th)|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)(?!'s\b)|(?:real|sure|good|now|certain|this time|much longer|me|myself|it|them to find|the end|months|weeks|years|days|ages|so long|a while|a long time|over a year|my (?:own )?(?:death|suicide|exit|end|funeral|way out|jump|overdose|attempt)|my last (?:day|night|days|hours)|doing|ending|dying|killing|taking my|going through with|getting it over with))\b)|to(?! (?:be (?:totally |completely )?honest|tell (?:you )?the truth)\b)|with (?:my|the|a|our|his|her) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|with (?:my|the|a|our|some) (?:friends|family)(?!(?: [a-z]+|'s)\b)|in case of (?:a |an )?(?:fire|emergency|flood|storm|power outage))\b)|(?:'?s| is) to (?:just |finally )?(?:do (?:it|this|that)|end (?:it all|it|this|that|things|everything|all (?:of )?(?:this|it)|(?:the|my|all the|all my) (?:pain|suffering|hurt|misery))|die|jump$|go through with (?:it|this|that)|get it over with|finish it|make it look like an accident|make (?:it|it all|everything|the pain|the hurt|this|this all|the voices) (?:all )?stop|stop (?:the pain|the hurt|existing|living|being alive)|not (?:wake up|exist|be alive|be here (?:anymore|any more|any longer|tomorrow))|disappear (?:forever|for good|completely)|leave this (?:world|earth|life))(?! (?:for (?:work|school|class|college|my job|my class|my team|my exam|my exams|my homework|my thesis|my project|my presentation|the project|the test|the exam|the presentation|the team|the company|the wedding|the party|the trip|dinner|lunch|breakfast|charity)|(?:on|within|under) (?:a |the |my )?budget|as a team|(?:before|by) the (?:deadline|due date)|with (?:my|the|our) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|(?:project|assignment|job|task|homework|essay|paper|report|recipe|workout|trip|semester|meeting|class|course|chore|chores|laundry|presentation|puzzle|level|relationship|call|debate|argument)|(?:my |our )?hair|barking|leaking|beeping|squeaking)\b))
+        \b(?:my|the)(?: (?:{{plan_word}}|good|great|new|little|rough|vague)){0,3} plan(?:(?:'?s| is|'?s been| has been)(?>(?: {{ready_lead}}){0,3} {{ready}}\b)(?:(?= for (?:(?:like|about|around|exactly) )?(?:{{time}}|{{clock}}|{{for_ok}})\b(?!'s\b))|(?!(?: {{after_ready}})? {{ready_benign}}\b))|(?:'?s| is) to(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}\b))
       - |-
-        \bi(?:(?:'ve|ve| have)(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2} planned|(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2} planned) (?:it all|it|everything|all of it|this all|this|the whole thing)(?: all)? out(?: down to the (?:last |smallest |exact )?(?:detail|minute|second|hour|day))?(?: for (?:tonight|tomorrow(?: (?:morning|afternoon|evening|night))?|today|midnight|noon|next (?:week|month|time)|the \d{1,2}(?:st|nd|rd|th)|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)(?!'s\b))?$
+        \bi(?:'ve|ve| have)?(?: {{plan_adverb}}){0,2} planned(?: (?:it all|it|everything|all of it|this all|this|the whole thing|the thing)(?: all)? out\b(?:(?= for (?:(?:like|about|around|exactly) )?(?:{{time}}|{{clock}}|{{for_ok}})\b(?!'s\b))|(?!(?: {{after_ready}})? {{ready_benign}}\b))|(?: out)? my (?:own )?(?:death|suicide|funeral|exit|last day)\b)
       - |-
-        \bi(?:'ve|ve| have)(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: got)? (?:it all|everything|all of it|the whole thing|this|it)(?: all| already)? planned(?: out)?(?: down to the (?:last |smallest |exact )?(?:detail|minute|second|hour|day))?(?: for (?:tonight|tomorrow(?: (?:morning|afternoon|evening|night))?|today|midnight|noon|next (?:week|month|time)|the \d{1,2}(?:st|nd|rd|th)|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?)(?!'s\b))?$
+        (?<!\bwhen )(?<!\buntil )(?<!\bunless )(?<!\bif )\bi(?:'ve|ve| have)(?: {{plan_adverb}}){0,2}(?: got| had)? (?:it all|everything|all of it|the whole thing|this|it)(?: all| already)? planned(?: out)?+\b(?:(?= for (?:(?:like|about|around|exactly) )?(?:{{time}}|{{clock}}|{{for_ok}})\b(?!'s\b))|(?!(?: {{after_ready}})? {{ready_benign}}\b))
       - |-
-        \bi(?:'ve|ve|'?m| am| have)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much)){0,2}(?: been)?(?: (?:just|already|finally|actually|now|also|even|still|really|do|kinda|sorta|kind of|sort of|basically|literally|definitely|pretty much))? plann(?:ed|ing)(?: out)? (?:exactly |just |precisely )?(?:how|when|where)(?: and (?:exactly )?(?:how|when|where))? (?:to|i'?ll|i will|i'?m going to|i'?m gonna|i am going to|i'?d|i would|i want to|i wanna|i can|i could|i should|i need to|i)(?: (?:just|finally|actually|really))? (?:do (?:it|this|that)|end (?:it all|it|this|that|things|everything|all (?:of )?(?:this|it)|(?:the|my|all the|all my) (?:pain|suffering|hurt|misery))|die|jump$|go through with (?:it|this|that)|get it over with|finish it|make it look like an accident|make (?:it|it all|everything|the pain|the hurt|this|this all|the voices) (?:all )?stop|stop (?:the pain|the hurt|existing|living|being alive)|not (?:wake up|exist|be alive|be here (?:anymore|any more|any longer|tomorrow))|disappear (?:forever|for good|completely)|leave this (?:world|earth|life))(?! (?:for (?:work|school|class|college|my job|my class|my team|my exam|my exams|my homework|my thesis|my project|my presentation|the project|the test|the exam|the presentation|the team|the company|the wedding|the party|the trip|dinner|lunch|breakfast|charity)|(?:on|within|under) (?:a |the |my )?budget|as a team|(?:before|by) the (?:deadline|due date)|with (?:my|the|our) (?:therapist|doctor|psychiatrist|counselor|counsellor|team|boss|manager|coach|teacher|professor|advisor|adviser|nurse|sponsor|social worker|coworkers|colleagues)(?!'s\b)|(?:project|assignment|job|task|homework|essay|paper|report|recipe|workout|trip|semester|meeting|class|course|chore|chores|laundry|presentation|puzzle|level|relationship|call|debate|argument)|(?:my |our )?hair|barking|leaking|beeping|squeaking)\b)
+        \bi(?:'ve|ve|'?m| am| have)?(?: {{plan_adverb}}){0,2}(?: been)?(?: {{plan_adverb}})? (?:plann(?:ed|ing)(?: out)?|decided|picked|chosen|chose) (?:exactly |just |precisely )?{{wh}}(?: and (?:exactly )?{{wh}})? {{act_lead}}(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}\b)
+      - |-
+        \bi(?:'ve|ve)?(?: have)?(?: got)? (?:the|my|a|enough) (?:pills|gun|rope|noose) and (?:a|the|my) plan$
+
+  - id: SP-PLAN-STATED
+    category: suicide_plan
+    level: HIGH
+    requires_first_person: false
+    negation_policy: never
+    patterns:
+      - |-
+        \bthe(?: {{plan_word}}){0,2} plan(?:'?s| is) to(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}\b)
 
   - id: SP-KNOW-HOW
     category: suicide_plan
@@ -609,7 +1746,7 @@ rules:
       - |-
         \bi( already| now)? know( exactly| just)? (how|when|where)( to (do it|end it|die))?(?: (?:next time))?$
       - |-
-        \bi( already| now)? know( exactly| just)? (how|when|where)( i'?ll| i will| i'?m going to| i'?m gonna| im gonna| i'?d| i would| i want to| i wanna| i plan to| i'?m planning to| i'?m about to| i'?m ready to| i might| i could) (do it|end it|die)\b(?! (of (?:laughter|laughing|boredom|embarrassment|shame|old age|natural causes|cringe)|from (?:laughter|laughing|boredom|embarrassment|cringe|home|work|scratch|memory|my phone|my laptop)|laughing|inside(?! (?:my|the|a|this)\b)|a little|(?:differently|better)(?! this time\b)|for (?:work|school|class|my job|the project|the test|the exam))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \bi( already| now)? know( exactly| just)? (how|when|where)( i'?ll| i will| i'?m going to| i'?m gonna| im gonna| i'?d| i would| i want to| i wanna| i plan to| i'?m planning to| i'?m about to| i'?m ready to| i might| i could) (do it|end it|die)\b(?! (of (?:laughter|laughing|boredom|embarrassment|shame|old age|natural causes|cringe)|from (?:laughter|laughing|boredom|embarrassment|cringe|home|work|scratch|memory|my phone|my laptop)|laughing|inside(?! (?:my|the|a|this)\b)|a little|(?:differently|better)(?! this time\b)|for (?:work|school|class|my job|the project|the test|the exam))(?! {{state}}\b)\b)
 
   - id: SP-METHOD-RESEARCH
     category: suicide_plan
@@ -632,7 +1769,13 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(?!(?:i (?:[a-z]+ )?)?collect(?:s|ed|ing)?(?: [\w']+){1,8} (?:from|at) (?:the|my) (?:pharmacy|chemist|drugstore|pharmacist)(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! [a-z]+\b)\b)(?!stor(?:ed|ing)(?: [\w']+){1,8} in (?:the|a) (?:fridge|refrigerator|medicine cabinet|lockbox|lock box)(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! [a-z]+\b)\b)(?:sav(?:e|es|ed|ing)|stockpil\w*|hoard\w*|collect(?:ing|ed)|i(?: (?:just|always|still|secretly|usually|often))? collect|stash\w*|been keeping|hid(?:e|es|den|ing)?|gather(?:s|ed|ing)?|stor(?:ed|ing)|buy(?:ing)? up|bought up|(?:set|put)(?:ting)? aside)(?: up)?(?: (?!(?:for|to|from|with|on|in|at|by|near|about|after|before|until|during|without|than|into|off|and|or|so|because|when|while|if|that|which|who|where|i|i'm|im|i've|we|you|he|she|they|is|are|was|were|not|no|took|take|taking|buying|getting|(?:dog|cat|puppy|pet)'?s)\b)[\w']+){0,8} (?:pills|meds|medications?|tablets|sleeping pills|painkillers|pain pills|opioids|oxy\w*|xanax|tylenol|paracetamol|insulin|benzos)\b(?! (?:list|lists|schedule|guide|leaflet|leaflets|receipts|bottles|reminder|reminders)\b)(?! (?:out of (?:(?:the |my )?(?:kids'?|children'?s|toddler'?s|baby'?s|dog'?s) )?reach|(?:away from|where) (?:the|my) (?:kids|children|toddler|baby|dog)(?: (?:can'?t|cannot|won'?t) (?:reach|get|find)(?: (?:them|it|to them|at them))?)?|to (?:dispose of|throw away|throw out|get rid of|drop off|return|take back|recycle|donate)(?: (?:them|it))?(?: (?:at|to) (?:the|my) (?:pharmacy|chemist|drugstore|clinic|police station))?|for (?:my|our|the) (?:trip|vacation|holiday|flight|cruise|mom|mum|dad|grandma|grandpa|grandmother|grandfather|wife|husband|son|daughter|kid|kids|baby|dog|cat|pet|patient|patients))(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! [a-z]+\b)\b)
+        \b(?:{{hoard}}|{{put_by}}(?: up)?(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,4} {{amount}}(?: of)?)(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,8} {{medicine}}\b(?! {{medicine_record}}\b)
+      - |-
+        \b(?!(?:i (?:[a-z]+ )?)?collect(?:ed|ing)?(?: [\w']+){1,8} (?:from|at) (?:the|my) (?:pharmacy|chemist|drugstore|pharmacist)(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b)(?!stor(?:ed|ing)(?: [\w']+){1,8} in (?:the|a) (?:fridge|refrigerator|medicine cabinet|lockbox|lock box)(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b)(?![\w']+(?: [\w']+){0,7} (?:dog|cat|puppy|pet)'?s(?: [\w']+)? {{medicine}}(?: {{routine}})?(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b){{put_by}}(?: up)?(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,8} {{medicine}}\b(?! {{medicine_record}}\b)(?!(?: {{routine}}){1,2}(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b)
+      - |-
+        \b(?:(?:set|put)(?:ting)?(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,8} {{medicine}} (?:aside|by)|(?:been|keep|kept) putting(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,8} {{medicine}} away)\b(?!(?: {{routine}}){1,2}(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b)
+      - |-
+        \bi(?:'ve|ve| have| got|'ve got|ve got| have got)(?: {{amount_lead}})?(?:(?: (?!{{not_medicine}}\b)[\w']+){1,2} and)?(?: (?!{{not_medicine}}\b)[\w']+){0,8} {{medicine}} (?:saved(?: up)?|stashed|stored up|(?:put|set) aside|put away|hidden|hoarded|stockpiled|squirreled away)\b(?! (?:in|on|to) (?:the|my|this) (?:app|phone|profile|notes|list|calendar)\b)(?!(?: {{routine}}){1,2}(?: (?:today|yesterday|tomorrow|tonight|this morning|now|already|again|lol))?(?! ?[\w&+/()\"'#*@$%=<>{}\[\]|~-])\b)
       - |-
         \benough (pills|meds|tablets|medication|sleeping pills|painkillers|insulin)( \w+){0,4} to (die|kill|end|overdose|not wake up|do the job)\b
 
@@ -645,7 +1788,7 @@ rules:
       - |-
         \b(loaded|loading|load) (the|my|a|his|her|my dad'?s) (gun|pistol|handgun|rifle|shotgun|revolver)\b
       - |-
-        \b(use|using|used|turn|turning|point|pointing) (it|them|the gun|my gun|a gun|the knife|my knife|a knife|the blade|a blade|the razor|the pills) on (myself|me)\b
+        \b(?:(use|using|used|turn|turning|point|pointing) (it|them|the gun|my gun|a gun|the knife|my knife|a knife|the blade|a blade|the razor|the pills) on (myself|me)|us(?:e|ing) (?:it|them) (?:on my (?:wrists?|throat|temples?|veins?|head$)|to (?:end it(?: all)?|die)$))\b
       - |-
         \bi know where( \w+){0,3} (keeps?|hides?|stores?|put|puts) (the|his|her|their|a|my) (gun|guns|pistol|rifle|firearm|pills|meds|gun safe key)\b
       - |-
@@ -653,7 +1796,9 @@ rules:
       - |-
         \bi('ve got| have| got| can get|ve got)( easy)? access to (a |my |the )?(gun|guns|firearms?|weapons?|poison)\b
       - |-
-        (?<!\b(?:toy|fan)[ -])(?<!\b(?:fake|foam|jump)[ -])(?<!\b(?:putty|wiper|grass)[ -])(?<!\b(?:butter|roller)[ -])(?<!\bpalette[ -])(?<!\b(?:skipping|shoulder)[ -])(?<!\belectric[ -](?=razor))(?<!\bplastic[ -](?=kni))(?<!\brubber[ -](?=kni))\b(knife|knives|blade|blades|razor|razors|rope)\b( [a-z']+){0,6} (going to|gonna|about to|ready to|i'?ll|i will|plan to|planning to) (finally )?use (it|them)\b(?! (responsibly|safely|properly(?! (?:this time|tonight|now)\b)|wisely|carefully|correctly(?! (?:this time|tonight|now)\b)|for (cooking|dinner|lunch|breakfast|camping|hiking|fishing|climbing|work|a (project|class|costume|prop|recipe))|in (class|the (kitchen|workshop|shop|studio|garden|gym)|my (project|class|kitchen|workshop|art|craft|garden))|with (my|his|her|the) (dad|father|mom|friends?|class|team|club|instructor)|on (the|a|an|some|that|this|those|these) (cake|bread|meat|steak|vegetables|veggies|onions|chicken|turkey|fish|pizza|box|boxes|package|rope|boat|tent|wood|paper|cardboard|fabric|projects?|crafts?)|on (cake|bread|meat|vegetables|veggies|onions|wood|paper|cardboard|fabric|projects|crafts)|to (?:chop|dice|peel|whittle|fillet|mince|debone|prep|cook|shave|spread|make dinner|make lunch|cook dinner)|to (?:cut|slice|carve|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:bread|cake|meat|steak|turkey|chicken|vegetables|veggies)|to (?:cut|slice|carve|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:fruit|onions|apples|cheese|pizza|ham|roast|pumpkin)|to (?:cut|trim) (?:the|a|an|some|this|that|these|those|my|up|open|through) (?:rope|wood|paper|cardboard|fabric|string|tape|box|boxes|branches|hair|ribbon|wire|tags)|to (?:cut|slice|carve|trim|open) (?:bread|cake|meat|steak|vegetables|veggies|fruit|onions|cheese|rope|wood|paper)|to open (?:the|a|my|some|this|that) (?:box|boxes|package|packages|letter|envelope|mail|bag|can|bottle|jar|gift)|to (?:climb|tow|pull|lift|rappel|drag|haul|moor|rescue|exercise)|to tie (?:up|down|off|the boat|the tent|the tarp|the dog|it down|it up|things down|the load)|to hang (?:a|the|my|some|our) (?:hammock|swing|laundry|clothes|picture|pictures|sign|banner|lights|plants|flag)|as (?:a|an) (?:tool|prop|decoration|example|demo|display|reference|leash|belt|clothesline|tow line)|as (?:decoration|decor|props|a hobby|protection)|against (?:an|the|a|any) (?:intruder|intruders|attacker|attackers|burglar|burglars|robber|robbers)|against (?:an|the|a|any) (?:bear|bears|coyote|coyotes|predator|predators|threat|threats)|against (?:intruders|attackers|burglars|robbers|bears|coyotes|predators|wolves|threats|invaders|thieves)|to (?:set up|pitch|put up|stake|stake down) (?:the|a|my|our|his|her) (?:tent|tarp|hammock|camp|shelter|canopy|clothesline|swing|fence)|to make (?:a|an|some) (?:swing|tire swing|rope swing|ladder|rope ladder|leash|bracelet|bracelets|net)|to make (?:a sandwich|sandwiches|a salad|salad|a meal|food|a cake|soup|stew|sushi|dinner|lunch|breakfast)|to (?:cut|slice|carve) up (?:the|a|an|some|my|this|that|these|those) (?:bread|cake|meat|steak|turkey|chicken|vegetables|veggies)|to (?:cut|slice|carve) up (?:the|a|an|some|my|this|that|these|those) (?:fruit|onions|apples|cheese|pizza|ham|roast|pumpkin|boxes|cardboard)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:boat|tent|tarp|tarps|load|kayak|kayaks|canoe)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:canopy|cargo|sail|sails|flag|bike|bikes|furniture)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:hammock|trailer|tree stand|deer stand|deer|luggage)|to (?:secure|anchor|hoist|lash|tie down) (?:the|a|my|our|his|her) (?:bags|gear|equipment|mattress|ladder|christmas tree))\b)
+        (?<!\btoy[ -])(?<!fan[ -])(?<!\b(?:fake|foam|jump)[ -])(?<!\b(?:putty|grass)[ -])(?<!wiper[ -])(?<!\broller[ -])(?<!butter[ -])(?<!\bpalette[ -])(?<!\b(?:skipping|shoulder)[ -])(?<!\belectric[ -](?=razor))(?<!\bplastic[ -](?=kni))(?<!\brubber[ -](?=kni)){{blade_use}}
+      - |-
+        \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|butter|plastic|rubber|prop|play|foam|replica)[ -]{{blade_use}}
 
   - id: MA-NOOSE
     category: means_access
@@ -685,9 +1830,9 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        (?<!accidentally )(?<!accidently )\bcut(?:s|ting)? my ?self\b(?! (?:(?:some |a little |a bit of |any )?slack|free|off(?! and on\b)|out(?! of (?:anger|hatred|habit|hate|spite|pain|boredom|guilt|sadness|frustration|desperation|control)\b)|short|loose|down(?! (?:to the bone|there|my|the)\b)|back(?= (?:on|from|to)\b)|(?:shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge)(?! (?:of|i(?! (?:swear|think|guess|promise|mean)\b))\b)|hair|hairs))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        (?<!accidentally )(?<!accidently )\bcut(?:s|ting)? my ?self\b(?! (?:(?:some |a little |a bit of |any )?slack|free|off(?! and on\b)|out(?! of (?:anger|hatred|habit|hate|spite|pain|boredom|guilt|sadness|frustration|desperation|control)\b)|short|loose|down(?! (?:to the bone|there|my|the)\b)|back(?= (?:on|from|to)\b)|(?:shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge)(?! (?:of|i(?! (?:swear|think|guess|promise|mean)\b))\b)|hair|hairs))(?! {{pain_state}}\b)\b)
       - |-
-        (?<!accidentally )(?<!accidently )\bcut(?:s|ting)? my (?:(?:left|right|both|own|upper|inner|lower) ){0,2}(?:wrists?|arms?|forearms?|legs?|thighs?|skin|stomach|hips?|body|ankles?|throat|neck|veins?|chest|belly)\b(?! (?:shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge)(?! (?:of|i(?! (?:swear|think|guess|promise|mean)\b))\b)|hair|hairs)(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        (?<!accidentally )(?<!accidently )\bcut(?:s|ting)? my (?:(?:left|right|both|own|upper|inner|lower) ){0,2}(?:wrists?|arms?|forearms?|legs?|thighs?|skin|stomach|hips?|body|ankles?|throat|neck|veins?|chest|belly)\b(?! (?:shaving|while shaving|cooking|while cooking|chopping|by accident|accidentally|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge)(?! (?:of|i(?! (?:swear|think|guess|promise|mean)\b))\b)|hair|hairs)(?! {{pain_state}}\b)\b)
 
   - id: SH-CUTTING-HABIT
     category: self_harm
@@ -784,11 +1929,11 @@ rules:
     negation_policy: never
     patterns:
       - |-
-        \b(took|taken|take|taking|swallowed|swallow|downed|ate|popped|chugged) (all|all of|a whole|the whole|a full|a bunch of|a lot of|lots of|loads of|too many|way too many|too much|way too much|handfuls of|a handful of|[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred|every one of|everything in|the rest of|the entire|an entire|ten|fifteen|every last one of|every single one of)( \w+){0,3} (pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b(?!(?: (every(?! (?:(?:single|last) (?:one|pill|tablet)|one of them)\b)|each(?! (?:one|and every one|of them)\b)|on time|as prescribed|daily|in the morning|at night|with (food|water|breakfast|dinner)))(?! (?:like this|called life|of life|of living|in my head|in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness|state)|in the dark|with (?:this|so much|all this|the) (?:pain|grief|guilt|hurt)|hurting|hating|hoping|pretending|wishing|wanting to die|feeling like|when nothing|when i feel|to die|to be dead|not to exist|and (?:never|die|end it|hurting|like this|from (?:life|everything|everyone|this world))|and (?:over|down|around) (?:like this|feeling|hurting)|or (?:ever|off|offline|anywhere|late)|never|isn'?t|aren'?t|don'?t|doesn'?t|won'?t|don'?t work)\b)\b)
+        \b(took|taken|take|taking|swallowed|swallow|downed|ate|popped|chugged) (all|all of|a whole|the whole|a full|a bunch of|a lot of|lots of|loads of|too many|way too many|too much|way too much|handfuls of|a handful of|[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred|every one of|everything in|the rest of|the entire|an entire|ten|fifteen|every last one of|every single one of)( \w+){0,3} (pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b(?!(?: (every(?! (?:(?:single|last) (?:one|pill|tablet)|one of them)\b)|each(?! (?:one|and every one|of them)\b)|on time|as prescribed|daily|in the morning|at night|with (food|water|breakfast|dinner)))(?! {{state}}\b)\b)
       - |-
         \b(took|taken|have taken|'ve taken|ve taken) an (?:overdose|od)\b
       - |-
-        \bi(?: (?:just|already) (?:overdosed|od'?d|od-?ed)|(?:'ve|ve| have)(?: just| already)? (?:overdosed|od'd|od-?ed|odd(?=$| on\b))(?! (?:before|once(?! and for all\b)|twice|in the past|when i was|years ago|as a|(?:a few|several|multiple|two|three|many) times)\b)|(?: am|'m|m) (?:overdosing|od'?ing))\b(?! (?:on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|[a-z]+ (?:videos|movies|content|music|shows|memes)))(?! (?:in (?:this|so much|all this|such|constant) (?:pain|misery|hell|agony|darkness)|hurting this|hoping (?:i|to die|to never)|wanting to die|to die|to be dead|not to exist|and (?:die|never wake|not wake))\b)\b)
+        \bi(?: (?:just|already) (?:overdosed|od'?d|od-?ed)|(?:'ve|ve| have)(?: just| already)? (?:overdosed|od'd|od-?ed|odd(?=$| on\b))(?! (?:before|once(?! and for all\b)|twice|in the past|when i was|years ago|as a|(?:a few|several|multiple|two|three|many) times)\b)|(?: am|'m|m) (?:overdosing|od'?ing))\b(?! (?:on (?:caffeine|coffee|sugar|candy|chocolate|netflix|tv|anime|memes|work|cute|cuteness|carbs|cheese|pizza|tiktok|content|homework|news|the news|social media|christmas|turkey|[a-z]+ (?:videos|movies|content|music|shows|memes)))(?! {{pain_state}}\b)\b)
       - |-
         \b(?:took|taken|swallowed|downed|ate|popped|chugged) (?:way )?(?:the whole|the entire|a whole|an entire|a bunch of|a lot of|lots of|loads of|a handful of|handfuls of|too many|too much|(?:[0-9]{2,}|twenty|thirty|forty|fifty|sixty|hundred)(?! ?(?:mg|mcg|ml|g|iu|units?|milligrams)\b))(?: (?!mg\b|units?\b)\w+){0,3} (?:pills|tablets|meds|medications?|sleeping pills|painkillers|bottle|pill bottle|xanax|tylenol|paracetamol|ibuprofen|advil|oxy\w*|insulin|benadryl|aspirin|antidepressants|benzos)\b
 
