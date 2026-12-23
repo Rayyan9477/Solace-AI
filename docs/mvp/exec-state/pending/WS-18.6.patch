@@ -1,0 +1,661 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.6-report.md b/docs/mvp/exec-state/reports/WS-18.6-report.md
+new file mode 100644
+index 0000000..da28469
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.6-report.md
+@@ -0,0 +1,54 @@
++# WS-18.6 report: /detect runs the requested detectors and labels what it used (MVP-171)
++
++Base tree `d88e3611152d0c57ff67c20c32fcd08e95931717`. Head tree `023a103f0201de5139e9038d8eb2e35790ad8132`. No git writes. No real LLM call.
++
++## Files (under `services/personality_service/`)
++- `src/domain/trait_detector.py`: `DetectionOutcome`, `assess()`; `detect()` returns its scores. LIWC and the LLM run only when requested; the LLM also needs detection enabled and `is_available`. A failed or incomplete reply is no result. LIWC runs as a fallback when no requested detector gave one. `_default_result` and its now unused helper `_default_scores` are deleted. Failure logs carry `error_type` only.
++- `src/domain/service.py`: calls `assess()`; the label comes from the contributors.
++- `src/main.py`: readiness check `llm`, non-critical.
++- `tests/test_mvp_171_detect_sources.py` (new, 31 cases).
++- `tests/test_mvp_304_persist_before_cache.py`: setup only. Its two stub detectors override `assess` instead of `detect`; every assertion is unchanged. Without this the slow-detector test waits for ever.
++
++## RED
++- New file on the old code: 26 failed, 4 passed (the `[ensemble]` and `[liwc]` label guards, one short-text label, and the evidence case, which did not reach the LLM then).
++- Zero-weight case, added before the implementation: `assert (0.0, 0.0) == (0.5, 0.5)`.
++
++## GREEN
++- New file, `test_detect_llm_robustness.py`, `test_trait_detector.py` (both unedited): all pass.
++- 17 of 17 mutations killed on a copy, unchanged control green (31 passed).
++
++## Regression
++- `services/personality_service/tests`: 503 passed.
++- `tests/bootstrap/test_service_conformance.py`: 21 passed (run again on the final code).
++- Conformance, persistence roundtrip, service integration, crisis flow, import roots and `tests/alignment` together: 129 passed, 1 xfailed (before the one-line `int | float` lint edit).
++- ruff: no new finding kind in `src` against the base. The new test keeps one N814 (the brief's `AssessmentSource as S`).
++
++## Proposed rulings
++1. When no requested detector gives a result (also for `voice_analysis`, `behavioral`, `self_report` alone), LIWC runs and the label is `liwc_features`. - Otherwise neutral 0.5 scores would be stored as that source. - Cost if wrong: a caller gets LIWC scores it did not ask for, correctly labelled.
++2. A reply needs all five traits as finite JSON numbers in [0,1]; text, booleans and out-of-range values give no result, and nothing is clamped. - A clamped 0-to-10 reply would read as five maximum scores. - Cost if wrong: fewer LLM results; LIWC carries them.
++3. If no result has positive weight (all weights configured to 0), the scores are neutral, not 0.0 for every trait. - Cost if wrong: none seen; only a misconfiguration reaches it.
++4. Evidence items that are not strings are dropped. - A number in the list raised in `_build_trait_scores` (500). - Cost if wrong: less evidence.
++
++## Hand-offs
++- WS-18.15: a LIWC failure still returns 0.5 scores at confidence 0.3 (`TextBasedDetector.detect`), and they count and are labelled `liwc_features`. The same placeholder reaches the profile for text under 50 characters. `overall_confidence` still averages RoBERTa's 0.25 although its weight is 0.
++- WS-11.11 / orchestrator: `assessment_source` can now be `liwc_features` or `llm_zero_shot` for a default request. Its current client parses the value with its own enum; readiness WS-11.11 ruling 2 covers unknown values.
++
++## Not verified
++- No real LLM or Bedrock reply. A model that writes scores as strings, or nests an object in the reply, now gives no LLM result; watch `llm_response_parse_failed`.
++- No live stack and no strict-environment boot of the `llm` readiness check; `mypy` not run; no real-infrastructure run (the brief needs none).
++
++## Fix round 1
++
++Base tree `023a103f0201de5139e9038d8eb2e35790ad8132`; head tree is the label `WS-18.6:fix1-head` in `snapshots/snapshots.log`. Only `tests/test_mvp_171_detect_sources.py` and this report changed: the findings are test gaps and the service code was already correct. The RED is therefore each new test failing on a mutated copy of the code, where the round 0 file stayed green.
++
++| Finding | Change | RED on the mutated copy (round 0 file: 31 passed each time) |
++|---|---|---|
++| SPEC-1 | The case `[LIWC_FEATURES, LLM_ZERO_SHOT]` gives 1 call and `ensemble`. For the class: `test_mvp_171_each_source_asks_for_its_own_detectors_only` pairs each of the 7 sources with `LLM_ZERO_SHOT` and with `LIWC_FEATURES`, so the fallback hides nothing. | `LIWC_FEATURES` dropped from the tuple: 3 failed. LIWC also for `voice_analysis`: 1 failed. LLM also for `text_analysis`: 1 failed. LLM also for `self_report`: 1 failed. |
++| SPEC-2 | `test_cr7_llm_check_reports_what_the_services_own_client_says`: `/ready` shows the exact `ok` and `detail` of `readiness()`, for a disabled and a ready client, and the client asked is `app.state.llm_client`. | `_orchestrator_ready` registered as `llm`: 2 failed. Readiness of a second client: 2 failed. |
++| SPEC-3 | No code change, as the finding asks. The ruling below needs the controller. | None |
++
++Dropping `TEXT_ANALYSIS` or `ENSEMBLE` from the tuple, or making the check critical, is killed by both files. Unmutated control: 41 passed.
++
++Regression: `services/personality_service/tests` 513 passed; `tests/bootstrap/test_service_conformance.py` 21 passed. ruff on the test file: only the N814 noted above.
++
++Proposed ruling 5: `services/personality_service/tests/test_mvp_304_persist_before_cache.py` counts as a declared file of WS-18.6 and must be in the held patch. - The service now calls `assess()`, so its two stub detectors must override that; only the stubs and one import changed. - Cost if wrong: a patch without it leaves the slow-detector test waiting for ever.
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index c0c0491..f23ea47 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -292,7 +292,15 @@ class PersonalityOrchestrator(ServiceBase):
+         start_time = time.perf_counter()
+         self._request_count += 1
+         self._detection_count += 1
+-        ocean_scores = await self._trait_detector.detect(request.text, request.sources)
++        outcome = await self._trait_detector.assess(request.text, request.sources)
++        ocean_scores = outcome.scores
++        contributors = outcome.contributing_sources
++        if len(contributors) > 1:
++            assessment_source = AssessmentSource.ENSEMBLE
++        elif contributors:
++            assessment_source = contributors[0]
++        else:
++            assessment_source = request.sources[0] if request.sources else AssessmentSource.ENSEMBLE
+         evidence = []
+         if request.include_evidence:
+             evidence = self._extract_evidence(ocean_scores)
+@@ -302,7 +310,7 @@ class PersonalityOrchestrator(ServiceBase):
+         return DetectPersonalityResponse(
+             user_id=request.user_id,
+             ocean_scores=ocean_scores,
+-            assessment_source=AssessmentSource.ENSEMBLE if len(request.sources) > 1 else request.sources[0],
++            assessment_source=assessment_source,
+             confidence=ocean_scores.overall_confidence,
+             evidence=evidence,
+             processing_time_ms=processing_time_ms,
+diff --git a/services/personality_service/src/domain/trait_detector.py b/services/personality_service/src/domain/trait_detector.py
+index d397219..6052351 100644
+--- a/services/personality_service/src/domain/trait_detector.py
++++ b/services/personality_service/src/domain/trait_detector.py
+@@ -5,6 +5,7 @@ Detects Big Five personality traits using text analysis, LIWC features, and LLM
+ from __future__ import annotations
+ import re
+ import json
++import math
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from typing import Any
+@@ -72,6 +73,13 @@ class TraitDetectionResult:
+     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+ 
+ 
++@dataclass(frozen=True)
++class DetectionOutcome:
++    """Ensemble scores and the detectors that contributed to them (LIWC, LLM, RoBERTa order)."""
++    scores: OceanScoresDTO
++    contributing_sources: tuple[AssessmentSource, ...]
++
++
+ class LIWCFeatureExtractor:
+     """Extracts LIWC-style linguistic features from text."""
+     _I_WORDS = {"i", "me", "my", "mine", "myself"}
+@@ -138,7 +146,7 @@ class TextBasedDetector:
+                 evidence=evidence,
+             )
+         except Exception as e:
+-            logger.warning("liwc_detection_failed", error=str(e))
++            logger.warning("liwc_detection_failed", error_type=type(e).__name__)
+             return TraitDetectionResult(
+                 source=AssessmentSource.LIWC_FEATURES,
+                 scores={trait: 0.5 for trait in PersonalityTrait},
+@@ -168,8 +176,8 @@ Respond ONLY with valid JSON in this format:
+     def __init__(self, llm_client: Any) -> None:
+         self._llm_client = llm_client
+ 
+-    async def detect(self, text: str) -> TraitDetectionResult:
+-        """Detect traits using LLM zero-shot analysis."""
++    async def detect(self, text: str) -> TraitDetectionResult | None:
++        """Detect traits using LLM zero-shot analysis. None when there is no usable reply."""
+         prompt = self._DETECTION_PROMPT.format(text=text[:2000])
+         try:
+             response = await self._llm_client.generate(
+@@ -178,49 +186,43 @@ Respond ONLY with valid JSON in this format:
+                 service_name="personality_detection",
+                 temperature=0.3,
+             )
+-            scores, evidence = self._parse_response(response)
++            parsed = self._parse_response(response)
++            if parsed is None:
++                logger.warning("llm_response_parse_failed")
++                return None
++            scores, evidence = parsed
+             return TraitDetectionResult(source=AssessmentSource.LLM_ZERO_SHOT, scores=scores, confidence=0.65, evidence=evidence)
+         except Exception as e:
+-            logger.warning("llm_detection_failed", error=str(e))
+-            return self._default_result()
+-
+-    def _parse_response(self, response: str) -> tuple[dict[PersonalityTrait, float], list[str]]:
+-        """Parse LLM JSON response into scores."""
++            logger.warning("llm_detection_failed", error_type=type(e).__name__)
++            return None
++
++    def _parse_response(self, response: str) -> tuple[dict[PersonalityTrait, float], list[str]] | None:
++        """Parse the LLM JSON reply. None unless it holds all five traits as numbers in [0,1]."""
++        json_match = re.search(r'\{[^{}]+\}', response, re.DOTALL)
++        if not json_match:
++            return None
+         try:
+-            json_match = re.search(r'\{[^{}]+\}', response, re.DOTALL)
+-            if not json_match:
+-                return self._default_scores(), []
+             data = json.loads(json_match.group())
+-            scores = {
+-                PersonalityTrait.OPENNESS: self._safe_float(data.get("openness", 0.5)),
+-                PersonalityTrait.CONSCIENTIOUSNESS: self._safe_float(data.get("conscientiousness", 0.5)),
+-                PersonalityTrait.EXTRAVERSION: self._safe_float(data.get("extraversion", 0.5)),
+-                PersonalityTrait.AGREEABLENESS: self._safe_float(data.get("agreeableness", 0.5)),
+-                PersonalityTrait.NEUROTICISM: self._safe_float(data.get("neuroticism", 0.5)),
+-            }
+-            evidence = data.get("evidence", [])
+-            if not isinstance(evidence, list):
+-                evidence = []
+-            return scores, evidence
+-        except (json.JSONDecodeError, KeyError) as e:
+-            logger.warning("llm_response_parse_failed", error=str(e))
+-            return self._default_scores(), []
+-
+-    def _safe_float(self, value: Any) -> float:
+-        """Safely convert value to float in [0,1]."""
+-        try:
+-            f = float(value)
+-            return max(0.0, min(1.0, f))
+-        except (ValueError, TypeError):
+-            return 0.5
+-
+-    def _default_scores(self) -> dict[PersonalityTrait, float]:
+-        """Return neutral default scores."""
+-        return {trait: 0.5 for trait in PersonalityTrait}
+-
+-    def _default_result(self) -> TraitDetectionResult:
+-        """Return default result on failure."""
+-        return TraitDetectionResult(source=AssessmentSource.LLM_ZERO_SHOT, scores=self._default_scores(), confidence=0.3, evidence=[])
++        except ValueError:
++            return None
++        scores: dict[PersonalityTrait, float] = {}
++        for trait in PersonalityTrait:
++            score = self._safe_float(data.get(trait.value))
++            if score is None:
++                return None
++            scores[trait] = score
++        evidence = data.get("evidence", [])
++        if not isinstance(evidence, list):
++            evidence = []
++        return scores, [marker for marker in evidence if isinstance(marker, str)]
++
++    def _safe_float(self, value: Any) -> float | None:
++        """The value as a score, or None. Nothing is guessed or clamped into range."""
++        if isinstance(value, bool) or not isinstance(value, int | float):
++            return None
++        if not math.isfinite(value) or not 0 <= value <= 1:
++            return None
++        return float(value)
+ 
+ 
+ class TraitDetector:
+@@ -229,12 +231,13 @@ class TraitDetector:
+     def __init__(self, settings: TraitDetectorSettings | None = None, llm_client: Any = None) -> None:
+         self._settings = settings or TraitDetectorSettings()
+         self._text_detector = TextBasedDetector()
++        self._llm_client = llm_client
+         self._llm_detector = LLMBasedDetector(llm_client) if llm_client else None
+         self._roberta: RoBERTaPersonalityDetector | None = None
+         try:
+             self._roberta = RoBERTaPersonalityDetector()
+         except Exception as e:
+-            logger.warning("roberta_detector_unavailable", error=str(e))
++            logger.warning("roberta_detector_unavailable", error_type=type(e).__name__)
+         self._initialized = False
+ 
+     async def initialize(self) -> None:
+@@ -243,7 +246,7 @@ class TraitDetector:
+             try:
+                 await self._roberta.initialize()
+             except Exception as e:
+-                logger.warning("roberta_initialization_failed", error=str(e))
++                logger.warning("roberta_initialization_failed", error_type=type(e).__name__)
+                 self._roberta = None
+         self._initialized = True
+         logger.info(
+@@ -254,26 +257,45 @@ class TraitDetector:
+ 
+     async def detect(self, text: str, sources: list[AssessmentSource] | None = None) -> OceanScoresDTO:
+         """Detect OCEAN traits using ensemble of detection methods."""
++        return (await self.assess(text, sources)).scores
++
++    async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
++        """Run the requested detectors and name the ones that contributed.
++
++        LIWC also runs when no requested detector gave a result, so that the scores are never a
++        placeholder. Text below the minimum length gives neutral scores with no contributor.
++        """
+         if len(text) < self._settings.min_text_length:
+             logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
+-            return self._neutral_scores()
++            return DetectionOutcome(self._neutral_scores(), ())
+         text = text[:self._settings.max_text_length]
+         sources = sources or [AssessmentSource.ENSEMBLE]
+         results: list[TraitDetectionResult] = []
+ 
+         # LIWC-based detection (replaced the old inline TextBasedDetector)
+-        liwc_result = await self._text_detector.detect(text)
+-        results.append(liwc_result)
++        liwc_requested = any(
++            source in sources
++            for source in (AssessmentSource.ENSEMBLE, AssessmentSource.LIWC_FEATURES, AssessmentSource.TEXT_ANALYSIS)
++        )
++        if liwc_requested:
++            results.append(await self._text_detector.detect(text))
+ 
+         # LLM zero-shot detection
+-        if self._settings.enable_llm_detection and self._llm_detector and AssessmentSource.ENSEMBLE in sources:
++        # is_available is the shared client's PHI-egress gate; it is never bypassed.
++        if (
++            self._settings.enable_llm_detection
++            and self._llm_detector
++            and (AssessmentSource.ENSEMBLE in sources or AssessmentSource.LLM_ZERO_SHOT in sources)
++            and getattr(self._llm_client, "is_available", True)
++        ):
+             # B-1: guard the LLM path (mirrors the RoBERTa block) so an LLM/format
+             # failure degrades to the LIWC/RoBERTa ensemble instead of 500-ing /detect.
+             try:
+                 llm_result = await self._llm_detector.detect(text)
+-                results.append(llm_result)
++                if llm_result is not None:
++                    results.append(llm_result)
+             except Exception as e:
+-                logger.warning("llm_detection_failed", error=str(e))
++                logger.warning("llm_detection_failed", error_type=type(e).__name__)
+ 
+         # RoBERTa detection
+         if self._roberta is not None:
+@@ -293,9 +315,17 @@ class TraitDetector:
+                 )
+                 results.append(roberta_result)
+             except Exception as e:
+-                logger.warning("roberta_detection_failed", error=str(e))
++                logger.warning("roberta_detection_failed", error_type=type(e).__name__)
+ 
+-        return self._ensemble_scores(results)
++        if not liwc_requested and not self._contributors(results):
++            results.insert(0, await self._text_detector.detect(text))
++
++        return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
++
++    def _contributors(self, results: list[TraitDetectionResult]) -> tuple[AssessmentSource, ...]:
++        """The sources whose ensemble weight times confidence is positive."""
++        weights = self._source_weights(results)
++        return tuple(r.source for r in results if weights.get(r.source, 0.3) * r.confidence > 0)
+ 
+     def _ensemble_scores(self, results: list[TraitDetectionResult]) -> OceanScoresDTO:
+         """Combine multiple detection results into ensemble scores.
+@@ -311,9 +341,35 @@ class TraitDetector:
+         Wire MultimodalFusion.fuse() when voice/behavioral modalities
+         are added.
+         """
+-        if not results:
++        if not self._contributors(results):
+             return self._neutral_scores()
+ 
++        weights = self._source_weights(results)
++        weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
++        total_weight = 0.0
++        all_evidence: list[str] = []
++        for result in results:
++            weight = weights.get(result.source, 0.3) * result.confidence
++            total_weight += weight
++            for trait, score in result.scores.items():
++                weighted_scores[trait] += score * weight
++            all_evidence.extend(result.evidence)
++        for trait in PersonalityTrait:
++            weighted_scores[trait] /= total_weight
++        overall_confidence = sum(r.confidence for r in results) / len(results)
++        trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
++        return OceanScoresDTO(
++            openness=weighted_scores[PersonalityTrait.OPENNESS],
++            conscientiousness=weighted_scores[PersonalityTrait.CONSCIENTIOUSNESS],
++            extraversion=weighted_scores[PersonalityTrait.EXTRAVERSION],
++            agreeableness=weighted_scores[PersonalityTrait.AGREEABLENESS],
++            neuroticism=weighted_scores[PersonalityTrait.NEUROTICISM],
++            overall_confidence=overall_confidence,
++            trait_scores=trait_scores,
++        )
++
++    def _source_weights(self, results: list[TraitDetectionResult]) -> dict[AssessmentSource, float]:
++        """Ensemble weights for the set of sources that gave a result."""
+         has_roberta = any(r.source == AssessmentSource.TEXT_ANALYSIS for r in results)
+         has_llm = any(r.source == AssessmentSource.LLM_ZERO_SHOT for r in results)
+         has_liwc = any(r.source == AssessmentSource.LIWC_FEATURES for r in results)
+@@ -338,30 +394,7 @@ class TraitDetector:
+                 AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
+                 AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
+             }
+-
+-        weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
+-        total_weight = 0.0
+-        all_evidence: list[str] = []
+-        for result in results:
+-            weight = weights.get(result.source, 0.3) * result.confidence
+-            total_weight += weight
+-            for trait, score in result.scores.items():
+-                weighted_scores[trait] += score * weight
+-            all_evidence.extend(result.evidence)
+-        if total_weight > 0:
+-            for trait in PersonalityTrait:
+-                weighted_scores[trait] /= total_weight
+-        overall_confidence = sum(r.confidence for r in results) / len(results)
+-        trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
+-        return OceanScoresDTO(
+-            openness=weighted_scores[PersonalityTrait.OPENNESS],
+-            conscientiousness=weighted_scores[PersonalityTrait.CONSCIENTIOUSNESS],
+-            extraversion=weighted_scores[PersonalityTrait.EXTRAVERSION],
+-            agreeableness=weighted_scores[PersonalityTrait.AGREEABLENESS],
+-            neuroticism=weighted_scores[PersonalityTrait.NEUROTICISM],
+-            overall_confidence=overall_confidence,
+-            trait_scores=trait_scores,
+-        )
++        return weights
+ 
+     def _build_trait_scores(self, scores: dict[PersonalityTrait, float], confidence: float, evidence: list[str]) -> list[TraitScoreDTO]:
+         """Build detailed trait score objects."""
+diff --git a/services/personality_service/src/main.py b/services/personality_service/src/main.py
+index 58f5263..37f9bcf 100644
+--- a/services/personality_service/src/main.py
++++ b/services/personality_service/src/main.py
+@@ -157,6 +157,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             return ok, "initialized" if ok else "not_initialized"
+ 
+         runtime.register_readiness_check("personality_orchestrator", _orchestrator_ready)
++        runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
+         app.state.settings = settings
+         app.state.personality_orchestrator = orchestrator
+         app.state.llm_client = llm_client
+diff --git a/services/personality_service/tests/test_mvp_171_detect_sources.py b/services/personality_service/tests/test_mvp_171_detect_sources.py
+new file mode 100644
+index 0000000..7e43978
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_171_detect_sources.py
+@@ -0,0 +1,223 @@
++"""MVP-171: requested sources drive what runs and what is reported (WS-18.6)."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++import structlog
++from fastapi.testclient import TestClient
++
++from services.personality_service.src import main as personality_main
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityServiceSettings,
++)
++from services.personality_service.src.domain.trait_detector import (
++    TextBasedDetector,
++    TraitDetector,
++    TraitDetectorSettings,
++)
++from services.personality_service.src.schemas import AssessmentSource as S
++from services.personality_service.src.schemas import DetectPersonalityRequest, PersonalityTrait
++from services.shared.infrastructure.llm_client import LLMUnavailableError
++
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++REPLY = ('{"openness": 0.9, "conscientiousness": 0.8, "extraversion": 0.7, "agreeableness": 0.6, '
++         '"neuroticism": 0.2, "evidence": ["planning"]}')
++
++
++class _FakeLLM:
++    is_available = True
++
++    def __init__(self, error: Exception | None = None, reply: str = REPLY) -> None:
++        self.error, self.reply, self.calls = error, reply, 0
++
++    async def generate(self, **kwargs) -> str:
++        self.calls += 1
++        if self.error:
++            raise self.error
++        return self.reply
++
++
++def _orch(llm, **detector_settings) -> PersonalityOrchestrator:
++    detector = TraitDetector(TraitDetectorSettings(**detector_settings), llm_client=llm)
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(), trait_detector=detector, llm_client=llm)
++
++
++async def _detect(llm, sources=None, **detector_settings):
++    orch = _orch(llm, **detector_settings)
++    await orch.initialize()
++    extra = {} if sources is None else {"sources": sources}
++    return await orch.detect_personality(DetectPersonalityRequest(user_id=uuid4(), text=LONG_TEXT, **extra))
++
++
++async def _liwc_openness() -> float:
++    return (await TextBasedDetector().detect(LONG_TEXT)).scores[PersonalityTrait.OPENNESS]
++
++
++@pytest.mark.parametrize("sources,calls,label", [
++    ([S.TEXT_ANALYSIS, S.LLM_ZERO_SHOT], 1, S.ENSEMBLE),
++    ([S.LLM_ZERO_SHOT], 1, S.LLM_ZERO_SHOT),
++    ([S.ENSEMBLE], 1, S.ENSEMBLE),
++    ([S.LIWC_FEATURES], 0, S.LIWC_FEATURES),
++    ([S.LIWC_FEATURES, S.LLM_ZERO_SHOT], 1, S.ENSEMBLE),
++])
++async def test_mvp_171_requested_sources_decide_what_runs(sources, calls, label) -> None:
++    llm = _FakeLLM()
++    response = await _detect(llm, sources)
++    assert (llm.calls, response.assessment_source) == (calls, label)
++
++
++@pytest.mark.parametrize("source,runs_liwc,runs_llm", [
++    (S.ENSEMBLE, True, True),
++    (S.LIWC_FEATURES, True, False),
++    (S.TEXT_ANALYSIS, True, False),
++    (S.LLM_ZERO_SHOT, False, True),
++    (S.VOICE_ANALYSIS, False, False),
++    (S.BEHAVIORAL, False, False),
++    (S.SELF_REPORT, False, False),
++])
++async def test_mvp_171_each_source_asks_for_its_own_detectors_only(source, runs_liwc, runs_llm) -> None:
++    """Each source is paired with one that already gives a result, so the LIWC fallback hides nothing."""
++    with_llm = await _detect(_FakeLLM(), [source, S.LLM_ZERO_SHOT])
++    assert with_llm.assessment_source == (S.ENSEMBLE if runs_liwc else S.LLM_ZERO_SHOT)
++    llm = _FakeLLM()
++    with_liwc = await _detect(llm, [source, S.LIWC_FEATURES])
++    assert (llm.calls, with_liwc.assessment_source) == (
++        (1, S.ENSEMBLE) if runs_llm else (0, S.LIWC_FEATURES))
++
++
++@pytest.mark.parametrize("error,reply", [
++    (RuntimeError("provider down"), REPLY),
++    (LLMUnavailableError("provider_error"), REPLY),
++    (None, ""),
++], ids=["provider-exception", "cr7-llm-unavailable", "cr7-empty-reply"])
++async def test_mvp_171_llm_failure_adds_no_placeholder_and_is_labelled_honestly(error, reply) -> None:
++    response = await _detect(_FakeLLM(error=error, reply=reply))
++    assert response.assessment_source == S.LIWC_FEATURES
++    assert response.ocean_scores.openness == pytest.approx(await _liwc_openness())
++
++
++@pytest.mark.parametrize("sources", [
++    [S.LLM_ZERO_SHOT], [S.VOICE_ANALYSIS], [S.BEHAVIORAL], [S.SELF_REPORT], [],
++])
++async def test_mvp_171_no_requested_detector_result_falls_back_to_liwc(sources) -> None:
++    response = await _detect(_FakeLLM(error=LLMUnavailableError("timeout")), sources)
++    assert response.assessment_source == S.LIWC_FEATURES
++    assert response.ocean_scores.openness == pytest.approx(await _liwc_openness())
++
++
++def _reply(**overrides: str) -> str:
++    fields = {"openness": "0.9", "conscientiousness": "0.8", "extraversion": "0.7",
++              "agreeableness": "0.6", "neuroticism": "0.2", **overrides}
++    return "{" + ", ".join(f'"{k}": {v}' for k, v in fields.items() if v) + "}"
++
++
++@pytest.mark.parametrize("reply", [
++    _reply(neuroticism=""),
++    _reply(openness='"high"'),
++    _reply(openness="true"),
++    _reply(openness="NaN"),
++    _reply(openness="7"),
++    _reply(openness="-0.5"),
++    "I cannot assess this.",
++    "{not json}",
++    None,
++], ids=["missing-trait", "text-value", "bool-value", "nan", "above-one", "below-zero", "no-object",
++        "bad-json", "no-reply"])
++async def test_mvp_171_a_reply_without_five_scores_is_no_result(reply) -> None:
++    response = await _detect(_FakeLLM(reply=reply))
++    assert response.assessment_source == S.LIWC_FEATURES
++    assert response.ocean_scores.openness == pytest.approx(await _liwc_openness())
++
++
++async def test_mvp_171_the_bounds_of_the_scale_are_accepted() -> None:
++    response = await _detect(_FakeLLM(reply=_reply(openness="1", neuroticism="0")), [S.LLM_ZERO_SHOT])
++    assert response.assessment_source == S.LLM_ZERO_SHOT
++    assert (response.ocean_scores.openness, response.ocean_scores.neuroticism) == (1.0, 0.0)
++
++
++async def test_mvp_171_evidence_that_is_not_text_is_dropped() -> None:
++    reply = _reply(evidence='[1, {"a": "b"}, "open to ideas"]').replace('{"a": "b"}', "null")
++    response = await _detect(_FakeLLM(reply=reply), [S.LLM_ZERO_SHOT])
++    assert response.assessment_source == S.LLM_ZERO_SHOT
++
++
++async def test_mvp_171_an_unavailable_client_is_not_called() -> None:
++    llm = _FakeLLM()
++    llm.is_available = False
++    response = await _detect(llm, [S.LLM_ZERO_SHOT])
++    assert (llm.calls, response.assessment_source) == (0, S.LIWC_FEATURES)
++
++
++async def test_mvp_171_disabled_llm_detection_is_not_called() -> None:
++    llm = _FakeLLM()
++    response = await _detect(llm, [S.LLM_ZERO_SHOT], enable_llm_detection=False)
++    assert (llm.calls, response.assessment_source) == (0, S.LIWC_FEATURES)
++
++
++async def test_mvp_171_assess_names_the_contributors_and_detect_returns_its_scores() -> None:
++    detector = TraitDetector(TraitDetectorSettings(), llm_client=_FakeLLM())
++    await detector.initialize()
++    outcome = await detector.assess(LONG_TEXT)
++    assert outcome.contributing_sources == (S.LIWC_FEATURES, S.LLM_ZERO_SHOT)
++    assert (await detector.detect(LONG_TEXT)).openness == pytest.approx(outcome.scores.openness)
++    assert (await detector.assess("too short")).contributing_sources == ()
++
++
++@pytest.mark.parametrize("sources,label", [([S.LLM_ZERO_SHOT], S.LLM_ZERO_SHOT), ([], S.ENSEMBLE)])
++async def test_mvp_171_short_text_keeps_the_requested_label(sources, label) -> None:
++    llm = _FakeLLM()
++    orch = _orch(llm)
++    await orch.initialize()
++    response = await orch.detect_personality(
++        DetectPersonalityRequest(user_id=uuid4(), text="short but valid", sources=sources))
++    assert (llm.calls, response.assessment_source) == (0, label)
++
++
++async def test_mvp_171_failures_log_no_exception_text(monkeypatch) -> None:
++    secret = "quoted user words"
++
++    async def _fail(*args, **kwargs):
++        raise ValueError(secret)
++
++    detector = TraitDetector(TraitDetectorSettings(), llm_client=_FakeLLM(error=RuntimeError(secret)))
++    await detector.initialize()
++    monkeypatch.setattr(detector._text_detector._liwc, "process", _fail)
++    monkeypatch.setattr(detector._roberta, "detect", _fail)
++    with structlog.testing.capture_logs() as logs:
++        await detector.assess(LONG_TEXT)
++    failed = {e["event"]: e.get("error_type") for e in logs if e["event"].endswith("_failed")}
++    assert failed == {"liwc_detection_failed": "ValueError", "llm_detection_failed": "RuntimeError",
++                      "roberta_detection_failed": "ValueError"}
++    assert secret not in str(logs)
++
++
++def _llm_ready_check(monkeypatch) -> dict:
++    monkeypatch.setattr(personality_main, "SETTINGS",
++                        personality_main.SETTINGS.model_copy(update={"events_enabled": False}))
++    with TestClient(personality_main.app) as client:
++        return client.get("/ready").json()["checks"]["llm"]
++
++
++def test_cr7_llm_readiness_is_registered_and_non_critical(monkeypatch) -> None:
++    assert _llm_ready_check(monkeypatch)["critical"] is False
++
++
++@pytest.mark.parametrize("ok,detail", [(False, "disabled: sentinel reason"), (True, "sentinel ok")])
++def test_cr7_llm_check_reports_what_the_services_own_client_says(monkeypatch, ok, detail) -> None:
++    asked = []
++
++    async def _readiness(self) -> tuple[bool, str]:
++        asked.append(self)
++        return ok, detail
++
++    monkeypatch.setattr(personality_main.UnifiedLLMClient, "readiness", _readiness)
++    assert _llm_ready_check(monkeypatch) == {"ok": ok, "critical": False, "detail": detail}
++    assert set(map(id, asked)) == {id(personality_main.app.state.llm_client)}
++
++
++async def test_mvp_171_no_positive_weight_gives_neutral_scores_not_zeros() -> None:
++    response = await _detect(None, [S.LIWC_FEATURES], ensemble_weights_liwc=0.0)
++    assert (response.ocean_scores.openness, response.ocean_scores.neuroticism) == (0.5, 0.5)
+diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+index 6742e97..da0dc2f 100644
+--- a/services/personality_service/tests/test_mvp_304_persist_before_cache.py
++++ b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+@@ -16,6 +16,7 @@ from services.personality_service.src.domain.service import (
+     PersonalityServiceSettings,
+ )
+ from services.personality_service.src.domain.trait_detector import (
++    DetectionOutcome,
+     TraitDetector,
+     TraitDetectorSettings,
+ )
+@@ -241,10 +242,10 @@ async def test_mvp_304_a_slow_detector_does_not_hold_up_the_users_other_writes()
+     started, finish = asyncio.Event(), asyncio.Event()
+ 
+     class _WaitingDetector(TraitDetector):
+-        async def detect(self, *args, **kwargs):
++        async def assess(self, *args, **kwargs):
+             started.set()
+             await finish.wait()
+-            return SCORES
++            return DetectionOutcome(SCORES, ())
+ 
+     repo = InMemoryPersonalityRepository()
+     orch = _orch(repo, _WaitingDetector(TraitDetectorSettings(enable_llm_detection=False)))
+@@ -414,8 +415,8 @@ def test_mvp_304_api_maps_a_failed_persist_to_503_without_detail(route) -> None:
+ @pytest.mark.parametrize("route", ["/detect", "/profile/update"])
+ def test_mvp_304_scores_that_the_domain_refuses_are_not_a_store_failure(route, already_stored) -> None:
+     class _RefusedDetector(TraitDetector):
+-        async def detect(self, *args, **kwargs):
+-            return REFUSED_SCORES
++        async def assess(self, *args, **kwargs):
++            return DetectionOutcome(REFUSED_SCORES, ())
+ 
+     repo = InMemoryPersonalityRepository()
+     orch = _orch(repo, _RefusedDetector(TraitDetectorSettings(enable_llm_detection=False)))
