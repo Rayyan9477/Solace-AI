@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 172 | 11 | 34 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 172 | 10 | 35 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -305,7 +305,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-178-the-context-assembler-renders-chronological-order-and-keeps-the-newest-turns-within-budget) | The context assembler renders chronological order and keeps the newest turns within budget | medium | standard | Sonnet | no | - | MVP-146, MVP-147 | `review` | built and reviewed clean, tree 02e71e5; held patch until the W1 barrier |
 | [WS-18.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1810-eventsingest-requires-write_analytics-and-counts-the-fields-it-is-given) | /events/ingest requires WRITE_ANALYTICS and counts the fields it is given | low | security-critical | Opus | no | WS-18.9 | MVP-235 | `review` | built and reviewed clean, tree 75c9813; held patch until the W1 barrier |
 | [WS-18.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-187-empty-sources-and-zero-sample-counts-are-rejected-before-any-state-change-errors-carry-no-exception-text) | Empty sources and zero sample counts are rejected before any state change; errors carry no exception text | low | standard | Sonnet | no | WS-18.6 | MVP-303, MVP-306 | `review` | built and reviewed clean, tree aedf9eb; held patch until the W1 barrier |
-| [WS-10.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1012-negation-aware-emotion-scoring) | Negation-aware emotion scoring | high | safety-critical | Sonnet | no | - | MVP-074 | `in-progress` | early W2 task |
+| [WS-10.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1012-negation-aware-emotion-scoring) | Negation-aware emotion scoring | high | safety-critical | Sonnet | no | - | MVP-074 | `review` | built and reviewed clean, tree 5848477; held patch until the W1 barrier |
 | [WS-10.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1013-word-bounded-chat-topics-templates-only-for-short-formulaic-messages) | Word-bounded chat topics; templates only for short formulaic messages | high | safety-critical | Sonnet | no | WS-10.11 | MVP-075 | `todo` |  |
 | [WS-10.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1014-progress-updates-reach-therapy-active-treatment-is-honoured) | Progress updates reach therapy; active treatment is honoured | medium | safety-critical | Opus | no | - | MVP-165 | `todo` |  |
 | [WS-10.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1015-history-stores-exactly-the-reply-the-user-was-shown) | History stores exactly the reply the user was shown | low | standard | Sonnet | no | WS-10.10 | MVP-298 | `todo` |  |

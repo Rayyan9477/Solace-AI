@@ -541,3 +541,4 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-16.2) WS-16.8: DIAGNOSIS_PHI_FIELDS leaves out recommendations and assessment_scores on diagnosis_records; decide them there.
 - [ ] (from WS-16.2) WS-16.8: the ORM class DiagnosisRecord in src/solace_infrastructure/database/entities/diagnosis_entities.py still declares both codes as String(20), lacks the two new columns and does not list the codes in __phi_fields__. Align it with the schema.
 - [ ] (from WS-16.2) WS-16.8: diagnosis_hypotheses.dsm5_code and icd11_code are still VARCHAR(20) and nothing writes that table today. Whoever starts to write it must widen and encrypt them first.
+- [ ] (from WS-10.12) WS-12.3-D: the reviewer found that the lexicon does not flag two farewell messages (CASE 0 and CASE 1 in scratchpad/lanes/WS-10.12/x1safe_farewell.py); decide whether this kind belongs in the list
