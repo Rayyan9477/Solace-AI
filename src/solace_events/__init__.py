@@ -132,9 +132,11 @@ from .schemas import (
     get_topic_for_event,
 )
 from .service_plane import (
+    CRISIS_LAG_WATCH,
     ServiceEventPlane,
     get_or_create_service_event_plane,
     get_service_event_plane,
+    record_publish_failure,
     shutdown_service_event_plane,
     start_service_event_plane,
 )
@@ -189,9 +191,11 @@ __all__ = [
     "ReaperStats",
     "outbox_requeuer",
     # Service event plane
+    "CRISIS_LAG_WATCH",
     "ServiceEventPlane",
     "get_or_create_service_event_plane",
     "get_service_event_plane",
+    "record_publish_failure",
     "shutdown_service_event_plane",
     "start_service_event_plane",
     # Errors

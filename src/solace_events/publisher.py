@@ -25,6 +25,7 @@ from .consumer import (
     _KafkaClientTasks,
 )
 from .errors import EventPlaneConfigError, EventPublishError
+from .metrics import EVENT_PUBLISH_FAILURES
 from .schemas import BaseEvent, get_topic_for_event
 
 if TYPE_CHECKING:
@@ -252,6 +253,13 @@ class OutboxStore(Protocol):
         """
         ...
 
+    async def pending_stats(self) -> tuple[int, float]:
+        """How many of this service's records are unsent, and the age of the oldest in seconds (MVP-353).
+
+        A claimed record counts: nobody has received it yet. The age is 0.0 without a record.
+        """
+        ...
+
 
 class IdempotencyStore(Protocol):
     """Consumer-side dedup SEAM for at-least-once delivery (P2-8).
@@ -311,6 +319,20 @@ class InMemoryOutboxStore:
         self._source_service = source_service
         self._records: dict[UUID, OutboxRecord] = {}
         self._lock = asyncio.Lock()
+
+    @property
+    def source_service(self) -> str:
+        """The service whose records this store stamps and claims."""
+        return self._source_service
+
+    async def pending_stats(self) -> tuple[int, float]:
+        """How many of this service's records are unsent, and the age of the oldest (see ``OutboxStore``)."""
+        async with self._lock:
+            created = [r.created_at for r in self._records.values() if r.source_service == self._source_service
+                       and r.status in (OutboxStatus.PENDING, OutboxStatus.PUBLISHING)]
+        if not created:
+            return 0, 0.0
+        return len(created), max((datetime.now(timezone.utc) - min(created)).total_seconds(), 0.0)
 
     async def save(
         self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
@@ -591,7 +613,9 @@ class EventPublisher:
         dlq_store: Any = None,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
+        source_service: str | None = None,
     ) -> None:
+        """``source_service`` names the service in the metrics; by default it is the outbox store's."""
         self._producer = producer
         self._outbox_store = outbox_store or InMemoryOutboxStore()
         self._use_outbox = use_outbox
@@ -622,6 +646,12 @@ class EventPublisher:
         self._never_sent_lane_first = True
         # Claim releases in progress: the event loop itself keeps only weak references.
         self._releases: set[asyncio.Task[None]] = set()
+        # MVP-353. Made here, so that it is scraped at 0 first: an alert on increase() misses the first
+        # failure of a series that is born at 1. A store stand-in need not have the attribute.
+        service = source_service or getattr(self._outbox_store, "source_service", None)
+        self._publish_failures = EVENT_PUBLISH_FAILURES.labels(
+            service=service if isinstance(service, str) else "unknown"
+        )
 
     @property
     def is_connected(self) -> bool:
@@ -681,8 +711,8 @@ class EventPublisher:
                 async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
                     await self._producer.start()
             except (Exception, asyncio.CancelledError) as e:
-                if isinstance(e, asyncio.CancelledError) and _cancel_requested():
-                    raise  # stop(), and not a client that raised it by itself
+                if _cancel_requested():  # stop(), and not a client that raised it by itself
+                    raise asyncio.CancelledError from e  # the client may have made another error of it
                 failures += 1
                 delay = compute_backoff_seconds(
                     failures, self._connect_backoff_base, CONNECT_BACKOFF_MAX_SECONDS
@@ -733,7 +763,19 @@ class EventPublisher:
                 on it, in-memory outbox, or direct mode without an outbox). Let it
                 propagate out of the transaction block, so the caller's rows never commit
                 without the event.
+
+        Every error counts once in ``solace_event_publish_failures_total``. A cancellation does not:
+        whoever gave the call up decides whether the event is lost.
         """
+        try:
+            return await self._publish(event, topic, conn)
+        except Exception:
+            self._publish_failures.inc()
+            raise
+
+    async def _publish(
+        self, event: BaseEvent, topic: str | None, conn: asyncpg.Connection | None
+    ) -> UUID:
         if not self._started:
             raise RuntimeError("Publisher not started")
         resolved_topic = topic or get_topic_for_event(event)
@@ -1286,4 +1328,6 @@ def create_publisher(
         dlq_store = PostgresDLQStore(postgres_pool)
         logger.info("publisher_using_postgres_dlq_recovery")
 
-    return EventPublisher(producer, outbox_store, use_outbox, dlq_store=dlq_store)
+    return EventPublisher(
+        producer, outbox_store, use_outbox, dlq_store=dlq_store, source_service=source_service
+    )

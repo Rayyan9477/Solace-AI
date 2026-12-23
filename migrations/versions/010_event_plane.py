@@ -10,9 +10,9 @@ Fixed slot created by WS-02.3 (IF-03, MVP-041). The owner edits only ``upgrade()
 ``downgrade()`` (D-01); the file name, revision id and ``down_revision`` stay as they are, and
 ``downgrade()`` must undo ``upgrade()`` cleanly. This slot creates ``event_outbox`` on fresh
 databases, including the ``claimed_at`` column that 007 only adds to a pre-existing table.
-The stale-claim reclaim scan is served by ``ix_event_outbox_claimable (source_service,
-created_at)`` (WS-06.1, controller Ruling 2026-11-03), not by a separate
-``idx_outbox_publishing_claimed``.
+The claim, with its stale-claim reclaim, is served by ``ix_event_outbox_claimable`` (WS-06.1,
+controller Ruling 2026-11-03), not by a separate ``idx_outbox_publishing_claimed``. Its columns
+give the order of the claim (WS-06.10), so a poll does not sort a backlog.
 
 Conventions for every slot: Postgres-only DDL sits behind ``_is_postgres()`` so SQLite-based
 unit runs stay a no-op; new tables are owned by ``solace_migrator`` and get DML for
@@ -71,7 +71,8 @@ def upgrade() -> None:
         """
     )
     op.execute(
-        "CREATE INDEX ix_event_outbox_claimable ON event_outbox (source_service, created_at) "
+        "CREATE INDEX ix_event_outbox_claimable "
+        "ON event_outbox (source_service, COALESCE(next_retry_at, created_at)) "
         "WHERE status IN ('PENDING', 'PUBLISHING')"
     )
     op.execute(

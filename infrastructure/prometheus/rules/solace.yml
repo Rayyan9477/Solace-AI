@@ -163,7 +163,7 @@ groups:
           runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
 
       # A rule on a renamed or unexported gauge never fires. These gauges must always exist, at 0 when all is well.
-      # The counters are not listed: a labelled counter has no series before its first increment.
+      # The counters are not listed: a labelled counter need not have a series before its first increment.
       - alert: CrisisMetricMissing
         expr: |
           label_replace(
@@ -177,6 +177,14 @@ groups:
           label_replace(
             absent(solace_outbox_oldest_pending_seconds{service="safety-service"}),
             "metric", "solace_outbox_oldest_pending_seconds", "", "")
+          or
+          label_replace(
+            absent(solace_dlq_unresolved{group="solace-group-notifications"}),
+            "metric", "solace_dlq_unresolved", "", "")
+          or
+          label_replace(
+            absent(solace_dlq_unresolved{group="outbox:safety-service"}),
+            "metric", "solace_dlq_unresolved", "", "")
         for: 10m
         labels:
           severity: page

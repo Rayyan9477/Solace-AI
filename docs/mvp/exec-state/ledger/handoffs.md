@@ -347,3 +347,11 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.9) WS-13.8: use the consumer group solace-group-notifications and put a message that is not JSON in that group's dead-letter store. Otherwise DLQUnresolved, NotificationConsumerLag and CrisisConsumerStalled never see the crisis consumer.
 - [ ] (from WS-05.9) WS-05.22 and the W1 barrier: once green, the alerting suite waits for real alert windows. Plan about 30 more minutes per profile (an estimate).
 - [ ] (from WS-05.9) WS-05.8 owner: `_restore` in tests/e2e/test_w1_crisis_faults.py waits only for the services' /ready after a Kafka fault, never for the broker. The file is not declared for WS-05.9. The alerting suite now does its own broker wait.
+- [ ] (from WS-06.10) WS-04.6: register metrics_sampler with the runtime; it is in long_running_tasks().
+- [ ] (from WS-06.10) WS-13.8: move notification-service to the group solace-group-notifications. Do not change CRISIS_LAG_WATCH or the alert rules to silence the alerts before that.
+- [ ] (from WS-06.10) WS-06.9: gauges appear only for a started plane, and its service name must be the scrape name (safety-service). Do not count publish failures in a bridge.
+- [ ] (from WS-06.10) WS-12.9 and WS-10.3: call record_publish_failure(service_name) only for a transaction that fails around publish, or for a publish call you gave up. An error raised by publish has already counted itself.
+- [ ] (from WS-06.10) WS-06.14: the sampler never creates a topic; a missing solace.safety gives a WARNING and no lag value.
+- [ ] (from WS-06.10) Owner of any Kafka ACLs: every service needs Describe on the group solace-group-notifications and on the topic solace.safety.
+- [ ] (from WS-06.10) Dev databases already past slot 010 must be recreated to get the new ix_event_outbox_claimable.
+- [ ] (from WS-06.10) Owner of the outbox stores: bound the release (not the acquire) of a pool connection in the remaining PostgresOutboxStore, PostgresDLQStore and PostgresIdempotencyStore methods, so that a silent connection cannot hang the poller, the reaper or a publish for about 15 minutes.

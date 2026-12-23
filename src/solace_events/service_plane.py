@@ -9,7 +9,8 @@ import asyncio
 import ipaddress
 import os
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -18,13 +19,26 @@ import structlog
 
 from ._env import is_strict_env
 from .config import KafkaSettings, SolaceTopic
-from .consumer import EventConsumer, EventHandler, _cancel_requested, create_consumer
+from .consumer import (
+    ConsumerLagReader,
+    EventConsumer,
+    EventHandler,
+    _cancel_requested,
+    create_consumer,
+)
 from .dead_letter import DeadLetterStore, DLQStore
 from .errors import (
     EventPlaneConfigError,
     EventPlaneNotStartedError,
     EventPublishError,
     RetryableEventError,
+)
+from .metrics import (
+    CONSUMER_LAG,
+    DLQ_UNRESOLVED,
+    EVENT_PUBLISH_FAILURES,
+    OUTBOX_OLDEST_PENDING_SECONDS,
+    OUTBOX_PENDING,
 )
 from .postgres_stores import PostgresDLQStore, PostgresIdempotencyStore, PostgresOutboxStore
 from .publisher import (
@@ -61,6 +75,15 @@ CONSUMER_POLL_MAX_AGE_SECONDS = 30.0
 BROKER_SILENT_NOT_READY_SECONDS = 30.0
 # Readiness: a flush that fails once is a blip; this many in a row mean that no event leaves the outbox.
 OUTBOX_FAILURES_NOT_READY = 3
+
+# The (consumer group, topic) pairs whose lag every plane exports, whether or not it consumes them: the crisis consumer's
+# lag must stay visible while notification-service is down, frozen or without partitions (F13).
+CRISIS_LAG_WATCH: tuple[tuple[str, str], ...] = (("solace-group-notifications", SolaceTopic.SAFETY.value),)
+# One sample of one source: past this it is given up, and the gauge keeps its last value. A sample must then end soon:
+# the Postgres stores and ``ConsumerLagReader`` bound their clean-up.
+SAMPLE_TIMEOUT_SECONDS = 10.0
+# Each source logs at most one WARNING per this many seconds.
+SAMPLE_ERROR_LOG_INTERVAL_SECONDS = 60.0
 
 # The runtime gives the whole ``stop()`` 5 s. Each step ends at its time after the start of the stop, and a step that
 # overran is cancelled and gets the grace for its clean-up. What the first step leaves goes to the later ones.
@@ -272,11 +295,13 @@ class ServiceEventPlane:
         use_mock: bool = False,
         metrics_interval_seconds: float = 15.0,
         reaper_interval_seconds: float = 60.0,
+        watch_lag: Sequence[tuple[str, str]] = CRISIS_LAG_WATCH,
     ) -> None:
         """Check the configuration and build the parts; no I/O.
 
         ``strict`` can only add strictness: staging and production are strict whatever it says.
-        ``metrics_interval_seconds`` is for the metrics sampler of WS-06.10.
+        Every ``metrics_interval_seconds`` the plane exports its backlog, its dead letters and its groups' lag, and the
+        lag of each ``(group, topic)`` of ``watch_lag``. A plane with a mock broker has nothing to watch.
 
         Raises:
             EventPlaneConfigError: the configuration is not allowed in staging and production.
@@ -292,6 +317,9 @@ class ServiceEventPlane:
         self._kafka_settings = kafka_settings
         self._use_mock = use_mock
         self._metrics_interval_seconds = metrics_interval_seconds
+        self._watch_lag = tuple(watch_lag)
+        self._sampler: asyncio.Task[None] | None = None
+        self._sample_warned_at: dict[str, float] = {}  # per source
         self._outbox_store: OutboxStore
         self._dlq_store: DLQStore
         self._idempotency_store: IdempotencyStore
@@ -356,6 +384,7 @@ class ServiceEventPlane:
                     self._poller = OutboxPoller(self._publisher, stop_timeout_seconds=_POLLER_STOP_TIMEOUT_SECONDS)
                     await self._poller.start()
                     await self._reaper.start()
+                    self._sampler = asyncio.create_task(self._sample_metrics())
                     for group in self._groups.values():
                         group.start()
             except BaseException:
@@ -376,12 +405,13 @@ class ServiceEventPlane:
         logger.info("event_plane_stopped", service=self.service_name)
 
     async def _stop_parts(self) -> None:
-        """Consumers and reaper, then poller, then connector and producer: each step feeds the next."""
+        """Consumers, reaper and sampler, then poller, then connector and producer: each step feeds the next."""
         began = time.monotonic()
         poller = self._poller
         try:
             handlers = [(f"consumer:{name}", group.stop) for name, group in self._groups.items()]
-            await _finish_by(began + _STOP_HANDLERS_BY_SECONDS, [*handlers, ("dlq_reaper", self._reaper.stop)])
+            await _finish_by(began + _STOP_HANDLERS_BY_SECONDS, [
+                *handlers, ("dlq_reaper", self._reaper.stop), ("metrics_sampler", self._stop_sampler)])
             if poller is not None:
                 await _finish_by(began + _STOP_POLLER_BY_SECONDS, [("outbox_poller", poller.stop)])
         finally:
@@ -403,8 +433,12 @@ class ServiceEventPlane:
         Raises:
             EventPlaneNotStartedError: the plane is not started, or was stopped.
             EventPublishError: the event was not captured. ``publish_failures`` counts these.
+
+        ``solace_event_publish_failures_total`` counts both, so a caller must not count them again. It does not count a
+        transaction that fails around this call, or a call that is given up: see ``record_publish_failure``.
         """
         if not self._started:
+            record_publish_failure(self.service_name)
             raise EventPlaneNotStartedError(f"the event plane of {self.service_name!r} is not started")
         if conn is not None and self._in_memory:
             conn = None
@@ -470,6 +504,94 @@ class ServiceEventPlane:
         if self._started and self._enabled and group.task is None:
             group.start()
 
+    # ----------------------------------------------------------------- metrics (MVP-353)
+
+    async def _sample_metrics(self) -> None:
+        """Sample every source in a loop of its own.
+
+        While the broker hangs, the age of the outbox must keep growing: that is when its alert has to fire.
+        """
+        async with asyncio.TaskGroup() as loops:
+            for source, sample in (("outbox", self._sample_outbox), ("dlq", self._sample_dead_letters),
+                                   ("lag", self._sample_lag)):
+                loops.create_task(self._sample_forever(source, sample))
+
+    async def _sample_forever(self, source: str, sample: Callable[[], Awaitable[None]]) -> None:
+        while True:
+            try:
+                async with asyncio.timeout(SAMPLE_TIMEOUT_SECONDS):
+                    await sample()
+            except (Exception, asyncio.CancelledError) as e:
+                if not _cancel_requested():
+                    self._sample_failed(source, type(e).__name__)
+            if _cancel_requested():
+                # stop() cancels once, and the sample may have lost that: a database connection whose release times
+                # out raises a TimeoutError in its place.
+                raise asyncio.CancelledError
+            await asyncio.sleep(self._metrics_interval_seconds)
+
+    async def _stop_sampler(self) -> None:
+        if self._sampler is not None:
+            self._sampler.cancel()
+            await asyncio.wait({self._sampler})
+
+    def _sample_failed(self, source: str, error_type: str) -> None:
+        """Log a failed sample, now and then. The gauge keeps its last value."""
+        now, warned_at = time.monotonic(), self._sample_warned_at.get(source)
+        if warned_at is None or now - warned_at >= SAMPLE_ERROR_LOG_INTERVAL_SECONDS:
+            self._sample_warned_at[source] = now
+            # Type only: the message can quote the address of the broker or the database.
+            logger.warning("event_metrics_sample_failed", service=self.service_name, source=source,
+                           error_type=error_type)
+
+    async def _sample_outbox(self) -> None:
+        pending, oldest_seconds = await self._outbox_store.pending_stats()
+        OUTBOX_PENDING.labels(service=self.service_name).set(pending)
+        OUTBOX_OLDEST_PENDING_SECONDS.labels(service=self.service_name).set(oldest_seconds)
+
+    async def _sample_dead_letters(self) -> None:
+        """The dead letters of the plane's groups and of its outbox: a service that only publishes has those alone."""
+        groups = [*self._groups, f"{OUTBOX_GROUP_PREFIX}{self.service_name}"]
+        for group_id, unresolved in (await self._dlq_store.count_unresolved_by_group(groups)).items():
+            DLQ_UNRESOLVED.labels(group=group_id).set(unresolved)
+
+    async def _sample_lag(self) -> None:
+        """The lag of the watched pairs and of the plane's own groups, over one pair of clients."""
+        if self._use_mock:
+            for group in list(self._groups.values()):
+                self._export_lag(group.group_id, await group.consumer.lag())
+            return
+        wanted: dict[str, list[str]] = {}  # the watched groups first: they must not wait for the others
+        for group_id, topic in (*self._watch_lag, *((g.group_id, t) for g in self._groups.values() for t in g.topics)):
+            topics = wanted.setdefault(group_id, [])
+            if topic not in topics:
+                topics.append(topic)
+        if not wanted:
+            return
+        async with ConsumerLagReader(self._kafka_settings or KafkaSettings()) as reader:
+            for group_id, topics in wanted.items():
+                try:
+                    lag = await reader.lag(group_id, topics)
+                except Exception as e:  # one group that cannot be read must not hide the others
+                    if _cancel_requested():  # stop() or the limit of the sample, in the form of another error
+                        raise asyncio.CancelledError from e
+                    self._sample_failed(f"lag:{group_id}", type(e).__name__)
+                    continue
+                self._export_lag(group_id, lag)
+                if group_id in self._groups:
+                    self._groups[group_id].consumer.metrics.current_lag = sum(lag.values())
+                missing = [topic for topic in topics if topic not in lag]
+                for topic in missing:  # no value, not even the last one: 0 would say that all is well
+                    with suppress(KeyError):  # it had none
+                        CONSUMER_LAG.remove(group_id, topic)
+                if missing:
+                    self._sample_failed(f"lag:{group_id}", "TopicNotFound")
+
+    @staticmethod
+    def _export_lag(group_id: str, lag: dict[str, int]) -> None:
+        for topic, messages in lag.items():
+            CONSUMER_LAG.labels(group=group_id, topic=topic).set(messages)
+
     # ----------------------------------------------------------------- state
 
     @property
@@ -491,6 +613,7 @@ class ServiceEventPlane:
         if self._poller is None:
             return {}
         tasks = {"outbox_poller": self._poller._task, "dlq_reaper": self._reaper._task,
+                 "metrics_sampler": self._sampler,
                  **{f"consumer:{name}": group.task for name, group in self._groups.items()}}
         return {name: task for name, task in tasks.items() if task is not None}
 
@@ -530,6 +653,15 @@ class ServiceEventPlane:
         if tasks["dlq_reaper"].done():
             return False, "dlq reaper not running"
         return True, "ok"
+
+
+def record_publish_failure(service_name: str) -> None:
+    """Count an event that ``service_name`` lost outside ``publish``, in ``solace_event_publish_failures_total``.
+
+    For a transaction with ``publish(conn=)`` in it that failed for another reason, and for a ``publish`` that its
+    caller gave up. An error that ``publish`` raised has counted itself.
+    """
+    EVENT_PUBLISH_FAILURES.labels(service=service_name).inc()
 
 
 async def _finish_by(deadline: float, steps: list[tuple[str, Callable[[], Awaitable[None]]]]) -> None:

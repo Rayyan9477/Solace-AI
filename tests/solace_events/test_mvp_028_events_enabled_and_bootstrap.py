@@ -217,7 +217,7 @@ async def test_mvp_028_stop_unregisters_and_leaves_no_task_behind():
     plane = await start_service_event_plane("safety-service", pool=None, strict=False, use_mock=True)
     plane.subscribe(SAFETY, [CRISIS], _noop, group_id="g")
     tasks = plane.long_running_tasks()
-    assert set(tasks) == {"outbox_poller", "dlq_reaper", "consumer:g"} and not any(t.done() for t in tasks.values())
+    assert set(tasks) == {"outbox_poller", "dlq_reaper", "metrics_sampler", "consumer:g"} and not any(t.done() for t in tasks.values())
     assert set(plane.background_tasks()) >= set(tasks) and plane.consumer_groups() == ("g",)
     await plane.stop()
     await plane.stop()  # idempotent

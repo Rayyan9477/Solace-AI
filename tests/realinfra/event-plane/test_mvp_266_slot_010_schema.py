@@ -92,7 +92,7 @@ async def test_mvp_133_each_service_claims_only_its_own_rows(pg_migrated):
 # index name -> (pg_get_indexdef column list, partial?)
 EXPECTED_INDEXES = {
     "event_outbox_pkey": ("(id)", False),
-    "ix_event_outbox_claimable": ("(source_service, created_at)", True),
+    "ix_event_outbox_claimable": ("(source_service, COALESCE(next_retry_at, created_at))", True),
     "ix_event_outbox_published_at": ("(published_at)", True),
     "ix_event_outbox_aggregate": ("(aggregate_id)", False),
     "processed_events_pkey": ("(event_id, consumer_group)", False),

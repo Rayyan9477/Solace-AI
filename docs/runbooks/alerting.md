@@ -81,8 +81,8 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 
 - **Alerting itself.** Nothing reports that Prometheus, Alertmanager or the mail relay is down. After every deploy and at every shift change, check that `docker compose ps alertmanager` shows `healthy` and send the test alert.
 - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
-- **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches three crisis gauges. After a deploy, run `count(solace_dlq_unresolved)` and `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
-- **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) is normal: it has no series before the first failure. It does not tell you whether the rule works.
+- **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches four crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
+- **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
 - **More failures soon after the last one.** A failure less than 7 minutes after the last one may send no mail of its own until the next repeat (1 hour on the crisis path, 4 hours otherwise): 5 minutes until `failing="now"` ends, plus the time until Prometheus and Alertmanager notice. Read the counter. A later failure is mailed, as long as mail works.
 - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
 - **Whether a failure is new, right after Prometheus itself was down.** Without 5 minutes of history every failure counter above 0 looks new, so its alert fires for 1 hour. Treat it as a real failure that happened before or during the gap.
@@ -151,7 +151,9 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 2. The log of the consuming service around the time of the mail shows the event type and the error.
 3. Fix the cause, then have the message replayed or its work done by hand.
 
-**Escalate** to the on-call clinical lead at once for `solace-group-notifications`, otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
+A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. For `outbox:safety-service` and `outbox:orchestrator-service`, assume an undelivered crisis page too.
+
+**Escalate** to the on-call clinical lead at once for `solace-group-notifications` and those two, otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
 
 ## CrisisAlertsUnacknowledged
 
@@ -189,13 +191,14 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 | `solace_crisis_alerts_unacknowledged` | `CrisisAlertsUnacknowledged` | notification-service |
 | `solace_consumer_lag` | `CrisisConsumerStalled`, `NotificationConsumerLag` | every service with an event plane |
 | `solace_outbox_oldest_pending_seconds` | `CrisisOutboxBacklog` | safety-service, for its own outbox |
+| `solace_dlq_unresolved` | `DLQUnresolved` | notification-service for `solace-group-notifications`, safety-service for `outbox:safety-service` (see the `group` label) |
 
-**Expected until WS-06.10 and WS-13.10 are deployed.** Until then no service exports these gauges. The alert is true: the rules in the table cannot fire yet.
+**Expected until later tasks are deployed.** `solace_crisis_alerts_unacknowledged` comes with WS-13.10, and `solace_dlq_unresolved` for `solace-group-notifications` with WS-13.8, which gives notification-service that group. The other gauges come from the event plane, once a service starts one (WS-06.9). Until then the alert is true: the rule in the table cannot fire yet.
 
 **First checks**
 
 1. Is the exporting service up? If `ServiceNotReady` fires for it, work on that first.
-2. If it is up, look for the metric in its `/metrics` answer. If it is absent, the last deploy renamed or dropped it: roll back, or fix the rule and the service together.
+2. If it is up, look for the metric in its `/metrics` answer. If it is absent, the last deploy renamed or dropped it: roll back, or fix the rule and the service together. For `solace_consumer_lag`, first search the service logs for `event_metrics_sample_failed` with `error_type=TopicNotFound`: Kafka has no topic `solace.safety`, so crisis events do not reach notification-service. Create the topic.
 3. Until the metric is back, check by hand what the blind alert watches: open crisis cases, or the notification and safety logs.
 
 **Escalate** to the on-call clinical lead if crisis cases cannot be watched by hand, and to the owner of the exporting service.

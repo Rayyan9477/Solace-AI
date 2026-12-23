@@ -11,7 +11,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Coroutine, TypeVar
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import structlog
@@ -19,6 +19,7 @@ import structlog
 from .config import ConsumerSettings, KafkaSettings, SolaceTopic
 from .dead_letter import DeadLetterRecord, DeadLetterStore, DLQStore, payload_event_type
 from .errors import MalformedEventError, NonRetryableEventError, safe_error_message
+from .metrics import CONSUMER_HANDLER_FAILURES
 from .schemas import BaseEvent, deserialize_event
 
 if TYPE_CHECKING:
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 T = TypeVar("T", bound=BaseEvent)
+_R = TypeVar("_R")
 EventHandler = Callable[[BaseEvent], Awaitable[None]]
 DeadLetterCallback = Callable[[BaseEvent | None, str], Awaitable[None]]
 
@@ -43,6 +45,8 @@ _STOP_DRAIN_SECONDS = 4.0
 _ADAPTER_STOP_TIMEOUT_SECONDS = 1.0
 # Bound on closing the connections of a client whose own stop did not finish (a TLS close waits for the peer).
 _CLIENT_CLOSE_TIMEOUT_SECONDS = 1.0
+# MVP-353: longest wait for one answer of the broker about offsets.
+_LAG_REQUEST_TIMEOUT_MS = 5_000
 # How often a client asks the broker for its topics, at the least. A group gets a topic that did not exist when it
 # subscribed only then: at aiokafka's 5 minutes, the crisis consumer of a fresh deployment would leave the first events
 # unread for that long. The answers also tell an idle client that the broker is still there.
@@ -220,9 +224,9 @@ class _KafkaClientTasks:
         self._context = copy_context()
         self._context.run(_kafka_client.set, self)
 
-    async def run(self, call: Coroutine[Any, Any, None]) -> None:
+    async def run(self, call: Coroutine[Any, Any, _R]) -> _R:
         """Await a call into the client whose tasks belong to it."""
-        await asyncio.create_task(call, context=self._context)
+        return await asyncio.create_task(call, context=self._context)
 
     async def stop(
         self, stop: Coroutine[Any, Any, None], close: Callable[[], Awaitable[None]], timeout: float
@@ -284,6 +288,78 @@ def _broker_silent_seconds(client: Any) -> float:
     return min([metadata_age, *(now - conn._last_action for conn in list(client._conns.values()))])
 
 
+class ConsumerLagReader:
+    """Reads from the broker how far consumer groups are behind (MVP-353), as an async context manager.
+
+    Every partition of a topic counts, whether or not a consumer holds it, so a group whose members are down, stuck or
+    without partitions still shows its backlog. It opens two short-lived clients, because aiokafka's admin client
+    cannot read the ends of a partition. Neither is a member of a group, and nothing here commits or creates a topic.
+    """
+
+    def __init__(self, kafka_settings: KafkaSettings) -> None:
+        self._kafka_settings = kafka_settings
+        self._partitions: dict[str, list[Any]] = {}
+
+    async def __aenter__(self) -> ConsumerLagReader:
+        from aiokafka import AIOKafkaConsumer, TopicPartition
+        from aiokafka.admin import AIOKafkaAdminClient
+
+        params = self._kafka_settings.get_connection_params()
+        params["request_timeout_ms"] = min(params["request_timeout_ms"], _LAG_REQUEST_TIMEOUT_MS)
+        self._tasks = _KafkaClientTasks()
+        self._admin = AIOKafkaAdminClient(**params)
+        # Without a group id: with one it would join the group and take partitions from the consumer it watches.
+        self._offsets = AIOKafkaConsumer(**params, group_id=None, enable_auto_commit=False)
+        try:
+            await self._tasks.run(self._admin.start())
+            await self._tasks.run(self._offsets.start())
+            # All topics, never one by name: a broker with auto-creation makes a topic it is asked about, and the
+            # crisis topic would get one partition and the default retention.
+            for topic in await self._tasks.run(self._admin.describe_topics()):
+                self._partitions[topic["topic"]] = [
+                    TopicPartition(topic["topic"], partition["partition"]) for partition in topic["partitions"]]
+        except BaseException:
+            await self._close()
+            raise
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self._close()
+
+    async def _close(self) -> None:
+        async def stop() -> None:
+            await self._offsets.stop()
+            await self._admin.close()
+
+        async def close_connections() -> None:
+            await asyncio.gather(self._offsets._client.close(), self._admin._client.close())
+
+        with contextlib.suppress(Exception):  # the values are read, or the first error is on its way up
+            await self._tasks.stop(stop(), close_connections, _ADAPTER_STOP_TIMEOUT_SECONDS)
+
+    async def lag(self, group_id: str, topics: Collection[str]) -> dict[str, int]:
+        """Per topic, the messages the group has not committed. A topic that does not exist is left out.
+
+        Raises when the broker does not answer for every partition.
+        """
+        partitions = [tp for topic in topics for tp in self._partitions.get(topic, ())]
+        if not partitions:
+            return {}
+        # The ends before the commits: a message that arrives in between, and is handled at once, is no lag.
+        ends = await self._tasks.run(self._offsets.end_offsets(partitions))
+        commits = await self._tasks.run(self._admin.list_consumer_group_offsets(group_id, partitions=partitions))
+        # A partition without a commit is answered with -1. aiokafka drops an error of the whole group (the broker is
+        # still loading its offsets), and the answer is then empty: taken for "no commit", the whole topic would count.
+        if any(tp not in ends or tp not in commits for tp in partitions):
+            raise RuntimeError("the broker did not give the offsets of every partition")
+        uncommitted = [tp for tp in partitions if commits[tp].offset < 0]
+        starts = await self._tasks.run(self._offsets.beginning_offsets(uncommitted)) if uncommitted else {}
+        lag = dict.fromkeys((tp.topic for tp in partitions), 0)
+        for tp in partitions:
+            lag[tp.topic] += max(ends[tp] - (starts[tp] if commits[tp].offset < 0 else commits[tp].offset), 0)
+        return lag
+
+
 class KafkaConsumerAdapter(ABC):
     """Abstract Kafka consumer adapter."""
 
@@ -312,6 +388,10 @@ class KafkaConsumerAdapter(ABC):
         """How long no broker has answered; under about 10 while one is there. ``poll`` does not show an outage."""
         return 0.0
 
+    async def lag(self) -> dict[str, int]:
+        """Per subscribed topic, the messages the consumer group has not committed yet."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement lag")
+
     async def seek(self, topic: str, partition: int, offset: int) -> None:
         """Make ``offset`` the next message ``poll`` returns for the partition."""
         raise NotImplementedError(f"{type(self).__name__} does not implement seek")
@@ -335,6 +415,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         self._consumer_settings = consumer_settings
         self._consumer: Any = None
         self._client_tasks: Any = None  # of the current client, never of the one before it
+        self._topics: list[str] = []
 
     async def start(self) -> None:
         """Start the consumer.
@@ -372,6 +453,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
 
     async def subscribe(self, topics: list[str]) -> None:
         """Subscribe to topics."""
+        self._topics = list(topics)
         if self._consumer:
             self._consumer.subscribe(topics)
             logger.info("Subscribed to topics", topics=topics)
@@ -383,6 +465,14 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
     def broker_silent_seconds(self) -> float:
         """How long no broker has answered; infinite without a client."""
         return _broker_silent_seconds(self._consumer._client) if self._consumer else float("inf")
+
+    async def lag(self) -> dict[str, int]:
+        """The group's lag as the broker knows it, not only on the partitions of this member (see ``ConsumerLagReader``).
+
+        A topic that does not exist is left out.
+        """
+        async with ConsumerLagReader(self._kafka_settings) as reader:
+            return await reader.lag(self._consumer_settings.group_id, self._topics)
 
     async def poll(
         self, timeout_ms: int = 1000
@@ -497,6 +587,14 @@ class MockKafkaConsumerAdapter(KafkaConsumerAdapter):
         """Add message to mock queue."""
         self._messages.append((topic, partition, offset, value))
         self._wake.set()
+
+    async def lag(self) -> dict[str, int]:
+        """Per subscribed topic, the queued messages that are not committed."""
+        lag = dict.fromkeys(self._subscribed_topics, 0)
+        for topic, partition, offset, _ in self._messages:
+            if topic in lag and offset >= self._committed_offsets.get((topic, partition), 0):
+                lag[topic] += 1
+        return lag
 
     def get_committed_offsets(self) -> dict[tuple[str, int], int]:
         """Get committed offsets."""
@@ -652,11 +750,19 @@ class EventConsumer:
         """How long no broker has answered. ``metrics.last_poll_at`` moves on during an outage."""
         return self._consumer.broker_silent_seconds()
 
+    async def lag(self) -> dict[str, int]:
+        """Per topic, the messages the group has not committed yet; their sum goes to ``metrics.current_lag``."""
+        lag = await self._consumer.lag()
+        self._metrics.current_lag = sum(lag.values())
+        return lag
+
     def register_handler(self, event_type: str, handler: EventHandler) -> None:
         """Register handler for specific event type."""
         if event_type not in self._handlers:
             self._handlers[event_type] = []
         self._handlers[event_type].append(handler)
+        # At 0 from the start: increase() misses the first failure of a series that is born at 1.
+        CONSUMER_HANDLER_FAILURES.labels(group=self._consumer_group, event_type=event_type)
         logger.info("Handler registered", event_type=event_type)
 
     def register_default_handler(self, handler: EventHandler) -> None:
@@ -938,16 +1044,20 @@ class EventConsumer:
 
         # 5. Attempt loop: retried in place, each attempt bounded by the handler timeout.
         last_error: Exception | None = None
+        # The type of the validated event, never the text the producer sent.
+        failures = CONSUMER_HANDLER_FAILURES.labels(group=self._consumer_group, event_type=event.event_type)
         for attempt in range(1, self._max_attempts + 1):
             try:
                 await asyncio.wait_for(self._run_handlers(handlers, event), timeout=self._handler_timeout_seconds)
             except NonRetryableEventError as exc:
+                failures.inc()
                 logger.error("event_handler_rejected", attempt=attempt, error_type=type(exc).__name__, **log_ctx)
                 return await self._dead_letter(
                     coords, value=payload, event=event, error=exc, attempts=attempt, retriable=False
                 )
             except Exception as exc:  # IF-05: any other handler error is retried in place
                 last_error = exc
+                failures.inc()
                 logger.warning(
                     "event_handler_attempt_failed", attempt=attempt, max_attempts=self._max_attempts,
                     error_type=type(exc).__name__, **log_ctx,

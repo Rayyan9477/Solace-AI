@@ -63,6 +63,12 @@ _COLUMNS_SQL = (
 # OutboxRecord.source_service is stored in event_outbox.source_service VARCHAR(64) NOT NULL.
 _SOURCE_SERVICE_MAX_LENGTH = 64
 
+# MVP-353: how long a read for the metrics may wait for a connection, and then for its release. asyncpg applies
+# the timeout of ``acquire`` to the release too, and closes a connection that does not answer. Without one, the
+# release after a cancelled query waits until TCP gives up on a dead connection (about 15 minutes), and the
+# caller's own timeout is already spent.
+_METRICS_ACQUIRE_TIMEOUT_SECONDS = 3.0
+
 
 async def verify_event_tables(conn: Any, tables: Iterable[str] = EVENT_TABLES) -> None:
     """Check that ``tables`` exist in the current schema with every column slot 010 creates.
@@ -216,7 +222,8 @@ class PostgresOutboxStore:
         MVP-133: the claim is scoped to this store's ``source_service`` ($3), which
         applies to both branches (a due PENDING row and a stale PUBLISHING reclaim), so
         a service never claims, backs off or reclaims another service's rows. The
-        ``status IN`` term matches the partial index ``ix_event_outbox_claimable``.
+        ``status IN`` term and the ORDER BY match the partial index ``ix_event_outbox_claimable``,
+        so a poll does not sort the backlog.
 
         MVP-264: the claimed rows carry ``claim_token`` (a fresh one when omitted). Every
         transition below acts only on a row still PUBLISHING, and, when it is given a token,
@@ -256,6 +263,23 @@ class PostgresOutboxStore:
                 None if only_topics is None else list(only_topics), never_sent,
             )
             return sorted((self._row_to_record(row) for row in rows), key=claim_order)
+
+    @property
+    def source_service(self) -> str:
+        """The service whose rows this store writes and claims."""
+        return self._source_service
+
+    async def pending_stats(self) -> tuple[int, float]:
+        """How many of this service's rows are unsent, and the age of the oldest in seconds (see ``OutboxStore``)."""
+        async with self._pool.acquire(timeout=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
+            row = await conn.fetchrow(
+                """SELECT COUNT(*) AS pending,
+                          GREATEST(EXTRACT(EPOCH FROM now() - MIN(created_at)), 0)::float8 AS oldest_seconds
+                   FROM event_outbox
+                   WHERE source_service = $1 AND status IN ('PENDING', 'PUBLISHING')""",
+                self._source_service,
+            )
+        return row["pending"], row["oldest_seconds"]
 
     async def mark_published(
         self, record_id: UUID, *, claim_token: UUID | None = None
@@ -629,7 +653,7 @@ class PostgresDLQStore:
 
     async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
         """Count unresolved records per consumer group."""
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire(timeout=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
             rows = await conn.fetch(
                 """SELECT consumer_group, COUNT(*) AS cnt FROM event_dead_letter
                    WHERE NOT resolved AND consumer_group = ANY($1::text[])

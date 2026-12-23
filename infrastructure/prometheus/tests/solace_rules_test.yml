@@ -401,6 +401,8 @@ tests:
         values: '0x60'
       - series: 'solace_consumer_lag{service="safety-service",group="solace-group-analytics",topic="solace.safety"}'
         values: '0x60'
+      - series: 'solace_dlq_unresolved{group="outbox:user-service"}'
+        values: '0x60'
     alert_rule_test:
       - {eval_time: 9m30s, alertname: CrisisMetricMissing, exp_alerts: []}
       - eval_time: 10m30s
@@ -414,6 +416,10 @@ tests:
             exp_annotations: *missing
           - exp_labels: {severity: page, path: crisis, metric: solace_outbox_oldest_pending_seconds, service: safety-service}
             exp_annotations: *missing
+          - exp_labels: {severity: page, path: crisis, metric: solace_dlq_unresolved, group: solace-group-notifications}
+            exp_annotations: *missing
+          - exp_labels: {severity: page, path: crisis, metric: solace_dlq_unresolved, group: "outbox:safety-service"}
+            exp_annotations: *missing
 
   - name: gauges at 0 are not missing, and a restart is too short to matter
     interval: 15s
@@ -423,6 +429,10 @@ tests:
       - series: 'solace_consumer_lag{service="user-service",group="solace-group-notifications",topic="solace.safety"}'
         values: '0x120'
       - series: 'solace_outbox_oldest_pending_seconds{service="safety-service"}'
+        values: '0x120'
+      - series: 'solace_dlq_unresolved{group="solace-group-notifications"}'
+        values: '0x40 stale _x8 0x60'
+      - series: 'solace_dlq_unresolved{group="outbox:safety-service"}'
         values: '0x120'
     alert_rule_test:
       - {eval_time: 12m, alertname: CrisisMetricMissing, exp_alerts: []}
