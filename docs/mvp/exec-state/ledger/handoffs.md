@@ -412,3 +412,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.4) WS-17.12: move _require_session_owner from api.py into MemoryService (SessionOwnershipError mapped to 404 'Session not found') and drop the private attribute access. The HTTP tests already pin the behaviour.
 - [ ] (from WS-17.4) WS-17.13: /retrieve already logs query_present and query_length, and no memory API route logs request free text. The exception text in domain and repository logs is still open.
 - [ ] (from WS-17.4) WS-07.9: memory GET /status requires READ_MEMORY, now pinned with personality-service.
+- [ ] (from WS-04.8) WS-10.10, 14.10, 16.8, 16.9, 17.5, 18.4: use runtime.phi_codec. It is None only when a dev start could not build it, and /ready is then 503; never write plaintext in that case.
+- [ ] (from WS-04.8) Service suites that start the runtime with handles_phi=True: call reset_phi_codec() before and after any fixture that changes ENCRYPTION_* or strictness.
+- [ ] (from WS-04.8) WS-12.12: on plain compose dev, safety-service now activates the legacy configure_phi_encryption, because the dev key is no longer blank.
+- [ ] (from WS-04.8) WS-10.10, 14.10 and later: rows that a dev stack writes with the public dev key are not protected; dev holds synthetic data only.
