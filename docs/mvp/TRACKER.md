@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 150 | 8 | 59 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 149 | 9 | 59 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 14 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 35 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 36 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 19 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -266,7 +266,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-15.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-154-screen-every-therapy-message-with-the-shared-lexicon-before-any-memory-or-llm-io) | Screen every therapy message with the shared lexicon before any memory or LLM I/O | medium | safety-critical | Opus | no | - | MVP-195, MVP-321 | `review` | built and reviewed clean, tree 387f2dd; held patch until W1 closes and its landing gate is met (parity on the closed word list) |
 | [WS-16.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-165-publish-at-most-one-categories-only-safetycrisisdetected-per-turn-with-the-turn-id-from-assess-and-extract-symptoms) | Publish at most one categories-only `safety.crisis.detected` per turn, with the turn id, from `/assess` and `/extract-symptoms` | medium | safety-critical | Opus | no | WS-16.4 | MVP-121, MVP-253, MVP-260, MVP-262 | `todo` |  |
 | [WS-08.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-082-login-refuses-unverified-accounts-in-every-strict-environment-and-never-lets-a-lock-through-verify-email-takes-the-emailed-token) | Login refuses unverified accounts in every strict environment and never lets a lock through; verify-email takes the emailed token | medium | security-critical | Opus | no | WS-08.1 | MVP-213, MVP-219 | `review` | built and reviewed clean, tree 5ca250b; held patch until the W1 barrier |
-| [WS-15.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-155-publish-one-categories-only-safetycrisisdetected-per-therapy-crisis-turn) | Publish one categories-only `safety.crisis.detected` per therapy crisis turn | high | safety-critical | Opus | no | WS-15.4 | MVP-094 | `todo` |  |
+| [WS-15.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-155-publish-one-categories-only-safetycrisisdetected-per-therapy-crisis-turn) | Publish one categories-only `safety.crisis.detected` per therapy crisis turn | high | safety-critical | Opus | no | WS-15.4 | MVP-094 | `in-progress` | stacked on held patches |
 | [WS-16.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-166-the-crisis-phase-is-server-side-and-sticky-for-the-crisis-watch-and-a-crisis-turn-asks-the-safety-question) | The CRISIS phase is server-side and sticky for the crisis watch, and a crisis turn asks the safety question | medium | safety-critical | Opus | no | WS-16.5 | MVP-122, MVP-123 | `todo` |  |
 | [WS-08.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-083-argon2-hashing-and-verification-run-off-the-event-loop-on-every-password-route) | Argon2 hashing and verification run off the event loop on every password route | medium | security-critical | Sonnet | no | WS-08.2 | MVP-210 | `review` | built and reviewed clean, tree 68d9101; held patch until the W1 barrier |
 | [WS-10.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1010-durable-encrypted-postgres-checkpointer-with-ttl-prune-and-erasure) | Durable, encrypted Postgres checkpointer with TTL, prune and erasure | high | security-critical | Opus | yes | - | MVP-066 | `todo` | From WS-01.F2 review (important): PYSEC-2026-83 fix is opt-in - assert under LANGGRAPH_STRICT_MSGPACK=true that a msgpack EXT payload naming operator.add is not executed, and an OrchestratorState round-trip still works |
