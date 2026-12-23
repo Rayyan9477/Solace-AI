@@ -478,3 +478,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.4) WS-09.15: the personality ADOPTERS conditions are met (solace_security.phi_codec import, active_key_id, no legacy encryptor name).
 - [ ] (from WS-18.4) WS-18.5: the database lock orders the writes for one user but does not merge them. Two detections that each read the old profile still overwrite each other, so the per-user lock around read, apply and persist is still needed.
 - [ ] (controller) W2 landing: WS-18.4 and WS-18.5 land together (a read failure must not overwrite a stored profile)
+- [ ] (from WS-18.10) WS-07 request table, analytics half: done (no unguarded service route in analytics).
+- [ ] (from WS-18.10) WS-18.13 or the consumer owner: move the number check into consumer.py so it covers the event-plane path too.
+- [ ] (from WS-18.10) WS-18.13 or the consumer owner: catch OverflowError for detection_layer so the crisis event is still counted.
+- [ ] (from WS-18.10) Withdraw the two event-plane hand-offs from the first report (non-finite scores and string durations; detection_layer Infinity). The event schemas already refuse NaN and infinite scores, turn a string duration into an integer and hold detection_layer to 1..4.
+- [ ] (from WS-18.10) To the owner of src/solace_events/schemas.py: technique and model_used are plain str with no length limit, so the event plane can still carry long or free text in those two labels.
+- [ ] (from WS-18.10) Unchanged from round 1: on the event plane, technique and model_used are plain str in the schemas, with no length limit.

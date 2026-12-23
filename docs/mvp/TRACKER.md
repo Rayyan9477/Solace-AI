@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 187 | 9 | 21 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 185 | 10 | 22 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 17 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 19 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 3 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -303,9 +303,9 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-176-memory-reads-decode-the-migrated-schema-filter-before-limit-and-never-fall-back-silently) | Memory reads decode the migrated schema, filter before LIMIT and never fall back silently | high | security-critical | Opus | yes | WS-17.5 | MVP-061, MVP-149, MVP-283 | `in-progress` | stacked on held patches |
 | [WS-17.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-177-crisis-retention-through-the-shared-lexicon-safety-critical-records-are-never-evicted) | Crisis retention through the shared lexicon; safety-critical records are never evicted | medium | safety-critical | Opus | no | WS-17.5 | MVP-144 | `todo` |  |
 | [WS-17.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-178-the-context-assembler-renders-chronological-order-and-keeps-the-newest-turns-within-budget) | The context assembler renders chronological order and keeps the newest turns within budget | medium | standard | Sonnet | no | - | MVP-146, MVP-147 | `review` | built and reviewed clean, tree 02e71e5; held patch until the W1 barrier |
-| [WS-18.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1810-eventsingest-requires-write_analytics-and-counts-the-fields-it-is-given) | /events/ingest requires WRITE_ANALYTICS and counts the fields it is given | low | security-critical | Opus | no | WS-18.9 | MVP-235 | `in-progress` | stacked on held patches |
+| [WS-18.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1810-eventsingest-requires-write_analytics-and-counts-the-fields-it-is-given) | /events/ingest requires WRITE_ANALYTICS and counts the fields it is given | low | security-critical | Opus | no | WS-18.9 | MVP-235 | `review` | built and reviewed clean, tree 75c9813; held patch until the W1 barrier |
 | [WS-18.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-187-empty-sources-and-zero-sample-counts-are-rejected-before-any-state-change-errors-carry-no-exception-text) | Empty sources and zero sample counts are rejected before any state change; errors carry no exception text | low | standard | Sonnet | no | WS-18.6 | MVP-303, MVP-306 | `todo` |  |
-| [WS-10.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1012-negation-aware-emotion-scoring) | Negation-aware emotion scoring | high | safety-critical | Sonnet | no | - | MVP-074 | `todo` |  |
+| [WS-10.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1012-negation-aware-emotion-scoring) | Negation-aware emotion scoring | high | safety-critical | Sonnet | no | - | MVP-074 | `in-progress` | early W2 task |
 | [WS-10.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1013-word-bounded-chat-topics-templates-only-for-short-formulaic-messages) | Word-bounded chat topics; templates only for short formulaic messages | high | safety-critical | Sonnet | no | WS-10.11 | MVP-075 | `todo` |  |
 | [WS-10.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1014-progress-updates-reach-therapy-active-treatment-is-honoured) | Progress updates reach therapy; active treatment is honoured | medium | safety-critical | Opus | no | - | MVP-165 | `todo` |  |
 | [WS-10.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1015-history-stores-exactly-the-reply-the-user-was-shown) | History stores exactly the reply the user was shown | low | standard | Sonnet | no | WS-10.10 | MVP-298 | `todo` |  |
@@ -319,7 +319,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1717-memory-verifies-the-orchestrator-to-memory-provider-contract-with-obo-tokens-and-uuid5-session-ids) | Memory verifies the orchestrator-to-memory provider contract with obo tokens and uuid5 session ids | high | standard | Sonnet | no | WS-11.12, WS-17.4 | MVP-065, MVP-357 | `todo` |  |
 | [WS-17.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1718-memory-verifies-the-therapy-to-memory-provider-contract-with-forwarded-obo-tokens) | Memory verifies the therapy-to-memory provider contract with forwarded obo tokens | medium | standard | Sonnet | no | WS-15.10, WS-17.4 | MVP-357 | `todo` |  |
 | [WS-17.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-179-context-assembly-reads-durable-history-the-previous-summary-known-facts-and-safety-categories) | Context assembly reads durable history, the previous summary, known facts and safety categories | medium | security-critical | Opus | no | WS-17.6, WS-17.7, WS-17.8 | MVP-146 | `todo` |  |
-| [WS-18.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1811-events-are-bucketed-at-their-own-time-naive-query-times-mean-utc-and-back-dated-records-cannot-crash-the-store) | Events are bucketed at their own time, naive query times mean UTC, and back-dated records cannot crash the store | low | standard | Sonnet | no | WS-18.10 | MVP-237, MVP-241 | `todo` |  |
+| [WS-18.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1811-events-are-bucketed-at-their-own-time-naive-query-times-mean-utc-and-back-dated-records-cannot-crash-the-store) | Events are bucketed at their own time, naive query times mean UTC, and back-dated records cannot crash the store | low | standard | Sonnet | no | WS-18.10 | MVP-237, MVP-241 | `in-progress` | stacked on held patches |
 | [WS-18.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-188-personality-routes-enforce-receiver-side-permissions-the-acting-user-and-the-orchestrator-contract) | Personality routes enforce receiver-side permissions, the acting user and the orchestrator contract | blocker | security-critical | Opus | no | WS-11.11, WS-18.7 | MVP-022, MVP-314 | `todo` |  |
 
 ## W3: Privacy controls

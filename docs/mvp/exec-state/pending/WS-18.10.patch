@@ -1,0 +1,669 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.10-report.md b/docs/mvp/exec-state/reports/WS-18.10-report.md
+new file mode 100644
+index 0000000..99b0ef5
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.10-report.md
+@@ -0,0 +1,104 @@
++# WS-18.10: /events/ingest requires WRITE_ANALYTICS and counts the fields it is given
++
++Base tree `0aaceda6d6dfccefcc0643579248ee9c2d6a7867` (on top of the held WS-18.9 commit).
++
++## Files
++- `services/analytics-service/src/api.py`: `require_service_permission(WRITE_ANALYTICS)`; payload keys at top level
++  except `event_type`, `user_id`, `session_id`, `metadata`; server-set metadata overrides the caller's;
++  `source_service` is the caller; refusing stubs in the `ImportError` branch; refusal of unusable numeric fields.
++- `services/analytics-service/src/consumer.py`: `process_event` failure log is `event_type` and `error_type` only.
++- `services/analytics-service/tests/test_api.py`: the service override also grants `service:write:analytics`.
++- `services/analytics-service/tests/test_mvp_235_ingest_payload.py`: new.
++
++## RED
++- Before the change: the brief's two cases failed (`risk_level NONE / layer 1` instead of `CRITICAL / 3`;
++  `200 == 403`), as did the no-default-grant cases, the server-set field case (caller's `event_id` won), both bad-value
++  cases (`accepted: True`) and the stub case (`no attribute 'require_service_permission'`).
++- Numeric fields, after the first GREEN: 8 failed, 16 passed (`accepted` True for NaN, inf, negative engagement,
++  string/NaN/bool duration, 1e30 and dict generation time).
++
++## GREEN and regression
++- `services/analytics-service/tests`: 242 passed.
++- `tests/bootstrap/test_service_conformance.py`: 21 passed.
++- ruff: the new test file is clean; `api.py` and `consumer.py` have the same findings as at base (none added).
++
++## Proposed rulings
++- Ruling: the failure log in `process_event` is `event_type` and `error_type` (one line of WS-18.13 taken early) - this
++  task widens what it would log - cost if wrong: none.
++- Ruling: REST ingest refuses `duration_seconds`, `generation_time_ms` and `user_engagement_score` that are not finite
++  numbers in 0..1e12 (only the score may be a string) - the payload now reaches the handlers; a stored NaN or infinity
++  made later queries of that metric raise `ValidationError`, and a string duration is repeated 1000 times in memory -
++  cost if wrong: a caller sending a string duration gets `accepted: false`.
++
++## Hand-offs
++- WS-07 request table, analytics half: done (no unguarded service route in analytics).
++- WS-18.13 or the consumer's owner: the event-plane path still takes non-finite engagement scores and string durations;
++  the number check belongs in `consumer.py`, which would cover both paths.
++- Same owner: `detection_layer: Infinity` raises `OverflowError` (only `TypeError`/`ValueError` are caught), so that
++  crisis event is not counted. REST answers `accepted: false`.
++
++## Concerns
++- Payload strings (`crisis_level`, `risk_level`, `modality`, `technique`, `severity`, `priority`) become metric labels
++  and, for safety events, info-log fields, with no length or value limit. Only a holder of the explicit grant can send
++  them over REST (D-03: no service holds it).
++
++## Not verified
++- A real service token with an explicit grant (tests override `get_current_service`), and no live stack.
++- No full-repo suite run.
++
++## Fix round 1
++Where this section differs from the text above, this section holds.
++
++- R0-SPEC-1, R0-CRITICAL-1, R0-CRITICAL-2, R0-CRITICAL-3: closed. `api.py` now has one table, `_COUNTED_FIELDS`, with a
++  check for every payload field the handlers count. A bad value gets the fixed `accepted: false` before the consumer runs.
++  - Closed vocabularies, read from the event schemas: `crisis_level`, `risk_level`, `priority`, `modality`,
++    `primary_hypothesis.severity`.
++  - Tokens (1 to 100 of `A-Za-z0-9._:/-`): `technique`, `model_used`.
++  - Numbers: score 0..1 (string at most 32 characters), `stepped_care_level` whole 0..4, `detection_layer` whole 1..4,
++    the two durations 0..1e12.
++- Same class, not in the findings: `event_type` is also a metric name, a label and an info-log field, and took free text
++  after its prefix. It must now be a dotted lowercase name (else 422, as for a bad prefix).
++- RED: 89 failed, 55 passed in `test_mvp_235_ingest_payload.py`. GREEN: 144 passed.
++- Mutation: 18 mutants of the new checks on a copy, all killed.
++- Regression: `services/analytics-service/tests` 361 passed; `test_service_conformance.py` 21 passed. ruff: 18 findings
++  in `api.py`, the same number as at base.
++- Test setup changed: `test_mvp_235_bad_value_is_refused_and_not_logged` used a bad `stepped_care_level`, which is now
++  refused earlier. A handler that raises with the payload text replaces it; every assertion is kept, and the two old
++  values moved to the unusable-number test.
++
++### Rulings (replace the second one above)
++- Ruling: REST ingest refuses a counted field outside the event schema's limits - the event plane checks the same limits
++  and the values become labels, log fields and gauges - cost if wrong: a caller with a lower-case level or a numeric
++  string gets `accepted: false`.
++- Ruling: `technique` and `model_used` are tokens without spaces - a space would let free text through - cost if wrong: a
++  REST caller must send `thought_record`, not the display name "Thought Record" the therapy service uses.
++- Ruling: null still means absent, as before.
++
++### Corrected hand-offs
++- The two event-plane hand-offs above are withdrawn: the schemas already refuse NaN and infinite scores, turn a string
++  duration into an integer and hold `detection_layer` to 1..4.
++- Left for the event plane: `technique` and `model_used` are plain `str` in the schemas, with no length limit.
++
++### Concern
++- A token can still be a made-up word, so a grant holder can create many distinct `technique`, `model_used` or event-type
++  labels. The first concern above is otherwise closed.
++
++## Fix round 2
++Where this section differs from the text above, this section holds.
++
++- WS-18.10-R1-CRITICAL-1: closed, in `api.py` only. `ingest_event` now removes null payload values, and null keys inside
++  `primary_hypothesis`, before the check and the handlers. A null field gets the handler's default, as an absent one does.
++- Class: the new test sends null and absent for every payload field the handlers read, in all six counted categories, and
++  compares the stored metrics and labels. The event plane needs no change: its schemas refuse null for each label field
++  and for `stepped_care_level`; only `primary_hypothesis` may be null, and its handler already reads that as `unknown`.
++- RED: 4 failed, 151 passed in `test_mvp_235_ingest_payload.py` (escalation, therapy, and diagnosis with a null
++  `stepped_care_level` and with a null `severity`). GREEN: 155 passed.
++- Mutation, on a copy: 4 of 5 mutants killed. The survivor removes the reserved-key filter and changes no behaviour,
++  because the server-set keys are written after the payload and replace it.
++- Regression: `services/analytics-service/tests` 372 passed; `test_service_conformance.py` 21 passed. ruff: 18 findings in
++  `api.py`, the same number as at base; the test file is clean.
++
++### Ruling (replaces "null still means absent, as before")
++- Ruling: REST ingest treats a null payload field as absent. This was not true before this round for `priority`,
++  `modality`, `technique`, `severity`, `stepped_care_level` and an escalation's `crisis_level` - a null became the label
++  "None" or cost the event - cost if wrong: a caller that sends null by mistake is counted under the default label.
+diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
+index 7f1b35c..3ab8730 100644
+--- a/services/analytics-service/src/api.py
++++ b/services/analytics-service/src/api.py
+@@ -9,14 +9,20 @@ Principles: Clean API Design, Request Validation, Response Caching
+ """
+ from __future__ import annotations
+ 
++import re
++from collections.abc import Callable
+ from datetime import datetime, timedelta, timezone
+-from typing import Any, Literal
++from decimal import Decimal, InvalidOperation
++from typing import Any, Literal, get_args
+ from uuid import UUID
+ 
+ from fastapi import APIRouter, HTTPException, Query, Depends, status
+ from pydantic import BaseModel, Field, field_validator
+ import structlog
+ 
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import ClinicalHypothesis, EscalationTriggeredEvent, TherapyModality
++
+ try:
+     from .aggregations import (
+         AggregationWindow,
+@@ -55,12 +61,15 @@ try:
+         get_current_user,
+         get_current_service,
+         require_roles,
++        require_service_permission,
+     )
++    from solace_security.service_auth import ServicePermission
+ except ImportError:
+     import warnings as _warnings
+     _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
+ 
+     from dataclasses import dataclass, field as _field
++    from enum import Enum as _Enum
+     from uuid import UUID as _UUID
+ 
+     @dataclass
+@@ -81,6 +90,12 @@ except ImportError:
+     def require_roles(*roles):
+         return get_current_user
+ 
++    class ServicePermission(str, _Enum):
++        WRITE_ANALYTICS = "service:write:analytics"
++
++    def require_service_permission(*permissions):
++        return get_current_service
++
+ logger = structlog.get_logger(__name__)
+ 
+ router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+@@ -237,6 +252,9 @@ class ServiceStatsResponse(BaseModel):
+     consumer: dict[str, Any]
+ 
+ 
++_EVENT_TYPE = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)+")
++
++
+ class IngestEventRequest(BaseModel):
+     """Request model for event ingestion."""
+     event_type: str = Field(min_length=1, max_length=100)
+@@ -252,9 +270,91 @@ class IngestEventRequest(BaseModel):
+         valid_prefixes = ("session.", "safety.", "diagnosis.", "therapy.", "memory.", "personality.", "system.")
+         if not any(v.startswith(p) for p in valid_prefixes):
+             raise ValueError(f"Event type must start with one of: {valid_prefixes}")
++        # The type is a metric name, a label and a log field, so it must not carry free text.
++        if not _EVENT_TYPE.fullmatch(v):
++            raise ValueError("Event type must be a dotted lowercase name")
+         return v
+ 
+ 
++# Payload keys that would replace the validated request fields or the server-set metadata.
++_RESERVED_EVENT_KEYS = frozenset({"event_type", "user_id", "session_id", "metadata"})
++
++
++_LABEL_TOKEN = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
++_MAX_SCORE_CHARS = 32
++
++
++def _one_of(allowed: Any) -> Callable[[Any], bool]:
++    """Check for a field with a closed vocabulary."""
++    values = frozenset(allowed)
++    return lambda value: isinstance(value, str) and value in values
++
++
++def _is_token(value: Any) -> bool:
++    """A short identifier, never free text."""
++    return isinstance(value, str) and _LABEL_TOKEN.fullmatch(value) is not None
++
++
++def _whole(low: int, high: int) -> Callable[[Any], bool]:
++    """Check for a whole number in range."""
++    return lambda value: isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
++
++
++def _is_duration(value: Any) -> bool:
++    """A number in range; the comparison is false for NaN."""
++    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 10**12
++
++
++def _is_score(value: Any) -> bool:
++    """A finite 0..1 score; a Decimal arrives as a string."""
++    if isinstance(value, bool) or not isinstance(value, int | float | str):
++        return False
++    if isinstance(value, str) and len(value) > _MAX_SCORE_CHARS:
++        return False
++    try:
++        number = Decimal(str(value))
++    except InvalidOperation:
++        return False
++    return number.is_finite() and 0 <= number <= 1
++
++
++# Every payload field that the handlers count, with the event schema's own limits. The event plane has
++# checked them; here they come straight from the caller and become metric values, metric labels and log
++# fields. One stored value that is not a finite number or a plain string breaks every later query of its
++# metric, and free text would put patient content in the logs.
++_COUNTED_FIELDS: dict[str, Callable[[Any], bool]] = {
++    "duration_seconds": _is_duration,
++    "generation_time_ms": _is_duration,
++    "user_engagement_score": _is_score,
++    "stepped_care_level": _whole(0, 4),
++    "detection_layer": _whole(1, 4),
++    "crisis_level": _one_of(level.value for level in CrisisLevel),
++    "risk_level": _one_of(level.value for level in CrisisLevel),
++    "priority": _one_of(get_args(EscalationTriggeredEvent.model_fields["priority"].annotation)),
++    "modality": _one_of(modality.value for modality in TherapyModality),
++    "technique": _is_token,
++    "model_used": _is_token,
++}
++_is_severity = _one_of(get_args(ClinicalHypothesis.model_fields["severity"].annotation))
++
++
++def _event_fields(payload: dict[str, Any]) -> dict[str, Any]:
++    """The payload without reserved keys and nulls: a handler's default applies to an absent key only."""
++    fields = {k: v for k, v in payload.items() if k not in _RESERVED_EVENT_KEYS and v is not None}
++    hypothesis = fields.get("primary_hypothesis")
++    if isinstance(hypothesis, dict):
++        fields["primary_hypothesis"] = {k: v for k, v in hypothesis.items() if v is not None}
++    return fields
++
++
++def _is_countable(fields: dict[str, Any]) -> bool:
++    """Whether every counted field that is present has a usable value."""
++    hypothesis = fields.get("primary_hypothesis")
++    if isinstance(hypothesis, dict) and "severity" in hypothesis and not _is_severity(hypothesis["severity"]):
++        return False
++    return all(is_usable(fields[key]) for key, is_usable in _COUNTED_FIELDS.items() if key in fields)
++
++
+ class IngestEventResponse(BaseModel):
+     """Response model for event ingestion."""
+     accepted: bool
+@@ -448,29 +548,32 @@ async def get_report(
+ @router.post("/events/ingest", response_model=IngestEventResponse)
+ async def ingest_event(
+     request: IngestEventRequest,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(
++        require_service_permission(ServicePermission.WRITE_ANALYTICS.value)
++    ),
+     consumer: AnalyticsConsumer = Depends(get_consumer),
+ ) -> IngestEventResponse:
+     """Ingest an event for analytics processing."""
+     from uuid import uuid4
+ 
+     event_id = uuid4()
++    fields = _event_fields(request.payload)
++    # The handlers read event fields at top level, as on the event plane.
+     event_data = {
++        **fields,
+         "event_type": request.event_type,
+         "user_id": str(request.user_id),
+         "session_id": str(request.session_id) if request.session_id else None,
+         "metadata": {
++            **request.metadata,
+             "event_id": str(event_id),
+             "timestamp": datetime.now(timezone.utc).isoformat(),
+             "correlation_id": str(uuid4()),
+-            "source_service": "api-ingest",
+-            **request.metadata,
++            "source_service": service.service_name,
+         },
+-        # Payload stored under its own key to prevent field override attacks
+-        "payload": request.payload,
+     }
+ 
+-    success = await consumer.process_event(event_data)
++    success = _is_countable(fields) and await consumer.process_event(event_data)
+ 
+     if success:
+         logger.info("event_ingested", event_id=str(event_id), event_type=request.event_type)
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index 7f69c85..c9edbbd 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -440,7 +440,9 @@ class AnalyticsConsumer:
+ 
+         except Exception as e:
+             self._metrics.record_failure()
+-            logger.error("event_processing_failed", error=str(e), event_data=event_data)
++            # No message and no event: both carry the caller's payload (PHI).
++            logger.error("event_processing_failed", event_type=str(event_data.get("event_type")),
++                         error_type=type(e).__name__)
+             return False
+ 
+     async def handle_event(self, event: BaseEvent) -> None:
+diff --git a/services/analytics-service/tests/test_api.py b/services/analytics-service/tests/test_api.py
+index 5e4f143..643d45e 100644
+--- a/services/analytics-service/tests/test_api.py
++++ b/services/analytics-service/tests/test_api.py
+@@ -43,7 +43,7 @@ def app(analytics_aggregator, report_service, analytics_consumer):
+     )
+     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+         service_name="test-service",
+-        permissions=["analytics:read", "analytics:write", "events:ingest"],
++        permissions=["analytics:read", "analytics:write", "events:ingest", "service:write:analytics"],
+     )
+     return app
+ 
+diff --git a/services/analytics-service/tests/test_mvp_235_ingest_payload.py b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+new file mode 100644
+index 0000000..bae2b0e
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+@@ -0,0 +1,329 @@
++"""MVP-235: REST-ingested events are counted from their payload and need WRITE_ANALYTICS (WS-18.10)."""
++from __future__ import annotations
++
++import importlib.util
++import json
++import sys
++from pathlib import Path
++from unittest.mock import MagicMock
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI, HTTPException
++from fastapi.testclient import TestClient
++
++SRC = Path(__file__).parent.parent / "src"
++sys.path.insert(0, str(SRC))
++from api import IngestEventRequest, router, set_dependencies  # noqa: E402
++from pydantic import ValidationError  # noqa: E402
++
++from solace_common.enums import CrisisLevel  # noqa: E402
++from solace_events.schemas import TherapyModality  # noqa: E402
++from solace_security.middleware import (  # noqa: E402
++    AuthenticatedService,
++    AuthenticatedUser,
++    find_unguarded_service_routes,
++    get_current_service,
++    get_current_user,
++)
++from solace_security.service_auth import (  # noqa: E402
++    ServiceIdentity,
++    ServicePermission,
++    resolve_service_permissions,
++)
++
++URL = "/api/v1/analytics/events/ingest"
++CRISIS = {"event_type": "safety.crisis.detected",
++          "payload": {"crisis_level": "CRITICAL", "detection_layer": 3, "event_type": "system.spoof"}}
++GRANT = [ServicePermission.WRITE_ANALYTICS.value]
++REFUSED = {"accepted": False, "event_id": None, "message": "Event processing failed"}
++FREE_TEXT = "SENTINEL patient said this"
++
++
++def _app(aggregator, reports, consumer, permissions) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router)
++    set_dependencies(aggregator, reports, consumer)
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="orchestrator-service", permissions=permissions)
++    return app
++
++
++def test_mvp_235_payload_fields_reach_the_counters(analytics_aggregator, report_service, analytics_consumer) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    response = TestClient(app).post(URL, json={**CRISIS, "user_id": str(uuid4())})
++    assert response.status_code == 200 and response.json()["accepted"] is True
++    buckets = analytics_aggregator.store._buckets["safety.crisis_events"]
++    assert [b.labels for b in buckets.values()] == [{"risk_level": "CRITICAL", "detection_layer": "3"}]
++
++
++def test_mvp_235_ingest_requires_write_analytics(analytics_aggregator, report_service, analytics_consumer) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, [ServicePermission.READ_SAFETY.value])
++    response = TestClient(app).post(URL, json={**CRISIS, "user_id": str(uuid4())})
++    assert response.status_code == 403
++    assert find_unguarded_service_routes(app) == []
++    assert "safety.crisis_events" not in analytics_aggregator.store._buckets
++
++
++@pytest.mark.parametrize("identity", list(ServiceIdentity))
++def test_mvp_235_no_service_holds_the_grant_by_default(
++    identity, analytics_aggregator, report_service, analytics_consumer
++) -> None:
++    permissions = resolve_service_permissions(identity.value)
++    app = _app(analytics_aggregator, report_service, analytics_consumer, permissions)
++    assert TestClient(app).post(URL, json={**CRISIS, "user_id": str(uuid4())}).status_code == 403
++
++
++def test_mvp_235_caller_cannot_override_reserved_or_server_set_fields(
++    analytics_aggregator, report_service, analytics_consumer
++) -> None:
++    seen = []
++
++    async def capture(event) -> None:
++        seen.append(event)
++
++    analytics_consumer.processor.register_default_handler(capture)
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    user_id, spoof = uuid4(), str(uuid4())
++    response = TestClient(app).post(URL, json={
++        "event_type": "session.started",
++        "user_id": str(user_id),
++        "payload": {"event_type": "system.spoof", "user_id": spoof, "session_id": spoof,
++                    "metadata": {"source_service": "spoof"}, "channel": "web"},
++        "metadata": {"event_id": spoof, "timestamp": "1999-01-01T00:00:00+00:00", "correlation_id": spoof,
++                     "source_service": "safety-service", "trace": "kept"},
++    })
++
++    assert response.json()["accepted"] is True
++    (event,) = seen
++    assert event.event_type == "session.started"
++    assert event.user_id == user_id
++    assert event.session_id is None and event.payload["session_id"] is None
++    assert event.event_id == UUID(response.json()["event_id"])
++    assert event.timestamp.year > 1999
++    assert event.correlation_id != UUID(spoof)
++    assert event.source_service == "orchestrator-service"
++    assert event.payload["metadata"]["source_service"] == "orchestrator-service"
++    assert event.payload["metadata"]["trace"] == "kept"
++    assert event.payload["channel"] == "web"
++
++
++@pytest.mark.parametrize(("event_type", "payload"), [
++    ("diagnosis.completed", {"note": "SENTINEL-free-text"}),
++    ("diagnosis.completed", {"note": {"SENTINEL-free-text": 1}}),
++])
++def test_mvp_235_bad_value_is_refused_and_not_logged(
++    event_type, payload, analytics_aggregator, report_service, analytics_consumer, monkeypatch
++) -> None:
++    log = MagicMock()
++    monkeypatch.setattr(sys.modules[type(analytics_consumer).__module__], "logger", log)
++
++    async def fail(event) -> None:  # a handler error whose message carries the payload
++        raise ValueError(event.payload["note"])
++
++    analytics_consumer.processor.register_default_handler(fail)
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++
++    response = TestClient(app, raise_server_exceptions=False).post(
++        URL, json={"event_type": event_type, "user_id": str(uuid4()), "payload": payload})
++
++    assert response.status_code == 200
++    assert response.json() == {"accepted": False, "event_id": None, "message": "Event processing failed"}
++    assert log.error.call_args.args == ("event_processing_failed",)
++    assert set(log.error.call_args.kwargs) == {"event_type", "error_type"}
++    assert log.error.call_args.kwargs["event_type"] == event_type
++    assert "SENTINEL" not in str(log.mock_calls)
++
++
++@pytest.mark.parametrize(("key", "value"), [
++    ("user_engagement_score", "NaN"),
++    ("user_engagement_score", "SENTINEL-free-text"),
++    ("user_engagement_score", float("inf")),
++    ("user_engagement_score", -1),
++    ("duration_seconds", "5" * 1000),
++    ("duration_seconds", float("nan")),
++    ("duration_seconds", True),
++    ("generation_time_ms", 1e30),
++    ("generation_time_ms", {"a": 1}),
++    ("user_engagement_score", 1.01),
++    ("user_engagement_score", 10**12),
++    pytest.param("user_engagement_score", "0." + "5" * 100_000, id="user_engagement_score-long"),
++    ("duration_seconds", 10**12 + 1),
++    ("stepped_care_level", -1),
++    ("stepped_care_level", 5),
++    ("stepped_care_level", 1e308),
++    ("stepped_care_level", 2.5),
++    ("stepped_care_level", True),
++    pytest.param("stepped_care_level", "9" * 4300, id="stepped_care_level-long"),
++    ("stepped_care_level", "SENTINEL-free-text"),
++    ("stepped_care_level", {"SENTINEL-free-text": 1}),
++    ("detection_layer", 0),
++    ("detection_layer", 5),
++    ("detection_layer", float("inf")),
++    ("detection_layer", "SENTINEL-free-text"),
++])
++def test_mvp_235_unusable_number_is_refused_before_the_store(
++    key, value, analytics_aggregator, report_service, analytics_consumer, capsys
++) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    event_type = {
++        "user_engagement_score": "therapy.intervention.delivered",
++        "stepped_care_level": "diagnosis.completed",
++        "detection_layer": "safety.crisis.detected",
++    }.get(key, "session.ended")
++    body = json.dumps({"event_type": event_type, "user_id": str(uuid4()), "payload": {key: value}})
++
++    response = TestClient(app, raise_server_exceptions=False).post(
++        URL, content=body, headers={"content-type": "application/json"})
++
++    assert response.status_code == 200
++    assert response.json() == {"accepted": False, "event_id": None, "message": "Event processing failed"}
++    assert analytics_aggregator.store._buckets == {}
++    assert "SENTINEL" not in "".join(capsys.readouterr())
++
++
++def test_mvp_235_usable_numbers_are_counted(analytics_aggregator, report_service, analytics_consumer) -> None:
++    client = TestClient(_app(analytics_aggregator, report_service, analytics_consumer, GRANT))
++    for event_type, payload in (
++        ("therapy.intervention.delivered", {"user_engagement_score": "0.85"}),
++        ("session.ended", {"duration_seconds": 61.5, "generation_time_ms": 40, "tokens_used": None}),
++    ):
++        body = {"event_type": event_type, "user_id": str(uuid4()), "payload": payload}
++        assert client.post(URL, json=body).json()["accepted"] is True
++    assert {"therapy.engagement_score", "session.duration_ms", "response.generation_time_ms"} <= set(
++        analytics_aggregator.store._buckets)
++
++
++LABELS = [  # event type, payload key, metric, a usable value
++    ("session.response.generated", "model_used", "response.generation_time_ms", "us.anthropic.claude-x-20251001-v1:0"),
++    ("safety.crisis.detected", "crisis_level", "safety.crisis_events", "HIGH"),
++    ("safety.assessment.completed", "risk_level", "safety.assessments", "ELEVATED"),
++    ("safety.escalation.triggered", "priority", "safety.escalations", "MEDIUM"),
++    ("safety.escalation.triggered", "crisis_level", "safety.escalations", "CRITICAL"),
++    ("therapy.intervention.delivered", "modality", "therapy.interventions", "CBT"),
++    ("therapy.intervention.delivered", "technique", "therapy.interventions", "thought_record"),
++    ("diagnosis.completed", "severity", "diagnosis.assessments", "MODERATE"),
++]
++
++
++def _label_body(event_type, key, value) -> str:
++    payload = {"primary_hypothesis": {"severity": value}} if key == "severity" else {key: value}
++    if key == "model_used":
++        payload["generation_time_ms"] = 40
++    return json.dumps({"event_type": event_type, "user_id": str(uuid4()), "payload": payload})
++
++
++@pytest.mark.parametrize("value", [
++    7, True, ["SENTINEL"], {"SENTINEL": 1}, "", "\ud800", "HIGH\n", FREE_TEXT, "A" * 101,
++], ids=["int", "bool", "list", "dict", "empty", "surrogate", "newline", "free-text", "long"])
++@pytest.mark.parametrize(("event_type", "key", "metric", "usable"), LABELS, ids=[f"{t}-{k}" for t, k, _, _ in LABELS])
++def test_mvp_235_unusable_label_reaches_neither_store_nor_log(
++    event_type, key, metric, usable, value, analytics_aggregator, report_service, analytics_consumer, capsys
++) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
++    client = TestClient(app, raise_server_exceptions=False)
++    headers = {"content-type": "application/json"}
++
++    response = client.post(URL, content=_label_body(event_type, key, value), headers=headers)
++
++    assert response.status_code == 200
++    assert response.json() == REFUSED
++    assert analytics_aggregator.store._buckets == {}
++    assert "SENTINEL" not in "".join(capsys.readouterr())
++
++    # One refused value does not cost the staff the metric or its report.
++    assert client.post(URL, content=_label_body(event_type, key, usable), headers=headers).json()["accepted"] is True
++    query = client.post("/api/v1/analytics/metrics/query", json={"metric_name": metric})
++    assert query.status_code == 200
++    assert [usable in m["labels"].values() for m in query.json()["metrics"]] == [True]
++    assert client.get("/api/v1/analytics/reports/operational_health").status_code == 200
++
++
++@pytest.mark.parametrize(("event_type", "payload"), [
++    *(("safety.crisis.detected", {"crisis_level": level.value, "detection_layer": 1}) for level in CrisisLevel),
++    *(("safety.escalation.triggered", {"priority": p}) for p in ("LOW", "MEDIUM", "HIGH", "CRITICAL")),
++    *(("therapy.intervention.delivered", {"modality": m.value}) for m in TherapyModality),
++    *(("diagnosis.completed", {"primary_hypothesis": {"severity": s}}) for s in ("MILD", "MODERATE", "SEVERE")),
++    ("diagnosis.completed", {"primary_hypothesis": None, "stepped_care_level": 0}),
++    ("diagnosis.completed", {"stepped_care_level": 4}),
++    ("safety.assessment.completed", {"risk_level": "LOW", "detection_layer": 4}),
++    ("safety.assessment.completed", {"risk_level": None, "detection_layer": None}),
++    ("session.response.generated", {"model_used": None, "generation_time_ms": 40}),
++    ("therapy.intervention.delivered", {"user_engagement_score": 0}),
++    ("therapy.intervention.delivered", {"user_engagement_score": "1.00"}),
++])
++def test_mvp_235_every_schema_value_is_counted(
++    event_type, payload, analytics_aggregator, report_service, analytics_consumer
++) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    body = {"event_type": event_type, "user_id": str(uuid4()), "payload": payload}
++    assert TestClient(app).post(URL, json=body).json()["accepted"] is True
++    assert analytics_aggregator.store._buckets
++
++
++@pytest.mark.parametrize(("event_type", "payload", "absent"), [
++    ("safety.escalation.triggered", {"priority": None, "crisis_level": None}, {}),
++    ("safety.crisis.detected", {"crisis_level": None, "risk_level": None, "detection_layer": None}, {}),
++    ("safety.crisis.detected", {"crisis_level": None, "risk_level": "HIGH"}, {"risk_level": "HIGH"}),
++    ("safety.assessment.completed", {"risk_level": None, "crisis_level": None, "detection_layer": None}, {}),
++    ("therapy.intervention.delivered", {"modality": None, "technique": None, "user_engagement_score": None}, {}),
++    ("diagnosis.completed", {"primary_hypothesis": None, "stepped_care_level": None}, {}),
++    ("diagnosis.completed", {"primary_hypothesis": {"severity": None}}, {"primary_hypothesis": {}}),
++    ("session.response.generated", {"model_used": None, "generation_time_ms": 40, "tokens_used": None},
++     {"generation_time_ms": 40}),
++    ("session.ended", {"duration_seconds": None, "generation_time_ms": None}, {}),
++    ("memory.stored", {"memory_type": None, "collection": None, "importance": None}, {}),
++    ("personality.updated", {"trait_type": None, "confidence": None, "detection_method": None}, {}),
++])
++def test_mvp_235_null_is_counted_as_absent(
++    event_type, payload, absent, analytics_aggregator, report_service, analytics_consumer
++) -> None:
++    client = TestClient(_app(analytics_aggregator, report_service, analytics_consumer, GRANT))
++    buckets = analytics_aggregator.store._buckets
++    stored = []
++    for sent in (absent, payload):
++        body = {"event_type": event_type, "user_id": str(uuid4()), "payload": sent}
++        assert client.post(URL, json=body).json()["accepted"] is True
++        stored.append({(name, tuple(sorted(b.labels.items()))) for name, by_key in buckets.items()
++                       for b in by_key.values()})
++        buckets.clear()
++
++    assert stored[0] and stored[1] == stored[0]
++
++
++@pytest.mark.parametrize("event_type", [
++    f"session.{FREE_TEXT}", "session.started\n", "session.", "session..started", "session.\u0660",
++])
++def test_mvp_235_event_type_is_a_dotted_name(
++    event_type, analytics_aggregator, report_service, analytics_consumer, capsys
++) -> None:
++    app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
++    response = TestClient(app).post(URL, json={"event_type": event_type, "user_id": str(uuid4())})
++
++    assert response.status_code == 422
++    assert analytics_aggregator.store._buckets == {}
++    assert "SENTINEL" not in "".join(capsys.readouterr())
++    with pytest.raises(ValidationError) as refused:
++        IngestEventRequest(event_type=event_type, user_id=uuid4())
++    assert "SENTINEL" not in refused.value.errors()[0]["msg"]
++
++
++def test_mvp_235_without_solace_security_the_guard_still_refuses(monkeypatch) -> None:
++    monkeypatch.setitem(sys.modules, "solace_security.middleware", None)
++    spec = importlib.util.spec_from_file_location("api_without_security", SRC / "api.py")
++    module = importlib.util.module_from_spec(spec)
++    monkeypatch.setitem(sys.modules, spec.name, module)
++    with pytest.warns(UserWarning, match="stub auth"):
++        spec.loader.exec_module(module)
++
++    app = FastAPI()
++    app.include_router(module.router)
++    module.set_dependencies(None, None, MagicMock())
++    response = TestClient(app, raise_server_exceptions=False).post(URL, json={**CRISIS, "user_id": str(uuid4())})
++
++    assert response.status_code >= 400
++    guard = module.require_service_permission(module.ServicePermission.WRITE_ANALYTICS.value)
++    with pytest.raises((NotImplementedError, HTTPException)):
++        guard().send(None)  # no event loop: asyncio.run here would unset the loop other tests use
