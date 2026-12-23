@@ -109,6 +109,160 @@ class PHIPattern(BaseModel):
 # Patterns below this threshold are considered low-confidence and may need additional context
 MIN_CONFIDENCE_THRESHOLD = 0.80
 
+# --- Phone numbers written as "+" and a country code (WS-09.F2) ---
+# repr() and json.dumps write a no-break space, a bidi mark or a dash as an escape, and JSON
+# inside JSON doubles its backslashes. The escapes are part of the pattern itself, so a caller
+# that only searches DEFAULT_PATTERNS (the runtime's key and id checks) sees them too.
+_ESCAPE = r"\\{1,16}"
+
+
+def _phone_char(raw: str, escapes: str) -> str:
+    """One character of the class ``raw``, or one of its escapes (a space joins UTF-8 bytes)."""
+    return rf"(?:[{raw}]|{_ESCAPE}(?:{escapes.replace(' ', _ESCAPE)}))"
+
+
+# Each class also lists what documents and East Asian input methods write: the minus sign, the
+# full-width forms, the long vowel mark used as a dash, the middle dot.
+_PHONE_PLUS = (
+    r"(?:(?<!\\)"
+    + _phone_char(
+        r"+\uff0b\ufe62\u2795",
+        "u002b|x2b|uff0b|ufe62|u2795|xef xbc x8b|xef xb9 xa2|xe2 x9e x95",
+    )
+    + r"|\+)"
+)
+_PHONE_BLANK = _phone_char(
+    r" \t\u00a0\u2000-\u200a\u202f\u205f\u3000",
+    "t|x09|x20|xa0|u(?:0009|0020|00a0|200[0-9a]|202f|205f|3000)"
+    "|xc2 xa0|xe2 x80 x(?:8[0-9a]|af)|xe2 x81 x9f|xe3 x80 x80",
+)
+# Soft hyphen, zero-width space and joiners, direction marks, BOM.
+_PHONE_ZERO_WIDTH = _phone_char(
+    r"\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff",
+    "xad|u(?:00ad|200[b-f]|202[a-e]|206[0-9]|feff)"
+    "|xc2 xad|xe2 x80 x(?:8[b-f]|a[a-e])|xe2 x81 xa[0-9]|xef xbb xbf",
+)
+_PHONE_DASH = _phone_char(
+    r"\-\u2010-\u2015\u2212\u30fc\ufe58\ufe63\uff0d",
+    "u(?:002d|201[0-5]|2212|30fc|fe58|fe63|ff0d)"
+    "|xe2 x80 x9[0-5]|xe2 x88 x92|xe3 x83 xbc|xef xb9 x(?:98|a3)|xef xbc x8d",
+)
+_PHONE_HYPHEN = rf"(?:{_PHONE_DASH}|{_phone_char(r'/\uff0f', '/|u002f|uff0f|xef xbc x8f')})"
+_PHONE_DOT = _phone_char(r".\u00b7\uff0e", "xb7|u00b7|uff0e|xc2 xb7|xef xbc x8e")
+# A space or two, with zero-width characters among them, or zero-width characters alone.
+_PHONE_SPACE = rf"(?:{_PHONE_BLANK}|{_PHONE_ZERO_WIDTH})"
+_PHONE_NOT_WIDE = r"(?!(?:[ \t\u00a0\u2000-\u200a\u202f\u205f\u3000]|\\{1,16}t){3})"
+_PHONE_SPACES = rf"{_PHONE_NOT_WIDE}{_PHONE_SPACE}{{1,4}}"
+_PHONE_SPACES_OR_NONE = rf"{_PHONE_NOT_WIDE}{_PHONE_SPACE}{{0,4}}"
+# What may stand between two digits: a space or two, a dash or a slash (with or without spaces
+# around it) or a dot, before or after it brackets around a code. ", ", ". " and " ." are not
+# separators. It can be empty. Every quantifier is bounded, a separator reads in one way only and
+# every step below takes exactly one digit, so the scan is linear.
+_PHONE_OPEN = rf"{_phone_char(r'(\uff08', 'uff08|xef xbc x88')}{_PHONE_SPACES_OR_NONE}"
+_PHONE_CLOSE = rf"{_PHONE_SPACES_OR_NONE}{_phone_char(r')\uff09', 'uff09|xef xbc x89')}"
+_PHONE_GAP_NO_DOT = (
+    rf"(?:{_PHONE_SPACES}(?:{_PHONE_HYPHEN}{_PHONE_SPACES_OR_NONE})?"
+    rf"|{_PHONE_HYPHEN}{_PHONE_SPACES_OR_NONE})"
+)
+_PHONE_GAP = (
+    rf"(?:{_PHONE_ZERO_WIDTH}{{0,2}}{_PHONE_DOT}{_PHONE_ZERO_WIDTH}{{0,2}}"
+    rf"|{_PHONE_BLANK}{{1,2}}{_PHONE_DOT}{_PHONE_BLANK}{{1,2}}"
+    rf"|{_PHONE_GAP_NO_DOT})"
+)
+_PHONE_SEP = rf"(?:{_PHONE_CLOSE})?{_PHONE_GAP}?(?:{_PHONE_OPEN})?"
+_PHONE_NEXT = rf"{_PHONE_SEP}\d"
+# Country codes of two and three digits (ITU-T E.164). Codes 1 and 7 have a fixed length below.
+_PHONE_CODE_2 = r"(?:2[07]|3[0-469]|4[013-9]|5[1-8]|6[0-6]|8[1246]|9[0-58])"
+_PHONE_CODE_3 = r"(?:2[1-69]|3[578]|42|5[09]|6[7-9]|8[0578]|9[679])\d"
+# After a letter or a digit, "+" can also start a version's build part ("1.4.2-beta+20261223").
+# A date, or a number that starts with 1 and cannot be +1 and ten digits, is not a phone there.
+_PHONE_NOT_BUILD = (
+    rf"(?!{_PHONE_PLUS}(?:20[23]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:\d{{4}}(?:\d{{2}})?)?(?!\d)"
+    rf"|1(?!(?:{_PHONE_NEXT}){{10}}(?!\d))\d{{7}}))"
+)
+# The last character of an escape ("\xa0", "\u2066", "\n") is neither a letter nor a digit.
+_AFTER_ESCAPE = (
+    r"(?:(?<=\\x[0-9a-f]{2})|(?<=\\u[0-9a-f]{4})|(?<=\\U[0-9a-f]{8})|(?<=\\[abfnrtv]))"
+)
+# "+" right after a digit is arithmetic or a version, unless that digit ends a long number.
+_PHONE_START = (
+    rf"(?:(?<!\w)|{_AFTER_ESCAPE}"
+    rf"|(?:(?<=[^\W\d])|(?<=\d{{8}})){_PHONE_NOT_BUILD}){_PHONE_PLUS}{_PHONE_ZERO_WIDTH}{{0,2}}"
+)
+# A UTC offset followed by another number is not a phone. No area code starts with 0 or 1, and
+# 200, 245, 300 and 400 are not area codes. +1345 is the Cayman Islands as well as +13:45, so
+# it is not listed: a complete +1 number after it is masked.
+_PHONE_NOT_OFFSET = (
+    r"(?!1[01](?:00|15|30|45)(?!\d))(?!(?<=:\d\d:\d\d \+)1(?:200|245|300|400)(?!\d))"
+)
+# "+291 -4567" is two signed numbers: " -" does not come first after the "+" and up to 7 digits,
+# unless another dash follows it directly ("+1 -555-555-0100").
+_PHONE_NOT_SIGNED = (
+    rf"(?!\d{{1,7}}{_PHONE_BLANK}{{1,2}}{_PHONE_HYPHEN}\d{{1,15}}"
+    rf"(?!\d|{_PHONE_ZERO_WIDTH}{{0,2}}{_PHONE_HYPHEN}{_PHONE_ZERO_WIDTH}{{0,2}}\d))"
+)
+# "+ 44 20 ...", with a space after the plus. The shape alone decides, not the text before it:
+# "lag + 45 10485760" cannot be told from "call + 45 12345678" (nor from a name or another
+# language before the number), so both are masked. What stays readable is a sum that goes on with
+# an operator, a unit or a comma, a decimal ("x + 44.5 1024"), an equation
+# ("x + 45 - 12345678 = y") and a short one ("x + 44 / 123456").
+_PHONE_SPACED_DASH = rf"{_PHONE_SPACES_OR_NONE}{_PHONE_DASH}{_PHONE_SPACES_OR_NONE}"
+_PHONE_SPACED_PLUS = (
+    rf"(?:(?<!\d)|{_AFTER_ESCAPE}){_PHONE_PLUS}{_PHONE_SPACES}(?="
+    # A code in brackets, or a number of a phone's full length without separators.
+    rf"{_PHONE_OPEN}\d{{1,5}}{_PHONE_CLOSE}"
+    r"|(?:[2-9]\d{9,14}|1\d{10})(?!\d)"
+    # One separator after the code: a space, a bracket or a dash without spaces.
+    rf"|\d{{1,5}}(?:{_PHONE_CLOSE}|{_PHONE_SPACES_OR_NONE}{_PHONE_OPEN}|{_PHONE_SPACES}\d"
+    rf"|{_PHONE_ZERO_WIDTH}{{0,2}}{_PHONE_DASH}{_PHONE_ZERO_WIDTH}{{0,2}}\d"
+    # Any dash or slash, when brackets, a second separator or a long group follows it.
+    rf"|{_PHONE_GAP_NO_DOT}(?:{_PHONE_OPEN}\d{{1,5}}{_PHONE_CLOSE}"
+    rf"|\d{{1,8}}{_PHONE_GAP}(?:{_PHONE_OPEN})?\d|\d{{8}}(?! {{0,2}}=))"
+    # A dot: twice, with blanks around it, or before two digits or more and a further group. One digit
+    # after the dot is a decimal ("x + 44.5 1024 8192").
+    rf"|{_PHONE_DOT}\d{{1,7}}{_PHONE_DOT}\d"
+    rf"|{_PHONE_BLANK}{{1,2}}{_PHONE_DOT}{_PHONE_BLANK}{{1,2}}\d{{1,8}}{_PHONE_GAP}\d"
+    rf"|{_PHONE_DOT}\d{{2,7}}(?:{_PHONE_HYPHEN}\d|{_PHONE_GAP_NO_DOT}\d{{1,7}}{_PHONE_GAP}\d))"
+    rf"|(?:\d{{3}}{_PHONE_GAP_NO_DOT}\d{{7}}|\d{{2}}{_PHONE_SPACED_DASH}\d{{7}}"
+    rf"|\d{{3}}{_PHONE_SPACED_DASH}\d{{6}})(?!\d| {{0,2}}=))"
+)
+# "UTC+7 2026-12-23 10:15" and "GMT+1 23/12/2026 10:15" are an offset, a date and a time. Only a
+# real date with a four-digit year counts: anything else after +1 or +7 is read as a phone.
+_DATE_SEP = rf"(?:{_PHONE_HYPHEN}|\.)"
+_DATE_PART = r"(?:0?[1-9]|[12]\d|3[01])"
+_PHONE_DATE = (
+    rf"(?!\d){_PHONE_SEP}(?:20[23]\d(?:0[1-9]|1[0-2])[0-3]\d"
+    rf"|(?:19|20)\d\d{_DATE_SEP}{_DATE_PART}{_DATE_SEP}{_DATE_PART}"
+    rf"|{_DATE_PART}{_DATE_SEP}{_DATE_PART}{_DATE_SEP}(?:19|20)\d\d)(?!\d)"
+)
+_PHONE_NOT_DATE = rf"(?!(?:1(?:[0-4]|200|245|300|400)?|7(?:00)?){_PHONE_DATE})"
+# The same for an offset with minutes ("UTC+530 23-12-2026 5"), which starts like a country code.
+_PHONE_NOT_OFFSET_DATE = rf"(?!(?:[2-9](?:00|30)|[58]45){_PHONE_DATE})"
+_INTERNATIONAL_PHONE = (
+    rf"(?:{_PHONE_START}{_PHONE_NOT_OFFSET}{_PHONE_NOT_SIGNED}|{_PHONE_SPACED_PLUS})"
+    rf"{_PHONE_NOT_OFFSET_DATE}(?:"
+    # +1 and +7: ten digits, grouped 3-3-4 or 3-3-2-2, or in any way once four are joined to +1.
+    rf"[17]{_PHONE_SEP}\d{{3}}{_PHONE_SEP}\d{{3}}{_PHONE_SEP}\d{{2}}{_PHONE_SEP}\d{{2}}"
+    rf"|1\d{{4}}(?:{_PHONE_NEXT}){{6}}"
+    # Any other grouping of ten digits: Russian area codes have three to five digits.
+    rf"|{_PHONE_NOT_DATE}(?:1{_PHONE_SEP}[2-9]|7{_PHONE_NEXT})(?:{_PHONE_NEXT}){{9}}"
+    # A complete number without separators ends there, whatever number follows it.
+    r"|[1-9]\d{10,14}"
+    # A country code and a separator: 8 digits or more. One more than 15 allows a "(0)".
+    rf"|(?:{_PHONE_OPEN})?{_PHONE_CODE_2}(?!\d){_PHONE_SEP}\d(?:{_PHONE_NEXT}){{5,13}}"
+    rf"|(?:{_PHONE_OPEN})?{_PHONE_CODE_3}(?!\d){_PHONE_SEP}\d(?:{_PHONE_NEXT}){{4,12}}"
+    # The code joined to the next digits: 10 digits or more, so "+2048/1024" stays readable.
+    rf"|(?:{_PHONE_OPEN})?{_PHONE_CODE_2}\d(?:{_PHONE_NEXT}){{7,12}}"
+    rf"|(?:{_PHONE_OPEN})?{_PHONE_CODE_3}\d(?:{_PHONE_NEXT}){{6,11}}"
+    # E.164 as the platform stores it: 8 to 15 digits.
+    r"|[1-9]\d{7,14}"
+    # Digits of another script (full-width, Arabic, Urdu): 8 to 15 in any grouping.
+    rf"|(?![0-9])\d(?:{_PHONE_NEXT}){{7,14}}"
+    r")(?!\d)"
+)
+# The escapes that a match can hold. Their digits are not the number's digits.
+_PHONE_ESCAPES = re.compile(rf"{_ESCAPE}(?:x[0-9a-f]{{2}}|u[0-9a-f]{{4}})", re.IGNORECASE)
+
 DEFAULT_PATTERNS: list[PHIPattern] = [
     # High-confidence patterns (0.90+) - reliable detection
     PHIPattern(
@@ -121,6 +275,7 @@ DEFAULT_PATTERNS: list[PHIPattern] = [
         phi_type=PHIType.PHONE,
         pattern=r"\b\+1[-.\s]?\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b",
         confidence=0.95,
+        # Kept for a "+1" right after a digit, which the international pattern leaves out.
         description="US phone with country code",
     ),
     PHIPattern(
@@ -132,8 +287,16 @@ DEFAULT_PATTERNS: list[PHIPattern] = [
         description="Email address",
     ),
     PHIPattern(
+        phi_type=PHIType.PHONE,
+        # After EMAIL: "+<number>@host" is masked as an email address, which shows no digit.
+        pattern=_INTERNATIONAL_PHONE,
+        confidence=0.95,
+        description="Phone number with a country code",
+    ),
+    PHIPattern(
         phi_type=PHIType.MEDICAL_RECORD,
-        pattern=r"\bMRN[:\s#]*\s*\d{6,12}\b",
+        # One run only: a second \s* made the scan quadratic on "MRN" and many spaces.
+        pattern=r"\bMRN[:\s#]*\d{6,12}\b",
         confidence=0.95,
         description="Medical Record Number",
     ),
@@ -230,7 +393,7 @@ class PHIMasker:
         return f"{masked_local}@{domain}"
 
     def _mask_phone(self, phone: str, mask_char: str, visible: int) -> str:
-        digits = re.sub(r"\D", "", phone)
+        digits = re.sub(r"\D", "", _PHONE_ESCAPES.sub("", phone))
         if visible <= 0:
             # digits[-0:] is the whole string, so 0 (or a value that skipped validation) would
             # otherwise show every digit.
@@ -315,34 +478,48 @@ class PHIDetector:
         )
 
     def _deduplicate_matches(self, matches: list[PHIMatch]) -> list[PHIMatch]:
-        """Remove overlapping matches, keeping highest confidence."""
-        if not matches:
-            return []
+        """Resolve overlaps in matches sorted by start position; the first match wins.
+
+        When a later match ends after the one it overlaps, its uncovered tail is kept as a match
+        of its own, so an overlap never leaves part of a detected value readable (WS-09.F2). A
+        number shows its trailing digits only when they are its own: not when a later match runs
+        past them, or covers digits that its own type hides (a date, an IP address). The kept
+        matches never overlap and their ends only grow, so the last one is enough to compare.
+        """
+        mask_char = self._settings.mask_character
         result: list[PHIMatch] = []
+        covered = 0
         for match in matches:
-            overlaps = False
-            for existing in result:
-                if not (
-                    match.end_pos <= existing.start_pos
-                    or match.start_pos >= existing.end_pos
-                ):
-                    overlaps = True
-                    break
-            if not overlaps:
-                result.append(match)
+            overlaps = match.start_pos < covered
+            runs_past = match.end_pos > covered
+            if overlaps and result[-1].phi_type != PHIType.EMAIL:
+                if runs_past or not re.search(r"\d", match.masked_value):
+                    hidden = re.sub(r"\d", lambda _: mask_char, result[-1].masked_value)
+                    result[-1] = result[-1].model_copy(update={"masked_value": hidden})
+            if not runs_past:
+                continue
+            if overlaps:
+                tail = match.value[covered - match.start_pos :]
+                match = match.model_copy(
+                    update={
+                        "value": tail,
+                        "masked_value": self._masker.mask(tail, match.phi_type),
+                        "start_pos": covered,
+                    }
+                )
+            result.append(match)
+            covered = match.end_pos
         return result
 
     def _apply_masks(self, text: str, matches: list[PHIMatch]) -> str:
-        """Apply masks to detected PHI in text."""
-        if not matches:
-            return text
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
-        result = text
-        for match in sorted_matches:
-            result = (
-                result[: match.start_pos] + match.masked_value + result[match.end_pos :]
-            )
-        return result
+        """Apply masks to detected PHI in text. The matches are sorted and do not overlap."""
+        parts: list[str] = []
+        end = 0
+        for match in matches:
+            parts += (text[end : match.start_pos], match.masked_value)
+            end = match.end_pos
+        parts.append(text[end:])
+        return "".join(parts)
 
     def contains_phi(self, text: str) -> bool:
         """Quick check if text contains any PHI."""
