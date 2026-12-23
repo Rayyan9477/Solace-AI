@@ -622,3 +622,11 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.15) WS-13.14: the page rows and the acknowledgement rows take subject_user_id from the episode, so after an erasure they hold the pseudonym.
 - [ ] (from WS-13.15) W3 barrier: one real page in the stack must give one audit_events row per attempt.
 - [ ] (from WS-13.15) The WS-09.11 hand-off line in handoffs.md (use await bounded(audit(...))) is done for WS-13.15; WS-15.15 and WS-16.14 are still open.
+- [ ] (from WS-14.15) Closes (from WS-14.10): erasure runs for an account whose PII cannot be decrypted.
+- [ ] (from WS-14.15) Closes (from WS-14.F2): delete_user answers USER_NOT_FOUND once the users row is erased.
+- [ ] (from WS-14.15) Closes (from WS-14.6) and the accounts half of (from WS-14.4): account_tokens rows are deleted explicitly.
+- [ ] (from WS-14.15) WS-14.16: remove publish_user_deleted from delete_user together with finalize.
+- [ ] (from WS-14.15) WS-14.16: close the window between the store erase and anonymize, by erasing the local stores again inside the finalize transaction or by locking the users row first.
+- [ ] (from WS-14.15) Owner of src/solace_infrastructure/gdpr/erasure.py: erasure_store_failed logs str(error) for every service, and in the user service the erasure_complete line now comes before the last step (anonymize).
+- [ ] (from WS-14.15) WS-14.16 (replaces the earlier race item): erasing the stores again inside finalize is not enough. (1) finalize locks the users row first (FOR NO KEY UPDATE), erases user_preferences (with the RLS user set) and account_tokens again, then anonymises, all in one transaction. (2) The preferences and account token inserts read the live row in the same statement (INSERT ... SELECT ... FROM users WHERE id = $n AND deleted_at IS NULL FOR SHARE), because the foreign key's own lock does not wait for anonymize. assign_patient_to_clinician and the consent insert have the same short window.
+- [ ] (from WS-14.15) WS-14.17: keep the live-account check in record_consent when that method is rewritten.

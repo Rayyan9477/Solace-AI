@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 157 | 5 | 55 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 156 | 5 | 56 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 14 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 29 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 30 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 18 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -265,7 +265,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-08.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-081-lockout-state-machine-an-expired-lock-resets-the-counter-and-a-lock-is-checked-before-verification-state) | Lockout state machine: an expired lock resets the counter and a lock is checked before verification state | medium | security-critical | Opus | no | - | MVP-215, MVP-219 | `review` | built and reviewed clean, tree 66da7de; held patch until the W1 barrier |
 | [WS-15.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-154-screen-every-therapy-message-with-the-shared-lexicon-before-any-memory-or-llm-io) | Screen every therapy message with the shared lexicon before any memory or LLM I/O | medium | safety-critical | Opus | no | - | MVP-195, MVP-321 | `todo` |  |
 | [WS-16.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-165-publish-at-most-one-categories-only-safetycrisisdetected-per-turn-with-the-turn-id-from-assess-and-extract-symptoms) | Publish at most one categories-only `safety.crisis.detected` per turn, with the turn id, from `/assess` and `/extract-symptoms` | medium | safety-critical | Opus | no | WS-16.4 | MVP-121, MVP-253, MVP-260, MVP-262 | `todo` |  |
-| [WS-08.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-082-login-refuses-unverified-accounts-in-every-strict-environment-and-never-lets-a-lock-through-verify-email-takes-the-emailed-token) | Login refuses unverified accounts in every strict environment and never lets a lock through; verify-email takes the emailed token | medium | security-critical | Opus | no | WS-08.1 | MVP-213, MVP-219 | `todo` |  |
+| [WS-08.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-082-login-refuses-unverified-accounts-in-every-strict-environment-and-never-lets-a-lock-through-verify-email-takes-the-emailed-token) | Login refuses unverified accounts in every strict environment and never lets a lock through; verify-email takes the emailed token | medium | security-critical | Opus | no | WS-08.1 | MVP-213, MVP-219 | `in-progress` | stacked on held patches |
 | [WS-15.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-155-publish-one-categories-only-safetycrisisdetected-per-therapy-crisis-turn) | Publish one categories-only `safety.crisis.detected` per therapy crisis turn | high | safety-critical | Opus | no | WS-15.4 | MVP-094 | `todo` |  |
 | [WS-16.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-166-the-crisis-phase-is-server-side-and-sticky-for-the-crisis-watch-and-a-crisis-turn-asks-the-safety-question) | The CRISIS phase is server-side and sticky for the crisis watch, and a crisis turn asks the safety question | medium | safety-critical | Opus | no | WS-16.5 | MVP-122, MVP-123 | `todo` |  |
 | [WS-08.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-083-argon2-hashing-and-verification-run-off-the-event-loop-on-every-password-route) | Argon2 hashing and verification run off the event loop on every password route | medium | security-critical | Sonnet | no | WS-08.2 | MVP-210 | `todo` |  |
@@ -357,7 +357,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| [WS-14.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1415-retry-safe-local-erasure-the-users-row-is-anonymised-last-and-only-after-every-store-succeeds) | Retry-safe local erasure: the users row is anonymised last and only after every store succeeds | medium | security-critical | Opus | yes | - | MVP-216 | `in-progress` | stacked on held patches |
+| [WS-14.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1415-retry-safe-local-erasure-the-users-row-is-anonymised-last-and-only-after-every-store-succeeds) | Retry-safe local erasure: the users row is anonymised last and only after every store succeeds | medium | security-critical | Opus | yes | - | MVP-216 | `review` | built and reviewed clean, tree a765f37; held patch until W1 and W2 close |
 | [WS-14.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1416-userdeleted-in-the-same-transaction-as-the-erasure-request-per-service-completion-tracking-and-the-admin-status-view) | user.deleted in the same transaction as the erasure request; per-service completion tracking and the admin status view | blocker | security-critical | Opus | yes | WS-14.15 | MVP-029 | `todo` |  |
 | [WS-08.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-088-post-authreauth-and-a-re-authenticated-purpose-bound-delete-usersme) | POST /auth/reauth and a re-authenticated, purpose-bound DELETE /users/me | medium | security-critical | Opus | no | WS-14.16 | MVP-229 | `todo` |  |
 | [WS-08.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-089-google-endpoints-come-from-settings-and-id_token-verification-uses-a-cached-async-jwks) | Google endpoints come from settings, and id_token verification uses a cached async JWKS | medium | security-critical | Opus | no | WS-08.8 | MVP-222 | `todo` |  |

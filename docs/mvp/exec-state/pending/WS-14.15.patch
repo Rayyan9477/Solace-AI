@@ -1,0 +1,1018 @@
+diff --git a/docs/mvp/exec-state/reports/WS-14.15-report.md b/docs/mvp/exec-state/reports/WS-14.15-report.md
+new file mode 100644
+index 0000000..0fd199f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.15-report.md
+@@ -0,0 +1,87 @@
++# WS-14.15 report: retry-safe local erasure, the users row is anonymised last (MVP-216)
++
++Status: DONE. Base tree `b1eef0c3ee257b2e6b764fb90931eb8f757bc265` (`WS-14.15:base`). Head tree: printed by the `WS-14.15:head` checkpoint (`snapshots/snapshots.log`).
++
++## Files
++- `services/user-service/src/domain/erasure.py`: stores are `user_preferences`, `clinician_assignments` and, when its repository is given, `account_tokens`. `user_profile` is no longer a store; the docstring says why. A store error reaches the shared orchestrator, which logs its text, as the error type only.
++- `services/user-service/src/domain/service.py`: `delete_user` looks the account up, erases the stores inside `acting_as_user(user_id)`, then calls `anonymize`. A store failure is `DELETE_FAILED` and the users row stays as it is. `anonymize` returning False is `USER_NOT_FOUND`. An account whose PII cannot be decrypted is erased. The audit log line comes after the last step.
++- Tests, new: `services/user-service/tests/test_mvp_216_erasure_retry.py` (11), `tests/realinfra/accounts-roster-consent-erasure/test_mvp_216_local_erasure_pg.py` (4).
++- Tests, adapted as the brief and the readiness section say: `services/user-service/tests/test_gdpr_erasure.py` (the "anonymises" assertions moved to `test_delete_user_routes_through_erasure`), `services/user-service/tests/test_ws14_f2_column_updates.py` and `tests/realinfra/.../test_ws14_f2_column_updates_pg.py` (they call `anonymize` directly).
++
++## RED
++- Unit: 8 failed, 3 passed. After a failed delete the account was gone (`assert (None is not None)`); `store_names` began with `user_profile`; `unexpected keyword argument 'account_token_repository'`; tokens survived; the erase ran as the caller, not as the user; a vanished row was reported as success; an unreadable account gave `DELETE_FAILED`; the store error's text was in the log. The 3 that passed are guards (failed last step; lookup fails without a codec or a database).
++- Postgres: 4 failed. `user_preferences` count `1 == 0` although the delete reported success (no RLS user); the users row changed after a store failure; an account under a lost key could not be deleted. The fourth (consent records are kept, D-24) failed only because the test recorded the consent without a user context; that was a mistake in the test. It is a guard, never red on the old code for its own reason.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file | 11 passed |
++| new Postgres file | 4 passed |
++| `services/user-service/tests` | 745 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 133 passed |
++| `tests/solace_infrastructure/test_gdpr_erasure.py` (`tests/test_gdpr_erasure.py` does not exist) | 5 passed |
++| `tests/bootstrap/test_service_conformance.py -k user`, `tests/integration/test_phi_encryption_activation.py` | 2 passed; 8 passed |
++
++- 8 mutants on a copy (since deleted), all killed by the unit file: no user context, anonymise first, no `PHIDecryptError` branch, catch every lookup error, ignore False, tokens not registered, error text in the log, users row missing in the audit line.
++- Ruff: no new finding. After the full runs only two list brackets in the new unit file changed (UP027); that file was run again.
++
++## Proposed rulings
++1. Only `PHIDecryptError` counts as "the account exists but cannot be read". - It is raised only after a live row was found. A missing codec or a database error still gives `DELETE_FAILED` with nothing touched. - Cost if wrong: one `except` clause.
++2. The audit line `gdpr_erasure_audit` is written after `anonymize`, and still lists `user_profile: 1`. - Before the last step it would attest an erasure that is not finished. - Cost if wrong: one log line.
++3. The text of store errors is removed in this service's `erasure.py`, not in the shared orchestrator, which is not a declared file. - Accepted readiness ruling: store names and error type only. - Cost if wrong: one wrapper.
++4. A failed erase does not restore preferences or the care team (accepted readiness ruling). - Cost if wrong: a user who changes their mind needs a new assignment.
++
++## Hand-offs
++- Closes: (from WS-14.10) erasure of an account that cannot be decrypted; (from WS-14.F2) `USER_NOT_FOUND` once the row is erased; (from WS-14.4, accounts half) and (from WS-14.6) `account_tokens` rows.
++- WS-14.16: `delete_user` still calls `publish_user_deleted` after the row is anonymised. No publisher is injected today; one that failed there would give `DELETE_FAILED` for a finished erasure. Remove it with `finalize`, as planned.
++- WS-14.16: between the store erase and `anonymize` the account is live, so a parallel request of the same user can write a preferences row or a token that then stays. Consider erasing these stores once more inside the `finalize` transaction, or locking the users row first.
++- Owner of `src/solace_infrastructure/gdpr/erasure.py`: it logs `str(error)` for every service (`erasure_store_failed`), and its `erasure_complete` line now precedes the last step here.
++
++## Not verified
++- No full stack; `DELETE /users/me` was covered by the existing suite only, not over real HTTP with Postgres.
++- `mypy` was not run.
++
++## Fix round 1
++
++Base tree `43e6e7e2c8320f2c11c58d88fa1e61fa1aac829c` (`WS-14.15:fix1-base`). Head tree: the `WS-14.15:fix1-head` checkpoint.
++
++### WS-14.15-R0-CRITICAL-1: closed for writes after the deletion; the race during the erasure is handed off
++- `update_preferences` refuses an account that is not live with `USER_NOT_FOUND` and writes nothing. `GET /users/me/preferences` then answers 404, `PUT` answers 400 with that code. `api.py` did not change.
++- Same class: `record_consent` had no check either. D-24 keeps consent rows, so a new one, with its IP address, would stay for good. It now refuses the same way, for a grant and for a revocation. `get_consent_records` still reads the history.
++- The other writers of a user's rows already look the account up first: `resend_verification_email` (tokens) and `assign_patient`.
++- An account whose PII cannot be decrypted counts as live, so its owner can still withdraw consent. When the lookup itself fails, nothing is written (`UPDATE_FAILED`, `RECORD_FAILED`).
++- The log event `erasing_unreadable_account` is now `account_unreadable`, because three methods use the check.
++
++RED: 6 failed, 12 passed in the unit file (`True != False`: the write succeeded; `DID NOT RAISE HTTPException`). On Postgres 1 failed, 4 passed (`assert None == 'USER_NOT_FOUND'`: the row was written again after the deletion). The unreadable-account case is a guard that also passed before.
++
++### WS-14.15-R0-SPEC-1: no code change, as the finding asks; hand-off below
++The race is still open. It was not reproduced.
++
++### Hand-off to WS-14.16 (replaces the second WS-14.16 item above)
++Erasing the stores again inside `finalize` is not enough: a writer that read the live account before the commit can still insert after it. Both sides are needed, in `postgres_repository.py`:
++1. `finalize` locks the users row first (`SELECT ... FOR NO KEY UPDATE`), then erases `user_preferences` and `account_tokens` again (the first one with the RLS user set), then anonymises, all in one transaction.
++2. The inserts of preferences and of account tokens read the live row in the same statement: `INSERT ... SELECT ... FROM users WHERE id = $n AND deleted_at IS NULL FOR SHARE`. The foreign key alone does not wait: its `FOR KEY SHARE` lock does not conflict with the `anonymize` update.
++This is reasoned from the Postgres lock rules, not tested. `assign_patient_to_clinician` and the consent insert have the same short window between check and write.
++
++### Hand-off to WS-14.17
++Keep the live-account check in `record_consent` when that method is rewritten.
++
++### Tests adapted (setup only, every assertion kept)
++- `services/user-service/tests/test_mvp_034_repository_pool.py`, `services/user-service/tests/test_mvp_106_transactional_signup.py`: the owner of the preferences now has an account.
++- `tests/realinfra/accounts-roster-consent-erasure/test_mvp_106_signup_transaction_pg.py`, `test_mvp_220_consent_version_pg.py`: the owner is seeded with `role="user", status="active", locale="en-US"`, as the neighbouring tests do. A bare `seed_user()` takes the column defaults of slot 001 (`USER`, `PENDING_VERIFICATION`), which the service never writes and cannot read.
++
++### GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_216_erasure_retry.py` | 18 passed |
++| `services/user-service/tests` | 752 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 134 passed (first run: 2 failed on the seeded defaults above) |
++| `tests/solace_infrastructure/test_gdpr_erasure.py` | 5 passed |
++
++5 mutants on a copy (since deleted), all killed by the unit file: no check in preferences, no check in consent, a plain `get_by_id` in either, every lookup error taken as "live". Ruff: no new finding in the changed files.
++
++### Proposed ruling
++`record_consent` refuses a deleted account, also for a revocation. - There is no account left to act on, and D-24 would keep the new row for good. - Cost if wrong: one `if` in `record_consent`.
++
++### Concern
++The users table's defaults for `role` and `status` (slot 001) are upper case, and the service reads lower case only. A row inserted by hand without these columns cannot be read or deleted through the service (`DELETE_FAILED`). The service itself always writes both columns.
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index c1fafeb..d80c1af 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -2,15 +2,20 @@
+ 
+ Builds a :class:`~solace_infrastructure.gdpr.erasure.UserDataErasure` with the
+ user-service's PHI stores registered under the shared erasure contract
+-(``src/solace_infrastructure/gdpr/erasure.py``). Each registered deleter deletes
+-ALL of one user's rows from a single store and returns the rows removed:
+-
+-  - ``user_profile``: the DELIBERATE soft-delete/anonymize of the users row
+-    (:meth:`UserRepository.anonymize`). The row is RETAINED for FK integrity and
+-    legal/audit retention, with email/display_name/password/phone/PII scrubbed.
+-    Returns 1 when the row is anonymized, 0 when there was no such user.
+-    The users row is NEVER hard-deleted here -- soft-delete/anonymize is the
+-    intentional, legally-required behavior for this store.
++(``src/solace_infrastructure/gdpr/erasure.py``). Each registered deleter HARD-deletes
++ALL of one user's rows from a single store and returns the rows removed.
++
++The users row is NOT a store here (MVP-216). ``UserService.delete_user`` anonymises
++it (:meth:`UserRepository.anonymize`) as the final step, only after every store below
++succeeded. While it was a store, one failed deleter left an anonymised account: the
++retry answered USER_NOT_FOUND and the remaining rows were never erased. Now a failed
++erasure leaves the account live, and the retry finds it and finishes the job. The row
++itself is RETAINED, scrubbed of PII, for FK integrity and legal/audit retention.
++
++``user_preferences`` is under row level security: outside ``acting_as_user(user_id)``
++its delete removes 0 rows and reports success. ``delete_user`` sets that context.
++
++Stores:
+   - ``user_preferences``: HARD delete of the ``user_preferences`` row(s)
+     (:meth:`PostgresUserPreferencesRepository.delete`). Returns 1 when a row was
+     removed, 0 when none existed.
+@@ -19,6 +24,9 @@ ALL of one user's rows from a single store and returns the rows removed:
+     (:meth:`UserRepository.delete_assignments_for_user`). This special-category
+     relationship must be removed EXPLICITLY: the soft-delete of the users row
+     disables the ``ON DELETE CASCADE`` that would otherwise clean these up.
++  - ``account_tokens``, when its repository is given: HARD delete of every one-time
++    token row (:meth:`AccountTokenRepository.delete_for_user`), explicit for the same
++    reason.
+ 
+ Designated PHI stores intentionally NOT registered here, with rationale (so the
+ omission is explicit, never silent):
+@@ -37,6 +45,7 @@ omission is explicit, never silent):
+ """
+ from __future__ import annotations
+ 
++from collections.abc import Awaitable, Callable
+ from typing import TYPE_CHECKING
+ from uuid import UUID
+ 
+@@ -46,6 +55,7 @@ from solace_infrastructure.gdpr.erasure import UserDataErasure
+ 
+ if TYPE_CHECKING:
+     from ..infrastructure.repository import (
++        AccountTokenRepository,
+         UserPreferencesRepository,
+         UserRepository,
+     )
+@@ -53,42 +63,46 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ 
++class StoreErasureError(Exception):
++    """A store could not be erased. The text is the type of the cause only."""
++
++
++def _without_error_text(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
++    """The deleter for the orchestrator, which logs ``str(error)``: a database error can quote the user's data."""
++
++    async def _erase(user_id: str) -> int:
++        try:
++            return await delete(UUID(user_id))
++        except Exception as e:
++            raise StoreErasureError(type(e).__name__) from None
++
++    return _erase
++
++
+ def build_user_data_erasure(
+     user_repository: UserRepository,
+     preferences_repository: UserPreferencesRepository,
++    *,
++    account_token_repository: AccountTokenRepository | None = None,
+ ) -> UserDataErasure:
+     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
+ 
+     Args:
+-        user_repository: Repository owning the ``users`` table.
++        user_repository: Repository owning the ``clinician_patient_assignments`` table.
+         preferences_repository: Repository owning the ``user_preferences`` table.
++        account_token_repository: Repository owning the ``account_tokens`` table.
+ 
+     Returns:
+-        A configured orchestrator; drive it via ``erase(user_id, audit_emit=...)``.
++        A configured orchestrator; drive it via ``erase(user_id)`` inside ``acting_as_user(user_id)``.
++        It does not touch the users row: see the module docstring.
+     """
+ 
+-    async def _erase_user_profile(user_id: str) -> int:
+-        """Soft-delete/anonymize the users row (RETAINED, PII scrubbed)."""
+-        uid = UUID(user_id)
+-        # Deliberate soft delete: scrubs email/display_name/password/phone/PII,
+-        # sets status INACTIVE + deleted_at, but keeps the row for FK integrity
+-        # and legal/audit retention. Do NOT hard-delete the users row.
+-        # No read first: whatever is stored is scrubbed, and a second run changes nothing.
+-        return 1 if await user_repository.anonymize(uid) else 0
+-
+-    async def _erase_user_preferences(user_id: str) -> int:
+-        """Hard-delete the user_preferences row(s) for the user."""
+-        uid = UUID(user_id)
+-        deleted = await preferences_repository.delete(uid)
+-        return 1 if deleted else 0
+-
+-    async def _erase_clinician_assignments(user_id: str) -> int:
+-        """Hard-delete clinician<->patient assignment rows referencing the user."""
+-        uid = UUID(user_id)
+-        return await user_repository.delete_assignments_for_user(uid)
++    async def _erase_user_preferences(user_id: UUID) -> int:
++        return 1 if await preferences_repository.delete(user_id) else 0
+ 
+     erasure = UserDataErasure()
+-    erasure.register("user_profile", _erase_user_profile)
+-    erasure.register("user_preferences", _erase_user_preferences)
+-    erasure.register("clinician_assignments", _erase_clinician_assignments)
++    erasure.register("user_preferences", _without_error_text(_erase_user_preferences))
++    erasure.register("clinician_assignments", _without_error_text(user_repository.delete_assignments_for_user))
++    if account_token_repository is not None:
++        erasure.register("account_tokens", _without_error_text(account_token_repository.delete_for_user))
+     return erasure
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index 9954732..ca13c90 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -662,9 +662,9 @@ class UserService:
+     def _get_user_data_erasure(self) -> "UserDataErasure":
+         """Lazily build the service's GDPR right-to-erasure orchestrator (REV-17).
+ 
+-        The orchestrator registers this service's PHI stores (``user_profile``
+-        soft-delete/anonymize + ``user_preferences`` hard delete) once and is
+-        reused across calls; each :meth:`UserDataErasure.erase` run is stateless.
++        The orchestrator registers this service's PHI stores once and is reused
++        across calls; each :meth:`UserDataErasure.erase` run is stateless. The
++        users row is not one of them: :meth:`delete_user` anonymises it last.
+         """
+         if self._user_data_erasure is None:
+             from .erasure import build_user_data_erasure
+@@ -672,9 +672,22 @@ class UserService:
+             self._user_data_erasure = build_user_data_erasure(
+                 self._user_repo,
+                 self._prefs_repo,
++                account_token_repository=self._account_tokens,
+             )
+         return self._user_data_erasure
+ 
++    async def _account_exists(self, user_id: UUID) -> bool:
++        """Whether there is a live account. One whose PII cannot be decrypted counts.
++
++        The users row outlives the account, and an access token can too, so no foreign key and no token stops a
++        write for an erased user. No later deletion removes it: ``delete_user`` then answers USER_NOT_FOUND.
++        """
++        try:
++            return await self._user_repo.get_by_id(user_id) is not None
++        except PHIDecryptError:
++            logger.warning("account_unreadable", user_id=str(user_id))
++            return True
++
+     async def delete_user(
+         self,
+         user_id: UUID,
+@@ -686,9 +699,11 @@ class UserService:
+         Business Rules:
+         - Drives ALL of the user's PHI stores through the shared
+           ``UserDataErasure`` orchestrator (fail-loud: a partial erasure is
+-          NEVER reported as success).
+-        - The users row is soft-deleted/anonymized (RETAINED for FK integrity +
+-          legal/audit retention); ``user_preferences`` is hard-deleted.
++          NEVER reported as success). The stores are hard-deleted.
++        - The users row is anonymized last, and only after every store succeeded
++          (RETAINED for FK integrity + legal/audit retention). After a failure the
++          account is therefore still live, and the same call again finishes the job.
++        - An account whose PII cannot be decrypted is erased like any other.
+         - All sessions should be revoked by caller.
+ 
+         Args:
+@@ -700,27 +715,32 @@ class UserService:
+         """
+         try:
+             # Preserve the existing 404/not-found contract before erasing.
+-            user = await self._user_repo.get_by_id(user_id)
+-            if not user:
++            if not await self._account_exists(user_id):
+                 return DeleteUserResult(
+                     error="User not found",
+                     error_code="USER_NOT_FOUND",
+                 )
+ 
+-            def _audit_emit(report: Any) -> None:
+-                logger.info(
+-                    "gdpr_erasure_audit",
+-                    user_id=str(user_id),
+-                    reason=reason,
+-                    stores=report.deleted,
+-                    total_deleted=report.total_deleted,
++            # Drive every registered PHI store, as the user: under RLS a delete without that
++            # context removes nothing and reports success. On partial failure the shared
++            # contract raises ErasureIncomplete (caught below) and the users row stays as it is.
++            with acting_as_user(user_id):
++                report = await self._get_user_data_erasure().erase(str(user_id))
++
++            if not await self._user_repo.anonymize(user_id):
++                return DeleteUserResult(
++                    error="User not found",
++                    error_code="USER_NOT_FOUND",
+                 )
+ 
+-            # Drive every registered PHI store. On partial failure the shared
+-            # contract raises ErasureIncomplete (caught below) so we never
+-            # report a partial erasure as a successful deletion.
+-            erasure = self._get_user_data_erasure()
+-            await erasure.erase(str(user_id), audit_emit=_audit_emit)
++            # The audit record attests the whole erasure, so it comes after the users row.
++            logger.info(
++                "gdpr_erasure_audit",
++                user_id=str(user_id),
++                reason=reason,
++                stores={**report.deleted, "user_profile": 1},
++                total_deleted=report.total_deleted + 1,
++            )
+ 
+             # Update statistics
+             self._stats["users_deleted"] += 1
+@@ -1127,6 +1147,8 @@ class UserService:
+         """
+         Update user preferences.
+ 
++        Refused for an account that is deleted or does not exist: see :meth:`_account_exists`.
++
+         Args:
+             user_id: User identifier
+             **updates: Preference field updates
+@@ -1135,6 +1157,9 @@ class UserService:
+             UpdatePreferencesResult with updated preferences or error
+         """
+         try:
++            if not await self._account_exists(user_id):
++                return UpdatePreferencesResult(error="User not found", error_code="USER_NOT_FOUND")
++
+             # Every step runs as the preferences' owner (per-user RLS, MVP-034). Read as anyone else, an
+             # existing row is hidden, and the default create below would reset the user's stored choices.
+             with acting_as_user(user_id):
+@@ -1202,6 +1227,7 @@ class UserService:
+         - Creates immutable consent record
+         - Supports both grant and revoke
+         - Includes audit metadata
++        - Refused for an account that is deleted or does not exist: see :meth:`_account_exists`
+ 
+         Args:
+             user_id: User identifier
+@@ -1223,6 +1249,9 @@ class UserService:
+         try:
+             from uuid import uuid4
+ 
++            if not await self._account_exists(user_id):
++                return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
++
+             consent = ConsentRecord(
+                 consent_id=uuid4(),
+                 user_id=user_id,
+diff --git a/services/user-service/tests/test_gdpr_erasure.py b/services/user-service/tests/test_gdpr_erasure.py
+index 3d65d2a..c481f37 100644
+--- a/services/user-service/tests/test_gdpr_erasure.py
++++ b/services/user-service/tests/test_gdpr_erasure.py
+@@ -3,14 +3,16 @@
+ Acceptance criteria (encoded RED-first):
+ 
+   * ``build_user_data_erasure`` registers exactly the user-service's PHI stores
+-    under the shared erasure contract: ``user_profile`` then ``user_preferences``.
+-  * Running erasure ANONYMIZES the users row in place (soft-delete: the row is
+-    RETAINED for FK integrity + legal/audit retention, with email/display_name/
+-    PII scrubbed) and HARD-deletes the user_preferences row(s).
++    under the shared erasure contract: ``user_preferences``, ``clinician_assignments``
++    and, when its repository is given, ``account_tokens`` (MVP-216).
++  * Running erasure HARD-deletes the user_preferences row(s) and leaves the users row
++    alone; ``UserService.delete_user`` ANONYMIZES it in place as the final step
++    (soft-delete: the row is RETAINED for FK integrity + legal/audit retention, with
++    email/display_name/PII scrubbed).
+   * The users row must NOT be hard-deleted (guards against over-reach that would
+     rip out the deliberate soft-delete semantics).
+   * If any store raises, erasure is fail-loud (``ErasureIncomplete``) yet still
+-    attempts every store (the surviving user_profile is still anonymized).
++    attempts every store, and the users row is still live and not anonymized.
+   * The production ``UserService.delete_user`` path drives the erasure contract:
+     it hard-deletes preferences AND leaves the users row retained-but-anonymized.
+ """
+@@ -63,15 +65,14 @@ def test_registry_registers_expected_store_names() -> None:
+         InMemoryUserPreferencesRepository(),
+     )
+     assert erasure.store_names == (
+-        "user_profile",
+         "user_preferences",
+         "clinician_assignments",
+     )
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_erase_anonymizes_user_row_and_hard_deletes_preferences() -> None:
+-    """users row retained-but-anonymized; user_preferences hard-deleted."""
++async def test_erase_hard_deletes_preferences_and_leaves_the_users_row() -> None:
++    """user_preferences hard-deleted; the users row is for ``delete_user`` to anonymize last."""
+     user_repo = InMemoryUserRepository()
+     prefs_repo = InMemoryUserPreferencesRepository()
+     user = await _seed_user(user_repo, prefs_repo)
+@@ -82,24 +83,13 @@ async def test_erase_anonymizes_user_row_and_hard_deletes_preferences() -> None:
+ 
+     assert report.complete is True
+     assert report.deleted == {
+-        "user_profile": 1,
+         "user_preferences": 1,
+         "clinician_assignments": 0,
+     }
+ 
+-    # users row is RETAINED (NOT hard-deleted) but fully anonymized.
+-    assert await user_repo.count(include_deleted=True) == 1
+-    retained = await user_repo.list_users(include_deleted=True)
+-    assert len(retained) == 1
+-    anon = retained[0]
+-    assert anon.user_id == uid
+-    assert anon.deleted_at is not None
+-    assert anon.status == AccountStatus.INACTIVE
+-    assert anon.email == f"deleted_{uid}@deleted.solace-ai.com"
+-    assert anon.display_name == "Deleted User"
+-    assert anon.password_hash == "DELETED"
+-    assert anon.phone_number is None
+-    assert anon.bio is None
++    live = await user_repo.get_by_id(uid)
++    assert live is not None and live.deleted_at is None
++    assert (live.email, live.bio) == ("erase@example.com", "something personal")
+ 
+     # user_preferences row is HARD-deleted.
+     assert await prefs_repo.get_by_user_id(uid) is None
+@@ -116,7 +106,6 @@ async def test_erase_missing_user_reports_zero_not_failure() -> None:
+ 
+     assert report.complete is True
+     assert report.deleted == {
+-        "user_profile": 0,
+         "user_preferences": 0,
+         "clinician_assignments": 0,
+     }
+@@ -167,11 +156,12 @@ async def test_erase_fails_loud_when_a_store_raises() -> None:
+     report = excinfo.value.report
+     assert report.complete is False
+     assert "user_preferences" in report.failed
+-    # The user_profile deleter still ran and anonymized the row.
+-    assert report.deleted.get("user_profile") == 1
+-    retained = await user_repo.list_users(include_deleted=True)
+-    assert retained[0].deleted_at is not None
+-    assert retained[0].email == f"deleted_{uid}@deleted.solace-ai.com"
++    # The next store was still attempted.
++    assert report.deleted == {"clinician_assignments": 0}
++    # The users row is still live and not anonymized, so a retry finds the account.
++    live = await user_repo.get_by_id(uid)
++    assert live is not None and live.deleted_at is None
++    assert (live.email, live.display_name) == ("erase@example.com", "Erase Me")
+ 
+ 
+ @pytest.mark.asyncio
+@@ -196,6 +186,12 @@ async def test_delete_user_routes_through_erasure() -> None:
+     assert await user_repo.count(include_deleted=True) == 1
+     retained = await user_repo.list_users(include_deleted=True)
+     assert len(retained) == 1
+-    assert retained[0].email == f"deleted_{uid}@deleted.solace-ai.com"
+-    assert retained[0].status == AccountStatus.INACTIVE
+-    assert retained[0].deleted_at is not None
++    anon = retained[0]
++    assert anon.user_id == uid
++    assert anon.deleted_at is not None
++    assert anon.status == AccountStatus.INACTIVE
++    assert anon.email == f"deleted_{uid}@deleted.solace-ai.com"
++    assert anon.display_name == "Deleted User"
++    assert anon.password_hash == "DELETED"
++    assert anon.phone_number is None
++    assert anon.bio is None
+diff --git a/services/user-service/tests/test_mvp_034_repository_pool.py b/services/user-service/tests/test_mvp_034_repository_pool.py
+index 91332f3..d55c399 100644
+--- a/services/user-service/tests/test_mvp_034_repository_pool.py
++++ b/services/user-service/tests/test_mvp_034_repository_pool.py
+@@ -8,6 +8,7 @@ import pytest
+ from solace_common.request_context import get_current_user_id
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+ import src.infrastructure.postgres_repository as pg_repo
++from src.domain.entities import User
+ from src.domain.service import UserService
+ from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
+ 
+@@ -51,8 +52,6 @@ async def test_mvp_034_registration_saves_preferences_as_the_new_user() -> None:
+ @pytest.mark.asyncio
+ async def test_mvp_034_default_preferences_are_created_as_their_owner() -> None:
+     """The default-create branch of update_preferences writes the new row as its owner, then restores."""
+-    from uuid import uuid4
+-
+     class _RecordingPrefs(InMemoryUserPreferencesRepository):
+         def __init__(self) -> None:
+             super().__init__()
+@@ -62,8 +61,9 @@ async def test_mvp_034_default_preferences_are_created_as_their_owner() -> None:
+             self.contexts.append(get_current_user_id())
+             return await super().save(preferences)
+ 
+-    prefs, owner = _RecordingPrefs(), uuid4()
+-    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=prefs)
++    prefs, users = _RecordingPrefs(), InMemoryUserRepository()
++    owner = (await users.save(User(email="owner@example.com", password_hash="h", display_name="Owner"))).user_id
++    svc = UserService(user_repository=users, preferences_repository=prefs)
+     result = await svc.update_preferences(owner, theme="dark")
+     assert result.success is True and result.preferences.theme == "dark"
+     assert prefs.contexts == [str(owner)]
+diff --git a/services/user-service/tests/test_mvp_106_transactional_signup.py b/services/user-service/tests/test_mvp_106_transactional_signup.py
+index a34088d..f147dce 100644
+--- a/services/user-service/tests/test_mvp_106_transactional_signup.py
++++ b/services/user-service/tests/test_mvp_106_transactional_signup.py
+@@ -123,8 +123,9 @@ class _RecordingPrefs(InMemoryUserPreferencesRepository):
+ @pytest.mark.asyncio
+ async def test_mvp_327_update_preferences_reads_and_writes_as_the_owner() -> None:
+     """SPE-1: the existence check, the default create and the update all run under the owner's RLS context."""
+-    prefs, owner = _RecordingPrefs(), uuid4()
+-    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=prefs)
++    prefs, users = _RecordingPrefs(), InMemoryUserRepository()
++    owner = (await users.save(User(email="owner@example.com", password_hash="h", display_name="Owner"))).user_id
++    svc = UserService(user_repository=users, preferences_repository=prefs)
+     assert (await svc.update_preferences(owner, theme="dark")).success is True
+     assert (await svc.update_preferences(owner, theme="light")).success is True
+     assert prefs.contexts == [(call, str(owner)) for call in ("get", "save", "update", "get", "update")]
+diff --git a/services/user-service/tests/test_mvp_216_erasure_retry.py b/services/user-service/tests/test_mvp_216_erasure_retry.py
+new file mode 100644
+index 0000000..3a432ff
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_216_erasure_retry.py
+@@ -0,0 +1,258 @@
++"""MVP-216: a failed erasure leaves the account live; the retry finishes the job."""
++from __future__ import annotations
++
++from datetime import timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++import structlog
++from fastapi import HTTPException
++from fixtures import (
++    InMemoryAccountTokenRepository,
++    InMemoryConsentRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_security.phi_codec import PHIConfigError, PHIDecryptError
++from src import api
++from src.domain import service as service_module
++from src.domain.entities import User, UserPreferences
++from src.domain.erasure import build_user_data_erasure
++from src.domain.service import UserService
++from src.domain.value_objects import ConsentType
++from src.infrastructure.repository import RepositoryError
++
++SECRET_TEXT = "db-internal hunter2 erase@example.com"
++
++
++class _FlakyPrefs(InMemoryUserPreferencesRepository):
++    def __init__(self) -> None:
++        super().__init__()
++        self.calls, self.contexts = 0, []
++
++    async def delete(self, user_id) -> bool:
++        self.calls += 1
++        self.contexts.append(get_current_user_id())
++        if self.calls == 1:
++            raise RuntimeError(SECRET_TEXT)
++        return await super().delete(user_id)
++
++
++class _RecordingUsers(InMemoryUserRepository):
++    """Can fail to anonymise once, can lose the row, and can refuse to read it."""
++
++    def __init__(self, *, read_error: Exception | None = None, anonymize_errors: int = 0) -> None:
++        super().__init__()
++        self.read_error, self.anonymize_errors, self.anonymized = read_error, anonymize_errors, 0
++
++    async def get_by_id(self, user_id: UUID) -> User | None:
++        if self.read_error is not None:
++            raise self.read_error
++        return await super().get_by_id(user_id)
++
++    async def anonymize(self, user_id: UUID) -> bool:
++        if self.anonymize_errors:
++            self.anonymize_errors -= 1
++            raise RepositoryError("The user could not be changed")
++        self.anonymized += 1
++        return await super().anonymize(user_id)
++
++
++async def _account(users: InMemoryUserRepository, prefs: InMemoryUserPreferencesRepository) -> UUID:
++    user = await users.save(User(email="erase@example.com", password_hash="h", display_name="Erase Me"))
++    await prefs.save(UserPreferences(user_id=user.user_id))
++    return user.user_id
++
++
++@pytest.fixture
++def logs(monkeypatch: pytest.MonkeyPatch):
++    from solace_infrastructure.gdpr import erasure as shared_erasure
++
++    with structlog.testing.capture_logs() as captured:
++        for module in (service_module, shared_erasure):
++            monkeypatch.setattr(module, "logger", structlog.get_logger(module.__name__))
++        yield captured
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_failed_erasure_keeps_the_account_and_the_retry_completes() -> None:
++    users, prefs = InMemoryUserRepository(), _FlakyPrefs()
++    user = await users.save(User(email="erase@example.com", password_hash="h", display_name="Erase Me"))
++    await prefs.save(UserPreferences(user_id=user.user_id))
++    svc = UserService(user_repository=users, preferences_repository=prefs)
++    first = await svc.delete_user(user.user_id, reason="user_request")
++    assert (first.success, first.error_code) == (False, "DELETE_FAILED")
++    live = await users.get_by_id(user.user_id)
++    assert live is not None and live.email == "erase@example.com" and live.deleted_at is None
++    second = await svc.delete_user(user.user_id, reason="user_request")
++    assert second.success is True
++    assert await prefs.get_by_user_id(user.user_id) is None and await users.get_by_id(user.user_id) is None
++    assert prefs.contexts == [str(user.user_id), str(user.user_id)]
++
++
++def test_mvp_216_users_row_is_not_an_erasure_store() -> None:
++    erasure = build_user_data_erasure(InMemoryUserRepository(), InMemoryUserPreferencesRepository())
++    assert erasure.store_names == ("user_preferences", "clinician_assignments")
++
++
++# --- Beyond the brief's block: the W3 readiness section and the WS-14.6 and WS-14.10 hand-offs ---
++
++
++def test_mvp_216_account_tokens_are_a_store_when_the_repository_is_given() -> None:
++    erasure = build_user_data_erasure(
++        InMemoryUserRepository(), InMemoryUserPreferencesRepository(),
++        account_token_repository=InMemoryAccountTokenRepository())
++    assert erasure.store_names == ("user_preferences", "clinician_assignments", "account_tokens")
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_the_users_tokens_are_deleted_and_nobody_elses() -> None:
++    users, prefs, tokens = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryAccountTokenRepository()
++    uid, other = await _account(users, prefs), uuid4()
++    for owner in (uid, uid, other):
++        await tokens.issue(owner, "email_verification", timedelta(hours=1))
++    svc = UserService(user_repository=users, preferences_repository=prefs, account_token_repository=tokens)
++    assert (await svc.delete_user(uid)).success is True
++    assert [row["user_id"] for row in tokens.rows().values()] == [other]
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_the_erasure_runs_as_the_erased_user_not_as_the_caller() -> None:
++    users, prefs, admin = InMemoryUserRepository(), _FlakyPrefs(), uuid4()
++    prefs.calls = 1  # no failure
++    uid = await _account(users, prefs)
++    with acting_as_user(admin):
++        result = await UserService(user_repository=users, preferences_repository=prefs).delete_user(uid)
++        assert get_current_user_id() == str(admin)
++    assert result.success is True and prefs.contexts == [str(uid)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_a_failed_last_step_is_not_reported_as_done_and_the_retry_completes(logs) -> None:
++    users, prefs = _RecordingUsers(anonymize_errors=1), InMemoryUserPreferencesRepository()
++    uid = await _account(users, prefs)
++    svc = UserService(user_repository=users, preferences_repository=prefs)
++    first = await svc.delete_user(uid)
++    assert (first.success, first.error_code) == (False, "DELETE_FAILED")
++    assert svc.get_statistics()["users_deleted"] == 0
++    assert (await users.get_by_id(uid)).email == "erase@example.com"
++    assert not [e for e in logs if e["event"] in ("gdpr_erasure_audit", "user_deleted")]
++    assert (await svc.delete_user(uid)).success is True
++    assert await users.get_by_id(uid) is None and svc.get_statistics()["users_deleted"] == 1
++    (audit,) = (e for e in logs if e["event"] == "gdpr_erasure_audit")
++    assert audit["stores"] == {"user_preferences": 0, "clinician_assignments": 0, "user_profile": 1}
++    assert audit["total_deleted"] == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_a_row_that_vanished_during_the_erasure_is_not_found() -> None:
++    users = InMemoryUserRepository()
++
++    class _LosesTheRow(InMemoryUserPreferencesRepository):
++        async def delete(self, user_id) -> bool:
++            await users.delete(user_id)
++            return await super().delete(user_id)
++
++    prefs = _LosesTheRow()
++    uid = await _account(users, prefs)
++    svc = UserService(user_repository=users, preferences_repository=prefs)
++    result = await svc.delete_user(uid)
++    assert (result.success, result.error_code) == (False, "USER_NOT_FOUND")
++    assert svc.get_statistics()["users_deleted"] == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_an_account_that_cannot_be_decrypted_is_erased() -> None:
++    users, prefs = _RecordingUsers(), InMemoryUserPreferencesRepository()
++    uid = await _account(users, prefs)
++    users.read_error = PHIDecryptError("unknown key id test-k0")
++    result = await UserService(user_repository=users, preferences_repository=prefs).delete_user(uid)
++    assert result.success is True and users.anonymized == 1
++    assert await prefs.get_by_user_id(uid) is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("error", [PHIConfigError("no key"), RepositoryError("down")], ids=["no-codec", "database"])
++async def test_mvp_216_an_account_that_cannot_be_looked_up_is_left_alone(error) -> None:
++    """Without a codec the last step cannot run; without a lookup nobody knows whether the account exists."""
++    users, prefs = _RecordingUsers(read_error=error), InMemoryUserPreferencesRepository()
++    uid = await _account(users, prefs)
++    result = await UserService(user_repository=users, preferences_repository=prefs).delete_user(uid)
++    assert (result.success, result.error_code) == (False, "DELETE_FAILED")
++    assert users.anonymized == 0 and await prefs.get_by_user_id(uid) is not None
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_a_store_error_is_logged_by_type_and_never_by_its_text(logs) -> None:
++    users, prefs = InMemoryUserRepository(), _FlakyPrefs()
++    uid = await _account(users, prefs)
++    result = await UserService(user_repository=users, preferences_repository=prefs).delete_user(uid)
++    assert (result.success, result.error) == (False, "Account deletion failed")
++    (failed,) = (e for e in logs if e["event"] == "erasure_store_failed")
++    assert (failed["store"], failed["error"]) == ("user_preferences", "RuntimeError")
++    for private in SECRET_TEXT.split():
++        assert private not in repr(logs)
++
++
++# --- Fix round 1: an access token outlives the account, and no later deletion removes what it writes ---
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("updates", [{}, {"theme": "dark"}], ids=["read-default", "update"])
++async def test_mvp_216_no_preferences_are_written_for_a_deleted_account(updates) -> None:
++    users, prefs = InMemoryUserRepository(), InMemoryUserPreferencesRepository()
++    uid = await _account(users, prefs)
++    svc = UserService(user_repository=users, preferences_repository=prefs)
++    assert (await svc.delete_user(uid)).success is True
++    result = await svc.update_preferences(uid, **updates)
++    assert (result.success, result.preferences, result.error_code) == (False, None, "USER_NOT_FOUND")
++    assert await prefs.get_by_user_id(uid) is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_reading_the_preferences_of_a_deleted_account_is_404_and_writes_nothing() -> None:
++    users, prefs = InMemoryUserRepository(), InMemoryUserPreferencesRepository()
++    uid = await _account(users, prefs)
++    svc = UserService(user_repository=users, preferences_repository=prefs)
++    assert (await svc.delete_user(uid)).success is True
++    with pytest.raises(HTTPException) as refused:
++        await api.get_preferences(current_user=SimpleNamespace(user_id=uid), user_service=svc)
++    assert refused.value.status_code == 404 and await prefs.get_by_user_id(uid) is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("granted", [True, False])
++async def test_mvp_216_no_consent_is_recorded_for_a_deleted_account(granted) -> None:
++    """D-24 keeps the consent history, so a row written now, with its IP address, would stay for good."""
++    users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
++    uid = await _account(users, prefs)
++    svc = UserService(user_repository=users, preferences_repository=prefs, consent_repository=consents)
++    assert (await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, True, "1.0")).success is True
++    assert (await svc.delete_user(uid)).success is True
++    result = await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, granted, "1.0", ip_address="192.0.2.1")
++    assert (result.success, result.consent, result.error_code) == (False, None, "USER_NOT_FOUND")
++    assert len(await consents.get_by_user_id(uid)) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_an_unreadable_account_can_still_change_preferences_and_consent() -> None:
++    """Neither needs the account's PII, and a lost key must not stop anyone from withdrawing consent."""
++    users, prefs, consents = _RecordingUsers(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
++    uid = await _account(users, prefs)
++    users.read_error = PHIDecryptError("unknown key id test-k0")
++    svc = UserService(user_repository=users, preferences_repository=prefs, consent_repository=consents)
++    assert (await svc.update_preferences(uid, theme="dark")).preferences.theme == "dark"
++    assert (await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, False, "1.0")).success is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_216_nothing_is_written_when_the_account_cannot_be_looked_up() -> None:
++    users = _RecordingUsers(read_error=RepositoryError("down"))
++    prefs, consents, uid = InMemoryUserPreferencesRepository(), InMemoryConsentRepository(), uuid4()
++    svc = UserService(user_repository=users, preferences_repository=prefs, consent_repository=consents)
++    assert (await svc.update_preferences(uid, theme="dark")).error_code == "UPDATE_FAILED"
++    assert (await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, True, "1.0")).error_code == "RECORD_FAILED"
++    assert await prefs.get_by_user_id(uid) is None and await consents.get_by_user_id(uid) == []
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index 0819856..6701ab4 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -23,7 +23,6 @@ from fixtures import (
+ 
+ from src.api_auth import LoginRequest, login
+ from src.domain.entities import User
+-from src.domain.erasure import build_user_data_erasure
+ from src.domain.service import UserService
+ from src.domain.value_objects import AccountStatus, UserRole
+ from src.infrastructure import postgres_repository, repository
+@@ -286,11 +285,10 @@ async def test_ws14_f2_of_parallel_uses_of_one_link_one_verifies(env) -> None:
+ 
+ 
+ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_own(env) -> None:
+-    erasure = build_user_data_erasure(env.users, env.prefs)
+     _set(env, email_verification_token="legacy")
+-    _, (report,) = await _during(env, lambda: _change_the_rest(env), erasure.erase(str(env.uid)))
++    _, (anonymized,) = await _during(env, lambda: _change_the_rest(env), env.users.anonymize(env.uid))
+     row = _row(env)
+-    assert report.deleted["user_profile"] == 1
++    assert anonymized is True
+     scrubbed = {
+         "email": f"deleted_{env.uid}@deleted.solace-ai.com", "display_name": "Deleted User", "password_hash": "DELETED",
+         "phone_number": None, "avatar_url": None, "bio": None, "email_verified": False,
+@@ -299,7 +297,7 @@ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_
+     assert {name: row[name] for name in scrubbed} == scrubbed and row["deleted_at"] is not None
+     assert (row["timezone"], row["locale"], row["role"]) == ("Asia/Tokyo", "ja-JP", UserRole.CLINICIAN)
+ 
+-    await erasure.erase(str(env.uid))
++    assert await env.users.anonymize(env.uid) is True
+     assert _row(env) == row
+     assert await env.users.get_by_email(EMAIL) is None
+ 
+@@ -307,7 +305,7 @@ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_
+ async def test_ws14_f2_the_erasure_also_scrubs_a_row_that_was_only_marked_deleted(env) -> None:
+     deleted_at = datetime.now(UTC) - timedelta(days=1)
+     _set(env, deleted_at=deleted_at)
+-    await build_user_data_erasure(env.users, env.prefs).erase(str(env.uid))
++    await env.users.anonymize(env.uid)
+     row = _row(env)
+     assert (row["deleted_at"], row["bio"], row["phone_number"], row["password_hash"]) == (
+         deleted_at, None, None, "DELETED")
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_106_signup_transaction_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_106_signup_transaction_pg.py
+index 6e60d51..95f104e 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_106_signup_transaction_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_106_signup_transaction_pg.py
+@@ -57,7 +57,8 @@ async def test_mvp_327_update_preferences_keeps_stored_choices_without_a_request
+     privacy choices. Read as the owner, only the requested field changes."""
+     repo, ent, svc_mod = (us.mod("infrastructure.postgres_repository"), us.mod("domain.entities"),
+                           us.mod("domain.service"))
+-    owner, prefs = await seed_user(), build_repo(repo.PostgresUserPreferencesRepository)
++    owner = await seed_user(role="user", status="active", locale="en-US")
++    prefs = build_repo(repo.PostgresUserPreferencesRepository)
+     with acting_as_user(owner):
+         await prefs.save(ent.UserPreferences(user_id=owner, data_sharing_improvement=False, notification_email=False))
+     svc = svc_mod.UserService(user_repository=build_repo(repo.PostgresUserRepository), preferences_repository=prefs)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_216_local_erasure_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_216_local_erasure_pg.py
+new file mode 100644
+index 0000000..ecd7bd7
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_216_local_erasure_pg.py
+@@ -0,0 +1,137 @@
++"""MVP-216: local erasure removes RLS-protected rows even with no request context, then anonymises the users row."""
++from __future__ import annotations
++
++import json
++from datetime import timedelta
++from uuid import uuid4
++
++import pytest
++
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_security.phi_codec import PHIDecryptError, get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def _service(us, *, preferences_repository=None):
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    return svc_mod.UserService(
++        user_repository=repo.PostgresUserRepository(),
++        preferences_repository=preferences_repository or repo.PostgresUserPreferencesRepository(),
++        account_token_repository=repo.PostgresAccountTokenRepository(),
++        integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"))
++
++
++async def _account(svc):
++    return (await svc.create_user(email=f"del-{uuid4().hex[:8]}@test.invalid", password_hash="argon2-synthetic",
++                                  display_name="Del")).user.user_id
++
++
++async def _rows(conn, uid) -> dict[str, int]:
++    return {table: await conn.fetchval(f"SELECT count(*) FROM {table} WHERE {where}", uid)  # noqa: S608
++            for table, where in (("user_preferences", "user_id = $1"), ("account_tokens", "user_id = $1"),
++                                 ("clinician_patient_assignments", "patient_id = $1 OR clinician_id = $1"))}
++
++
++GONE = {"user_preferences": 0, "account_tokens": 0, "clinician_patient_assignments": 0}
++
++
++async def test_mvp_216_delete_user_erases_rls_rows_without_request_context(us, cpm_default, superuser_conn) -> None:
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    tokens = repo.PostgresAccountTokenRepository()
++    svc = svc_mod.UserService(user_repository=repo.PostgresUserRepository(),
++                              preferences_repository=repo.PostgresUserPreferencesRepository(),
++                              account_token_repository=tokens,
++                              integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"))
++    uid = (await svc.create_user(email=f"del-{uuid4().hex[:8]}@test.invalid", password_hash="argon2-synthetic",
++                                 display_name="Del")).user.user_id
++    await tokens.issue(uid, "account_setup", timedelta(hours=1))
++    assert get_current_user_id() is None
++    assert (await svc.delete_user(uid, reason="user_request")).success is True
++    assert await superuser_conn.fetchval("SELECT count(*) FROM user_preferences WHERE user_id = $1", uid) == 0
++    assert await superuser_conn.fetchval("SELECT count(*) FROM account_tokens WHERE user_id = $1", uid) == 0
++    row = await superuser_conn.fetchrow("SELECT deleted_at, status FROM users WHERE id = $1", uid)
++    assert row["deleted_at"] is not None and row["status"] == "inactive"
++
++
++# --- Beyond the brief's block ---
++
++
++async def test_mvp_216_a_store_failure_leaves_the_users_row_untouched_and_the_retry_completes(
++        us, cpm_default, superuser_conn, seed_user) -> None:
++    class _Flaky(us.mod("infrastructure.postgres_repository").PostgresUserPreferencesRepository):
++        failures = 1
++
++        async def delete(self, user_id) -> bool:
++            if self.failures:
++                self.failures -= 1
++                raise RuntimeError("transient")
++            return await super().delete(user_id)
++
++    svc = _service(us, preferences_repository=_Flaky())
++    uid = await _account(svc)
++    clinician, patient = await seed_user(role="clinician", status="active"), await seed_user()
++    await svc._user_repo.assign_patient_to_clinician(clinician, uid)
++    await svc._user_repo.assign_patient_to_clinician(uid, patient)
++    await svc._user_repo.assign_patient_to_clinician(clinician, patient)
++    before = dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid))
++
++    first = await svc.delete_user(uid)
++    assert (first.success, first.error_code) == (False, "DELETE_FAILED")
++    assert dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid)) == before
++    assert await _rows(superuser_conn, uid) == GONE | {"user_preferences": 1}
++
++    assert (await svc.delete_user(uid)).success is True
++    assert await _rows(superuser_conn, uid) == GONE
++    assert await svc._user_repo.get_by_id(uid) is None
++    assert await svc._user_repo.get_assigned_patients(clinician) == [patient]
++
++
++async def test_mvp_216_an_account_under_a_lost_key_is_erased(us, cpm_default, superuser_conn, monkeypatch) -> None:
++    svc = _service(us)
++    uid = await _account(svc)
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "cd" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k2")
++    monkeypatch.setenv("ENCRYPTION_RETIRED_KEYS_JSON", json.dumps({}))
++    reset_phi_codec()
++    with pytest.raises(PHIDecryptError):
++        await svc._user_repo.get_by_id(uid)
++
++    assert (await svc.delete_user(uid)).success is True
++    assert await _rows(superuser_conn, uid) == GONE
++    row = await superuser_conn.fetchrow("SELECT email, display_name, phone_number, bio, status, deleted_at, "
++                                        "encryption_key_id FROM users WHERE id = $1", uid)
++    assert get_phi_codec().decrypt(row["display_name"], field="users.display_name", owner_id=uid) == "Deleted User"
++    assert (row["phone_number"], row["bio"], row["status"], row["encryption_key_id"]) == (
++        None, None, "inactive", "test-k2")
++    assert row["deleted_at"] is not None
++    assert (await svc.delete_user(uid)).error_code == "USER_NOT_FOUND"
++
++
++async def test_mvp_216_consent_records_are_kept(us, cpm_default, superuser_conn) -> None:
++    """D-24: the consent history is the audit trail and stays."""
++    repo, types = us.mod("infrastructure.postgres_repository"), us.mod("domain.value_objects")
++    svc = _service(us)
++    svc._consent_repo = repo.PostgresConsentRepository()
++    uid = await _account(svc)
++    with acting_as_user(uid):
++        assert (await svc.record_consent(uid, types.ConsentType.TERMS_OF_SERVICE, True, "1.0")).success is True
++    assert (await svc.delete_user(uid)).success is True
++    assert await superuser_conn.fetchval("SELECT count(*) FROM consent_records WHERE user_id = $1", uid) == 1
++
++
++async def test_mvp_216_nothing_is_written_for_a_deleted_account(us, cpm_default, superuser_conn) -> None:
++    """Fix round 1: the access token outlives the account, the users row is retained, so the foreign keys hold."""
++    repo, types = us.mod("infrastructure.postgres_repository"), us.mod("domain.value_objects")
++    svc = _service(us)
++    svc._consent_repo = repo.PostgresConsentRepository()
++    uid = await _account(svc)
++    with acting_as_user(uid):
++        assert (await svc.update_preferences(uid, theme="dark")).success is True
++        assert (await svc.delete_user(uid)).success is True
++        assert (await svc.update_preferences(uid)).error_code == "USER_NOT_FOUND"
++        assert (await svc.update_preferences(uid, theme="dark")).error_code == "USER_NOT_FOUND"
++        refused = await svc.record_consent(uid, types.ConsentType.TERMS_OF_SERVICE, True, "1.0")
++        assert refused.error_code == "USER_NOT_FOUND"
++    assert await _rows(superuser_conn, uid) == GONE
++    assert await superuser_conn.fetchval("SELECT count(*) FROM consent_records WHERE user_id = $1", uid) == 0
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py
+index 2a1051c..8607c8c 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py
+@@ -58,7 +58,7 @@ async def test_mvp_220_an_over_long_version_is_refused_and_nothing_is_stored(us,
+     svc = us.mod("domain.service").UserService(
+         user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
+         consent_repository=repo.PostgresConsentRepository())
+-    owner = await seed_user()
++    owner = await seed_user(role="user", status="active", locale="en-US")
+     longest, too_long = "1." + "1" * 18, "1." + "1" * 19
+     with acting_as_user(owner):
+         refused = await svc.record_consent(owner, vo.ConsentType.CRISIS_CONTACT, True, too_long)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index acd8dca..0bfec66 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -149,8 +149,7 @@ async def _login(env) -> str:
+ 
+ 
+ async def _erasure(env) -> str:
+-    report = await env.us.mod("domain.erasure").build_user_data_erasure(env.users, env.prefs).erase(str(env.uid))
+-    return str(report.deleted["user_profile"])
++    return str(int(await env.users.anonymize(env.uid)))
+ 
+ 
+ ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
