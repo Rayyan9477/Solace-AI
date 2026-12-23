@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Shim: run the real docker with BuildKit's source policy set (see build-local.sh). It changes no argument. It exists
+# because src/solace_testing/e2e.py passes compose only PATH, DOCKER_* and BUILDKIT_* variables, which would drop it.
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export EXPERIMENTAL_BUILDKIT_SOURCE_POLICY="$here/source-policy.json"
+exec /usr/bin/docker "$@"

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Build the Solace-AI service images in this cloud VM, for LOCAL TEST USE ONLY (never push them).
+#
+#   build-local.sh prepare            uv image + stand-in python base only
+#   build-local.sh all                the nine services + migrate
+#   build-local.sh safety-service ... one or more images (names as in scripts/ci/images.py)
+#   PROBE=0 build-local.sh all        skip the import probes
+#
+# Tags: solace/<name>:${SOLACE_IMAGE_TAG:-dev}, as docker-compose.yml expects. No repo file is changed.
+#
+# Two hosts the Dockerfiles need are refused by the network policy; neither is contacted:
+#   * pkg-containers.githubusercontent.com (uv blobs): Docker Hub publishes astral/uv with the SAME pinned digest. Once
+#     its blobs are local, the Dockerfiles' ghcr.io reference resolves as it is (only the manifest comes from ghcr.io).
+#   * deb.debian.org (apt-get install curl): the stand-in base (base/Dockerfile) is the pinned python image plus
+#     Debian's curl, copied from the official buildpack-deps:trixie-curl image, plus this VM's CA bundle.
+# source-policy.json makes BuildKit use the stand-in wherever a Dockerfile names the pinned python base.
+# No proxy variable is passed: PyPI is reached directly (it is in this VM's NO_PROXY), with TLS verified by the bundle.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${SOLACE_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
+TAG="${SOLACE_IMAGE_TAG:-dev}"
+UV_DIGEST=sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1
+UV_REF="ghcr.io/astral-sh/uv:0.8.2"
+MIN_FREE_GB="${MIN_FREE_GB:-25}"
+
+prepare() {
+  # Pulling BY DIGEST makes Docker verify the content against the pin.
+  if ! docker image inspect "$UV_REF@$UV_DIGEST" >/dev/null 2>&1; then
+    docker pull -q "astral/uv:0.8.2@$UV_DIGEST"
+    docker tag "astral/uv@$UV_DIGEST" "$UV_REF"
+  fi
+  cp /root/.ccr/ca-bundle.crt "$HERE/base/ca-bundle.crt"
+  docker build -q -t solace-local/python-base:3.12-slim "$HERE/base"
+}
+
+check_disk() {
+  local free; free=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9)
+  [ "$free" -ge "$MIN_FREE_GB" ] || { echo "only ${free} GB free (floor ${MIN_FREE_GB})" >&2; exit 1; }
+}
+
+[ $# -ge 1 ] || { sed -n '2,9p' "$0"; exit 2; }
+prepare
+[ "$1" != prepare ] || exit 0
+export EXPERIMENTAL_BUILDKIT_SOURCE_POLICY="$HERE/source-policy.json"
+cd "$REPO"
+if [ "$1" = all ]; then
+  mapfile -t names < <(python3 -B scripts/ci/build_images.py --all --list-json | python3 -c 'import json,sys; [print(i["name"]) for i in json.load(sys.stdin)]')
+else
+  names=("$@")
+fi
+probe=(--probe); [ "${PROBE:-1}" = 1 ] || probe=()
+for name in "${names[@]}"; do
+  check_disk
+  # The repo's own builder and import probe, unchanged.
+  python3 -B scripts/ci/build_images.py --image "$name" --tag "$TAG" "${probe[@]}"
+  if docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "solace/$name:$TAG" | grep -qi '_proxy='; then
+    echo "FAIL: solace/$name:$TAG carries a proxy variable" >&2; exit 1
+  fi
+  echo "OK solace/$name:$TAG"
+done

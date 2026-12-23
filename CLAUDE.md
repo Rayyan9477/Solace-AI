@@ -54,10 +54,10 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
   - `snapshots/snapshots.log`: checkpoint tree ids.
   - `plan/` holds the schedule DAG.
-- **State (2026-12-22, `main` at `1a720d3`):** 78 of 334 tasks are done. W0 is 55/55 (barrier tree `fe7022d`). W1 phase A is 12/34, run without Docker and merged in PR #8; W1 phase B has not started.
-  - WS-12.3 (lexicon v1) is `blocked` in the tracker and in fix round 3: slices 1 and 2 are committed (`6c1ea6b`), slice 1 has 4 open re-review findings, and slices 3 and 4 are pending.
-  - Step 0 of the next-steps plan (the workflow rework and state tools) is committed (`3b004d6`).
-  - Open: the crisis E2E is XFAIL at `provision_clinician` until WS-14.9.
+- **State (2026-12-23, branch `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`):** 97 of 334 tasks are done. W0 is 55/55 (barrier tree `fe7022d`). W1 phase A is 22/34 and phase B 9/35. The tracker, `ledger/progress.md` and `ledger/handoffs.md` have the live state.
+  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 and 2 are committed. Batch 3, one whole-surface review and the close remain.
+  - The full stack boots in dev and strict (WS-05.21). The crisis E2E stays XFAIL until the pager is wired (WS-13.8).
+  - Before WS-11.2 lands, WS-16.F2 must move the diagnosis service to the shared crisis screen (see the ledger).
   - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. R-2 (no phase-B task before phase A closes) is relaxed in cloud runs: a phase-B task may run in its own git worktree once its real dependencies are done. Those are listed in `briefs/W1-readiness.md`, not in `pick_ready.py`; that file also corrects each brief against the code, so read a task's section before you dispatch it. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
@@ -66,7 +66,8 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `pick_ready.py`: the dependency-ready tasks and their mutex conflicts;
   - `review-wf.js` and `review-batch-wf.js`: review workflows;
   - `w1-phase-wf.js`: the W1 phase workflow (makes no git writes), with `build_w1_schedule.py` for its schedule and `append_commit_cmds.py` for the owner's commit script;
-  - `restore_from_tree.py`: restores files from a checkpoint tree (controller only).
+  - `restore_from_tree.py`: restores files from a checkpoint tree (controller only);
+  - `cloud/`: the scripts for running several tasks at once in a cloud session, and for building the service images there (see its README).
 
 ### Execution protocol (how the controller works)
 
