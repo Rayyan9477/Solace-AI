@@ -6,9 +6,9 @@ user-service's PHI stores registered under the shared erasure contract
 ALL of one user's rows from a single store and returns the rows removed:
 
   - ``user_profile``: the DELIBERATE soft-delete/anonymize of the users row
-    (:meth:`User.soft_delete`). The row is RETAINED for FK integrity and
+    (:meth:`UserRepository.anonymize`). The row is RETAINED for FK integrity and
     legal/audit retention, with email/display_name/password/phone/PII scrubbed.
-    Returns 1 when a live row was anonymized, 0 when there was no such user.
+    Returns 1 when the row is anonymized, 0 when there was no such user.
     The users row is NEVER hard-deleted here -- soft-delete/anonymize is the
     intentional, legally-required behavior for this store.
   - ``user_preferences``: HARD delete of the ``user_preferences`` row(s)
@@ -70,15 +70,11 @@ def build_user_data_erasure(
     async def _erase_user_profile(user_id: str) -> int:
         """Soft-delete/anonymize the users row (RETAINED, PII scrubbed)."""
         uid = UUID(user_id)
-        user = await user_repository.get_by_id(uid)
-        if user is None:
-            return 0
         # Deliberate soft delete: scrubs email/display_name/password/phone/PII,
         # sets status INACTIVE + deleted_at, but keeps the row for FK integrity
         # and legal/audit retention. Do NOT hard-delete the users row.
-        user.soft_delete()
-        await user_repository.update(user)
-        return 1
+        # No read first: whatever is stored is scrubbed, and a second run changes nothing.
+        return 1 if await user_repository.anonymize(uid) else 0
 
     async def _erase_user_preferences(user_id: str) -> int:
         """Hard-delete the user_preferences row(s) for the user."""

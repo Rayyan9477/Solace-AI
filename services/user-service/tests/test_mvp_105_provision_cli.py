@@ -489,7 +489,7 @@ def test_mvp_105_another_purposes_token_sets_no_password(env) -> None:
 ], ids=["deleted", "patient", "suspended"])
 def test_mvp_105_the_link_is_refused_once_the_account_is_not_an_active_privileged_one(env, change) -> None:
     _, lines = _run(env, *REQUIRED)
-    user = _user(env, lines[0])
+    user = env.users._users[_user(env, lines[0]).user_id]  # the stored row: a read returns a copy (WS-14.F2)
     before = user.password_hash
     for name, value in change.items():
         setattr(user, name, value)

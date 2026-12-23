@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 229 | 3 | 0 | 1 | 101 | 0 | 0 | 334 |
+| Tasks | 227 | 5 | 0 | 1 | 101 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 23 / 34 | 11 / 35 | 4 | 0 |
+| W1 | 23 / 34 | 11 / 35 | 6 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -198,9 +198,9 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-10.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-101-turn-scoped-graph-state-and-per-thread-serialization) | Turn-scoped graph state and per-thread serialization | blocker | safety-critical | Opus | no | - | MVP-018, MVP-019, MVP-161 | `done` | tree 25aa37f; 1 fix round(s); orchestrator 337, integration 297 passed |
 | [WS-12.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-125-safety-llm-layer-through-the-shared-client-verbatim-text-bounded-failures-unreliable) | Safety LLM layer through the shared client: verbatim text, bounded, failures unreliable | blocker | safety-critical | Opus | no | - | MVP-030, MVP-183 | `done` | tree fc8097f; 2 fix round(s); safety 669 passed with only B-1 red, integration 297, bootstrap 310 passed |
 | [WS-13.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1313-safety-event-dispatcher-verified-against-every-producers-if-20-event-contract) | Safety-event dispatcher verified against every producer's IF-20 event contract | low | safety-critical | Opus | no | WS-13.6 | MVP-299 | `todo` |  |
-| [WS-10.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-102-shared-lexicon-screen-in-the-precheck-and-the-supervisor) | Shared-lexicon screen in the precheck and the supervisor | blocker | safety-critical | Opus | no | WS-10.1 | MVP-025, MVP-026 | `todo` |  |
+| [WS-10.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-102-shared-lexicon-screen-in-the-precheck-and-the-supervisor) | Shared-lexicon screen in the precheck and the supervisor | blocker | safety-critical | Opus | no | WS-10.1 | MVP-025, MVP-026 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-10.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-103-crisis-event-content-and-a-publisher-that-reports-its-outcome-and-retries-a-failed-publish) | Crisis event content and a publisher that reports its outcome and retries a failed publish | medium | safety-critical | Opus | no | - | MVP-167 | `todo` |  |
-| [WS-12.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-126-crisisdetector-on-the-shared-lexicon-with-max-only-fusion-one-085-config-and-raise-only-history) | CrisisDetector on the shared lexicon with max-only fusion, one 0.85 config and raise-only history | blocker | safety-critical | Opus | no | WS-12.5 | MVP-030, MVP-083, MVP-084, MVP-086, MVP-090, MVP-178, MVP-182 | `todo` |  |
+| [WS-12.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-126-crisisdetector-on-the-shared-lexicon-with-max-only-fusion-one-085-config-and-raise-only-history) | CrisisDetector on the shared lexicon with max-only fusion, one 0.85 config and raise-only history | blocker | safety-critical | Opus | no | WS-12.5 | MVP-030, MVP-083, MVP-084, MVP-086, MVP-090, MVP-178, MVP-182 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-13.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-138-consumer-on-the-event-plane-crisis-first-durable-monitoring-windows-visible-risk_alert-failures-the-pending-page-sweep) | Consumer on the event plane: crisis first, durable monitoring windows, visible RISK_ALERT failures, the pending-page sweep | high | safety-critical | Opus | yes | WS-13.13 | MVP-063, MVP-151, MVP-154, MVP-156 | `todo` |  |
 | [WS-10.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-104-safety-service-check-client-max-only-fusion-and-the-safety-agent) | Safety-service check client, max-only fusion and the safety agent | medium | safety-critical | Opus | no | WS-10.2, WS-10.3 | MVP-166 | `todo` |  |
 | [WS-12.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-127-protective-factors-are-evidence-only-and-never-lower-the-published-score) | Protective factors are evidence only and never lower the published score | medium | safety-critical | Opus | no | WS-12.6 | MVP-176 | `todo` |  |

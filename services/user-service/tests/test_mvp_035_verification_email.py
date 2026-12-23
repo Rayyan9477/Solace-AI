@@ -171,7 +171,7 @@ async def test_mvp_230_a_link_never_reactivates_a_stopped_account(outbox, status
     svc, users, tokens = _wired()
     user = await _signup(svc)
     user.status = status
-    await users.update(user)
+    await users.overwrite(user)
     assert (await svc.verify_email(user.user_id, tokens.issued[-1][2])).success is True
     stored = await users.get_by_id(user.user_id)
     assert (stored.email_verified, stored.status) == (True, status)
@@ -183,7 +183,7 @@ async def test_mvp_230_a_deleted_users_token_is_invalid(outbox, with_user_id) ->
     svc, users, tokens = _wired()
     user = await _signup(svc)
     user.soft_delete()
-    await users.update(user)
+    await users.overwrite(user)
     result = await svc.verify_email(user.user_id if with_user_id else None, tokens.issued[-1][2])
     assert (result.success, result.error_code) == (False, "INVALID_TOKEN")
 

@@ -178,19 +178,86 @@ class UserRepository(ABC):
         """
         pass
 
-    @abstractmethod
-    async def update(self, user: User) -> User:
-        """
-        Update an existing user.
+    # One method per kind of change, and none takes a User (WS-14.F2): a caller cannot hand over a column it
+    # only read, so it cannot undo a change that another request made since that read. Each is one statement
+    # that checks the stored row, and none but ``anonymize`` changes a deleted row.
 
-        Args:
-            user: User entity with updates
+    @abstractmethod
+    async def update_profile(
+        self,
+        user_id: UUID,
+        *,
+        display_name: str | None = None,
+        timezone: str | None = None,
+        locale: str | None = None,
+        avatar_url: str | None = None,
+        bio: str | None = None,
+    ) -> User:
+        """
+        Write the given profile columns; None leaves a column as it is. The caller validates the values.
 
         Returns:
-            Updated user entity
+            The stored user
 
         Raises:
-            EntityNotFoundError: If user doesn't exist
+            EntityNotFoundError: If the user does not exist or is deleted
+        """
+        pass
+
+    @abstractmethod
+    async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
+        """
+        Store ``new_hash`` if ``old_hash`` is still the stored one and the account is not suspended, inactive
+        or deleted.
+
+        Returns:
+            True if written, False if refused
+        """
+        pass
+
+    @abstractmethod
+    async def mark_email_verified(self, user_id: UUID) -> User:
+        """
+        Mark the email address verified; a PENDING_VERIFICATION account becomes ACTIVE, any other status stays.
+
+        Returns:
+            The stored user
+
+        Raises:
+            EntityNotFoundError: If the user does not exist or is deleted
+        """
+        pass
+
+    @abstractmethod
+    async def record_login_failure(self, user_id: UUID, *, max_attempts: int, lockout: timedelta) -> int | None:
+        """
+        Count a failed login, and lock the account for ``lockout`` from ``max_attempts`` failures on.
+
+        Returns:
+            The failures counted so far, or None if the user does not exist or is deleted
+        """
+        pass
+
+    @abstractmethod
+    async def record_login_success(self, user_id: UUID) -> bool:
+        """
+        Reset the failed login counter and set the last login time.
+
+        Returns:
+            True if written, False if the account is locked, suspended, inactive or deleted, or does not exist
+        """
+        pass
+
+    @abstractmethod
+    async def anonymize(self, user_id: UUID) -> bool:
+        """
+        Scrub the user's personal data and mark the row deleted, as ``User.soft_delete`` defines it (GDPR erasure).
+
+        Whatever is stored is scrubbed, also on a row that is deleted already; that row keeps its deletion and
+        update times.
+
+        Returns:
+            True if the row exists
         """
         pass
 
@@ -523,6 +590,34 @@ class AccountTokenRepository(ABC):
 
         Raises:
             RepositoryError: The database refused a statement. The text quotes neither the token nor the hash.
+        """
+        pass
+
+    @abstractmethod
+    async def complete_email_verification(
+        self,
+        token: str,
+        *,
+        user_id: UUID | None = None,
+        user_repository: UserRepository,
+    ) -> tuple[UUID, bool] | None:
+        """
+        Use an ``email_verification`` token up and mark the address verified, both or neither (WS-14.F2).
+
+        The account changes as in ``UserRepository.mark_email_verified``. After a refusal or a failure the token
+        still works. Of several concurrent calls at most one verifies the address.
+
+        Args:
+            token: Raw token
+            user_id: When given, a token of another user is refused
+            user_repository: Store of the account; a database implementation writes the row itself
+
+        Returns:
+            The user id and True, or False instead if the address was verified already; None for an unknown, used,
+            expired or refused token or a deleted account
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes neither the token nor the row.
         """
         pass
 

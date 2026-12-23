@@ -34,7 +34,6 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
 from .api import TokenResponse
-from .domain.value_objects import AccountStatus
 from .infrastructure.oauth_google import (
     GoogleIdentity,
     GoogleOAuthSettings,
@@ -42,6 +41,7 @@ from .infrastructure.oauth_google import (
     exchange_code_for_tokens,
     verify_id_token,
 )
+from .infrastructure.repository import EntityNotFoundError
 
 logger = structlog.get_logger(__name__)
 
@@ -316,10 +316,7 @@ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
         # enforcement (suspension / lockout) is NOT done here — the callback does it
         # via can_login() before issuing tokens.
         if identity.email_verified and not user.email_verified:
-            user.email_verified = True
-            if user.status == AccountStatus.PENDING_VERIFICATION:
-                user.activate()
-            user = await svc.user_repository.update(user)
+            user = await _mark_email_verified(svc, user)
         return user
 
     random_secret = secrets.token_urlsafe(32)
@@ -343,8 +340,18 @@ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
 
     user = result.user
     if not user.email_verified:
-        user.email_verified = True
-        if user.status == AccountStatus.PENDING_VERIFICATION:
-            user.activate()
-        user = await svc.user_repository.update(user)
+        user = await _mark_email_verified(svc, user)
     return user
+
+
+async def _mark_email_verified(svc: Any, user: Any) -> Any:
+    """The stored user, now verified; 403 if the account was deleted since it was read."""
+    try:
+        return await svc.user_repository.mark_email_verified(user.user_id)
+    except EntityNotFoundError:
+        # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
+        logger.warning("google_oauth_login_blocked", user_id=str(user.user_id), reason="Account has been deleted")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is not permitted to sign in",
+        ) from None

@@ -68,6 +68,20 @@ USER_INSERT_SQL = """
     RETURNING *
 """
 
+# The CASE reads the stored status, so a suspension made since the caller's read stays.
+MARK_EMAIL_VERIFIED_SQL = """
+    UPDATE {schema}.users SET
+        email_verified = true,
+        email_verification_token = NULL,
+        status = CASE WHEN status = $2 THEN $3 ELSE status END,
+        updated_at = now()
+    WHERE id = $1 AND deleted_at IS NULL
+    RETURNING *
+"""
+
+# A login or a password change needs one of these; a status that is not listed is refused.
+USABLE_STATUSES = [AccountStatus.ACTIVE.value, AccountStatus.PENDING_VERIFICATION.value]
+
 PREFERENCES_INSERT_SQL = """
     INSERT INTO {schema}.user_preferences (
         id, user_id, notification_email, notification_sms, notification_push,
@@ -219,58 +233,103 @@ class PostgresUserRepository(UserRepository):
                 return None
             return self._row_to_entity(dict(row))
 
-    async def update(self, user: User) -> User:
-        """Update an existing user in PostgreSQL."""
+    async def _change(self, query: str, *args: Any) -> asyncpg.Record | None:
+        """Run one UPDATE of a user; the changed row, or None if the user or the WHERE clause refused it."""
+        try:
+            async with self._acquire() as conn:
+                return await conn.fetchrow(query, *args)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+            logger.error("user_change_failed_postgres", error_type=type(e).__name__)
+            # ``from None``: asyncpg's text can quote the whole row or a bind value.
+            raise RepositoryError("The user could not be changed") from None
+
+    async def update_profile(
+        self,
+        user_id: UUID,
+        *,
+        display_name: str | None = None,
+        timezone: str | None = None,
+        locale: str | None = None,
+        avatar_url: str | None = None,
+        bio: str | None = None,
+    ) -> User:
+        """Write the given profile columns in PostgreSQL."""
+        columns = {
+            "display_name": display_name, "timezone": timezone, "locale": locale, "avatar_url": avatar_url, "bio": bio,
+        }
+        given = {name: value for name, value in columns.items() if value is not None}
+        assignments = "".join(f", {name} = ${n}" for n, name in enumerate(given, start=2))
         query = f"""
-            UPDATE {self._table} SET
-                email = $2,
-                password_hash = $3,
-                display_name = $4,
-                role = $5,
-                status = $6,
-                is_on_call = $7,
-                phone_number = $8,
-                timezone = $9,
-                locale = $10,
-                avatar_url = $11,
-                bio = $12,
-                email_verified = $13,
-                email_verification_token = $14,
-                login_attempts = $15,
-                locked_until = $16,
-                updated_at = $17,
-                last_login = $18,
-                deleted_at = $19
-            WHERE id = $1
+            UPDATE {self._table} SET updated_at = now(){assignments}
+            WHERE id = $1 AND deleted_at IS NULL
             RETURNING *
         """
-        async with self._acquire() as conn:
-            row = await conn.fetchrow(
-                query,
-                user.user_id,
-                user.email,
-                user.password_hash,
-                user.display_name,
-                user.role.value,
-                user.status.value,
-                user.is_on_call,
-                user.phone_number,
-                user.timezone,
-                user.locale,
-                user.avatar_url,
-                user.bio,
-                user.email_verified,
-                user.email_verification_token,
-                user.login_attempts,
-                user.locked_until,
-                user.updated_at,
-                user.last_login,
-                user.deleted_at,
-            )
-            if row is None:
-                raise EntityNotFoundError("User", user.user_id)
-            logger.debug("user_updated_postgres", user_id=str(user.user_id))
-            return self._row_to_entity(dict(row))
+        row = await self._change(query, user_id, *given.values())
+        if row is None:
+            raise EntityNotFoundError("User", user_id)
+        return self._row_to_entity(dict(row))
+
+    async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
+        """Replace the password hash in PostgreSQL if it is still ``old_hash`` and the account is usable."""
+        query = f"""
+            UPDATE {self._table} SET password_hash = $3, updated_at = now()
+            WHERE id = $1 AND password_hash = $2 AND status = ANY($4::text[]) AND deleted_at IS NULL
+            RETURNING id
+        """
+        return await self._change(query, user_id, old_hash, new_hash, USABLE_STATUSES) is not None
+
+    async def mark_email_verified(self, user_id: UUID) -> User:
+        """Mark the email address verified in PostgreSQL."""
+        row = await self._change(MARK_EMAIL_VERIFIED_SQL.format(schema=self._schema), user_id,
+                                 AccountStatus.PENDING_VERIFICATION.value, AccountStatus.ACTIVE.value)
+        if row is None:
+            raise EntityNotFoundError("User", user_id)
+        return self._row_to_entity(dict(row))
+
+    async def record_login_failure(self, user_id: UUID, *, max_attempts: int, lockout: timedelta) -> int | None:
+        """Count a failed login in PostgreSQL; the database adds, so overlapping failures all count."""
+        query = f"""
+            UPDATE {self._table} SET
+                login_attempts = login_attempts + 1,
+                locked_until = CASE WHEN login_attempts + 1 >= $2 THEN now() + $3::interval ELSE locked_until END,
+                updated_at = now()
+            WHERE id = $1 AND deleted_at IS NULL
+            RETURNING login_attempts
+        """
+        row = await self._change(query, user_id, max_attempts, lockout)
+        return None if row is None else row["login_attempts"]
+
+    async def record_login_success(self, user_id: UUID) -> bool:
+        """Reset the failed login counter in PostgreSQL, unless the account was locked or stopped."""
+        query = f"""
+            UPDATE {self._table} SET login_attempts = 0, locked_until = NULL, last_login = now(), updated_at = now()
+            WHERE id = $1 AND status = ANY($2::text[]) AND deleted_at IS NULL
+              AND (locked_until IS NULL OR locked_until <= now())
+            RETURNING id
+        """
+        return await self._change(query, user_id, USABLE_STATUSES) is not None
+
+    async def anonymize(self, user_id: UUID) -> bool:
+        """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``."""
+        query = f"""
+            UPDATE {self._table} SET
+                email = 'deleted_' || id::text || '@deleted.solace-ai.com',
+                display_name = 'Deleted User',
+                password_hash = 'DELETED',
+                phone_number = NULL,
+                avatar_url = NULL,
+                bio = NULL,
+                email_verified = false,
+                email_verification_token = NULL,
+                is_on_call = false,
+                is_backup = false,
+                status = $2,
+                deleted_at = COALESCE(deleted_at, now()),
+                updated_at = CASE WHEN deleted_at IS NULL THEN now() ELSE updated_at END
+            WHERE id = $1
+            RETURNING id
+        """
+        return await self._change(query, user_id, AccountStatus.INACTIVE.value) is not None
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete) from PostgreSQL."""
@@ -752,16 +811,17 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
         logger.debug("account_token_issued_postgres", user_id=str(user_id), purpose=purpose)
         return token
 
+    _CONSUME_SQL = """
+        UPDATE public.account_tokens SET used_at = now()
+        WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now()
+          AND ($3::uuid IS NULL OR user_id = $3::uuid)
+        RETURNING user_id
+    """
+
     async def consume(self, token: str, purpose: str, *, user_id: UUID | None = None) -> UUID | None:
         """Mark a live token used and return its user id; one UPDATE, so only one caller can win."""
-        query = """
-            UPDATE public.account_tokens SET used_at = now()
-            WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now()
-              AND ($3::uuid IS NULL OR user_id = $3::uuid)
-            RETURNING user_id
-        """
         async with self._acquire() as conn:
-            return await conn.fetchval(query, self._hash(token), purpose, user_id)
+            return await conn.fetchval(self._CONSUME_SQL, self._hash(token), purpose, user_id)
 
     async def complete_account_setup(
         self,
@@ -805,6 +865,43 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
             # ``from None``: asyncpg's text can quote the whole row or the bind value, and so the hash.
             raise RepositoryError("Account setup could not be stored") from None
         return account["id"]
+
+    async def complete_email_verification(
+        self,
+        token: str,
+        *,
+        user_id: UUID | None = None,
+        user_repository: UserRepository,
+    ) -> tuple[UUID, bool] | None:
+        """Use the token up and mark the address verified in one transaction; ``user_repository`` is not used."""
+        # Locks the account before the token, in the same order as ``complete_account_setup``.
+        account_sql = """
+            SELECT u.id, u.email_verified, u.deleted_at IS NULL AS exists
+            FROM public.account_tokens t JOIN public.users u ON u.id = t.user_id
+            WHERE t.token_hash = $1 AND t.purpose = 'email_verification' AND t.used_at IS NULL AND t.expires_at > now()
+              AND ($2::uuid IS NULL OR t.user_id = $2::uuid)
+            FOR NO KEY UPDATE OF u
+        """
+        token_hash = self._hash(token)
+        try:
+            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+                account = await conn.fetchrow(account_sql, token_hash, user_id)
+                if account is None or not account["exists"]:
+                    return None
+                if account["email_verified"]:
+                    return account["id"], False
+                if await conn.fetchval(self._CONSUME_SQL, token_hash, "email_verification", account["id"]) is None:
+                    return None
+                verified = await conn.fetchrow(
+                    MARK_EMAIL_VERIFIED_SQL.format(schema="public"), account["id"],
+                    AccountStatus.PENDING_VERIFICATION.value, AccountStatus.ACTIVE.value)
+                if verified is None:
+                    raise EntityNotFoundError("User", account["id"])  # rolls the used token back
+        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+            logger.error("email_verification_write_failed_postgres", error_type=type(e).__name__)
+            # ``from None``: asyncpg's text can quote the whole row.
+            raise RepositoryError("The email verification could not be stored") from None
+        return account["id"], True
 
     async def revoke(self, user_id: UUID, purpose: AccountTokenPurpose) -> int:
         """Mark the user's unused tokens of this purpose used."""

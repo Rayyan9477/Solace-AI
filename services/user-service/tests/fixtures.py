@@ -35,6 +35,12 @@ from src.infrastructure.repository import (
 
 logger = structlog.get_logger(__name__)
 
+_USABLE = (AccountStatus.ACTIVE, AccountStatus.PENDING_VERIFICATION)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)  # a function, as ``update_profile`` has a parameter named ``timezone``
+
 
 class InMemoryUserRepository(UserRepository):
     """
@@ -81,10 +87,10 @@ class InMemoryUserRepository(UserRepository):
         return saved
 
     async def get_by_id(self, user_id: UUID) -> User | None:
-        """Get user by ID."""
+        """Get a copy of the user by ID, so a later change of the stored row does not show in it."""
         user = self._users.get(user_id)
         if user and user.deleted_at is None:
-            return user
+            return user.model_copy()
         return None
 
     async def get_by_email(self, email: str) -> User | None:
@@ -94,23 +100,95 @@ class InMemoryUserRepository(UserRepository):
             return await self.get_by_id(user_id)
         return None
 
-    async def update(self, user: User) -> User:
-        """Update an existing user."""
+    def _live(self, user_id: UUID) -> User | None:
+        """The stored row itself (not a copy), unless it is deleted."""
+        user = self._users.get(user_id)
+        return user if user is not None and user.deleted_at is None else None
+
+    async def update_profile(
+        self,
+        user_id: UUID,
+        *,
+        display_name: str | None = None,
+        timezone: str | None = None,
+        locale: str | None = None,
+        avatar_url: str | None = None,
+        bio: str | None = None,
+    ) -> User:
+        """Write the given profile columns."""
+        given = {
+            "display_name": display_name, "timezone": timezone, "locale": locale, "avatar_url": avatar_url, "bio": bio,
+        }
         async with self._lock:
-            if user.user_id not in self._users:
-                raise EntityNotFoundError("User", user.user_id)
+            user = self._live(user_id)
+            if user is None:
+                raise EntityNotFoundError("User", user_id)
+            for name, value in given.items():
+                if value is not None:
+                    setattr(user, name, value)
+            user.updated_at = _now()
+            return user.model_copy()
 
-            old_user = self._users[user.user_id]
+    async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
+        """Replace the password hash if it is still ``old_hash`` and the account is usable."""
+        async with self._lock:
+            user = self._live(user_id)
+            if user is None or user.password_hash != old_hash or user.status not in _USABLE:
+                return False
+            user.password_hash = new_hash
+            user.updated_at = _now()
+            return True
 
-            # Handle email change
-            if old_user.email.lower() != user.email.lower():
-                del self._users_by_email[old_user.email.lower()]
-                self._users_by_email[user.email.lower()] = user.user_id
+    async def mark_email_verified(self, user_id: UUID) -> User:
+        """Mark the email address verified; only a pending account becomes active."""
+        async with self._lock:
+            user = self._live(user_id)
+            if user is None:
+                raise EntityNotFoundError("User", user_id)
+            user.email_verified = True
+            user.email_verification_token = None
+            if user.status == AccountStatus.PENDING_VERIFICATION:
+                user.status = AccountStatus.ACTIVE
+            user.updated_at = _now()
+            return user.model_copy()
 
-            self._users[user.user_id] = user
+    async def record_login_failure(self, user_id: UUID, *, max_attempts: int, lockout: timedelta) -> int | None:
+        """Count a failed login, and lock the account from ``max_attempts`` failures on."""
+        async with self._lock:
+            user = self._live(user_id)
+            if user is None:
+                return None
+            user.login_attempts += 1
+            if user.login_attempts >= max_attempts:
+                user.locked_until = _now() + lockout
+            user.updated_at = _now()
+            return user.login_attempts
 
-            logger.debug("user_updated", user_id=str(user.user_id))
-            return user
+    async def record_login_success(self, user_id: UUID) -> bool:
+        """Reset the failed login counter, unless the account was locked or stopped."""
+        async with self._lock:
+            user = self._live(user_id)
+            if user is None or user.status not in _USABLE or user.is_locked():
+                return False
+            user.login_attempts = 0
+            user.locked_until = None
+            user.last_login = user.updated_at = _now()
+            return True
+
+    async def anonymize(self, user_id: UUID) -> bool:
+        """Scrub the user's personal data; a row that is deleted already keeps its times."""
+        async with self._lock:
+            user = self._users.get(user_id)
+            if user is None:
+                return False
+            times = (user.deleted_at, user.updated_at)
+            self._users_by_email.pop(user.email.lower(), None)
+            user.soft_delete()
+            if times[0] is not None:
+                user.deleted_at, user.updated_at = times
+            self._users_by_email[user.email.lower()] = user_id
+            self._backup.discard(user_id)
+            return True
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete)."""
@@ -276,6 +354,24 @@ class InMemoryUserRepository(UserRepository):
             return True
 
     # --- Testing Utilities ---
+
+    async def overwrite(self, user: User) -> User:
+        """Store every column of ``user``, to set a state up. Production has no such method (WS-14.F2)."""
+        async with self._lock:
+            if user.user_id not in self._users:
+                raise EntityNotFoundError("User", user.user_id)
+
+            old_user = self._users[user.user_id]
+
+            # Handle email change
+            if old_user.email.lower() != user.email.lower():
+                del self._users_by_email[old_user.email.lower()]
+                self._users_by_email[user.email.lower()] = user.user_id
+
+            self._users[user.user_id] = user
+
+            logger.debug("user_updated", user_id=str(user.user_id))
+            return user
 
     def clear(self) -> None:
         """Clear all data (for testing)."""
@@ -475,6 +571,34 @@ class InMemoryAccountTokenRepository(AccountTokenRepository):
                 logger.warning("account_setup_refused", user_id=str(user_id))
                 return None
             return user_id
+
+    async def complete_email_verification(
+        self,
+        token: str,
+        *,
+        user_id: UUID | None = None,
+        user_repository: InMemoryUserRepository,
+    ) -> tuple[UUID, bool] | None:
+        """Use the token up and mark the address verified; a refusal or a failure makes the token usable again."""
+        async with self._setup_lock:
+            owner = await self.consume(token, "email_verification", user_id=user_id)
+            if owner is None:
+                return None
+            stored = False
+            try:
+                user = await user_repository.get_by_id(owner)
+                if user is None:
+                    return None
+                if user.email_verified:
+                    return owner, False
+                await user_repository.mark_email_verified(owner)
+                stored = True
+            except EntityNotFoundError:
+                return None
+            finally:
+                if not stored:
+                    self._rows[self._hash(token)]["used_at"] = None
+            return owner, True
 
     async def revoke(self, user_id: UUID, purpose: str) -> int:
         """Mark the user's unused tokens of this purpose used."""

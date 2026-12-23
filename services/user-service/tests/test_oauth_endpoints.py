@@ -309,7 +309,7 @@ class TestCallback:
                 u = await svc.user_repository.get_by_email("susp@example.com")
                 u.email_verified = True
                 u.status = AccountStatus.SUSPENDED
-                await svc.user_repository.update(u)
+                await svc.user_repository.overwrite(u)
             asyncio.get_event_loop().run_until_complete(_suspend())
 
             start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
@@ -338,7 +338,7 @@ class TestCallback:
                 u.email_verified = True
                 u.status = AccountStatus.ACTIVE
                 u.locked_until = datetime.now(timezone.utc) + timedelta(minutes=30)
-                await svc.user_repository.update(u)
+                await svc.user_repository.overwrite(u)
             asyncio.get_event_loop().run_until_complete(_lock())
 
             start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)

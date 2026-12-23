@@ -14,7 +14,7 @@ import ipaddress
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
@@ -593,6 +593,9 @@ class UserService:
         Returns:
             UpdateUserResult with updated user or error
         """
+        # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.repository import EntityNotFoundError
+
         try:
             user = await self._user_repo.get_by_id(user_id)
             if not user:
@@ -611,11 +614,11 @@ class UserService:
             if not filtered_updates:
                 return UpdateUserResult(success=True, user=user)
 
-            # Apply updates using entity method
+            # Validate the updates using entity method
             user.update_profile(**filtered_updates)
 
-            # Persist changes
-            updated_user = await self._user_repo.update(user)
+            # Persist only these fields
+            updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
 
             # Update statistics
             self._stats["users_updated"] += 1
@@ -628,6 +631,9 @@ class UserService:
 
             return UpdateUserResult(success=True, user=updated_user)
 
+        except EntityNotFoundError:
+            # Deleted since the read above.
+            return UpdateUserResult(error="User not found", error_code="USER_NOT_FOUND")
         except ValueError as e:
             # A ValueError's text quotes the rejected value (pydantic), so it is not passed on.
             logger.warning("user_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
@@ -738,6 +744,7 @@ class UserService:
         Business Rules:
         - Current password must be verified
         - New password must already be hashed
+        - Refused for a suspended or inactive account, and when the password was changed since it was verified
         - All sessions should be revoked by caller
 
         Args:
@@ -774,12 +781,14 @@ class UserService:
                     error_code="SERVICE_UNAVAILABLE",
                 )
 
-            # Update password
-            user.password_hash = new_password_hash
-            user.updated_at = datetime.now(timezone.utc)
-
-            # Persist changes
-            await self._user_repo.update(user)
+            # Persist the password, unless the account or its password changed since the read
+            if not await self._user_repo.replace_password_hash(
+                user_id, old_hash=user.password_hash, new_hash=new_password_hash,
+            ):
+                if await self._user_repo.get_by_id(user_id) is None:
+                    return PasswordChangeResult(error="User not found", error_code="USER_NOT_FOUND")
+                logger.warning("password_change_refused", user_id=str(user_id))
+                return PasswordChangeResult(error=PASSWORD_CHANGE_FAILED, error_code="CHANGE_FAILED")
 
             # Update statistics
             self._stats["password_changes"] += 1
@@ -843,6 +852,7 @@ class UserService:
 
         Business Rules:
         - The token works once, until it expires, and only for its own user (MVP-230)
+        - The token is used up only if the address is verified: after a failure it still works
         - An unknown user, or a token that is unknown, used, expired or another user's, is always
           INVALID_TOKEN: the caller cannot tell which
         - PENDING_VERIFICATION becomes ACTIVE; a suspended or inactive account keeps its status
@@ -868,27 +878,14 @@ class UserService:
             if self._account_tokens is None:
                 logger.warning("verification_tokens_unavailable")
                 return invalid_token
-            user_id = await self._account_tokens.consume(token, "email_verification", user_id=user_id)
-            if user_id is None:
+            completed = await self._account_tokens.complete_email_verification(
+                token, user_id=user_id, user_repository=self._user_repo,
+            )
+            if completed is None:
                 return invalid_token
-
-            # Read (again) after the token is used: tokens outlive a soft delete, and a status set
-            # meanwhile must not be overwritten.
-            user = await self._user_repo.get_by_id(user_id)
-            if not user:
-                return invalid_token
-            if user.email_verified:
+            user_id, newly_verified = completed
+            if not newly_verified:
                 return already_verified
-
-            # Update user state
-            user.email_verified = True
-            user.email_verification_token = None
-            user.updated_at = datetime.now(timezone.utc)
-            if user.status == AccountStatus.PENDING_VERIFICATION:
-                user.activate()
-
-            # Persist changes
-            await self._user_repo.update(user)
 
             # Update statistics
             self._stats["email_verifications"] += 1
@@ -1054,26 +1051,36 @@ class UserService:
         self,
         user_id: UUID,
         success: bool,
-    ) -> None:
+    ) -> bool:
         """
         Record login attempt for security tracking.
 
         Args:
             user_id: User identifier
             success: Whether login was successful
+
+        Returns:
+            False when a successful login must be refused after all: the account was locked, suspended or deleted
+            since the caller checked it, or the store failed and cannot rule that out. A client can cause that
+            failure with parallel logins, so it must not let the login through. Always True for a failed login.
         """
         try:
-            user = await self._user_repo.get_by_id(user_id)
-            if not user:
-                return
+            if success:
+                recorded = await self._user_repo.record_login_success(user_id)
+                if recorded:
+                    logger.info("login_successful", user_id=str(user_id))
+                else:
+                    logger.warning("login_refused_account_changed", user_id=str(user_id))
+                return recorded
 
-            user.record_login_attempt(
-                success=success,
+            attempts = await self._user_repo.record_login_failure(
+                user_id,
                 max_attempts=self._max_login_attempts,
-                lockout_duration_minutes=self._lockout_duration_minutes,
+                lockout=timedelta(minutes=self._lockout_duration_minutes),
             )
-
-            await self._user_repo.update(user)
+            if attempts is not None:
+                locked = attempts >= self._max_login_attempts
+                logger.warning("account_locked" if locked else "login_failed", user_id=str(user_id), attempts=attempts)
 
         except Exception as e:
             logger.error(
@@ -1081,6 +1088,8 @@ class UserService:
                 user_id=str(user_id),
                 error_type=type(e).__name__,
             )
+            return not success
+        return True
 
     # --- Preferences Management ---
 

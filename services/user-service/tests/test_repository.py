@@ -122,8 +122,7 @@ class TestInMemoryUserRepository:
         """Test updating a user."""
         await repository.save(sample_user)
 
-        sample_user.display_name = "Updated Name"
-        updated_user = await repository.update(sample_user)
+        updated_user = await repository.update_profile(sample_user.user_id, display_name="Updated Name")
 
         assert updated_user.display_name == "Updated Name"
 
@@ -137,7 +136,7 @@ class TestInMemoryUserRepository:
     ) -> None:
         """Test updating non-existent user raises error."""
         with pytest.raises(EntityNotFoundError):
-            await repository.update(sample_user)
+            await repository.update_profile(sample_user.user_id, display_name="Updated Name")
 
     @pytest.mark.asyncio
     async def test_delete_user(

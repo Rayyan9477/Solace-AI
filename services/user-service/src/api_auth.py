@@ -307,12 +307,19 @@ async def login(
 
     # Update password hash if migration needed
     if result.needs_rehash and result.new_hash:
-        user.password_hash = result.new_hash
-        await user_repository.update(user)
-        logger.info("password_migrated", user_id=str(user.user_id), algorithm=result.algorithm_used.value)
+        # Not written if the password or the account changed since the read; the next login migrates it.
+        if await user_repository.replace_password_hash(
+            user.user_id, old_hash=user.password_hash, new_hash=result.new_hash,
+        ):
+            logger.info("password_migrated", user_id=str(user.user_id), algorithm=result.algorithm_used.value)
 
-    # Record successful login
-    await user_service.record_login_attempt(user.user_id, success=True)
+    # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
+    # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
+    if not await user_service.record_login_attempt(user.user_id, success=True):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
 
     # Create session
     session = await session_manager.create_session(
