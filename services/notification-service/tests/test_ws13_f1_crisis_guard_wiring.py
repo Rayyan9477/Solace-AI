@@ -144,8 +144,8 @@ async def test_strict_lifespan_with_everything_in_place_consumes_and_sweeps(monk
     runtime = _FakeRuntime(pg_pool=pool, event_plane=plane)
     state = await _boot(monkeypatch, runtime)
     assert plane.subscribed == [("solace.safety", GROUP)]
-    assert set(runtime.tasks) == {f"consumer:{GROUP}", "risk_digest", "crisis_page_retry"}
-    assert set(state.background_tasks) == {"risk_digest", "crisis_page_retry"}
+    assert set(runtime.tasks) == {f"consumer:{GROUP}", "risk_digest", "crisis_page_retry", "crisis_repager"}
+    assert set(state.background_tasks) == {"risk_digest", "crisis_page_retry", "crisis_repager"}
     assert isinstance(state.crisis_alerts, PostgresCrisisAlertRepository) and state.crisis_alerts._pool is pool
     assert isinstance(state.deliveries, PostgresDeliveryRepository) and state.deliveries._pool is pool
 
@@ -158,7 +158,7 @@ async def test_non_strict_lifespan_without_plane_and_pool_still_boots(monkeypatc
     runtime = _FakeRuntime()
     state = await _boot(monkeypatch, runtime)
     assert isinstance(state.crisis_alerts, InMemoryCrisisAlertRepository)
-    assert set(runtime.tasks) == {"risk_digest", "crisis_page_retry"}
+    assert set(runtime.tasks) == {"risk_digest", "crisis_page_retry", "crisis_repager"}
 
 
 # --- the real runtime bracket and the real event plane --------------------------------------------------------------

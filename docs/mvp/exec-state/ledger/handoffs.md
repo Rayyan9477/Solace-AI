@@ -239,16 +239,16 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-05.21) WS-05.9 (edits the generator): stale text in scripts/test/gen_e2e_env.py (it says the overlay pins LLM_ANTHROPIC_API_KEY empty, and it still generates an unused LLM_PORTKEY_API_KEY), in the env-contract.yaml note on LLM_PORTKEY_GATEWAY_URL, and in the header of scripts/test/e2e_stack.ps1.
 - [x] (from WS-05.21) WS-06.14: notification and analytics log Kafka errors at start-up (group coordinator not available; in one run solace.safety was missing from the cluster metadata). The services were ready and the smoke passed.
 - [x] (from WS-13.6) WS-13.8: run pager.retry_pending_pages with run_periodic every CRISIS_PAGE_RETRY_SWEEP_SECONDS and keep the consumer's handler_timeout_seconds at 30 s or more. The pager's worst case is about 20 s without database time.
-- [ ] (from WS-13.6) WS-13.10: reserve (alert_id, page_seq) in CrisisPager._in_flight before claim_repage makes the page visible, or the 15 s sweep can send it to the primary tier. _content() sets page_note to an empty string, so override it for a re-page.
-- [ ] (from WS-13.6) WS-13.10 / D-06: decide whether backups are paged at once when nobody else is on call.
+- [x] (from WS-13.6) WS-13.10: reserve (alert_id, page_seq) in CrisisPager._in_flight before claim_repage makes the page visible, or the 15 s sweep can send it to the primary tier. _content() sets page_note to an empty string, so override it for a re-page.
+- [x] (from WS-13.6) WS-13.10 / D-06: decide whether backups are paged at once when nobody else is on call.
 - [ ] (from WS-13.6) WS-13.13: CrisisSignal has a new field indicators_dropped (default False). Categories are joined with a comma and a space, or the line is 'none reported' or 'not classified (open the patient record)'.
 - [ ] (from WS-13.6) WS-04.7: a long-pending page is retried every 180 s, so CrisisAlertDeliveryFailed must keep a window of at least 5 minutes. Undelivered crisis updates also count as failed.
 - [ ] (from WS-13.6) WS-12.F2 (D-06, X-15): record that a rise reopens an acknowledged episode, and that a new detection starts a new page once the re-pages are used up and the last page is older than the window.
 - [x] (from WS-13.6) WS-13.8 or the owner of crisis_alert_repository.py: add a dedicated query for owed updates (status acknowledged, last_event_at after acknowledged_at, and no update sent within the window before last_event_at), and use it in CrisisPager._owed_updates instead of list_episodes.
 - [x] (from WS-13.6) WS-13.8: retry_pending_pages now also retries undelivered updates and counts them in its return value. Keep running it every CRISIS_PAGE_RETRY_SWEEP_SECONDS.
-- [ ] (from WS-13.6) WS-13.10: _in_flight keys are still (alert_id, page_seq), with 0 for an update. _last_tried is now keyed by the same pair.
+- [x] (from WS-13.6) WS-13.10: _in_flight keys are still (alert_id, page_seq), with 0 for an update. _last_tried is now keyed by the same pair.
 - [ ] (from WS-13.6) WS-12.F2 (D-06 clinical packet): record that an update the acknowledger does not get goes to the other primary and on-call clinicians and the fallback mailbox.
-- [ ] WS-13.10 (controller ruling 2026-12-23): when neither the care team nor the primary on-call tier has a reachable clinician, page 1 goes to the backup clinicians and the fallback mailbox at once. crisis_paging.py is declared for this. Own RED.
+- [x] WS-13.10 (controller ruling 2026-12-23): when neither the care team nor the primary on-call tier has a reachable clinician, page 1 goes to the backup clinicians and the fallback mailbox at once. crisis_paging.py is declared for this. Own RED.
 - [x] (from WS-14.9) WS-05.8 / ledger: the 8 crisis entries are re-pinned (6 at rest_crisis_object, 2 at ws_connect), so handoffs.md:68 can be closed.
 - [ ] (from WS-14.9) WS-10/WS-11: the next reds are the missing crisis object in the REST chat response, and the WebSocket handshake the orchestrator refuses with 403.
 - [x] (from WS-14.9; met by WS-03.6 and WS-05.21) WS-03 (R-14-3) and WS-05 (R-14-6): add USER_SERVICE_FRONTEND_URL to the env contract, compose, prod and test overlays.
@@ -289,7 +289,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-04.7) WS-13.6 and WS-06.10: create the label children of solace_crisis_alert_delivery_total{outcome="failed"} and solace_event_publish_failures_total at 0 at startup.
 - [x] (from WS-04.7) WS-13.8: move the consumer to group solace-group-notifications, then remove the 'Known false alarm' note in docs/runbooks/alerting.md.
 - [ ] (from WS-04.7) WS-03 (deploy docs): the strict start command must add -f docker-compose.observability.yml; without it nobody is mailed.
-- [ ] (from WS-04.7) WS-13.6 / WS-13.10: set solace_crisis_alerts_unacknowledged from the database before the first scrape, or export it only after the first sweep. The rule tolerates an initial 0 for 2 minutes; a re-pager that never finishes a sweep would leave it at 0 for ever.
+- [x] (from WS-04.7) WS-13.6 / WS-13.10: set solace_crisis_alerts_unacknowledged from the database before the first scrape, or export it only after the first sweep. The rule tolerates an initial 0 for 2 minutes; a re-pager that never finishes a sweep would leave it at 0 for ever.
 - [ ] (from WS-04.7) WS-06.10: export at 0 when all is well: solace_consumer_lag for the crisis pair, solace_outbox_oldest_pending_seconds for safety-service, and solace_dlq_unresolved for every subscribed group. Once the DLQ gauge promises a 0, add it to CrisisMetricMissing.
 - [x] (from WS-04.7) WS-05.9: ALERTMANAGER_SMTP_REQUIRE_TLS=false works only with a plain compose name such as mailpit:1025 and without a login. CrisisMetricMissing mails reach the ops mailbox until the metrics exist, so match on the alert name.
 - [x] (from WS-04.7) WS-05.9: a counter alert now shows up as two alerts with the same alertname (one labelled failing="now"). Match on the name, not on a count of one.
@@ -370,7 +370,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
 - [ ] (from WS-14.7) Next E2E stack run (WS-05.22 or the controller): rebuild the user-service image first (solace/user-service:dev predates this change), then check that the e2e log has no e2e_login_rate_limited line.
 - [ ] (from WS-14.7) WS-07.5: token revocation is left out of this task because D13 waits for the owner.
-- [ ] (from WS-13.8) WS-13.10: put into the crisis runbook that the first boot with the new group reads all retained safety events and can page again for old crises.
+- [x] (from WS-13.8) WS-13.10: put into the crisis runbook that the first boot with the new group reads all retained safety events and can page again for old crises.
 - [ ] (from WS-13.8) WS-13.13: handle_safety_event exists; add the contract tests. A crisis event without codes shows 'not classified (open the patient record)'.
 - [ ] (from WS-13.8) WS-13.17: restore SMS for CRITICAL pages; the old SMS and push fan-out is gone.
 - [ ] (from WS-13.8) WS-03.15: retire KAFKA_ENABLED, KAFKA_USE_MOCK, KAFKA_CONSUMER_GROUP_ID and NOTIFICATION_USER_SERVICE_URL for notification.
@@ -378,16 +378,23 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] Owner question for the W2 entry: accept the provisional crisis values as built so that the 23 gated W2 tasks can start (plan/W2-order.md section 6, question 1).
 - [ ] Unowned before WS-15.5 and WS-16.5: move CrisisPublishRetrier from the orchestrator (WS-10.3) to src/solace_events so that therapy and diagnosis retry a failed crisis publish. Needs a small WS-06 task.
 - [ ] (from WS-13.9) WS-05: in tests/e2e/test_crisis_alert_e2e.py::_acknowledge, post the hidden 'level' field of the form. With that, hop ack_link is expected to pass at the W1 barrier.
-- [ ] (from WS-13.9) WS-13.10: the runbook should say that a confirmation can be refused after a rise, that the clinician list is not reachable through Caddy, and that a link lasts 24 h.
+- [x] (from WS-13.9) WS-13.10: the runbook should say that a confirmation can be refused after a rise, that the clinician list is not reachable through Caddy, and that a link lasts 24 h.
 - [ ] (from WS-13.9) WS-13.16 (W4): consider sending the shown level with acknowledge-by-id too.
 - [ ] (from WS-13.9) WS-03.6: the edge still replaces Referrer-Policy on the link pages. The meta referrer tag covers it in browsers.
 - [ ] (from WS-09.7) WS-09.8: add the retired keys to the keys mapping in PHICodec.from_settings. The constructor already accepts and checks several ids, but a mapping hides duplicate ids and an overlap with the active id, so refuse those before merging.
 - [ ] (from WS-09.7) WS-04.8: call get_phi_codec(strict=spec_is_strict(spec)). The PHIConfigError text names variables or settings fields, never values, and is safe to log.
 - [ ] (from WS-09.7) All adopters (WS-10.10, 14.10, 15.8, 16.8, 16.9, 17.5, 18.4, 08.x): field is always table.column, so prefer encrypt/decrypt over the row helpers. Never turn a PHIDecryptError into an empty result. Strict refuses existing plaintext rows, so state that for your table.
 - [ ] (from WS-09.7) WS-03 (runbook, D-07): ENCRYPTION_SEARCH_HASH_SALT never rotates; a new value breaks every search hash.
-- [ ] (from WS-03.F3) WS-18.9: the same for analytics-service.
+- [ ] (from WS-03.F3) WS-18.9: in dev, analytics-service stays 503 when Kafka is down at its first boot, because its consumer starts once and never retries; move it onto the event plane or retry it.
 - [ ] (from WS-03.F3) WS-05: ComposeProject (tests/deploy/conftest.py) should pass SOLACE_IMAGE_TAG through so a lane does not retag :dev.
 - [ ] (from WS-03.F3) WS-01.12: the planned test_mvp_269_strict_overlay_disables_topic_auto_create reads only docker-compose.prod.yml, which sets nothing; it must read the merged strict render.
 - [ ] (from WS-03.F3) WS-06 (src/solace_events/service_plane.py): _ensure_topics ends for good after its first success. When the lag sample reports a missing registry topic (TopicNotFound), run ensure_topics again, so that no service restart is needed.
 - [ ] (from WS-03.F3) Owner of src/solace_testing/e2e.py: kafka_lag runs kafka-consumer-groups in the kafka container with the broker's 512m heap; pass a small KAFKA_HEAP_OPTS.
 - [ ] (from WS-03.F3) Memory service owner: topic_prefix in services/memory_service/src/config.py and MEMORY_DLQ_TOPIC in services/memory_service/src/events.py are unused.
+- [ ] (from WS-13.10) WS-05: hop `repage` in tests/e2e/test_w1_crisis_faults.py is expected to pass at the W1 barrier. The readiness note that this hop does not exist is out of date.
+- [x] (from WS-13.10) WS-03.F3 or WS-04.7: in docs/runbooks/alerting.md the paragraph 'Expected until later tasks are deployed' is out of date for solace_crisis_alerts_unacknowledged; add the link back to crisis-escalation.md (R-13-9). The comment in solace.yml about the initial 0 can say that the first scrape is already right.
+- [ ] (from WS-13.10) WS-12.F2 (D-06, X-15): record proposed rulings 1 to 3; that the primary on call is not paged when a care-team mailbox accepted page 1; and that after the third re-page the service is silent until a new detection.
+- [ ] (from WS-13.10) WS-13.16 or WS-03.6: give clinicians a way to find the patient of a page without consent (the list with the user id is internal only).
+- [ ] (from WS-13.10) WS-06 or a W2 task: no command re-drives a parked dead letter; the runbook sends it to the engineering team.
+- [ ] (from WS-13.10) WS-12.F2 (D-06, X-15): add proposed rulings 9 to 11 to the clinical packet, above all whether re-pages that an outage used up should be given back.
+- [ ] (from WS-13.10) WS-05: a refused re-page can lead to a second ordinary page of the same level to the primary; the 'one page per level' check should allow for that if it ever runs with a relay fault during a re-page.

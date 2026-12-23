@@ -9,7 +9,8 @@ pool, Redis, the event plane, ``/live``, ``/ready``, ``/health``, ``/metrics``, 
 responses and the request middleware. This module composes the notification domain on top of it
 and registers every service-owned stop with ``runtime.register_shutdown`` (WS-13.2, MVP-155,
 MVP-287). Crisis pages start from the event plane: ``_start_crisis_consumer`` subscribes the
-pager, and two sweeps retry the pages nobody got and mail the monitoring digests (WS-13.8).
+pager, and three sweeps retry the pages nobody got, re-page the alerts nobody acknowledged and mail the monitoring
+digests (WS-13.8, WS-13.10).
 
 Architecture Layer: Infrastructure
 Principles: 12-Factor App, Dependency Injection, Configuration Externalization
@@ -349,7 +350,7 @@ def _start_crisis_consumer(runtime: "ServiceRuntime", *, pager: "CrisisPager", d
 
 
 def _start_sweeps(runtime: "ServiceRuntime", alerting: Alerting) -> dict[str, "asyncio.Task[None]"]:
-    """Start the retry of undelivered pages and the monitoring digest; ``/live`` fails when one of them ends.
+    """Start the retry of undelivered pages, the re-pager and the monitoring digest; ``/live`` fails when one ends.
 
     On shutdown the mails in hand get ``SWEEP_STOP_SECONDS`` and no other is started. What is cut off or left stays
     pending in the store, and the first sweep of the next process sends it.
@@ -358,9 +359,12 @@ def _start_sweeps(runtime: "ServiceRuntime", alerting: Alerting) -> dict[str, "a
     from .domain.monitoring import RISK_DIGEST_SWEEP_SECONDS, SWEEP_STOP_SECONDS, run_periodic
 
     stop = asyncio.Event()
+    # Often enough for a short NOTIFICATION_REPAGE_AFTER_SECONDS and for the gauge of the open alerts.
+    repage_seconds = max(5.0, min(30.0, alerting.pager.settings.repage_after_seconds / 2))
     sweeps = {
         "risk_digest": (alerting.digest.send_due, RISK_DIGEST_SWEEP_SECONDS),
         "crisis_page_retry": (alerting.pager.retry_pending_pages, CRISIS_PAGE_RETRY_SWEEP_SECONDS),
+        "crisis_repager": (alerting.pager.repage_due, repage_seconds),
     }
     tasks = {}
     for name, (sweep, seconds) in sweeps.items():
@@ -420,6 +424,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pager = alerting.pager
         app.state.crisis_alerts = alerting.episodes
         app.state.deliveries = alerting.deliveries
+        # Before the first scrape: the gauge starts at 0, which would say that no alert waits for an acknowledgement.
+        await alerting.pager.count_unacknowledged()
         _start_crisis_consumer(runtime, pager=alerting.pager, digest=alerting.digest)
         app.state.background_tasks = _start_sweeps(runtime, alerting)
         logger.info("notification_service_ready")

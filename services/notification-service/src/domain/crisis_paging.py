@@ -1,11 +1,13 @@
 """
-Solace-AI Notification Service - Crisis paging (IF-09, MVP-011, MVP-064, MVP-151, MVP-299).
+Solace-AI Notification Service - Crisis paging (IF-09, MVP-011, MVP-064, MVP-082, MVP-151, MVP-299).
 
 One detection becomes one decision about an episode (``decide_episode``), and a decision that requests a page is
 delivered once inline: care team, then the on-call clinicians and the fallback mailbox, one bounded attempt each. A
 page that reached no clinician stays pending in the store and is retried by ``retry_pending_pages``, so an unreachable
 clinician never holds up the event consumer. An update about an acknowledged episode is retried the same way: it is
-owed until a clinician has it. The worst case of ``handle_detection`` is one roster lookup and two
+owed until a clinician has it. A page that nobody acknowledged goes to the backups and the fallback mailbox again
+(``repage_due``, a few times); a re-page that reached nobody waits for the sweep too, which then sends it to them and
+to the clinicians of an ordinary page. The worst case of ``handle_detection`` is one roster lookup and two
 tiers, about 20 s; the consumer cancels a handler after 30 s.
 
 Logs name the alert reference, the recipient role and error types; never an address, a user id or event text.
@@ -27,7 +29,7 @@ import structlog
 from solace_clinical import CATEGORIES, level_rank, parse_escalation_reason
 from solace_common.enums import CrisisLevel
 
-from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS
+from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS, CRISIS_ALERTS_UNACKNOWLEDGED
 from .alert_settings import AlertSettings
 from .channels import ChannelType, DeliveryResult
 from .episodes import CrisisEpisode, EpisodeAction, decide_episode
@@ -54,6 +56,7 @@ CRISIS_PAGE_RETRY_SWEEP_SECONDS = 15
 FAST_RETRY_PERIOD_SECONDS = 300
 SLOW_RETRY_INTERVAL_SECONDS = 180
 MAX_CONCURRENT_RETRIES = 4
+COUNT_TIMEOUT_SECONDS = 5.0
 _MAX_LISTED = 10_000
 ACK_TOKEN_TTL_SECONDS = 86_400
 ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
@@ -63,6 +66,7 @@ NOT_CLASSIFIED = "not classified (open the patient record)"
 
 _CHANNEL = ChannelType.EMAIL
 _UPDATE = 0  # stands for the update mail among the page numbers, which start at 1
+_REPAGE = -1  # reserves an episode for a re-page, whose page number is known only after the claim
 _NEVER = datetime.min.replace(tzinfo=UTC)
 # The patient chose these values; each one is cut on its own, so a long name never costs the clinician the contact.
 _NAME_LENGTH, _EMAIL_LENGTH, _PHONE_LENGTH = 80, 254, 32
@@ -169,24 +173,29 @@ class _People:
 
 @dataclass(frozen=True)
 class _Mail:
-    """One message for several recipients. ``page_seq`` is ``None`` for an update, which has no link."""
+    """One message for several recipients. ``page_seq`` is ``None`` for an update, which has no link.
+
+    Only the backups and the fallback mailbox see ``page_note``; for the others a re-page is an ordinary page.
+    """
 
     episode: CrisisEpisode
     page_seq: int | None
     variables: Mapping[str, str] = field(repr=False)  # may hold the patient's name
+    page_note: str = ""
 
 
 @dataclass
 class _Result:
-    """``errors`` are the unexpected ones; a failed delivery is not an error."""
+    """``errors`` are the unexpected ones; a failed delivery is not an error. ``reached`` holds recipient hashes."""
 
     clinicians: int = 0
     fallback: bool = False
+    reached: set[str] = field(default_factory=set)
     errors: list[Exception] = field(default_factory=list)
 
 
 class CrisisPager:
-    """Turns detections into episodes and pages, and retries the pages and updates that reached no clinician.
+    """Turns detections into episodes and pages, retries what reached no clinician and re-pages what nobody acknowledged.
 
     The delivery records make a retry skip who already has the page, but they are not a lock, so ``_in_flight`` keeps
     two passes of this process off the same page. Across replicas a page can be sent twice; it is never lost. Updates
@@ -289,8 +298,80 @@ class CrisisPager:
             self._retry(key, waiting[key].ref, slots, stopping, stop_at=stop_at) for key in due if key[1] == _UPDATE))
         return sum(pages) + sum(updates)
 
+    async def repage_due(self, *, stopping: Callable[[], bool] = lambda: False) -> int:
+        """Page the backups and the fallback mailbox about every episode that is still not acknowledged.
+
+        Return how many re-pages reached somebody. One that did not stays pending for ``retry_pending_pages``.
+        Once ``stopping()`` is true no other episode is claimed. Ends with a new count of the open episodes. Never raises.
+        """
+        due: list[CrisisEpisode] = []
+        try:
+            due = await self._episodes.due_for_repage(
+                now=self._clock(), after_seconds=self._settings.repage_after_seconds, max_repages=self._settings.max_repages)
+        except Exception as exc:
+            logger.error("crisis_repage_sweep_failed", error_type=type(exc).__name__)
+        slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
+        sent = await asyncio.gather(*(self._repage(e.alert_id, e.ref, slots, stopping) for e in due))
+        await self.count_unacknowledged()
+        return sum(sent)
+
+    async def count_unacknowledged(self) -> None:
+        """Set the gauge from the store. Never raises.
+
+        When the store does not answer the value is not a number. 0 would say that nobody waits; without a number the
+        alert rule keeps its last state.
+        """
+        try:
+            async with asyncio.timeout(COUNT_TIMEOUT_SECONDS):
+                count: float = await self._episodes.count_open()
+        except Exception as exc:
+            count = float("nan")
+            logger.error("crisis_unacknowledged_count_failed", error_type=type(exc).__name__)
+        CRISIS_ALERTS_UNACKNOWLEDGED.set(count)
+
+    async def _repage(self, alert_id: UUID, alert_ref: str, slots: asyncio.Semaphore,
+                      stopping: Callable[[], bool]) -> bool:
+        """Claim and send one re-page if it is still due when its turn comes. True: somebody has it."""
+        async with slots:
+            if stopping() or self._busy(alert_id):
+                return False
+            # Reserved before the claim makes the page visible to the other sweep, which would send it to the primary
+            # tier. Its own key: a rise meanwhile reserves a page number, and each frees only what it reserved.
+            key = (alert_id, _REPAGE)
+            self._in_flight.add(key)
+            try:
+                # The listing can be minutes old by now. The claim checks the status and the re-page count, but a rise
+                # and a late delivery restart the clock without changing either.
+                episode, now = await self._episodes.get(alert_id), self._clock()
+                wait = timedelta(seconds=self._settings.repage_after_seconds)
+                if episode is None or now - (episode.last_paged_at or episode.opened_at) < wait:
+                    return False
+                claimed = await self._episodes.claim_repage(
+                    alert_id, expected_repage_count=episode.repage_count, now=now)
+                if claimed is None:  # acknowledged, resolved or claimed by another replica
+                    return False
+                result = await self._deliver_repage(claimed)
+                for error in result.errors:
+                    self._log_repage_error(alert_ref, error)
+                return result.clinicians > 0 or result.fallback
+            except Exception as exc:
+                _count_failed()  # as in _retry
+                self._log_repage_error(alert_ref, exc)
+                return False
+            finally:
+                self._in_flight.discard(key)
+
+    @staticmethod
+    def _log_repage_error(alert_ref: str, error: Exception) -> None:
+        logger.error("crisis_repage_failed", alert_ref=alert_ref, error_type=type(error).__name__)
+
+    def _busy(self, alert_id: UUID) -> bool:
+        """True while this process is sending anything about the episode."""
+        return any(in_flight == alert_id for in_flight, _ in self._in_flight)
+
     async def _pending_pages(self) -> dict[tuple[UUID, int], CrisisEpisode]:
-        return {(e.alert_id, e.pages_requested): e for e in await self._episodes.pending_pages(limit=_MAX_LISTED)}
+        pending = await self._episodes.pending_pages(limit=_MAX_LISTED)
+        return {(e.alert_id, e.pages_requested): e for e in pending if not _taken_over(e)}
 
     async def _owed_updates(self) -> dict[tuple[UUID, int], CrisisEpisode]:
         owed = await self._episodes.owed_updates(window_seconds=self._settings.alert_coalesce_seconds, limit=_MAX_LISTED)
@@ -319,7 +400,7 @@ class CrisisPager:
             if stopping() or (stop_at is not None and time.monotonic() >= stop_at):
                 return False
             alert_id, number = key
-            if any(in_flight == alert_id for in_flight, _ in self._in_flight):
+            if self._busy(alert_id):
                 return False
             self._in_flight.add(key)
             try:
@@ -330,12 +411,15 @@ class CrisisPager:
                 if number == _UPDATE:
                     if not self._update_owed(episode):
                         return False
-                    result = await self._deliver_update(episode)
+                    result = await self._deliver_update(episode, retry=True)
                 else:
                     if (episode.status == "resolved" or episode.pages_requested != number
-                            or episode.page_count >= episode.pages_requested):
+                            or episode.page_count >= episode.pages_requested or _taken_over(episode)):
                         return False
-                    result = await self._deliver_page(episode, without_codes=NOT_CLASSIFIED)
+                    if episode.repage_count and episode.status == "open":
+                        result = await self._deliver_repage(episode, retry=True)
+                    else:
+                        result = await self._deliver_page(episode, without_codes=NOT_CLASSIFIED, retry=True)
                 for error in result.errors:
                     self._log_retry_error(alert_ref, error)
                 return result.clinicians > 0
@@ -351,34 +435,83 @@ class CrisisPager:
     def _log_retry_error(alert_ref: str, error: Exception) -> None:
         logger.error("crisis_page_retry_failed", alert_ref=alert_ref, error_type=type(error).__name__)
 
-    async def _deliver_page(self, episode: CrisisEpisode, *, without_codes: str) -> _Result:
+    async def _deliver_page(self, episode: CrisisEpisode, *, without_codes: str, retry: bool = False) -> _Result:
         """One pass of page ``pages_requested``: the primary tier, and when no clinician has it, everybody else."""
-        page = (episode.alert_id, episode.pages_requested)
-        self._last_tried[page] = self._clock()
+        self._last_tried[episode.alert_id, episode.pages_requested] = self._clock()
         people = await self._look_up(episode.user_id)
+        first = self._first_tier(episode, people)
+        second = self._everybody_else(people.on_call, people.backups, first, retry=retry)
+        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, without_codes))
+        result = await self._send_in_tiers(mail, first, second, people.errors)
+        await self._settle_page(episode, result, reached=episode.pages_requested if result.clinicians else 0)
+        return result
+
+    @staticmethod
+    def _first_tier(episode: CrisisEpisode, people: _People) -> list[AlertRecipient]:
         first = people.primary
         if episode.status == "open" and episode.acknowledged_at is not None:
             # A rise reopened it: also tell who had taken it over (crisis-review F9).
             first = [*first, *people.named(episode.acknowledged_by)]
             if episode.max_level == CrisisLevel.CRITICAL.value:
                 first = [*first, *people.on_call]
-        first = _once(first)
-        second = _once([*people.on_call, *self._fallback()], already=first)
-        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, without_codes))
+        return _once(first)
+
+    async def _deliver_repage(self, episode: CrisisEpisode, *, retry: bool = False) -> _Result:
+        """One pass of a claimed re-page: every backup on call and the fallback mailbox at once.
+
+        A backup completes it. The fallback mailbox alone completes it only when a clinician had the page that is
+        repeated or has this one. Otherwise that page has reached no clinician yet, and only a pending page is retried.
+
+        A retry follows a pass that reached nobody, perhaps in an outage that used up every re-page. It also goes to the
+        primary tier, but they do not complete it: this can be the last mail to the backups and the fallback mailbox.
+        """
+        self._last_tried[episode.alert_id, episode.pages_requested] = self._clock()
+        people = await self._look_up(episode.user_id)
+        fallback = self._fallback()
+        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, NOT_CLASSIFIED),
+                     page_note=f" (re-page {episode.repage_count})")
+        first = _once([*people.backups, *(self._first_tier(episode, people) if retry else ()), *fallback])
+        second = _once(people.on_call, already=first) if retry else []
         result = await self._send_in_tiers(mail, first, second, people.errors)
-        if not result.clinicians:
-            logger.error("crisis_page_pending", alert_ref=episode.ref, page_seq=mail.page_seq,
+        backup_has_it = any(backup.hash in result.reached for backup in people.backups)
+        fallback_has_it = any(mailbox.hash in result.reached for mailbox in fallback)
+        clinician_knows = result.clinicians > 0 or _clinician_had_the_page(episode)
+        nobody_else_exists = not people.backups and not fallback
+        if (backup_has_it or (fallback_has_it and clinician_knows)
+                or (nobody_else_exists and result.clinicians > 0)):
+            reached = episode.pages_requested
+        else:
+            # A primary clinician has the content now; the page stays pending for the backups and the mailbox.
+            reached = episode.pages_requested - 1 if result.clinicians else 0
+        await self._settle_page(episode, result, reached=reached)
+        return result
+
+    async def _settle_page(self, episode: CrisisEpisode, result: _Result, *, reached: int) -> None:
+        """Close the pages up to ``reached``. A higher ``pages_requested`` stays pending for the sweep."""
+        if reached < episode.pages_requested:
+            logger.error("crisis_page_pending", alert_ref=episode.ref, page_seq=episode.pages_requested,
                          fallback_delivered=result.fallback)
-            return result
+        if reached <= episode.page_count:  # nothing new; closing it again would restart the re-page clock
+            return
         now = self._clock()
-        await self._episodes.mark_page_complete(episode.alert_id, page_seq=episode.pages_requested, paged_at=now)
-        self._last_tried.pop(page, None)
+        await self._episodes.mark_page_complete(episode.alert_id, page_seq=reached, paged_at=now)
+        if reached == episode.pages_requested:
+            self._last_tried.pop((episode.alert_id, episode.pages_requested), None)
         if episode.page_count == 0:
             detected_at = episode.first_detected_at or episode.opened_at
             CRISIS_ALERT_LATENCY_SECONDS.observe(max(0.0, (now - detected_at).total_seconds()))
-        return result
 
-    async def _deliver_update(self, episode: CrisisEpisode) -> _Result:
+    def _everybody_else(self, clinicians: Iterable[AlertRecipient], backups: list[AlertRecipient],
+                        first: list[AlertRecipient], *, retry: bool) -> list[AlertRecipient]:
+        """The second tier: ``clinicians`` that are not in ``first``, and the fallback mailbox.
+
+        The backups join when no such clinician is left, or in a retry, after a pass that reached none of them. A third
+        tier in the first pass would not fit into the consumer's time limit.
+        """
+        others = _once(clinicians, already=first)
+        return _once([*others, *(backups if retry or not others else ()), *self._fallback()], already=first)
+
+    async def _deliver_update(self, episode: CrisisEpisode, *, retry: bool = False) -> _Result:
         """Tell a clinician that the crisis goes on after the acknowledgement.
 
         Who acknowledged comes first, or the primary tier when that is unknown; when none of them gets it, everybody
@@ -387,7 +520,7 @@ class CrisisPager:
         self._last_tried[episode.alert_id, _UPDATE] = self._clock()
         people = await self._look_up(episode.user_id)
         first = _once(people.named(episode.acknowledged_by) or people.primary)
-        second = _once([*people.primary, *people.on_call, *self._fallback()], already=first)
+        second = self._everybody_else([*people.primary, *people.on_call], people.backups, first, retry=retry)
         mail = _Mail(episode, None, _content(episode, people.team, NOT_CLASSIFIED))
         result = await self._send_in_tiers(mail, first, second, people.errors)
         if not result.clinicians:
@@ -433,10 +566,12 @@ class CrisisPager:
         for recipient, delivered in zip(recipients, sent, strict=True):
             if isinstance(delivered, Exception):
                 result.errors.append(delivered)
-            elif delivered is True and recipient.role == "fallback":
-                result.fallback = True
             elif delivered is True:
-                result.clinicians += 1
+                result.reached.add(recipient.hash)
+                if recipient.role == "fallback":
+                    result.fallback = True
+                else:
+                    result.clinicians += 1
 
     async def _send(self, mail: _Mail, recipient: AlertRecipient) -> bool:
         """One attempt to one recipient, or none when they already have this page or update. True: they have it."""
@@ -455,6 +590,8 @@ class CrisisPager:
             variables = dict(mail.variables)
             if is_page:
                 variables["ack_url"] = await self._ack_url(episode, recipient)
+                if recipient.role in ("backup", "fallback"):
+                    variables["page_note"] = mail.page_note
             rendered = self._notifier.render(template, variables)
             started = time.monotonic()
             result = await self._notifier.deliver_one(
@@ -479,6 +616,16 @@ class CrisisPager:
         token = await self._episodes.issue_ack_token(
             episode.alert_id, recipient_hash=recipient.hash, now=self._clock(), ttl_seconds=ACK_TOKEN_TTL_SECONDS)
         return self._settings.ack_base_url.rstrip("/") + ACK_PATH + token
+
+
+def _clinician_had_the_page(episode: CrisisEpisode) -> bool:
+    """True when a clinician had the page that the re-pages repeat: the first one, or the one for the latest rise."""
+    return episode.page_count >= episode.pages_requested - episode.repage_count
+
+
+def _taken_over(episode: CrisisEpisode) -> bool:
+    """True when it is acknowledged and only a re-page can still be pending: there is nobody left to wake up."""
+    return episode.status == "acknowledged" and _clinician_had_the_page(episode)
 
 
 def _count_failed() -> None:

@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 209 | 5 | 7 | 1 | 112 | 0 | 0 | 334 |
+| Tasks | 209 | 4 | 7 | 1 | 113 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 31 / 34 | 14 / 35 | 11 | 0 |
+| W1 | 31 / 34 | 15 / 35 | 10 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 2 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -38,14 +38,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 7 / 19 |
-| WS-13 | 10 / 19 |
+| WS-13 | 11 / 19 |
 | WS-14 | 9 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 103 of 351 covered entries fixed (all their tasks done); 23 partly done.
+**Register entries:** 104 of 351 covered entries fixed (all their tasks done); 22 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -208,7 +208,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-13.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-139-acknowledgement-one-time-link-and-acknowledge-resolve-and-list-for-clinicians) | Acknowledgement: one-time link, and acknowledge, resolve and list for clinicians | high | safety-critical | Opus | no | WS-13.8 | MVP-082 | `done` | tree 0be9cb8; 1 fix round(s); notification 679 passed 7 skipped, realinfra notification 63, bootstrap 383, contracts 9, alignment 17 |
 | [WS-10.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-105-run_turn-screen-and-page-before-the-graph-one-ingress-deadline-crisis-safe-fallback-refused-message-screen-from_runtime) | run_turn: screen and page before the graph, one ingress deadline, crisis-safe fallback, refused-message screen, from_runtime | blocker | safety-critical | Opus | no | WS-10.1, WS-10.2, WS-10.3, WS-10.4 | MVP-017, MVP-067, MVP-069, MVP-079 | `review` | built and reviewed clean, tree c961383; held patch until WS-11.3 and WS-11.5; lands after WS-06.F1 |
 | [WS-12.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-129-escalation-decisions-recorded-and-published-in-one-transaction-never-delivered-inline) | Escalation decisions recorded and published in one transaction, never delivered inline | high | safety-critical | Opus | yes | WS-12.7, WS-12.8 | MVP-081, MVP-085, MVP-087, MVP-088, MVP-177, MVP-179, MVP-181 | `todo` |  |
-| [WS-13.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1310-re-page-unacknowledged-episodes-to-the-backup-on-call-and-the-fallback-mailbox-plus-the-runbook) | Re-page unacknowledged episodes to the backup on-call and the fallback mailbox, plus the runbook | high | safety-critical | Opus | yes | WS-13.9 | MVP-082 | `in-progress` | lane started 2026-12-23 |
+| [WS-13.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1310-re-page-unacknowledged-episodes-to-the-backup-on-call-and-the-fallback-mailbox-plus-the-runbook) | Re-page unacknowledged episodes to the backup on-call and the fallback mailbox, plus the runbook | high | safety-critical | Opus | yes | WS-13.9 | MVP-082 | `done` | tree 1161d25; 1 fix round(s); notification 744 passed 7 skipped, realinfra notification 71, bootstrap 383, deploy 245 passed 25 skipped |
 | [WS-14.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-145-transactional-signup-fixed-error-messages-and-no-pii-or-exception-text-in-results-or-logs) | Transactional signup, fixed error messages and no PII or exception text in results or logs | high | security-critical | Opus | yes | - | MVP-106, MVP-327 | `done` | tree 315fd0a; 0 fix round(s); user-service 402, realinfra accounts 13 passed |
 | [WS-10.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-106-bounded-crisis-watch-instead-of-a-permanent-crisis-lock-d-06) | Bounded crisis watch instead of a permanent crisis lock (D-06) | blocker | safety-critical | Opus | no | WS-10.5 | MVP-019 | `review` | built and reviewed clean, tree 42786e6; held patch, lands with the orchestrator stack |
 | [WS-11.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-112-agent-and-memory-calls-use-the-compose-urls-and-obo-tokens) | Agent and memory calls use the compose URLs and obo tokens | blocker | security-critical | Opus | no | WS-10.3, WS-10.4 | MVP-020, MVP-021 | `todo` |  |

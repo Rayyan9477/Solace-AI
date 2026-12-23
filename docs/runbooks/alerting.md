@@ -189,6 +189,8 @@ A group `outbox:<service>` is not a consumer: that service could not send the ev
 2. Is `CrisisAlertDeliveryFailed` firing too? Then the page was not delivered.
 3. Can the clinician open the acknowledgement link? Check that user-service, notification-service and Caddy are up.
 
+How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis-escalation.md).
+
 **Escalate** to the clinical lead at once. Close the case only when a clinician has acknowledged it.
 
 ## CrisisEventPublishFailures
@@ -214,8 +216,6 @@ A group `outbox:<service>` is not a consumer: that service could not send the ev
 | `solace_consumer_lag` | `CrisisConsumerStalled`, `NotificationConsumerLag` | every service with an event plane |
 | `solace_outbox_oldest_pending_seconds` | `CrisisOutboxBacklog` | safety-service, for its own outbox |
 | `solace_dlq_unresolved` | `DLQUnresolved` | notification-service for `solace-group-notifications`, safety-service for `outbox:safety-service` (see the `group` label) |
-
-**Expected until later tasks are deployed.** `solace_crisis_alerts_unacknowledged` comes with WS-13.10, and `solace_dlq_unresolved` for `solace-group-notifications` with WS-13.8, which gives notification-service that group. The other gauges come from the event plane, once a service starts one (WS-06.9). Until then the alert is true: the rule in the table cannot fire yet.
 
 **First checks**
 
