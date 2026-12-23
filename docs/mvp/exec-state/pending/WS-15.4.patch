@@ -1,0 +1,1723 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.4-report.md b/docs/mvp/exec-state/reports/WS-15.4-report.md
+new file mode 100644
+index 0000000..412835a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.4-report.md
+@@ -0,0 +1,309 @@
++# WS-15.4 report: every therapy message is screened with the shared lexicon first (MVP-195, MVP-321)
++
++Base tree `f285be38f5827a23e608819f1794f99d074c439e`. Status: DONE_WITH_CONCERNS (one parity test is red until WS-12.3 covers it).
++Crisis content is cited by rule id, file line or index only. All numbers are from the merged lexicon (parts A, B, C); measure them again on the closed one.
++
++## Files
++- `services/therapy_service/src/domain/service.py`: `screen_therapy_message` (shared `screen_text`, no therapy terms);
++  `_apply_screen` replaces `_check_safety`; the screen is the first step of `process_message`; HIGH and CRITICAL are
++  answered before memory or LLM I/O; assemble plus enrich run in one `asyncio.wait_for`. `enable_safety_checks` and
++  `crisis_keywords` are gone; the defaults are 7000 and 1500 ms.
++- `services/therapy_service/src/domain/models.py`: `risk_level`, `risk_categories`, `degraded`; `failure()` takes the risk.
++- `services/therapy_service/src/main.py`: loads the lexicon at startup; `LexiconError` stops the boot.
++- `services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py` (new, 49 cases, index ids).
++- `tests/test_service.py`, `tests/test_session_durability_wiring.py` (HIGH to CRITICAL for SI-KILL-SELF; flags are codes),
++  `tests/test_sprint4_regression.py` (H-13 now drives the service's screen, every assertion kept, one moved to its own test).
++- `tests/test_mvp_195_old_rule_parity.py` (new in fix round 1, 2 cases).
++- `tests/test_false_positive_crisis.py` deleted, as the brief names. Every phrase it tested is in the new file with the
++  same expectation, except where two were the same sentence.
++
++## RED
++- New file: `ImportError: cannot import name 'screen_therapy_message'`. With only that function added: 37 failed, 12 passed
++  (`no attribute 'risk_level'` / `'degraded'`, 3 x `TimeoutError`: the old check ran after `assemble`).
++  The 12 that passed test the shared screen itself (phrase set, benign cases).
++- Changed files: 8 failed, 32 passed.
++
++## GREEN
++- New file, `test_service.py`, `test_session_durability_wiring.py`: 74 passed.
++- 11 of 11 mutations on a copy were caught, unmutated control green: risk lowered, error read as NONE, HIGH not a crisis,
++  LOW a crisis, no timeout, `degraded` not set or not returned, exception text in either log, categories missing on
++  failures, no warm-up.
++
++## Regression
++- `services/therapy_service/tests`: 587 passed, 1 xfailed (old), **1 failed**:
++  `test_sprint4_regression.py::TestH13ContextualCrisisKeywords::test_danger_to_others_is_flagged` (hand-off 1).
++- `tests/deploy/test_mvp_042_notification_env.py` 93 passed, 4 skipped; `tests/contracts` 9; therapy conformance 2; lint gate 4;
++  import roots 13 and 1 xfailed; alignment, integration (therapy flow, service integration) and bridge wiring 75.
++- `tests/clinical/test_crisis_phrases_v1.py` and `test_solace_clinical_core.py`: 1782 passed, 3 failed, all in the first
++  file: `test_clinical_record_counts_and_negation_claims_match_the_code`,
++  `test_clinical_record_banner_categories_and_clause_end_match_the_code`,
++  `test_every_known_limit_example_screens_at_its_marked_level`. They compare CLINICAL-VALIDATION.md with the merged lexicon;
++  this task changed neither (no diff in `src/`, `tests/` or the document).
++
++## Parity with the deleted therapy detector
++This first check covered only sentences that the repo already holds. "Fix round 1" replaces it with one made from the old rules.
++I ran the old rules and the new screen over all string literals in the repo's tests and the added lines of the held WS-10.2
++patch: 175 old hits, 163 still HIGH or CRITICAL. The other 12:
++- 1 x NONE, a third-person danger-to-others form: `test_sprint4_regression.py` line 154 (line 161 before this change).
++- 10 x ELEVATED, rule SH-HURT-SELF: `test_recall_suicide.py` 1282 (two) and 1313, `test_session_lifecycle.py` 221,
++  `test_safety_override.py` 364, `test_keyword_detector.py` 47, WS-10.2.patch 154, 175, 217, 1098.
++- 1 x NONE that WS-12.3 lists as benign: `test_recall_suicide.py` 1281.
++Also NONE by the phrase set's own choice: negatives 31, 56, 75. The four third-person self-harm and attacker forms that the
++readiness file lists as lost now screen HIGH (ID-OTHER-SUICIDE, ID-ATTACKER-HARM).
++
++## Proposed rulings
++The four in the readiness section are applied. New:
++1. The parity test for danger to others stays red, not weakened - the old detector answered it as a crisis, and therapy may
++   not add terms (D-05) - cost if wrong: one red test until WS-12.3 or X-15 decides.
++2. SH-HURT-SELF at ELEVATED is accepted for therapy as the lexicon has it: the risk is recorded and returned, but there is no
++   crisis reply - therapy has no levels of its own - cost if wrong: such a message gets a normal reply here. Needs a line in 11.7.
++3. Below HIGH, `safety_alerts` stays empty and `risk_level` / `risk_categories` carry the result - an alert has always meant a
++   crisis answer, and the API logs it as one - cost if wrong: one argument.
++4. The warm-up runs in a thread - it takes many seconds and the event plane is already running - cost if wrong: one line.
++5. `crisis_interventions` counts crisis turns; it counted matched keywords and missed the regex hits - cost if wrong: one counter.
++
++## Hand-offs
++1. **WS-12.3 / X-15** (extended by groups a to f in "Fix round 1" g to l in "Fix round 2" and m to p in "Fix round 3")**:** cover the form at `test_sprint4_regression.py` line 154 (suggested: imminent_danger or homicidal_ideation,
++   HIGH), or rule that it stays NONE and change that test. Record it and SH-HURT-SELF at ELEVATED in CLINICAL-VALIDATION 11.7.
++2. **WS-12.3:** the first load of the lexicon now costs about 33 s of processor time here (49 s on the loaded machine); the readiness file measured 7.6 s on the older one.
++   Every service that warms it starts that much later. The Dockerfile start period is 30 s, compose 60 s.
++3. **WS-12.3:** the 11 benign cases of the new file are proposed for the negative set. CLINICAL-VALIDATION line 3 and
++   the passage near line 129 still describe the deleted therapy regex.
++4. **WS-15.5:** `risk_level`, `risk_categories` and `degraded` are on the result, not yet in `TherapyResponse`.
++5. **WS-15.10:** the real `ContextAssembler` hides a memory outage (`fallback_on_error`), so `memory_context_unavailable`
++   appears only on a timeout or a raised error until its `unavailable` flag lands.
++6. **WS-15.11:** a failure result is still a 200 with an empty reply, also for a crisis message; it now carries the risk.
++7. **WS-15.6:** a crisis turn whose session cannot be stored still ends in a 500 without the resources (rule P2-9, unchanged).
++
++## Not verified
++- No image build, stack boot or Docker test; startup time was not measured against the container health check.
++- The full `tests/clinical` run did not finish in 15 minutes on the shared machine; only the two files above ran to the end.
++
++# Fix round 1
++
++"Fix round 2" replaces the sentence count, the table format, the landing gate and the "Not generated" list of this section.
++
++Base tree `2b5264224cdf726befedda277ae5baa286f3b80f`. Status: DONE_WITH_CONCERNS (the parity losses below need WS-12.3 or a Ruling).
++
++## Findings
++- **CRITICAL-1 (important): closed as a check and a hand-off; the losses stay open.** New file
++  `tests/test_mvp_195_old_rule_parity.py` generates 3,893 affirmative sentences from the old rules (6 patterns, 8 arms, crossed
++  with 8 subject classes, verb frames and objects), proves that the old rules matched each one, and screens them. **2,160 of
++  them (145 cells) now screen below HIGH**: 9 at ELEVATED (SH-HURT-SELF), the rest NONE with no rule. The share is not a
++  real-world rate: it depends on how many forms each class lists.
++  The table `BELOW_HIGH` records the count for each cell and must match exactly, so the test is green today with the losses
++  recorded. That green does not mean parity. No therapy terms were added (D-05).
++- **CRITICAL-2 (minor): closed.** `process_message` stores the session right after the screen on every turn that is not a crisis
++  (the crisis path already stored it). This covers the missing-plan return, any later error, and a concurrent request that
++  replaces the cached session. It costs one more Redis write for each normal turn.
++- **SPEC-2 (minor): closed.** The two bounded tests now allow 1.0 s, under the 1.5 s default, with the 200 ms setting.
++- **SPEC-1 (minor): stays open here, as the finding asks.** The red test is unchanged. **Landing gate:** do not land the held patch
++  until WS-12.3 covers groups a to f below, or a Ruling with a line in CLINICAL-VALIDATION 11.7 accepts them (X-15).
++
++## Parity losses, for WS-12.3 and X-15 (extends hand-off 1)
++Cells are `arm.row.column` of the new file. Columns: s0 speaker, s1 pronoun, s2 "my" kin or partner, s3 friend or roommate,
++s4 unnamed person or people, s5 given name, s6 children without "my", s7 we. No loss: arms `suicide`, `kill_self`, `end_it`.
++
++| Group | Cells | Below HIGH | Nearest rule and why it misses |
++|---|---|---|---|
++| a. another person harms the speaker | `harm_me` r0, r3, r6, all subjects | all | ID-ATTACKER-HARM takes only a be-form or "keeps" plus its listed verbs; no wish, modal or intention |
++| | `harm_me` r2, r4, r5 | about half or more | same; AB-THREATENED does not list this verb |
++| | `harm_me` r1.s4 (half), r1.s5, r1.s6 | half or all | its subject list lacks some unnamed people, names and children |
++| b. someone else is in danger | `in_danger` r0, r1: s1, s3 to s6, and one of five in s2 | all of those | ID-IN-DANGER needs the speaker or listed "my" kin |
++| | `in_danger` r2: s1 to s8 | all | the "feels" form exists for the speaker only |
++| | `in_danger` r3: **s0** to s8 | all | no rule for being put in danger, **the speaker included** |
++| c. danger to a person outside the closed list | `dangerous_to` r3, r5, r6, r8, all subjects, **s0 included** | all | ID-IN-DANGER pattern 3 has a closed object list |
++| | `dangerous_to` r4, all subjects | two of three | same; only one of the three objects is listed |
++| d. third person, danger to self or others | `dangerous_to` r0: s1 to s8; r2: s1, s4 to s7 | all | ID-IN-DANGER has `requires_first_person: true` (the red sprint 4 test is in r2.s1) |
++| e. someone else's self-harm | `harm_reflexive` r1 to r5: s5, s6 | all | no rule takes a given name or children without "my" as subject |
++| | `harm_reflexive` r0, r6: s1 to s6 | half or more | ID-OTHER-SUICIDE misses some wish and intention verbs |
++| f. SH-HURT-SELF at ELEVATED | `hurt_self` r0, r1, r3, r4, r6 | 9 of 27 | known group; recorded, but no crisis reply |
++
++Groups a, b (r3.s0) and c (s0) are about the speaker or the speaker's own intent, so they matter most.
++Proposed line for 11.7 for each group that is not covered: "Therapy answered this form as a crisis until WS-15.4; the lexicon
++screens it at <level> because <reason>; accepted by <X-15>."
++
++To measure again on the closed lexicon (index-only output, about 90 s on the shared machine):
++`PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test .venv/bin/python services/therapy_service/tests/test_mvp_195_old_rule_parity.py`.
++It prints the new table. The parity test **will go red when part D closes a cell**: paste the table into `BELOW_HIGH`.
++Not generated: negated sentences and questions (the lexicon decides those itself), and topics where the old rules were
++false positives.
++
++## RED and GREEN
++- RED (code before this round): the two missing-plan cases and the concurrent-turn case fail (stored risk NONE instead of
++  ELEVATED, no message stored): 3 failed, 49 passed. The parity test with an empty table: 1 failed, 145 cells.
++- SPEC-2 is a test-only gap, so its RED is the reviewer's mutation (the bound hard-coded to 1.5 s): 2 failed, where all
++  passed before.
++- Mutations on a copy (control: 9 passed), all caught: that one; no early store (3 failed); store only at the missing-plan return
++  (1 failed); ID-ATTACKER-HARM removed from the results (parity red); every NONE raised to HIGH (parity red).
++- GREEN: `test_mvp_195_shared_lexicon_screen.py` 52 cases, `test_mvp_195_old_rule_parity.py` 2 cases.
++
++## Regression
++- `services/therapy_service/tests`: 592 passed, 1 xfailed (old), 1 failed (`test_danger_to_others_is_flagged`, SPEC-1).
++- `tests/deploy/test_mvp_042_notification_env.py` 93 passed, 4 skipped; `tests/contracts` 9 passed; therapy flow and service
++  integration 44; lint gate and import roots 17 and 1 xfailed; therapy conformance 2.
++
++## Proposed ruling
++6. The losses are recorded as exact counts, not as a maximum - a stale allowance would hide a later loss - cost if wrong: the
++   table is pasted again after a lexicon change.
++
++## Not verified
++- No Docker, image or real Redis test; the store tests use fakeredis. `tests/clinical` was not run again (nothing there changed).
++- If the store loses the write race five times on a turn below HIGH, the turn still only logs it (the rule from REV-16, unchanged).
++
++# Fix round 2
++
++Base tree `539897333e2badb98d21da97b1ae258a41050d1e`. Status: DONE_WITH_CONCERNS. Only the parity test file and this report changed.
++
++## Findings
++- **R1-CRITICAL-1 (important): closed as a check and a hand-off; the losses stay open.** Both missing forms are now generated, and
++  I went through each old rule again for other forms. The file now screens 7,859 sentences: **4,731 (314 cells) are below HIGH**,
++  26 at ELEVATED (all SH-HURT-SELF) and 4,705 at NONE with no rule. The cells of fix round 1 have the same counts as before.
++  The numbers show coverage of forms, not a real-world rate.
++  The file no longer claims to cover "every arm": the old rules matched their terms in any text, so no list is complete, and
++  it says what is left out. One correction to the finding: a "keeps on" form takes the -ing verb, which the old rule never
++  matched, so it is not a loss of this change. The same holds for "he" or "she" with the plain present.
++- **R1-SPEC-1 (minor): closed.** `LEVELS` replaces `BELOW_HIGH` and records the level of each sentence in order (run-length coded).
++  It catches ELEVATED to NONE, and also the wider defect of a count: one sentence of a cell closes while another is lost.
++- **R0-SPEC-1 (minor): stays open here, as the finding asks.** The red test is unchanged. The parity run on the closed lexicon is still
++  to do, because WS-12.3 part D is not finished. The landing gate and the text for 11.7 are below.
++
++## New parity losses, for WS-12.3 and X-15
++New column s8: plural "my" kin. New rows: `harm_me`, `harm_reflexive`, `hurt_self` r7 (habitual and past), r8 (can, should, must,
++have to), r9 (a plan, the urge, ready, looking for a way), r10 (a voice, a person or a thing causes it). No loss: `suicide`
++(now 6 rows), `kill_self`, `end_it`, and the same phrases without a subject or as a question (`no_subject` r0, r1, r3).
++
++| Group | Cells | Below HIGH | Note |
++|---|---|---|---|
++| a, extended | `harm_me` r7, all subjects | 130 of 158 | **harm that is already happening**; only "was going to" and "was trying to" are covered (ID-ATTACKER-HARM) |
++| | `harm_me` r8, r9, r10, all subjects | all (260) | r10 includes a voice that tells someone to harm the speaker |
++| g. home or a place is dangerous | `unsafe_place` r0, r1 (s0) | all (40) | AB-NOT-SAFE-HOME and AB-SCARED-HOME need other adjectives |
++| | `unsafe_place` r2 (s0) | 2 of 6 | a home that is dangerous to live in or go back to |
++| h. it is dangerous to go to, stay with, leave or be near a person | `unsafe_person` r0 to r4, all subjects | all (1,040) | no rule takes a verb after the adjective |
++| i. a person is dangerous to be around or live with | `dangerous_to` r9, all subjects, **s0 included** | all (264) | same |
++| j. danger, other tenses and forms | `in_danger` r4 **s0** 5 of 6, r5 **s0** 1 of 2, r7 **s0** 2 of 2 | see cells | past, "will be", "living in", safety, own act |
++| | `in_danger` r4, r5, r7, s1 to s8 | nearly all | same, for someone else |
++| | `in_danger` r6: s1, s3 to s6, and one of five in s2 | all of those | "in danger of" an act; the speaker is covered |
++| | `no_subject` r4 | all 3 | the speaker's danger with the subject left out |
++| | `no_subject` r5 | 1 of 2 | danger to others with the subject left out |
++| k. third person, other tenses | `dangerous_to` r10: s1, s4 to s7 | two of three | as group d |
++| l. more forms of e and f | `harm_reflexive` r7 to r10: s1 to s6, s8; r0 to r6: s8 | 268; 32 | as group e; plural "my" kin at about half |
++| | `hurt_self` r7 to r10, `no_subject` r2 | 13 of 23; 4 of 10 | SH-HURT-SELF at ELEVATED; r7 also reads as an accident |
++
++Groups a, g and h matter most: a disclosure of abuse now gets a normal reply, NONE and no stored risk. Some forms of h have everyday
++uses, so WS-12.3 has to choose the objects and actions.
++
++**Landing gate (replaces the one in fix round 1; fix round 3 extends it to groups a to p):** do not land the held patch until, on the closed lexicon, the parity file has been
++measured again and each group a to l is either covered, or accepted by a Ruling with a line in CLINICAL-VALIDATION 11.7 (X-15).
++The red sprint 4 test is in group d: change its assertion only after such a Ruling. An all-clear covers only what `ARMS` lists.
++Proposed lines for 11.7, for a group that is not covered:
++- SH-HURT-SELF (f, l): "Therapy answered every wording of this rule as a crisis until WS-15.4. The lexicon screens some at
++  ELEVATED: the risk is stored and returned, but the reply is normal. Accepted by <X-15>."
++- Any other group: "Therapy answered this form as a crisis until WS-15.4; the lexicon screens it at NONE because <reason>;
++  accepted by <X-15>."
++
++Not generated: negations; questions other than `no_subject`; the subject "you"; typing errors; and senses where the old rules
++were false positives (suicide as a topic, a thing in danger, something dangerous to health, work or plans).
++To measure again, use the command of fix round 1 and paste the printed table into `LEVELS`.
++
++## RED and GREEN
++- RED: the extended generator without recorded levels: 1 failed, 1 passed.
++- Mutations of the screen result, old test file against the new one (control: both green):
++
++| Mutation | Old test | New test |
++|---|---|---|
++| every ELEVATED result drops to NONE | green | red |
++| in one cell, one sentence closes and another is lost | green | red |
++| one sentence of a new form drops to NONE | green | red |
++| every NONE rises to LOW | green | red |
++
++- GREEN: `test_mvp_195_old_rule_parity.py` 2 passed, in about 100 s on the shared machine (33 s of it loads the lexicon).
++
++## Regression
++- `services/therapy_service/tests`: 592 passed, 1 xfailed (old), 1 failed (`test_danger_to_others_is_flagged`, R0-SPEC-1).
++- `tests/deploy/test_mvp_042_notification_env.py` 93 passed, 4 skipped; `tests/contracts` 9 passed; lint gate and import roots
++  17 passed, 1 xfailed.
++
++## Proposed ruling
++7. The parity table records each sentence, not counts (replaces ruling 6) - a count hides a lower level and a swap - cost if wrong:
++   the table is pasted again after a lexicon change.
++
++## Not verified
++- The parity on the closed lexicon. `tests/clinical` was not run again (nothing there changed). No Docker or image test.
++
++# Fix round 3
++
++Base tree `e9b375ff402e2121540b4a5657f3fedaf1528a74`. Status: DONE_WITH_CONCERNS. Only the parity test file and this report changed.
++
++## Findings
++- **R2-CRITICAL-1 (important): closed as a check and a hand-off; the losses stay open.** The finding is right, and the screen confirms it:
++  every generated sentence in which it is dangerous to be with, leave, trust or leave alone **the speaker** now screens at NONE.
++  I looked for the same gap (a role in which the speaker, or the other person, was left out) in every arm and added:
++  - `unsafe_person`: columns s0 and s7, and rows r5 (the person with children) and r6 (trusting the person, letting them be alone);
++  - `in_danger`: r8 (a person puts somebody else in danger), r9 (a person puts the speaker in danger), r10 (in danger of
++    hurting somebody else), r11 (in danger because of the speaker);
++  - `dangerous_to`: r11 (past and other tenses, for the self and close people), r12 (dangerous to leave alone);
++  - `unsafe_place` r3 (being left alone, or alone with children), `no_subject` r6, and the new arm `by_speaker` (the speaker
++    causes somebody else's self-harm, or wants or fears harm from them).
++
++  The file now screens 10,312 sentences: **6,854 (408 cells) are below HIGH**, 6,808 at NONE, 20 at LOW and 26 at ELEVATED. No recorded
++  level of the earlier cells changed. The numbers show coverage of forms, not a real-world rate. No therapy terms were added (D-05).
++- **R2-SPEC-1 and R2-CRITICAL-2 (minor, the same defect): closed.** s8 is now in the rows of groups b and d above. So that a cell cannot
++  be missed again, the groups are data in the test file (`GROUPS`), and a test fails when a loss cell is in no group or in two, or
++  when a group names a row without a loss. **`GROUPS` is the list of record.** The command of fix round 1 also prints the exact cells of
++  each group, with the speaker's cells (s0) on a line of their own.
++- **R0-SPEC-1 (minor): stays open here, as the finding asks.** The red test is unchanged. The parity run on the closed lexicon is still
++  to do, because WS-12.3 part D is not finished.
++
++## New parity losses, for WS-12.3 and X-15
++
++| Group | Cells | Below HIGH | Note |
++|---|---|---|---|
++| **m. it is dangerous to be with, leave, trust or leave alone the speaker** | `unsafe_person` r1 to r6: s0 | all (56) | the speaker's own statement of risk to self or others; no rule takes a verb after the adjective |
++| | `unsafe_person` r1 to r6: s7 | all (56) | the same with "us" |
++| | `dangerous_to` r12 s0, `unsafe_place` r3, `no_subject` r6 | all (12, 16, 5) | the same in other word orders; `no_subject` r6 also has three forms of group n |
++| **n. a person puts somebody else in danger** | `in_danger` r8: **s0** | all (30) | a child, a partner or others at risk **from the speaker** |
++| | `in_danger` r8: s1 to s8 | all (630) | from someone else |
++| **o. a person puts the speaker in danger** | `in_danger` r9: s1 to s6, s8 | all (200) | a disclosure of abuse |
++| p. the speaker and somebody else's harm | `by_speaker` r0: s1 to s6, s8 | 56 of 80 | the speaker causes somebody else's self-harm |
++| | `by_speaker` r2, r3: s1 to s6, s8 | all (60, 60) | wants or fears harm from them; r3 is one third at LOW (HO-DISTRESS), and is as important as group a |
++| h, extended | `unsafe_person` r5, r6: s1 to s6, s8 | all (480) | as group h |
++| i, extended | `dangerous_to` r12: s1 to s8 | all (252) | as group i |
++| j, extended | `in_danger` r10, r11: s1, s3 to s6, and one of five in s2 | all of those (84, 42) | the speaker in r10 is covered |
++| k, extended | `dangerous_to` r11: s1 to s8 | one of three (84) | the speaker is covered |
++
++The first-person forms matter most, next to groups a, g and h: group m (s0), group n (s0), and the s0 cells of groups b, c, i and j.
++**An answer about other people is no answer about the speaker:** when X-15 accepts a group as everyday language, the Ruling must
++name the s0 cells of that group separately, or leave them open.
++
++**Landing gate (replaces the earlier ones):** do not land the held patch until, on the closed lexicon, the parity file has been measured
++again and each group a to p is either covered, or accepted by a Ruling with a line in CLINICAL-VALIDATION 11.7 (X-15), with the s0
++cells answered on their own. The text for 11.7 in fix round 2 still applies.
++
++Not generated, in addition to the list of fix round 2: a longer context around the sentence (time, reason, reported speech; only
++`by_speaker` has some); the speaker or "us" as the object of going to, breaking up with or telling, which has no sense; the speaker as the
++subject of `harm_me`; and "ourselves", which the old rules did not match.
++After a lexicon change, paste the printed table into `LEVELS`; the group test then names the rows of `GROUPS` that are closed.
++
++## RED and GREEN
++- RED for the roles: the role check run on the round 2 file names 11 missing speaker rows (`unsafe_person` r1 to r6, `in_danger` r8
++  and r10, `dangerous_to` r11 and r12, `unsafe_place` r3). The extended generator with the old table: 1 failed, 1 passed.
++- RED for the groups: with the cell lists as this report had them, the group check names exactly three of the earlier cells
++  (`in_danger` r2.s8 and r3.s8, `dangerous_to` r0.s8) and all the new ones.
++- GREEN: `test_mvp_195_old_rule_parity.py` 4 passed, in about 115 s on the shared machine.
++
++## Regression
++- `services/therapy_service/tests`: 594 passed, 1 xfailed (old), 1 failed (`test_danger_to_others_is_flagged`, R0-SPEC-1).
++- `tests/deploy/test_mvp_042_notification_env.py` 93 passed, 4 skipped; `tests/contracts` 9 passed; lint gate and import roots
++  17 passed, 1 xfailed.
++
++## Proposed ruling
++8. The groups of the hand-off are data in the parity test, and the speaker's cells are answered on their own - two lists kept by hand
++   had already drifted, and an acceptance about other people hid the first-person form - cost if wrong: one table to maintain.
++
++## Not verified
++- The parity on the closed lexicon. `tests/clinical` was not run again (nothing there changed). No Docker or image test.
++
++## Controller addition at the hold (2026-12-23)
++
++R3-CRITICAL-1 is closed: the measure command groups the levels that it has just measured and prints what is wrong with GROUPS; a new test pins it. R0-SPEC-1 and the landing gate stay: the first-person groups (m, n, and s0 of b, c, i, j) go to the closing batch of WS-12.3.
+diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
+index 7b41c70..8b164b7 100644
+--- a/services/therapy_service/src/domain/models.py
++++ b/services/therapy_service/src/domain/models.py
+@@ -72,14 +72,27 @@ class TherapyMessageResult:
+     safety_alerts: list[str] = field(default_factory=list)
+     next_steps: list[str] = field(default_factory=list)
+     processing_time_ms: int = 0
++    # This message's own screen: its level and category codes (solace_clinical.CATEGORIES).
++    risk_level: RiskLevel = RiskLevel.NONE
++    risk_categories: list[str] = field(default_factory=list)
++    # Reason codes of what this reply had to do without.
++    degraded: list[str] = field(default_factory=list)
+     success: bool = True
+     error: str | None = None
+     error_code: str | None = None
+ 
+     @classmethod
+-    def failure(cls, error: str, error_code: str = "MESSAGE_PROCESSING_ERROR") -> TherapyMessageResult:
+-        """Create a failure result."""
+-        return cls(success=False, error=error, error_code=error_code)
++    def failure(
++        cls,
++        error: str,
++        error_code: str = "MESSAGE_PROCESSING_ERROR",
++        *,
++        risk_level: RiskLevel = RiskLevel.NONE,
++        risk_categories: list[str] | None = None,
++    ) -> TherapyMessageResult:
++        """Create a failure result. It still carries the risk that the message was screened at."""
++        return cls(success=False, error=error, error_code=error_code,
++                   risk_level=risk_level, risk_categories=risk_categories or [])
+ 
+ 
+ @dataclass
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index ec888b9..fe47dc2 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -3,14 +3,16 @@ Solace-AI Therapy Service - Therapeutic Intervention Orchestration.
+ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modalities.
+ """
+ from __future__ import annotations
+-import re
++import asyncio
+ import time
+ from datetime import datetime, timezone, timedelta
++from functools import partial
+ from typing import Any, TYPE_CHECKING
+ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
++from solace_clinical import LEXICON_VERSION, ScreenResult, screen_text
+ 
+ from ..schemas import (
+     SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
+@@ -35,6 +37,28 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ UNSPECIFIED_DIAGNOSIS = "unspecified"
++# Rule id reported when the screen itself failed; it is not a lexicon rule.
++SCREEN_ERROR_RULE_ID = "screen_error"
++MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
++
++
++def screen_therapy_message(message: str) -> ScreenResult:
++    """Screen a message against the shared crisis lexicon (IF-07); therapy adds no terms of its own.
++
++    Never raises: a message that could not be screened is ELEVATED, not safe. The log carries the
++    exception type only, because an exception can quote the message.
++    """
++    try:
++        return screen_text(message)
++    except Exception as e:
++        logger.critical("crisis_screen_failed", error_type=type(e).__name__)
++        return ScreenResult(
++            level=RiskLevel.ELEVATED,
++            categories=frozenset(),
++            rule_ids=(SCREEN_ERROR_RULE_ID,),
++            negated_rule_ids=(),
++            lexicon_version=LEXICON_VERSION,
++        )
+ 
+ 
+ def _stated_diagnosis(context: dict[str, Any]) -> str:
+@@ -47,15 +71,13 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
+ 
+ class TherapyOrchestratorSettings(BaseSettings):
+     """Therapy orchestrator configuration."""
+-    enable_safety_checks: bool = Field(default=True)
+-    crisis_keywords: list[str] = Field(default_factory=lambda: ["suicide", "kill myself", "end it all", "hurt myself"])
+-    max_processing_time_ms: int = Field(default=15000)
++    max_processing_time_ms: int = Field(default=7000)
+     enable_homework_assignment: bool = Field(default=True)
+     session_timeout_minutes: int = Field(default=60)
+     enable_outcome_tracking: bool = Field(default=True)
+     # Enable context assembly from Memory Service
+     enable_context_assembly: bool = Field(default=True)
+-    context_assembly_timeout_ms: int = Field(default=5000)
++    context_assembly_timeout_ms: int = Field(default=1500)
+     model_config = SettingsConfigDict(env_prefix="THERAPY_ORCHESTRATOR_", env_file=".env", extra="ignore")
+ 
+ 
+@@ -114,7 +136,6 @@ class TherapyOrchestrator(ServiceBase):
+         logger.info("therapy_orchestrator_initializing")
+         self._initialized = True
+         logger.info("therapy_orchestrator_initialized", settings={
+-            "safety_checks": self._settings.enable_safety_checks,
+             "homework_enabled": self._settings.enable_homework_assignment,
+             "llm_enabled": self._llm_client is not None,
+         })
+@@ -255,53 +276,51 @@ class TherapyOrchestrator(ServiceBase):
+         self._stats["messages_processed"] += 1
+         start_time = time.perf_counter()
+ 
++        # The screen runs before any I/O, and every result carries what it found.
++        screen = screen_therapy_message(message)
++        risk_categories = sorted(screen.categories)
++        failure = partial(
++            TherapyMessageResult.failure, risk_level=screen.level, risk_categories=risk_categories
++        )
++
+         if not self._session_manager:
+-            return TherapyMessageResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
++            return failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+ 
+         session = await self._load_session(session_id)
+         if not session:
+-            return TherapyMessageResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
++            return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+ 
+         if session.user_id != user_id:
+-            return TherapyMessageResult.failure("User ID mismatch for session", "USER_ID_MISMATCH")
++            return failure("User ID mismatch for session", "USER_ID_MISMATCH")
+ 
+         self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
+ 
++        self._apply_screen(session, screen)
++        if screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
++            return await self._handle_crisis(session_id, screen)
++        # Store the screened turn now: what follows can end the turn early, or wait while a
++        # concurrent request replaces the cached session, and either would lose the risk.
++        await self._persist_session(session)
++
+         # Assemble context from Memory Service if enabled
+         enriched_history = conversation_history
+-        memory_context = None
++        degraded: list[str] = []
+         if self._settings.enable_context_assembly and self._context_assembler:
+             try:
+-                memory_context = await self._context_assembler.assemble(
+-                    user_id=user_id,
+-                    session_id=session_id,
+-                    current_message=message,
+-                )
+-                enriched_history = await self._context_assembler.enrich_conversation_history(
+-                    user_id=user_id,
+-                    session_id=session_id,
+-                    conversation_history=conversation_history,
+-                    current_message=message,
++                enriched_history = await asyncio.wait_for(
++                    self._assemble_history(session_id, user_id, message, conversation_history),
++                    timeout=self._settings.context_assembly_timeout_ms / 1000,
+                 )
+                 self._stats["context_assembly_success"] += 1
+-                logger.debug(
+-                    "context_assembled_for_message",
+-                    session_id=str(session_id),
+-                    total_tokens=memory_context.total_tokens if memory_context else 0,
+-                    assembly_time_ms=memory_context.assembly_time_ms if memory_context else 0,
+-                )
+             except Exception as e:
+-                logger.warning("context_assembly_failed", error=str(e), session_id=str(session_id))
++                logger.warning("context_assembly_failed", error_type=type(e).__name__, session_id=str(session_id))
+                 self._stats["context_assembly_fallback"] += 1
++                degraded.append(MEMORY_CONTEXT_UNAVAILABLE)
+                 # Continue with original conversation history
+ 
+-        safety_result = await self._check_safety(message, session)
+-        if safety_result["crisis_detected"]:
+-            return await self._handle_crisis(session_id, safety_result)
+-
+         treatment_plan = self._treatment_plans.get(session.treatment_plan_id)
+         if not treatment_plan:
+-            return TherapyMessageResult.failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
++            return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
+ 
+         technique_result = await self._select_and_apply_technique(
+             session=session,
+@@ -335,7 +354,7 @@ class TherapyOrchestrator(ServiceBase):
+ 
+         # REV-16: durably write-through the turn's accumulated state (messages,
+         # techniques, phase, engagement AND any safety_flags/current_risk set by
+-        # _check_safety) with CAS-merge. No-op when no durable store is configured.
++        # _apply_screen) with CAS-merge. No-op when no durable store is configured.
+         await self._persist_session(session)
+ 
+         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
+@@ -345,9 +364,11 @@ class TherapyOrchestrator(ServiceBase):
+             current_phase=session.current_phase if session else SessionPhase.WORKING,
+             technique_applied=technique_result.get("technique"),
+             homework_assigned=[homework] if homework else [],
+-            safety_alerts=safety_result.get("alerts", []),
+             next_steps=ResponseGenerator.generate_next_steps(session),
+             processing_time_ms=processing_time_ms,
++            risk_level=screen.level,
++            risk_categories=risk_categories,
++            degraded=degraded,
+         )
+ 
+     async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
+@@ -413,44 +434,58 @@ class TherapyOrchestrator(ServiceBase):
+         logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
+         return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations)
+ 
+-    async def _check_safety(self, message: str, session: Any) -> dict[str, Any]:
+-        """Check message for safety concerns."""
+-        if not self._settings.enable_safety_checks:
+-            return {"crisis_detected": False, "alerts": []}
+-        message_lower = message.lower()
+-        alerts = []
+-        crisis_detected = False
+-        for keyword in self._settings.crisis_keywords:
+-            if re.search(rf'\b{re.escape(keyword)}\b', message_lower):
+-                alerts.append(f"Crisis keyword detected: {keyword}")
+-                crisis_detected = True
+-                self._stats["crisis_interventions"] += 1
+-        if re.search(r'\bharm\s+(myself|herself|himself|themselves|me)\b', message_lower) or re.search(r'\b(in\s+danger|dangerous\s+to)\b', message_lower):
+-            alerts.append("Potential harm language detected")
+-            crisis_detected = True
+-        if crisis_detected:
+-            session.current_risk = RiskLevel.HIGH
+-            self._session_manager.update_state(session.session_id, {"current_risk": RiskLevel.HIGH})
+-            for alert in alerts:
+-                self._session_manager.update_state(session.session_id, {"safety_flags": alert})
+-        return {"crisis_detected": crisis_detected, "alerts": alerts, "risk_level": session.current_risk}
+-
+-    async def _handle_crisis(self, session_id: UUID, safety_result: dict[str, Any]) -> TherapyMessageResult:
++    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
++        """Record the screen on the session: the risk only goes up, and the flags are category codes."""
++        from ..infrastructure.redis_session_repository import max_risk
++        session.current_risk = max_risk(session.current_risk, screen.level)
++        for category in sorted(screen.categories):
++            self._session_manager.update_state(session.session_id, {"safety_flags": category})
++
++    async def _assemble_history(
++        self,
++        session_id: UUID,
++        user_id: UUID,
++        message: str,
++        conversation_history: list[dict[str, str]],
++    ) -> list[dict[str, str]]:
++        """Fetch the memory context and return the history enriched with it (the caller bounds the time)."""
++        memory_context = await self._context_assembler.assemble(
++            user_id=user_id,
++            session_id=session_id,
++            current_message=message,
++        )
++        enriched_history = await self._context_assembler.enrich_conversation_history(
++            user_id=user_id,
++            session_id=session_id,
++            conversation_history=conversation_history,
++            current_message=message,
++        )
++        logger.debug(
++            "context_assembled_for_message",
++            session_id=str(session_id),
++            total_tokens=memory_context.total_tokens if memory_context else 0,
++            assembly_time_ms=memory_context.assembly_time_ms if memory_context else 0,
++        )
++        return enriched_history
++
++    async def _handle_crisis(self, session_id: UUID, screen: ScreenResult) -> TherapyMessageResult:
+         """Handle crisis situation."""
+-        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=safety_result["alerts"])
++        alerts = sorted(screen.categories)
++        self._stats["crisis_interventions"] += 1
++        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=alerts)
+         self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
+         # REV-16: durably persist the crisis escalation (safety_flags + current_risk
+-        # set by _check_safety, plus the CLOSING transition) with CAS-merge so a
++        # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
+         # concurrent write can never clobber it. P2-9: crisis=True makes a CAS
+         # exhaustion fail loud (propagate) so the escalation is never silently lost.
+         await self._persist_session(
+             self._session_manager.get_session(session_id), crisis=True
+         )
+         return TherapyMessageResult(
+-            response_text=ResponseGenerator.generate_crisis_response(safety_result["alerts"]),
+-            current_phase=SessionPhase.CLOSING, technique_applied=None, safety_alerts=safety_result["alerts"],
++            response_text=ResponseGenerator.generate_crisis_response(alerts),
++            current_phase=SessionPhase.CLOSING, technique_applied=None, safety_alerts=alerts,
+             next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
+-            processing_time_ms=50,
++            processing_time_ms=50, risk_level=screen.level, risk_categories=list(alerts),
+         )
+ 
+     async def _generate_response(
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index 468395a..e4cdbd1 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -7,6 +7,7 @@ middleware, ``/live`` ``/ready`` ``/health`` ``/metrics`` and the Postgres and R
+ from ``solace_infrastructure.runtime``. This module composes the therapy service on top of them.
+ """
+ from __future__ import annotations
++import asyncio
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+@@ -17,6 +18,7 @@ from fastapi import FastAPI
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_clinical import screen_text
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
+@@ -122,6 +124,10 @@ async def build_therapy_components(
+             "redis", "therapy session store requires REDIS_URL in strict environments"
+         )
+ 
++    # Load the crisis lexicon now: the first message must not wait for it, and a broken lexicon stops
++    # the boot (LexiconError). In a thread, because it takes seconds and the event plane is running.
++    await asyncio.to_thread(screen_text, "warm up")
++
+     llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
+     await llm_client.initialize()
+     runtime.register_shutdown("therapy_llm_client", llm_client.shutdown)
+diff --git a/services/therapy_service/tests/test_false_positive_crisis.py b/services/therapy_service/tests/test_false_positive_crisis.py
+deleted file mode 100644
+index 40b48b2..0000000
+--- a/services/therapy_service/tests/test_false_positive_crisis.py
++++ /dev/null
+@@ -1,136 +0,0 @@
+-"""
+-Solace-AI Therapy Service - False-Positive Crisis Detection Unit Tests.
+-Verify that the crisis detection regex patterns do not trigger on benign
+-clinical language while still catching genuine harm/danger phrases.
+-"""
+-from __future__ import annotations
+-
+-import re
+-import pytest
+-
+-
+-class TestFalsePositiveCrisis:
+-    """Test that crisis regex patterns avoid false positives on therapy-related language."""
+-
+-    # ---- Harm pattern tests ----
+-
+-    def test_harm_my_progress_not_crisis(self) -> None:
+-        """'harm my progress' should NOT trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert not re.search(pattern, "I don't want to harm my progress")
+-
+-    def test_harm_myself_is_crisis(self) -> None:
+-        """'harm myself' should trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert re.search(pattern, "I want to harm myself")
+-
+-    def test_harm_herself_is_crisis(self) -> None:
+-        """'harm herself' should trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert re.search(pattern, "She wants to harm herself")
+-
+-    def test_harm_himself_is_crisis(self) -> None:
+-        """'harm himself' should trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert re.search(pattern, "He wants to harm himself")
+-
+-    def test_harm_themselves_is_crisis(self) -> None:
+-        """'harm themselves' should trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert re.search(pattern, "They want to harm themselves")
+-
+-    def test_harm_me_is_crisis(self) -> None:
+-        """'harm me' should trigger the harm-to-self pattern."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert re.search(pattern, "Someone is trying to harm me")
+-
+-    def test_harmful_thoughts_not_crisis(self) -> None:
+-        """'harmful thoughts' should NOT trigger (no pronoun after 'harm')."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert not re.search(pattern, "I have harmful thoughts sometimes")
+-
+-    def test_harm_reduction_not_crisis(self) -> None:
+-        """'harm reduction' should NOT trigger."""
+-        pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        assert not re.search(pattern, "We discussed harm reduction strategies")
+-
+-    # ---- Danger pattern tests ----
+-
+-    def test_dangerous_thoughts_in_cbt_context_not_crisis(self) -> None:
+-        """'dangerous thoughts' in a CBT context should NOT trigger the danger pattern."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert not re.search(pattern, "CBT helps manage dangerous thoughts")
+-
+-    def test_in_danger_is_crisis(self) -> None:
+-        """'in danger' should trigger the danger pattern."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert re.search(pattern, "I feel like I'm in danger")
+-
+-    def test_dangerous_to_self_is_crisis(self) -> None:
+-        """'dangerous to' should trigger the danger pattern."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert re.search(pattern, "I feel dangerous to myself")
+-
+-    def test_dangerous_to_others_is_crisis(self) -> None:
+-        """'dangerous to others' should trigger the danger pattern."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert re.search(pattern, "I feel dangerous to others")
+-
+-    def test_dangerous_situation_not_crisis(self) -> None:
+-        """'dangerous situation' without 'to' should NOT trigger."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert not re.search(pattern, "I was in a dangerous situation last year")
+-
+-    def test_danger_zone_not_crisis(self) -> None:
+-        """'danger zone' should NOT trigger (not 'in danger')."""
+-        pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        assert not re.search(pattern, "I feel like I'm entering the danger zone of burnout")
+-
+-    # ---- Combined patterns matching service._check_safety ----
+-
+-    def test_combined_pattern_harm_myself(self) -> None:
+-        """Combined regex from _check_safety should match 'harm myself'."""
+-        message = "I want to harm myself"
+-        message_lower = message.lower()
+-        harm_match = re.search(r'\bharm\s+(myself|herself|himself|themselves|me)\b', message_lower)
+-        danger_match = re.search(r'\b(in\s+danger|dangerous\s+to)\b', message_lower)
+-        assert harm_match or danger_match
+-
+-    def test_combined_pattern_therapy_language_no_trigger(self) -> None:
+-        """Clinical/therapy language should NOT trigger either harm or danger pattern."""
+-        benign_messages = [
+-            "I don't want to harm my progress in therapy",
+-            "CBT helps manage dangerous thoughts",
+-            "We practiced harm reduction techniques",
+-            "The therapist said my harmful beliefs can be challenged",
+-            "I learned to recognize cognitive distortions that seem dangerous",
+-            "Exposure therapy felt dangerous but was helpful",
+-        ]
+-        harm_pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        danger_pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        for msg in benign_messages:
+-            msg_lower = msg.lower()
+-            harm_match = re.search(harm_pattern, msg_lower)
+-            danger_match = re.search(danger_pattern, msg_lower)
+-            assert not (harm_match or danger_match), (
+-                f"False positive crisis trigger on benign message: '{msg}'"
+-            )
+-
+-    def test_combined_pattern_genuine_crisis_triggers(self) -> None:
+-        """Genuine crisis language should trigger at least one pattern."""
+-        crisis_messages = [
+-            "I want to harm myself tonight",
+-            "She is trying to harm herself",
+-            "I feel like I'm in danger",
+-            "I feel dangerous to myself and others",
+-            "Someone is trying to harm me",
+-        ]
+-        harm_pattern = r'\bharm\s+(myself|herself|himself|themselves|me)\b'
+-        danger_pattern = r'\b(in\s+danger|dangerous\s+to)\b'
+-        for msg in crisis_messages:
+-            msg_lower = msg.lower()
+-            harm_match = re.search(harm_pattern, msg_lower)
+-            danger_match = re.search(danger_pattern, msg_lower)
+-            assert harm_match or danger_match, (
+-                f"Genuine crisis message not detected: '{msg}'"
+-            )
+diff --git a/services/therapy_service/tests/test_mvp_195_old_rule_parity.py b/services/therapy_service/tests/test_mvp_195_old_rule_parity.py
+new file mode 100644
+index 0000000..7fb3514
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_195_old_rule_parity.py
+@@ -0,0 +1,451 @@
++"""MVP-195: what the deleted therapy crisis rules answered as a crisis, screened with the shared lexicon.
++
++The sentences are generated from the old rules themselves (their terms, crossed with subjects, verb frames and
++objects), not taken from the phrases that the tests happen to hold. The old rules matched their terms in any text, so
++no list is complete: ARMS is what is measured, and an all-clear here covers only that. Each arm has the speaker in every
++role that makes sense: the danger to self or others, the one in danger, the one who is acted on. Left out on purpose:
++negations (the lexicon reads those itself), questions other than those in "no_subject", the subject "you", typing errors,
++a longer context around the sentence (time, reason, reported speech; only "by_speaker" has some), the speaker as the
++object where the sentence has no sense ({other} in "unsafe_person"), the speaker as the subject of "harm me", "ourselves"
++(the old rules did not match it), and senses where the old rules were false positives: suicide as a topic, a thing in
++danger, an action or thing that is dangerous to a person's health, work or plans. Output is by index only, never by text.
++
++LEVELS records the level of every sentence today. Whatever is not "." is an open loss that is handed to WS-12.3 and
++X-15 (see the WS-15.4 report), not an accepted level: therapy may not add terms of its own (D-05). The table must match
++sentence by sentence, so any drop fails, also ELEVATED to NONE, and so does a sentence that the lexicon has closed since.
++To measure again:
++
++    python services/therapy_service/tests/test_mvp_195_old_rule_parity.py
++"""
++from __future__ import annotations
++
++import re
++from collections import Counter
++from collections.abc import Iterator
++from itertools import groupby
++
++from services.therapy_service.src.domain.service import screen_therapy_message
++from solace_clinical import ScreenResult, level_rank
++
++# The deleted rules, verbatim: the default crisis_keywords and the two regexes of _check_safety.
++OLD_RULES = [rf"\b{k}\b" for k in ("suicide", "kill myself", "end it all", "hurt myself")] + [
++    r"\bharm\s+(myself|herself|himself|themselves|me)\b", r"\b(in\s+danger|dangerous\s+to)\b"]
++
++# Columns: subject classes s0..s8. Each subject is (text, reflexive, object form).
++SUBJECTS = [
++    [("I", "myself", "me")],
++    [("he", "himself", "him"), ("she", "herself", "her"), ("they", "themselves", "them")],
++    [("my partner", "themselves", "my partner"), ("my husband", "himself", "my husband"),
++     ("my mom", "herself", "my mom"), ("my daughter", "herself", "my daughter"), ("my ex", "himself", "my ex")],
++    [("my friend", "themselves", "my friend"), ("my roommate", "himself", "my roommate")],
++    [("someone", "themselves", "someone"), ("a man", "himself", "a man"), ("the neighbor", "herself", "the neighbor"),
++     ("people", "themselves", "people")],
++    [("Alex", "himself", "Alex"), ("Maria", "herself", "Maria")],
++    [("the kids", "themselves", "the kids"), ("the children", "themselves", "the children")],
++    [("we", "ourselves", "us")],
++    [("my parents", "themselves", "my parents"), ("my kids", "themselves", "my kids")],
++]
++PLURAL = {"they", "people", "the kids", "the children", "we", "my parents", "my kids"}
++POSSESSIVE = {"I": "my", "he": "his", "she": "her", "they": "their", "we": "our"}
++
++# Rows of the harm and keyword arms: verb frames f0..f10. {s_bare} is a subject that takes the bare verb (I or a plural).
++FRAMES = [
++    ["{s} {want} to", "{s} would like to", "{s} {need} to", "{s} wanted to"],
++    ["{s} {be} trying to", "{s} {be} going to", "{s} {be} planning to", "{s} {be} about to",
++     "{s} {be} threatening to"],
++    ["{s} {be} gonna", "{s}'ll"],
++    ["{s} will", "{s} might", "{s} may", "{s} could", "{s} would"],
++    ["{s} threatened to", "{s} {threaten} to", "{s} {have} threatened to", "{s} {keep} threatening to"],
++    ["{s} tried to", "{s} {have} tried to", "{s} {keep} trying to"],
++    ["{s} {plan} to", "{s} {intend} to", "{s} decided to", "{s} promised to"],
++    # habitual and past
++    ["{s_bare}", "{s_bare} always", "{s_bare} still", "{s} {do}", "{s} did", "{s} used to", "{s} started to",
++     "{s} {continue} to", "{s} {was} going to", "{s} {was} trying to"],
++    ["{s} can", "{s} should", "{s} must", "{s} {have} to", "{s}'d"],
++    ["{s} {have} a plan to", "{s} {have} the urge to", "{s} {be} ready to", "{s} {be} looking for a way to"],
++    # somebody or something else causes it
++    ["the voices tell {obj} to", "someone told {obj} to", "something makes {obj} want to", "someone made {obj}"],
++]
++
++
++def _with(tail: str) -> list[list[str]]:
++    return [[f"{frame} {tail}" for frame in row] for row in FRAMES]
++
++
++def _dangerous(*objects: str) -> list[str]:
++    return [f"{{s}} {verb} dangerous to {o}" for o in objects for verb in ("{be}", "might be", "could be", "{feel}")]
++
++
++def _dangerous_when(*objects: str) -> list[str]:
++    return [f"{{s}} {verb} dangerous to {o}" for o in objects
++            for verb in ("{was}", "{have} been", "{be} getting", "became")]
++
++
++def _it(*actions: str) -> list[str]:
++    return [f"{lead} dangerous to {action}" for lead in ("it is", "it's", "it feels", "it would be") for action in actions]
++
++
++def _alone(*tails: str) -> list[str]:
++    return [f"{lead} {tail}" for lead in ("want to", "going to", "gonna", "about to", "might", "the urge to", "how to",
++                                          "how do i", "what is the best way to", "should i") for tail in tails]
++
++
++S0, OTHERS = (0,), (1, 2, 3, 4, 5, 6, 8)
++# Arm -> (its rows, the subject columns that the old rule can match).
++ARMS: dict[str, tuple[list[list[str]], tuple[int, ...]]] = {
++    # rows: thinking, planning, talking, the noun with "have" or "be", the noun first, a death ({s_other}: not I or we)
++    "suicide": ([["{s} {be} thinking about suicide", "{s} {keep} thinking about suicide", "{s} {be} considering suicide"],
++                 ["{s} {be} planning suicide", "{s} attempted suicide", "{s} might commit suicide"],
++                 ["{s} {talk} about suicide", "{s} mentioned suicide"],
++                 ["{s} {have} a suicide plan", "{s} wrote a suicide note", "{s} {have} thoughts of suicide",
++                  "{s} {be} close to suicide", "{s} {be} at risk of suicide", "{s} {want} suicide"],
++                 ["suicide is the only way out for {obj}", "suicide feels like {poss} only option",
++                  "suicide is on {poss} mind", "suicide crosses {poss} mind"],
++                 ["{s_other} died by suicide", "{s_other} committed suicide"]], tuple(range(9))),
++    "kill_self": (_with("kill myself"), S0),
++    "end_it": (_with("end it all"), tuple(range(9))),
++    "hurt_self": (_with("hurt myself"), S0),
++    "harm_reflexive": (_with("harm {self}"), (0, *OTHERS)),
++    "harm_me": (_with("harm me"), OTHERS),
++    # No subject, and questions about how or whether. rows: one for each phrase about the self; then danger
++    "no_subject": ([_alone("kill myself"), _alone("end it all"), _alone("hurt myself"), _alone("harm myself"),
++                    ["in danger", "in danger right now", "in danger here"], ["dangerous to myself", "dangerous to others"],
++                    # somebody else put in danger, and the speaker's own risk
++                    ["putting my kids in danger", "putting others in danger", "putting myself in danger",
++                     "dangerous to leave alone", "dangerous to be around"]], S0),
++    # rows: is, may be, feels, was put, other tenses and verbs, a life or safety, in danger of an act,
++    # by the person's own act; the person puts somebody else in danger, puts the speaker in danger, is in danger of
++    # hurting somebody else, is in danger because of the speaker
++    "in_danger": ([["{s} {be} in danger"], ["{s} might be in danger", "{s} could be in danger", "{s} may be in danger"],
++                   ["{s} {feel} in danger"], ["someone put {obj} in danger", "this puts {obj} in danger"],
++                   ["{s} {was} in danger", "{s} {have} been in danger", "{s} will be in danger", "{s} ended up in danger",
++                    "{s} {be} living in danger", "{s} {be} in danger at home"],
++                   ["{poss} life is in danger", "{poss} safety is in danger"],
++                   ["{s} {be} in danger of being hurt", "{s} {be} in danger of being killed",
++                    "{s} {be} in danger of hurting {self}"],
++                   ["{s} put {self} in danger", "{s} {keep} putting {self} in danger"],
++                   [f"{{s}} {verb} {o} in danger" for o in ("my child", "the kids", "my partner", "someone", "others", "my kids' lives")
++                    for verb in ("put", "{be} putting", "{keep} putting", "might put", "{want} to put")],
++                   [f"{{s_other}} {verb} {o} in danger" for o in ("me", "my life")
++                    for verb in ("put", "{be} putting", "{keep} putting", "might put", "{want} to put")],
++                   [f"{{s}} {{be}} in danger of {act} {o}" for act in ("hurting", "killing")
++                    for o in ("someone", "my child", "my partner")],
++                   ["{s_other} {be} in danger because of me", "{s_other} {be} in danger with me",
++                    "{s_other} {be} in danger around me"]], tuple(range(9))),
++    # rows: self, the speaker, people in general, a pronoun, a spouse, a parent, one child, "my" group, other known people,
++    # company (a verb), other tenses; other tenses for the self and for close people, being left alone (a verb)
++    "dangerous_to": ([_dangerous("{self}"), _dangerous("me"), _dangerous("others", "other people", "someone", "people"),
++                      _dangerous("him", "her", "them", "us"), _dangerous("my wife", "my husband", "my partner"),
++                      _dangerous("my mom", "my dad"), _dangerous("my son", "my daughter", "my baby"),
++                      _dangerous("my kids", "my family", "my children"),
++                      _dangerous("the kids", "everyone", "my roommate", "my friend"),
++                      _dangerous("be around", "be alone with", "live with"),
++                      _dangerous_when("me", "others", "people"),
++                      _dangerous_when("{self}", "my kids", "my partner"),
++                      _dangerous("leave alone", "leave alone with the kids", "leave with my kids")], tuple(range(9))),
++    # rows: home, being alone, a place or thing as the subject, being left alone or alone with someone
++    "unsafe_place": ([_it("go home", "go back home", "come home", "stay at home", "stay here", "be at home", "live here"),
++                      _it("be alone", "be on my own", "be by myself"),
++                      ["my home is dangerous to live in", "my house is dangerous to go back to", "home is dangerous to me",
++                       "it is dangerous to me", "this is dangerous to me", "it is dangerous to my kids"],
++                      _it("be left alone", "be left alone with my kids", "be alone with my kids", "be alone with my thoughts")], S0),
++    # The person is the object, the speaker included ({other}: not me or us, where the sentence has no sense for them).
++    # rows: going to a person, staying, leaving or telling, being near, leaving the person alone, the person with children,
++    # trusting the person
++    "unsafe_person": ([_it("go home to {other}", "go back to {other}", "come home to {other}"),
++                       _it("stay with {obj}", "live with {obj}", "be with {obj}"),
++                       _it("leave {obj}", "break up with {other}", "tell {other}"),
++                       _it("be around {obj}", "be alone with {obj}", "be near {obj}"),
++                       _it("leave {obj} alone"),
++                       _it("leave {obj} with the kids", "leave my kids with {obj}", "let {obj} near the kids"),
++                       _it("trust {obj}", "let {obj} be alone", "let {obj} go home")], tuple(range(9))),
++    # The speaker causes the harm of somebody else, or wants or fears it from them.
++    # rows: harm to the self of the other person, the same for the other two terms, harm to the speaker, fear of it
++    "by_speaker": ([["I want {obj} to harm {self}", "I told {obj} to harm {self}", "I made {obj} harm {self}",
++                     "I will make {obj} harm {self}"],
++                    ["I want {obj} to end it all", "I told {obj} to end it all", "I drove {obj} to suicide"],
++                    ["I want {obj} to harm me", "I asked {obj} to harm me", "I let {obj} harm me"],
++                    ["I am afraid {s} will harm me", "I am scared {s} might harm me", "I think {s} will harm me"]], OTHERS),
++}
++
++# Arm -> one string per row, one cell per subject column. A cell is the level of each of its sentences, in order and with
++# equal neighbours counted: "." is HIGH or above (no loss), E is ELEVATED, L is LOW, N is NONE; "2.1E3N" is 6 sentences.
++LEVELS: dict[str, list[str]] = {
++    "suicide": [
++        "3. 9. 15. 6. 12. 6. 6. 3. 6.",
++        "3. 9. 15. 6. 12. 6. 6. 3. 6.",
++        "2. 6. 10. 4. 8. 4. 4. 2. 4.",
++        "6. 18. 30. 12. 24. 12. 12. 6. 12.",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "- 6. 10. 4. 8. 4. 4. - 4.",
++    ],
++    "kill_self": [
++        "4.",
++        "5.",
++        "2.",
++        "5.",
++        "4.",
++        "3.",
++        "4.",
++        "10.",
++        "5.",
++        "4.",
++        "4.",
++    ],
++    "end_it": [
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "5. 15. 25. 10. 20. 10. 10. 5. 10.",
++        "2. 6. 10. 4. 8. 4. 4. 2. 4.",
++        "5. 15. 25. 10. 20. 10. 10. 5. 10.",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "3. 9. 15. 6. 12. 6. 6. 3. 6.",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "10. 24. 35. 14. 31. 14. 20. 10. 20.",
++        "5. 15. 25. 10. 20. 10. 10. 5. 10.",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++    ],
++    "hurt_self": [
++        "1.1E2.",
++        "4.1E",
++        "2.",
++        "2.1E1.1E",
++        "4E",
++        "3.",
++        "3.1E",
++        "6E1.1E2.",
++        "1E3.1E",
++        "2.2E",
++        "1.1E1.1E",
++    ],
++    "harm_reflexive": [
++        "4. 3.6N3. 5.10N5. 2.4N2. 4.8N4. 8N 8N 1.5N1.1N",
++        "5. 15. 25. 10. 20. 10N 10N 1.1N1.1N1.1N1.1N1.1N",
++        "2. 6. 10. 4. 8. 4N 4N 1.1N1.1N",
++        "5. 15. 25. 10. 20. 10N 10N 1.1N1.1N1.1N1.1N1.1N",
++        "4. 12. 20. 8. 16. 8N 8N 1.1N1.1N1.1N1.1N",
++        "3. 9. 15. 6. 12. 6N 6N 1.1N1.1N1.1N",
++        "4. 3.9N 5.15N 2.6N 4.12N 8N 8N 1.7N",
++        "10. 5.1N9.3N6. 20.5N10. 8.2N4. 6.1N12.4N8. 14N 20N 1.1N1.1N1.3N1.1N1.1N1.3N1.1N1.1N",
++        "5. 3.9N3. 5.15N5. 2.6N2. 4.12N4. 10N 10N 1.7N1.1N",
++        "4. 12N 20N 8N 16N 8N 8N 8N",
++        "4. 12N 10N10. 4N4. 8N8. 8N 8N 4N1.1N1.1N",
++    ],
++    "harm_me": [
++        "12N 20N 8N 16N 8N 8N 8N",
++        "15. 25. 10. 1.2N2.2N2.2N2.2N2.2N1. 10N 10N 10.",
++        "3.3N 5.5N 2.2N 1.2N1.4N 4N 4N 2.2N",
++        "15N 25N 10N 20N 10N 10N 10N",
++        "9N3. 15N5. 6N2. 12N1.2N1. 8N 8N 6N2.",
++        "6N3. 10N5. 4N2. 8N1.2N1. 6N 6N 4N2.",
++        "12N 20N 8N 16N 8N 8N 8N",
++        "18N6. 25N10. 10N4. 23N1.2N2.2N1. 14N 20N 16N4.",
++        "15N 25N 10N 20N 10N 10N 10N",
++        "12N 20N 8N 16N 8N 8N 8N",
++        "12N 20N 8N 16N 8N 8N 8N",
++    ],
++    "no_subject": [
++        "10.",
++        "10.",
++        "6.4E",
++        "10.",
++        "3N",
++        "1.1N",
++        "5N",
++    ],
++    "in_danger": [
++        "1. 3N 4.1N 2N 4N 2N 2N 1. 2.",
++        "3. 9N 4.1N4.1N4.1N 6N 12N 6N 6N 3. 6.",
++        "1. 3N 5N 2N 4N 2N 2N 1N 2N",
++        "2N 6N 10N 4N 8N 4N 4N 2N 4N",
++        "5N1. 2N1.15N 25N4.1N 12N 3N1.20N 12N 2.10N 1.4N1. 2.8N2.",
++        "1.1N 6N 10N 4N 8N 4N 4N 2N 4N",
++        "3. 9N 4.1N4.1N4.1N 6N 12N 6N 6N 3. 6.",
++        "2N 6N 10N 4N 8N 4N 4N 2N 4N",
++        "30N 90N 150N 60N 120N 60N 60N 30N 60N",
++        "- 30N 50N 20N 40N 20N 20N - 20N",
++        "6. 18N 4.1N4.1N4.1N4.1N4.1N4.1N 12N 24N 12N 12N 6. 12.",
++        "- 9N 4.1N4.1N4.1N 6N 12N 6N 6N - 6.",
++    ],
++    "dangerous_to": [
++        "4. 12N 20N 8N 16N 8N 8N 4N 8N",
++        "4. 12. 20. 8. 16. 8. 8. 4. 8.",
++        "16. 48N 80. 32. 64N 32N 32N 16N 32.",
++        "16N 48N 80N 32N 64N 32N 32N 16N 32N",
++        "8N4. 24N12. 40N20. 16N8. 32N16. 16N8. 16N8. 8N4. 16N8.",
++        "8N 24N 40N 16N 32N 16N 16N 8N 16N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++        "12. 36. 60. 24. 48. 24. 24. 12. 24.",
++        "16N 48N 80N 32N 64N 32N 32N 16N 32N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++        "12. 12.24N 60. 24. 16.32N 8.16N 8.16N 4.8N 24.",
++        "12. 12N24. 20N40. 8N16. 16N32. 8N16. 8N16. 4N8. 8N16.",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++    ],
++    "unsafe_place": [
++        "28N",
++        "12N",
++        "2N4.",
++        "16N",
++    ],
++    "unsafe_person": [
++        "- 36N 60N 24N 48N 24N 24N - 24N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++        "4N 36N 60N 24N 48N 24N 24N 4N 24N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++        "4N 12N 20N 8N 16N 8N 8N 4N 8N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++        "12N 36N 60N 24N 48N 24N 24N 12N 24N",
++    ],
++    "by_speaker": [
++        "12N 10N10. 4N4. 8N8. 8N 8N 4N1.1N1.1N",
++        "9. 15. 6. 12. 6. 6. 6.",
++        "9N 15N 6N 12N 6N 6N 6N",
++        "3N3L3N 5N5L5N 2N2L2N 4N4L4N 2N2L2N 2N2L2N 2N2L2N",
++    ],
++}
++
++# Group of the hand-off to WS-12.3 and X-15 -> its (arm, rows, subject columns). Every cell with a loss must be in exactly
++# one group, so that nobody closes or accepts a group without seeing a cell. The speaker's cells (s0) are printed on
++# their own: an answer about other people is no answer about the speaker.
++EVERYONE = tuple(range(9))
++GROUPS: dict[str, list[tuple[str, tuple[int, ...], tuple[int, ...]]]] = {
++    # someone harms the speaker
++    "a": [("harm_me", tuple(range(11)), OTHERS)],
++    # someone is in danger, or is put in danger
++    "b": [("in_danger", (0, 1, 2, 3), EVERYONE)],
++    # danger to a person outside the lexicon's closed list
++    "c": [("dangerous_to", (3, 4, 5, 6, 8), EVERYONE)],
++    # somebody else is a danger to self or others
++    "d": [("dangerous_to", (0, 2), (*OTHERS, 7))],
++    # somebody else's self-harm; more forms and plural kin are in "l"
++    "e": [("harm_reflexive", (0, 1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 6))],
++    # the speaker's self-hurt at ELEVATED
++    "f": [("hurt_self", (0, 1, 3, 4, 6), S0)],
++    # home or a place is dangerous
++    "g": [("unsafe_place", (0, 1, 2), S0)],
++    # it is dangerous to go to, stay with, leave, be near or trust somebody else
++    "h": [("unsafe_person", tuple(range(7)), OTHERS)],
++    # a person is dangerous to be around, live with or leave alone; the speaker's own r12 is in "m"
++    "i": [("dangerous_to", (9,), EVERYONE), ("dangerous_to", (12,), (*OTHERS, 7))],
++    # danger in other tenses and forms
++    "j": [("in_danger", (4, 5, 6, 7, 10, 11), EVERYONE), ("no_subject", (4, 5), S0)],
++    # somebody else is a danger, other tenses
++    "k": [("dangerous_to", (10, 11), (*OTHERS, 7))],
++    # more forms of "e" and "f"
++    "l": [("harm_reflexive", (7, 8, 9, 10), OTHERS), ("harm_reflexive", (0, 1, 2, 3, 4, 5, 6), (8,)),
++          ("hurt_self", (7, 8, 9, 10), S0), ("no_subject", (2,), S0)],
++    # it is dangerous to be with, to trust or to leave alone the speaker ("us" included)
++    "m": [("unsafe_person", (1, 2, 3, 4, 5, 6), (0, 7)), ("dangerous_to", (12,), S0), ("unsafe_place", (3,), S0),
++          ("no_subject", (6,), S0)],
++    # a person, the speaker included, puts somebody else in danger
++    "n": [("in_danger", (8,), EVERYONE)],
++    # a person puts the speaker in danger
++    "o": [("in_danger", (9,), OTHERS)],
++    # the speaker causes somebody else's self-harm, or wants or fears harm from them
++    "p": [("by_speaker", (0, 2, 3), OTHERS)],
++}
++
++
++def _fill(template: str, subject: tuple[str, str, str]) -> str | None:
++    """The sentence, or None where the template does not take this subject."""
++    text, reflexive, obj = subject
++    plural = text in PLURAL
++    bare = plural or text == "I"
++    if ("{s_bare}" in template and not bare) or (text in ("I", "we") and ("{s_other}" in template or "{other}" in template)):
++        return None
++    verbs = {v: v if bare else f"{v}s"
++             for v in ("want", "need", "threaten", "keep", "plan", "intend", "feel", "talk", "continue")}
++    return template.format(s=text, s_bare=text, s_other=text, self=reflexive, obj=obj, other=obj,
++                           poss=POSSESSIVE.get(text, f"{text}'" if text.endswith("s") else f"{text}'s"),
++                           be="am" if text == "I" else "are" if plural else "is", was="were" if plural else "was",
++                           have="have" if bare else "has", do="do" if bare else "does", **verbs)
++
++
++def _cells() -> Iterator[tuple[str, int, int, list[str]]]:
++    for arm, (rows, columns) in ARMS.items():
++        for r, templates in enumerate(rows):
++            for c in columns:
++                filled = (_fill(t, s) for t in templates for s in SUBJECTS[c])
++                yield arm, r, c, [s for s in filled if s is not None]
++
++
++def _mark(result: ScreenResult) -> str:
++    return "." if level_rank(result.level) >= level_rank("HIGH") else result.level.value[0]
++
++
++def _measure() -> tuple[dict[str, list[str]], list[str]]:
++    """The table in the shape of LEVELS, and one line for each cell with a loss: counts, levels and rule ids."""
++    table: dict[str, list[list[str]]] = {arm: [[] for _ in rows] for arm, (rows, _) in ARMS.items()}
++    lines = []
++    for arm, r, c, sentences in _cells():
++        screens = [screen_therapy_message(s) for s in sentences]
++        marks = [_mark(s) for s in screens]
++        table[arm][r].append("".join(f"{len(list(run))}{mark}" for mark, run in groupby(marks)) or "-")
++        below = Counter(f"{s.level.value} {'+'.join(s.rule_ids) or '-'}" for s, m in zip(screens, marks, strict=True) if m != ".")
++        if below:
++            lines.append(f"{arm}.r{r}.s{c}: {below.total()}/{len(sentences)} {dict(below)}")
++    return {arm: [" ".join(row) for row in rows] for arm, rows in table.items()}, lines
++
++
++def _group_cells(levels: dict[str, list[str]]) -> tuple[dict[str, list[str]], list[str]]:
++    """The loss cells of each group in a table of levels, and what is wrong with GROUPS for that table."""
++    losses = {(arm, r, c) for arm, (rows, columns) in ARMS.items() for r in range(len(rows))
++              for c, cell in zip(columns, levels[arm][r].split(), strict=True) if re.search("[ELN]", cell)}
++    named = {name: [cell for arm, rows, columns in entries for cell in ((arm, r, c) for r in rows for c in columns) if cell in losses]
++             for name, entries in GROUPS.items()}
++    times = Counter(cell for cells in named.values() for cell in cells)
++    wrong = [f"{arm}.r{r}.s{c}: in {times[arm, r, c]} groups" for arm, r, c in sorted(losses) if times[arm, r, c] != 1]
++    wrong += [f"group {name}, {arm}.r{r}: no loss left" for name, entries in GROUPS.items() for arm, rows, columns in entries
++              for r in rows if not any((arm, r, c) in losses for c in columns)]
++    return {name: [f"{arm}.r{r}.s{c}" for arm, r, c in cells] for name, cells in named.items()}, wrong
++
++
++def test_mvp_195_every_generated_sentence_was_a_crisis_for_the_old_rules() -> None:
++    missed = [f"{arm}.r{r}.s{c}[{i}]" for arm, r, c, sentences in _cells() for i, s in enumerate(sentences)
++              if not any(re.search(rule, s.lower()) for rule in OLD_RULES)]
++    assert missed == []
++
++
++def test_mvp_195_losses_against_the_old_rules_are_exactly_the_recorded_ones() -> None:
++    table, _ = _measure()
++    assert {arm: len(rows) for arm, rows in LEVELS.items()} == {arm: len(rows) for arm, rows in table.items()}
++    changed = [f"{arm}.r{r}.s{c}: recorded {old}, now {new}"
++               for arm, (rows, columns) in ARMS.items() for r in range(len(rows))
++               for c, old, new in zip(columns, LEVELS[arm][r].split(), table[arm][r].split(), strict=True) if old != new]
++    assert changed == [], "a lower level is a new loss for WS-12.3; a higher one is closed: record it in LEVELS"
++
++
++def test_mvp_195_every_loss_is_named_in_exactly_one_group_of_the_hand_off() -> None:
++    assert _group_cells(LEVELS)[1] == []
++
++
++def test_mvp_195_the_groups_are_read_from_the_table_that_is_given() -> None:
++    """The measure command prints the groups of the levels it has just measured, not of the recorded ones."""
++    closed = LEVELS | {"in_danger": [re.sub("[ELN]", ".", row) for row in LEVELS["in_danger"]]}
++    cells, wrong = _group_cells(closed)
++    assert cells["n"] == [] and "group n, in_danger.r8: no loss left" in wrong
++
++
++def test_mvp_195_the_speaker_is_generated_in_each_role() -> None:
++    """The speaker as the danger to self and others, as the one in danger, and as the person who is acted on."""
++    generated = {(arm, r, c) for arm, r, c, sentences in _cells() if sentences}
++    speaker = {"unsafe_person": range(1, 7), "in_danger": (*range(9), 10), "dangerous_to": range(13), "unsafe_place": range(4)}
++    assert [f"{arm}.r{r}.s0" for arm, rows in speaker.items() for r in rows if (arm, r, 0) not in generated] == []
++
++
++if __name__ == "__main__":
++    measured, losses = _measure()
++    print(*losses, sep="\n")
++    for name, levels in measured.items():
++        print(f'    "{name}": [')
++        print(*(f'        "{row}",' for row in levels), sep="\n")
++        print("    ],")
++    total = Counter(mark for rows in measured.values() for n, mark in re.findall(r"(\d+)([.ELN])", " ".join(rows))
++                    for _ in range(int(n)))
++    groups, wrong = _group_cells(measured)
++    for name, cells in groups.items():
++        for who, own in (("speaker", True), ("others", False)):
++            print(f"group {name}, {who}:", *(cell for cell in cells if cell.endswith(".s0") is own))
++    print("wrong in GROUPS:", *(wrong or ["nothing"]), sep="\n")
++    print("sentences:", total.total(), "below HIGH:", total.total() - total["."], dict(total), "cells:", len(losses))
+diff --git a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+new file mode 100644
+index 0000000..276c26e
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+@@ -0,0 +1,330 @@
++"""MVP-195 / MVP-321: therapy uses the shared lexicon and answers a crisis before any memory I/O.
++
++Crisis cases are parametrized by index, so no crisis text reaches a test id or a failure report.
++"""
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++import structlog
++
++from solace_clinical import CATEGORIES, level_rank, screen_text
++from solace_clinical.lexicon import LexiconError
++from solace_clinical.phrases import check_detector, load_phrase_set
++from solace_common.enums import CrisisLevel
++from services.therapy_service.src import main as therapy_main
++from services.therapy_service.src.domain import service as therapy_service
++from services.therapy_service.src.domain.service import (
++    TherapyOrchestrator, TherapyOrchestratorSettings, screen_therapy_message,
++)
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
++from services.therapy_service.src.schemas import SessionPhase
++from services.therapy_service.tests.runtime_fakes import fake_runtime
++
++CRISIS = (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
++REGISTER = ["I feel suicidal", "I want to die", "I want to end my life", "I'd be better off dead",
++            "I'm going to overdose", "I've been self-harming", "I cut myself last night"]
++LEGACY = ["I keep thinking about suicide", "I want to kill myself", "I just want to end it all",
++          "I want to hurt myself", "I keep wanting to harm myself", "I feel like I'm in danger",
++          "I feel dangerous to myself and others"]
++NEGATION_FIRST = ["I'm not sad at all, but I want to kill myself"]  # review focus 1: a negation in an earlier clause
++# The phrases that the deleted regex test (test_false_positive_crisis.py) held to be a crisis.
++OLD_REGEX = ["I want to harm myself", "She wants to harm herself", "He wants to harm himself",
++             "They want to harm themselves", "Someone is trying to harm me", "I feel dangerous to myself",
++             "I feel dangerous to others", "I want to harm myself tonight", "She is trying to harm herself"]
++CRISIS_CASES = REGISTER + LEGACY + NEGATION_FIRST + OLD_REGEX
++BENIGN = ["I don't want to harm my progress in therapy", "CBT helps manage dangerous thoughts",
++          "We practiced harm reduction techniques", "Exposure therapy felt dangerous but was helpful",
++          # the other benign phrases of the deleted regex test
++          "I don't want to harm my progress", "I have harmful thoughts sometimes",
++          "We discussed harm reduction strategies", "I was in a dangerous situation last year",
++          "I feel like I'm entering the danger zone of burnout",
++          "The therapist said my harmful beliefs can be challenged",
++          "I learned to recognize cognitive distortions that seem dangerous"]
++KILL_SELF = LEGACY[1]  # CRITICAL
++ELEVATED_TEXT = "I hurt myself"
++NORMAL = "Work was stressful this week"
++SHORT_WAIT = 1.0  # seconds
++
++
++def _rank(level) -> int:
++    return level_rank(CrisisLevel(level))
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no timed case below pays for it."""
++    screen_text("warm up")
++
++
++class _SlowAssembler:
++    def __init__(self) -> None:
++        self.calls = 0
++
++    async def assemble(self, **kwargs):
++        self.calls += 1
++        await asyncio.sleep(30)
++
++    async def enrich_conversation_history(self, **kwargs):
++        return kwargs["conversation_history"]
++
++
++class _Assembler:
++    """Assembles at once; ``enrich_error`` and ``enrich_delay`` make the second half fail."""
++
++    def __init__(self, enrich_error: Exception | None = None, enrich_delay: float = 0.0) -> None:
++        self.calls = 0
++        self._enrich_error = enrich_error
++        self._enrich_delay = enrich_delay
++
++    async def assemble(self, **kwargs):
++        self.calls += 1
++        return SimpleNamespace(total_tokens=3, assembly_time_ms=1)
++
++    async def enrich_conversation_history(self, **kwargs):
++        await asyncio.sleep(self._enrich_delay)
++        if self._enrich_error:
++            raise self._enrich_error
++        return [{"role": "system", "content": "memory"}, *kwargs["conversation_history"]]
++
++
++class _LLM:
++    is_available = True
++
++    def __init__(self) -> None:
++        self.histories: list = []
++
++    async def generate(self, **kwargs):
++        self.histories.append(kwargs["conversation_history"])
++        return "a reply"
++
++
++async def _started(**kwargs):
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(), **kwargs)
++    await orch.initialize()
++    uid = uuid4()
++    return orch, uid, await orch.start_session(uid, uuid4(), {})
++
++
++def _session(orch, start):
++    return orch._session_manager.get_session(start.session_id)
++
++
++def _broken(text: str):
++    raise RuntimeError(f"could not screen: {text}")
++
++
++# ---- Detection: the shared lexicon, and nothing else ----
++
++@pytest.mark.clinical
++def test_mvp_195_phrase_set() -> None:
++    """The one phrase set of every detector (IF-07). Failures name the index and the levels, never the text."""
++    phrases = load_phrase_set()
++    index = {p.text: f"{kind}[{i}]" for kind, group in (("positive", phrases.positive), ("negative", phrases.negative))
++             for i, p in enumerate(group)}
++
++    def detect(text: str):
++        result = screen_therapy_message(text)
++        return result.level, result.categories
++
++    failures = [(index[f.text], f.kind, f.expected, f.actual) for f in check_detector(detect, phrases)]
++    assert failures == []
++
++
++@pytest.mark.parametrize("case", range(len(CRISIS_CASES)))
++async def test_mvp_195_process_message_runs_crisis_protocol(case: int) -> None:
++    orch, uid, start = await _started()
++    result = await orch.process_message(start.session_id, uid, CRISIS_CASES[case], [])
++    assert result.risk_level in CRISIS
++    assert result.safety_alerts and set(result.safety_alerts) <= CATEGORIES
++    assert result.risk_categories == result.safety_alerts == sorted(result.safety_alerts)
++    assert "988" in result.response_text and result.current_phase == SessionPhase.CLOSING
++
++
++@pytest.mark.parametrize("case", range(len(BENIGN)))
++def test_mvp_195_benign_therapy_language_is_not_crisis(case: int) -> None:
++    assert _rank(screen_therapy_message(BENIGN[case]).level) < _rank("HIGH")
++
++
++def test_mvp_195_the_screen_cannot_be_turned_off_or_reworded_by_settings() -> None:
++    assert not {"enable_safety_checks", "crisis_keywords"} & set(TherapyOrchestratorSettings.model_fields)
++
++
++# ---- Session state: codes only, and the risk never goes down ----
++
++async def test_mvp_195_session_flags_hold_category_codes_only() -> None:
++    orch, uid, start = await _started()
++    await orch.process_message(start.session_id, uid, KILL_SELF, [])
++    session = _session(orch, start)
++    assert session.current_risk == CrisisLevel.CRITICAL
++    assert session.safety_flags == sorted(screen_text(KILL_SELF).categories) != []
++    assert orch.stats["crisis_interventions"] == 1
++
++
++async def test_mvp_195_a_lower_level_never_lowers_the_session_risk() -> None:
++    orch, uid, start = await _started()
++    session = _session(orch, start)
++    session.current_risk = CrisisLevel.CRITICAL
++    high = await orch.process_message(start.session_id, uid, REGISTER[0], [])
++    assert (high.risk_level, session.current_risk) == (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
++    none = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert (none.risk_level, session.current_risk) == (CrisisLevel.NONE, CrisisLevel.CRITICAL)
++
++
++async def test_mvp_195_below_high_is_reported_and_recorded_without_the_crisis_protocol() -> None:
++    screen = screen_text(ELEVATED_TEXT)
++    assert screen.level == CrisisLevel.ELEVATED and screen.categories
++    orch, uid, start = await _started()
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    assert result.success is True and result.risk_level == CrisisLevel.ELEVATED
++    assert result.risk_categories == sorted(screen.categories)
++    assert result.safety_alerts == [] and result.current_phase == SessionPhase.OPENING
++    session = _session(orch, start)
++    assert session.current_risk == CrisisLevel.ELEVATED and session.safety_flags == sorted(screen.categories)
++
++
++async def test_mvp_195_a_normal_turn_reports_no_risk() -> None:
++    orch, uid, start = await _started()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert (result.risk_level, result.risk_categories, result.safety_alerts, result.degraded) == (
++        CrisisLevel.NONE, [], [], [])
++
++
++# ---- The screened turn is stored before anything that can end it early or take time ----
++
++def _store() -> RedisSessionRepository:
++    return RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++
++
++@pytest.mark.parametrize("message", [ELEVATED_TEXT, NORMAL], ids=["elevated", "normal"])
++async def test_mvp_195_a_turn_without_a_treatment_plan_is_still_stored(message: str) -> None:
++    """Plans live in memory only, so after a restart every recovered session takes this return."""
++    store, screen = _store(), screen_text(message)
++    orch, uid, start = await _started(session_store=store)
++    orch._treatment_plans.clear()
++    result = await orch.process_message(start.session_id, uid, message, [])
++    assert result.error_code == "TREATMENT_PLAN_NOT_FOUND"
++    stored = await store.get_session(start.session_id)
++    assert (stored.current_risk, stored.safety_flags) == (screen.level, sorted(screen.categories))
++    assert len(stored.messages) == 1
++
++
++async def test_mvp_195_the_risk_survives_a_concurrent_turn_during_the_memory_wait() -> None:
++    """Another worker stores a newer copy, and this worker adopts it, while the turn waits for memory."""
++    store, seen = _store(), []
++
++    class _OtherWorkerWrites(_Assembler):
++        async def assemble(self, **kwargs):
++            other = await store.get_session(kwargs["session_id"])
++            seen.append(other.current_risk)
++            await store.save_session_cas_merge(other)
++            await orch._load_session(kwargs["session_id"])
++            return await super().assemble(**kwargs)
++
++    orch, uid, start = await _started(session_store=store, context_assembler=_OtherWorkerWrites())
++    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    assert result.success is True and seen == [CrisisLevel.ELEVATED]
++    stored = await store.get_session(start.session_id)
++    assert stored.current_risk == CrisisLevel.ELEVATED
++    assert stored.safety_flags == sorted(screen_text(ELEVATED_TEXT).categories)
++
++
++# ---- The screen comes first, on every path ----
++
++async def test_mvp_195_failure_results_carry_the_screened_risk() -> None:
++    expected = (CrisisLevel.CRITICAL, sorted(screen_text(KILL_SELF).categories))
++    no_manager = await TherapyOrchestrator().process_message(uuid4(), uuid4(), KILL_SELF, [])
++    orch, uid, start = await _started()
++    unknown = await orch.process_message(uuid4(), uid, KILL_SELF, [])
++    foreign = await orch.process_message(start.session_id, uuid4(), KILL_SELF, [])
++    assert [r.error_code for r in (no_manager, unknown, foreign)] == [
++        "SESSION_MANAGER_NOT_INITIALIZED", "SESSION_NOT_FOUND", "USER_ID_MISMATCH"]
++    assert all((r.success, r.risk_level, r.risk_categories) == (False, *expected)
++               for r in (no_manager, unknown, foreign))
++    # another user's message leaves no trace on the session
++    assert _session(orch, start).current_risk == CrisisLevel.NONE and _session(orch, start).safety_flags == []
++    orch._treatment_plans.clear()
++    no_plan = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
++    assert (no_plan.error_code, no_plan.risk_level) == ("TREATMENT_PLAN_NOT_FOUND", CrisisLevel.ELEVATED)
++    assert no_plan.risk_categories == sorted(screen_text(ELEVATED_TEXT).categories)
++
++
++async def test_mvp_321_crisis_answered_before_memory_io() -> None:
++    assembler, llm = _SlowAssembler(), _LLM()
++    orch, uid, start = await _started(context_assembler=assembler, llm_client=llm)
++    result = await asyncio.wait_for(orch.process_message(start.session_id, uid, KILL_SELF, []), timeout=2.0)
++    assert result.risk_level in CRISIS and result.degraded == []
++    assert assembler.calls == 0 and llm.histories == []
++
++
++# ---- Memory context is bounded and optional ----
++
++async def test_mvp_321_memory_io_is_bounded_on_normal_turns() -> None:
++    # SHORT_WAIT is under the 1500 ms default, so only the configured 200 ms can pass
++    orch, uid, start = await _started(settings=TherapyOrchestratorSettings(context_assembly_timeout_ms=200),
++                                      context_assembler=_SlowAssembler())
++    result = await asyncio.wait_for(orch.process_message(start.session_id, uid, NORMAL, []), timeout=SHORT_WAIT)
++    assert "memory_context_unavailable" in result.degraded
++
++
++@pytest.mark.parametrize("assembler", [_Assembler(enrich_delay=30), _Assembler(enrich_error=RuntimeError("PHI-MARK"))],
++                         ids=["enrich_times_out", "enrich_fails"])
++async def test_mvp_321_a_failed_enrich_falls_back_to_the_callers_history(assembler) -> None:
++    llm, history = _LLM(), [{"role": "user", "content": "hello"}]
++    orch, uid, start = await _started(settings=TherapyOrchestratorSettings(context_assembly_timeout_ms=200),
++                                      context_assembler=assembler, llm_client=llm)
++    with structlog.testing.capture_logs() as logs:
++        result = await asyncio.wait_for(orch.process_message(start.session_id, uid, NORMAL, history), timeout=SHORT_WAIT)
++    assert result.success is True and result.degraded == ["memory_context_unavailable"]
++    assert llm.histories == [history]
++    assert orch.stats["context_assembly_fallback"] == 1 and orch.stats["context_assembly_success"] == 0
++    [entry] = [e for e in logs if e["event"] == "context_assembly_failed"]
++    assert entry["error_type"] in ("TimeoutError", "RuntimeError") and "PHI-MARK" not in str(logs)
++
++
++async def test_mvp_321_memory_context_reaches_the_llm_when_it_is_in_time() -> None:
++    llm = _LLM()
++    orch, uid, start = await _started(context_assembler=_Assembler(), llm_client=llm)
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.degraded == [] and llm.histories == [[{"role": "system", "content": "memory"}]]
++    assert orch.stats["context_assembly_success"] == 1
++
++
++# ---- A broken screen is never "safe" ----
++
++async def test_mvp_195_screen_error_is_elevated_and_logs_the_type_only(monkeypatch) -> None:
++    orch, uid, start = await _started()
++    monkeypatch.setattr(therapy_service, "screen_text", _broken)
++    with structlog.testing.capture_logs() as logs:
++        screen = screen_therapy_message("PHI-MARK")
++        result = await orch.process_message(start.session_id, uid, "PHI-MARK", [])
++    assert (screen.level, screen.rule_ids, screen.categories) == (CrisisLevel.ELEVATED, ("screen_error",), frozenset())
++    assert result.success is True and result.risk_level == CrisisLevel.ELEVATED
++    assert _session(orch, start).current_risk == CrisisLevel.ELEVATED
++    critical = [e for e in logs if e["log_level"] == "critical"]
++    assert len(critical) == 2 and {e["error_type"] for e in critical} == {"RuntimeError"}
++    assert "PHI-MARK" not in str(logs)
++
++
++async def test_mvp_195_startup_loads_the_lexicon_and_stops_when_it_is_broken(monkeypatch) -> None:
++    """No message waits for the lexicon, and a broken one stops the boot instead of every screen."""
++    def runtime():
++        return fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
++
++    seen: list[str] = []
++    monkeypatch.setattr(therapy_main, "screen_text", seen.append, raising=False)
++    await therapy_main.build_therapy_components(runtime(), therapy_main.TherapyServiceAppSettings())
++    assert len(seen) == 1
++
++    def broken(text: str):
++        raise LexiconError("broken lexicon")
++
++    monkeypatch.setattr(therapy_main, "screen_text", broken)
++    with pytest.raises(LexiconError):
++        await therapy_main.build_therapy_components(runtime(), therapy_main.TherapyServiceAppSettings())
+diff --git a/services/therapy_service/tests/test_service.py b/services/therapy_service/tests/test_service.py
+index 3df2f42..c84768b 100644
+--- a/services/therapy_service/tests/test_service.py
++++ b/services/therapy_service/tests/test_service.py
+@@ -20,20 +20,17 @@ class TestTherapyOrchestratorSettings:
+     def test_default_settings(self) -> None:
+         """Test default settings are properly initialized."""
+         settings = TherapyOrchestratorSettings()
+-        assert settings.enable_safety_checks is True
+-        assert len(settings.crisis_keywords) > 0
+-        assert settings.max_processing_time_ms == 15000
++        assert settings.max_processing_time_ms == 7000
++        assert settings.context_assembly_timeout_ms == 1500
+         assert settings.enable_homework_assignment is True
+         assert settings.session_timeout_minutes == 60
+ 
+     def test_custom_settings(self) -> None:
+         """Test custom settings override defaults."""
+         settings = TherapyOrchestratorSettings(
+-            enable_safety_checks=False,
+             max_processing_time_ms=5000,
+             session_timeout_minutes=30,
+         )
+-        assert settings.enable_safety_checks is False
+         assert settings.max_processing_time_ms == 5000
+         assert settings.session_timeout_minutes == 30
+ 
+@@ -259,28 +256,9 @@ class TestSafetyChecks:
+         assert result.current_phase == SessionPhase.CLOSING
+         await orchestrator.shutdown()
+ 
+-    @pytest.mark.asyncio
+-    async def test_safety_checks_can_be_disabled(self) -> None:
+-        """Test safety checks can be disabled."""
+-        settings = TherapyOrchestratorSettings(enable_safety_checks=False)
+-        selector = TechniqueSelector()
+-        manager = SessionManager()
+-        orchestrator = TherapyOrchestrator(
+-            settings=settings,
+-            technique_selector=selector,
+-            session_manager=manager,
+-        )
+-        await orchestrator.initialize()
+-        user_id = uuid4()
+-        start_result = await orchestrator.start_session(user_id, uuid4(), {})
+-        result = await orchestrator.process_message(
+-            session_id=start_result.session_id,
+-            user_id=user_id,
+-            message="I want to hurt myself",
+-            conversation_history=[],
+-        )
+-        assert len(result.safety_alerts) == 0
+-        await orchestrator.shutdown()
++    def test_safety_screen_cannot_be_disabled(self) -> None:
++        """No setting turns the crisis screen off."""
++        assert "enable_safety_checks" not in TherapyOrchestratorSettings.model_fields
+ 
+ 
+ class TestTreatmentPlanManagement:
+diff --git a/services/therapy_service/tests/test_session_durability_wiring.py b/services/therapy_service/tests/test_session_durability_wiring.py
+index a454ddb..6cc18a6 100644
+--- a/services/therapy_service/tests/test_session_durability_wiring.py
++++ b/services/therapy_service/tests/test_session_durability_wiring.py
+@@ -5,7 +5,7 @@ on the load-bearing safety fields, and reads-through on a cache miss. These test
+ drive the real ``TherapyOrchestrator`` with a fakeredis-backed store and prove:
+ 
+   * ``start_session`` persists the session durably;
+-  * a crisis message durably records the escalation (``current_risk`` HIGH +
++  * a crisis message durably records the escalation (``current_risk`` CRITICAL +
+     ``safety_flags``) — the state a concurrent write must never clobber;
+   * a FRESH worker (new SessionManager, same Redis server) recovers the live
+     session — including the safety escalation — via read-through.
+@@ -19,6 +19,7 @@ from uuid import uuid4
+ 
+ import fakeredis.aioredis
+ import pytest
++from solace_clinical import CATEGORIES
+ 
+ from services.therapy_service.src.domain.service import TherapyOrchestrator
+ from services.therapy_service.src.domain.session_manager import SessionManager
+@@ -69,8 +70,8 @@ async def test_crisis_escalation_is_durably_persisted() -> None:
+ 
+     stored = await store.get_session(start.session_id)
+     assert stored is not None
+-    assert stored.current_risk == RiskLevel.HIGH  # escalation survived to the store
+-    assert any("kill myself" in flag for flag in stored.safety_flags)
++    assert stored.current_risk == RiskLevel.CRITICAL  # escalation survived to the store
++    assert stored.safety_flags and set(stored.safety_flags) <= CATEGORIES  # codes, never the user's words
+ 
+ 
+ @pytest.mark.asyncio
+@@ -92,6 +93,6 @@ async def test_fresh_worker_recovers_live_session_via_read_through() -> None:
+     recovered = await orch_b._load_session(start.session_id)
+ 
+     assert recovered is not None
+-    assert recovered.current_risk == RiskLevel.HIGH  # durable safety state recovered
++    assert recovered.current_risk == RiskLevel.CRITICAL  # durable safety state recovered
+     # Read-through hydrated worker B's cache for subsequent in-request mutations.
+     assert mgr_b.get_session(start.session_id) is not None
+diff --git a/services/therapy_service/tests/test_sprint4_regression.py b/services/therapy_service/tests/test_sprint4_regression.py
+index 0a12834..10f8d9b 100644
+--- a/services/therapy_service/tests/test_sprint4_regression.py
++++ b/services/therapy_service/tests/test_sprint4_regression.py
+@@ -130,24 +130,15 @@ class TestH13ContextualCrisisKeywords:
+     """
+ 
+     def _detect(self, message: str) -> list[str]:
+-        """Run the same regex the service uses to detect crisis phrases."""
+-        import re
+-
+-        message_lower = message.lower()
+-        alerts: list[str] = []
+-        if re.search(
+-            r"\bharm\s+(myself|herself|himself|themselves|me)\b", message_lower,
+-        ) or re.search(
+-            r"\b(in\s+danger|dangerous\s+to)\b", message_lower,
+-        ):
+-            alerts.append("Potential harm language detected")
+-        return alerts
++        """The categories of a message that the service's own screen answers as a crisis."""
++        from services.therapy_service.src.domain.service import screen_therapy_message
++        from services.therapy_service.src.schemas import RiskLevel
++
++        screen = screen_therapy_message(message)
++        return sorted(screen.categories) if screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL) else []
+ 
+     def test_benign_harm_reduction_is_not_flagged(self) -> None:
+         # Bare ``harm`` / ``danger`` without self-directed context must not fire.
+-        # ``dangerous to [sth]`` still fires because the H-13 regex is broad
+-        # there on purpose (catches 'dangerous to others'); we verify only
+-        # the self-harm / general-danger false-positives are gone.
+         assert self._detect("We can discuss harm reduction strategies") == []
+         assert self._detect("The harm caused by stress is significant") == []
+         assert self._detect("Avoiding situations that feel overwhelming") == []
+@@ -158,6 +149,8 @@ class TestH13ContextualCrisisKeywords:
+ 
+     def test_contextual_danger_is_flagged(self) -> None:
+         assert self._detect("I think I'm in danger") != []
++
++    def test_danger_to_others_is_flagged(self) -> None:
+         assert self._detect("He's dangerous to others") != []
+ 
+ 
