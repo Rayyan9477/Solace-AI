@@ -137,3 +137,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.3) Erasure owner (WS-12.12 or WS-13, to be assigned): pseudonymize crisis_alerts.user_id and notifications.subject_user_id, and delete the user's risk_alert_windows row.
 - [ ] (from WS-13.3) Unassigned: purge expired crisis_alert_ack_tokens rows.
 - [ ] (from WS-13.3) WS-12.F1: re-run tests/migrations and tests/realinfra/notification-alert-delivery after the slot 014 edit.
+- [ ] (from WS-12.18) WS-01: flashtext in requirements.in, services/safety_service/requirements.txt and both locks is unused by default now; drop it with WS-12.13 or earlier (the opt-in test that loads real flashtext and the parity cases need it until then).
+- [ ] (from WS-12.18) WS-12.13 (W5): delete test_mvp_086_ml_extras_parity.py together with the three modules.
+- [ ] (from WS-12.18) WS-03.6: the contract row for SAFETY_ML_EXTRAS_ENABLED (default false, development only). The code does not refuse 'true' in a strict environment.
+- [ ] (from WS-12.18) WS-01 or the environment owner: the shared venv has aiosmtplib 3.0.2 while the lock has 5.1.3.
+- [ ] (from WS-12.18) WS-12.6: the max-only fusion must remove the dilution, which also affects plain text without underscores on both engines. Test it with a lone 0.85 or 0.90 pattern plus one LOW, ELEVATED or HIGH keyword; the level must not drop.
+- [ ] (from WS-12.18) WS-12.6 removes the keyword_detector parameter of CrisisDetector, so it must delete test_mvp_086_crisis_level_is_never_lower_than_with_flashtext in the same change.

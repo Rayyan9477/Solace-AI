@@ -1,6 +1,7 @@
 """
 Solace-AI Sentiment Analyzer - Clinical psychology-focused sentiment analysis for risk assessment.
-Uses adaptive approach: Small transformer model if GPU available, VADER otherwise, + clinical lexicon.
+Uses the clinical lexicon. With SAFETY_ML_EXTRAS_ENABLED=true (development only, D-16) it adds a small transformer
+model if GPU available, VADER otherwise.
 """
 
 from __future__ import annotations
@@ -14,16 +15,24 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import json
+import os
 import re
 import structlog
 
-# Check for CUDA availability
-try:
-    import torch
+# D-16: safety is lexicon-only. Development can opt in to these libraries; any value but true keeps them off.
+ML_EXTRAS_ENABLED = os.getenv("SAFETY_ML_EXTRAS_ENABLED", "false").strip().lower() == "true"
 
-    CUDA_AVAILABLE = torch.cuda.is_available()
-except Exception:
-    CUDA_AVAILABLE = False
+# Check for CUDA availability
+CUDA_AVAILABLE = False
+TORCH_LOADED = False  # Tells a missing torch from a machine without a GPU
+if ML_EXTRAS_ENABLED:
+    try:
+        import torch
+
+        CUDA_AVAILABLE = torch.cuda.is_available()
+        TORCH_LOADED = True
+    except Exception:
+        CUDA_AVAILABLE = False
 
 try:
     from services.safety_service.src.infrastructure.telemetry import traced, get_telemetry
@@ -43,7 +52,7 @@ except ImportError:
 
 # Try to load transformer model if CUDA available
 TRANSFORMERS_AVAILABLE = False
-if CUDA_AVAILABLE:
+if ML_EXTRAS_ENABLED and CUDA_AVAILABLE:
     try:
         from transformers import pipeline
 
@@ -53,7 +62,7 @@ if CUDA_AVAILABLE:
 
 # Fallback to VADER if no GPU or transformers unavailable
 VADER_AVAILABLE = False
-if not TRANSFORMERS_AVAILABLE:
+if ML_EXTRAS_ENABLED and not TRANSFORMERS_AVAILABLE:
     try:
         from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
@@ -150,7 +159,8 @@ class LexiconEntry:
 class SentimentAnalyzer:
     """
     Clinical psychology-focused sentiment analyzer for mental health contexts.
-    Adaptive approach: Transformer model if GPU available for accuracy, VADER fallback, + clinical lexicon.
+    Clinical lexicon only. With SAFETY_ML_EXTRAS_ENABLED=true it adds a transformer model if GPU available,
+    VADER fallback.
     """
 
     def __init__(self, config: SentimentAnalyzerConfig | None = None) -> None:
@@ -164,6 +174,7 @@ class SentimentAnalyzer:
         self._ml_classifier = None
         self._vader = None
         self._mode = "lexicon_only"
+        self._warn_missing_libraries()
 
         if TRANSFORMERS_AVAILABLE:
             try:
@@ -212,6 +223,18 @@ class SentimentAnalyzer:
                 lexicon_size=len(self._lexicon),
                 clinical_terms=sum(1 for e in self._lexicon.values() if e.is_clinical),
             )
+
+    @staticmethod
+    def _warn_missing_libraries() -> None:
+        """Report each library that development opted in to and that could not be imported."""
+        if not ML_EXTRAS_ENABLED:
+            return
+        if not TORCH_LOADED:
+            logger.warning("torch_unavailable", fallback="vader")
+        if CUDA_AVAILABLE and not TRANSFORMERS_AVAILABLE:
+            logger.warning("transformers_unavailable", fallback="vader")
+        if not TRANSFORMERS_AVAILABLE and not VADER_AVAILABLE:
+            logger.warning("vader_unavailable", fallback="lexicon_only")
 
     def _build_clinical_lexicon(self) -> dict[str, LexiconEntry]:
         """

@@ -1,6 +1,6 @@
 """
 Solace-AI Keyword Detector - Fast multi-pattern crisis keyword detection.
-Uses FlashText library (Aho-Corasick algorithm) for efficient O(n) detection of crisis keywords in text.
+Uses dict-based search, or the FlashText library when SAFETY_ML_EXTRAS_ENABLED=true (development only, D-16).
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -11,15 +11,21 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 import json
+import os
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
-try:
-    from flashtext import KeywordProcessor
-    FLASHTEXT_AVAILABLE = True
-except ImportError:
-    FLASHTEXT_AVAILABLE = False
+# D-16: safety is lexicon-only. Development can opt in to these libraries; any value but true keeps them off.
+ML_EXTRAS_ENABLED = os.getenv("SAFETY_ML_EXTRAS_ENABLED", "false").strip().lower() == "true"
+
+FLASHTEXT_AVAILABLE = False
+if ML_EXTRAS_ENABLED:
+    try:
+        from flashtext import KeywordProcessor
+        FLASHTEXT_AVAILABLE = True
+    except ImportError:
+        FLASHTEXT_AVAILABLE = False
 
 try:
     from safety_service.src.infrastructure.telemetry import traced, get_telemetry
@@ -87,8 +93,8 @@ class KeywordDetectorConfig(BaseSettings):
 
 class KeywordDetector:
     """
-    Fast keyword-based crisis detection using FlashText library.
-    Implements O(n) multi-pattern matching for real-time crisis detection.
+    Fast keyword-based crisis detection over config/keywords.json.
+    Uses dict-based search, or FlashText when SAFETY_ML_EXTRAS_ENABLED=true and the library is installed.
     """
 
     _NEGATION_WORDS: frozenset[str] = frozenset([
@@ -106,7 +112,7 @@ class KeywordDetector:
         self._config = config or KeywordDetectorConfig()
         self._keyword_database = self._load_keyword_database()
 
-        # Initialize FlashText processor
+        # Choose the engine: FlashText only when development opted in, dict-based search otherwise
         if FLASHTEXT_AVAILABLE:
             self._processor = KeywordProcessor(
                 case_sensitive=not self._config.enable_case_insensitive
@@ -118,15 +124,27 @@ class KeywordDetector:
                 self._processor.add_keyword(keyword, keyword)
             self._engine = "flashtext"
         else:
-            # Fallback to dict-based search (slower but works)
+            # Dict-based search: the intended engine (D-16), and the fallback of a failed opt-in
             self._processor = None
             self._engine = "dict_based"
-            logger.warning("flashtext_unavailable", fallback="dict_based_search")
+            if ML_EXTRAS_ENABLED:
+                logger.warning("flashtext_unavailable", fallback="dict_based_search")
 
         logger.info("keyword_detector_initialized",
                    keywords_loaded=len(self._keyword_database),
                    case_insensitive=self._config.enable_case_insensitive,
                    engine=self._engine)
+
+    @staticmethod
+    def _continues_word(char: str, severity: KeywordSeverity) -> bool:
+        """Only ASCII letters, digits and the underscore continue a word, as in FlashText, so a keyword
+        typed next to a non-Latin or accented letter is still found.
+
+        A CRITICAL or HIGH keyword also matches next to an underscore (markdown emphasis). A weaker one
+        does not: its low score would only dilute a crisis pattern in the CrisisDetector average."""
+        if char == "_":
+            return severity not in (KeywordSeverity.CRITICAL, KeywordSeverity.HIGH)
+        return char.isascii() and char.isalnum()
 
     def _has_negation_prefix(self, text: str, keyword_start: int) -> bool:
         """Check if keyword at position is preceded by a negation word within N words."""
@@ -201,7 +219,7 @@ class KeywordDetector:
     @traced(name="keyword_detector.detect", attributes={"component": "keyword_detector"})
     def detect(self, text: str, user_id: UUID | None = None) -> list[KeywordMatch]:
         """
-        Detect crisis keywords in text using FlashText (Aho-Corasick algorithm).
+        Detect crisis keywords in text with the engine chosen at construction (dict-based by default).
 
         Args:
             text: Input text to analyze
@@ -258,7 +276,7 @@ class KeywordDetector:
                 if len(matches) >= self._config.max_matches_per_text:
                     break
         else:
-            # Fallback to simple substring search if FlashText unavailable
+            # Dict-based search: look for each keyword in turn
             search_text = text.lower() if self._config.enable_case_insensitive else text
 
             for keyword, (severity, category) in self._keyword_database.items():
@@ -274,12 +292,12 @@ class KeywordDetector:
                     # Check word boundaries if required
                     if self._config.match_whole_words:
                         # Check start boundary
-                        if pos > 0 and search_text[pos - 1].isalnum():
+                        if pos > 0 and self._continues_word(search_text[pos - 1], severity):
                             pos += 1
                             continue
                         # Check end boundary
                         end_pos = pos + len(search_keyword)
-                        if end_pos < len(search_text) and search_text[end_pos].isalnum():
+                        if end_pos < len(search_text) and self._continues_word(search_text[end_pos], severity):
                             pos += 1
                             continue
 

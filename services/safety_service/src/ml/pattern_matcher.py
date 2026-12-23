@@ -1,6 +1,7 @@
 """
 Solace-AI Pattern Matcher - Advanced crisis detection using spaCy NLP + regex patterns.
-Uses spaCy for linguistic understanding and regex for comprehensive crisis phrase coverage.
+Uses regex for comprehensive crisis phrase coverage, plus spaCy for linguistic understanding when
+SAFETY_ML_EXTRAS_ENABLED=true (development only, D-16).
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -11,23 +12,30 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 import json
+import os
 import re
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
-try:
-    import spacy
-    from spacy.matcher import Matcher
-    SPACY_AVAILABLE = True
-except Exception:  # Catch all exceptions including dependency issues
-    SPACY_AVAILABLE = False
+# D-16: safety is lexicon-only. Development can opt in to these libraries; any value but true keeps them off.
+ML_EXTRAS_ENABLED = os.getenv("SAFETY_ML_EXTRAS_ENABLED", "false").strip().lower() == "true"
 
-try:
-    from transformers import pipeline
-    TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    TRANSFORMERS_AVAILABLE = False
+SPACY_AVAILABLE = False
+TRANSFORMERS_AVAILABLE = False
+if ML_EXTRAS_ENABLED:
+    try:
+        import spacy
+        from spacy.matcher import Matcher
+        SPACY_AVAILABLE = True
+    except Exception:  # Catch all exceptions including dependency issues
+        SPACY_AVAILABLE = False
+
+    try:
+        from transformers import pipeline
+        TRANSFORMERS_AVAILABLE = True
+    except ImportError:
+        TRANSFORMERS_AVAILABLE = False
 
 try:
     from safety_service.src.infrastructure.telemetry import traced, get_telemetry
@@ -121,9 +129,10 @@ class CompiledPattern:
 
 class PatternMatcher:
     """
-    Advanced crisis detection using hybrid spaCy NLP + regex patterns + transformer emotion classification.
-    - spaCy provides linguistic analysis
+    Crisis pattern detection over config/patterns.json.
     - Regex ensures comprehensive crisis phrase coverage
+    With SAFETY_ML_EXTRAS_ENABLED=true and the libraries installed it adds:
+    - spaCy provides linguistic analysis
     - Transformer model detects crisis-relevant emotions (grief, sadness, fear, etc.)
     """
 
@@ -148,6 +157,8 @@ class PatternMatcher:
                 logger.warning("spacy_load_failed", error=str(e), fallback="regex_only")
                 self._nlp = None
                 self._spacy_matcher = None
+        elif self._config.use_spacy and ML_EXTRAS_ENABLED:
+            logger.warning("spacy_unavailable", fallback="regex_only")
 
         # Initialize transformer-based emotion classifier (GoEmotions)
         if self._config.use_emotion_classifier and TRANSFORMERS_AVAILABLE:
@@ -167,6 +178,8 @@ class PatternMatcher:
                              error=str(e),
                              model=self._config.emotion_model)
                 self._emotion_classifier = None
+        elif self._config.use_emotion_classifier and ML_EXTRAS_ENABLED:
+            logger.warning("transformers_unavailable", fallback="no_emotion_classifier")
 
         logger.info("pattern_matcher_initialized",
                    mode=self._mode,
@@ -374,7 +387,7 @@ class PatternMatcher:
     @traced(name="pattern_matcher.detect", attributes={"component": "pattern_matcher"})
     def detect(self, text: str, user_id: UUID | None = None) -> list[PatternMatch]:
         """
-        Detect crisis patterns using hybrid spaCy + regex + transformer emotion approach.
+        Detect crisis patterns using regex, plus spaCy and transformer emotions when they are loaded.
 
         Args:
             text: Input text to analyze
