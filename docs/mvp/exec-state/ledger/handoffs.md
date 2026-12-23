@@ -521,3 +521,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.11) WS-09.12: set the module-level gauges AUDIT_CHAIN_VERIFY_OK and AUDIT_CHAIN_TIP_SEQ. verify_chain() does not set them and raises on a database error. tip_seq and tip_hash are the last row in range, also when the chain is broken.
 - [ ] (from WS-09.11) WS-13.15, WS-15.15, WS-16.14: use await bounded(audit(...)).
 - [ ] (from WS-09.11) Every caller of audit(): never call it while holding a pooled connection.
+- [ ] (from WS-15.8) WS-15.9: save the treatment plan before the session starts. Until then end_session raises ForeignKeyViolationError on Postgres.
+- [ ] (from WS-15.8) WS-15.9 or WS-15.11: get_user_progress must let PHIDecryptError surface, not report an empty history.
+- [ ] (from WS-15.8) WS-15.13: run erase_user_data under acting_as_user(user_id). Otherwise an admin erasure of another user deletes 0 rows and reports complete.
+- [ ] (from WS-15.8) WS-15.17 or the technique library owner: therapy_techniques stores no category, difficulty or prerequisites; add columns before filtering on rows from it.
+- [ ] (from WS-15.8) WS-09.15: THERAPY_PHI_FIELDS also covers treatment_plans.contraindications and outcome_measures.subscale_scores. The module imports PHICodec from solace_security.phi_codec.
+- [ ] (from WS-15.8) WS-15.13 (replaces the earlier wrong item): an admin can erase another user today, because erase_user_data already sets the RLS user to the target. The gap is the count: the plan delete runs first and cascades, so the erasure report gives therapy_sessions as 0 when the sessions belong to a plan. WS-15.13 already plans to reverse the order in gdpr.py. The new admin-erasure test does not assert that count, so the reversal will not break it.
