@@ -1,0 +1,915 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.3-report.md b/docs/mvp/exec-state/reports/WS-08.3-report.md
+new file mode 100644
+index 0000000..ef8e3b8
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.3-report.md
+@@ -0,0 +1,117 @@
++# WS-08.3 report: Argon2 off the event loop on every password route (MVP-210)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree `2cfd4bc35b69bec5d556c48c680f074f27bbeacc`,
++head tree `5fa49d91d0c6a3601641da3c6afd327589595ffb`.
++
++## What changed (paths under `services/user-service`)
++
++- `src/infrastructure/password_service.py`: `PasswordConfig.max_concurrent_hashes` (4, at least 1);
++  `hash_password_async` and `verify_password_async` run on the instance's own `ThreadPoolExecutor`, in the caller's
++  context.
++- Call sites switched: `src/api_auth.py` (register, login, dummy hash and verify, password change), `src/oauth.py`
++  (Google signup), `src/api.py` (account setup), `src/domain/service.py` (password change verify).
++- Not switched: the provisioning CLI (`domain/service.py`, synchronous by ruling) and
++  `AuthenticationService.authenticate` (`auth.py`), which nothing in `src` calls.
++- `tests/identity_testkit.py`: `enable_google_oauth`, `google_round_trip`, `ticks_during`.
++- New `tests/test_mvp_210_argon2_off_loop.py`.
++- Fakes given the async methods, no assertion changed: `test_auth_timing_health.py`, `test_service.py`,
++  `test_ws14_f2_column_updates.py` and its `_pg` twin under `tests/realinfra/accounts-roster-consent-erasure`.
++
++The route tests count event-loop ticks (at least 8) and also check that no hash or verify ran on the loop's thread, so
++a route with two operations cannot pass with only one of them off the loop.
++
++## RED
++
++10 of 10 failed. Routes: `assert 0|1|2 >= 8`. Others: `AttributeError` for `hash_password_async` and
++`max_concurrent_hashes`.
++
++## GREEN and regression
++
++- New file: 10 passed.
++- `services/user-service/tests`: 781 passed.
++- `tests/realinfra/accounts-roster-consent-erasure` with `SOLACE_REQUIRE_REALINFRA=1`: 133 passed.
++- `tests/bootstrap/test_service_conformance.py`: 21 passed.
++- After these runs, ruff reordered imports and dropped one unused `noqa` in the new test file only; that file and
++  `test_mvp_213` then passed together (47).
++- Mutants on a copy: each of the 8 call sites made synchronous again, the default executor, and no context copy. Each
++  fails at least one test; the unchanged copy passes.
++- Ruff: the five source files have the same finding counts as at the base; the two test-kit and new test files are clean.
++
++## Proposed rulings
++
++1. A pool of `max_concurrent_hashes` threads per `PasswordService`, not `asyncio.to_thread` with a semaphore - waiting
++   logins would fill the default executor, which also resolves DNS for Postgres and HTTP - cost if wrong: one method.
++2. The provisioning CLI keeps the synchronous hash - it serves no requests - cost if wrong: one `await`.
++
++## Hand-offs
++
++- WS-08.8, 08.12, 08.18, 08.20: use `hash_password_async` and `verify_password_async`.
++- WS-14 (R-5): `change_password` and account setup are already switched here.
++- Whoever first routes `AuthenticationService.authenticate` (or deletes it): it still verifies on the loop.
++
++## Not verified
++
++- No full stack, E2E or load run. Production Argon2 cost under load was not measured.
++- Guesses now verify in parallel (up to 4 per process), so more of a burst can be in flight before the lock is
++  written. The lock and the success record are still decided in SQL, as before. No new test for this.
++- The pool has no explicit shutdown: its threads end with the service or the interpreter. Hashes queue without a
++  limit. The per-route rate limits bound that for login, registration, Google sign-in and password change, but not for
++  account setup, which has no limit of its own (see "Fix round 1").
++- Two first requests for unknown accounts can each compute the dummy hash once; harmless.
++- mypy is not installed.
++
++## Fix round 1
++
++Tree before this round: `5fa49d91d0c6a3601641da3c6afd327589595ffb`. Files changed: `src/api_auth.py`,
++`tests/test_mvp_210_argon2_off_loop.py`, `tests/test_ws14_f2_column_updates.py` and its `_pg` twin.
++
++### R0-CRITICAL-1 (important): fixed in `login`
++
++- After the verify and any migration, the login reads the account again. If the hash is another one, the password is
++  verified against it: a parallel login that migrated the hash passes, a changed password is a 401. This comes before the
++  success record, so a refused login resets no counter and starts no session.
++- After the session is created, the login reads the account once more. A changed password, a lock, a suspension, a
++  deletion or a failing store revokes that session and gives a 401. A check before the session alone leaves a gap. With
++  this one, a change stored before the read is seen by the login, and one stored after it ends the session itself.
++- The strict verification gate also compares the hash, so its 403 no longer confirms a password changed meanwhile.
++- The repository files stay untouched: a condition on the hash in `record_login_success` would still leave the gap
++  between that record and the session.
++- The other routes that wait for a hash need no change: the password change stores with `password_hash = old_hash`,
++  account setup checks its token and account in SQL when it stores, and registration and Google signup create a new row.
++
++RED: 10 new cases failed (`200 == 401`, and `403 == 401` at the gate): a held verify with a current hash and with one to
++migrate, the gate in staging and production, five changes just before the session is created, and a failing revocation.
++An eleventh case, three parallel logins that migrate one hash, passed before and guards the fix.
++
++GREEN: the new test file 21 passed; `services/user-service/tests` 792 passed; `tests/bootstrap/test_service_conformance.py`
++21 passed; `tests/realinfra/accounts-roster-consent-erasure` with `SOLACE_REQUIRE_REALINFRA=1` 133 passed. The two
++`..._does_not_put_back_a_password_changed_in_between` tests now also expect the 401, on Postgres too. Eight mutants of
++the new code on a copy each fail at least one test; the unchanged copy passes. Ruff: `api_auth.py` has 10 findings (11 at
++the base), the changed in-memory tests none.
++
++### R0-CRITICAL-2 (minor): report corrected, limit handed off
++
++Confirmed: `classify_route("/api/v1/users/account-setup")` is `(None, False)`; the other hashing routes have a limit.
++Both ways to close it are in files this task does not own (`solace_security/rate_limit.py`, or a new token lookup in the
++repositories), so the code is unchanged and the gap stays open until the hand-off below is done.
++
++### Hand-offs
++
++- Owner of `src/solace_security/rate_limit.py` (WS-07): give `/api/v1/users/account-setup` its own limit, 10 a minute
++  as for auth-reset, as an auth route keyed on the address, so that it also fails closed.
++- WS-08.4: the "Overlapping login" ruling (from WS-14.F2) is done here; keep the check after `create_session`.
++  Its session-index item is still needed: in `RedisSessionManager` two parallel writes of the list can lose a session
++  id, and "revoke all" then misses that session.
++
++### Proposed ruling
++
++- A successful login reads the account twice more, instead of a new condition in the repositories - only a read after the
++  session exists closes the gap - cost if wrong: two short reads per login.
++
++### Not verified
++
++- The overlap was tested with the in-memory session manager, not with Redis, and not under load.
++- If the change lands in the few milliseconds between the success record and the session, the refused login has already
++  reset the failed-login counter and set `last_login`.
++- If the store of the sessions fails while a late session is revoked, the login still answers 401 without tokens, but
++  that session stays until it expires. An ERROR line `login_session_revoke_failed` records it.
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index f98db91..9c248f1 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -228,7 +228,7 @@ async def complete_account_setup(
+         )
+ 
+     result = await user_service.complete_account_setup(
+-        request_data.token, password_service.hash_password(request_data.new_password),
++        request_data.token, await password_service.hash_password_async(request_data.new_password),
+     )
+     if not result.success:
+         raise HTTPException(
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index f054196..a765a92 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -72,15 +72,15 @@ def _mask_email(email: str) -> str:
+ _DUMMY_PASSWORD_HASH: str | None = None
+ 
+ 
+-def _constant_time_dummy_verify(password_service: PasswordService, password: str) -> None:
++async def _constant_time_dummy_verify(password_service: PasswordService, password: str) -> None:
+     """Burn the same work a real password verify would, discarding the result."""
+     global _DUMMY_PASSWORD_HASH
+     try:
+         if _DUMMY_PASSWORD_HASH is None:
+-            _DUMMY_PASSWORD_HASH = password_service.hash_password(
++            _DUMMY_PASSWORD_HASH = await password_service.hash_password_async(
+                 "timing-equalizer-not-a-real-password"
+             )
+-        password_service.verify_password(password, _DUMMY_PASSWORD_HASH)
++        await password_service.verify_password_async(password, _DUMMY_PASSWORD_HASH)
+     except Exception:  # never let the timing-equalizer surface an error
+         pass
+ 
+@@ -97,19 +97,40 @@ def _invalid_credentials() -> HTTPException:
+     )
+ 
+ 
+-async def _blocked_since_read(user_repository: UserRepository, user_id: UUID) -> bool:
+-    """Whether the account was locked, stopped or deleted since the login read it; if the store fails, assume so."""
++async def _changed_since_verified(user_repository: UserRepository, user_id: UUID, password_hash: str) -> bool:
++    """Whether the account was locked, stopped or deleted, or got another password than ``password_hash``, since the
++    login checked it; if the store fails, assume so."""
+     try:
+         user = await user_repository.get_by_id(user_id)
+     except Exception as e:
+         logger.error("login_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+         return True
+-    if user is None:
++    if user is None or user.password_hash != password_hash:
+         return True
+     can_login, error = user.can_login()
+     return not can_login and error != _VERIFICATION_REQUIRED
+ 
+ 
++async def _hash_of_password_now(
++    user_repository: UserRepository, password_service: PasswordService, user_id: UUID, password: str, verified_hash: str,
++) -> str | None:
++    """The stored hash, once ``password`` is known to match it; None if the password was changed.
++
++    The verify waits for a thread, so the hash can change under it. A parallel login that migrated the hash is no
++    password change: the password is then verified against the new hash. If the account cannot be read, the hash
++    already verified: the success record decides then, and refuses.
++    """
++    try:
++        user = await user_repository.get_by_id(user_id)
++    except Exception as e:
++        logger.error("login_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
++        return verified_hash
++    if user is None or user.password_hash == verified_hash:
++        return verified_hash
++    result = await password_service.verify_password_async(password, user.password_hash)
++    return user.password_hash if result.is_valid else None
++
++
+ # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
+ # The per-IP limit (solace_security.rate_limit, route auth-resend, 5 a minute) does NOT stop a
+ # distributed bomb aimed at ONE victim address — an attacker rotating source IPs can still
+@@ -259,7 +280,7 @@ async def register(
+     Email verification is required before login.
+     """
+     # Hash password
+-    password_hash = password_service.hash_password(request_data.password)
++    password_hash = await password_service.hash_password_async(request_data.password)
+ 
+     # Create user via service
+     result = await user_service.create_user(
+@@ -306,14 +327,17 @@ async def login(
+     Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
+     password: all 401 INVALID_CREDENTIALS. An unverified address is then a 403 EMAIL_NOT_VERIFIED in staging and
+     production. It comes after the password, so that only the account's owner learns it, and only if the account is
+-    still not blocked.
++    still not blocked and still has that password.
++
++    The password is verified in a worker thread, so the account can change under it. A login whose password was changed
++    meanwhile is refused, and its session, if it already has one, is revoked.
+     """
+     # Find user by email
+     user = await user_repository.get_by_email(request_data.email.lower())
+     if not user:
+         # P2-11: equalize timing with the wrong-password path (see helper) so a missing
+         # account is indistinguishable from a wrong password by response latency.
+-        _constant_time_dummy_verify(password_service, request_data.password)
++        await _constant_time_dummy_verify(password_service, request_data.password)
+         raise _invalid_credentials()
+ 
+     # Check if user can login
+@@ -323,12 +347,12 @@ async def login(
+         # before the password hasher — otherwise its response is measurably faster than a
+         # wrong-password attempt on an ACTIVE account, leaking account state by timing.
+         # Burn an equalizing dummy verify before the 401.
+-        _constant_time_dummy_verify(password_service, request_data.password)
++        await _constant_time_dummy_verify(password_service, request_data.password)
+         logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
+         raise _invalid_credentials()
+ 
+     # Verify password
+-    result = password_service.verify_password(request_data.password, user.password_hash)
++    result = await password_service.verify_password_async(request_data.password, user.password_hash)
+     if not result.is_valid:
+         await user_service.record_login_attempt(user.user_id, success=False)
+         raise _invalid_credentials()
+@@ -337,7 +361,7 @@ async def login(
+     if not can_login or not user.email_verified:
+         if in_strict_environment():
+             # The 403 confirms the password, so parallel guesses must not get it past the lock they caused.
+-            if await _blocked_since_read(user_repository, user.user_id):
++            if await _changed_since_verified(user_repository, user.user_id, user.password_hash):
+                 logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+                 raise _invalid_credentials()
+             logger.warning("login_blocked", user_id=str(user.user_id), reason=_VERIFICATION_REQUIRED)
+@@ -349,13 +373,23 @@ async def login(
+                        hint="Allowed outside staging and production only")
+ 
+     # Update password hash if migration needed
++    password_hash = user.password_hash
+     if result.needs_rehash and result.new_hash:
+         # Not written if the password or the account changed since the read; the next login migrates it.
+         if await user_repository.replace_password_hash(
+-            user.user_id, old_hash=user.password_hash, new_hash=result.new_hash,
++            user.user_id, old_hash=password_hash, new_hash=result.new_hash,
+         ):
++            password_hash = result.new_hash
+             logger.info("password_migrated", user_id=str(user.user_id), algorithm=result.algorithm_used.value)
+ 
++    # The password may have changed while the verify waited for its thread; then nothing more is written.
++    password_hash = await _hash_of_password_now(
++        user_repository, password_service, user.user_id, request_data.password, password_hash,
++    )
++    if password_hash is None:
++        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
++        raise _invalid_credentials()
++
+     # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
+     # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
+     if not await user_service.record_login_attempt(user.user_id, success=True):
+@@ -368,6 +402,16 @@ async def login(
+         user_agent=request.headers.get("user-agent"),
+     )
+ 
++    # A password change or a deletion stores itself first and then ends every session. One that did both before this
++    # session existed is seen here; one that is stored after this read ends this session too.
++    if await _changed_since_verified(user_repository, user.user_id, password_hash):
++        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
++        try:
++            await session_manager.revoke_session(session.session_id)
++        except Exception as e:
++            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
++        raise _invalid_credentials()
++
+     # Generate tokens
+     token_pair = jwt_service.generate_token_pair(
+         user_id=user.user_id,
+@@ -555,7 +599,7 @@ async def change_password(
+ ) -> None:
+     """Change current user's password."""
+     # Hash new password
+-    new_password_hash = password_service.hash_password(request_data.new_password)
++    new_password_hash = await password_service.hash_password_async(request_data.new_password)
+ 
+     # Change password via service
+     result = await user_service.change_password(
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index 9954732..1568f75 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -779,7 +779,7 @@ class UserService:
+ 
+             # Verify current password
+             if self._password_service:
+-                result = self._password_service.verify_password(
++                result = await self._password_service.verify_password_async(
+                     current_password,
+                     user.password_hash,
+                 )
+diff --git a/services/user-service/src/infrastructure/password_service.py b/services/user-service/src/infrastructure/password_service.py
+index 1ca4ced..d315b69 100644
+--- a/services/user-service/src/infrastructure/password_service.py
++++ b/services/user-service/src/infrastructure/password_service.py
+@@ -9,8 +9,13 @@ Implements gradual migration strategy from bcrypt to argon2.
+ """
+ from __future__ import annotations
+ 
++import asyncio
++import contextvars
++from collections.abc import Callable
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ from enum import Enum
++from typing import TypeVar
+ 
+ import structlog
+ from argon2 import PasswordHasher
+@@ -20,6 +25,8 @@ from pydantic import BaseModel, Field
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_T = TypeVar("_T")
++
+ 
+ class HashAlgorithm(str, Enum):
+     """Password hashing algorithms."""
+@@ -39,6 +46,9 @@ class PasswordConfig(BaseModel):
+     # bcrypt settings (for legacy support)
+     bcrypt_rounds: int = Field(default=12, description="bcrypt cost factor")
+ 
++    # Bounds the memory of the async variants: this many Argon2 runs at once, argon2_memory_cost each
++    max_concurrent_hashes: int = Field(default=4, ge=1, description="Threads that hash or verify at the same time")
++
+ 
+ @dataclass
+ class PasswordVerificationResult:
+@@ -79,6 +89,25 @@ class PasswordService:
+             salt_len=self.config.argon2_salt_len,
+         )
+ 
++        # A pool of its own: callers waiting for a turn must not fill the loop's default executor, which also
++        # resolves the host names of Postgres and HTTP.
++        self._executor = ThreadPoolExecutor(
++            max_workers=self.config.max_concurrent_hashes, thread_name_prefix="password-hash",
++        )
++
++    async def hash_password_async(self, password: str) -> str:
++        """``hash_password`` off the event loop. Request handlers use this one."""
++        return await self._off_loop(self.hash_password, password)
++
++    async def verify_password_async(self, password: str, password_hash: str) -> PasswordVerificationResult:
++        """``verify_password`` off the event loop. Request handlers use this one."""
++        return await self._off_loop(self.verify_password, password, password_hash)
++
++    async def _off_loop(self, work: Callable[..., _T], *args: str) -> _T:
++        # In the caller's context, so that log lines from the worker thread keep the request id.
++        context = contextvars.copy_context()
++        return await asyncio.get_running_loop().run_in_executor(self._executor, context.run, work, *args)
++
+     def hash_password(self, password: str) -> str:
+         """
+         Hash password using Argon2id (recommended for new passwords).
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 4844ea9..07fa192 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -320,7 +320,7 @@ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
+         return user
+ 
+     random_secret = secrets.token_urlsafe(32)
+-    password_hash = svc.password_service.hash_password(random_secret)
++    password_hash = await svc.password_service.hash_password_async(random_secret)
+     display_name = identity.name or email.split("@", 1)[0]
+ 
+     result = await svc.user_service.create_user(
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index bc50fb4..13b8ff3 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -1,10 +1,12 @@
+ """WS-08 identity test kit: the user-service identity stack in process (helper module, holds no tests)."""
+ from __future__ import annotations
+ 
+-from collections.abc import AsyncIterator
++import asyncio
++from collections.abc import AsyncIterator, Awaitable
+ from contextlib import asynccontextmanager
+ from types import SimpleNamespace
+ from typing import Any
++from urllib.parse import parse_qs, urlparse
+ 
+ import httpx
+ import jwt
+@@ -23,7 +25,9 @@ from src.domain.entities import User
+ from src.domain.service import UserService
+ from src.domain.value_objects import AccountStatus, UserRole
+ from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
++from src.infrastructure.oauth_google import GoogleIdentity, GoogleOAuthSettings
+ from src.infrastructure.password_service import PasswordConfig, PasswordService
++from src.oauth import InMemoryOAuthStateStore
+ 
+ SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
+ PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
+@@ -98,3 +102,49 @@ def claims(token: str) -> dict[str, Any]:
+ 
+ def bearer(token: str) -> dict[str, str]:
+     return {"Authorization": f"Bearer {token}"}
++
++
++class _FakeGoogleHttpClient:
++    """Stands in for ``httpx.AsyncClient`` at Google's token endpoint."""
++
++    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
++        return httpx.Response(200, json={"id_token": "synthetic.id.token"})
++
++
++def enable_google_oauth(state: IdentityTestState, *, identity: GoogleIdentity,
++                        settings: GoogleOAuthSettings | None = None) -> None:
++    """Turn Google sign-in on; every id_token verifies as ``identity``."""
++    state.oauth_settings = settings or GoogleOAuthSettings(
++        client_id="test-google-client-id", client_secret="test-google-client-secret",  # noqa: S106 - synthetic
++        redirect_uri=f"{BASE_URL}/api/v1/auth/oauth/google/callback",
++    )
++    state.oauth_state_store = InMemoryOAuthStateStore()
++    state.oauth_http_client_factory = _FakeGoogleHttpClient
++    state.oauth_id_token_verifier = lambda id_token, oauth_settings: identity
++
++
++async def google_round_trip(client: httpx.AsyncClient) -> httpx.Response:
++    start = await client.get("/api/v1/auth/oauth/google/start")
++    assert start.status_code == 302, start.text
++    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
++    return await client.get("/api/v1/auth/oauth/google/callback", params={"code": "synthetic-code", "state": state})
++
++
++async def ticks_during(awaitable: Awaitable[Any]) -> tuple[Any, int]:
++    """Run `awaitable` while a 20 ms ticker counts how often the event loop was free."""
++    ticks = 0
++    done = asyncio.Event()
++
++    async def ticker() -> None:
++        nonlocal ticks
++        while not done.is_set():
++            await asyncio.sleep(0.02)
++            ticks += 1
++
++    task = asyncio.create_task(ticker())
++    try:
++        result = await awaitable
++    finally:
++        done.set()
++        await task
++    return result, ticks
+diff --git a/services/user-service/tests/test_auth_timing_health.py b/services/user-service/tests/test_auth_timing_health.py
+index 469b911..bd676d3 100644
+--- a/services/user-service/tests/test_auth_timing_health.py
++++ b/services/user-service/tests/test_auth_timing_health.py
+@@ -35,6 +35,12 @@ class _RecordingPasswordService:
+         self.verify_calls = 0
+         self.hash_calls = 0
+ 
++    async def hash_password_async(self, password: str) -> str:
++        return self.hash_password(password)
++
++    async def verify_password_async(self, password: str, hashed: str):
++        return self.verify_password(password, hashed)
++
+     def hash_password(self, password: str) -> str:
+         self.hash_calls += 1
+         return "$dummy$hash"
+diff --git a/services/user-service/tests/test_mvp_210_argon2_off_loop.py b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+new file mode 100644
+index 0000000..8a321b5
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+@@ -0,0 +1,350 @@
++"""MVP-210: Argon2 runs off the event loop on every password route, on a bounded pool of its own."""
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import threading
++import time
++from concurrent.futures import ThreadPoolExecutor
++from datetime import timedelta
++
++import pytest
++from identity_testkit import (
++    FAST_PASSWORDS,
++    PASSWORD,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    login,
++    seed_user,
++    ticks_during,
++)
++from structlog.testing import capture_logs
++
++from src import api_auth
++from src.api import router as users_router
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.oauth_google import GoogleIdentity
++from src.infrastructure.password_service import PasswordConfig, PasswordService
++
++NEW_PASSWORD = "Other-Horse-Battery-7"
++
++
++class _SlowPasswords(PasswordService):
++    """Every hash and verify holds its thread for 300 ms, like production Argon2 under load."""
++
++    def __init__(self, config):
++        super().__init__(config)
++        self.calls: list[tuple[str, int]] = []
++
++    def hash_password(self, password: str) -> str:
++        self.calls.append(("hash", threading.get_ident()))
++        time.sleep(0.3)
++        return super().hash_password(password)
++
++    def verify_password(self, password: str, password_hash: str):
++        self.calls.append(("verify", threading.get_ident()))
++        time.sleep(0.3)
++        return super().verify_password(password, password_hash)
++
++
++def _off_loop(passwords: _SlowPasswords) -> list[str]:
++    """The operations that ran, after checking that none of them ran on the event loop's thread.
++
++    A route with two operations would pass the tick count with only one of them off the loop.
++    """
++    assert [name for name, thread in passwords.calls if thread == threading.get_ident()] == []
++    return sorted(name for name, _ in passwords.calls)
++
++
++@pytest.fixture(autouse=True)
++def _no_dummy_hash_yet(monkeypatch):
++    monkeypatch.setattr(api_auth, "_DUMMY_PASSWORD_HASH", None)
++
++
++@pytest.mark.parametrize("route,body,status,operations", [
++    ("/api/v1/auth/login", {"email": "alice@example.com", "password": PASSWORD}, 200, ["verify"]),
++    ("/api/v1/auth/login", {"email": "nobody@example.com", "password": PASSWORD}, 401, ["hash", "verify"]),
++    ("/api/v1/auth/register", {"email": "new@example.com", "password": PASSWORD, "display_name": "New"}, 201,
++     ["hash"]),
++    ("/api/v1/users/me/password", {"current_password": PASSWORD, "new_password": NEW_PASSWORD}, 204,
++     ["hash", "verify"]),
++], ids=["login", "unknown-account", "register", "change-password"])
++async def test_mvp_210_password_routes_do_not_block_the_event_loop(route, body, status, operations):
++    passwords = _SlowPasswords(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    user = await seed_user(state)
++    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
++    passwords.calls.clear()
++    async with client_for(app) as c:
++        response, ticks = await ticks_during(c.post(route, json=body, headers=bearer(token.access_token)))
++    assert response.status_code == status, response.text
++    assert ticks >= 8
++    assert _off_loop(passwords) == operations
++
++
++async def test_mvp_210_account_setup_hash_does_not_block_the_event_loop():
++    passwords = _SlowPasswords(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    app.include_router(users_router, prefix="/api/v1")
++    user = await seed_user(state, email="clin-1@example.com", role=UserRole.CLINICIAN)
++    link = await state.account_token_repository.issue(user.user_id, "account_setup", timedelta(hours=1))
++    passwords.calls.clear()
++    async with client_for(app) as c:
++        response, ticks = await ticks_during(
++            c.post("/api/v1/users/account-setup", json={"token": link, "new_password": NEW_PASSWORD}))
++    assert response.status_code == 204, response.text
++    assert ticks >= 8
++    assert _off_loop(passwords) == ["hash"]
++
++
++async def test_mvp_210_google_signup_hash_does_not_block_the_event_loop():
++    passwords = _SlowPasswords(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-new", email="new@example.com",
++                                                       email_verified=True))
++    async with client_for(app) as c:
++        response, ticks = await ticks_during(google_round_trip(c))
++    assert response.status_code == 200, response.text
++    assert ticks >= 8
++    assert _off_loop(passwords) == ["hash"]
++
++
++class _CountingPasswords(PasswordService):
++    def __init__(self, config):
++        super().__init__(config)
++        self._lock = threading.Lock()
++        self.active = 0
++        self.peak = 0
++
++    def hash_password(self, password: str) -> str:
++        with self._lock:
++            self.active += 1
++            self.peak = max(self.peak, self.active)
++        time.sleep(0.05)
++        with self._lock:
++            self.active -= 1
++        return "$argon2id$synthetic"
++
++
++async def test_mvp_210_concurrent_hashes_are_bounded():
++    svc = _CountingPasswords(PasswordConfig(argon2_time_cost=1, argon2_memory_cost=8192, max_concurrent_hashes=2))
++    await asyncio.gather(*(svc.hash_password_async(PASSWORD) for _ in range(6)))
++    assert svc.peak == 2
++
++
++def test_mvp_210_the_bound_is_four_by_default_and_never_zero():
++    assert PasswordConfig().max_concurrent_hashes == 4
++    with pytest.raises(ValueError):
++        PasswordConfig(max_concurrent_hashes=0)
++
++
++class _HeldPasswords(PasswordService):
++    """A hash does not return until the test releases it."""
++
++    def __init__(self, config):
++        super().__init__(config)
++        self.release = threading.Event()
++
++    def hash_password(self, password: str) -> str:
++        self.release.wait(timeout=30)
++        return "$argon2id$synthetic"
++
++
++async def test_mvp_210_waiting_hashes_leave_the_default_executor_free():
++    """The default executor also resolves host names (Postgres, HTTP): a login burst must not fill it."""
++    default = ThreadPoolExecutor(max_workers=2)
++    asyncio.get_running_loop().set_default_executor(default)
++    svc = _HeldPasswords(PasswordConfig(argon2_time_cost=1, argon2_memory_cost=8192, max_concurrent_hashes=1))
++    hashes = [asyncio.ensure_future(svc.hash_password_async(PASSWORD)) for _ in range(6)]
++    try:
++        await asyncio.sleep(0.05)
++        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), timeout=10) == "free"
++    finally:
++        svc.release.set()
++        await asyncio.gather(*hashes)
++
++
++_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("mvp_210_request_id", default="none")
++
++
++class _ContextPasswords(PasswordService):
++    def hash_password(self, password: str) -> str:
++        return _REQUEST_ID.get()
++
++    def verify_password(self, password: str, password_hash: str):
++        return _REQUEST_ID.get()
++
++
++async def test_mvp_210_the_worker_thread_keeps_the_request_context():
++    """Log lines written while hashing keep the request id."""
++    svc = _ContextPasswords(FAST_PASSWORDS)
++    _REQUEST_ID.set("request-1")
++    assert await svc.hash_password_async(PASSWORD) == "request-1"
++    assert await svc.verify_password_async(PASSWORD, "$argon2id$synthetic") == "request-1"
++
++
++# --- The password can change while a login's verify runs or waits for a thread (fix round 1) ---
++
++LOGIN = "/api/v1/auth/login"
++RIGHT = {"email": "alice@example.com", "password": PASSWORD}
++
++
++class _HeldVerify(PasswordService):
++    """The first ``held`` verifies do not start until the test releases them; later ones run at once."""
++
++    def __init__(self, config, held: int = 1):
++        super().__init__(config)
++        self.started, self.release = threading.Semaphore(0), threading.Event()
++        self._held, self._lock = held, threading.Lock()
++
++    def verify_password(self, password: str, password_hash: str):
++        with self._lock:
++            hold, self._held = self._held > 0, self._held - 1
++        if hold:
++            self.started.release()
++            assert self.release.wait(timeout=30)
++        return super().verify_password(password, password_hash)
++
++
++async def _change_password(client, state, user) -> None:
++    token = state.jwt_service.generate_token_pair(user_id=user.user_id, email=user.email, role=user.role.value)
++    response = await client.post("/api/v1/users/me/password", headers=bearer(token.access_token),
++                                 json={"current_password": PASSWORD, "new_password": NEW_PASSWORD})
++    assert response.status_code == 204, response.text
++
++
++async def _refused(response, state, user) -> None:
++    assert response.status_code == 401 and "token" not in response.text
++    assert response.json()["error"]["code"] == "INVALID_CREDENTIALS"
++    assert await state.session_manager.get_user_sessions(user.user_id) == [] and "logins" not in state.stats
++
++
++OLD_COST = PasswordConfig(argon2_time_cost=2, argon2_memory_cost=8192)
++
++
++@pytest.mark.parametrize("stored", [FAST_PASSWORDS, OLD_COST], ids=["current-hash", "hash-to-migrate"])
++async def test_mvp_210_a_login_that_overlaps_a_password_change_is_refused(stored):
++    """The change ends every session, so a login that verified the old password must not start one after it."""
++    seeded = build_identity_state(password_service=PasswordService(stored))
++    user = await seed_user(seeded, login_attempts=2)
++    passwords = _HeldVerify(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords, user_repository=seeded.user_repository,
++                                    user_service=seeded.user_service)
++    async with client_for(app) as c:
++        overlapping = asyncio.create_task(c.post(LOGIN, json=RIGHT))
++        try:
++            assert await asyncio.to_thread(passwords.started.acquire, timeout=30)
++            await _change_password(c, state, user)
++            changed = await state.user_repository.get_by_id(user.user_id)
++        finally:
++            passwords.release.set()
++            response = await overlapping
++        await _refused(response, state, user)
++        assert await state.user_repository.get_by_id(user.user_id) == changed  # no reset counter, no old password
++        await login(c, password=NEW_PASSWORD)
++
++
++@pytest.mark.parametrize("environment", ["staging", "production"])
++async def test_mvp_210_the_verification_gate_does_not_confirm_a_password_changed_meanwhile(monkeypatch, environment):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example")
++    passwords = _HeldVerify(FAST_PASSWORDS)
++    app, state = build_identity_app(password_service=passwords)
++    user = await seed_user(state, verified=False)
++    async with client_for(app) as c:
++        overlapping = asyncio.create_task(c.post(LOGIN, json=RIGHT))
++        try:
++            assert await asyncio.to_thread(passwords.started.acquire, timeout=30)
++            assert await state.user_repository.replace_password_hash(
++                user.user_id, old_hash=user.password_hash, new_hash=passwords.hash_password(NEW_PASSWORD))
++        finally:
++            passwords.release.set()
++            response = await overlapping
++    await _refused(response, state, user)
++
++
++async def _lock(client, state, user) -> None:
++    for _ in range(5):
++        await client.post(LOGIN, json=RIGHT | {"password": "Wrong-Horse-1"})
++
++
++async def _suspend(client, state, user) -> None:
++    state.user_repository._users[user.user_id].status = AccountStatus.SUSPENDED
++
++
++async def _delete(client, state, user) -> None:
++    assert (await state.user_service.delete_user(user_id=user.user_id, reason="synthetic")).success
++
++
++async def _store_down(client, state, user) -> None:
++    async def broken(user_id):
++        raise RuntimeError("synthetic-secret")
++
++    state.user_repository.get_by_id = broken
++
++
++@pytest.mark.parametrize("change", [_change_password, _lock, _suspend, _delete, _store_down],
++                         ids=["password-changed", "locked", "suspended", "deleted", "store-down"])
++async def test_mvp_210_a_change_just_before_the_session_is_created_ends_that_session(change):
++    """The change has revoked every session by then, so the login itself must take the late one back."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    create = state.session_manager.create_session
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++
++            async def change_then_create(**kwargs):
++                await change(c, state, user)
++                await state.session_manager.revoke_all_user_sessions(user.user_id)
++                return await create(**kwargs)
++
++            state.session_manager.create_session = change_then_create
++            response = await c.post(LOGIN, json=RIGHT)
++    await _refused(response, state, user)
++    assert "synthetic-secret" not in repr(logs)
++
++
++async def test_mvp_210_a_session_that_cannot_be_taken_back_still_gives_no_tokens():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    create = state.session_manager.create_session
++
++    async def suspend_then_create(**kwargs):
++        await _suspend(None, state, user)
++        return await create(**kwargs)
++
++    async def broken(session_id):
++        raise RuntimeError("synthetic-secret")
++
++    state.session_manager.create_session, state.session_manager.revoke_session = suspend_then_create, broken
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            response = await c.post(LOGIN, json=RIGHT)
++    assert response.status_code == 401 and response.json()["error"]["code"] == "INVALID_CREDENTIALS"
++    assert [e["error_type"] for e in logs if e["event"] == "login_session_revoke_failed"] == ["RuntimeError"]
++    assert "synthetic-secret" not in repr(logs)
++
++
++async def test_mvp_210_parallel_logins_that_migrate_one_hash_all_succeed():
++    """Only one of them stores its new hash; the others must not be taken for logins with a changed password."""
++    seeded = build_identity_state(password_service=PasswordService(OLD_COST))
++    user = await seed_user(seeded)
++    passwords = _HeldVerify(FAST_PASSWORDS, held=3)
++    app, state = build_identity_app(password_service=passwords, user_repository=seeded.user_repository,
++                                    user_service=seeded.user_service)
++    async with client_for(app) as c:
++        logins = [asyncio.create_task(c.post(LOGIN, json=RIGHT)) for _ in range(3)]
++        try:
++            for _ in logins:
++                assert await asyncio.to_thread(passwords.started.acquire, timeout=30)
++        finally:
++            passwords.release.set()
++            answers = await asyncio.gather(*logins)
++    assert [r.status_code for r in answers] == [200] * 3
++    assert len(await state.session_manager.get_user_sessions(user.user_id)) == 3
++    stored = (await state.user_repository.get_by_id(user.user_id)).password_hash
++    assert not passwords.needs_rehash(stored) and passwords.verify_password(PASSWORD, stored).is_valid
+diff --git a/services/user-service/tests/test_service.py b/services/user-service/tests/test_service.py
+index 6fc441b..399bf11 100644
+--- a/services/user-service/tests/test_service.py
++++ b/services/user-service/tests/test_service.py
+@@ -32,6 +32,9 @@ from fixtures import (
+ class MockPasswordService:
+     """Mock password service for testing."""
+ 
++    async def verify_password_async(self, password: str, password_hash: str) -> MockVerifyResult:
++        return self.verify_password(password, password_hash)
++
+     def hash_password(self, password: str) -> str:
+         return f"hashed_{password}"
+ 
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index b3b3677..99cd35d 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -38,6 +38,12 @@ SRC = Path(__file__).resolve().parents[1] / "src"
+ class _Passwords:
+     """The right password verifies against ``OLD`` only, and ``OLD`` always needs a new hash."""
+ 
++    async def hash_password_async(self, password: str) -> str:
++        return self.hash_password(password)
++
++    async def verify_password_async(self, password: str, hashed: str) -> SimpleNamespace:
++        return self.verify_password(password, hashed)
++
+     def hash_password(self, password: str) -> str:
+         return "synthetic-hash"
+ 
+@@ -255,7 +261,8 @@ async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None
+ 
+ 
+ async def test_ws14_f2_a_login_does_not_put_back_a_password_changed_in_between(env) -> None:
+-    await _during(env, lambda: _set(env, password_hash=NEW), _login(env))
++    _, (answer,) = await _during(env, lambda: _set(env, password_hash=NEW), _login(env))
++    assert answer == NO_LOGIN
+     assert _row(env)["password_hash"] == NEW
+ 
+ 
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 2a27889..5932cb6 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -29,6 +29,12 @@ class _Passwords:
+ 
+     needs_rehash = True
+ 
++    async def hash_password_async(self, password: str) -> str:
++        return self.hash_password(password)
++
++    async def verify_password_async(self, password: str, hashed: str) -> SimpleNamespace:
++        return self.verify_password(password, hashed)
++
+     def hash_password(self, password: str) -> str:
+         return "synthetic-hash"
+ 
+@@ -284,7 +290,8 @@ async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None
+ 
+ 
+ async def test_ws14_f2_a_login_does_not_put_back_a_password_changed_in_between(env) -> None:
+-    await _during(env, f"password_hash = '{NEW}'", _login(env))
++    _, (answer,) = await _during(env, f"password_hash = '{NEW}'", _login(env))
++    assert answer == NO_LOGIN
+     assert (await env.row())["password_hash"] == NEW
+ 
+ 

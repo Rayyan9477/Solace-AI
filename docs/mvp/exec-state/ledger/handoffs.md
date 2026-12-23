@@ -646,3 +646,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.2) WS-14: UserService.verify_email should answer VERIFICATION_FAILED when no token store is wired, and success when only the event publish fails after the commit.
 - [ ] (from WS-08.2) WS-08.5 or WS-14: in login, a store failure in replace_password_hash should not turn a right password into a 500.
 - [ ] (from WS-08.2) WS-11.15: document that an empty, over-long or not encodable login field is a 422 VALIDATION_ERROR.
+- [ ] (from WS-08.3) WS-08.8, 08.12, 08.18, 08.20: use PasswordService.hash_password_async and verify_password_async.
+- [ ] (from WS-08.3) WS-14 (request R-5): change_password and account setup are already switched here.
+- [ ] (from WS-08.3) Whoever first routes or deletes AuthenticationService.authenticate: it still verifies synchronously.
+- [ ] (from WS-08.3) Owner of src/solace_security/rate_limit.py (WS-07): give /api/v1/users/account-setup its own limit (10 a minute, as for auth-reset) as an auth route keyed on the address, so that it also fails closed.
+- [ ] (from WS-08.3) WS-08.4: the "Overlapping login" ruling (handoffs.md:286, from WS-14.F2) is done here in login; keep the check after create_session. Its session-index item (sorted set) is still needed.
