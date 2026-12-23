@@ -1,0 +1,1041 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.5-report.md b/docs/mvp/exec-state/reports/WS-18.5-report.md
+new file mode 100644
+index 0000000..55a6e5c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.5-report.md
+@@ -0,0 +1,87 @@
++# WS-18.5 report: persist first, then cache (MVP-304)
++
++Base tree `1a0ecb8714c0c1e2cd28bdef70f42f4207b439b7`. Head tree: the `WS-18.5:head` checkpoint (`snapshots/snapshots.log`).
++
++## Files
++- `services/personality_service/src/domain/errors.py` (new): `ProfilePersistenceError(RuntimeError)`. Its text is fixed; the store's error is the cause.
++- `services/personality_service/src/domain/service.py`:
++  - A failed read or write raises `ProfilePersistenceError` in every environment. The log holds `user_id` and `error_type` only.
++  - `_apply_assessment` serves `detect_personality` and `update_profile_from_scores`. Under one per-user lock it reads, applies, persists and only then caches. The detector runs outside the lock.
++  - `ProfileStore.user_lock(user_id)` replaces `_get_lock`. `save` and `delete` no longer lock: the caller holds the lock. The cache load, `get_style` and `delete_user_data` hold it too.
++  - With a repository, a write starts from the stored profile and not from the cache.
++- `services/personality_service/src/api.py`: `/detect`, `/style`, `/adapt`, `GET /profile/{user_id}` and `/profile/update` answer 503 `Personality store unavailable`. The first three no longer log or return exception text.
++- Tests: new `test_mvp_304_persist_before_cache.py`. In `test_persist_profile.py`, `test_persist_tolerates_failure_in_dev` became `test_persist_raises_in_every_environment`, as the brief says.
++
++## RED
++- Without `errors.py`: both files fail at collection.
++- With only `errors.py` added: 31 failed, 6 passed. The defects showed as `DID NOT RAISE ProfilePersistenceError`, `assert 1 == (0 + 2)` (parallel first writes), `assert 3 == 1` (history back after an erase in another process), 200 or 404 in place of 503, and a score quoted in the 400 body.
++- The slow-read test passed at first. I made its read slower than the write, and it then failed (`assert 1 == 2`).
++- Eight cases were never red against the old code: parallel writes on a stored profile (3), slow detector, `test_persist_reraises_in_production`, and three guards added after the code (one load for parallel reads, no wait for another user, style does not replace a newer profile). The mutations below check all of them except the production one, which only proves that something is raised.
++
++## GREEN
++- Both files: 40 passed.
++- 23 of 23 mutations killed on a copy, unchanged control green. Three survived the first run (no recheck after the wait, one lock for all users, no identity check in `get_style`); the three guards kill them.
++- `ruff check` is clean on the new files. `api.py` and `service.py` have no new kind of finding.
++
++## Regression
++| Suite | Result |
++|---|---|
++| services/personality_service/tests | 463 passed |
++| tests/integration/test_persistence_roundtrip.py | 26 passed |
++| tests/bootstrap/test_service_conformance.py | 21 passed |
++| tests/realinfra/personality-analytics (real Postgres) | 20 passed |
++| tests/integration/test_phi_encryption_activation.py; test_service_integration.py | 8; 35 passed |
++| test_mvp_133_bridge_wiring_static.py; tests/alignment; tests/system/test_smoke.py | 14; 17; 6 passed |
++| tests/build/test_import_roots.py | 13 passed, 1 xfailed |
++
++## What two service processes can still do to one profile
++Closed here: a process with an old cache no longer overwrites newer stored history, and no longer writes back history that another process erased before the write began.
++
++Still open. The per-user lock works in one process, and the database lock covers the save only. A probe with two orchestrators on one in-memory repository showed each of these:
++1. **Lost assessment:** if both read before either saves, one assessment is lost (1 of 2 stored). The window is one read and one save, not the life of the cache.
++2. **Erase during a write:** an erase in B between A's read and A's save is undone; A stores the whole history again.
++3. **Old reads:** the cache has no expiry (`profile_cache_ttl_seconds` is not used). A keeps serving its old copy, also after an erase in B, until A writes or restarts.
++
++Cases 1 and 2 need a change to `save_profile` in `postgres_repository.py`, which this task does not declare. Today's image starts one process, so they need a second replica or a rolling deploy.
++
++## Proposed rulings
++1. Take the per-user lock now, not in W3. - A copy without the lock loses parallel assessments. - Cost if wrong: WS-18.12 finds it already there.
++2. A write reads the stored profile, not the cache; the brief says a copy of the cached profile. - It closes most of the two-process problem inside the declared files. - Cost if wrong: one extra query and decrypt for each assessment.
++3. An erase holds the user's lock until the database delete ends. - Otherwise a running write or load brings the profile back. - Cost if wrong: an erase waits for one read and one save.
++4. The 400 answers of `/detect` and `/adapt` say `Invalid request`, not the exception text. - A `ValueError` from the scores quotes a score. - Cost if wrong: less detail for the calling service.
++5. `/adapt` answers 503 for an unreadable store even when the caller sends the style. - The readiness note asks for all five routes. - Cost if wrong: one condition.
++
++## Hand-offs
++- WS-18.12: `user_lock` exists, and `save` and `delete` no longer lock. `_persist_profile` must let `ProfileErasedError` through unwrapped.
++- WS-18.12: the tombstone check in `save_profile` closes case 2. For case 1, add a version check to the upsert (`WHERE personality_profiles.version = EXCLUDED.version - 1`) and read and apply again when no row changes. For case 3, `purge_user_state` runs only in the process that receives the event, so the cache also needs an expiry or a version check.
++- WS-18.6: the detectors in `trait_detector.py` still log `error=str(e)`.
++- Orchestrator (IF-11 consumers): `/style` and `/adapt` can now answer 503 where they gave a default style; treat it as `personality_unavailable`.
++- Controller: land 18.4 and 18.5 together.
++
++## Not verified
++- If the connection drops while Postgres commits, the caller gets 503 although the row may be stored, and a retry then counts the assessment twice. Only a request id could prevent this.
++- The two-process cases ran on the in-memory repository, not as two real processes on Postgres.
++- I did not test how the orchestrator handles the 503, ran no live stack, and did not run `mypy`.
++
++## Fix round 1
++All three findings are closed. Files: `service.py`, `api.py`, `test_mvp_304_persist_before_cache.py`. `test_persist_profile.py` needed no change, because it replaces `_profile_to_entity`.
++
++| Finding | Fix |
++|---|---|
++| MINOR-1, locks never removed | `ProfileStore._locks` is a `WeakValueDictionary`. A lock lives while a call holds it or waits for it, so reads, writes, failed writes and erases leave nothing behind. |
++| MINOR-2, old profile served after a write with an unknown outcome | When `save_profile` raises or is cancelled, `_persist_profile` drops the user's cache entry under the lock. The next read loads what the database holds. |
++| MINOR-3, refused scores reported as a store failure | The conversion runs before the `try`, so only the repository call maps to `ProfilePersistenceError`. `/profile/update` answers a `ValueError` with 400 `Invalid request` and logs the class only. `/detect` now gives its 400 too. The cached profile stays. |
++
++One more change came with MINOR-2. `ProfileStore.save` set `updated_at` to the current time, so each load from the database changed `last_updated` in `GET /profile`. With the reload after a failed write, that would have shown an update that never happened. Now only an assessment changes the time, and the cache takes the value that the repository stored.
++
++**RED** (new tests on the old code): 8 failed, 39 passed. `assert 1 == 2` for a lost answer and for a cancelled write; `assert 3 == 0` locks left; 503 instead of 400 in four cases; `last_updated` later than the stored time. The test with five writes on one lock passed on the old code: it is a guard for the weak map.
++
++**GREEN:** the new file and `test_persist_profile.py`: 49 passed. 11 of 11 mutations killed on a copy, unchanged control green (47 passed). The first mutation run was void, because the copy had no `pytest.ini` and skipped the async tests; I repeated it.
++
++**Regression:** personality tests 472 passed; `test_persistence_roundtrip.py` 26 passed; `test_service_conformance.py` 21 passed; `tests/realinfra/personality-analytics` on real Postgres 20 passed.
++
++**Proposed ruling:** every failed write drops the cache entry, also when nothing was stored. - The service cannot tell the two apart. - Cost if wrong: after a failed write during an outage, this user's reads answer 503 until the database is back, where they used to get the cached profile. Users without a failed write keep their cached profile.
++
++**Not verified in this round**
++- A cancelled write on real Postgres. If the server commits after the cancelled call has released the lock, a read in that gap can cache the older profile again.
++- With no repository (development and test only), a sample count of 0 is still accepted, because nothing is converted.
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index a713865..ea02183 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -15,6 +15,7 @@ from .schemas import (
+     GetProfileResponse, UpdateProfileRequest, UpdateProfileResponse,
+     ErrorResponse, ErrorDetail,
+ )
++from .domain.errors import ProfilePersistenceError
+ from .domain.service import PersonalityOrchestrator
+ 
+ from solace_infrastructure.gdpr import ErasureIncomplete
+@@ -45,6 +46,14 @@ def get_orchestrator(request: Request) -> PersonalityOrchestrator:
+ OrchestratorDep = Annotated[PersonalityOrchestrator, Depends(get_orchestrator)]
+ 
+ 
++def _store_unavailable() -> HTTPException:
++    """The answer to a ProfilePersistenceError, which the domain service has already logged."""
++    return HTTPException(
++        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++        detail="Personality store unavailable",
++    )
++
++
+ @router.post(
+     "/detect",
+     response_model=DetectPersonalityResponse,
+@@ -75,10 +84,12 @@ async def detect_personality(
+         response = await orchestrator.detect_personality(request)
+         return response
+     except ValueError as e:
+-        logger.warning("personality_detection_validation_error", error=str(e))
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++        logger.warning("personality_detection_validation_error", error_type=type(e).__name__)
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
++    except ProfilePersistenceError:
++        raise _store_unavailable() from None
+     except Exception as e:
+-        logger.error("personality_detection_failed", error=str(e))
++        logger.error("personality_detection_failed", error_type=type(e).__name__)
+         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Personality detection failed")
+     finally:
+         reset_current_user_id(token)
+@@ -109,8 +120,10 @@ async def get_style(
+     try:
+         response = await orchestrator.get_style(request)
+         return response
++    except ProfilePersistenceError:
++        raise _store_unavailable() from None
+     except Exception as e:
+-        logger.error("style_retrieval_failed", error=str(e))
++        logger.error("style_retrieval_failed", error_type=type(e).__name__)
+         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Style retrieval failed")
+     finally:
+         reset_current_user_id(token)
+@@ -141,10 +154,12 @@ async def adapt_response(
+         response = await orchestrator.adapt_response(request)
+         return response
+     except ValueError as e:
+-        logger.warning("adapt_validation_error", error=str(e))
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++        logger.warning("adapt_validation_error", error_type=type(e).__name__)
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
++    except ProfilePersistenceError:
++        raise _store_unavailable() from None
+     except Exception as e:
+-        logger.error("adapt_failed", error=str(e))
++        logger.error("adapt_failed", error_type=type(e).__name__)
+         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Response adaptation failed")
+     finally:
+         reset_current_user_id(token)
+@@ -174,7 +189,10 @@ async def get_profile(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Cannot access another user's profile",
+         )
+-    profile = await orchestrator.get_profile(user_id)
++    try:
++        profile = await orchestrator.get_profile(user_id)
++    except ProfilePersistenceError:
++        raise _store_unavailable() from None
+     if profile is None:
+         raise HTTPException(
+             status_code=status.HTTP_404_NOT_FOUND,
+@@ -207,15 +225,21 @@ async def update_profile(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Cannot update another user's profile",
+         )
+-    current_profile = await orchestrator.get_profile(request.user_id)
+-    previous_version = current_profile.version if current_profile else 0
+-    # B-3: honor the submitted OCEAN scores directly instead of synthesizing a
+-    # placeholder text (which fell below min_text_length and dragged toward 0.5).
+-    updated_profile = await orchestrator.update_profile_from_scores(
+-        request.user_id, request.ocean_scores, request.source
+-    )
+-    if updated_profile is None:
+-        updated_profile = await orchestrator.get_profile(request.user_id)
++    try:
++        current_profile = await orchestrator.get_profile(request.user_id)
++        previous_version = current_profile.version if current_profile else 0
++        # B-3: honor the submitted OCEAN scores directly instead of synthesizing a
++        # placeholder text (which fell below min_text_length and dragged toward 0.5).
++        updated_profile = await orchestrator.update_profile_from_scores(
++            request.user_id, request.ocean_scores, request.source
++        )
++        if updated_profile is None:
++            updated_profile = await orchestrator.get_profile(request.user_id)
++    except ValueError as e:
++        logger.warning("profile_update_validation_error", error_type=type(e).__name__)
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request") from None
++    except ProfilePersistenceError:
++        raise _store_unavailable() from None
+     changed_traits = []
+     if current_profile and updated_profile:
+         for trait in updated_profile.dominant_traits:
+diff --git a/services/personality_service/src/domain/errors.py b/services/personality_service/src/domain/errors.py
+new file mode 100644
+index 0000000..e3f9b0a
+--- /dev/null
++++ b/services/personality_service/src/domain/errors.py
+@@ -0,0 +1,11 @@
++"""
++Solace-AI Personality Service - Domain Errors.
++"""
++from __future__ import annotations
++
++
++class ProfilePersistenceError(RuntimeError):
++    """The durable profile store could not be read or written, so nothing was changed.
++
++    The message never holds profile data or the store's own error text; that error is the cause.
++    """
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index 9b466de..c0c0491 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -4,11 +4,13 @@ Orchestrates personality detection, profile management, and style adaptation.
+ """
+ from __future__ import annotations
+ import asyncio
++import copy
+ import time
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from typing import Any, TYPE_CHECKING
+ from uuid import UUID, uuid4
++from weakref import WeakValueDictionary
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+@@ -29,6 +31,7 @@ from ..schemas import (
+     GetStyleRequest, GetStyleResponse,
+     AdaptResponseRequest, AdaptResponseResponse,
+ )
++from .errors import ProfilePersistenceError
+ from .trait_detector import TraitDetector, TraitDetectorSettings
+ from .style_adapter import StyleAdapter, StyleAdapterSettings
+ 
+@@ -62,48 +65,46 @@ class PersonalityProfile:
+ 
+ 
+ class ProfileStore:
+-    """In-memory profile storage with caching. Thread-safe via asyncio.Lock."""
++    """In-memory profile cache.
++
++    ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
++    read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
++    """
+ 
+     def __init__(self) -> None:
+         self._profiles: dict[UUID, PersonalityProfile] = {}
+         self._cache_timestamps: dict[UUID, float] = {}
+-        self._locks: dict[UUID, asyncio.Lock] = {}
+-        self._global_lock = asyncio.Lock()
++        # Weak: a lock lives only while a call holds it or waits for it.
++        self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+ 
+-    async def _get_lock(self, user_id: UUID) -> asyncio.Lock:
+-        """Get per-user lock, creating if needed."""
+-        if user_id not in self._locks:
+-            async with self._global_lock:
+-                if user_id not in self._locks:
+-                    self._locks[user_id] = asyncio.Lock()
+-        return self._locks[user_id]
++    def user_lock(self, user_id: UUID) -> asyncio.Lock:
++        """The user's lock: the one in use, or a new one if no call uses it."""
++        lock = self._locks.get(user_id)
++        if lock is None:
++            lock = self._locks[user_id] = asyncio.Lock()
++        return lock
+ 
+     def get(self, user_id: UUID) -> PersonalityProfile | None:
+         """Get profile by user ID."""
+         return self._profiles.get(user_id)
+ 
+     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
+-        """Save profile (per-user lock prevents concurrent overwrites)."""
+-        lock = await self._get_lock(profile.user_id)
+-        async with lock:
+-            profile.updated_at = datetime.now(timezone.utc)
+-            self._profiles[profile.user_id] = profile
+-            self._cache_timestamps[profile.user_id] = time.time()
+-            return profile
++        """Save profile. The caller holds the user's lock."""
++        self._profiles[profile.user_id] = profile
++        self._cache_timestamps[profile.user_id] = time.time()
++        return profile
+ 
+     def exists(self, user_id: UUID) -> bool:
+         """Check if profile exists."""
+         return user_id in self._profiles
+ 
+     async def delete(self, user_id: UUID) -> bool:
+-        """Delete profile."""
+-        lock = await self._get_lock(user_id)
+-        async with lock:
+-            if user_id in self._profiles:
+-                del self._profiles[user_id]
+-                self._cache_timestamps.pop(user_id, None)
+-                return True
+-            return False
++        """Delete profile. The caller holds the user's lock."""
++        if user_id in self._profiles:
++            del self._profiles[user_id]
++            self._cache_timestamps.pop(user_id, None)
++            return True
++        return False
+ 
+     def count(self) -> int:
+         """Count total profiles."""
+@@ -171,39 +172,52 @@ class PersonalityOrchestrator(ServiceBase):
+         )
+ 
+     async def _get_cached_profile(self, user_id: UUID) -> PersonalityProfile | None:
+-        """Get profile from cache, falling back to repository if available."""
++        """Get profile from cache, falling back to repository if available. Do not change the result."""
+         profile = self._profile_store.get(user_id)
+-        if profile is not None:
++        if profile is not None or self._repository is None:
+             return profile
+-        if self._repository is None:
+-            return None
++        async with self._profile_store.user_lock(user_id):
++            # A write may have filled the cache while this call waited for the lock.
++            profile = self._profile_store.get(user_id)
++            if profile is None:
++                profile = await self._read_stored_profile(user_id)
++                if profile is not None:
++                    await self._profile_store.save(profile)
++                    logger.info("profile_loaded_from_repo", user_id=str(user_id))
++            return profile
++
++    async def _read_stored_profile(self, user_id: UUID) -> PersonalityProfile | None:
++        """The profile as the repository holds it now, or None if there is none.
++
++        A failed read raises: taken for "no profile", it would let a fresh one replace the stored history.
++        """
+         try:
+             entity = await self._repository.get_profile_by_user(user_id)
+-            if entity is None:
+-                return None
+-            profile = self._entity_to_profile(entity)
+-            await self._profile_store.save(profile)
+-            logger.info("profile_loaded_from_repo", user_id=str(user_id))
+-            return profile
++            return None if entity is None else self._entity_to_profile(entity)
+         except Exception as e:
+-            logger.warning("profile_repo_load_failed", user_id=str(user_id), error=str(e))
+-            return None
++            logger.error("profile_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
++            raise ProfilePersistenceError("the stored personality profile could not be read") from e
+ 
+     async def _persist_profile(self, profile: PersonalityProfile) -> None:
+-        """Persist profile to repository if available."""
++        """Persist profile to repository if available. A failure raises in every environment.
++
++        Scores that the domain objects refuse raise their ValueError: the store did not fail.
++        The caller holds the user's lock.
++        """
+         if self._repository is None:
+             return
++        entity = self._profile_to_entity(profile)
+         try:
+-            entity = self._profile_to_entity(profile)
+             await self._repository.save_profile(entity)
+-        except Exception as e:
+-            # B-2 (REV-36/44 class): a swallowed save left crisis/therapy callers
+-            # reading a stale profile. Surface it — error-level always, and fail loud
+-            # in production so ops sees it; /detect stays available in dev/test.
+-            import os
+-            logger.error("profile_persist_failed", user_id=str(profile.user_id), error=str(e))
+-            if os.environ.get("ENVIRONMENT", "development") == "production":
++        except BaseException as e:
++            # A write that failed or was cancelled may still be stored, so the cached profile can be
++            # behind the database. The next read loads what is really there.
++            await self._profile_store.delete(profile.user_id)
++            if not isinstance(e, Exception):
+                 raise
++            logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
++            raise ProfilePersistenceError("the personality profile could not be stored") from e
++        profile.updated_at = entity.updated_at  # the repository sets it when it saves
+ 
+     def _profile_to_entity(self, profile: PersonalityProfile) -> Any:
+         """Convert in-memory profile to domain entity for persistence."""
+@@ -282,10 +296,7 @@ class PersonalityOrchestrator(ServiceBase):
+         evidence = []
+         if request.include_evidence:
+             evidence = self._extract_evidence(ocean_scores)
+-        profile = await self._get_or_create_profile(request.user_id)
+-        profile = self._update_profile_with_assessment(profile, ocean_scores)
+-        await self._profile_store.save(profile)
+-        await self._persist_profile(profile)
++        await self._apply_assessment(request.user_id, ocean_scores)
+         processing_time_ms = (time.perf_counter() - start_time) * 1000
+         logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
+         return DetectPersonalityResponse(
+@@ -308,10 +319,7 @@ class PersonalityOrchestrator(ServiceBase):
+         like a real detection result (same EMA path + history append).
+         """
+         self._request_count += 1
+-        profile = await self._get_or_create_profile(user_id)
+-        profile = self._update_profile_with_assessment(profile, scores)
+-        await self._profile_store.save(profile)
+-        await self._persist_profile(profile)
++        await self._apply_assessment(user_id, scores)
+         logger.info("profile_updated_from_scores", user_id=str(user_id), source=source.value)
+         return await self.get_profile(user_id)
+ 
+@@ -329,8 +337,9 @@ class PersonalityOrchestrator(ServiceBase):
+         style = self._style_adapter.get_style_parameters(profile.ocean_scores)
+         recommendations = self._style_adapter.get_recommendations(profile.ocean_scores)
+         if profile.style_parameters is None:
+-            profile.style_parameters = style
+-            await self._profile_store.save(profile)
++            async with self._profile_store.user_lock(request.user_id):
++                if self._profile_store.get(request.user_id) is profile:
++                    await self._profile_store.save(replace(profile, style_parameters=style))
+         logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
+         return GetStyleResponse(
+             user_id=request.user_id,
+@@ -402,44 +411,66 @@ class PersonalityOrchestrator(ServiceBase):
+         is never reported as complete. Returns the :class:`ErasureReport` when a
+         persistent store was erased, or ``None`` for the in-memory-only fallback.
+         """
+-        # Clear the in-memory cache first, regardless of the persistent-store
+-        # outcome — leaving cached PHI behind after an erasure request is unsafe.
+-        await self._profile_store.delete(user_id)
+-
+-        if self._repository is None:
+-            logger.info("user_data_erased_memory_only", user_id=str(user_id))
+-            return None
++        # A running write or load for this user finishes first; otherwise it would store or cache
++        # the profile again after the erase.
++        async with self._profile_store.user_lock(user_id):
++            # Clear the in-memory cache first, regardless of the persistent-store
++            # outcome — leaving cached PHI behind after an erasure request is unsafe.
++            await self._profile_store.delete(user_id)
++
++            if self._repository is None:
++                logger.info("user_data_erased_memory_only", user_id=str(user_id))
++                return None
+ 
+-        erasure = build_user_data_erasure(self._repository)
+-        # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
+-        # endpoint authenticates via get_current_user, so the request GUC is the
+-        # CALLER's id — for an admin erasing another user that would RLS-filter the
+-        # DELETE to the admin's own rows and silently erase nothing. Set it to the
+-        # target for the duration of the erase, then restore the caller's context.
+-        from solace_common.request_context import (
+-            reset_current_user_id,
+-            set_current_user_id,
+-        )
+-        token = set_current_user_id(str(user_id))
+-        try:
+-            report = await erasure.erase(str(user_id), audit_emit=audit_emit)
+-        finally:
+-            reset_current_user_id(token)
+-        logger.info(
+-            "user_data_erased",
+-            user_id=str(user_id),
+-            total_deleted=report.total_deleted,
+-        )
+-        return report
++            erasure = build_user_data_erasure(self._repository)
++            # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
++            # endpoint authenticates via get_current_user, so the request GUC is the
++            # CALLER's id — for an admin erasing another user that would RLS-filter the
++            # DELETE to the admin's own rows and silently erase nothing. Set it to the
++            # target for the duration of the erase, then restore the caller's context.
++            from solace_common.request_context import (
++                reset_current_user_id,
++                set_current_user_id,
++            )
++            token = set_current_user_id(str(user_id))
++            try:
++                report = await erasure.erase(str(user_id), audit_emit=audit_emit)
++            finally:
++                reset_current_user_id(token)
++            logger.info(
++                "user_data_erased",
++                user_id=str(user_id),
++                total_deleted=report.total_deleted,
++            )
++            return report
+ 
+     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
+-        """Get existing profile or create new one."""
+-        profile = await self._get_cached_profile(user_id)
++        """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
++
++        With a repository it is always read from there. The cache of this process can be behind what
++        another process stored or erased.
++        """
++        if self._repository is not None:
++            profile = await self._read_stored_profile(user_id)
++        else:
++            profile = copy.deepcopy(self._profile_store.get(user_id))
+         if profile is None:
+             profile = PersonalityProfile(user_id=user_id)
+             logger.info("profile_created", user_id=str(user_id))
+         return profile
+ 
++    async def _apply_assessment(self, user_id: UUID, scores: OceanScoresDTO) -> None:
++        """Add one assessment to the user's profile: persist it first, then cache it (MVP-304).
++
++        The cache never holds an assessment that is not stored. After a failed write it holds no profile
++        for the user (see ``_persist_profile``), and a retry starts from the stored one.
++        """
++        async with self._profile_store.user_lock(user_id):
++            profile = await self._get_or_create_profile(user_id)
++            profile = self._update_profile_with_assessment(profile, scores)
++            await self._persist_profile(profile)
++            await self._profile_store.save(profile)
++
+     def _update_profile_with_assessment(self, profile: PersonalityProfile, scores: OceanScoresDTO) -> PersonalityProfile:
+         """Update profile with new assessment."""
+         if profile.ocean_scores is None:
+@@ -457,6 +488,7 @@ class PersonalityOrchestrator(ServiceBase):
+         profile.stability_score = self._compute_stability(profile)
+         profile.style_parameters = self._style_adapter.get_style_parameters(profile.ocean_scores)
+         profile.version += 1
++        profile.updated_at = datetime.now(timezone.utc)
+         return profile
+ 
+     def _aggregate_scores(self, current: OceanScoresDTO, new: OceanScoresDTO) -> OceanScoresDTO:
+diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+new file mode 100644
+index 0000000..6742e97
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+@@ -0,0 +1,461 @@
++"""MVP-304: the cache never runs ahead of the database (WS-18.5)."""
++from __future__ import annotations
++
++import asyncio
++from uuid import UUID, uuid4
++
++import pytest
++import structlog
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.personality_service.src.api import router
++from services.personality_service.src.domain.errors import ProfilePersistenceError
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityServiceSettings,
++)
++from services.personality_service.src.domain.trait_detector import (
++    TraitDetector,
++    TraitDetectorSettings,
++)
++from services.personality_service.src.infrastructure.postgres_repository import (
++    PostgresPersonalityRepository,
++)
++from services.personality_service.src.schemas import (
++    AdaptResponseRequest,
++    AssessmentSource,
++    DetectPersonalityRequest,
++    GetStyleRequest,
++    OceanScoresDTO,
++    PersonalityTrait,
++    TraitScoreDTO,
++)
++from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
++from solace_security import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++DB_ERROR = "DB connection lost"
++SCORES = OceanScoresDTO(openness=0.9, conscientiousness=0.6, extraversion=0.5, agreeableness=0.8, neuroticism=0.4)
++# The request schema accepts a sample count of 0; the domain's TraitScore refuses it.
++REFUSED_SCORES = SCORES.model_copy(update={"trait_scores": [TraitScoreDTO(
++    trait=PersonalityTrait.OPENNESS, value=0.9, confidence_lower=0.8, confidence_upper=1.0, sample_count=0)]})
++
++
++class _FlakyRepo(InMemoryPersonalityRepository):
++    def __init__(self, failures: int) -> None:
++        super().__init__()
++        self.failures = failures
++
++    async def save_profile(self, profile) -> None:
++        if self.failures:
++            self.failures -= 1
++            raise RuntimeError(DB_ERROR)
++        await super().save_profile(profile)
++
++
++class _UnreadableRepo(InMemoryPersonalityRepository):
++    async def get_profile_by_user(self, user_id):
++        raise RuntimeError(DB_ERROR)
++
++
++class _StoresThenFailsRepo(InMemoryPersonalityRepository):
++    """The write commits, but its caller never hears so: the answer is lost, or never comes."""
++
++    failure: str | None = None
++
++    async def save_profile(self, profile) -> None:
++        await super().save_profile(profile)
++        if self.failure == "lost answer":
++            raise ConnectionError(DB_ERROR)
++        if self.failure == "cancelled":
++            await asyncio.Event().wait()
++
++
++class _SlowRepo(InMemoryPersonalityRepository):
++    """Every call gives the other tasks time to run, as a real database does."""
++
++    rounds = 50
++
++    async def save_profile(self, profile) -> None:
++        await _let_others_run(self.rounds)
++        await super().save_profile(profile)
++
++    async def get_profile_by_user(self, user_id):
++        profile = await super().get_profile_by_user(user_id)
++        await _let_others_run(self.rounds)
++        return profile
++
++
++async def _let_others_run(rounds: int) -> None:
++    for _ in range(rounds):
++        await asyncio.sleep(0)
++
++
++def _orch(repo, detector: TraitDetector | None = None) -> PersonalityOrchestrator:
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(enable_llm_detection=False),
++                                   trait_detector=detector, llm_client=None, repository=repo)
++
++
++async def _detect(orch: PersonalityOrchestrator, user_id: UUID):
++    return await orch.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++
++
++async def _update(orch: PersonalityOrchestrator, user_id: UUID):
++    return await orch.update_profile_from_scores(user_id, SCORES, AssessmentSource.SELF_REPORT)
++
++
++async def _stored_count(repo, user_id: UUID) -> int | None:
++    stored = await repo.get_profile_by_user(user_id)
++    return None if stored is None else stored.assessment_count
++
++
++async def test_mvp_304_failed_persist_leaves_the_cache_untouched() -> None:
++    orch = _orch(_FlakyRepo(failures=3))
++    user_id = uuid4()
++    for _ in range(3):
++        with pytest.raises(ProfilePersistenceError):
++            await _detect(orch, user_id)
++    assert orch._profile_store.get(user_id) is None
++
++
++@pytest.mark.parametrize("write", [_detect, _update])
++async def test_mvp_304_failed_persist_keeps_the_previous_profile(write) -> None:
++    repo = _FlakyRepo(failures=0)
++    orch = _orch(repo)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    before = await orch.get_profile(user_id)
++    repo.failures = 1
++    with pytest.raises(ProfilePersistenceError):
++        await write(orch, user_id)
++    assert await orch.get_profile(user_id) == before
++    assert len(orch._profile_store.get(user_id).assessment_history) == 1
++
++
++@pytest.mark.parametrize("failure", ["lost answer", "cancelled"])
++async def test_mvp_304_a_write_with_an_unknown_outcome_is_read_back_from_the_store(failure) -> None:
++    """The write may have been stored, so the old cache entry must not be served any more."""
++    repo = _StoresThenFailsRepo()
++    orch = _orch(repo)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    repo.failure = failure
++    write = asyncio.create_task(_update(orch, user_id))
++    if failure == "cancelled":
++        await _let_others_run(5)
++        assert await _stored_count(repo, user_id) == 2
++        write.cancel()
++    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else ProfilePersistenceError):
++        await write
++    assert (await orch.get_profile(user_id)).assessment_count == 2
++    assert not orch._profile_store.user_lock(user_id).locked()
++
++
++async def test_mvp_304_a_loaded_profile_keeps_the_time_of_its_last_update() -> None:
++    repo = InMemoryPersonalityRepository()
++    one, two = _orch(repo), _orch(repo)
++    user_id = uuid4()
++    await _update(one, user_id)
++    stored_at = (await repo.get_profile_by_user(user_id)).updated_at
++    assert (await one.get_profile(user_id)).last_updated == stored_at
++    assert (await two.get_profile(user_id)).last_updated == stored_at
++
++
++async def test_mvp_304_a_retry_applies_the_assessment_once() -> None:
++    repo = _FlakyRepo(failures=1)
++    orch = _orch(repo)
++    user_id = uuid4()
++    with pytest.raises(ProfilePersistenceError):
++        await _detect(orch, user_id)
++    await _detect(orch, user_id)
++    assert orch._profile_store.get(user_id).assessment_count == 1
++    assert (await repo.get_profile_by_user(user_id)).assessment_count == 1
++
++
++async def test_mvp_304_memory_only_writes_never_change_the_cached_object() -> None:
++    orch = _orch(None)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    first = orch._profile_store.get(user_id)
++    await _update(orch, user_id)
++    assert (first.assessment_count, len(first.assessment_history)) == (1, 1)
++    assert orch._profile_store.get(user_id).assessment_count == 2
++    assert orch._profile_store.get(user_id).updated_at > first.updated_at
++
++
++@pytest.mark.parametrize("write", [_detect, _update])
++async def test_mvp_304_unreadable_store_never_overwrites_with_a_fresh_profile(write) -> None:
++    repo = _UnreadableRepo()
++    with pytest.raises(ProfilePersistenceError):
++        await write(_orch(repo), uuid4())
++    assert repo._stats["profiles_saved"] == 0
++
++
++async def test_mvp_304_a_profile_that_cannot_be_decrypted_is_not_overwritten(recording_cpm, fake_codec) -> None:
++    repo = PostgresPersonalityRepository(codec=fake_codec)
++    user_id = uuid4()
++    recording_cpm.connection.rows = [{
++        "id": uuid4(), "user_id": user_id, "ocean_scores": "enc:v1:other:x", "communication_style": "enc:v1:other:x",
++        "assessment_history": "enc:v1:other:x", "assessment_count": 7}]
++    with pytest.raises(ProfilePersistenceError):
++        await _detect(_orch(repo), user_id)
++    assert recording_cpm.connection.executed == []
++
++
++async def test_mvp_304_store_failures_log_the_error_class_only() -> None:
++    user_id = uuid4()
++    with structlog.testing.capture_logs() as logs:
++        for repo in (_UnreadableRepo(), _FlakyRepo(failures=1)):
++            with pytest.raises(ProfilePersistenceError) as excinfo:
++                await _detect(_orch(repo), user_id)
++            assert DB_ERROR not in str(excinfo.value)
++            assert isinstance(excinfo.value.__cause__, RuntimeError)
++    failures = [entry for entry in logs if entry["event"].endswith("_failed")]
++    fields = {"log_level": "error", "user_id": str(user_id), "error_type": "RuntimeError"}
++    assert failures == [{"event": "profile_repo_load_failed"} | fields, {"event": "profile_persist_failed"} | fields]
++
++
++@pytest.mark.parametrize("already_stored", [0, 1])
++@pytest.mark.parametrize("writes", [(_detect, _detect), (_detect, _update), (_update, _update)])
++async def test_mvp_304_parallel_assessments_all_count(writes, already_stored) -> None:
++    repo = _SlowRepo()
++    orch = _orch(repo)
++    user_id = uuid4()
++    for _ in range(already_stored):
++        await _update(orch, user_id)
++    await asyncio.gather(*(write(orch, user_id) for write in writes))
++    assert await _stored_count(repo, user_id) == already_stored + 2
++    assert orch._profile_store.get(user_id).assessment_count == already_stored + 2
++    assert len((await repo.get_profile_by_user(user_id)).assessment_history) == already_stored + 2
++
++
++async def test_mvp_304_a_slow_detector_does_not_hold_up_the_users_other_writes() -> None:
++    started, finish = asyncio.Event(), asyncio.Event()
++
++    class _WaitingDetector(TraitDetector):
++        async def detect(self, *args, **kwargs):
++            started.set()
++            await finish.wait()
++            return SCORES
++
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo, _WaitingDetector(TraitDetectorSettings(enable_llm_detection=False)))
++    user_id = uuid4()
++    detection = asyncio.create_task(_detect(orch, user_id))
++    await started.wait()
++    await asyncio.wait_for(_update(orch, user_id), timeout=5)
++    finish.set()
++    await detection
++    assert await _stored_count(repo, user_id) == 2
++
++
++async def test_mvp_304_a_slow_read_does_not_put_an_old_profile_back_in_the_cache() -> None:
++    repo = _SlowRepo()
++    user_id = uuid4()
++    await _update(_orch(repo), user_id)
++    orch = _orch(repo)
++    reading = asyncio.create_task(orch.get_style(GetStyleRequest(user_id=user_id)))
++    await asyncio.sleep(0)
++    repo.rounds = 1  # the write is much faster than the read that started before it
++    await _update(orch, user_id)
++    await reading
++    assert orch._profile_store.get(user_id).assessment_count == 2
++
++
++async def test_mvp_304_parallel_reads_of_an_uncached_profile_load_it_once() -> None:
++    repo = _SlowRepo()
++    user_id = uuid4()
++    await _update(_orch(repo), user_id)
++    orch = _orch(repo)
++    before = repo._stats["queries"]
++    await asyncio.gather(*(orch.get_profile(user_id) for _ in range(3)))
++    assert repo._stats["queries"] == before + 1
++
++
++async def test_mvp_304_one_users_running_write_does_not_hold_up_another_user() -> None:
++    orch = _orch(InMemoryPersonalityRepository())
++    async with orch._profile_store.user_lock(uuid4()):
++        await asyncio.wait_for(_update(orch, uuid4()), timeout=5)
++
++
++async def test_mvp_304_no_lock_stays_behind_when_no_call_uses_it() -> None:
++    repo = _FlakyRepo(failures=0)
++    orch = _orch(repo)
++    for _ in range(3):
++        user_id = uuid4()
++        await orch.get_style(GetStyleRequest(user_id=user_id))
++        await orch.adapt_response(AdaptResponseRequest(user_id=user_id, base_response="Take one small step today."))
++        assert await orch.get_profile(user_id) is None
++    assert len(orch._profile_store._locks) == 0
++    await _update(orch, user_id)
++    await orch.delete_user_data(user_id)
++    repo.failures = 1
++    with pytest.raises(ProfilePersistenceError):
++        await _update(orch, user_id)
++    assert len(orch._profile_store._locks) == 0
++
++
++async def test_mvp_304_calls_that_start_while_others_wait_share_the_users_lock() -> None:
++    repo = _SlowRepo()
++    orch = _orch(repo)
++    user_id = uuid4()
++    writes = []
++    for _ in range(5):
++        writes.append(asyncio.create_task(_update(orch, user_id)))
++        await _let_others_run(repo.rounds)
++    await asyncio.gather(*writes)
++    assert await _stored_count(repo, user_id) == 5
++
++
++@pytest.mark.parametrize("call", ["read", "write"])
++async def test_mvp_304_an_erase_waits_for_the_users_running_call(call) -> None:
++    """Otherwise the running call stores or caches the profile again after the erase."""
++    repo = _SlowRepo()
++    user_id = uuid4()
++    await _update(_orch(repo), user_id)
++    orch = _orch(repo)
++    running = asyncio.create_task(_update(orch, user_id) if call == "write" else orch.get_profile(user_id))
++    await asyncio.sleep(0)
++    await orch.delete_user_data(user_id)
++    await running
++    assert orch._profile_store.get(user_id) is None
++    assert await _stored_count(repo, user_id) is None
++
++
++async def test_mvp_304_a_write_builds_on_what_another_process_stored() -> None:
++    """Each process has its own cache, so a write starts from the stored profile."""
++    repo = InMemoryPersonalityRepository()
++    one, two = _orch(repo), _orch(repo)
++    user_id = uuid4()
++    for orch in (one, two, one, two):
++        await _update(orch, user_id)
++    assert await _stored_count(repo, user_id) == 4
++    assert len((await repo.get_profile_by_user(user_id)).assessment_history) == 4
++
++
++async def test_mvp_304_a_write_does_not_bring_back_history_that_another_process_erased() -> None:
++    repo = InMemoryPersonalityRepository()
++    one, two = _orch(repo), _orch(repo)
++    user_id = uuid4()
++    await _update(one, user_id)
++    await _update(one, user_id)
++    await two.delete_user_data(user_id)
++    await _update(one, user_id)
++    assert await _stored_count(repo, user_id) == 1
++
++
++async def test_mvp_304_style_completes_a_copy_of_the_cached_profile() -> None:
++    orch = _orch(None)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    cached = orch._profile_store.get(user_id)
++    cached.style_parameters = None
++    await orch.get_style(GetStyleRequest(user_id=user_id))
++    assert cached.style_parameters is None
++    assert orch._profile_store.get(user_id).style_parameters is not None
++    assert orch._profile_store.get(user_id).assessment_count == 1
++
++
++async def test_mvp_304_style_does_not_replace_a_newer_profile() -> None:
++    orch = _orch(None)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    orch._profile_store.get(user_id).style_parameters = None
++    async with orch._profile_store.user_lock(user_id):
++        style = asyncio.create_task(orch.get_style(GetStyleRequest(user_id=user_id)))
++        await asyncio.sleep(0)
++        newer = orch._update_profile_with_assessment(await orch._get_or_create_profile(user_id), SCORES)
++        await orch._profile_store.save(newer)
++    await style
++    assert orch._profile_store.get(user_id) is newer
++
++
++def _client(orch: PersonalityOrchestrator, user_id: UUID) -> TestClient:
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/personality")
++    app.state.personality_orchestrator = orch
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="orchestrator-service", permissions=["service:write:personality", "service:read:personality"])
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user_id), token_type=TokenType.ACCESS, roles=["user"])
++    return TestClient(app, raise_server_exceptions=False)
++
++
++def _call(client: TestClient, route: str, user_id: UUID, scores: OceanScoresDTO = SCORES):
++    bodies = {
++        "/detect": {"text": LONG_TEXT},
++        "/style": {},
++        "/adapt": {"base_response": "Take one small step today."},
++        "/profile/update": {"ocean_scores": scores.model_dump(mode="json"), "source": "self_report"},
++    }
++    if route == "/profile":
++        return client.get(f"/api/v1/personality/profile/{user_id}")
++    return client.post(f"/api/v1/personality{route}", json={"user_id": str(user_id)} | bodies[route])
++
++
++@pytest.mark.parametrize("route", ["/detect", "/profile/update"])
++def test_mvp_304_api_maps_a_failed_persist_to_503_without_detail(route) -> None:
++    user_id = uuid4()
++    client = _client(_orch(_FlakyRepo(failures=1)), user_id)
++    response = _call(client, route, user_id)
++    assert (response.status_code, response.json()) == (503, {"detail": "Personality store unavailable"})
++    assert _call(client, route, user_id).status_code == 200
++
++
++@pytest.mark.parametrize("already_stored", [0, 1])
++@pytest.mark.parametrize("route", ["/detect", "/profile/update"])
++def test_mvp_304_scores_that_the_domain_refuses_are_not_a_store_failure(route, already_stored) -> None:
++    class _RefusedDetector(TraitDetector):
++        async def detect(self, *args, **kwargs):
++            return REFUSED_SCORES
++
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo, _RefusedDetector(TraitDetectorSettings(enable_llm_detection=False)))
++    user_id = uuid4()
++    client = _client(orch, user_id)
++    for _ in range(already_stored):
++        assert _call(client, "/profile/update", user_id).status_code == 200
++    cached = orch._profile_store.get(user_id)
++    with structlog.testing.capture_logs() as logs:
++        response = _call(client, route, user_id, REFUSED_SCORES)
++    assert (response.status_code, response.json()) == (400, {"detail": "Invalid request"})
++    assert [entry["event"] for entry in logs if entry["log_level"] == "error"] == []
++    assert "ValueError" in [entry.get("error_type") for entry in logs]
++    assert "Sample count" not in str(logs)
++    assert repo._stats["profiles_saved"] == already_stored
++    assert orch._profile_store.get(user_id) is cached
++
++
++@pytest.mark.parametrize("route", ["/detect", "/style", "/adapt", "/profile", "/profile/update"])
++def test_mvp_304_api_answers_503_when_the_store_cannot_be_read(route) -> None:
++    user_id = uuid4()
++    with structlog.testing.capture_logs() as logs:
++        response = _call(_client(_orch(_UnreadableRepo()), user_id), route, user_id)
++    assert (response.status_code, response.json()) == (503, {"detail": "Personality store unavailable"})
++    assert DB_ERROR not in str(logs)
++
++
++@pytest.mark.parametrize(("error", "status_code"), [(ValueError, 400), (RuntimeError, 500)])
++@pytest.mark.parametrize(("route", "method"), [
++    ("/detect", "detect_personality"), ("/style", "get_style"), ("/adapt", "adapt_response")])
++def test_mvp_304_no_response_or_log_quotes_an_exception(monkeypatch, route, method, error, status_code) -> None:
++    async def _fail(request):
++        raise error("openness must be between 0 and 1, got 1.7")
++
++    user_id = uuid4()
++    orch = _orch(None)
++    monkeypatch.setattr(orch, method, _fail)
++    with structlog.testing.capture_logs() as logs:
++        response = _call(_client(orch, user_id), route, user_id)
++    assert response.status_code == (500 if route == "/style" else status_code)
++    assert "1.7" not in response.text
++    assert "1.7" not in str(logs)
++    assert error.__name__ in [entry.get("error_type") for entry in logs]
+diff --git a/services/personality_service/tests/test_persist_profile.py b/services/personality_service/tests/test_persist_profile.py
+index af15422..ba39179 100644
+--- a/services/personality_service/tests/test_persist_profile.py
++++ b/services/personality_service/tests/test_persist_profile.py
+@@ -2,9 +2,8 @@
+ save failure and return 200 (REV-36/44 class).
+ 
+ Other services (crisis/therapy adaptation) rely on the persisted profile, so a
+-silent write-loss leaves them reading a stale/missing profile. /detect's primary
+-value is the returned scores (persistence is a side effect), so we surface the
+-failure loudly in production (re-raise) while degrading gracefully in dev/test.
++silent write-loss leaves them reading a stale/missing profile. MVP-304 (WS-18.5): the
++failure is raised as ProfilePersistenceError in every environment, not only in production.
+ """
+ from __future__ import annotations
+ 
+@@ -14,6 +13,7 @@ from uuid import uuid4
+ 
+ import pytest
+ 
++from services.personality_service.src.domain.errors import ProfilePersistenceError
+ from services.personality_service.src.domain.service import PersonalityOrchestrator
+ 
+ 
+@@ -35,8 +35,8 @@ async def test_persist_reraises_in_production(monkeypatch) -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_persist_tolerates_failure_in_dev(monkeypatch) -> None:
++async def test_persist_raises_in_every_environment(monkeypatch) -> None:
+     monkeypatch.setenv("ENVIRONMENT", "development")
+     orch = _orch_with_failing_repo()
+-    # Must not raise — /detect stays available in dev/test/demo on a transient blip.
+-    await orch._persist_profile(SimpleNamespace(user_id=uuid4()))
++    with pytest.raises(ProfilePersistenceError):
++        await orch._persist_profile(SimpleNamespace(user_id=uuid4()))

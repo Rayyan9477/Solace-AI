@@ -487,3 +487,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.6) WS-15.5 and WS-16.3: refuse role: system in the conversation_history of the therapy and diagnosis request bodies. A leading one still reaches the model with the system role, and their number is not limited.
 - [ ] (from WS-09.6) WS-15.10: pass memory context as generate(..., pinned_context=[...]). It must be text our own code builds, because pinned system messages keep their role and are never trimmed.
 - [ ] (controller) WS-17.F1 runs in the memory lane directly after WS-17.6, before 17.7 and 17.9; WS-05.F2 also needs WS-16.F2, and the mutexes named in its brief
+- [ ] (from WS-18.5) WS-18.12: ProfileStore.user_lock exists, and save and delete no longer lock (the caller holds the lock). _persist_profile must let ProfileErasedError through unwrapped.
+- [ ] (from WS-18.5) WS-18.12: besides the tombstone check in save_profile, add a version check to the upsert (WHERE personality_profiles.version = EXCLUDED.version - 1) and read and apply again when no row changes. purge_user_state runs only in the process that receives the event, so the cache also needs an expiry or a version check.
+- [ ] (from WS-18.5) WS-18.6: the detectors in trait_detector.py still log error=str(e).
+- [ ] (from WS-18.5) Orchestrator (IF-11 consumers): /style and /adapt can now answer 503 where they gave a default style before; treat it as personality_unavailable.
