@@ -75,8 +75,11 @@ class _SchemaPool:
     def __init__(self, conn: _SchemaConn) -> None:
         self.conn = conn
 
-    def acquire(self) -> _SchemaConn:
+    async def acquire(self, *, timeout: float | None = None) -> _SchemaConn:
         return self.conn
+
+    async def release(self, conn: _SchemaConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 class _RecordingConn:
@@ -106,8 +109,11 @@ class _RecordingPool:
     def __init__(self, conn: _RecordingConn) -> None:
         self.conn = conn
 
-    def acquire(self) -> _RecordingConn:
+    async def acquire(self, *, timeout: float | None = None) -> _RecordingConn:
         return self.conn
+
+    async def release(self, conn: _RecordingConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 def _record() -> OutboxRecord:

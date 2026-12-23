@@ -13,17 +13,23 @@ JSONB parameters are bound as Python objects (MVP-267): the pools of
 :mod:`solace_infrastructure` install a JSON/JSONB codec on every connection (IF-03), so a store
 never calls ``json.dumps`` itself, which would store a JSONB string instead of an object. A pool,
 or a ``conn`` given to :meth:`PostgresOutboxStore.save`, without that codec fails the write.
+
+Every call ends in a bounded time, also when its connection went silent (WS-06.F1): see ``_connection``.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import structlog
 
+from .consumer import _cancel_requested
 from .dead_letter import DeadLetterRecord
 from .errors import EventPublishError, EventStoreSchemaError, OutboxOwnershipError
 from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus, claim_order
@@ -63,11 +69,241 @@ _COLUMNS_SQL = (
 # OutboxRecord.source_service is stored in event_outbox.source_service VARCHAR(64) NOT NULL.
 _SOURCE_SERVICE_MAX_LENGTH = 64
 
-# MVP-353: how long a read for the metrics may wait for a connection, and then for its release. asyncpg applies
-# the timeout of ``acquire`` to the release too, and closes a connection that does not answer. Without one, the
-# release after a cancelled query waits until TCP gives up on a dead connection (about 15 minutes), and the
-# caller's own timeout is already spent.
+# WS-06.F1: the limits of one store call. Without them a connection that went silent (a frozen host, a dropped
+# route) holds its caller until TCP gives up, about 15 minutes. The statements that move an event touch a few rows by
+# an index: milliseconds, or seconds on a badly loaded database. The first one on a connection takes three answers, so
+# 12 s allow 4 s for each; a limit that only a warm connection meets would fail every new one. That is still well under
+# the 60 s ``command_timeout`` of the pools. 10 s are enough to wait for a busy pool. After a statement that was not
+# answered, 3 s for the release tell a slow connection, which stays in the pool, from a silent one, which is closed.
+# A call therefore ends within 26 s. That fits into the 30 s the reaper gives a requeue, and into the half of the
+# stale window that a flush keeps free for its last row.
+STORE_ACQUIRE_TIMEOUT_SECONDS = 10.0
+STORE_QUERY_TIMEOUT_SECONDS = 12.0
+STORE_RELEASE_TIMEOUT_SECONDS = 3.0
+# asyncpg applies its own limits first; the call goes on without it this long after them.
+_ASYNCPG_GRACE_SECONDS = 0.5
+# MVP-353: a read for the metrics waits less for a connection: the next sample is due soon.
 _METRICS_ACQUIRE_TIMEOUT_SECONDS = 3.0
+
+# The limits of the work that goes on without its caller. A database under load may answer everything late, and these
+# keep it from losing the connections it has.
+# A connection that answered its statement is not silent. Its reset, one more query at each release, gets this long.
+_RESET_TIMEOUT_SECONDS = 10.0
+# Opening a connection takes about nine answers, so it can outlast the call that began it.
+_OPEN_TIMEOUT_SECONDS = 60.0
+# The pool hands out the place released last, also when it is empty and there are open connections below it. A call
+# that waits this long for a new connection takes one of those. Not sooner: they may be the silent ones.
+_SPARE_AFTER_SECONDS = 3.0
+_SPARE_CHECK_SECONDS = 0.05
+# An opening that outlasted its call may be hung since an outage, and it cannot be told from a slow one. It is cancelled
+# when a call waits for its place, but only after this long. Sooner, calls that wait one after the other would keep a
+# slow database from ever opening a connection.
+_OPENING_KEPT_SECONDS = 13.0
+# A call that waited for such an opening from its start cancels it with this much of its own limit left, although it is
+# younger: enough to open a connection to a database that answers again. It is also enough for the next call: if this
+# new opening hangs too, it is 13 s old while that call has still 2 s left.
+_LAST_OPENING_SECONDS = 5.0
+# If the database answers slowly, the new opening goes on without that call, and must not be cancelled young as well.
+# So for this long after a young one, the pool cancels an opening only for its age. That covers the 13 s of the new one,
+# and it is over before the last chance of the second call after that, which may find a hung young one again.
+_YOUNG_ONES_KEPT_SECONDS = 16.0
+
+# Acquires and releases that nobody waits for any more: the event loop itself keeps only weak references.
+_background: set[asyncio.Future[Any]] = set()
+
+
+@dataclass
+class _Opening:
+    """An acquire that goes on without its caller, because it is opening a connection."""
+
+    pool: Any
+    began: float
+    left: float
+    cancelled: bool = False
+
+
+_openings: dict[asyncio.Future[Any], _Opening] = {}
+# The pools where a young opening was cancelled lately, see ``_reclaim_a_place``.
+_young_ones_kept: set[Any] = set()
+
+
+def _in_background(task: asyncio.Future[Any]) -> None:
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+@contextlib.asynccontextmanager
+async def _connection(pool: Any, *, acquire_seconds: float | None = None) -> AsyncIterator[Any]:
+    """A connection of ``pool`` for one statement, with a limit on each step; raises ``TimeoutError``.
+
+    * A connection that does not answer is closed, so the pool opens another one in its place.
+    * Once the statement was answered, trouble with the release is only logged: the work is done, and an error
+      would repeat it. A release that is only slow goes on without the caller.
+    * A cancelled call ends at once, always as cancelled, and the release goes on without it.
+
+    A statement that timed out may still have been executed: the callers repeat it or wait for its claim to go stale.
+    """
+    conn = await _acquire(pool, STORE_ACQUIRE_TIMEOUT_SECONDS if acquire_seconds is None else acquire_seconds)
+    release_seconds = _RESET_TIMEOUT_SECONDS
+    try:
+        async with asyncio.timeout(STORE_QUERY_TIMEOUT_SECONDS):
+            yield conn
+    except (TimeoutError, asyncio.CancelledError):  # not answered
+        release_seconds = STORE_RELEASE_TIMEOUT_SECONDS
+        raise
+    finally:
+        release = asyncio.ensure_future(_release(pool, conn, release_seconds))
+        _in_background(release)
+        if not _cancel_requested():
+            # ``wait`` never cancels the release, whatever happens to the caller.
+            await asyncio.wait({release}, timeout=STORE_RELEASE_TIMEOUT_SECONDS + _ASYNCPG_GRACE_SECONDS)
+
+
+async def _acquire(pool: Any, seconds: float) -> Any:
+    """Acquire within ``seconds``, without giving up a connection that is being opened, see ``_leave``."""
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    ends = began + seconds
+    attempts = {_start_acquire(pool): began}  # with the time since when it may be opening a connection
+    pause = _SPARE_AFTER_SECONDS
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                attempts, timeout=min(pause, max(ends - loop.time(), 0)), return_when=asyncio.FIRST_COMPLETED)
+            if done:
+                first = next((a for a in done if not a.cancelled() and a.exception() is None), None) or done.pop()
+                del attempts[first]
+                return first.result()
+            now = loop.time()
+            if now >= ends:
+                raise TimeoutError
+            pause = _SPARE_CHECK_SECONDS
+            queued = [attempt for attempt in attempts if _is_queued(pool, attempt)]
+            attempts.update(dict.fromkeys(queued, now))
+            if pool.get_idle_size():
+                attempts[_start_acquire(pool)] = now
+            elif len(queued) == len(attempts):
+                _reclaim_a_place(pool, began, now, last_chance=ends - now <= _LAST_OPENING_SECONDS)
+    finally:
+        for attempt, since in attempts.items():
+            _leave(pool, attempt, since)
+
+
+def _start_acquire(pool: Any) -> asyncio.Future[Any]:
+    """Acquire in a task of its own, because the caller can give up before asyncpg does.
+
+    asyncpg closes a new connection that fails while it is set up, and waits for that without a limit. A second
+    cancellation ends that wait.
+    """
+
+    async def acquire() -> Any:
+        return await pool.acquire(timeout=_OPEN_TIMEOUT_SECONDS)
+
+    attempt = asyncio.ensure_future(acquire())
+    _in_background(attempt)
+    _cancel_after(attempt, _OPEN_TIMEOUT_SECONDS + _ASYNCPG_GRACE_SECONDS)
+    return attempt
+
+
+def _cancel_after(task: asyncio.Future[Any], seconds: float) -> None:
+    timer = asyncio.get_running_loop().call_later(seconds, task.cancel)
+    task.add_done_callback(lambda _: timer.cancel())
+
+
+def _give_up(attempt: asyncio.Future[Any]) -> None:
+    attempt.cancel()
+    _cancel_after(attempt, _ASYNCPG_GRACE_SECONDS)
+
+
+def _is_queued(pool: Any, attempt: asyncio.Future[Any]) -> bool:
+    """Whether ``attempt`` waits for a place in the pool; otherwise it has one, and is opening a connection there.
+
+    asyncpg has no public way to ask, and the numbers it gives do not tell: a place where somebody else is opening a
+    connection counts as empty. If its queue is not where it was, every attempt counts as queued: then no opening
+    outlasts its call, and none can block another call.
+    """
+    try:
+        return attempt._fut_waiter in pool._queue._getters  # type: ignore[attr-defined]
+    except AttributeError:
+        return True
+
+
+def _has_spare_place(pool: Any) -> bool:
+    """Whether a new call would find an empty place, counting those that are about to be given back."""
+    returning = sum(opening.pool is pool and opening.cancelled for opening in _openings.values())
+    empty = pool._queue.qsize() - pool.get_idle_size()
+    return bool(empty + returning > len(pool._queue._getters))
+
+
+def _leave(pool: Any, attempt: asyncio.Future[Any], began: float) -> None:
+    """Nobody waits for ``attempt`` any more. A connection it still gets goes to the pool, for the next call.
+
+    It goes on only when it is opening one: cancelled, it would leave its place empty, and the next call would begin
+    again and give up at the same point, for as long as the database is slow. Two kinds are cancelled:
+
+    * One that is still queued: it would be served ahead of the calls that somebody waits for.
+    * One that holds the last empty place, unless no other opening goes on. The openings may all hang on a host that
+      went silent, and other users of the pool do not know how to reclaim a place, see ``_reclaim_a_place``.
+    """
+    loop = asyncio.get_running_loop()
+
+    def give_back(late: asyncio.Future[Any]) -> None:
+        _openings.pop(late, None)
+        if not late.cancelled() and late.exception() is None:
+            _in_background(asyncio.ensure_future(_release(pool, late.result(), _RESET_TIMEOUT_SECONDS)))
+
+    attempt.add_done_callback(give_back)
+    if attempt.done():
+        return
+    if _is_queued(pool, attempt):
+        _give_up(attempt)
+        return
+    others = any(opening.pool is pool and not opening.cancelled for opening in _openings.values())
+    _openings[attempt] = opening = _Opening(pool, began, loop.time())
+    if others and not _has_spare_place(pool):
+        opening.cancelled = True
+        _give_up(attempt)
+
+
+def _reclaim_a_place(pool: Any, call_began: float, now: float, *, last_chance: bool) -> None:
+    """Cancel an opening nobody waits for: a call has no place in the pool, and there is no idle connection.
+
+    The one that was left first goes first, and one at a time: its place can go to somebody who queued earlier, and
+    then the call comes back for the next one.
+
+    On its last chance a call also takes the place of a younger opening, but the pool then keeps its young ones until
+    the opening that follows is not young any more. Otherwise each call could cancel what the call before it began,
+    and a slow database would never open a connection.
+    """
+    openings = [(attempt, opening) for attempt, opening in _openings.items() if opening.pool is pool]
+    if any(opening.cancelled for _, opening in openings):
+        return
+    for attempt, opening in openings:
+        young = now - opening.began < _OPENING_KEPT_SECONDS
+        if not young or (last_chance and opening.left <= call_began and pool not in _young_ones_kept):
+            if young:
+                _young_ones_kept.add(pool)
+                asyncio.get_running_loop().call_later(_YOUNG_ONES_KEPT_SECONDS, _young_ones_kept.discard, pool)
+            opening.cancelled = True
+            _give_up(attempt)
+            return
+
+
+async def _release(pool: Any, conn: Any, seconds: float) -> None:
+    """Return ``conn`` to its pool, or close it when it does not answer in time. Raises only when cancelled.
+
+    asyncpg closes it by itself, except where it is closing it already (after ``max_queries``) and waits for a
+    cancelled query without a limit.
+    """
+    try:
+        async with asyncio.timeout(seconds + _ASYNCPG_GRACE_SECONDS):
+            await pool.release(conn, timeout=seconds)
+    except (Exception, asyncio.CancelledError) as e:
+        if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+            raise
+        logger.warning("event_store_connection_dropped", error_type=type(e).__name__)
+        with contextlib.suppress(Exception):  # asyncpg has closed it already
+            conn.terminate()
 
 
 async def verify_event_tables(conn: Any, tables: Iterable[str] = EVENT_TABLES) -> None:
@@ -135,7 +371,7 @@ class PostgresOutboxStore:
 
     async def ensure_table(self) -> None:
         """Verify slot 010's ``event_outbox`` (no DDL); raise EventStoreSchemaError if incomplete."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await verify_event_tables(conn, ("event_outbox",))
         logger.info("outbox_table_verified", source_service=self._source_service)
 
@@ -181,9 +417,11 @@ class PostgresOutboxStore:
                 raise EventPublishError(
                     "transactional publish requires an open transaction on conn"
                 )
-            await conn.execute(sql, *args)
+            # A timeout breaks the transaction like any other error; ending it, and the connection, is the caller's.
+            async with asyncio.timeout(STORE_QUERY_TIMEOUT_SECONDS):
+                await conn.execute(sql, *args)
         else:
-            async with self._pool.acquire() as pool_conn:
+            async with _connection(self._pool) as pool_conn:
                 await pool_conn.execute(sql, *args)
         logger.debug("outbox_record_saved", record_id=str(record.id))
 
@@ -238,7 +476,7 @@ class PostgresOutboxStore:
         the claim to rows without a failed send (True) or to retries (False), so that the retries
         of a failing topic do not hold up its new events (WS-06.7).
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             rows = await conn.fetch(
                 """UPDATE event_outbox
                    SET status = 'PUBLISHING', claimed_at = NOW(), claim_token = $4
@@ -271,7 +509,7 @@ class PostgresOutboxStore:
 
     async def pending_stats(self) -> tuple[int, float]:
         """How many of this service's rows are unsent, and the age of the oldest in seconds (see ``OutboxStore``)."""
-        async with self._pool.acquire(timeout=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
+        async with _connection(self._pool, acquire_seconds=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
             row = await conn.fetchrow(
                 """SELECT COUNT(*) AS pending,
                           GREATEST(EXTRACT(EPOCH FROM now() - MIN(created_at)), 0)::float8 AS oldest_seconds
@@ -290,7 +528,7 @@ class PostgresOutboxStore:
         whose claim was stolen by the stale-reclaim sweep does not mark a row another poller
         now owns. Returns True if it marked the row PUBLISHED, False otherwise.
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
                    SET status = 'PUBLISHED', published_at = $2,
@@ -317,7 +555,7 @@ class PostgresOutboxStore:
 
         Returns False, and changes nothing, if the claim is no longer owned (MVP-264).
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
                    SET status = 'PENDING', claimed_at = NULL, claim_token = NULL,
@@ -332,7 +570,7 @@ class PostgresOutboxStore:
         self, record_id: UUID, error: str, *, claim_token: UUID | None = None
     ) -> bool:
         """Mark a claimed record as failed. False if the claim is no longer owned."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
                    SET status = 'FAILED', last_error = $2,
@@ -350,7 +588,7 @@ class PostgresOutboxStore:
 
         None if the claim is no longer owned.
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             row = await conn.fetchrow(
                 """UPDATE event_outbox
                    SET retry_count = retry_count + 1
@@ -401,7 +639,7 @@ class PostgresIdempotencyStore:
 
     async def ensure_table(self) -> None:
         """Verify slot 010's ``processed_events`` (no DDL); raise EventStoreSchemaError if incomplete."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await verify_event_tables(conn, ("processed_events",))
         logger.info("processed_events_table_verified")
 
@@ -412,7 +650,7 @@ class PostgresIdempotencyStore:
         delivery of the same event to the same consumer group returns False and
         should be skipped.
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             row = await conn.fetchrow(
                 """INSERT INTO processed_events (event_id, consumer_group)
                    VALUES ($1, $2)
@@ -424,7 +662,7 @@ class PostgresIdempotencyStore:
 
     async def was_processed(self, event_id: UUID, consumer_group: str) -> bool:
         """Whether this (event_id, consumer_group) was already processed."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             row = await conn.fetchrow(
                 """SELECT 1 FROM processed_events
                    WHERE event_id = $1 AND consumer_group = $2""",
@@ -450,7 +688,7 @@ class PostgresDLQStore:
 
     async def ensure_table(self) -> None:
         """Verify slot 010's ``event_dead_letter`` (no DDL); raise EventStoreSchemaError if incomplete."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await verify_event_tables(conn, ("event_dead_letter",))
         logger.info("dlq_table_verified")
 
@@ -460,7 +698,7 @@ class PostgresDLQStore:
         A malformed message has no ``original_event`` (SQL NULL) and is kept by ``raw_payload`` (BYTEA) and its
         Kafka coordinates; the event columns are NULL when the message never validated.
         """
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await conn.execute(
                 """INSERT INTO event_dead_letter
                    (id, original_topic, dlq_topic, original_event, event_type,
@@ -499,7 +737,7 @@ class PostgresDLQStore:
 
     async def get(self, record_id: UUID) -> DeadLetterRecord | None:
         """Get DLQ record by ID."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM event_dead_letter WHERE id = $1", record_id,
             )
@@ -508,7 +746,7 @@ class PostgresDLQStore:
     async def get_retriable(self, topic: str | None = None, limit: int = 100) -> list[DeadLetterRecord]:
         """Get retriable records ready for retry."""
         now = datetime.now(timezone.utc)
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             if topic:
                 rows = await conn.fetch(
                     """SELECT * FROM event_dead_letter
@@ -532,7 +770,7 @@ class PostgresDLQStore:
 
     async def get_by_topic(self, dlq_topic: str, limit: int = 100) -> list[DeadLetterRecord]:
         """Get records for a specific DLQ topic."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             rows = await conn.fetch(
                 """SELECT * FROM event_dead_letter
                    WHERE dlq_topic = $1
@@ -544,7 +782,7 @@ class PostgresDLQStore:
 
     async def mark_resolved(self, record_id: UUID, notes: str | None = None) -> None:
         """Mark record as resolved."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await conn.execute(
                 """UPDATE event_dead_letter
                    SET resolved = TRUE, resolved_at = now(), resolution_notes = $2
@@ -555,14 +793,14 @@ class PostgresDLQStore:
 
     async def delete(self, record_id: UUID) -> None:
         """Delete DLQ record."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await conn.execute(
                 "DELETE FROM event_dead_letter WHERE id = $1", record_id,
             )
 
     async def count_by_topic(self) -> dict[str, int]:
         """Count records by DLQ topic."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             rows = await conn.fetch(
                 """SELECT dlq_topic, COUNT(*) as cnt
                    FROM event_dead_letter
@@ -572,7 +810,7 @@ class PostgresDLQStore:
 
     async def count_unresolved(self) -> int:
         """Count unresolved records."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             row = await conn.fetchrow(
                 "SELECT COUNT(*) as cnt FROM event_dead_letter WHERE NOT resolved",
             )
@@ -588,7 +826,7 @@ class PostgresDLQStore:
         """
         if not groups:
             return []
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             rows = await conn.fetch(
                 """WITH due AS (
                        SELECT id, next_retry_at AS due_at FROM event_dead_letter
@@ -624,7 +862,7 @@ class PostgresDLQStore:
         lease_ends_at: datetime | None = None,
     ) -> None:
         """Schedule the next redrive after a failed one, or park the record (see ``DLQStore``)."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await conn.execute(
                 """UPDATE event_dead_letter
                    SET redrive_count = redrive_count + 1, error_message = $2,
@@ -640,7 +878,7 @@ class PostgresDLQStore:
 
     async def release_redrivable(self, records: Sequence[DeadLetterRecord]) -> None:
         """End the lease of records that were not redriven (see ``DLQStore``)."""
-        async with self._pool.acquire() as conn:
+        async with _connection(self._pool) as conn:
             await conn.execute(
                 """UPDATE event_dead_letter AS letter SET next_retry_at = claimed.due_at
                    FROM unnest($1::uuid[], $2::timestamptz[], $3::timestamptz[])
@@ -653,7 +891,7 @@ class PostgresDLQStore:
 
     async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
         """Count unresolved records per consumer group."""
-        async with self._pool.acquire(timeout=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
+        async with _connection(self._pool, acquire_seconds=_METRICS_ACQUIRE_TIMEOUT_SECONDS) as conn:
             rows = await conn.fetch(
                 """SELECT consumer_group, COUNT(*) AS cnt FROM event_dead_letter
                    WHERE NOT resolved AND consumer_group = ANY($1::text[])

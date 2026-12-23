@@ -51,8 +51,11 @@ class _RecordingPool:
     def __init__(self, conn: _RecordingConn) -> None:
         self._conn = conn
 
-    def acquire(self) -> _RecordingConn:
+    async def acquire(self, *, timeout: float | None = None) -> _RecordingConn:
         return self._conn
+
+    async def release(self, conn: _RecordingConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 async def _stolen_claim(store: InMemoryOutboxStore) -> tuple[OutboxRecord, OutboxRecord]:

@@ -188,7 +188,7 @@ class DLQReaper:
         if not groups:
             return stats
         lease_ends = time.monotonic() + self._lease_seconds
-        # No time limit: a claim that is given up on could still lease its rows.
+        # Only the store's own limit: a claim that is given up on can still lease its rows until the lease ends.
         waiting = await self._call(
             None, self._store.claim_redrivable, groups, self._batch_size, self._lease_seconds)
         claimed = len(waiting)

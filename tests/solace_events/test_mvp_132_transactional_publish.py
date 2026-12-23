@@ -74,9 +74,12 @@ class _SchemaRecordingPool:
         self.conn = conn
         self.acquired = 0
 
-    def acquire(self) -> _SchemaRecordingConn:
+    async def acquire(self, *, timeout: float | None = None) -> _SchemaRecordingConn:
         self.acquired += 1
         return self.conn
+
+    async def release(self, conn: _SchemaRecordingConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 def _crisis() -> CrisisDetectedEvent:

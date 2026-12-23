@@ -179,8 +179,11 @@ class _FakePool:
     def __init__(self) -> None:
         self.conn = _FakeConn()
 
-    def acquire(self) -> _FakeConn:
+    async def acquire(self, *, timeout: float | None = None) -> _FakeConn:
         return self.conn
+
+    async def release(self, conn: _FakeConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 @pytest.mark.asyncio
@@ -424,8 +427,11 @@ class _RecordingPool:
     def __init__(self, conn: _RecordingConn) -> None:
         self._conn = conn
 
-    def acquire(self) -> _RecordingConn:
+    async def acquire(self, *, timeout: float | None = None) -> _RecordingConn:
         return self._conn
+
+    async def release(self, conn: _RecordingConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 @pytest.mark.asyncio

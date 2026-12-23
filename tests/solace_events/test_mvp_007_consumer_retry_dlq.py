@@ -310,8 +310,11 @@ class _Pool:
     def __init__(self, conn: _RecordingConn) -> None:
         self.conn = conn
 
-    def acquire(self) -> _RecordingConn:
+    async def acquire(self, *, timeout: float | None = None) -> _RecordingConn:
         return self.conn
+
+    async def release(self, conn: _RecordingConn, *, timeout: float | None = None) -> None:
+        return None
 
 
 async def test_mvp_007_postgres_dlq_store_writes_and_reads_the_new_columns():

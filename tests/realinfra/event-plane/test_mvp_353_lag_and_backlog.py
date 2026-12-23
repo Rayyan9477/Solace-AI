@@ -270,9 +270,11 @@ class _RecordingPool:
     def __init__(self) -> None:
         self.sent: list[tuple[Any, ...]] = []
 
-    @contextlib.asynccontextmanager
-    async def acquire(self) -> Any:
-        yield SimpleNamespace(fetch=self._fetch)
+    async def acquire(self, *, timeout: float | None = None) -> Any:
+        return SimpleNamespace(fetch=self._fetch)
+
+    async def release(self, conn: Any, *, timeout: float | None = None) -> None:
+        return None
 
     async def _fetch(self, *statement: Any) -> list[Any]:
         self.sent.append(statement)

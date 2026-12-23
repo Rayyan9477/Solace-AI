@@ -987,7 +987,8 @@ class EventPublisher:
         once its claim is stale.
         """
         if claim.done() and (claim.cancelled() or claim.exception() is not None):
-            return  # nothing was claimed, and the flush raises the reason itself
+            # The flush raises the reason itself. Rows of a claim whose answer was lost are reclaimed as stale.
+            return
         unreleased: int | None = None  # None: the claim itself never answered
         error_type: str | None = None
         try:

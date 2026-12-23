@@ -1,0 +1,762 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.9-report.md b/docs/mvp/exec-state/reports/WS-18.9-report.md
+new file mode 100644
+index 0000000..06bade5
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.9-report.md
+@@ -0,0 +1,77 @@
++# WS-18.9: analytics on the event plane
++
++Base tree `57d933cb998ddefd45d7836d2e836425ce4b1590`; head tree `d065912136668496d2c781ceca0b160335c066b1`.
++
++## Files
++- `services/analytics-service/src/main.py`: legacy consumer, in-memory DLQ wiring and `kafka_enabled`/bootstrap settings
++  removed; `ANALYTICS_CONSUMER_GROUP`, `ANALYTICS_SUBSCRIPTIONS`, `register_analytics_ingestion`,
++  `wire_analytics_ingestion` added.
++- `services/analytics-service/src/consumer.py`: `handle_event`.
++- `services/analytics-service/tests/test_main.py`, `test_mvp_110_runtime_adoption.py`: as the brief says (two
++  `start_kafka_ingestion` tests and their helpers deleted; the `/ready` kafka_consumer test
++  `test_mvp_110_consumer_failure_is_visible_in_ready` deleted with the check it pinned).
++- New: `services/analytics-service/tests/test_mvp_108_plane_ingestion.py`,
++  `tests/realinfra/personality-analytics/test_mvp_108_analytics_kafka_ingestion.py`.
++
++## RED (before the change)
++- Unit file: `17 failed, 1 passed` (`register_/wire_analytics_ingestion`, `handle_event` and the subscriptions missing;
++  the one pass pins the plane's existing refusal of a missing pool in strict).
++- Real broker: `1 failed` (`module 'main' has no attribute 'register_analytics_ingestion'`).
++
++## GREEN and regression
++- `services/analytics-service/tests`: 214 passed.
++- `tests/realinfra/personality-analytics` (SOLACE_REQUIRE_REALINFRA=1): 1 passed.
++- `tests/bootstrap/test_service_conformance.py` + `tests/deploy/test_env_contract.py` +
++  `tests/integration/test_phi_encryption_activation.py`: 44 passed.
++- `tests/build`: 281 passed, 11 failed, 1 skipped, 1 xfailed. The 11 are not from this task: 10
++  `test_mvp_211_container_entry` image cases (the `uv pip sync` step of the Docker build fails in this session) and
++  `test_mvp_008...[.venv/x]` (`.venv` is a shared link in this worktree). The CI lint gate cases passed. No pre-change
++  run of `tests/build` was made.
++
++## Proposed rulings
++- Ruling: analytics raises `NonRetryableEventError` with a fixed text and no cause - its message is stored in the DLQ
++  row - cost if wrong: less detail when triaging (the log keeps `error_type`).
++- Ruling: a retried event may count twice when a later step failed - staff dashboard only (D-18) - cost if wrong:
++  inflated counters during an aggregator fault.
++- Ruling: strictness is the service environment OR bare `ENVIRONMENT` - standing rule - cost if wrong: a dev boot
++  under a strict `ENVIRONMENT` is refused.
++
++## Hand-offs
++- Tick: W182-SEC-1, "(from WS-06.8) WS-18.9", "(from WS-03.F3) WS-18.9", and WS-18's half of
++  "(from WS-06.4) WS-13.8 and WS-18".
++- WS-18.11 must land before any stack that keeps its data: the new group `solace-group-analytics` reads the retained
++  history from the earliest offset and old events count at arrival time.
++- WS-03 (R-18-02): `CONSUMER_KAFKA_ENABLED` and `CONSUMER_KAFKA_BOOTSTRAP_SERVERS` in compose and env contract are
++  now unread; the dead `src/config.py` still declares `kafka_enabled`.
++- WS-18.10/18.13: the REST path `process_event` still logs the whole event on failure.
++
++## Concerns
++- `/consumer/stats` reported the legacy queue config: fixed in fix round 1.
++- `homework.*` and `treatment.*` are consumed but map to the SYSTEM category, so no counter moves.
++- `events_failed` counts attempts, not events (a poison aggregator fault adds up to 5).
++
++## Not verified
++- A full stack or a strict boot with a real broker; replay volume on first boot.
++- A real-broker retry or dead-letter of an analytics event (the plane's own tests cover that path).
++
++## Fix round 1
++- **R0-CRITICAL-1 (fixed).** The real-broker test counts its own event only (an event filter on its id) and first puts
++  a CRITICAL crisis on `solace.safety` with the same key, so it proves its independence of the topic's history even
++  when it runs alone. RED with that earlier event: `At index 0 diff: {'risk_level': 'CRITICAL', ...} != {'risk_level':
++  'HIGH', ...}`, 1 failed.
++- **R0-SPEC-1 and R0-CRITICAL-2 (fixed).** `_create_services` gives the consumer `ANALYTICS_CONSUMER_GROUP` and the
++  subscribed topics, so both statistics endpoints and the start logs name the real subscription.
++  `register_analytics_ingestion` binds `plane.readiness()` through the new `AnalyticsConsumer.bind_ingestion`:
++  `running` is now the state of the event plane, and false without a plane. RED: 3 failed, 18 passed (group
++  `analytics-service`; `running` True with the broker cut off, and True without a plane).
++- GREEN: `services/analytics-service/tests` 217 passed; `test_service_conformance.py` 21 passed;
++  `test_env_contract.py` 15 passed; `test_mvp_053_kafka_down_at_boot.py` + `personality-analytics` in one process 10
++  passed; all of `tests/realinfra` in one process, with SOLACE_REQUIRE_REALINFRA=1, 293 passed.
++- Ruling (proposed): `running` follows the readiness of the whole plane, as `/ready` does - the plane has no public
++  state per group - cost if wrong: it is false when only the plane's producer or DLQ reaper has failed.
++- Hand-off to WS-03.15: retire `CONSUMER_GROUP_ID` (accepted, selects nothing). The field and its default stay because
++  `test_main.py` pins them; its docstring says that it is unread. The library default of `consumer.ConsumerConfig`
++  (group `analytics-service`, topics with `solace.analytics`) also stays: tests pin the group, and the service no
++  longer uses it.
++- `queue_size`, `current_batch_size` and `batch_size` still describe the in-process queue, which nothing feeds.
++- Not verified: `/consumer/stats` over HTTP against a real broker that is cut off (unit test with a fake plane only).
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index 46ea9be..7f69c85 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -20,6 +20,9 @@ from uuid import UUID
+ from pydantic import BaseModel, Field, ConfigDict
+ import structlog
+ 
++from solace_events.errors import NonRetryableEventError
++from solace_events.schemas import BaseEvent
++
+ try:
+     from .aggregations import AnalyticsAggregator
+ except ImportError:
+@@ -379,6 +382,7 @@ class AnalyticsConsumer:
+         self._batch: list[AnalyticsEvent] = []
+         self._last_batch_time = datetime.now(timezone.utc)
+         self._consume_task: asyncio.Task[None] | None = None
++        self._ingestion_ready: Callable[[], bool] = lambda: False
+         logger.info("analytics_consumer_initialized", group_id=self._config.group_id)
+ 
+     @property
+@@ -391,6 +395,10 @@ class AnalyticsConsumer:
+         """Get event processor for handler registration."""
+         return self._processor
+ 
++    def bind_ingestion(self, is_ready: Callable[[], bool]) -> None:
++        """Set the probe that says whether the event plane delivers events to ``handle_event``."""
++        self._ingestion_ready = is_ready
++
+     async def start(self) -> None:
+         """Start the consumer."""
+         self._running = True
+@@ -435,6 +443,42 @@ class AnalyticsConsumer:
+             logger.error("event_processing_failed", error=str(e), event_data=event_data)
+             return False
+ 
++    async def handle_event(self, event: BaseEvent) -> None:
++        """Count one event delivered by the event plane; a failure is raised to it.
++
++        The plane retries and dead-letters. A retry runs the whole event again, so a failure
++        after a first counter counts that one twice (accepted: a staff dashboard, D-18).
++
++        Raises:
++            NonRetryableEventError: the event cannot be normalised, so no retry can help.
++        """
++        start_time = datetime.now(timezone.utc)
++        try:
++            normalised = AnalyticsEvent.from_raw(event.to_dict())
++        except (ValueError, TypeError, KeyError) as e:
++            self._record_plane_failure(event, e)
++            # Fixed text and no cause: the message is stored in the dead-letter row.
++            raise NonRetryableEventError("event could not be normalised for analytics") from None
++
++        if not self._filter.should_process(normalised):
++            self._metrics.record_skip()
++            return
++
++        try:
++            await self._processor.process(normalised)
++        except Exception as e:
++            self._record_plane_failure(event, e)
++            raise
++        processing_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
++        self._metrics.record_event(normalised.category, processing_time)
++
++    def _record_plane_failure(self, event: BaseEvent, error: Exception) -> None:
++        """Count a failed plane event, and log nothing of its content (PHI)."""
++        self._metrics.record_failure()
++        metadata = getattr(event, "metadata", None)
++        logger.error("event_processing_failed", event_type=event.event_type,
++                     event_id=str(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
++
+     async def consume_loop(self) -> None:
+         """Main consumption loop for batch processing."""
+         while self._running:
+@@ -494,7 +538,11 @@ class AnalyticsConsumer:
+         )
+ 
+     async def get_statistics(self) -> dict[str, Any]:
+-        """Get consumer statistics."""
++        """Get consumer statistics.
++
++        ``running`` is the state of Kafka ingestion (the event plane), as /ready sees it. The queue and
++        batch figures belong to the in-process queue.
++        """
+         return {
+             "config": {
+                 "group_id": self._config.group_id,
+@@ -502,7 +550,7 @@ class AnalyticsConsumer:
+                 "batch_size": self._config.batch_size,
+             },
+             "metrics": self._metrics.to_dict(),
+-            "running": self._running,
++            "running": self._ingestion_ready(),
+             "queue_size": self._event_queue.qsize(),
+             "current_batch_size": len(self._batch),
+         }
+diff --git a/services/analytics-service/src/main.py b/services/analytics-service/src/main.py
+index 269480d..8ca3196 100644
+--- a/services/analytics-service/src/main.py
++++ b/services/analytics-service/src/main.py
+@@ -9,7 +9,6 @@ Principles: 12-Factor App, Dependency Injection, Configuration Externalization
+ """
+ from __future__ import annotations
+ 
+-import asyncio
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from typing import TYPE_CHECKING, Literal
+@@ -19,8 +18,7 @@ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+-from solace_events.config import KafkaSettings
+-from solace_events.consumer import create_consumer as create_kafka_consumer
++from solace_events.schemas import EVENT_REGISTRY
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
+@@ -36,6 +34,8 @@ except ImportError:
+     from api import router, set_dependencies
+ 
+ if TYPE_CHECKING:
++    from solace_events.service_plane import ServiceEventPlane
++
+     try:
+         from .aggregations import AnalyticsAggregator
+         from .consumer import AnalyticsConsumer
+@@ -47,6 +47,21 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
++ANALYTICS_CONSUMER_GROUP = "solace-group-analytics"
++_TOPIC_PREFIXES: dict[str, tuple[str, ...]] = {
++    "solace.sessions": ("session.",),
++    "solace.safety": ("safety.",),
++    "solace.assessments": ("diagnosis.",),
++    "solace.therapy": ("therapy.", "homework.", "treatment."),
++    "solace.memory": ("memory.",),
++    "solace.personality": ("personality.",),
++}
++# Built from the registry, so that a new event type of these topics cannot be missed.
++ANALYTICS_SUBSCRIPTIONS: dict[str, tuple[str, ...]] = {
++    topic: tuple(name for name in EVENT_REGISTRY if name.startswith(prefixes))
++    for topic, prefixes in _TOPIC_PREFIXES.items()
++}
++
+ _analytics_aggregator: "AnalyticsAggregator | None" = None
+ _report_service: "ReportService | None" = None
+ _analytics_consumer: "AnalyticsConsumer | None" = None
+@@ -75,12 +90,13 @@ class MetricsConfig(BaseSettings):
+ 
+ 
+ class ConsumerConfig(BaseSettings):
+-    """Event consumer configuration."""
++    """Event consumer configuration.
++
++    ``group_id`` selects nothing: the Kafka group is ``ANALYTICS_CONSUMER_GROUP``.
++    """
+     group_id: str = Field(default="analytics-service")
+     batch_size: int = Field(default=100, ge=1, le=1000)
+     batch_timeout_ms: int = Field(default=5000, ge=100, le=60000)
+-    kafka_enabled: bool = Field(default=False)
+-    kafka_bootstrap_servers: str = Field(default="localhost:9092")
+ 
+     model_config = SettingsConfigDict(env_prefix="CONSUMER_", env_file=".env", extra="ignore")
+ 
+@@ -161,7 +177,8 @@ def _create_services(settings: AnalyticsServiceSettings) -> tuple:
+     report_service = ReportService(aggregator)
+ 
+     consumer_config = DomainConsumerConfig(
+-        group_id=settings.consumer.group_id,
++        group_id=ANALYTICS_CONSUMER_GROUP,
++        topics=list(ANALYTICS_SUBSCRIPTIONS),
+         batch_size=settings.consumer.batch_size,
+         batch_timeout_ms=settings.consumer.batch_timeout_ms,
+     )
+@@ -187,95 +204,32 @@ SPEC = ServiceRuntimeSpec(
+ )
+ 
+ 
+-async def start_kafka_ingestion(
+-    runtime: ServiceRuntime,
+-    consumer: AnalyticsConsumer,
+-    settings: AnalyticsServiceSettings,
+-) -> None:
+-    """Wire the Kafka consumer into analytics and expose its state as the ``kafka_consumer`` check.
++def register_analytics_ingestion(plane: ServiceEventPlane, consumer: AnalyticsConsumer) -> None:
++    """Subscribe the analytics handler on the event plane, which owns retry, dead letters and idempotency."""
++    for topic, event_types in ANALYTICS_SUBSCRIPTIONS.items():
++        plane.subscribe(topic, event_types, consumer.handle_event, group_id=ANALYTICS_CONSUMER_GROUP)
++    consumer.bind_ingestion(lambda: plane.readiness()[0])
++    logger.info("analytics_ingestion_registered", topics=list(ANALYTICS_SUBSCRIPTIONS),
++                consumer_group=ANALYTICS_CONSUMER_GROUP)
+ 
+-    Strict environments refuse to start without a working consumer; development and test
+-    report it as a failing readiness check instead. WS-18.9 replaces this with the event plane.
+-    """
+-    if not settings.consumer.kafka_enabled:
+-        if is_strict_environment(settings.service.env):
+-            raise StartupDependencyError(
+-                "kafka", "analytics-service requires its Kafka consumer in strict environments"
+-            )
+ 
+-        async def _disabled() -> tuple[bool, str]:
+-            return False, "kafka consumer disabled"
++def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsumer) -> None:
++    """Register ingestion on the runtime's event plane.
+ 
+-        runtime.register_readiness_check("kafka_consumer", _disabled, critical=True)
+-        return
++    Strict environments refuse to start without a plane. Elsewhere the service starts without
++    ingestion, and the runtime's critical ``event_plane`` readiness check is already failing.
+ 
+-    try:
+-        kafka_settings = KafkaSettings(bootstrap_servers=settings.consumer.kafka_bootstrap_servers)
+-        kafka_consumer = create_kafka_consumer(
+-            group_id=settings.consumer.group_id,
+-            kafka_settings=kafka_settings,
+-        )
+-
+-        # Feed deserialized Kafka events into the analytics processor
+-        async def _kafka_to_analytics(event):
+-            await consumer.process_event(event.model_dump())
+-
+-        kafka_consumer.register_default_handler(_kafka_to_analytics)
+-
+-        # Wire DLQ handler for failed event processing
+-        try:
+-            from solace_events.dead_letter import create_dead_letter_handler
+-            from solace_events.schemas import get_topic_for_event
+-            dlq_pool = None
+-            try:
+-                from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+-                dlq_pool = await ConnectionPoolManager.get_pool()
+-            except Exception:
+-                pass
+-            dlq_handler = create_dead_letter_handler(
+-                consumer_group=settings.consumer.group_id,
+-                postgres_pool=dlq_pool,
+-            )
+-            if hasattr(dlq_handler.store, "ensure_table"):
+-                await dlq_handler.store.ensure_table()
+-
+-            async def _handle_dlq(event, error_msg):
+-                topic = get_topic_for_event(event) or event.event_type
+-                await dlq_handler.handle_failure(
+-                    event=event, original_topic=topic, error=Exception(error_msg),
+-                )
+-
+-            kafka_consumer.set_dead_letter_handler(_handle_dlq)
+-            logger.info("analytics_dlq_handler_configured", postgres=dlq_pool is not None)
+-        except Exception as dlq_err:
+-            logger.warning("analytics_dlq_handler_failed", error_type=type(dlq_err).__name__)
+-
+-        try:
+-            from .consumer import ConsumerConfig as DomainConsumerConfig
+-        except ImportError:
+-            from consumer import ConsumerConfig as DomainConsumerConfig
+-        topics = DomainConsumerConfig().topics
+-        await kafka_consumer.start(topics)
+-        task = asyncio.create_task(kafka_consumer.consume_loop())
+-        runtime.register_background_task("kafka_consumer", task)
+-        runtime.register_shutdown("kafka_consumer", kafka_consumer.stop)
+-
+-        async def _consuming() -> tuple[bool, str]:
+-            return (not task.done()), ("consuming" if not task.done() else "kafka consumer stopped")
+-
+-        runtime.register_readiness_check("kafka_consumer", _consuming, critical=True)
+-        logger.info("analytics_kafka_consumer_started", topics=topics)
+-    except Exception as exc:
+-        if is_strict_environment(settings.service.env):
++    Raises:
++        StartupDependencyError: there is no event plane in a strict environment.
++    """
++    if runtime.event_plane is None:
++        if is_strict_environment(runtime.spec.environment) or is_strict_environment():
+             raise StartupDependencyError(
+-                "kafka", "analytics-service could not start its Kafka consumer"
+-            ) from exc
+-        logger.error("analytics_kafka_consumer_failed", error_type=type(exc).__name__)
+-
+-        async def _not_started() -> tuple[bool, str]:
+-            return False, "kafka consumer not started"
+-
+-        runtime.register_readiness_check("kafka_consumer", _not_started, critical=True)
++                "event_plane", "analytics-service requires the event plane in strict environments"
++            )
++        logger.warning("analytics_ingestion_unavailable", hint="no event plane: no event is counted")
++        return
++    register_analytics_ingestion(runtime.event_plane, consumer)
+ 
+ 
+ @asynccontextmanager
+@@ -287,7 +241,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             "analytics_service_starting",
+             service=settings.service.name,
+             env=settings.service.env,
+-            kafka_enabled=settings.consumer.kafka_enabled,
+         )
+         # REV-12: PHI-encryption exemption (documented). This service persists no
+         # ClinicalBase entities: analytics events live in ClickHouse (not SQLAlchemy).
+@@ -300,7 +253,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         runtime.register_shutdown("analytics_globals", _clear_services)
+         await consumer.start()
+         runtime.register_shutdown("analytics_consumer", consumer.stop)
+-        await start_kafka_ingestion(runtime, consumer, settings)
++        wire_analytics_ingestion(runtime, consumer)
+         logger.info("analytics_service_ready")
+         yield
+ 
+diff --git a/services/analytics-service/tests/test_main.py b/services/analytics-service/tests/test_main.py
+index dd5a6b7..e6c5153 100644
+--- a/services/analytics-service/tests/test_main.py
++++ b/services/analytics-service/tests/test_main.py
+@@ -127,8 +127,6 @@ class TestConsumerConfigSettings:
+         assert config.group_id == "analytics-service"
+         assert config.batch_size == 100
+         assert config.batch_timeout_ms == 5000
+-        assert config.kafka_enabled is False
+-        assert config.kafka_bootstrap_servers == "localhost:9092"
+ 
+ 
+ class TestDependencyGetters:
+diff --git a/services/analytics-service/tests/test_mvp_108_plane_ingestion.py b/services/analytics-service/tests/test_mvp_108_plane_ingestion.py
+new file mode 100644
+index 0000000..b7b47c2
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_108_plane_ingestion.py
+@@ -0,0 +1,219 @@
++"""MVP-108 / MVP-236 / MVP-233: analytics on the event plane (WS-18.9)."""
++from __future__ import annotations
++
++import asyncio
++import inspect
++import sys
++from decimal import Decimal
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++import consumer as consumer_module  # noqa: E402
++import main as analytics_main  # noqa: E402
++from consumer import EventFilter  # noqa: E402
++from solace_events.errors import EventPlaneConfigError, NonRetryableEventError  # noqa: E402
++from solace_events.schemas import (  # noqa: E402
++    EVENT_REGISTRY,
++    CrisisDetectedEvent,
++    DiagnosisCompletedEvent,
++    InterventionDeliveredEvent,
++)
++from solace_events.service_plane import ServiceEventPlane  # noqa: E402
++
++TOPICS = {"solace.sessions", "solace.safety", "solace.assessments", "solace.therapy", "solace.memory",
++          "solace.personality"}
++
++
++class _FakePlane:
++    def __init__(self) -> None:
++        self.subscriptions: list[tuple] = []
++        self.ready = (True, "ok")
++
++    def readiness(self) -> tuple[bool, str]:
++        return self.ready
++
++    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
++        self.subscriptions.append((topic, tuple(event_types), handler, group_id))
++
++
++def _crisis() -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), crisis_level="CRITICAL", trigger_indicators=["category:self_harm"],
++                               detection_layer=3, confidence=Decimal("0.9"), escalation_action="page")
++
++
++def _runtime(environment: str, plane=None) -> SimpleNamespace:
++    return SimpleNamespace(event_plane=plane, spec=SimpleNamespace(environment=environment))
++
++
++def _count(aggregator, metric: str) -> int:
++    return sum(b.count for b in aggregator.store._buckets.get(metric, {}).values())
++
++
++async def test_mvp_108_plane_delivered_event_is_counted(analytics_consumer, analytics_aggregator) -> None:
++    plane = _FakePlane()
++    analytics_main.register_analytics_ingestion(plane, analytics_consumer)
++    assert {s[0] for s in plane.subscriptions} == TOPICS
++    assert {s[3] for s in plane.subscriptions} == {"solace-group-analytics"}
++    safety = next(s for s in plane.subscriptions if s[0] == "solace.safety")
++    assert "safety.crisis.detected" in safety[1]
++    await safety[2](_crisis())
++    buckets = analytics_aggregator.store._buckets["safety.crisis_events"]
++    assert [b.labels for b in buckets.values()] == [{"risk_level": "CRITICAL", "detection_layer": "3"}]
++    assert analytics_consumer.metrics.events_processed == 1
++    assert analytics_consumer.metrics.events_by_category == {"safety": 1}
++
++
++@pytest.mark.parametrize(("topic", "prefixes"), [
++    ("solace.sessions", ("session.",)),
++    ("solace.safety", ("safety.",)),
++    ("solace.assessments", ("diagnosis.",)),
++    ("solace.therapy", ("therapy.", "homework.", "treatment.")),
++    ("solace.memory", ("memory.",)),
++    ("solace.personality", ("personality.",)),
++])
++def test_mvp_108_every_registered_type_of_a_topic_is_subscribed(topic, prefixes) -> None:
++    expected = {name for name in EVENT_REGISTRY if name.startswith(prefixes)}
++    assert expected
++    assert set(analytics_main.ANALYTICS_SUBSCRIPTIONS[topic]) == expected
++    assert set(analytics_main.ANALYTICS_SUBSCRIPTIONS) == TOPICS
++
++
++async def test_mvp_108_typed_events_with_decimals_and_absent_hypothesis_are_counted(
++        analytics_consumer, analytics_aggregator) -> None:
++    await analytics_consumer.handle_event(InterventionDeliveredEvent(
++        user_id=uuid4(), intervention_id=uuid4(), technique="grounding", modality="CBT",
++        user_engagement_score=Decimal("0.5")))
++    await analytics_consumer.handle_event(DiagnosisCompletedEvent(
++        user_id=uuid4(), assessment_id=uuid4(), stepped_care_level=2))
++    assert analytics_consumer.metrics.events_processed == 2
++    assert analytics_consumer.metrics.events_failed == 0
++
++
++async def test_mvp_108_parallel_deliveries_lose_no_count(analytics_consumer, analytics_aggregator) -> None:
++    await asyncio.gather(*(analytics_consumer.handle_event(_crisis()) for _ in range(50)))
++    assert _count(analytics_aggregator, "safety.crisis_events") == 50
++    assert analytics_consumer.metrics.events_processed == 50
++
++
++async def test_mvp_108_handle_event_honours_the_event_filter(analytics_aggregator) -> None:
++    consumer = consumer_module.AnalyticsConsumer(
++        aggregator=analytics_aggregator, event_filter=EventFilter(exclude_event_types=["safety.crisis.detected"]))
++    await consumer.handle_event(_crisis())
++    assert consumer.metrics.events_skipped == 1
++    assert _count(analytics_aggregator, "safety.crisis_events") == 0
++
++
++async def test_mvp_233_aggregator_failure_is_raised_to_the_plane(monkeypatch, analytics_consumer,
++                                                                 analytics_aggregator) -> None:
++    async def _boom(*args, **kwargs):
++        raise RuntimeError("aggregator down")
++
++    monkeypatch.setattr(analytics_aggregator, "track_crisis_event", _boom)
++    log = MagicMock()
++    monkeypatch.setattr(consumer_module, "logger", log)
++    event = _crisis()
++    with pytest.raises(RuntimeError):
++        await analytics_consumer.handle_event(event)
++    assert analytics_consumer.metrics.events_failed == 1
++    assert log.error.call_args.kwargs == {"event_type": "safety.crisis.detected",
++                                          "event_id": str(event.metadata.event_id), "error_type": "RuntimeError"}
++
++
++async def test_mvp_233_malformed_event_is_non_retryable(analytics_consumer) -> None:
++    bad = SimpleNamespace(event_type="safety.crisis.detected",
++                          to_dict=lambda: {"event_type": "safety.crisis.detected", "metadata": {"timestamp": "not-a-time"}})
++    with pytest.raises(NonRetryableEventError) as raised:
++        await analytics_consumer.handle_event(bad)
++    # The message goes into the dead-letter row: fixed text, and no cause that quotes the event.
++    assert str(raised.value) == "event could not be normalised for analytics"
++    assert raised.value.__cause__ is None and raised.value.__suppress_context__
++    assert analytics_consumer.metrics.events_failed == 1
++
++
++def test_mvp_236_no_legacy_consumer_or_in_memory_dlq_path_remains() -> None:
++    source = inspect.getsource(analytics_main)
++    for needle in ("create_dead_letter_handler", "ensure_table", "create_kafka_consumer", "model_dump()"):
++        assert needle not in source, needle
++
++
++def test_mvp_236_strict_without_an_event_plane_fails_startup(analytics_consumer) -> None:
++    from solace_infrastructure.runtime import StartupDependencyError
++
++    with pytest.raises(StartupDependencyError):
++        analytics_main.wire_analytics_ingestion(_runtime("staging"), analytics_consumer)
++
++
++def test_mvp_236_strict_bare_environment_without_a_plane_fails_startup(monkeypatch, analytics_consumer) -> None:
++    from solace_infrastructure.runtime import StartupDependencyError
++
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    with pytest.raises(StartupDependencyError):
++        analytics_main.wire_analytics_ingestion(_runtime("development"), analytics_consumer)
++
++
++def test_mvp_236_development_without_a_plane_warns_and_returns(monkeypatch, analytics_consumer) -> None:
++    log = MagicMock()
++    monkeypatch.setattr(analytics_main, "logger", log)
++    analytics_main.wire_analytics_ingestion(_runtime("development"), analytics_consumer)
++    assert log.warning.call_args.args == ("analytics_ingestion_unavailable",)
++
++
++def test_mvp_236_strict_plane_refuses_a_missing_pool(monkeypatch) -> None:
++    """The dead letters can never fall back to memory in staging or production (WS-18.2 W182-SEC-1, WS-06.8)."""
++    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
++    with pytest.raises(EventPlaneConfigError, match="Postgres pool"):
++        ServiceEventPlane("analytics-service", pool=None, strict=True)
++
++
++def test_mvp_108_lifespan_subscribes_on_the_runtime_plane(monkeypatch) -> None:
++    monkeypatch.setenv("EVENTS_ENABLED", "false")
++    with TestClient(analytics_main.app):
++        group = analytics_main.app.state.runtime.event_plane._groups["solace-group-analytics"]
++        assert set(group.topics) == TOPICS
++        assert group.handlers["safety.crisis.detected"] == [analytics_main.get_analytics_consumer().handle_event]
++
++
++async def test_mvp_108_statistics_and_start_log_name_the_real_subscription(monkeypatch) -> None:
++    """An operator looks up the lag of the group that /consumer/stats names (review R0 SPEC-1, CRITICAL-2)."""
++    monkeypatch.setenv("CONSUMER_GROUP_ID", "analytics-service")  # it selects nothing any more
++    log = MagicMock()
++    monkeypatch.setattr(consumer_module, "logger", log)
++    _, _, consumer = analytics_main._create_services(analytics_main.AnalyticsServiceSettings())
++    plane = _FakePlane()
++    analytics_main.register_analytics_ingestion(plane, consumer)
++    config = (await consumer.get_statistics())["config"]
++    assert {config["group_id"]} == {s[3] for s in plane.subscriptions}
++    assert config["topics"] == [s[0] for s in plane.subscriptions]
++    await consumer.start()
++    await consumer.stop()
++    logged = {call.args[0]: call.kwargs for call in log.info.call_args_list}
++    assert logged["analytics_consumer_initialized"] == {"group_id": "solace-group-analytics"}
++    assert logged["analytics_consumer_started"] == {"topics": config["topics"]}
++
++
++async def test_mvp_108_running_is_the_state_of_the_event_plane(analytics_consumer) -> None:
++    """Not the state of the in-process queue, which runs on while the broker is cut off (review R0 CRITICAL-2)."""
++    plane = _FakePlane()
++    await analytics_consumer.start()
++    try:
++        analytics_main.register_analytics_ingestion(plane, analytics_consumer)
++        assert (await analytics_consumer.get_statistics())["running"] is True
++        plane.ready = (False, "consumer solace-group-analytics cut off from the broker")
++        assert (await analytics_consumer.get_statistics())["running"] is False
++    finally:
++        await analytics_consumer.stop()
++
++
++async def test_mvp_108_running_is_false_without_an_event_plane(analytics_consumer) -> None:
++    await analytics_consumer.start()
++    try:
++        analytics_main.wire_analytics_ingestion(_runtime("development"), analytics_consumer)
++        assert (await analytics_consumer.get_statistics())["running"] is False
++    finally:
++        await analytics_consumer.stop()
+diff --git a/services/analytics-service/tests/test_mvp_110_runtime_adoption.py b/services/analytics-service/tests/test_mvp_110_runtime_adoption.py
+index 5ca274a..ba8519b 100644
+--- a/services/analytics-service/tests/test_mvp_110_runtime_adoption.py
++++ b/services/analytics-service/tests/test_mvp_110_runtime_adoption.py
+@@ -3,27 +3,11 @@ from __future__ import annotations
+ 
+ import sys
+ from pathlib import Path
+-from types import SimpleNamespace
+ 
+-import pytest
+ from fastapi.testclient import TestClient
+ 
+ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+ import main as analytics_main  # noqa: E402
+-from aggregations import AnalyticsAggregator  # noqa: E402
+-from consumer import AnalyticsConsumer  # noqa: E402
+-
+-
+-def _failing_consumer(**kwargs):
+-    raise ConnectionError("broker unreachable")
+-
+-
+-def _kafka_settings(env: str | None = None):
+-    settings = analytics_main.SETTINGS.model_copy(deep=True)
+-    settings.consumer.kafka_enabled = True
+-    if env:
+-        settings.service.env = env
+-    return settings
+ 
+ 
+ def test_if01_analytics_spec_flags() -> None:
+@@ -45,27 +29,6 @@ def test_if01_service_env_accepts_test_and_follows_environment(monkeypatch) -> N
+     assert analytics_main.ServiceConfig().env == "test"
+ 
+ 
+-def test_mvp_110_consumer_failure_is_visible_in_ready(monkeypatch) -> None:
+-    monkeypatch.setattr(analytics_main, "SETTINGS", _kafka_settings())
+-    monkeypatch.setattr(analytics_main, "create_kafka_consumer", _failing_consumer)
+-    with TestClient(analytics_main.app) as client:
+-        response = client.get("/ready")
+-    assert response.status_code == 503
+-    assert response.json()["checks"]["kafka_consumer"]["ok"] is False
+-
+-
+-async def test_mvp_110_consumer_failure_is_fatal_in_strict(monkeypatch) -> None:
+-    from solace_infrastructure.runtime import StartupDependencyError
+-
+-    monkeypatch.setattr(analytics_main, "create_kafka_consumer", _failing_consumer)
+-    runtime = SimpleNamespace(register_readiness_check=lambda *a, **k: None,
+-                              register_background_task=lambda *a, **k: None,
+-                              register_shutdown=lambda *a, **k: None)
+-    with pytest.raises(StartupDependencyError):
+-        await analytics_main.start_kafka_ingestion(
+-            runtime, AnalyticsConsumer(aggregator=AnalyticsAggregator()), _kafka_settings("staging"))
+-
+-
+ def test_fix1_shutdown_runs_clean_and_clears_both_global_sets(monkeypatch) -> None:
+     from unittest.mock import MagicMock
+ 
+diff --git a/tests/realinfra/personality-analytics/test_mvp_108_analytics_kafka_ingestion.py b/tests/realinfra/personality-analytics/test_mvp_108_analytics_kafka_ingestion.py
+new file mode 100644
+index 0000000..1cef77c
+--- /dev/null
++++ b/tests/realinfra/personality-analytics/test_mvp_108_analytics_kafka_ingestion.py
+@@ -0,0 +1,63 @@
++"""MVP-108 on a real broker: a crisis event on solace.safety reaches the analytics counters (WS-18.9)."""
++from __future__ import annotations
++
++import asyncio
++import sys
++from decimal import Decimal
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++
++REPO = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(REPO / "services" / "analytics-service" / "src"))
++import main as analytics_main  # noqa: E402
++from aggregations import AnalyticsAggregator, MetricsStore  # noqa: E402
++from consumer import AnalyticsConsumer, AnalyticsEvent, EventFilter  # noqa: E402
++from solace_events.config import KafkaSettings  # noqa: E402
++from solace_events.schemas import CrisisDetectedEvent  # noqa: E402
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane  # noqa: E402
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def _crisis(level: str) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), crisis_level=level, trigger_indicators=["category:self_harm"],
++                               detection_layer=1, confidence=Decimal("0.8"), escalation_action="page")
++
++
++class _OnlyEvent(EventFilter):
++    """Counts one event: the topic's history belongs to other tests."""
++
++    def __init__(self, event_id: UUID) -> None:
++        super().__init__()
++        self._event_id = event_id
++
++    def should_process(self, event: AnalyticsEvent) -> bool:
++        return event.event_id == self._event_id
++
++
++async def test_mvp_108_crisis_event_on_kafka_is_counted(pg_migrated, kafka_bootstrap) -> None:
++    event, key = _crisis("HIGH"), str(uuid4())
++    # The broker lives for the session and the group reads from the earliest offset, so events of other tests arrive
++    # too. This one stands for them: with the same key it is always delivered first.
++    await kafka_bootstrap.produce("solace.safety", _crisis("CRITICAL"), key=key)
++    store = MetricsStore()
++    consumer = AnalyticsConsumer(aggregator=AnalyticsAggregator(store=store),
++                                 event_filter=_OnlyEvent(event.metadata.event_id))
++    plane = await start_service_event_plane(
++        "analytics-service", pool=pg_migrated.app_pool,
++        kafka_settings=KafkaSettings(bootstrap_servers=kafka_bootstrap.bootstrap), strict=False)
++    try:
++        analytics_main.register_analytics_ingestion(plane, consumer)
++        await kafka_bootstrap.produce("solace.safety", event, key=key)
++        for _ in range(120):
++            if "safety.crisis_events" in store._buckets:
++                break
++            await asyncio.sleep(0.5)
++        counted = [(b.labels, b.count) for b in store._buckets.get("safety.crisis_events", {}).values()]
++        assert counted == [({"risk_level": "HIGH", "detection_layer": "1"}, 1)]
++        assert consumer.metrics.events_skipped >= 1  # the earlier event was delivered, and not counted here
++        assert consumer.metrics.events_failed == 0
++    finally:
++        await shutdown_service_event_plane("analytics-service")
