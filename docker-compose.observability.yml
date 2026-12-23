@@ -1,0 +1,45 @@
+# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
+#
+# Add it after the base files, for example:
+#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
+# Without this file Prometheus still evaluates the rules, but nobody is mailed.
+#
+# It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
+# can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
+# deploy/env/env-contract.yaml. Runbook: docs/runbooks/alerting.md.
+services:
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
+    entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
+    environment:
+      ALERTMANAGER_EMAIL_TO: ${ALERTMANAGER_EMAIL_TO:?ALERTMANAGER_EMAIL_TO must be set}
+      ALERTMANAGER_EMAIL_FROM: ${ALERTMANAGER_EMAIL_FROM:-}
+      ALERTMANAGER_SMTP_SMARTHOST: ${ALERTMANAGER_SMTP_SMARTHOST:?ALERTMANAGER_SMTP_SMARTHOST must be set}
+      ALERTMANAGER_SMTP_USERNAME: ${ALERTMANAGER_SMTP_USERNAME:-}
+      ALERTMANAGER_SMTP_PASSWORD: ${ALERTMANAGER_SMTP_PASSWORD:-}
+      ALERTMANAGER_SMTP_REQUIRE_TLS: ${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}
+    volumes:
+      - ./infrastructure/alertmanager:/etc/alertmanager-src:ro
+      - alertmanager_data:/alertmanager
+    # the rendered config and the SMTP password never reach a disk
+    tmpfs:
+      - /run/alertmanager
+    networks:
+      - monitoring
+    # `docker compose ps alertmanager` shows a hung process as unhealthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  alertmanager_data:

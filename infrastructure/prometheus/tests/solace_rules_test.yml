@@ -1,0 +1,581 @@
+# promtool unit tests for ../rules/solace.yml (MVP-036, WS-04.7), on synthetic series:
+#   docker run --rm -v "$PWD/infrastructure/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v2.47.0 test rules /etc/prometheus/tests/solace_rules_test.yml
+# Every alert has a firing and a silent case. Samples are 15 s apart (4 per minute); "_x40" is a series that does
+# not exist for its first 10 minutes.
+# A counter alert has two parts: one held for an hour, and one with failing="now" that ends 5 minutes after the last
+# failure. The first list of a counter alert names each of them (_held and _now); the later cases refer to them.
+rule_files:
+  - ../rules/solace.yml
+
+evaluation_interval: 15s
+
+tests:
+  # --- CrisisAlertDeliveryFailed -----------------------------------------------------------------------------
+  - name: a failed crisis page fires for its channel only; delivered and fallback_delivered do not
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="failed",channel="email"}'
+        values: '0x40 1x300'
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="delivered",channel="sms"}'
+        values: '0+1x340'
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="fallback_delivered",channel="email"}'
+        values: '_x40 1+1x60'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+      - eval_time: 11m
+        alertname: CrisisAlertDeliveryFailed
+        exp_alerts:
+          - &email_held
+            exp_labels: {severity: page, path: crisis, channel: email}
+            exp_annotations:
+              summary: "A crisis page to a clinician was not delivered on channel email"
+              runbook_url: docs/runbooks/alerting.md#crisisalertdeliveryfailed
+          - &email_now
+            exp_labels: {severity: page, path: crisis, channel: email, failing: now}
+            exp_annotations:
+              summary: "A crisis page to a clinician failed on channel email in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisisalertdeliveryfailed
+      # failing="now" must last for several group_intervals (1m) of Alertmanager, or the failure is never mailed
+      - {eval_time: 15m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held, *email_now]}
+      - {eval_time: 15m15s, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      # the alert outlives an outage of the alert relay, but not for ever
+      - {eval_time: 17m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      - {eval_time: 1h10m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      - {eval_time: 1h17m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+
+  - name: the first failed crisis page fires although the counter is born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="failed",channel="email"}'
+        values: '_x40 1x300'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+      - {eval_time: 10m30s, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held, *email_now]}
+      - {eval_time: 1h10m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      - {eval_time: 1h17m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+
+  - name: only delivered pages, and a failed counter created at 0, stay silent
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="delivered",channel="email"}'
+        values: '_x40 1+1x60'
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="failed",channel="email"}'
+        values: '_x40 0x60'
+    alert_rule_test:
+      - {eval_time: 10m30s, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+      - {eval_time: 20m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+
+  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
+  - name: CrisisAlertDeliveryFailed, a second failure while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alert_delivery_total{service="notification-service",outcome="failed",channel="email"}'
+        values: '0x40 1x79 2x300'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held, *email_now]}
+      - {eval_time: 29m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      - {eval_time: 31m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held, *email_now]}
+      - {eval_time: 36m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      # a full hour after the last failure, not after the first
+      - {eval_time: 1h30m, alertname: CrisisAlertDeliveryFailed, exp_alerts: [*email_held]}
+      - {eval_time: 1h37m, alertname: CrisisAlertDeliveryFailed, exp_alerts: []}
+
+  # --- CrisisOutboxBacklog -----------------------------------------------------------------------------------
+  - name: an event older than 120 s fires after a minute; exactly 120 s does not
+    interval: 15s
+    input_series:
+      - series: 'solace_outbox_oldest_pending_seconds{service="safety-service"}'
+        values: '0x20 121x20'
+      - series: 'solace_outbox_oldest_pending_seconds{service="user-service"}'
+        values: '120x40'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: CrisisOutboxBacklog, exp_alerts: []}
+      - eval_time: 6m30s
+        alertname: CrisisOutboxBacklog
+        exp_alerts: &outbox
+          - exp_labels: {severity: page, path: crisis, service: safety-service}
+            exp_annotations:
+              summary: "The oldest unsent event of safety-service has waited more than 2 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisisoutboxbacklog
+
+  - name: a restart of the service does not resolve its firing backlog alert; an empty outbox does
+    interval: 15s
+    input_series:
+      - series: 'solace_outbox_oldest_pending_seconds{service="safety-service"}'
+        values: '300x20 stale _x3 0x1 400x20 0x40'
+    alert_rule_test:
+      - {eval_time: 5m45s, alertname: CrisisOutboxBacklog, exp_alerts: *outbox}
+      - {eval_time: 6m30s, alertname: CrisisOutboxBacklog, exp_alerts: *outbox}
+      - {eval_time: 7m, alertname: CrisisOutboxBacklog, exp_alerts: *outbox}
+      - {eval_time: 18m, alertname: CrisisOutboxBacklog, exp_alerts: []}
+
+  # --- NotificationConsumerLag -------------------------------------------------------------------------------
+  - name: a lag of 11 for 5 minutes fires once, however many planes export it
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.users"}'
+        values: '11x40'
+      - series: 'solace_consumer_lag{service="safety-service",group="solace-group-notifications",topic="solace.users"}'
+        values: '11x40'
+    alert_rule_test:
+      - {eval_time: 4m30s, alertname: NotificationConsumerLag, exp_alerts: []}
+      - eval_time: 5m30s
+        alertname: NotificationConsumerLag
+        exp_alerts: &lag
+          - exp_labels: {severity: page, path: crisis, group: solace-group-notifications, topic: solace.users}
+            exp_annotations:
+              summary: "Consumer group solace-group-notifications is more than 10 messages behind on solace.users"
+              runbook_url: docs/runbooks/alerting.md#notificationconsumerlag
+
+  - name: a restart of the only plane that exports the lag does not resolve the firing alert; catching up does
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.users"}'
+        values: '20x40 stale _x5 20x20 0x40'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: NotificationConsumerLag, exp_alerts: *lag}
+      - {eval_time: 12m30s, alertname: NotificationConsumerLag, exp_alerts: *lag}
+      - {eval_time: 25m, alertname: NotificationConsumerLag, exp_alerts: []}
+
+  - name: a lag of 10, a lag of 6 seen by two planes, and another group's lag stay silent
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.users"}'
+        values: '10x60'
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '6x60'
+      - series: 'solace_consumer_lag{service="safety-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '6x60'
+      - series: 'solace_consumer_lag{service="analytics-service",group="solace-group-analytics",topic="solace.safety"}'
+        values: '500x60'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: NotificationConsumerLag, exp_alerts: []}
+
+  # --- CrisisConsumerStalled (crisis-review F13) -------------------------------------------------------------
+  - name: a lag of 4 on solace.safety for 3 minutes fires once, seen by two planes
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '4x40'
+      - series: 'solace_consumer_lag{service="safety-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '4x40'
+    alert_rule_test:
+      - {eval_time: 2m30s, alertname: CrisisConsumerStalled, exp_alerts: []}
+      - eval_time: 3m
+        alertname: CrisisConsumerStalled
+        exp_alerts: &stalled
+          - exp_labels: {severity: page, path: crisis, group: solace-group-notifications, topic: solace.safety}
+            exp_annotations:
+              summary: "Consumer group solace-group-notifications has not caught up on solace.safety for 3 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisisconsumerstalled
+      - {eval_time: 10m, alertname: NotificationConsumerLag, exp_alerts: []}
+
+  - name: a short gap in the lag does not resolve a firing stall; catching up does
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '4x20 stale _x5 4x20 0x40'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: CrisisConsumerStalled, exp_alerts: *stalled}
+      - {eval_time: 7m30s, alertname: CrisisConsumerStalled, exp_alerts: *stalled}
+      - {eval_time: 20m, alertname: CrisisConsumerStalled, exp_alerts: []}
+
+  - name: the stall still fires when notification-service is down and only another plane exports the lag
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '0x8 _x40'
+      - series: 'solace_consumer_lag{service="safety-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '0x8 1x40'
+    alert_rule_test:
+      - {eval_time: 6m, alertname: CrisisConsumerStalled, exp_alerts: *stalled}
+
+  - name: a lag of 4 for one evaluation, then 0, and lag on another topic stay silent
+    interval: 15s
+    input_series:
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '0x4 4 0x40'
+      - series: 'solace_consumer_lag{service="notification-service",group="solace-group-notifications",topic="solace.users"}'
+        values: '4x45'
+    alert_rule_test:
+      - {eval_time: 1m15s, alertname: CrisisConsumerStalled, exp_alerts: []}
+      - {eval_time: 4m30s, alertname: CrisisConsumerStalled, exp_alerts: []}
+      - {eval_time: 10m, alertname: CrisisConsumerStalled, exp_alerts: []}
+
+  # --- DLQUnresolved -----------------------------------------------------------------------------------------
+  - name: one unresolved dead letter fires after a minute; 0 does not
+    interval: 15s
+    input_series:
+      - series: 'solace_dlq_unresolved{service="notification-service",group="solace-group-notifications"}'
+        values: '0x20 1x20'
+      - series: 'solace_dlq_unresolved{service="analytics-service",group="solace-group-analytics"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: DLQUnresolved, exp_alerts: []}
+      # nonzero since 5m15s, but not for a minute yet
+      - {eval_time: 6m, alertname: DLQUnresolved, exp_alerts: []}
+      - eval_time: 6m30s
+        alertname: DLQUnresolved
+        exp_alerts: &dlq
+          - exp_labels: {severity: page, path: crisis, group: solace-group-notifications}
+            exp_annotations:
+              summary: "Consumer group solace-group-notifications has unresolved dead-letter messages"
+              runbook_url: docs/runbooks/alerting.md#dlqunresolved
+
+  - name: a restart of the consumer does not resolve its firing dead-letter alert; a replayed message does
+    interval: 15s
+    input_series:
+      - series: 'solace_dlq_unresolved{service="notification-service",group="solace-group-notifications"}'
+        values: '1x20 stale _x3 0x1 1x20 0x40'
+    alert_rule_test:
+      - {eval_time: 5m45s, alertname: DLQUnresolved, exp_alerts: *dlq}
+      - {eval_time: 6m45s, alertname: DLQUnresolved, exp_alerts: *dlq}
+      - {eval_time: 18m, alertname: DLQUnresolved, exp_alerts: []}
+
+  # --- CrisisAlertsUnacknowledged ----------------------------------------------------------------------------
+  - name: an unacknowledged crisis alert fires after 20 minutes
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x100'
+    alert_rule_test:
+      - {eval_time: 19m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - eval_time: 20m30s
+        alertname: CrisisAlertsUnacknowledged
+        exp_alerts: &unacknowledged
+          - exp_labels: {severity: page, path: crisis}
+            exp_annotations:
+              summary: "A crisis alert has had no clinician acknowledgement for 20 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisisalertsunacknowledged
+
+  # A restarted notification-service exports the gauge's initial 0 until the first sweep of the re-pager (30 s).
+  - name: restarts of notification-service do not restart the 20 minutes
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x59 stale stale 0x2 1x66 stale stale 0x2 1x30'
+    alert_rule_test:
+      - {eval_time: 19m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - {eval_time: 20m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 33m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 34m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 38m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+
+  - name: a restart between two scrapes, without a missed one, does not restart the 20 minutes either
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x59 0x1 1x60'
+    alert_rule_test:
+      - {eval_time: 20m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+
+  - name: an outage of notification-service neither resolves nor delays the alert
+    interval: 15s
+    input_series:
+      # down from 10m15s to 50m, then up again with the crisis still open
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x40 stale _x158 0x2 1x30'
+    alert_rule_test:
+      - {eval_time: 19m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - {eval_time: 20m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 45m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 50m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 55m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+
+  - name: the alert survives an outage of 6 hours, as the rule and the runbook promise, and no longer
+    interval: 15s
+    input_series:
+      # last seen, unacknowledged, at 25m
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x100 stale _x1500'
+    alert_rule_test:
+      - {eval_time: 1h40m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 5h, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 6h20m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 6h30m, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+
+  - name: an acknowledgement resolves the firing alert within about 2 minutes
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x100 0x60'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: CrisisAlertsUnacknowledged, exp_alerts: *unacknowledged}
+      - {eval_time: 27m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+
+  - name: a crisis alert acknowledged during a restart, and a restart without one, stay silent
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '0x20 1x40 stale _x3 0x100 stale _x3 0x100'
+    alert_rule_test:
+      - {eval_time: 26m, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - {eval_time: 45m, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+
+  - name: a crisis alert acknowledged after 15 minutes stays silent
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '1x60 0x60'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - {eval_time: 20m30s, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+      - {eval_time: 25m, alertname: CrisisAlertsUnacknowledged, exp_alerts: []}
+
+  # --- CrisisEventPublishFailures ----------------------------------------------------------------------------
+  - name: publish failures fire per service, on an existing counter and on one born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_event_publish_failures_total{service="safety-service"}'
+        values: '0x40 1x300'
+      - series: 'solace_event_publish_failures_total{service="orchestrator-service"}'
+        values: '_x40 1x300'
+      - series: 'solace_event_publish_failures_total{service="user-service"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: CrisisEventPublishFailures, exp_alerts: []}
+      - eval_time: 11m
+        alertname: CrisisEventPublishFailures
+        exp_alerts:
+          - &publish_safety_held
+            exp_labels: {severity: page, path: crisis, service: safety-service}
+            exp_annotations:
+              summary: "safety-service failed to publish events to Kafka"
+              runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+          - &publish_safety_now
+            exp_labels: {severity: page, path: crisis, service: safety-service, failing: now}
+            exp_annotations:
+              summary: "safety-service failed to publish events to Kafka in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+          - &publish_orchestrator_held
+            exp_labels: {severity: page, path: crisis, service: orchestrator-service}
+            exp_annotations:
+              summary: "orchestrator-service failed to publish events to Kafka"
+              runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+          - &publish_orchestrator_now
+            exp_labels: {severity: page, path: crisis, service: orchestrator-service, failing: now}
+            exp_annotations:
+              summary: "orchestrator-service failed to publish events to Kafka in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+      - {eval_time: 1h10m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held, *publish_orchestrator_held]}
+      - {eval_time: 1h17m, alertname: CrisisEventPublishFailures, exp_alerts: []}
+
+  # Without 5 minutes of history (an empty or stopped Prometheus) every counter above 0 looks new and fires once.
+  - name: CrisisEventPublishFailures, an old total stays silent once its first hour is over, and only a new failure fires again
+    interval: 15s
+    input_series:
+      - series: 'solace_event_publish_failures_total{service="user-service"}'
+        values: '3x340'
+      - series: 'solace_event_publish_failures_total{service="orchestrator-service"}'
+        values: '3x300 4x40'
+    alert_rule_test:
+      - {eval_time: 1h10m, alertname: CrisisEventPublishFailures, exp_alerts: []}
+      - eval_time: 1h16m
+        alertname: CrisisEventPublishFailures
+        exp_alerts: [*publish_orchestrator_held, *publish_orchestrator_now]
+
+  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
+  - name: CrisisEventPublishFailures, a second failure while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_event_publish_failures_total{service="safety-service"}'
+        values: '0x40 1x79 2x300'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held, *publish_safety_now]}
+      - {eval_time: 29m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held]}
+      - {eval_time: 31m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held, *publish_safety_now]}
+      - {eval_time: 36m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held]}
+      # a full hour after the last failure, not after the first
+      - {eval_time: 1h30m, alertname: CrisisEventPublishFailures, exp_alerts: [*publish_safety_held]}
+      - {eval_time: 1h37m, alertname: CrisisEventPublishFailures, exp_alerts: []}
+
+  # --- CrisisMetricMissing -----------------------------------------------------------------------------------
+  - name: a gauge that a crisis rule needs and nobody exports fires after 10 minutes, once per metric
+    interval: 15s
+    input_series:
+      - series: 'up{job="solace-services",instance="notification-service:8003",service="notification-service"}'
+        values: '1x60'
+      # the same metrics for another service, group or topic do not count
+      - series: 'solace_outbox_oldest_pending_seconds{service="user-service"}'
+        values: '0x60'
+      - series: 'solace_consumer_lag{service="safety-service",group="solace-group-analytics",topic="solace.safety"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 9m30s, alertname: CrisisMetricMissing, exp_alerts: []}
+      - eval_time: 10m30s
+        alertname: CrisisMetricMissing
+        exp_alerts:
+          - exp_labels: {severity: page, path: crisis, metric: solace_crisis_alerts_unacknowledged, service: notification-service}
+            exp_annotations: &missing
+              summary: "A metric that a crisis alert needs is missing, so that alert cannot fire"
+              runbook_url: docs/runbooks/alerting.md#crisismetricmissing
+          - exp_labels: {severity: page, path: crisis, metric: solace_consumer_lag, group: solace-group-notifications, topic: solace.safety}
+            exp_annotations: *missing
+          - exp_labels: {severity: page, path: crisis, metric: solace_outbox_oldest_pending_seconds, service: safety-service}
+            exp_annotations: *missing
+
+  - name: gauges at 0 are not missing, and a restart is too short to matter
+    interval: 15s
+    input_series:
+      - series: 'solace_crisis_alerts_unacknowledged{service="notification-service"}'
+        values: '0x40 stale _x8 0x60'
+      - series: 'solace_consumer_lag{service="user-service",group="solace-group-notifications",topic="solace.safety"}'
+        values: '0x120'
+      - series: 'solace_outbox_oldest_pending_seconds{service="safety-service"}'
+        values: '0x120'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: CrisisMetricMissing, exp_alerts: []}
+      - {eval_time: 25m, alertname: CrisisMetricMissing, exp_alerts: []}
+
+  # --- ServiceNotReady ---------------------------------------------------------------------------------------
+  - name: a dead target and a not-ready service fire after 2 minutes; a ready one does not
+    interval: 15s
+    input_series:
+      - series: 'up{job="solace-services",instance="notification-service:8003",service="notification-service"}'
+        values: '1x20 0x20'
+      - series: 'solace_service_ready{job="solace-services",instance="notification-service:8003",service="notification-service"}'
+        values: '1x20 _x20'
+      - series: 'up{job="solace-services",instance="safety-service:8002",service="safety-service"}'
+        values: '1x40'
+      - series: 'solace_service_ready{job="solace-services",instance="safety-service:8002",service="safety-service"}'
+        values: '1x20 0x20'
+      - series: 'up{job="solace-services",instance="user-service:8001",service="user-service"}'
+        values: '1x40'
+      - series: 'solace_service_ready{job="solace-services",instance="user-service:8001",service="user-service"}'
+        values: '1x40'
+      - series: 'up{job="another-job",instance="elsewhere:1"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 6m30s, alertname: ServiceNotReady, exp_alerts: []}
+      - eval_time: 8m
+        alertname: ServiceNotReady
+        exp_alerts:
+          - exp_labels: {severity: page, job: solace-services, instance: "notification-service:8003", service: notification-service}
+            exp_annotations:
+              summary: "notification-service is down or not ready"
+              runbook_url: docs/runbooks/alerting.md#servicenotready
+          - exp_labels: {severity: page, job: solace-services, instance: "safety-service:8002", service: safety-service}
+            exp_annotations:
+              summary: "safety-service is down or not ready"
+              runbook_url: docs/runbooks/alerting.md#servicenotready
+
+  # --- RateLimitBackendErrors (D-26) -------------------------------------------------------------------------
+  - name: rate-limit backend errors fire per service, on an existing counter and on one born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_rate_limit_backend_errors_total{service="user-service"}'
+        values: '_x40 1x300'
+      - series: 'solace_rate_limit_backend_errors_total{service="orchestrator-service"}'
+        values: '0x40 5x300'
+      - series: 'solace_rate_limit_backend_errors_total{service="memory-service"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: RateLimitBackendErrors, exp_alerts: []}
+      - eval_time: 11m
+        alertname: RateLimitBackendErrors
+        exp_alerts:
+          - &ratelimit_user_held
+            exp_labels: {severity: page, service: user-service}
+            exp_annotations:
+              summary: "user-service could not reach the rate-limit backend"
+              runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+          - &ratelimit_user_now
+            exp_labels: {severity: page, service: user-service, failing: now}
+            exp_annotations:
+              summary: "user-service could not reach the rate-limit backend in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+          - &ratelimit_orchestrator_held
+            exp_labels: {severity: page, service: orchestrator-service}
+            exp_annotations:
+              summary: "orchestrator-service could not reach the rate-limit backend"
+              runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+          - &ratelimit_orchestrator_now
+            exp_labels: {severity: page, service: orchestrator-service, failing: now}
+            exp_annotations:
+              summary: "orchestrator-service could not reach the rate-limit backend in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+      - {eval_time: 1h10m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held, *ratelimit_orchestrator_held]}
+      - {eval_time: 1h17m, alertname: RateLimitBackendErrors, exp_alerts: []}
+
+  # Without 5 minutes of history (an empty or stopped Prometheus) every counter above 0 looks new and fires once.
+  - name: RateLimitBackendErrors, an old total stays silent once its first hour is over, and only a new failure fires again
+    interval: 15s
+    input_series:
+      - series: 'solace_rate_limit_backend_errors_total{service="user-service"}'
+        values: '3x340'
+      - series: 'solace_rate_limit_backend_errors_total{service="orchestrator-service"}'
+        values: '3x300 4x40'
+    alert_rule_test:
+      - {eval_time: 1h10m, alertname: RateLimitBackendErrors, exp_alerts: []}
+      - eval_time: 1h16m
+        alertname: RateLimitBackendErrors
+        exp_alerts: [*ratelimit_orchestrator_held, *ratelimit_orchestrator_now]
+
+  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
+  - name: RateLimitBackendErrors, a second failure while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_rate_limit_backend_errors_total{service="user-service"}'
+        values: '0x40 1x79 2x300'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held, *ratelimit_user_now]}
+      - {eval_time: 29m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held]}
+      - {eval_time: 31m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held, *ratelimit_user_now]}
+      - {eval_time: 36m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held]}
+      # a full hour after the last failure, not after the first
+      - {eval_time: 1h30m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held]}
+      - {eval_time: 1h37m, alertname: RateLimitBackendErrors, exp_alerts: []}
+
+  # --- TokenRevocationCheckErrors ----------------------------------------------------------------------------
+  - name: failed revocation checks fire for the target's service, on an existing counter and on one born at 1
+    interval: 15s
+    input_series:
+      - series: 'solace_token_revocation_check_errors_total{job="solace-services",instance="user-service:8001",service="user-service"}'
+        values: '0x40 1x300'
+      - series: 'solace_token_revocation_check_errors_total{job="solace-services",instance="memory-service:8005",service="memory-service"}'
+        values: '_x40 1x300'
+      - series: 'solace_token_revocation_check_errors_total{job="solace-services",instance="safety-service:8002",service="safety-service"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
+      - eval_time: 11m
+        alertname: TokenRevocationCheckErrors
+        exp_alerts:
+          - &revocation_user_held
+            exp_labels: {severity: page, service: user-service}
+            exp_annotations:
+              summary: "user-service could not check whether a token is revoked"
+              runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+          - &revocation_user_now
+            exp_labels: {severity: page, service: user-service, failing: now}
+            exp_annotations:
+              summary: "user-service could not check whether a token is revoked in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+          - &revocation_memory_held
+            exp_labels: {severity: page, service: memory-service}
+            exp_annotations:
+              summary: "memory-service could not check whether a token is revoked"
+              runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+          - &revocation_memory_now
+            exp_labels: {severity: page, service: memory-service, failing: now}
+            exp_annotations:
+              summary: "memory-service could not check whether a token is revoked in the last 5 minutes"
+              runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+      - {eval_time: 1h10m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held, *revocation_memory_held]}
+      - {eval_time: 1h17m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
+
+  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
+  - name: TokenRevocationCheckErrors, a second failure while the first one is still held is visible as a new alert
+    interval: 15s
+    input_series:
+      - series: 'solace_token_revocation_check_errors_total{job="solace-services",instance="user-service:8001",service="user-service"}'
+        values: '0x40 1x79 2x300'
+    alert_rule_test:
+      - {eval_time: 11m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held, *revocation_user_now]}
+      - {eval_time: 29m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
+      - {eval_time: 31m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held, *revocation_user_now]}
+      - {eval_time: 36m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
+      # a full hour after the last failure, not after the first
+      - {eval_time: 1h30m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
+      - {eval_time: 1h37m, alertname: TokenRevocationCheckErrors, exp_alerts: []}

@@ -1,0 +1,263 @@
+# Solace-AI alert rules (MVP-036, WS-04.7). Unit tests: ../tests/solace_rules_test.yml (promtool).
+#
+# Labels: severity "page" on every rule; path "crisis" on the rules that watch the way from a detected crisis to
+# a clinician (Alertmanager repeats those every hour, the others every four hours).
+# Annotations may template only service, group, topic and channel: never a user id, an address or message text.
+#
+# keep_firing_for: 1h on the counter rules. One failure is over for increase() after 5 minutes, and Alertmanager
+# never mails an alert that ended before it was first sent. The hour lets the alert outlive an outage of
+# the alert relay or of Alertmanager. 5m on the gauge rules: a gauge disappears, or is 0, while its service
+# restarts, and that must not mail RESOLVED.
+#
+# The hour also hides a later failure: Alertmanager mails a group again before its repeat_interval only when the set
+# of alerts in it changes, and a held alert does not change. So every counter rule has a twin with the same name and
+# expression, no hold, and failing="now". It ends 5 minutes after the last failure and comes back with the next one,
+# in the same mail group. Keep the two expressions equal.
+# Alertmanager compares the set only once per group_interval (1m), against the last mail that went out. A failure less
+# than 7 minutes after the last one (5 minutes, two 15 s steps and one group_interval) can therefore find the twin
+# unchanged and send no mail of its own, and so can one during a mail outage. The runbook says how to see those.
+#
+# The counter rules have two arms. increase() is 0 for a labelled counter whose first sample is already 1, which
+# is how the first failure after a start looks. The second arm (a series with a value above 0 that did not exist
+# 5 minutes ago) catches it.
+groups:
+  - name: solace-crisis-path
+    rules:
+      - alert: CrisisAlertDeliveryFailed
+        expr: |
+          sum by (channel) (increase(solace_crisis_alert_delivery_total{outcome="failed"}[5m])) > 0
+          or
+          sum by (channel) (
+            solace_crisis_alert_delivery_total{outcome="failed"}
+            unless
+            solace_crisis_alert_delivery_total{outcome="failed"} offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "A crisis page to a clinician was not delivered on channel {{ $labels.channel }}"
+          runbook_url: docs/runbooks/alerting.md#crisisalertdeliveryfailed
+
+      - alert: CrisisAlertDeliveryFailed
+        expr: |
+          sum by (channel) (increase(solace_crisis_alert_delivery_total{outcome="failed"}[5m])) > 0
+          or
+          sum by (channel) (
+            solace_crisis_alert_delivery_total{outcome="failed"}
+            unless
+            solace_crisis_alert_delivery_total{outcome="failed"} offset 5m
+          ) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "A crisis page to a clinician failed on channel {{ $labels.channel }} in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisalertdeliveryfailed
+
+      - alert: CrisisOutboxBacklog
+        expr: max by (service) (solace_outbox_oldest_pending_seconds) > 120
+        for: 1m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "The oldest unsent event of {{ $labels.service }} has waited more than 2 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisoutboxbacklog
+
+      # max, not sum: every event plane samples this group's lag, so the same lag is exported many times
+      - alert: NotificationConsumerLag
+        expr: max by (group, topic) (solace_consumer_lag{group="solace-group-notifications"}) > 10
+        for: 5m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "Consumer group {{ $labels.group }} is more than 10 messages behind on {{ $labels.topic }}"
+          runbook_url: docs/runbooks/alerting.md#notificationconsumerlag
+
+      # one stuck crisis turn is only 4 messages, so the volume rule above never sees it
+      - alert: CrisisConsumerStalled
+        expr: max by (group, topic) (solace_consumer_lag{group="solace-group-notifications",topic="solace.safety"}) > 0
+        for: 3m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "Consumer group {{ $labels.group }} has not caught up on {{ $labels.topic }} for 3 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisconsumerstalled
+
+      - alert: DLQUnresolved
+        expr: sum by (group) (solace_dlq_unresolved) > 0
+        for: 1m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "Consumer group {{ $labels.group }} has unresolved dead-letter messages"
+          runbook_url: docs/runbooks/alerting.md#dlqunresolved
+
+      # Only notification-service exports this gauge, and after a start it is 0 until the first sweep of the
+      # re-pager (every 30 s at most). So the rule works on the last state that is certain: a value above 0 counts
+      # at once, 0 counts only after 2 minutes of it without a gap (7 of 8 scrapes), and while nothing certain is
+      # known the previous state stands, for up to 6 hours. A restart or an outage is not an acknowledgement.
+      - alert: CrisisAlertsUnacknowledged
+        expr: |
+          last_over_time(
+            (
+              max(solace_crisis_alerts_unacknowledged) > 0
+              or
+              (
+                max(max_over_time(solace_crisis_alerts_unacknowledged[2m])) == 0
+                and
+                max(count_over_time(solace_crisis_alerts_unacknowledged[2m])) >= 7
+              )
+            )[6h:15s]
+          ) > 0
+        for: 20m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "A crisis alert has had no clinician acknowledgement for 20 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisisalertsunacknowledged
+
+      - alert: CrisisEventPublishFailures
+        expr: |
+          sum by (service) (increase(solace_event_publish_failures_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_event_publish_failures_total
+            unless
+            solace_event_publish_failures_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "{{ $labels.service }} failed to publish events to Kafka"
+          runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+
+      - alert: CrisisEventPublishFailures
+        expr: |
+          sum by (service) (increase(solace_event_publish_failures_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_event_publish_failures_total
+            unless
+            solace_event_publish_failures_total offset 5m
+          ) > 0
+        labels:
+          severity: page
+          path: crisis
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} failed to publish events to Kafka in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#crisiseventpublishfailures
+
+      # A rule on a renamed or unexported gauge never fires. These gauges must always exist, at 0 when all is well.
+      # The counters are not listed: a labelled counter has no series before its first increment.
+      - alert: CrisisMetricMissing
+        expr: |
+          label_replace(
+            absent(solace_crisis_alerts_unacknowledged{service="notification-service"}),
+            "metric", "solace_crisis_alerts_unacknowledged", "", "")
+          or
+          label_replace(
+            absent(solace_consumer_lag{group="solace-group-notifications",topic="solace.safety"}),
+            "metric", "solace_consumer_lag", "", "")
+          or
+          label_replace(
+            absent(solace_outbox_oldest_pending_seconds{service="safety-service"}),
+            "metric", "solace_outbox_oldest_pending_seconds", "", "")
+        for: 10m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "A metric that a crisis alert needs is missing, so that alert cannot fire"
+          runbook_url: docs/runbooks/alerting.md#crisismetricmissing
+
+  - name: solace-services
+    rules:
+      - alert: ServiceNotReady
+        expr: (up{job="solace-services"} == 0) or (solace_service_ready == 0)
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} is down or not ready"
+          runbook_url: docs/runbooks/alerting.md#servicenotready
+
+      # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
+      - alert: RateLimitBackendErrors
+        expr: |
+          sum by (service) (increase(solace_rate_limit_backend_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_rate_limit_backend_errors_total
+            unless
+            solace_rate_limit_backend_errors_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} could not reach the rate-limit backend"
+          runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+
+      - alert: RateLimitBackendErrors
+        expr: |
+          sum by (service) (increase(solace_rate_limit_backend_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_rate_limit_backend_errors_total
+            unless
+            solace_rate_limit_backend_errors_total offset 5m
+          ) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} could not reach the rate-limit backend in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#ratelimitbackenderrors
+
+      # the metric has no labels of its own; service comes from the scrape target
+      - alert: TokenRevocationCheckErrors
+        expr: |
+          sum by (service) (increase(solace_token_revocation_check_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_token_revocation_check_errors_total
+            unless
+            solace_token_revocation_check_errors_total offset 5m
+          ) > 0
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} could not check whether a token is revoked"
+          runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
+
+      - alert: TokenRevocationCheckErrors
+        expr: |
+          sum by (service) (increase(solace_token_revocation_check_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_token_revocation_check_errors_total
+            unless
+            solace_token_revocation_check_errors_total offset 5m
+          ) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors

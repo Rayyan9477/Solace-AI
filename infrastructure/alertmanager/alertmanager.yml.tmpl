@@ -1,0 +1,35 @@
+# Alertmanager configuration template (MVP-036, WS-04.7). render-config.sh replaces the __ALERTMANAGER_*__ names
+# (each value escaped for a single-quoted YAML string) and drops the smtp_auth_ lines when no login is set.
+# Every alert goes to the one operations mailbox. Mails hold alert labels and annotations only, and the rules
+# put only service, group, topic, channel and metric names there.
+global:
+  smtp_smarthost: '__ALERTMANAGER_SMTP_SMARTHOST__'
+  smtp_from: '__ALERTMANAGER_EMAIL_FROM__'
+  smtp_require_tls: __ALERTMANAGER_SMTP_REQUIRE_TLS__
+  smtp_auth_username: '__ALERTMANAGER_SMTP_USERNAME__'
+  smtp_auth_password_file: /run/alertmanager/smtp_password
+
+route:
+  receiver: ops-email
+  group_by: [alertname, service]
+  group_wait: 30s
+  # How often Alertmanager looks for a change in a group. A failing="now" alert can last only 285 s, and one that
+  # comes and goes between two looks is never mailed (rules/solace.yml), so keep this well below that.
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['path="crisis"']
+      repeat_interval: 1h
+
+receivers:
+  - name: ops-email
+    email_configs:
+      - to: '__ALERTMANAGER_EMAIL_TO__'
+        send_resolved: true
+        headers:
+          Subject: '[Solace ALERT {{ .Status | toUpper }}] {{ .CommonLabels.alertname }} {{ .CommonLabels.service }}'
+        # Alertmanager sends HTML only unless text is set; __text_alert_list is its own plain-text list
+        text: |-
+          {{ if .Alerts.Firing }}Firing:
+          {{ template "__text_alert_list" .Alerts.Firing }}{{ end }}{{ if .Alerts.Resolved }}Resolved:
+          {{ template "__text_alert_list" .Alerts.Resolved }}{{ end }}

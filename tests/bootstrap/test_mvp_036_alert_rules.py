@@ -1,0 +1,327 @@
+# tests/bootstrap/test_mvp_036_alert_rules.py
+"""MVP-036 (part 2): crisis-path alert rules exist, reference real metric names, carry no user data,
+fire under promtool series fixtures, and Alertmanager routes them to the ops mailbox.
+
+Live delivery (Prometheus -> Alertmanager -> SMTP) is proved by WS-05.9 on the e2e stack (R-11, R-18)."""
+import math, re, subprocess
+from pathlib import Path
+import pytest, yaml
+
+REPO = Path(__file__).resolve().parents[2]
+RULES = REPO / "infrastructure/prometheus/rules/solace.yml"
+RULE_TESTS = REPO / "infrastructure/prometheus/tests/solace_rules_test.yml"
+ALERTMANAGER_DIR = REPO / "infrastructure/alertmanager"
+W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total", "CrisisOutboxBacklog": "solace_outbox_oldest_pending_seconds",
+             "NotificationConsumerLag": "solace_consumer_lag", "CrisisConsumerStalled": "solace_consumer_lag", "DLQUnresolved": "solace_dlq_unresolved",
+             "CrisisAlertsUnacknowledged": "solace_crisis_alerts_unacknowledged", "CrisisEventPublishFailures": "solace_event_publish_failures_total",
+             "ServiceNotReady": "solace_service_ready",
+             # D-26 and session revocation: requested by WS-07.7 and WS-07.5
+             "RateLimitBackendErrors": "solace_rate_limit_backend_errors_total",
+             "TokenRevocationCheckErrors": "solace_token_revocation_check_errors_total",
+             # a renamed or unexported gauge would silence a crisis rule for ever
+             "CrisisMetricMissing": "solace_crisis_alerts_unacknowledged"}
+CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
+               "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
+HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
+COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors")
+
+def _all_rules():
+    return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
+
+def _rules():
+    # a counter alert has a second rule of the same name, labelled failing="now"
+    return {r["alert"]: r for r in _all_rules() if "failing" not in r["labels"]}
+
+def test_every_w1_alert_exists_and_uses_its_metric():
+    rules = _rules()
+    for alert, metric in W1_ALERTS.items():
+        assert metric in rules[alert]["expr"], alert
+        assert rules[alert]["labels"]["severity"] == "page"
+    assert 'up{job="solace-services"} == 0' in rules["ServiceNotReady"]["expr"]
+
+def test_only_the_crisis_path_rules_carry_the_crisis_label():
+    # Alertmanager repeats path="crisis" every hour, everything else every four
+    assert {a for a, r in _rules().items() if r["labels"].get("path") == "crisis"} == CRISIS_PATH
+
+def test_crisis_review_f13_lag_rules_use_max_and_the_stall_rule_fires_on_any_lag():
+    rules = _rules()
+    for alert in ("NotificationConsumerLag", "CrisisConsumerStalled"):
+        assert rules[alert]["expr"].lstrip().startswith("max by (group, topic)"), alert   # several planes export the pair
+    stalled = rules["CrisisConsumerStalled"]
+    assert 'topic="solace.safety"' in stalled["expr"] and stalled["expr"].rstrip().endswith("> 0")
+    assert stalled["for"] == "3m" and stalled["labels"]["path"] == "crisis"
+
+def test_counter_alerts_also_catch_a_series_born_at_one():
+    # increase() is 0 for a labelled counter whose first sample is already 1: without the second arm the
+    # first failed crisis page would alert nobody
+    for alert in COUNTER_ALERTS:
+        expr = _rules()[alert]["expr"]
+        assert "increase(" in expr and re.search(r"\bor\b[\s\S]*\bunless\b[\s\S]*offset 5m", expr), alert
+
+def test_an_alert_outlives_a_relay_outage_and_a_restart_of_the_exporting_service():
+    # Alertmanager drops an alert that ends before its first mail got out, and a relay outage can last longer than that
+    rules = _rules()
+    for alert in COUNTER_ALERTS:
+        assert rules[alert]["keep_firing_for"] == "1h", alert
+    # a gauge disappears while its service restarts: that must not mail RESOLVED
+    for alert in ("CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved"):
+        assert rules[alert]["keep_firing_for"] == "5m", alert
+
+def test_a_failure_during_the_one_hour_hold_changes_the_alertmanager_group():
+    # Alertmanager mails a group again before repeat_interval only when its set of alerts changes. The held alert
+    # does not change on a new failure, so an unheld twin must come back, in the same group and route.
+    twins = {r["alert"]: r for r in _all_rules() if r["labels"].get("failing") == "now"}
+    assert set(twins) == set(COUNTER_ALERTS)
+    assert len(_all_rules()) == len(_rules()) + len(twins)
+    for alert, twin in twins.items():
+        held = _rules()[alert]
+        assert "keep_firing_for" not in twin and "for" not in twin, alert
+        assert twin["expr"] == held["expr"], alert
+        assert twin["labels"] == {**held["labels"], "failing": "now"}, alert
+        assert twin["annotations"]["runbook_url"] == held["annotations"]["runbook_url"], alert
+
+SCRAPE = 15                       # prometheus.yml: scrape_interval and evaluation_interval
+FAILING_NOW = 300                 # the [5m] and offset 5m of the counter rules
+
+def _group_intervals():
+    """group_interval in seconds of every route, inherited as Alertmanager does it."""
+    root = yaml.safe_load((ALERTMANAGER_DIR / "alertmanager.yml.tmpl").read_text(encoding="utf-8"))["route"]
+    seconds = lambda text: int(text[:-1]) * {"s": 1, "m": 60}[text[-1]]
+    return [seconds(r.get("group_interval", root["group_interval"])) for r in [root, *root["routes"]]]
+
+def test_alertmanager_looks_at_a_group_while_every_failing_now_episode_lasts():
+    # increase() needs the sample before the failure, so failing="now" can end 285 s after it began. Alertmanager
+    # compares a group only once per group_interval: with 5m an episode can fit between two looks and is never mailed.
+    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))["global"]
+    assert cfg == {"scrape_interval": f"{SCRAPE}s", "evaluation_interval": f"{SCRAPE}s"}
+    for alert in COUNTER_ALERTS:
+        windows = re.findall(r"\[(\w+)\]|offset (\w+)", _rules()[alert]["expr"])
+        assert windows == [("5m", ""), ("", "5m")], alert
+    # two looks per episode, so that one failed mail does not lose it
+    assert max(_group_intervals()) * 2 <= FAILING_NOW - SCRAPE
+
+def test_annotations_never_template_user_data():
+    for rule in _all_rules():
+        text = yaml.safe_dump(rule.get("annotations", {}))
+        assert not re.search(r"\$labels\.(user_id|email|message|session_id)", text), rule["alert"]
+
+def test_annotations_template_only_infrastructure_labels():
+    for rule in _all_rules():
+        used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
+        assert used <= {"service", "group", "topic", "channel"}, rule["alert"]
+
+def test_every_alert_has_a_runbook_section():
+    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
+    for alert, rule in _rules().items():
+        path, anchor = rule["annotations"]["runbook_url"].split("#")
+        assert path == "docs/runbooks/alerting.md"
+        assert anchor == alert.lower() and f"## {alert.lower()}\n" in doc, alert
+
+def _section(title):
+    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+    return doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
+
+@pytest.mark.parametrize("alert", COUNTER_ALERTS)
+def test_the_runbook_of_a_held_alert_asks_whether_the_failure_still_happens(alert):
+    # the mail stays "firing" for an hour after the last failure, so the text must not say or imply "now"
+    meaning, checks = _section(alert).split("**First checks**")
+    assert "in the last 5 minutes" not in meaning and "last hour" in meaning
+    still = f'ALERTS{{alertname="{alert}",failing="now"}}'
+    # the alert, not a bare increase(): that is 0 for the first failure after a start, and would read as "it stopped"
+    # it comes first, except where a person may be waiting: there the first question is who looks after them
+    step = 2 if alert == "CrisisAlertDeliveryFailed" else 1
+    line = re.search(rf"^{step}\. .*$", checks, flags=re.M).group(0)
+    assert still in line and "[Is it still happening]" in line
+    # escalation that waits must wait for the failure, not for the alert
+    escalate = checks.split("**Escalate**")[1]
+    assert "minutes" not in escalate or "step 1" in escalate
+
+def test_the_runbook_tells_how_to_see_another_undelivered_page_while_the_alert_fires():
+    # failures close together are one failing="now" episode: they send no mail of their own
+    section = _section("CrisisAlertDeliveryFailed")
+    assert 'sum by (channel) (solace_crisis_alert_delivery_total{outcome="failed"})' in section
+    assert "every few minutes" in section and "RESOLVED" in section
+
+def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed():
+    # not only the 5 minutes until failing="now" ends: Alertmanager must also have looked at the group in between
+    silent = SCRAPE + FAILING_NOW + SCRAPE + max(_group_intervals())
+    texts = {t: _section(t) for t in ("Work on an alert", "What alerting cannot see", "CrisisAlertDeliveryFailed")}
+    for title, text in texts.items():
+        assert f"less than {math.ceil(silent / 60)} minutes after the last one" in text, title
+        assert not re.search(r"5 minutes (apart|of the last one)", text), title
+    # a failure during a mail outage has no such bound
+    assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
+
+STRICT_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml"]
+
+def test_runbook_commands_use_the_production_env_file_and_all_three_compose_files():
+    # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
+    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+    exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+    assert exports == {"COMPOSE_ENV_FILES": ".env.prod", "COMPOSE_FILE": ":".join(STRICT_FILES)}
+    assert doc.index("export COMPOSE_") < doc.index("docker compose ")
+    # -f or --env-file on one command would replace the exported values
+    assert not re.search(r"docker compose (-f|--file|--env-file)", doc)
+
+def test_fragment_header_gives_the_full_start_command():
+    header = (REPO / "docker-compose.observability.yml").read_text(encoding="utf-8").split("\nservices:")[0]
+    assert "docker compose --env-file .env.prod " + " ".join(f"-f {f}" for f in STRICT_FILES) + " up -d" in header
+
+def test_every_alert_has_a_firing_and_a_silent_promtool_case():
+    cases = [c for t in yaml.safe_load(RULE_TESTS.read_text(encoding="utf-8"))["tests"] for c in t["alert_rule_test"]]
+    for alert in _rules():
+        fires = {bool(c["exp_alerts"]) for c in cases if c["alertname"] == alert}
+        assert fires == {True, False}, alert
+
+def test_prometheus_loads_rules_and_alertmanager():
+    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))
+    assert "/etc/prometheus/rules/*.yml" in cfg["rule_files"]
+    assert cfg["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"] == ["alertmanager:9093"]
+
+def test_scrape_keeps_the_services_own_service_label():
+    # otherwise every alert mail carries a second exported_service label
+    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))
+    assert {j["job_name"]: j.get("honor_labels") for j in cfg["scrape_configs"]}["solace-services"] is True
+
+def test_fragment_adds_alertmanager_without_redefining_base_services():
+    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+    base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+    am = frag["services"]["alertmanager"]
+    assert am["image"] == "prom/alertmanager:v0.27.0" and "ports" not in am
+    for name, svc in frag["services"].items():
+        if name in base["services"]:
+            assert "image" not in svc and "build" not in svc, name
+
+def test_fragment_wires_the_render_script_the_monitoring_network_and_the_storage():
+    frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+    base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+    am = frag["services"]["alertmanager"]
+    assert am["entrypoint"] == ["/bin/sh", "/etc/alertmanager-src/render-config.sh"] and "command" not in am
+    assert am["networks"] == ["monitoring"] and "monitoring" in base["services"]["prometheus"]["networks"]
+    assert am["volumes"] == ["./infrastructure/alertmanager:/etc/alertmanager-src:ro", "alertmanager_data:/alertmanager"]
+    assert "alertmanager_data" in frag["volumes"]
+    assert am["tmpfs"] == ["/run/alertmanager"]
+    assert am["restart"] == "unless-stopped"
+    assert am["environment"]["ALERTMANAGER_SMTP_REQUIRE_TLS"] == "${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}"
+
+def test_fragment_reports_a_hung_alertmanager_as_unhealthy():
+    am = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))["services"]["alertmanager"]
+    assert am["healthcheck"]["test"] == HEALTHCHECK
+
+def test_render_script_defaults_to_tls_and_ends_by_starting_alertmanager():
+    script = (ALERTMANAGER_DIR / "render-config.sh").read_text(encoding="utf-8")
+    assert "_tls=${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}\n" in script
+    assert script.rstrip().splitlines()[-1] == \
+        'exec /bin/alertmanager --config.file="$dir/alertmanager.yml" --storage.path=/alertmanager'
+
+def test_fragment_never_defaults_the_recipient_or_the_relay():
+    env = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))["services"]["alertmanager"]["environment"]
+    for name in ("ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_SMTP_SMARTHOST"):
+        assert env[name].startswith("${" + name + ":?"), name
+
+def test_render_script_has_unix_line_endings():
+    assert b"\r" not in (ALERTMANAGER_DIR / "render-config.sh").read_bytes()
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_promtool_rule_unit_tests_pass():
+    out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
+                         capture_output=True, text=True, timeout=180)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FROM": "alerts@example.test",
+             "ALERTMANAGER_SMTP_SMARTHOST": "smtp.example.test:587", "ALERTMANAGER_SMTP_REQUIRE_TLS": "true"}
+RENDER = "/bin/sh /etc/alertmanager-src/render-config.sh"
+CONFIG = "/run/alertmanager/alertmanager.yml"
+
+def _alertmanager(env, script):
+    # the image runs as nobody and has no /run, so the config directory is a tmpfs, as in the fragment
+    args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+    for name, value in env.items():
+        args += ["-e", f"{name}={value}"]
+    return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
+                          capture_output=True, text=True, timeout=180)
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_rendered_alertmanager_config_is_valid():
+    out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG}")
+    assert out.returncode == 0, out.stdout + out.stderr
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_rendered_config_mails_every_alert_and_repeats_crisis_alerts_hourly():
+    out = _alertmanager(VALID_ENV, f"RENDER_ONLY=1 {RENDER} && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    cfg = yaml.safe_load(out.stdout)
+    assert cfg["global"] == {"smtp_smarthost": "smtp.example.test:587", "smtp_from": "alerts@example.test", "smtp_require_tls": True}
+    root, (crisis,) = cfg["route"], cfg["route"]["routes"]
+    assert root["group_by"] == ["alertname", "service"]
+    assert (root["group_wait"], root["group_interval"], root["repeat_interval"]) == ("30s", "1m", "4h")
+    assert crisis["matchers"] == ['path="crisis"'] and crisis["repeat_interval"] == "1h" and "group_interval" not in crisis
+    (receiver,) = cfg["receivers"]
+    assert root["receiver"] == receiver["name"] and crisis.get("receiver", receiver["name"]) == receiver["name"]
+    (mail,) = receiver["email_configs"]
+    assert mail["to"] == "ops@example.test" and mail["send_resolved"] is True
+    assert mail["headers"]["Subject"] == "[Solace ALERT {{ .Status | toUpper }}] {{ .CommonLabels.alertname }} {{ .CommonLabels.service }}"
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("env,missing", [
+    ({}, "ALERTMANAGER_EMAIL_TO"),
+    ({**VALID_ENV, "ALERTMANAGER_EMAIL_TO": ""}, "ALERTMANAGER_EMAIL_TO"),
+    ({**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": " "}, "ALERTMANAGER_SMTP_SMARTHOST"),
+    # not required by the env contract, but Alertmanager refuses an empty sender and would restart for ever
+    ({**VALID_ENV, "ALERTMANAGER_EMAIL_FROM": ""}, "ALERTMANAGER_EMAIL_FROM"),
+    # Alertmanager drops every mail when it has a login without a password
+    ({**VALID_ENV, "ALERTMANAGER_SMTP_USERNAME": "relay-login"}, "ALERTMANAGER_SMTP_PASSWORD"),
+    ({**VALID_ENV, "ALERTMANAGER_SMTP_REQUIRE_TLS": "maybe"}, "ALERTMANAGER_SMTP_REQUIRE_TLS"),
+    ({**VALID_ENV, "ALERTMANAGER_EMAIL_TO": "ops@example.test\nroute: {}"}, "ALERTMANAGER_EMAIL_TO"),
+    # false means no TLS at all: never to a host outside the compose network, never with a login
+    *(({**VALID_ENV, "ALERTMANAGER_SMTP_REQUIRE_TLS": "false", "ALERTMANAGER_SMTP_SMARTHOST": host}, "ALERTMANAGER_SMTP_REQUIRE_TLS")
+      for host in ("smtp.example.test:587", "192.0.2.10:25", "[2001:db8::1]:25", "3221225994:25", "smtp.example.test.:465")),
+    ({**VALID_ENV, "ALERTMANAGER_SMTP_REQUIRE_TLS": "false", "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025",
+      "ALERTMANAGER_SMTP_USERNAME": "relay-login", "ALERTMANAGER_SMTP_PASSWORD": "synthetic-pw"}, "ALERTMANAGER_SMTP_REQUIRE_TLS"),
+], ids=["nothing_set", "empty_recipient", "blank_smarthost", "empty_sender", "login_without_password", "bad_tls_flag", "newline",
+        "no_tls_remote_name", "no_tls_ipv4", "no_tls_ipv6", "no_tls_numeric_ip", "no_tls_port_465", "no_tls_with_login"])
+def test_render_refuses_missing_recipient(env, missing):
+    out = _alertmanager(env, f"RENDER_ONLY=1 {RENDER}; code=$?; test ! -e {CONFIG} || echo rendered; exit $code")
+    assert out.returncode == 64 and missing in out.stderr and out.stdout == "", out.stderr
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("smarthost,flag,starttls", [
+    ("mailpit:1025", "false", False),            # the local sink
+    ("localhost:1025", "false", False),
+    ("mailpit:1025", "true", True),              # the strict e2e stack: mailpit with a certificate
+    # port 465 is TLS from the first byte: Alertmanager would wait for a STARTTLS that never comes and mail nobody
+    ("smtp.example.test:465", "true", False),
+], ids=["local_sink", "localhost", "local_sink_with_tls", "implicit_tls_465"])
+def test_render_sets_starttls_only_where_it_applies(smarthost, flag, starttls):
+    env = {**VALID_ENV, "ALERTMANAGER_SMTP_SMARTHOST": smarthost, "ALERTMANAGER_SMTP_REQUIRE_TLS": flag}
+    out = _alertmanager(env, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG} >/dev/null && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    assert yaml.safe_load(out.stdout)["global"]["smtp_require_tls"] is starttls
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_script_starts_an_alertmanager_that_passes_the_healthcheck():
+    check = " ".join(HEALTHCHECK[1:])
+    out = _alertmanager(VALID_ENV, f"{check} && exit 3; {RENDER} & for i in $(seq 30); do {check} && exit 0; sleep 1; done; exit 1")
+    assert out.returncode == 0, out.stderr
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_special_characters_survive_and_the_password_stays_in_its_file():
+    login, password = r"""re&lay\1|/'"#: x""", r"""synthetic-&\1|'"$(id)`id`-pw"""
+    env = {**VALID_ENV, "ALERTMANAGER_SMTP_USERNAME": login, "ALERTMANAGER_SMTP_PASSWORD": password}
+    out = _alertmanager(env, f"RENDER_ONLY=1 {RENDER} && amtool check-config {CONFIG} >/dev/null && cat {CONFIG}")
+    assert out.returncode == 0, "render or amtool check failed"
+    assert password not in out.stdout + out.stderr, "the password leaked out of its file"
+    cfg = yaml.safe_load(out.stdout)["global"]
+    assert cfg["smtp_auth_username"] == login and "smtp_auth_password" not in cfg
+    path = cfg["smtp_auth_password_file"]
+    assert path == "/run/alertmanager/smtp_password"
+    out = _alertmanager(env, f'RENDER_ONLY=1 {RENDER} && stat -c %a {path} {CONFIG} && test "$(cat {path})" = "$ALERTMANAGER_SMTP_PASSWORD"')
+    assert out.returncode == 0 and out.stdout.split() == ["600", "600"]

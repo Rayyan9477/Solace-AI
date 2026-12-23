@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 227 | 5 | 0 | 1 | 101 | 0 | 0 | 334 |
+| Tasks | 227 | 4 | 0 | 1 | 102 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 23 / 34 | 11 / 35 | 6 | 0 |
+| W1 | 24 / 34 | 11 / 35 | 5 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -29,7 +29,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-01 | 14 / 18 |
 | WS-02 | 7 / 9 |
 | WS-03 | 8 / 21 |
-| WS-04 | 8 / 17 |
+| WS-04 | 9 / 17 |
 | WS-05 | 10 / 23 |
 | WS-06 | 7 / 14 |
 | WS-07 | 6 / 12 |
@@ -174,7 +174,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `done` | tree c55f111; 0 fix round(s); migrations 141, realinfra slot 014 5 passed |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `done` | tree 65813f6; 1 fix round(s); tests/deploy with real infra 252, config, scripts and e2e helpers 630 passed |
 | [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
-| [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `in-progress` | cloud lane 2026-12-23 (worktree) |
+| [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `done` | tree 7ab75e2; 3 fix round(s); alert rules with promtool and amtool 52, tests/deploy with real infra 252, bootstrap 337 passed |
 | [WS-05.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0520-testsintegration-stewardship-the-llm-timeout-test-follows-if-15-and-code-owner-edits-are-sanctioned) | tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned | medium | standard | Sonnet | no | WS-09.3 | MVP-139 | `done` | fb5ef41; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.20-report.md; review CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0522-deployed-configuration-phrase-set-recall-e2e-written-red) | Deployed-configuration phrase-set recall E2E written red | high | safety-critical | Opus | yes | WS-05.21, WS-05.8, WS-12.3 | MVP-039 | `todo` |  |
 | [WS-05.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-057-contract-test-framework-and-crisis-chain-event-contracts-if-20) | Contract-test framework and crisis-chain event contracts (IF-20) | medium | safety-critical | Opus | no | WS-12.2 | MVP-357 | `done` | 6e5f68b; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.7-report.md; review PASS/APPROVED, PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
