@@ -170,28 +170,37 @@ class TestDiagnosisBridgeSafetyFlags:
             session_id=uuid4(),
             flag_type="suicidal_ideation",
             severity="high",
-            trigger_text="I want to end it all",
             recommended_action="immediate_escalation",
         )
         kafka_event = diagnosis_to_kafka_event(event)
         assert kafka_event is not None
         assert kafka_event.event_type == "safety.crisis.detected"
+        assert kafka_event.trigger_indicators == ["suicidal_ideation"]
+        assert kafka_event.escalation_action == "page_on_call"
 
     def test_safety_flag_severity_maps_to_crisis_level(self) -> None:
         """Different severity levels should map to appropriate CrisisLevel values."""
-        for severity in ("low", "moderate", "high", "critical"):
+        expected = {
+            "low": ("LOW", "review"),
+            "moderate": ("ELEVATED", "review"),
+            "high": ("HIGH", "page_on_call"),
+            "critical": ("CRITICAL", "page_on_call"),
+        }
+        for severity, (level, action) in expected.items():
             event = DiagnosisSafetyFlagRaisedEvent(
                 user_id=uuid4(),
                 session_id=uuid4(),
                 flag_type="risk_indicator",
                 severity=severity,
-                trigger_text="test trigger",
                 recommended_action="review",
             )
             kafka_event = diagnosis_to_kafka_event(event)
             assert kafka_event is not None, (
                 f"Expected Kafka event for severity '{severity}'"
             )
+            assert kafka_event.crisis_level == level
+            assert kafka_event.escalation_action == action
+            assert kafka_event.trigger_indicators == []
 
     def test_diagnosis_recorded_converts_to_kafka(self) -> None:
         """DiagnosisRecordedEvent should convert to a Kafka DiagnosisCompletedEvent."""
@@ -212,7 +221,6 @@ class TestDiagnosisBridgeSafetyFlags:
             session_id=uuid4(),
             flag_type="risk_indicator",
             severity="moderate",
-            trigger_text="test",
             recommended_action="review",
         )
         kafka_event = diagnosis_to_kafka_event(event)
@@ -225,12 +233,12 @@ class TestDiagnosisBridgeSafetyFlags:
             session_id=uuid4(),
             flag_type="suicidal_ideation",
             severity="critical",
-            trigger_text="immediate danger",
             recommended_action="escalate",
         )
         kafka_event = diagnosis_to_kafka_event(event)
         assert kafka_event is not None
         assert kafka_event.requires_human_review is True
+        assert kafka_event.escalation_action == "page_on_call"
 
 
 class TestOrchestratorKafkaBridgeAutoSubscribes:

@@ -3,16 +3,22 @@ Solace-AI Diagnosis Service - Domain Events.
 Event definitions and dispatcher for diagnosis workflow.
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Awaitable
 from uuid import UUID, uuid4
 import structlog
 
+from solace_clinical import CATEGORIES
 from .schemas import DiagnosisPhase, SeverityLevel
 
 logger = structlog.get_logger(__name__)
+
+# Safety flags whose name differs from the solace_clinical category code of the same risk.
+_FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
+_FLAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
 
@@ -114,11 +120,10 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
 
 @dataclass
 class SafetyFlagRaisedEvent(DiagnosisEvent):
-    """Event fired when a safety flag is raised."""
+    """Event fired when a safety flag is raised. Carries the flag name only, never the user's words."""
     event_type: str = "safety_flag_raised"
     flag_type: str = ""
     severity: str = "moderate"
-    trigger_text: str = ""
     recommended_action: str = ""
 
 
@@ -128,6 +133,23 @@ class UserDataDeletedEvent(DiagnosisEvent):
     event_type: str = "user_data_deleted"
     records_deleted: int = 0
     sessions_deleted: int = 0
+
+
+def _category_indicators(flag_type: str) -> list[str]:
+    """The flag's risk category code, or [] with a WARNING: free text never leaves the service."""
+    code = _FLAG_TO_CATEGORY.get(flag_type, flag_type)
+    if code in CATEGORIES:
+        return [code]
+    logger.warning("safety_flag_without_category_code",
+                   flag_type=flag_type if _FLAG_NAME.fullmatch(str(flag_type)) else "not_a_flag_name")
+    return []
+
+
+def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
+    """The event as the event log keeps it: a symptom event loses its quote of the message."""
+    if isinstance(event, SymptomExtractedEvent):
+        return replace(event, extracted_from="")
+    return event
 
 
 def to_kafka_event(event: DiagnosisEvent) -> Any:
@@ -187,14 +209,15 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
         crisis_level = severity_to_crisis.get(
             event.severity.lower(), CrisisLevel.ELEVATED,
         )
+        pages = crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
         return KafkaCrisisDetected(
             **base,
             crisis_level=crisis_level,
-            trigger_indicators=[event.trigger_text] if event.trigger_text else [],
+            trigger_indicators=_category_indicators(event.flag_type),
             detection_layer=1,
             confidence=_Decimal("0.7"),
-            escalation_action=event.recommended_action or "review",
-            requires_human_review=event.severity.lower() in ("high", "critical", "severe"),
+            escalation_action="page_on_call" if pages else event.recommended_action or "review",
+            requires_human_review=pages,
         )
 
     return None
@@ -230,7 +253,7 @@ class EventDispatcher:
         """Dispatch an event to all subscribers."""
         self._stats["events_dispatched"] += 1
         if self._log_events:
-            self._event_log.append(event)
+            self._event_log.append(_without_user_text(event))
             if len(self._event_log) > self._max_log_size:
                 self._event_log = self._event_log[-self._max_log_size:]
         logger.debug("event_dispatched", event_type=event.event_type, event_id=str(event.event_id))
@@ -319,7 +342,7 @@ class EventFactory:
 
     @staticmethod
     def safety_flag_raised(user_id: UUID, session_id: UUID, flag_type: str,
-                           severity: str, trigger: str, action: str) -> SafetyFlagRaisedEvent:
+                           severity: str, action: str) -> SafetyFlagRaisedEvent:
         """Create safety flag raised event."""
         return SafetyFlagRaisedEvent(user_id=user_id, session_id=session_id, flag_type=flag_type,
-                                     severity=severity, trigger_text=trigger, recommended_action=action)
+                                     severity=severity, recommended_action=action)

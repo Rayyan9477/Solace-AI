@@ -324,7 +324,6 @@ class DiagnosisService(ServiceBase):
                     await self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
                         user_id=user_id, session_id=session_id,
                         flag_type=flag, severity="high",
-                        trigger_text=message[:200],
                         recommended_action="Immediate clinical review",
                     ))
         return result
