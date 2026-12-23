@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 174 | 10 | 33 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 172 | 11 | 34 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 24 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 26 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 9 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -243,7 +243,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-173-slot-018-puts-every-memory-phi-table-under-rls-and-records-the-user_facts-decision) | Slot 018 puts every memory PHI table under RLS and records the user_facts decision | high | security-critical | Opus | yes | - | MVP-060, MVP-062 | `review` | built and reviewed clean, tree a077314; held patch until the W1 barrier |
 | [WS-02.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-028-pool-sizes-that-fit-a-stock-postgres-max_connections) | Pool sizes that fit a stock Postgres max_connections | medium | standard | Sonnet | yes | - | MVP-140 | `todo` |  |
 | [WS-09.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-097-phi-field-codec-if-13) | PHI field codec (IF-13) | high | security-critical | Opus | no | - | MVP-055, MVP-187 | `review` | built and reviewed clean, tree 4372acd; held patch until the W1 barrier |
-| [WS-11.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-116-slot-016-creates-orchestrator_threads-under-rls) | Slot 016 creates orchestrator_threads under RLS | high | security-critical | Opus | yes | WS-14.11 | MVP-070 | `todo` |  |
+| [WS-11.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-116-slot-016-creates-orchestrator_threads-under-rls) | Slot 016 creates orchestrator_threads under RLS | high | security-critical | Opus | yes | WS-14.11 | MVP-070 | `in-progress` | early W2 task |
 | [WS-15.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-153-slot-019-creates-outcome_measures-with-forced-nullif-row-level-security) | Slot 019 creates `outcome_measures` with forced NULLIF row-level security | high | security-critical | Opus | yes | WS-17.3 | MVP-096, MVP-097 | `review` | built and reviewed clean, tree 79bcbc6; held patch until the W1 barrier |
 | [WS-02.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-029-a-leak-detector-that-actually-runs-and-query-timeouts-reported-as-query-timeouts) | A leak detector that actually runs, and query timeouts reported as query timeouts | low | standard | Sonnet | no | WS-02.8 | MVP-272, MVP-274 | `todo` |  |
 | [WS-04.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-048-phi-codec-warm-up-in-the-bootstrap) | PHI codec warm-up in the bootstrap | high | security-critical | Opus | yes | - | MVP-055 | `review` | built and reviewed clean, tree 33d05cb; held patch until the W1 barrier |
@@ -252,8 +252,8 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-05.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0511-w2-chat-journey-e2e-written-red) | W2 chat journey E2E written red | high | safety-critical | Opus | yes | - | MVP-039 | `todo` |  |
 | [WS-09.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-096-history-trimming-keeps-system-messages-and-pinned-context) | History trimming keeps system messages and pinned context | medium | standard | Sonnet | no | - | MVP-205 | `review` | built and reviewed clean, tree 8531d2a; held patch until the W1 barrier |
 | [WS-09.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-098-key-ids-and-retired-keys-rotation-without-data-loss) | Key ids and retired keys: rotation without data loss | medium | security-critical | Opus | no | WS-09.7 | MVP-351 | `review` | built and reviewed clean, tree 596ae9f; held patch until the W1 barrier |
-| [WS-10.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-109-slot-017-applies-the-langgraph-checkpoint-schema) | Slot 017 applies the LangGraph checkpoint schema | high | security-critical | Opus | yes | WS-11.6 | MVP-066 | `todo` |  |
-| [WS-16.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-162-slot-020-gives-diagnosis-records-ciphertext-width-code-columns-and-review-fields) | Slot 020 gives diagnosis records ciphertext-width code columns and review fields | medium | security-critical | Sonnet | yes | WS-15.3 | MVP-128, MVP-130 | `in-progress` | early W2 task |
+| [WS-10.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-109-slot-017-applies-the-langgraph-checkpoint-schema) | Slot 017 applies the LangGraph checkpoint schema | high | security-critical | Opus | yes | WS-11.6 | MVP-066 | `in-progress` | early W2 task |
+| [WS-16.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-162-slot-020-gives-diagnosis-records-ciphertext-width-code-columns-and-review-fields) | Slot 020 gives diagnosis records ciphertext-width code columns and review fields | medium | security-critical | Sonnet | yes | WS-15.3 | MVP-128, MVP-130 | `review` | built and reviewed clean, tree f966c13; held patch until the W1 barrier |
 | [WS-18.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-183-slot-021-one-profile-per-user-and-an-rls-isolated-erasure-tombstone) | Slot 021: one profile per user and an RLS-isolated erasure tombstone | high | security-critical | Opus | yes | - | MVP-080, MVP-172 | `review` | built and reviewed clean, tree 935a6e1; held patch until the W1 barrier |
 
 ### W2 Phase B (services): 61 tasks

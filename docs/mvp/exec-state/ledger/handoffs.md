@@ -537,3 +537,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-11.5) WS-10.6 (crisis watch, graph_builder.py): crisis_for_refused_message has no thread_id and starts no watch. Once its API allows it, _ws_refused and _crisis_of_refused in api.py can use it.
 - [ ] (from WS-11.5) WS-11.4 / WS-11.15: a REST body with its text under another name than `message` still gets a 422 without a screen, only the log chat_refused_body_not_screened.
 - [ ] (from WS-11.5) WS-11.4 / WS-11.15 (already in the report, same class on REST): a REST body whose message is not a text, for example a list of parts, still gets a 422 without a screen, only a log.
+- [ ] (from WS-16.2) WS-16.8: bind requires_clinical_review on every insert and on the conflict update. When the need for review is unknown, write true; never rely on the column default.
+- [ ] (from WS-16.2) WS-16.8: DIAGNOSIS_PHI_FIELDS leaves out recommendations and assessment_scores on diagnosis_records; decide them there.
+- [ ] (from WS-16.2) WS-16.8: the ORM class DiagnosisRecord in src/solace_infrastructure/database/entities/diagnosis_entities.py still declares both codes as String(20), lacks the two new columns and does not list the codes in __phi_fields__. Align it with the schema.
+- [ ] (from WS-16.2) WS-16.8: diagnosis_hypotheses.dsm5_code and icd11_code are still VARCHAR(20) and nothing writes that table today. Whoever starts to write it must widen and encrypt them first.
