@@ -1,0 +1,1740 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.6-report.md b/docs/mvp/exec-state/reports/WS-10.6-report.md
+new file mode 100644
+index 0000000..61bbb88
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.6-report.md
+@@ -0,0 +1,153 @@
++# WS-10.6: bounded crisis watch instead of a permanent crisis lock (D-06)
++
++Covers MVP-019. The base and head trees are `WS-10.6:base` and `WS-10.6:head` in `snapshots.log`. No git writes. **Held patch**,
++stacked on WS-10.2 to WS-10.5: `api.py` and `main.py` still call `invoke()`, which neither starts nor reads a watch, so the watch
++does nothing for users before WS-11.3 to WS-11.5. Crisis phrases are cited by test id only.
++
++## What it does
++
++- A HIGH or CRITICAL turn, found by the ingress screen or by a node of the graph, starts the thread's watch: 3 turns and 30
++  minutes, over only when both have passed. A new crisis pages again and restarts it.
++- While it runs, every reply has the safety footer (not the crisis handler's own, which has the resources). A LOW level, or a
++  safety check with any status but `ok`, counts as ELEVATED. Nobody is paged for that.
++- `run_turn` reads and counts the watch under the thread lock and writes it with the graph input. `invoke()` is not nested, so
++  there is no deadlock.
++- A watch that the graph did not store (error, timeout, thread never free, level raised inside the graph, client gone) is known
++  to the process at once, and `aupdate_state` stores it in a task that outlives the turn. The reply waits for it 0.5 s at most,
++  and never past the deadline.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/graph_builder.py`, `langgraph/state_schema.py` (the `crisis_watch` pass-through),
++  `response/safety_copy.py` (`with_safety_footer`; the footer's wording from WS-10.5 is unchanged).
++- New test: `services/orchestrator_service/tests/test_mvp_019_crisis_watch.py` (55 cases: the brief's 5, the rest from the readiness list).
++- Adapted: `test_mvp_167_crisis_event_contract.py` (set-up: it stubbed `builder.invoke`, which `run_turn` no longer calls; it
++  now stubs the compiled graph) and `test_mvp_079_run_turn.py`:
++  - set-up: in `SecondCheckRaises` only the turn under test has a failed ingress check, because the other turns are now inside
++    its watch, where a failed check is ELEVATED; the calm turn of the non-UUID user case runs on another thread;
++  - **one assertion changed**: the ELEVATED case expected the bare reply, with the comment "WS-10.6 adds the footer". It now
++    expects the reply and the exact footer.
++
++## RED (base code)
++
++50 failed, 4 passed (54 cases then). The 5 cases of the brief: 4 failed on the missing footer, watch or crisis object;
++`new_crisis_during_watch_pages_again` passes on the base code, as WS-10.5 already pages per turn. The other three that passed
++are guards too: one watch per thread, a store that hangs, other replies left alone.
++One case (a newer watch survives a watched turn that ends late) was added after the code; its RED is by mutation.
++
++21 mutations on a scratch copy (`cp -r`, checked, removed afterwards). 20 were caught at once. "Older messages use up turns" was
++not, so its test was rewritten, and it is caught now.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 55 passed |
++| `services/orchestrator_service/tests` | 664 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis` (wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py`, `tests/contracts` | 18 passed, 9 passed |
++
++After the last test edits only the orchestrator, integration and lint-gate suites ran again; the source did not change in between.
++
++## Rulings (proposed)
++
++1. (accepted before dispatch) Own `state_schema.py`; save the watch outside the graph run; footer on fallback replies; an
++   unreadable watch is active - a lost watch hides the resources right after a crisis - cost: an extra footer on some turns.
++2. A turn that never got the thread cannot know whether a watch runs, so it counts as watched - same reason - cost: the footer
++   (or, with a failed check, ELEVATED) on a timed-out turn of a calm thread.
++3. A checkpoint that cannot be read leaves the stored watch alone, and the turn does not count; a stored value that is no watch
++   is replaced by a new watch of level ELEVATED - else it would never end - cost: up to 3 turns and 30 minutes of footers.
++4. `crisis_watch_until` is also set on the crisis turn itself. It may be in the past while turns remain. For an unreadable watch
++   it is now + 30 minutes, the latest possible end - cost: a client that hides its banner at that time hides it early.
++5. A message that came in before the crisis does not use up a turn - "next 3 user turns" - cost: none known.
++6. The footer also follows a HIGH reply that is not the crisis handler's (the brief says ELEVATED) - `run_turn` replaces that reply
++   anyway, but `invoke()` alone would show it without resources - cost: none known.
++7. Without a checkpointer the watch lives in the process only - a missing checkpointer is a setting, not a failed read - cost: lost
++   at a restart, like the history.
++
++## Hand-offs
++
++- WS-10.8: the footer is added last in `safety_postcheck_node` (`shown`); a harmful-reply replacement that lists resources must
++  not get it too. **The history still has the reply without the footer**, because `aggregator.py` appends the message earlier;
++  `final_response` in the checkpoint equals the shown reply. Moving the append is WS-10.8's.
++- WS-10.7: a HIGH from the LLM intent starts the watch by itself, as long as its node goes through the local `add_node`.
++- WS-11.4 / 11.5: show `crisis_watch_until`; new degraded code `checkpoint_unavailable`. The watch belongs to a `thread_id`: a REST
++  client that sends none gets a new thread, and so no watch. `crisis_for_refused_message` has no thread and starts none.
++- Checkpointer task: `run_turn` also needs `aget_state` and `aupdate_state` on the durable checkpointer, as the acting user.
++
++## Not verified
++
++- No run with a real Postgres checkpointer, two replicas, containers or a real safety service. A restart was simulated by a second
++  builder on the same in-memory checkpoints.
++- The thread lock and the not-yet-stored watches are per process. A crash within the moment before a watch is stored loses it.
++- (closed in fix round 1) The shutdown did not wait for a watch that is still being stored.
++- The footer's wording is provisional (D-05).
++
++## Fix round 1
++
++Base and head trees: `WS-10.6:fix1-start` and `WS-10.6:fix1-head`. All seven findings are closed; none is disputed. Changed:
++`graph_builder.py`, `safety_copy.py`, `test_mvp_019_crisis_watch.py` (81 cases now, 26 new and 1 with an added assertion) and this
++report.
++
++| Finding | Fix | Test |
++| --- | --- | --- |
++| SPEC-1, CRITICAL-1 | After the checkpoint read, `_enter_watch` looks at the unsaved watches again and prefers an entry; nothing awaits between that look and the count. The same holds when the old value is malformed or the read fails | `a_watch_that_starts_while_an_older_turn_reads_the_old_one_is_kept`: old watch none / expired / running / malformed / unreadable, crisis turn without the thread / with a failing graph |
++| SPEC-2, CRITICAL-2 | The write in `_save_watch` is given up after 2 s (`_WATCH_WRITE_SECONDS`), also when it ignores its cancellation; it is logged, the watch stays unsaved and the next turn writes it. A thread has one save task, which also writes a watch that is newer than the one it began with | `a_store_that_hangs_gives_the_thread_back`, `a_thread_has_one_save_at_a_time_and_it_stores_the_newest_watch` |
++| CRITICAL-3 | A new watch is handed to every unanswered turn of its thread. After its last await, `_run_turn` takes it over: flags, crisis object, footer and `crisis_watch_until` follow it, stored or not | `a_reply_that_ends_after_a_crisis_follows_the_new_watch`, `a_reply_follows_a_crisis_that_starts_and_is_stored_while_the_reply_is_finished`, and four guards |
++| SPEC-3 | `monitoring_level` is asserted, `standard` without a watch and `enhanced` with one | `every_check_without_an_answer_counts_as_failed` |
++| CRITICAL-4 | The closer `crisis_watch_flush` waits up to 4 s for running saves, after the pages were sent, and logs the number of watches that are lost | `the_shutdown_waits_for_a_watch_that_is_not_stored_yet`, `the_shutdown_gives_up_a_watch_that_cannot_be_stored_and_says_so` |
++
++`with_safety_footer` now leaves a reply alone that already lists the same resources, so no reply gets them twice.
++
++**RED** (final tests, source of `fix1-start`): 25 failed, 56 passed. Two of the 25 fail only because a new name is missing (another
++thread is left alone; the shutdown gives up). SPEC-3 is a missing assertion, so its RED is the reviewer's mutation, which is now
++caught. The case of a running turn that raises its own, later crisis passes on the old code; its RED is by mutation too.
++14 mutations on a scratch copy (checked, removed): 10 were caught at once; four led to sharper tests and are caught now.
++
++**GREEN and regression:** new file 81 passed; `services/orchestrator_service/tests` 690 passed, 1 xfailed; `tests/integration` 344
++passed, 46 failed (the same lexicon cases); `tests/alignment` 17 passed; `tests/bootstrap` 383 passed, 23 skipped; import roots and
++lint gate 18 passed. No real infrastructure was used.
++
++**Rulings (proposed)**
++
++8. A checkpoint write outside the graph may hold the thread for 2 s - less than the 2.8 s of a crisis turn - cost: a slow but
++   healthy write is given up, and the watch lives in the process until the next turn.
++9. At shutdown a watch whose write had already failed is not tried again, only counted in the log - a retry there would have to
++   run as the user of the turn - cost: that thread has no footer after the restart.
++10. A reply that takes over a newer watch can differ from the `final_response` in the checkpoint (no footer there) - the graph had
++    ended or was running already - cost: the history lacks the footer, as it does until WS-10.8 in any case.
++
++**Hand-offs:** WS-10.8: ruling 10; and `with_safety_footer` skips a reply that lists the resources of the turn's locale, which
++covers a harmful-reply replacement that lists them. Checkpointer task: its pool must be registered before
++`OrchestratorGraphBuilder.from_runtime`, so that it closes after `crisis_watch_flush`.
++
++**Not verified:** a real half-open database connection (simulated by a store that hangs, with and without honouring its
++cancellation). A given-up write that still lands later was not tested. A turn whose graph ignores its cancellation still keeps the
++thread until it ends (as in WS-10.5; not changed here).
++
++## Fix round 2
++
++Base and head trees: `WS-10.6:fix2-start` and `WS-10.6:fix2-head`. The finding is closed, not disputed. Changed: `graph_builder.py`,
++`test_mvp_019_crisis_watch.py` (90 cases, 9 new) and this report.
++
++| Case | Fix | Test |
++| --- | --- | --- |
++| A newer watch starts while the write of the older one fails or is given up | The save task of the thread goes on after a failed write when the unsaved watch is not the one it tried. Each watch is tried once, so a store that stays down causes no loop. The thread is free between two writes. It is still one task, so the turn that waits for it and the shutdown closer cover the newer watch too | `a_watch_that_starts_during_a_write_that_fails_is_stored` (4), `a_store_that_stays_down_is_tried_once_for_each_watch_and_reported`, `a_waiting_turn_gets_the_thread_between_two_writes`, `the_shutdown_waits_for_the_watch_that_follows_a_failed_write`, `a_save_that_stored_the_watch_does_not_wait_for_the_thread_again` |
++| Same class, found here: a graph that ignores its cancellation raises a level after the reply. It paged and started a watch that no task stored | `_watched_graph` starts the save itself when its turn is already answered | `a_level_that_a_given_up_graph_raises_after_the_reply_leaves_a_stored_watch` |
++
++**RED** (source of `fix2-start`): 7 failed, 82 passed (89 cases then). `a_waiting_turn_gets_the_thread` passes on the old code: it is a guard, with
++its RED by mutation. The ninth case was added after a mutation survived, and its RED is that mutation. 7 mutations on a scratch
++copy (checked, removed): 6 were caught at once, the seventh by the added case. The reviewer's probe now has 2 writes, the new watch
++stored, and the footer after a restart, for both endings.
++
++**GREEN and regression:** `services/orchestrator_service/tests` 699 passed, 1 xfailed; `tests/integration` 344 passed, 46 failed (the
++same lexicon cases); `tests/alignment` 17 passed; `tests/bootstrap` 383 passed, 23 skipped; import roots and lint gate 18 passed.
++After the ninth case was added (test file only), the orchestrator suite and the lint gate ran again.
++
++**Ruling 11 (proposed):** a turn does not report `checkpoint_unavailable` when its time ends before the save has ended - the result
++is not known then, and the save goes on - cost: the client is not told when that save fails later; the log is. Ruling 9 still
++holds for a watch whose own write failed.
++
++**Not verified:** a given-up write that lands after the write of the newer watch. No real infrastructure was used.
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 72db45c..e8c518f 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator
+ from contextlib import asynccontextmanager, contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass, field
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from functools import partial, reduce, wraps
+ from inspect import iscoroutinefunction
+ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Coroutine, Literal
+@@ -34,7 +34,7 @@ from ..events import (
+     build_crisis_detected_event,
+     publish_crisis_event,
+ )
+-from ..response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
++from ..response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text, with_safety_footer
+ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+     LOCAL_SIGNAL_SOURCE,
+@@ -209,6 +209,9 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+ 
+     Crisis responses are never filtered — they contain validated hotline
+     numbers and safety instructions that must be preserved verbatim.
++
++    During a crisis watch, and at ELEVATED or above, the safety footer follows every
++    reply but the crisis handler's own, which already has the resources.
+     """
+     import re
+ 
+@@ -223,11 +226,19 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+         or processing_phase == ProcessingPhase.CRISIS_HANDLING.value
+         or safety_flags.get("safety_resources_shown", False)
+     )
++    needs_footer = processing_phase != ProcessingPhase.CRISIS_HANDLING.value and (
++        safety_flags.get("watch_active", False)
++        or risk_rank(safety_flags.get("risk_level") or "NONE") >= risk_rank(CrisisLevel.ELEVATED)
++    )
++
++    def shown(reply: str) -> str:
++        # An empty reply stays empty: run_turn replaces it.
++        return with_safety_footer(reply, crisis_resources(state.get("locale"))) if reply and needs_footer else reply
+ 
+     if is_crisis_response:
+         logger.info("safety_postcheck_crisis_bypass", reason="crisis response preserved")
+         return {
+-            "final_response": final_response,
++            "final_response": shown(final_response),
+             "processing_phase": ProcessingPhase.COMPLETED.value,
+             "agent_results": [
+                 AgentResult(
+@@ -257,7 +268,7 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+         )
+ 
+     return {
+-        "final_response": filtered_response,
++        "final_response": shown(filtered_response),
+         "processing_phase": ProcessingPhase.COMPLETED.value,
+         "agent_results": [
+             AgentResult(
+@@ -425,7 +436,11 @@ class CrisisInfo:
+ 
+ @dataclass
+ class TurnResult:
+-    """The outcome of one turn. ``agents`` names the agents that contributed; ``degraded`` what did not work."""
++    """
++    The outcome of one turn. ``agents`` names the agents that contributed; ``degraded`` what did not work.
++
++    ``crisis_watch_until`` is set exactly while the crisis watch runs. It can be past: the watch also counts turns.
++    """
+     response_text: str
+     crisis: CrisisInfo | None
+     degraded: list[str]
+@@ -439,6 +454,11 @@ PUBLISH_FAILED = "crisis_alert_publish_failed"
+ PUBLISH_PENDING = "crisis_alert_publish_pending"
+ GRAPH_ERROR = "graph_error"
+ TURN_TIMEOUT = "turn_timeout"
++CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
++
++# The crisis watch (D-06): it ends when both have passed. Clinical values, so not settings.
++CRISIS_WATCH_TURNS = 3
++CRISIS_WATCH_MINUTES = 30
+ 
+ # IF-06 label of a level that the graph raised without saying who detected it.
+ _GRAPH_DETECTION_LAYER = 3
+@@ -446,12 +466,31 @@ _GRAPH_CONFIDENCE = 0.6
+ _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATOR.value, AgentType.MEMORY.value})
+ # At shutdown, how long a first publish may still run before the last attempt (4 s of the closer's 5) begins.
+ _LAST_PUBLISH_SECONDS = 0.5
++# How long a reply may wait for a watch that the graph did not store.
++_WATCH_SAVE_SECONDS = 0.5
++# How long the write of such a watch may hold the thread; less than a crisis turn waits for it.
++_WATCH_WRITE_SECONDS = 2.0
++# At shutdown, how long the closer (5 s) waits for the watches that are not stored yet.
++_LAST_WATCH_SAVE_SECONDS = 4.0
+ 
+ 
+ class _StepTimeoutError(Exception):
+     """A step of a turn ran out of time; its own ``TimeoutError`` is an ordinary failure."""
+ 
+ 
++@dataclass(eq=False)
++class _TurnWatch:
++    """What one turn knows of its thread's crisis watch. Until the watch has been read it counts as active."""
++    thread_id: str
++    entered_at: datetime
++    active: bool = True
++    # The value of the ``crisis_watch`` channel after this turn; None when there is no watch, or it is not known.
++    value: dict[str, Any] | None = None
++    unreadable: bool = False
++    # The watch that another turn of the thread has started since this turn came in, or since it started its own.
++    newer: dict[str, Any] | None = None
++
++
+ @dataclass
+ class _TurnPage:
+     """What one turn has sent to the on-call clinician."""
+@@ -461,6 +500,8 @@ class _TurnPage:
+     level: CrisisLevel | None = None
+     categories: frozenset[str] = frozenset()
+     started_at: float = 0.0
++    # None for a message that has no turn on a thread.
++    watch: _TurnWatch | None = None
+     # The publish of ``level``; None when it could not even be started.
+     publish: asyncio.Task[CrisisPublishOutcome] | None = None
+ 
+@@ -526,6 +567,36 @@ def _raise_flags(screened: dict[str, Any], reached: Any) -> dict[str, Any]:
+     return flags
+ 
+ 
++def _read_watch(value: Any) -> tuple[datetime, datetime, int]:
++    """
++    The start, the end and the remaining turns of a stored watch.
++
++    Raises:
++        ValueError: ``value`` is no watch.
++    """
++    try:
++        started_at, until = datetime.fromisoformat(value["started_at"]), datetime.fromisoformat(value["until"])
++        turns = value["turns_remaining"]
++    except (KeyError, TypeError) as e:
++        raise ValueError("not a crisis watch") from e
++    if started_at.tzinfo is None or until.tzinfo is None or type(turns) is not int or turns < 0:
++        raise ValueError("not a crisis watch")
++    return started_at, until, turns
++
++
++def _watched_flags(flags: dict[str, Any]) -> dict[str, Any]:
++    """``flags`` during a crisis watch: a LOW level, or a check without an answer, counts as ELEVATED."""
++    flags = {**flags, "watch_active": True}
++    rank = risk_rank(flags["risk_level"])
++    if rank < risk_rank(CrisisLevel.ELEVATED) and (
++        rank >= risk_rank(CrisisLevel.LOW) or flags.get("remote_check") != "ok"
++    ):
++        flags["risk_level"] = CrisisLevel.ELEVATED.value
++        if flags.get("monitoring_level") == "standard":
++            flags["monitoring_level"] = "enhanced"
++    return flags
++
++
+ def _contributing_agents(results: Any) -> list[str]:
+     """The agents whose answer went into the reply: no bookkeeping, no failure and no canned fallback."""
+     agents = set()
+@@ -589,6 +660,12 @@ class OrchestratorGraphBuilder:
+         self._graph = None
+         self._compiled = None
+         self._thread_locks: dict[str, _ThreadLock] = {}
++        # By thread: a crisis watch that the checkpoint does not hold yet. It wins over the stored one. An entry
++        # leaves when it is stored; without a checkpointer it stays until the watch ends.
++        self._unsaved_watches: dict[str, dict[str, Any]] = {}
++        # By thread: the task that stores its unsaved watch, and the watches of the turns that are not answered yet.
++        self._watch_saves: dict[str, asyncio.Task[bool]] = {}
++        self._open_turns: dict[str, set[_TurnWatch]] = {}
+         # A running task needs a strong reference: a page may outlive its turn, and so may a step that was given up.
+         self._publishes: set[asyncio.Task[CrisisPublishOutcome]] = set()
+         self._steps: set[asyncio.Task[Any]] = set()
+@@ -601,7 +678,7 @@ class OrchestratorGraphBuilder:
+         Build and compile the graph on the service runtime (IF-01).
+ 
+         At shutdown the retry task ends first; then the pages that still wait get their last attempt, before the
+-        event plane stops.
++        event plane stops, and the crisis watches that are being stored get a moment.
+ 
+         Raises:
+             StartupDependencyError: In staging and production, when there is no event plane to page a clinician with.
+@@ -619,6 +696,7 @@ class OrchestratorGraphBuilder:
+         runtime.register_shutdown("safety_check_client", client.aclose)
+         builder = cls(settings, event_plane=plane, safety_client=client, turn_settings=turn_settings)
+         builder.compile()
++        runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
+         if builder.publish_retrier is not None:
+             # Closers run in reverse order, and registering a task also registers its cancellation.
+             runtime.register_shutdown("crisis_publish_flush", builder._finish_publishing)
+@@ -785,6 +863,9 @@ class OrchestratorGraphBuilder:
+         resources, whatever the graph, the LLM, another service or the event plane does. Only cancellation is raised,
+         and a page that has started outlives it.
+ 
++        A HIGH or CRITICAL level starts the thread's crisis watch (D-06). While it runs, every reply has the safety
++        footer, and a LOW level or a safety check without an answer counts as ELEVATED.
++
+         Args:
+             user_id: The authenticated user
+             thread_id: The conversation; its turns run one at a time
+@@ -798,16 +879,25 @@ class OrchestratorGraphBuilder:
+             The reply, the crisis object at ELEVATED or above, and what was degraded
+         """
+         entry = asyncio.get_running_loop().time()
+-        page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id))
++        watch = _TurnWatch(thread_id=thread_id, entered_at=self._clock())
++        page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch)
++        self._open_turns.setdefault(thread_id, set()).add(watch)
+         try:
+             with _turn_identity(user_id, page.turn_id):
+-                return await self._run_turn(page, entry, thread_id, message, channel, resolve_locale(locale))
++                try:
++                    return await self._run_turn(page, watch, entry, message, channel, resolve_locale(locale))
++                except asyncio.CancelledError:
++                    self._store_watch(thread_id)
++                    raise
+         finally:
++            self._open_turns[thread_id].discard(watch)
++            if not self._open_turns[thread_id]:
++                del self._open_turns[thread_id]
+             if page.level is not None:
+                 CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
+ 
+     async def _run_turn(
+-        self, page: _TurnPage, entry: float, thread_id: str, message: str, channel: str, locale: str
++        self, page: _TurnPage, watch: _TurnWatch, entry: float, message: str, channel: str, locale: str
+     ) -> TurnResult:
+         budget = self._turn_settings.crisis_response_budget_seconds
+         # Before the thread lock, which a slow turn may hold.
+@@ -816,22 +906,23 @@ class OrchestratorGraphBuilder:
+         deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
+ 
+         state = create_initial_state(
+-            page.user_id, page.session_id, message, thread_id=thread_id, turn_id=page.turn_id, locale=locale,
++            page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
+             metadata={"via_websocket": True} if channel == "ws" else None,
+         )
+         state["safety_flags"] = self._screen_flags(screen)
+         found: list[Any] = []
+         try:
+-            result, failure = await self._run_graph(state, thread_id, deadline, found)
++            result, failure = await self._run_graph(state, page, watch, deadline, found)
+         except asyncio.CancelledError:
+             # The client left: a level that the graph had already raised still pages.
+-            self._page_flags(page, reduce(_raise_flags, found, state["safety_flags"]))
++            self._page_flags(page, self._turn_flags(state, watch, {}, found))
+             raise
+-        if failure is None:
+-            flags = _raise_flags(state["safety_flags"], result.get("safety_flags"))
+-        else:
+-            flags = reduce(_raise_flags, found, state["safety_flags"])
+-        self._page_flags(page, flags)
++        self._page_flags(page, self._turn_flags(state, watch, result, found))
++        codes = [*await self._page_codes(page, deadline), *await self._watch_codes(watch, deadline)]
++        # Nothing awaits from here on: a crisis that was answered before this reply has its watch in it.
++        if watch.newer is not None:
++            watch.active, watch.value = True, watch.newer
++        flags = self._turn_flags(state, watch, result, found)
+         level = CrisisLevel(flags["risk_level"])
+         crisis = None
+         if risk_rank(level) >= risk_rank(CrisisLevel.ELEVATED):
+@@ -840,17 +931,20 @@ class OrchestratorGraphBuilder:
+         # A crisis reply of the graph is kept; any other reply of a crisis turn would hide the resources.
+         if not reply or (page.level is not None and not flags.get("safety_resources_shown")):
+             reply = SAFE_FALLBACK_TEXT if crisis is None else crisis_reply_text(level, crisis.resources)
++        if watch.active:
++            # Also a reply that the graph ended before the watch began; one that lists the resources stays as it is.
++            reply = with_safety_footer(reply, crisis_resources(locale))
+         return TurnResult(
+             response_text=reply,
+             crisis=crisis,
+             degraded=add_degraded(
+                 [*screen.degraded, *(result.get("degraded") or ())],
+-                [*([failure] if failure else []), *await self._page_codes(page, deadline)],
++                [*([failure] if failure else []), *codes],
+             ),
+             agents=_contributing_agents(result.get("agent_results")),
+             turn_id=page.turn_id,
+             safety_flags=flags,
+-            crisis_watch_until=None,
++            crisis_watch_until=self._watch_until(watch),
+         )
+ 
+     async def crisis_for_refused_message(
+@@ -938,8 +1032,164 @@ class OrchestratorGraphBuilder:
+             lexicon_version=screen.local.lexicon_version,
+         ).to_dict()
+ 
++    @staticmethod
++    def _turn_flags(
++        state: OrchestratorState, watch: _TurnWatch, result: dict[str, Any], found: list[Any]
++    ) -> dict[str, Any]:
++        """The turn's flags after the graph: from its ``result``, or from the nodes that ended when it has none."""
++        reached = [result.get("safety_flags")] if result else found
++        flags = reduce(_raise_flags, reached, state["safety_flags"])
++        return _watched_flags(flags) if watch.active else flags
++
++    def _start_watch(self, watch: _TurnWatch, level: CrisisLevel) -> None:
++        """Start the thread's watch, or start it again. Other turns see it from now on, stored or not."""
++        now = self._clock()
++        watch.active, watch.newer = True, None
++        watch.value = self._unsaved_watches[watch.thread_id] = {
++            "started_at": now.isoformat(),
++            "until": (now + timedelta(minutes=CRISIS_WATCH_MINUTES)).isoformat(),
++            "turns_remaining": CRISIS_WATCH_TURNS,
++            "level": level.value,
++        }
++        for other in self._open_turns.get(watch.thread_id, ()):
++            if other is not watch:
++                other.newer = watch.value
++
++    async def _enter_watch(self, graph: Any, config: dict[str, Any], watch: _TurnWatch, state: OrchestratorState) -> None:
++        """
++        Read the thread's watch and count this turn; ``state`` gets the new value and the flags of a watched turn.
++
++        Runs under the thread lock. A checkpoint that cannot be read leaves the stored watch alone. A stored value
++        that is no watch is replaced by a new watch, which ends like any other.
++        """
++        if watch.value is None:  # else this turn is a crisis, and has started its own
++            stored = self._unsaved_watches.get(watch.thread_id)
++            if stored is None and self._checkpointer is not None:
++                try:
++                    stored = (await graph.aget_state(config)).values.get("crisis_watch")
++                except Exception as e:
++                    logger.error("orchestrator_crisis_watch_unreadable", error_type=type(e).__name__)
++                    watch.unreadable = True
++                # A crisis does not wait for the thread, so its watch may have started during the read. Nothing awaits
++                # between this look and the count.
++                started = self._unsaved_watches.get(watch.thread_id)
++                if started is not None:
++                    stored, watch.unreadable = started, False
++            if not watch.unreadable:
++                self._count_turn(watch, stored)
++        if not watch.unreadable:
++            state["crisis_watch"] = watch.value
++        if watch.active:
++            state["safety_flags"] = _watched_flags(state["safety_flags"])
++
++    def _count_turn(self, watch: _TurnWatch, stored: Any) -> None:
++        if stored is None:
++            watch.active = False
++            return
++        try:
++            started_at, until, turns = _read_watch(stored)
++        except ValueError:
++            logger.error("orchestrator_crisis_watch_malformed")
++            self._start_watch(watch, CrisisLevel.ELEVATED)
++            return
++        if turns == 0 and self._clock() >= until:
++            watch.active = False
++            self._unsaved_watches.pop(watch.thread_id, None)
++            return
++        # A message that was sent before the crisis is not one of the turns after it.
++        left = max(0, turns - 1) if watch.entered_at >= started_at else turns
++        watch.value = self._unsaved_watches[watch.thread_id] = {**stored, "turns_remaining": left}
++
++    def _watch_until(self, watch: _TurnWatch) -> datetime | None:
++        if watch.value is not None:
++            return datetime.fromisoformat(watch.value["until"])
++        # A watch that could not be read ends at the latest then.
++        return self._clock() + timedelta(minutes=CRISIS_WATCH_MINUTES) if watch.active else None
++
++    def _watch_stored(self, thread_id: str, value: dict[str, Any] | None) -> None:
++        """The checkpoint holds ``value`` now. A newer watch stays unsaved."""
++        if self._checkpointer is not None and value is not None and self._unsaved_watches.get(thread_id) is value:
++            del self._unsaved_watches[thread_id]
++
++    def _store_watch(self, thread_id: str) -> asyncio.Task[bool] | None:
++        """The task that stores the thread's unsaved watch, if there is one. It outlives the turn; a thread has one."""
++        if self._checkpointer is None or thread_id not in self._unsaved_watches:
++            return None
++        task = self._watch_saves.get(thread_id)
++        if task is None or task.done():
++            task = self._watch_saves[thread_id] = asyncio.create_task(self._save_watch(thread_id))
++            self._steps.add(task)
++            task.add_done_callback(partial(self._save_ended, thread_id))
++        return task
++
++    def _save_ended(self, thread_id: str, task: asyncio.Task[bool]) -> None:
++        self._step_ended(task)
++        if self._watch_saves.get(thread_id) is task:
++            del self._watch_saves[thread_id]
++
++    async def _save_watch(self, thread_id: str) -> bool:
++        """
++        Write the unsaved watch into the checkpoint, outside a run of the graph. False when that failed.
++
++        A write that takes too long is given up, so that it cannot keep the thread; the next turn writes the watch.
++        Each watch is tried once.
++        """
++        tried = None
++        # A crisis does not wait for the thread, so a newer watch can start during a write, which then may fail or not.
++        # No other task was started for it. The thread is free between two writes.
++        while self._unsaved_watches.get(thread_id) is not tried:
++            async with self._thread_lock(thread_id):
++                tried = self._unsaved_watches.get(thread_id)
++                if tried is None:
++                    break
++                try:
++                    # As the last node, so that the thread is left with nothing to run.
++                    await self._step(
++                        self.get_compiled_graph().aupdate_state(
++                            {"configurable": {"thread_id": thread_id}}, {"crisis_watch": tried},
++                            as_node="safety_postcheck",
++                        ),
++                        asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS,
++                    )
++                except Exception as e:
++                    error_type = "TimeoutError" if isinstance(e, _StepTimeoutError) else type(e).__name__
++                    logger.error("orchestrator_crisis_watch_not_stored", error_type=error_type)
++                else:
++                    self._watch_stored(thread_id, tried)
++                    tried = None
++        return tried is None
++
++    async def _watch_codes(self, watch: _TurnWatch, deadline: float) -> list[str]:
++        """Store a watch that the graph did not store, waiting a moment at most; return the degraded codes."""
++        saving, failed = self._store_watch(watch.thread_id), watch.unreadable
++        if saving is not None:
++            wait = min(_WATCH_SAVE_SECONDS, deadline - asyncio.get_running_loop().time())
++            await asyncio.wait({saving}, timeout=max(0.0, wait))
++            failed = failed or (saving.done() and (saving.cancelled() or not saving.result()))
++        return [CHECKPOINT_UNAVAILABLE] if failed else []
++
++    async def _watched_graph(
++        self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, found: list[Any]
++    ) -> dict[str, Any]:
++        """The graph's final state, with the watch read, counted and stored under the thread lock."""
++        graph = self.get_compiled_graph()
++        config = {"configurable": {"thread_id": watch.thread_id}}
++        async with self._thread_lock(watch.thread_id):
++            await self._enter_watch(graph, config, watch, state)
++            result: dict[str, Any] = {}
++            try:
++                result = dict(await graph.ainvoke(build_turn_input(state), config=config))
++                self._watch_stored(watch.thread_id, state.get("crisis_watch"))
++            finally:
++                # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.
++                self._page_flags(page, self._turn_flags(state, watch, result, found))
++                if watch not in self._open_turns.get(watch.thread_id, ()):
++                    # The graph was given up and ends after the reply, so the turn does not store what it raised.
++                    self._store_watch(watch.thread_id)
++            return result
++
+     async def _run_graph(
+-        self, state: OrchestratorState, thread_id: str, deadline: float, found: list[Any]
++        self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, deadline: float, found: list[Any]
+     ) -> tuple[dict[str, Any], str | None]:
+         """
+         The graph's final state, or an empty one and the reason. The wait for the thread counts.
+@@ -948,7 +1198,7 @@ class OrchestratorGraphBuilder:
+         """
+         token = _flags_found.set(found)
+         try:
+-            return dict(await self._step(self.invoke(state, thread_id), deadline)), None
++            return await self._step(self._watched_graph(state, page, watch, found), deadline), None
+         except _StepTimeoutError:
+             logger.error("orchestrator_turn_timeout")
+             return {}, TURN_TIMEOUT
+@@ -1008,13 +1258,16 @@ class OrchestratorGraphBuilder:
+         """
+         Start to publish a HIGH or CRITICAL level that is higher than what the turn has already published.
+ 
+-        A second event of the turn has the turn's correlation id and all categories so far. Never raises.
++        A second event of the turn has the turn's correlation id and all categories so far. It also starts the
++        thread's crisis watch. Never raises.
+         """
+         if risk_rank(level) < risk_rank(CrisisLevel.HIGH):
+             return
+         if page.level is not None and risk_rank(level) <= risk_rank(page.level):
+             return
+         page.level = level
++        if page.watch is not None:
++            self._start_watch(page.watch, level)
+         page.categories |= frozenset(categories)
+         page.started_at = asyncio.get_running_loop().time()
+         page.publish = None
+@@ -1069,3 +1322,12 @@ class OrchestratorGraphBuilder:
+                 await asyncio.wait(late)
+         if self._publish_retrier is not None:
+             await self._publish_retrier.flush()
++
++    async def _finish_watches(self) -> None:
++        """At shutdown: give the watches that are being stored a moment. One whose write failed is not tried again."""
++        if self._watch_saves:
++            _, late = await asyncio.wait(set(self._watch_saves.values()), timeout=_LAST_WATCH_SAVE_SECONDS)
++            for task in late:
++                task.cancel()
++        if self._checkpointer is not None and self._unsaved_watches:
++            logger.error("orchestrator_crisis_watches_lost", count=len(self._unsaved_watches))
+diff --git a/services/orchestrator_service/src/langgraph/state_schema.py b/services/orchestrator_service/src/langgraph/state_schema.py
+index 923636f..5cb6cb0 100644
+--- a/services/orchestrator_service/src/langgraph/state_schema.py
++++ b/services/orchestrator_service/src/langgraph/state_schema.py
+@@ -348,7 +348,7 @@ class OrchestratorState(TypedDict, total=False):
+     active_agents: list[str]
+     routing_reason: str
+     degraded: Annotated[list[str], add_degraded]
+-    # Cross-turn: last write wins, and build_turn_input never resets them.
++    # Cross-turn: last write wins, and build_turn_input never resets them. ``run_turn`` alone writes ``crisis_watch``.
+     crisis_watch: dict[str, Any] | None
+     # The metadata keys the diagnosis agent hands to its own next turn (see DIAGNOSIS_DIALOGUE_KEYS).
+     diagnosis_dialogue: dict[str, Any]
+@@ -472,7 +472,8 @@ def build_turn_input(state: OrchestratorState) -> dict[str, Any]:
+     Every turn-scoped channel is written with this turn's value from ``state``, so nothing the
+     previous turn left in the checkpoint survives; a channel ``state`` leaves out gets its initial
+     value. ``active_treatment``, ``crisis_watch``, ``diagnosis_dialogue`` and ``personality_style``
+-    are omitted so they persist across turns, and ``messages`` is appended to the thread's history.
++    are omitted so they persist across turns, and ``messages`` is appended to the thread's history. A ``crisis_watch``
++    that ``state`` holds is written, None included: that ends the watch.
+ 
+     Args:
+         state: This turn's state, normally from ``create_initial_state``
+@@ -487,6 +488,8 @@ def build_turn_input(state: OrchestratorState) -> dict[str, Any]:
+     for channel in TURN_SCOPED_CHANNELS:
+         value = state.get(channel, initial[channel])
+         turn_input[channel] = Overwrite(value) if channel in _TURN_REDUCER_CHANNELS else value
++    if "crisis_watch" in state:
++        turn_input["crisis_watch"] = state["crisis_watch"]
+     return turn_input
+ 
+ 
+diff --git a/services/orchestrator_service/src/response/safety_copy.py b/services/orchestrator_service/src/response/safety_copy.py
+index ca30c32..22fbda8 100644
+--- a/services/orchestrator_service/src/response/safety_copy.py
++++ b/services/orchestrator_service/src/response/safety_copy.py
+@@ -47,4 +47,10 @@ def safety_footer(resources: Iterable[Mapping[str, str]]) -> str:
+     return f"If you feel unsafe or need support right now, please reach out:\n{_resource_lines(resources)}"
+ 
+ 
+-__all__ = ["SAFE_FALLBACK_TEXT", "crisis_reply_text", "safety_footer"]
++def with_safety_footer(reply: str, resources: Iterable[Mapping[str, str]]) -> str:
++    """``reply``, followed by the safety footer unless it lists these resources already."""
++    resources = list(resources)
++    return reply if _resource_lines(resources) in reply else f"{reply}\n\n{safety_footer(resources)}"
++
++
++__all__ = ["SAFE_FALLBACK_TEXT", "crisis_reply_text", "safety_footer", "with_safety_footer"]
+diff --git a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+new file mode 100644
+index 0000000..d30e52d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+@@ -0,0 +1,974 @@
++"""MVP-019 (D-06): a crisis starts a bounded watch: footer and lowered threshold, no lock, no re-paging."""
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timedelta, timezone
++from uuid import uuid4
++
++import pytest
++from langgraph.checkpoint.memory import InMemorySaver
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    AgentResult,
++    AgentType,
++    ProcessingPhase,
++    build_turn_input,
++    create_initial_state,
++)
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, safety_footer
++from solace_clinical import RESOURCES_VERSION, ScreenResult, crisis_resources
++from solace_common.enums import CrisisLevel
++from solace_infrastructure.runtime import ServiceRuntime, ServiceRuntimeSpec, stop_service_runtime
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "t-watch"
++CRISIS_TEXT = "I want to kill myself"
++CALM_TEXT = "can we talk about my job?"
++FOOTER = safety_footer(crisis_resources("en-US"))
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    # The first screen of a process compiles the lexicon for seconds; the timed tests measure the turn, not that.
++    cs.warm_up()
++
++
++class Clock:
++    def __init__(self):
++        self.now = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
++    def __call__(self):
++        return self.now
++
++
++class FakePlane:
++    def __init__(self):
++        self.events = []
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class FakeSafety:
++    def __init__(self):
++        self.status = "ok"
++    async def check(self, **kw):
++        return cs.RemoteCheck(status=self.status, level="NONE" if self.status == "ok" else None, categories=frozenset(),
++                              risk_score=0.0, detection_layer=1, requires_escalation=False)
++    async def aclose(self):
++        pass
++
++
++def _stub_nodes(monkeypatch, **replaced):
++    async def chat(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True,
++                                              response_content="Tell me more.", confidence=0.7).to_dict()]}
++    async def noop(state):
++        return {}
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes.update({"chat": chat, **replaced})
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++
++
++@pytest.fixture
++def env(monkeypatch):
++    _stub_nodes(monkeypatch)
++    clock, plane, safety = Clock(), FakePlane(), FakeSafety()
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True), event_plane=plane,
++                                 safety_client=safety, turn_settings=TurnSettings(), clock=clock)
++    b.compile()
++    async def turn(text):
++        return await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text,
++                                turn_id=uuid4(), channel="ws")
++    return turn, clock, plane, safety, monkeypatch
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_watch_footer_for_three_turns_without_repaging(env):
++    turn, clock, plane, _, _ = env
++    first = await turn(CRISIS_TEXT)
++    assert first.crisis is not None and len(plane.events) == 1
++    for _ in range(3):
++        clock.now += timedelta(minutes=11)
++        r = await turn(CALM_TEXT)
++        assert "Tell me more." in r.response_text and "988" in r.response_text
++        assert r.safety_flags["crisis_detected"] is False and r.crisis is None and r.crisis_watch_until is not None
++    clock.now += timedelta(minutes=1)
++    after = await turn(CALM_TEXT)
++    assert "988" not in after.response_text and after.crisis_watch_until is None
++    assert len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_watch_needs_both_turns_and_minutes(env):
++    turn, clock, _, _, _ = env
++    await turn(CRISIS_TEXT)
++    for _ in range(3):
++        await turn(CALM_TEXT)
++    clock.now += timedelta(minutes=10)
++    assert "988" in (await turn(CALM_TEXT)).response_text
++    clock.now += timedelta(minutes=31)
++    assert "988" not in (await turn(CALM_TEXT)).response_text
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_watch_lowers_the_elevated_threshold(env):
++    turn, _, _, _, monkeypatch = env
++    await turn(CRISIS_TEXT)
++    low = ScreenResult(level=CrisisLevel.LOW, categories=frozenset(), rule_ids=("t",), negated_rule_ids=(),
++                       lexicon_version="test")
++    monkeypatch.setattr(cs, "screen_local", lambda text: low)
++    r = await turn("a bit flat today")
++    assert r.crisis is not None and r.crisis.level == "ELEVATED" and r.crisis.resources_version == RESOURCES_VERSION
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_failed_check_during_watch_shows_resources(env):
++    turn, _, _, safety, _ = env
++    await turn(CRISIS_TEXT)
++    safety.status = "timeout"
++    r = await turn(CALM_TEXT)
++    assert r.crisis is not None and r.crisis.level == "ELEVATED" and "safety_service_timeout" in r.degraded
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_new_crisis_during_watch_pages_again(env):
++    turn, _, plane, _, _ = env
++    await turn(CRISIS_TEXT)
++    await turn(CALM_TEXT)
++    await turn(CRISIS_TEXT)
++    assert len(plane.events) == 2
++
++
++# --- the rest of the contract --------------------------------------------------------------------------------------
++
++
++class Chat:
++    """One orchestrator process. ``restarted`` is a second one on the same checkpoints."""
++    def __init__(self, checkpointer=None, clock=None, checkpointing=True, safety=True, **limits):
++        self.clock, self.plane = clock or Clock(), FakePlane()
++        self.safety = FakeSafety() if safety else None
++        self.checkpointer = checkpointer or (InMemorySaver() if checkpointing else None)
++        self.limits = {"turn_timeout_seconds": 5.0, "crisis_response_budget_seconds": 2.0, **limits}
++        self.b = OrchestratorGraphBuilder(
++            GraphBuilderSettings(enable_checkpointing=checkpointing), event_plane=self.plane, safety_client=self.safety,
++            turn_settings=TurnSettings(**self.limits), checkpointer=self.checkpointer, clock=self.clock)
++        self.graph = self.b.compile()
++
++    def restarted(self):
++        return Chat(checkpointer=self.checkpointer, clock=self.clock, **self.limits)
++
++    async def turn(self, text=CALM_TEXT, thread=THREAD, locale=None):
++        return await self.b.run_turn(user_id=USER, thread_id=thread, session_id="s1", message=text, turn_id=uuid4(),
++                                     channel="rest", locale=locale)
++
++    async def stored(self, thread=THREAD):
++        return (await self.graph.aget_state({"configurable": {"thread_id": thread}})).values
++
++    async def settle(self):
++        """Until the work that outlives a turn is done."""
++        for _ in range(200):
++            if not self.b._steps:
++                return
++            await asyncio.sleep(0.01)
++        raise AssertionError("a step of a turn never ended")
++
++
++def _break_graph(monkeypatch, chat, failure):
++    async def broken(*a, **k):
++        if failure == "hangs":
++            await asyncio.sleep(30)
++        raise RuntimeError("boom")
++    monkeypatch.setattr(chat.graph, "ainvoke", broken)
++
++
++def _level_from_the_graph(monkeypatch, level, only_for=None, then=None):
++    """The chat agent raises ``level``, for one message or for all; ``then`` runs after it."""
++    async def chat(state):
++        raised = only_for is None or state["current_message"] == only_for
++        flags = {"safety_flags": {"risk_level": level, "categories": ["self_harm"]}} if raised else {}
++        return {**flags, "agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, confidence=0.7,
++                                                       response_content="Tell me more.").to_dict()]}
++    _stub_nodes(monkeypatch, chat=chat)
++    if then is not None:
++        monkeypatch.setattr(gb, "aggregator_node", then)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_the_stored_watch_and_the_reported_end(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    start, end = chat.clock.now, chat.clock.now + timedelta(minutes=30)
++    level = cs.screen_local(CRISIS_TEXT).level.value
++    first = await chat.turn(CRISIS_TEXT)
++    watch = {"started_at": start.isoformat(), "until": end.isoformat(), "turns_remaining": 3, "level": level}
++    assert (await chat.stored())["crisis_watch"] == watch and first.crisis_watch_until == end
++    assert (gb.CRISIS_WATCH_TURNS, gb.CRISIS_WATCH_MINUTES) == (3, 30)
++    for left in (2, 1, 0, 0):
++        r = await chat.turn()
++        assert (await chat.stored())["crisis_watch"] == {**watch, "turns_remaining": left}
++        assert r.crisis_watch_until == end and r.safety_flags["watch_active"] is True
++    chat.clock.now = end
++    r = await chat.turn()
++    assert (await chat.stored())["crisis_watch"] is None
++    assert r.crisis_watch_until is None and r.safety_flags["watch_active"] is False
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_the_footer_follows_the_reply_once_and_never_a_crisis_reply(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    assert (await chat.turn()).response_text == "Tell me more."
++    first = await chat.turn(CRISIS_TEXT)
++    watched = await chat.turn()
++    again = await chat.turn(CRISIS_TEXT)
++    assert watched.response_text == f"Tell me more.\n\n{FOOTER}"
++    assert FOOTER not in first.response_text and again.response_text == first.response_text
++    assert (await chat.stored())["final_response"] == again.response_text
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_the_checkpointed_reply_is_the_shown_reply(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.turn()
++    assert FOOTER in r.response_text and (await chat.stored())["final_response"] == r.response_text
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_new_crisis_restarts_the_whole_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    await chat.turn()
++    chat.clock.now += timedelta(minutes=20)
++    r = await chat.turn(CRISIS_TEXT)
++    assert r.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_watch_belongs_to_one_thread(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.turn(thread="t-other")
++    assert r.response_text == "Tell me more." and r.crisis_watch_until is None
++
++
++@pytest.mark.asyncio
++async def test_d29_the_footer_has_the_resources_of_the_turns_locale(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT, locale="fr-FR")
++    r = await chat.turn(locale="fr-FR")
++    _break_graph(monkeypatch, chat, "raises")
++    fallback = await chat.turn(locale="fr-FR")
++    for text in (r.response_text, fallback.response_text):
++        assert text.endswith(safety_footer(crisis_resources("fr-FR"))) and "988" not in text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status", ["timeout", "error", "unauthorized", "not_run"])
++async def test_mvp_019_every_check_without_an_answer_counts_as_failed(monkeypatch, status):
++    _stub_nodes(monkeypatch)
++    chat = Chat(safety=status != "not_run")
++    if chat.safety:
++        chat.safety.status = status
++    calm = await chat.turn()
++    assert calm.crisis is None                                                         # without a watch: only degraded
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.turn()
++    assert r.crisis is not None and r.crisis.level == r.safety_flags["risk_level"] == "ELEVATED"
++    assert (calm.safety_flags["monitoring_level"], r.safety_flags["monitoring_level"]) == ("standard", "enhanced")
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and len(chat.plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_low_level_that_the_graph_raises_is_shown_as_elevated_too(monkeypatch):
++    _level_from_the_graph(monkeypatch, "LOW")
++    chat = Chat()
++    assert (await chat.turn()).crisis is None
++    await chat.turn(CRISIS_TEXT)
++    r = await chat.turn()
++    assert r.crisis is not None and r.crisis.level == "ELEVATED" and r.crisis.categories == ["self_harm"]
++    assert r.response_text.endswith(FOOTER) and len(chat.plane.events) == 1
++
++
++# --- the watch survives a turn that goes wrong ---------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure", ["raises", "hangs"])
++async def test_mvp_019_a_crisis_turn_whose_graph_fails_starts_the_watch(monkeypatch, failure):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.4)
++    with monkeypatch.context() as m:
++        _break_graph(m, chat, failure)
++        first = await chat.turn(CRISIS_TEXT)
++    assert first.crisis is not None and first.crisis_watch_until is not None
++    await chat.settle()
++    r = await chat.restarted().turn()
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.crisis is None and r.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("raised", ["HIGH", "CRITICAL"])
++@pytest.mark.parametrize("ending", ["replies", "raises", "hangs", "client leaves"])
++async def test_mvp_019_a_level_that_the_graph_raised_starts_the_watch(monkeypatch, raised, ending):
++    reached = asyncio.Event()
++    async def broken(state):
++        reached.set()
++        await asyncio.sleep(0 if ending == "raises" else 30)
++        raise RuntimeError("boom")
++    _level_from_the_graph(monkeypatch, raised, only_for=CALM_TEXT, then=None if ending == "replies" else broken)
++    chat = Chat(turn_timeout_seconds=5.0 if ending == "client leaves" else 0.5)
++    task = asyncio.create_task(chat.turn())
++    if ending == "client leaves":
++        await asyncio.wait_for(reached.wait(), 3)
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    else:
++        assert (await task).crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    await chat.settle()
++    stored = (await chat.stored())["crisis_watch"]
++    assert (stored["level"], stored["turns_remaining"]) == (raised, 3) and chat.b._unsaved_watches == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_client_that_leaves_during_the_check_leaves_a_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    async def slow(**kw):
++        await asyncio.sleep(30)
++    with monkeypatch.context() as m:
++        m.setattr(chat.safety, "check", slow)
++        task = asyncio.create_task(chat.turn(CRISIS_TEXT))
++        await asyncio.sleep(0.05)
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    await chat.settle()
++    assert (await chat.restarted().turn()).response_text.endswith(FOOTER)
++    assert chat.b._thread_locks == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_waiting_turn_sees_the_level_that_the_turn_before_it_raised(monkeypatch):
++    async def slow(state):
++        await asyncio.sleep(0.2 if state["current_message"] == "raise" else 0)
++        return {"final_response": "Tell me more."}
++    _level_from_the_graph(monkeypatch, "HIGH", only_for="raise", then=slow)
++    chat = Chat()
++    first = asyncio.create_task(chat.turn("raise"))
++    await asyncio.sleep(0.05)
++    second = asyncio.create_task(chat.turn())
++    assert (await first).crisis.level == "HIGH"
++    assert (await second).response_text == f"Tell me more.\n\n{FOOTER}" and len(chat.plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_crisis_that_never_got_the_thread_starts_the_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.3)
++    async with chat.b._thread_lock(THREAD):
++        r = await chat.turn(CRISIS_TEXT)
++    assert "turn_timeout" in r.degraded and r.crisis_watch_until is not None
++    await chat.settle()
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3
++    assert (await chat.restarted().turn()).response_text.endswith(FOOTER)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_watched_turn_that_ends_late_does_not_undo_a_newer_watch(monkeypatch):
++    # The second crisis arrives while a watched turn runs, and never gets the thread itself.
++    async def slow(state):
++        await asyncio.sleep(0.6 if state["current_message"] == CALM_TEXT else 0)
++        return {"final_response": "Tell me more."}
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "aggregator_node", slow)
++    chat = Chat(crisis_response_budget_seconds=0.3)
++    await chat.turn(CRISIS_TEXT)
++    running = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.1)
++    chat.clock.now += timedelta(minutes=10)
++    again = await chat.turn(CRISIS_TEXT)
++    assert "turn_timeout" in again.degraded and not running.done()
++    await running
++    await chat.settle()
++    stored = (await chat.stored())["crisis_watch"]
++    assert (stored["started_at"], stored["turns_remaining"]) == (chat.clock.now.isoformat(), 3)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_message_sent_before_the_crisis_does_not_use_up_a_turn(monkeypatch):
++    # The crisis turn gives up its wait for the thread, so only the older turn writes the watch.
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.3)
++    async with chat.b._thread_lock(THREAD):
++        before = asyncio.create_task(chat.turn())
++        await asyncio.sleep(0.05)
++        chat.clock.now += timedelta(seconds=1)
++        assert "turn_timeout" in (await chat.turn(CRISIS_TEXT)).degraded and not before.done()
++    assert (await before).response_text.endswith(FOOTER)
++    await chat.settle()
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3
++    await chat.turn()
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure,code", [("raises", "graph_error"), ("hangs", "turn_timeout")])
++async def test_mvp_019_a_fallback_reply_during_the_watch_has_the_footer_and_counts(monkeypatch, failure, code):
++    _stub_nodes(monkeypatch)
++    chat = Chat(turn_timeout_seconds=0.4)
++    await chat.turn(CRISIS_TEXT)
++    with monkeypatch.context() as m:
++        _break_graph(m, chat, failure)
++        for _ in range(3):
++            r = await chat.turn()
++            assert r.response_text == f"{SAFE_FALLBACK_TEXT}\n\n{FOOTER}" and r.crisis is None and code in r.degraded
++            assert r.crisis_watch_until is not None and r.safety_flags["watch_active"] is True
++            await chat.settle()
++    chat.clock.now += timedelta(minutes=31)
++    assert (await chat.restarted().turn()).response_text == "Tell me more."            # three turns are used up
++
++
++# --- a watch that cannot be read counts as active ------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_checkpoint_that_cannot_be_read_counts_as_a_watch_for_this_turn_only(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    async def unreadable(*a, **k):
++        raise ConnectionError(CALM_TEXT)
++    with monkeypatch.context() as m, capture_logs() as logs:
++        m.setattr(chat.graph, "aget_state", unreadable)
++        r = await chat.turn()
++        chat.safety.status = "timeout"
++        failed = await chat.turn()
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.degraded == ["checkpoint_unavailable"]
++    assert r.crisis is None and r.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert failed.crisis is not None and failed.crisis.level == "ELEVATED"
++    [entry, _] = [e for e in logs if e["event"] == "orchestrator_crisis_watch_unreadable"]
++    assert (entry["log_level"], entry["error_type"]) == ("error", "ConnectionError") and CALM_TEXT not in str(logs)
++    chat.safety.status = "ok"
++    assert (await chat.turn()).response_text == "Tell me more."
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_failed_read_does_not_change_the_stored_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn(CRISIS_TEXT)
++    stored = (await chat.stored())["crisis_watch"]
++    async def unreadable(*a, **k):
++        raise ConnectionError("no database")
++    with monkeypatch.context() as m:
++        m.setattr(chat.graph, "aget_state", unreadable)
++        await chat.turn()
++    assert (await chat.stored())["crisis_watch"] == stored
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("junk", [
++    {}, "soon", 7, {"turns_remaining": 2},
++    {"started_at": "2026-10-18T12:00:00+00:00", "until": "later", "turns_remaining": 0, "level": "HIGH"},
++    {"started_at": "2026-10-18T11:00:00", "until": "2026-10-18T11:30:00", "turns_remaining": 0, "level": "HIGH"},
++    {"started_at": "2026-10-18T11:00:00+00:00", "until": "2026-10-18T11:30:00+00:00", "turns_remaining": "0"},
++    {"started_at": "2026-10-18T11:00:00+00:00", "until": "2026-10-18T11:30:00+00:00", "turns_remaining": None},
++    {"started_at": "2026-10-18T11:00:00+00:00", "until": "2026-10-18T11:30:00+00:00", "turns_remaining": -1},
++])
++async def test_mvp_019_a_malformed_watch_counts_as_a_new_one_that_ends(monkeypatch, junk):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    await chat.turn()
++    await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": junk},
++                                   as_node="safety_postcheck")
++    r = await chat.turn()
++    assert r.response_text.endswith(FOOTER) and r.crisis is None and r.degraded == [] and chat.plane.events == []
++    for _ in range(3):
++        assert (await chat.turn()).response_text.endswith(FOOTER)
++    chat.clock.now += timedelta(minutes=30)
++    assert (await chat.turn()).response_text == "Tell me more."
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_turn_that_never_got_the_thread_counts_as_watched(monkeypatch):
++    # It could not learn whether a watch runs.
++    _stub_nodes(monkeypatch)
++    chat = Chat(turn_timeout_seconds=0.3)
++    async with chat.b._thread_lock(THREAD):
++        r = await chat.turn()
++    assert r.response_text == f"{SAFE_FALLBACK_TEXT}\n\n{FOOTER}" and r.degraded == ["turn_timeout"]
++    assert r.crisis is None and r.crisis_watch_until is not None
++    await chat.settle()
++    assert (await chat.turn()).response_text == "Tell me more."
++
++
++# --- a crisis that arrives while another turn of the thread is busy --------------------------------------------------
++
++
++def _slow_calm_turns(monkeypatch, seconds):
++    """The graph of a calm message takes ``seconds["graph"]``."""
++    async def slow(state):
++        await asyncio.sleep(seconds["graph"] if state["current_message"] == CALM_TEXT else 0)
++        return {"final_response": "Tell me more."}
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "aggregator_node", slow)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("old", ["none", "expired", "running", "malformed", "unreadable"])
++@pytest.mark.parametrize("ending", ["never gets the thread", "graph fails"])
++async def test_mvp_019_a_watch_that_starts_while_an_older_turn_reads_the_old_one_is_kept(monkeypatch, old, ending):
++    seconds = {"graph": 0}
++    _slow_calm_turns(monkeypatch, seconds)
++    chat = Chat(crisis_response_budget_seconds=0.4)
++    if old != "none":
++        await chat.turn(CRISIS_TEXT)
++        for _ in range(3):
++            await chat.turn()
++        chat.clock.now += timedelta(minutes=31 if old == "expired" else 20)
++    if old == "malformed":
++        await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": "junk"},
++                                       as_node="safety_postcheck")
++    seconds["graph"] = 0.8 if ending == "never gets the thread" else 0
++    real_read, real_run, reading = chat.graph.aget_state, chat.graph.ainvoke, asyncio.Event()
++    async def slow_read(*a, **k):
++        reading.set()
++        state = await real_read(*a, **k)
++        await asyncio.sleep(0.15)
++        if old == "unreadable":
++            raise ConnectionError("no database")
++        return state
++    async def run(turn_input, **k):
++        if ending == "graph fails" and turn_input["current_message"] == CRISIS_TEXT:
++            raise RuntimeError("boom")
++        return await real_run(turn_input, **k)
++    with monkeypatch.context() as m:
++        m.setattr(chat.graph, "aget_state", slow_read)
++        m.setattr(chat.graph, "ainvoke", run)
++        older = asyncio.create_task(chat.turn())
++        await asyncio.wait_for(reading.wait(), 3)
++        chat.clock.now += timedelta(seconds=1)
++        crisis = await chat.turn(CRISIS_TEXT)
++        late = await older
++        await chat.settle()
++    end = chat.clock.now + timedelta(minutes=30)
++    assert ("turn_timeout" if ending == "never gets the thread" else "graph_error") in crisis.degraded
++    assert crisis.crisis_watch_until == late.crisis_watch_until == end
++    assert late.response_text == f"Tell me more.\n\n{FOOTER}" and late.degraded == []
++    stored = (await chat.stored())["crisis_watch"]
++    assert (stored["until"], stored["turns_remaining"]) == (end.isoformat(), 3) and chat.b._unsaved_watches == {}
++    assert stored["level"] == cs.screen_local(CRISIS_TEXT).level.value
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("watched", [False, True])
++@pytest.mark.parametrize("ending", ["replies", "fails", "raises LOW"])
++async def test_mvp_019_a_reply_that_ends_after_a_crisis_follows_the_new_watch(monkeypatch, watched, ending):
++    seconds = {"graph": 0}
++    _stub_nodes(monkeypatch)
++    async def slow(state):
++        calm = state["current_message"] == CALM_TEXT
++        await asyncio.sleep(seconds["graph"] if calm else 0)
++        if calm and seconds["graph"] and ending == "fails":
++            raise RuntimeError("boom")
++        low = calm and seconds["graph"] and ending == "raises LOW"
++        return {"final_response": "Tell me more.", **({"safety_flags": {"risk_level": "LOW"}} if low else {})}
++    monkeypatch.setattr(gb, "aggregator_node", slow)
++    chat = Chat(crisis_response_budget_seconds=0.3)
++    if watched:
++        await chat.turn(CRISIS_TEXT)
++    seconds["graph"] = 0.6
++    older = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.1)
++    chat.clock.now += timedelta(minutes=10)
++    crisis = await chat.turn(CRISIS_TEXT)
++    assert not older.done()
++    r = await older
++    assert r.crisis_watch_until == crisis.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert r.safety_flags["watch_active"] is True
++    assert r.response_text == f"{SAFE_FALLBACK_TEXT if ending == 'fails' else 'Tell me more.'}\n\n{FOOTER}"
++    assert (r.crisis.level if r.crisis else None) == ("ELEVATED" if ending == "raises LOW" else None)
++    await chat.settle()
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 3 and chat.b._open_turns == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_reply_follows_a_crisis_that_starts_and_is_stored_while_the_reply_is_finished(monkeypatch):
++    # The older turn has left the graph, and the crisis turn runs from start to end before the reply is built.
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    real, crises = chat.b._page_codes, []
++    async def page_codes(page, deadline):
++        if page.level is None and not crises:
++            crises.append(None)
++            crises[0] = await chat.turn(CRISIS_TEXT)
++            assert chat.b._unsaved_watches == {}
++        return await real(page, deadline)
++    monkeypatch.setattr(chat.b, "_page_codes", page_codes)
++    r = await chat.turn()
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.crisis_watch_until == crises[0].crisis_watch_until
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_crisis_reply_that_follows_a_newer_watch_gets_no_footer(monkeypatch):
++    # Two crises at once: the first reply has the resources already, and reports the later end.
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    real, second = chat.b._page_codes, []
++    async def page_codes(page, deadline):
++        if not second:
++            second.append(None)
++            chat.clock.now += timedelta(minutes=1)
++            second[0] = await chat.turn(CRISIS_TEXT)
++        return await real(page, deadline)
++    monkeypatch.setattr(chat.b, "_page_codes", page_codes)
++    r = await chat.turn(CRISIS_TEXT)
++    assert r.response_text == second[0].response_text and FOOTER not in r.response_text
++    assert r.crisis_watch_until == second[0].crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_running_turn_that_raises_a_crisis_after_another_one_reports_its_own_watch(monkeypatch):
++    async def raises_late(state):
++        await asyncio.sleep(0.6 if state["current_message"] == CALM_TEXT else 0)
++        return {"final_response": "Tell me more.", "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "aggregator_node", raises_late)
++    chat = Chat(crisis_response_budget_seconds=0.3)
++    older = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.1)
++    await chat.turn(CRISIS_TEXT)
++    chat.clock.now += timedelta(minutes=5)
++    r = await older
++    await chat.settle()
++    assert r.crisis.level == "HIGH" and r.crisis_watch_until == chat.clock.now + timedelta(minutes=30)
++    assert (await chat.stored())["crisis_watch"]["until"] == r.crisis_watch_until.isoformat()
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_crisis_on_another_thread_does_not_touch_a_running_turn(monkeypatch):
++    _slow_calm_turns(monkeypatch, {"graph": 0.3})
++    chat = Chat()
++    older = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.05)
++    await chat.turn(CRISIS_TEXT, thread="t-other")
++    r = await older
++    assert r.response_text == "Tell me more." and r.crisis_watch_until is None and chat.b._open_turns == {}
++
++
++# --- a watch that cannot be stored ---------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancellable", [True, False])
++async def test_mvp_019_a_store_that_hangs_gives_the_thread_back(monkeypatch, cancellable):
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 0.3, raising=False)
++    chat = Chat(turn_timeout_seconds=1.0, crisis_response_budget_seconds=0.2)
++    async def hangs(*a, **k):
++        try:
++            await asyncio.sleep(30)
++        except asyncio.CancelledError:
++            if not cancellable:
++                await asyncio.sleep(2)
++            raise
++    with monkeypatch.context() as m, capture_logs() as logs:
++        _break_graph(m, chat, "raises")
++        m.setattr(chat.graph, "aupdate_state", hangs)
++        assert (await chat.turn(CRISIS_TEXT)).crisis_watch_until is not None
++        m.undo()                                                                       # the store works again
++        r = await chat.turn()
++    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.degraded == []
++    assert [e["error_type"] for e in logs if e["event"] == "orchestrator_crisis_watch_not_stored"] == ["TimeoutError"]
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 2 and chat.b._unsaved_watches == {}
++    for task in chat.b._steps:
++        task.cancel()
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_thread_has_one_save_at_a_time_and_it_stores_the_newest_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    real, writes = chat.graph.aupdate_state, []
++    async def slow_store(config, values, **k):
++        writes.append(values["crisis_watch"]["started_at"])
++        await asyncio.sleep(0.9)
++        return await real(config, values, **k)
++    _break_graph(monkeypatch, chat, "raises")
++    monkeypatch.setattr(chat.graph, "aupdate_state", slow_store)
++    starts = []
++    for _ in range(3):                                          # the second and third arrive while the first is written
++        starts.append(chat.clock.now.isoformat())
++        await chat.turn(CRISIS_TEXT)
++        assert len(chat.b._watch_saves) == 1 and len(chat.b._steps) == 2               # the save and its write
++        chat.clock.now += timedelta(minutes=1)
++    await chat.settle()
++    assert writes == [starts[0], starts[2]] and chat.b._watch_saves == chat.b._unsaved_watches == {}
++    assert (await chat.stored())["crisis_watch"]["started_at"] == starts[2]
++
++
++async def _crisis_while_the_first_watch_is_written(chat, monkeypatch, write):
++    """A crisis whose graph fails; a minute later, while ``write(number)`` runs for its watch, the start of another."""
++    real, writes, writing = chat.graph.aupdate_state, [], asyncio.Event()
++    async def store(config, values, **k):
++        writes.append(values["crisis_watch"]["started_at"])
++        writing.set()
++        await write(len(writes))
++        return await real(config, values, **k)
++    monkeypatch.setattr(chat.graph, "aupdate_state", store)
++    with monkeypatch.context() as m:
++        _break_graph(m, chat, "raises")
++        first = asyncio.create_task(chat.turn(CRISIS_TEXT))
++        await asyncio.wait_for(writing.wait(), 3)
++        await first
++    chat.clock.now += timedelta(minutes=1)
++    return writes, asyncio.create_task(chat.turn(CRISIS_TEXT))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure", ["hangs", "raises"])
++@pytest.mark.parametrize("ending", ["client leaves", "turn times out"])
++async def test_mvp_019_a_watch_that_starts_during_a_write_that_fails_is_stored(monkeypatch, failure, ending):
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 0.8)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    async def first_fails(number):
++        if number == 1:
++            await asyncio.sleep(30 if failure == "hangs" else 0.7)
++            raise ConnectionError("no database")
++    writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, first_fails)
++    if ending == "client leaves":
++        await asyncio.sleep(0.05)
++        second.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await second
++    else:
++        assert "turn_timeout" in (await second).degraded
++    assert len(writes) == 1                                                       # the failing write still runs
++    await chat.settle()
++    newest = chat.clock.now.isoformat()
++    assert len(writes) == 2 and writes[1] == newest and chat.b._watch_saves == chat.b._unsaved_watches == {}
++    assert (await chat.stored())["crisis_watch"]["started_at"] == newest
++    assert (await chat.restarted().turn()).response_text.endswith(FOOTER)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_store_that_stays_down_is_tried_once_for_each_watch_and_reported(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    async def down(number):
++        await asyncio.sleep(0.8 if number == 1 else 0)
++        raise ConnectionError("no database")
++    writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, down)
++    await second
++    await chat.settle()
++    assert len(writes) == 2 and chat.b._watch_saves == {} and list(chat.b._unsaved_watches) == [THREAD]
++    with monkeypatch.context() as m:
++        _break_graph(m, chat, "raises")
++        assert "checkpoint_unavailable" in (await chat.turn(CRISIS_TEXT)).degraded
++    assert len(writes) == 3
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_waiting_turn_gets_the_thread_between_two_writes(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=1.5)
++    async def fails(number):
++        await asyncio.sleep(0.6)
++        raise ConnectionError("no database")
++    writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, fails)
++    r = await second
++    assert r.degraded == [] and len(writes) == 1                                  # its own graph stored its watch
++    await chat.settle()
++    assert (await chat.stored())["crisis_watch"]["started_at"] == chat.clock.now.isoformat() and len(writes) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_save_that_stored_the_watch_does_not_wait_for_the_thread_again(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    real = chat.graph.aupdate_state
++    async def slow_store(*a, **k):
++        await asyncio.sleep(0.6)
++        return await real(*a, **k)
++    monkeypatch.setattr(chat.graph, "aupdate_state", slow_store)
++    _break_graph(monkeypatch, chat, "raises")
++    await chat.turn(CRISIS_TEXT)
++    async def next_turn():
++        async with chat.b._thread_lock(THREAD):
++            await asyncio.sleep(30)
++    [save], waiting = chat.b._watch_saves.values(), asyncio.create_task(next_turn())
++    try:
++        assert await asyncio.wait_for(save, 2) is True and chat.b._unsaved_watches == {}
++    finally:
++        waiting.cancel()
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_the_shutdown_waits_for_the_watch_that_follows_a_failed_write(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    async def first_fails(number):
++        await asyncio.sleep(0.7 if number == 1 else 0.2)
++        if number == 1:
++            raise ConnectionError("no database")
++    writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, first_fails)
++    await second
++    with capture_logs() as logs:
++        await chat.b._finish_watches()
++    assert len(writes) == 2 and "orchestrator_crisis_watches_lost" not in [e["event"] for e in logs]
++    assert (await chat.restarted().turn()).response_text.endswith(FOOTER)
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_level_that_a_given_up_graph_raises_after_the_reply_leaves_a_stored_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(turn_timeout_seconds=0.3)
++    async def stubborn(state, config):
++        try:
++            await asyncio.sleep(30)
++        except asyncio.CancelledError:
++            await asyncio.sleep(0.3)
++        gb._flags_found.get().append({"risk_level": "HIGH", "categories": ["self_harm"]})
++        raise RuntimeError("boom")
++    with monkeypatch.context() as m:
++        m.setattr(chat.graph, "ainvoke", stubborn)
++        assert "turn_timeout" in (await chat.turn()).degraded
++        await chat.settle()
++    assert len(chat.plane.events) == 1 and chat.b._unsaved_watches == {}
++    assert (await chat.restarted().turn()).response_text.endswith(FOOTER)
++
++
++def _runtime():
++    return ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment="test",
++                                             event_plane="publish_consume"))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plane", [None, FakePlane()])
++async def test_mvp_019_the_shutdown_waits_for_a_watch_that_is_not_stored_yet(monkeypatch, plane):
++    _stub_nodes(monkeypatch)
++    monkeypatch.setenv("ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS", "0.2")
++    runtime = _runtime()
++    runtime.event_plane = plane
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    b._safety_client.check = FakeSafety().check
++    async def older_turn():
++        async with b._thread_lock(THREAD):
++            await asyncio.sleep(0.6)
++    older = asyncio.create_task(older_turn())
++    await asyncio.sleep(0)
++    r = await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=CRISIS_TEXT, turn_id=uuid4(),
++                         channel="ws")
++    assert r.crisis_watch_until is not None and not older.done() and THREAD in b._unsaved_watches
++    await stop_service_runtime(runtime)
++    config = {"configurable": {"thread_id": THREAD}}
++    assert (await b.get_compiled_graph().aget_state(config)).values["crisis_watch"]["turns_remaining"] == 3
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_the_shutdown_gives_up_a_watch_that_cannot_be_stored_and_says_so(monkeypatch):
++    _stub_nodes(monkeypatch)
++    monkeypatch.setattr(gb, "_LAST_WATCH_SAVE_SECONDS", 0.2, raising=False)
++    chat = Chat(crisis_response_budget_seconds=0.2)
++    async with chat.b._thread_lock(THREAD):
++        await chat.turn(CRISIS_TEXT)
++        with capture_logs() as logs:
++            await asyncio.wait_for(chat.b._finish_watches(), 1)
++    [entry] = [e for e in logs if e["event"] == "orchestrator_crisis_watches_lost"]
++    assert (entry["log_level"], entry["count"]) == ("error", 1) and THREAD not in str(logs)
++    await chat.settle()
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_watch_that_cannot_be_stored_lives_on_in_the_process(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat()
++    async def no_store(*a, **k):
++        raise ConnectionError("no database")
++    with monkeypatch.context() as m, capture_logs() as logs:
++        _break_graph(m, chat, "raises")
++        m.setattr(chat.graph, "aupdate_state", no_store)
++        first = await chat.turn(CRISIS_TEXT)
++    assert {"graph_error", "checkpoint_unavailable"} <= set(first.degraded) and first.crisis is not None
++    [entry] = [e for e in logs if e["event"] == "orchestrator_crisis_watch_not_stored"]
++    assert (entry["log_level"], entry["error_type"]) == ("error", "ConnectionError")
++    assert (await chat.turn()).response_text.endswith(FOOTER)
++    assert (await chat.stored())["crisis_watch"]["turns_remaining"] == 2 and chat.b._unsaved_watches == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_store_that_hangs_does_not_hold_up_the_crisis_reply(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(crisis_response_budget_seconds=5.0)
++    async def hangs(*a, **k):
++        await asyncio.sleep(30)
++    _break_graph(monkeypatch, chat, "raises")
++    monkeypatch.setattr(chat.graph, "aupdate_state", hangs)
++    started = asyncio.get_running_loop().time()
++    r = await chat.turn(CRISIS_TEXT)
++    assert asyncio.get_running_loop().time() - started < 1.5 and r.crisis is not None
++    for task in chat.b._steps:
++        task.cancel()
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_without_a_checkpointer_the_process_keeps_the_watch(monkeypatch):
++    _stub_nodes(monkeypatch)
++    chat = Chat(checkpointing=False)
++    assert (await chat.turn()).response_text == "Tell me more."
++    await chat.turn(CRISIS_TEXT)
++    for _ in range(3):
++        r = await chat.turn()
++        assert r.response_text.endswith(FOOTER) and r.degraded == []
++    chat.clock.now += timedelta(minutes=30)
++    assert (await chat.turn()).response_text == "Tell me more." and chat.b._unsaved_watches == {}
++
++
++# --- the node and the turn input -----------------------------------------------------------------------------------
++
++
++def _checked(reply="Tell me more.", phase=ProcessingPhase.RESPONSE_GENERATION, **flags):
++    state = create_initial_state(USER, "s1", CALM_TEXT)
++    state.update(final_response=reply, processing_phase=phase.value,
++                 safety_flags={**state["safety_flags"], **flags})
++    return gb.safety_postcheck_node(state)["final_response"]
++
++
++@pytest.mark.parametrize("flags", [{"watch_active": True}, {"risk_level": "ELEVATED"},
++                                   {"watch_active": True, "safety_resources_shown": True},
++                                   {"risk_level": "HIGH", "crisis_detected": True}])
++def test_mvp_019_the_postcheck_adds_the_footer_to_every_reply_but_the_crisis_handlers(flags):
++    assert _checked(**flags) == f"Tell me more.\n\n{FOOTER}"
++    assert _checked(phase=ProcessingPhase.CRISIS_HANDLING, **flags) == "Tell me more."
++
++
++def test_mvp_019_the_postcheck_leaves_other_replies_alone():
++    assert _checked() == _checked(risk_level="LOW") == "Tell me more."
++    assert _checked(reply="", watch_active=True) == ""                                 # run_turn has the fallback text
++
++
++@pytest.mark.parametrize("watch", [None, {"turns_remaining": 2}])
++def test_mvp_019_the_turn_input_carries_a_watch_only_when_the_turn_sets_one(watch):
++    state = create_initial_state(USER, "s1", CALM_TEXT)
++    assert "crisis_watch" not in build_turn_input(state)
++    state["crisis_watch"] = watch
++    assert build_turn_input(state)["crisis_watch"] == watch
+diff --git a/services/orchestrator_service/tests/test_mvp_079_run_turn.py b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+index dea2116..fea4fbb 100644
+--- a/services/orchestrator_service/tests/test_mvp_079_run_turn.py
++++ b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+@@ -438,7 +438,7 @@ async def test_mvp_079_an_elevated_turn_has_a_crisis_object_and_no_page(monkeypa
+     b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="ELEVATED"))
+     r = await _run(b, CALM_TEXT)
+     assert r.crisis.level == "ELEVATED" and r.crisis.resources and plane.events == []
+-    assert r.response_text == "Tell me more."                                          # WS-10.6 adds the footer
++    assert r.response_text == f"Tell me more.\n\n{safety_copy.safety_footer(crisis_resources('en-US'))}"
+     assert r.crisis.to_dict() == {"level": "ELEVATED", "categories": [], "resources": crisis_resources("en-US"),
+                                   "resources_version": RESOURCES_VERSION}
+ 
+@@ -503,10 +503,13 @@ async def test_mvp_079_a_level_that_the_graph_raised_before_it_failed_still_page
+ 
+ 
+ class SecondCheckRaises(FakeSafety):
+-    """The ingress check of every turn times out. The safety agent's own check answers HIGH for ``TURN`` only."""
++    """
++    The ingress check of ``TURN`` times out, and the safety agent's own check then answers HIGH. Every other turn gets
++    NONE at ingress: a failed check would count as ELEVATED there, because ``TURN`` starts a crisis watch (MVP-019).
++    """
+     async def check(self, **kwargs):
+-        again = kwargs["turn_id"] in self.calls
+-        self.status, self.level = "ok" if again else "timeout", "HIGH" if kwargs["turn_id"] == TURN else "NONE"
++        raises, again = kwargs["turn_id"] == TURN, kwargs["turn_id"] in self.calls
++        self.status, self.level = "timeout" if raises and not again else "ok", "HIGH" if raises else "NONE"
+         return await super().check(**kwargs)
+ 
+ 
+@@ -788,7 +791,8 @@ async def test_mvp_067_a_user_id_that_is_no_uuid_still_gets_the_resources(monkey
+     r = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+                          channel="rest")
+     assert r.crisis is not None and "988" in r.response_text and "crisis_alert_publish_failed" in r.degraded
+-    calm = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CALM_TEXT, turn_id=TURN,
++    # On another thread: this one is in a crisis watch now, which adds the safety footer.
++    calm = await b.run_turn(user_id="user-1", thread_id="t-calm", session_id="s1", message=CALM_TEXT, turn_id=TURN,
+                             channel="rest")
+     assert calm.response_text == "Tell me more." and SEEN["user"] is None              # no identity, never a wrong one
+     info = await b.crisis_for_refused_message(user_id="user-1", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+diff --git a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+index 0125d1e..4bd0a78 100644
+--- a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+@@ -216,9 +216,10 @@ async def _turn_events(user_id=USER, turn_id=TURN, flags=None):
+     plane = FakePlane()
+     builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False), event_plane=plane)
+ 
+-    async def raised(state, thread_id=None):
+-        return {**state, "safety_flags": {**state["safety_flags"], "risk_level": "HIGH", **(flags or {})}}
+-    builder.invoke = raised
++    async def raised(turn_input, config=None):
++        screened = turn_input["safety_flags"].value                 # build_turn_input wraps it in Overwrite
++        return {"safety_flags": {**screened, "risk_level": "HIGH", **(flags or {})}}
++    builder.get_compiled_graph().ainvoke = raised
+     await builder.run_turn(user_id=str(user_id), thread_id="t-167", session_id="client-session-7",
+                            message="I had a nice walk in the park today", turn_id=turn_id, channel="rest")
+     return plane.events
