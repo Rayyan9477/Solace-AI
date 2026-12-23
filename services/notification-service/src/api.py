@@ -9,12 +9,13 @@ Principles: REST, Input Validation, Structured Responses
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qs
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, status, Depends
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, EmailStr
 import structlog
 
@@ -27,8 +28,10 @@ try:
         get_current_service,
         require_roles,
         require_permissions,
+        require_service_permission,
     )
     from solace_security import Role, Permission
+    from solace_security.service_auth import ServicePermission
 except ImportError:
     import warnings as _warnings
     _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
@@ -43,7 +46,7 @@ except ImportError:
 
     @dataclass
     class AuthenticatedService:
-        service_id: str = "stub"
+        service_name: str = "stub"
 
     class _StubRole:
         ADMIN = "admin"
@@ -54,8 +57,12 @@ except ImportError:
     class _StubPermission:
         pass
 
+    class _StubServicePermission(str, Enum):
+        WRITE_NOTIFICATION = "service:write:notification"
+
     Role = _StubRole
     Permission = _StubPermission
+    ServicePermission = _StubServicePermission
 
     async def get_current_user():
         raise NotImplementedError("solace_security is not installed")
@@ -71,6 +78,9 @@ except ImportError:
 
     def require_permissions(*perms):
         return get_current_user
+
+    def require_service_permission(*perms):
+        return get_current_service  # raises, so every send is refused
 
 from .domain import (
     NotificationService,
@@ -248,27 +258,43 @@ def _parse_priority(priority: str) -> NotificationPriority:
         )
 
 
+# The caller of the send routes: a service that holds the permission. The grant comes from the matrix in
+# solace_security, never from the token, and only user-service has it (D-03, D-28).
+_require_sender = require_service_permission(ServicePermission.WRITE_NOTIFICATION.value)
+
+
+def _delivery_response(result: NotificationResult, http_request: Request) -> NotificationResponse | JSONResponse:
+    """202 when at least one delivery succeeded, else 502 ``DELIVERY_FAILED`` without the reason.
+
+    The request id is the one the runtime accepted: the raw header could hold anything.
+    """
+    if result.successful_deliveries > 0:
+        return _result_to_response(result)
+    return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"error": {
+        "code": "DELIVERY_FAILED",
+        "message": "Notification delivery failed",
+        "request_id": getattr(http_request.state, "request_id", None),
+    }})
+
+
 @router.post("/send", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_notification(
     request: SendNotificationRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    http_request: Request,
+    caller: AuthenticatedService = Depends(_require_sender),
     service: NotificationService = Depends(_get_notification_service),
-) -> NotificationResponse:
+) -> NotificationResponse | JSONResponse:
     """
     Send a notification to multiple recipients across channels.
 
     Supports email, SMS, and push notification channels.
-    Requires admin, clinician role, or notification:send permission.
+    Requires a service with service:write:notification. 502 when no delivery succeeded.
     """
-    # Only admins, clinicians, or services can send bulk notifications
-    if Role.ADMIN not in current_user.roles and Role.CLINICIAN not in current_user.roles and Role.SERVICE not in current_user.roles:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions to send notifications")
-    logger.info("api_send_notification", template=request.template_type,
-               recipients=len(request.recipients), authenticated_user=str(current_user.user_id))
-
     template_type = _parse_template_type(request.template_type)
     channels = [_parse_channel_type(c) for c in request.channels]
     priority = _parse_priority(request.priority)
+    logger.info("api_send_notification", template=template_type.value,
+                recipients=len(request.recipients), service=caller.service_name)
 
     recipients = [
         NotificationRecipient(
@@ -288,82 +314,77 @@ async def send_notification(
         variables=request.variables,
         priority=priority,
         correlation_id=UUID(request.correlation_id) if request.correlation_id else None,
+        metadata={"kind": "api_send"},
     )
 
     result = await service.send_notification(notification_request)
-    return _result_to_response(result)
+    return _delivery_response(result, http_request)
 
 
 @router.post("/email", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_email(
     request: SendEmailRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    http_request: Request,
+    caller: AuthenticatedService = Depends(_require_sender),
     service: NotificationService = Depends(_get_notification_service),
-) -> NotificationResponse:
-    """Send a single email notification. Requires admin, clinician, or service role."""
-    if Role.ADMIN not in current_user.roles and Role.CLINICIAN not in current_user.roles and Role.SERVICE not in current_user.roles:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions to send emails")
-    logger.info("api_send_email", to=request.to_email, template=request.template_type,
-                authenticated_user=str(current_user.user_id))
-
+) -> NotificationResponse | JSONResponse:
+    """Send a single email notification. Requires a service with service:write:notification. 502 when it was not delivered."""
     template_type = _parse_template_type(request.template_type)
     priority = _parse_priority(request.priority)
+    logger.info("api_send_email", template=template_type.value, recipients=1, service=caller.service_name)
 
     result = await service.send_email(
         to_email=request.to_email,
         template_type=template_type,
         variables=request.variables,
         priority=priority,
+        metadata={"kind": "api_email"},
     )
-    return _result_to_response(result)
+    return _delivery_response(result, http_request)
 
 
 @router.post("/sms", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_sms(
     request: SendSMSRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    http_request: Request,
+    caller: AuthenticatedService = Depends(_require_sender),
     service: NotificationService = Depends(_get_notification_service),
-) -> NotificationResponse:
-    """Send a single SMS notification. Requires admin, clinician, or service role."""
-    if Role.ADMIN not in current_user.roles and Role.CLINICIAN not in current_user.roles and Role.SERVICE not in current_user.roles:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions to send SMS")
-    logger.info("api_send_sms", to=request.to_phone, template=request.template_type,
-                authenticated_user=str(current_user.user_id))
-
+) -> NotificationResponse | JSONResponse:
+    """Send a single SMS notification. Requires a service with service:write:notification. 502 when it was not delivered."""
     template_type = _parse_template_type(request.template_type)
     priority = _parse_priority(request.priority)
+    logger.info("api_send_sms", template=template_type.value, recipients=1, service=caller.service_name)
 
     result = await service.send_sms(
         to_phone=request.to_phone,
         template_type=template_type,
         variables=request.variables,
         priority=priority,
+        metadata={"kind": "api_sms"},
     )
-    return _result_to_response(result)
+    return _delivery_response(result, http_request)
 
 
 @router.post("/push", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_push(
     request: SendPushRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    http_request: Request,
+    caller: AuthenticatedService = Depends(_require_sender),
     service: NotificationService = Depends(_get_notification_service),
-) -> NotificationResponse:
-    """Send a single push notification. Requires admin, clinician, or service role."""
-    if Role.ADMIN not in current_user.roles and Role.CLINICIAN not in current_user.roles and Role.SERVICE not in current_user.roles:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions to send push notifications")
-    logger.info("api_send_push", template=request.template_type,
-                authenticated_user=str(current_user.user_id))
-
+) -> NotificationResponse | JSONResponse:
+    """Send a single push notification. Requires a service with service:write:notification. 502 when it was not delivered."""
     template_type = _parse_template_type(request.template_type)
     priority = _parse_priority(request.priority)
+    logger.info("api_send_push", template=template_type.value, recipients=1, service=caller.service_name)
 
     result = await service.send_push(
         device_token=request.device_token,
         template_type=template_type,
         variables=request.variables,
         priority=priority,
+        metadata={"kind": "api_push"},
     )
-    return _result_to_response(result)
+    return _delivery_response(result, http_request)
 
 
 @router.get("/templates", response_model=list[TemplateInfo])

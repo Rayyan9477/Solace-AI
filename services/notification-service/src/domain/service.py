@@ -10,10 +10,11 @@ Principles: Facade Pattern, Event-Driven, Async Processing
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import time
+from collections.abc import Awaitable, Mapping
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -38,7 +39,13 @@ from .channels import (
     PushConfig,
 )
 
+if TYPE_CHECKING:
+    from ..infrastructure.delivery_repository import DeliveryClaim, DeliveryRepository
+
 logger = structlog.get_logger(__name__)
+
+# How long a send waits for each write of its delivery record. The caller of the send endpoints gives up after 10 s.
+RECORD_TIMEOUT_SECONDS = 2.0
 
 
 class NotificationPriority(str, Enum):
@@ -126,9 +133,12 @@ class NotificationService:
         self,
         template_registry: TemplateRegistry,
         channel_registry: ChannelRegistry,
+        *,
+        deliveries: DeliveryRepository | None = None,
     ) -> None:
         self._templates = template_registry
         self._channels = channel_registry
+        self._deliveries = deliveries
         logger.info("notification_service_initialized")
 
     @property
@@ -184,8 +194,11 @@ class NotificationService:
         """
         Send a notification to all recipients across specified channels.
 
+        With a delivery repository, every recipient and channel that is tried leaves one record.
+
         Args:
-            request: Notification request with template, recipients, and channels
+            request: Notification request with template, recipients, and channels;
+                ``metadata["kind"]`` names the kind of its delivery records
 
         Returns:
             NotificationResult with delivery status for each recipient/channel
@@ -221,7 +234,7 @@ class NotificationService:
                 target = recipient.get_channel_target(channel_type)
                 if target:
                     delivery_tasks.append(
-                        self._deliver_to_channel(
+                        self._deliver_recorded(
                             channel_type=channel_type,
                             recipient=target,
                             rendered=rendered,
@@ -230,6 +243,8 @@ class NotificationService:
                                 "user_id": str(recipient.user_id) if recipient.user_id else None,
                                 "priority": request.priority.value,
                             },
+                            kind=str(request.metadata.get("kind", "api")),
+                            subject_user_id=recipient.user_id,
                         )
                     )
 
@@ -290,6 +305,48 @@ class NotificationService:
             processing_time_ms=processing_time,
         )
 
+    async def _deliver_recorded(
+        self,
+        channel_type: ChannelType,
+        recipient: str,
+        rendered: RenderedTemplate,
+        metadata: dict[str, Any],
+        *,
+        kind: str,
+        subject_user_id: UUID | None,
+    ) -> DeliveryResult:
+        """Deliver to one channel and keep one record of it: codes, ids and times, never the address or the body."""
+        if self._deliveries is None:
+            return await self._deliver_to_channel(channel_type, recipient, rendered, metadata)
+        claim: DeliveryClaim | None = await self._record(self._deliveries.claim(
+            kind=kind, channel=channel_type.value, template_id=rendered.template_type.value,
+            subject_user_id=subject_user_id))
+        started = time.monotonic()
+        try:
+            result = await self._deliver_to_channel(channel_type, recipient, rendered, metadata)
+        except Exception as exc:
+            logger.error("notification_delivery_exception",
+                       request_id=metadata["request_id"], error_type=type(exc).__name__)
+            result = DeliveryResult(channel_type=channel_type, recipient=recipient, success=False,
+                                    error_message=type(exc).__name__)
+        if claim is not None:
+            await self._record(self._deliveries.record_attempt(
+                claim, delivered=result.success, error_code=result.error_message,
+                duration_ms=int((time.monotonic() - started) * 1000), external_message_id=result.message_id))
+        return result
+
+    async def _record(self, write: Awaitable[Any]) -> Any:
+        """Await one write of a delivery record; None when it fails or takes too long.
+
+        It never raises: the record must not hold a message back, and an error after the message went out would make
+        the caller send it again.
+        """
+        try:
+            return await asyncio.wait_for(write, RECORD_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.error("notification_record_failed", error_type=type(exc).__name__)
+            return None
+
     async def _deliver_to_channel(
         self,
         channel_type: ChannelType,
@@ -299,14 +356,10 @@ class NotificationService:
     ) -> DeliveryResult:
         """Deliver notification to a specific channel."""
         channel = self._channels.get_channel(channel_type)
-        if not channel:
-            logger.warning("notification_channel_not_found", channel_type=channel_type.value)
-            return DeliveryResult(
-                channel_type=channel_type,
-                recipient=recipient,
-                success=False,
-                error_message=f"Channel {channel_type.value} not configured",
-            )
+        if channel is None or not channel.is_available:
+            error = "ChannelNotConfigured" if channel is None else "ChannelUnavailable"
+            logger.warning("notification_channel_cannot_send", channel_type=channel_type.value, error_type=error)
+            return DeliveryResult(channel_type=channel_type, recipient=recipient, success=False, error_message=error)
 
         return await channel.send(
             recipient=recipient,
@@ -322,6 +375,7 @@ class NotificationService:
         template_type: TemplateType,
         variables: dict[str, Any],
         priority: NotificationPriority = NotificationPriority.NORMAL,
+        metadata: dict[str, Any] | None = None,
     ) -> NotificationResult:
         """Convenience method for sending a single email."""
         request = NotificationRequest(
@@ -330,6 +384,7 @@ class NotificationService:
             channels=[ChannelType.EMAIL],
             variables=variables,
             priority=priority,
+            metadata=metadata or {},
         )
         return await self.send_notification(request)
 
@@ -339,6 +394,7 @@ class NotificationService:
         template_type: TemplateType,
         variables: dict[str, Any],
         priority: NotificationPriority = NotificationPriority.NORMAL,
+        metadata: dict[str, Any] | None = None,
     ) -> NotificationResult:
         """Convenience method for sending a single SMS."""
         request = NotificationRequest(
@@ -347,6 +403,7 @@ class NotificationService:
             channels=[ChannelType.SMS],
             variables=variables,
             priority=priority,
+            metadata=metadata or {},
         )
         return await self.send_notification(request)
 
@@ -356,6 +413,7 @@ class NotificationService:
         template_type: TemplateType,
         variables: dict[str, Any],
         priority: NotificationPriority = NotificationPriority.NORMAL,
+        metadata: dict[str, Any] | None = None,
     ) -> NotificationResult:
         """Convenience method for sending a single push notification."""
         request = NotificationRequest(
@@ -364,6 +422,7 @@ class NotificationService:
             channels=[ChannelType.PUSH],
             variables=variables,
             priority=priority,
+            metadata=metadata or {},
         )
         return await self.send_notification(request)
 
@@ -429,6 +488,8 @@ def create_notification_service(
     email_config: EmailConfig | None = None,
     sms_config: SMSConfig | None = None,
     push_config: PushConfig | None = None,
+    *,
+    deliveries: DeliveryRepository | None = None,
 ) -> NotificationService:
     """
     Factory function to create a configured NotificationService.
@@ -437,6 +498,7 @@ def create_notification_service(
         email_config: Email channel configuration
         sms_config: SMS channel configuration
         push_config: Push notification configuration
+        deliveries: Where every attempt is recorded; None records nothing
 
     Returns:
         Configured NotificationService instance
@@ -453,4 +515,4 @@ def create_notification_service(
     if push_config and push_config.enabled:
         channel_registry.register_channel(PushChannel(push_config))
 
-    return NotificationService(template_registry, channel_registry)
+    return NotificationService(template_registry, channel_registry, deliveries=deliveries)

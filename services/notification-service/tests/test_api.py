@@ -104,9 +104,10 @@ class TestValidationEndpoints:
             permissions=["notifications:read", "notifications:write"],
         )
         app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
-            service_name="test-service",
-            permissions=["notifications:read", "notifications:write"],
+            service_name="user-service",
+            permissions=["service:write:notification"],
         )
+        app.state.notification_service = _email_only_service()
         return app
 
     @pytest.fixture
@@ -114,7 +115,6 @@ class TestValidationEndpoints:
         """Create test client."""
         return TestClient(app)
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_send_notification_invalid_template(self, client):
         """Test sending with invalid template type returns 400."""
         response = client.post(
@@ -128,7 +128,6 @@ class TestValidationEndpoints:
         assert response.status_code == 400
         assert "invalid template type" in response.json()["detail"].lower()
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_send_notification_invalid_channel(self, client):
         """Test sending with invalid channel returns 400."""
         response = client.post(
@@ -143,7 +142,6 @@ class TestValidationEndpoints:
         assert response.status_code == 400
         assert "invalid channel type" in response.json()["detail"].lower()
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_send_notification_invalid_priority(self, client):
         """Test sending with invalid priority returns 400."""
         response = client.post(
@@ -158,7 +156,6 @@ class TestValidationEndpoints:
         assert response.status_code == 400
         assert "invalid priority" in response.json()["detail"].lower()
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_send_email_invalid_email(self, client):
         """Test sending with invalid email format returns 422."""
         response = client.post(

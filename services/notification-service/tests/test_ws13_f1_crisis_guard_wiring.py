@@ -85,7 +85,7 @@ async def _boot(monkeypatch, runtime: _FakeRuntime) -> SimpleNamespace:
     async def _runtime(app, spec):
         yield runtime
 
-    def _create(settings, *, environment: str):
+    def _create(settings, *, environment: str, deliveries=None):
         assert (settings, environment) == (main.SETTINGS, main.SETTINGS.service.env)
         return SimpleNamespace(channel_registry=ChannelRegistry())
 

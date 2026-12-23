@@ -154,9 +154,9 @@ def _sms_problem(sms: SMSConfig) -> str | None:
 
 
 def _create_notification_service(
-    settings: NotificationServiceSettings, *, environment: str
+    settings: NotificationServiceSettings, *, environment: str, deliveries: "DeliveryRepository | None" = None
 ) -> "NotificationService":
-    """Create and configure the notification service.
+    """Create and configure the notification service, which records its sends in ``deliveries``.
 
     Raises:
         StartupDependencyError: a strict environment (``environment`` or the bare ``ENVIRONMENT``)
@@ -210,6 +210,7 @@ def _create_notification_service(
         email_config=email_config,
         sms_config=sms_config,
         push_config=push_config,
+        deliveries=deliveries,
     )
 
 
@@ -422,12 +423,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         alert_settings = AlertSettings()
         alert_settings.validate_for(SPEC.environment)
-        notification_service = _create_notification_service(SETTINGS, environment=SETTINGS.service.env)
+        episodes, deliveries = build_stores(runtime)
+        notification_service = _create_notification_service(
+            SETTINGS, environment=SETTINGS.service.env, deliveries=deliveries)
         app.state.notification_service = notification_service
         # Not critical: a channel problem must never take the service that consumes the crisis events out of readiness.
         runtime.register_readiness_check(
             CHANNELS_CHECK, partial(_channels_check, notification_service.channel_registry), critical=False)
-        episodes, deliveries = build_stores(runtime)
 
         # Kafka event bridge for notification delivery events, through the durable outbox on
         # the runtime's pool.
