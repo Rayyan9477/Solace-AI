@@ -9,10 +9,12 @@ Principles: REST, Input Validation, Structured Responses
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from urllib.parse import parse_qs
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status, Depends
+from fastapi import APIRouter, HTTPException, Query, Request, status, Depends
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, EmailStr
 import structlog
 
@@ -82,10 +84,17 @@ from .domain import (
     TemplateNotFoundError,
     TemplateRenderError,
 )
+from .domain.ack_pages import ACK_RESPONSE_HEADERS, render_confirm_page, render_result_page, render_unavailable_page
+from .domain.episodes import AckOutcome, CrisisEpisode
+from .infrastructure.crisis_alert_repository import CrisisAlertRepository
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
+crisis_router = APIRouter(prefix="/api/v1/notifications/crisis-alerts", tags=["crisis-alerts"])
+
+# Far above any real number of open crises: the list is newest first, so a low limit would hide the oldest ones.
+CRISIS_ALERT_LIST_LIMIT = 1000
 
 # Singleton registries to avoid per-request instantiation
 _template_registry = None
@@ -447,3 +456,163 @@ async def health_check(
         timestamp=datetime.now(timezone.utc).isoformat(),
         channels={ct.value: healthy for ct, healthy in channel_health.items()},
     )
+
+
+class CrisisAlertInfo(BaseModel):
+    """One crisis alert as clinicians see it. No name, address or message text."""
+    alert_id: UUID
+    user_id: UUID
+    opened_at: datetime
+    max_level: str
+    status: str
+    page_count: int
+    sources: list[str]
+    categories: list[str]
+    acknowledged_at: datetime | None
+
+    model_config = {"from_attributes": True}
+
+
+class CrisisAlertList(BaseModel):
+    """The crisis alerts in one status, newest first."""
+    alerts: list[CrisisAlertInfo]
+
+
+def _crisis_alerts(request: Request) -> CrisisAlertRepository:
+    """The episode store the lifespan composed on ``app.state``.
+
+    Raises:
+        HTTPException: 503 when the lifespan has not (or no longer) set the store.
+    """
+    alerts = getattr(request.app.state, "crisis_alerts", None)
+    if alerts is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "crisis alert store not initialized")
+    return alerts
+
+
+def _now(request: Request) -> datetime:
+    clock = getattr(request.app.state, "clock", None)
+    return clock() if clock is not None else datetime.now(timezone.utc)
+
+
+def _clinician_id(user: AuthenticatedUser = Depends(require_roles("clinician", "admin"))) -> UUID:
+    """Dependency: the id of the clinician or admin who calls; 403 for everybody else and without a UUID."""
+    try:
+        return UUID(user.user_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "A clinician account is required") from None
+
+
+def _log_acknowledged(alert_id: UUID, via: Literal["link", "api"]) -> None:
+    logger.info("crisis_alert_acknowledged", alert_ref=str(alert_id)[:8], via=via)
+
+
+def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
+    return HTMLResponse(page, status_code=status_code, headers=ACK_RESPONSE_HEADERS)
+
+
+def _link_not_valid() -> HTMLResponse:
+    return _link_response(render_result_page(AckOutcome.INVALID), status.HTTP_404_NOT_FOUND)
+
+
+def _link_unavailable(exc: Exception) -> HTMLResponse:
+    """503 in place of the runtime's JSON error, which would be sent without the headers of the link pages."""
+    logger.error("crisis_alert_link_failed", error_type=type(exc).__name__)
+    return _link_response(render_unavailable_page(), status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+def _episode_response(episode: CrisisEpisode, *, refused: bool = False) -> HTMLResponse:
+    """The confirm form of an open episode, or what already happened to it."""
+    if episode.status == "acknowledged":
+        return _link_response(render_result_page(AckOutcome.ALREADY_ACKNOWLEDGED))
+    if episode.status == "resolved":
+        return _link_response(render_result_page(AckOutcome.ALREADY_RESOLVED))
+    return _link_response(render_confirm_page(episode, refused=refused),
+                          status.HTTP_409_CONFLICT if refused else status.HTTP_200_OK)
+
+
+def _shown_level(body: bytes, episode: CrisisEpisode) -> str:
+    """The level the clinician confirmed, or ``NONE``, which acknowledges nothing, when it is not the current one.
+
+    A request without the field did not come from the form. It counts only while a single page was ever requested:
+    the level cannot have risen then.
+    """
+    posted = parse_qs(body.decode("latin-1"), keep_blank_values=True).get("level")
+    current = episode.pages_requested <= 1 if posted is None else posted == [episode.max_level]
+    return episode.max_level if current else "NONE"
+
+
+# The link routes have no authentication: the one-time token is the credential (D-08). It is part of the URL, so neither
+# the token nor the path may be logged or written into a page.
+@crisis_router.get("/ack/{token}", response_class=HTMLResponse)
+async def show_acknowledge_form(token: str, request: Request) -> HTMLResponse:
+    """The page behind the link of a crisis page. It changes nothing: mail scanners follow links."""
+    try:
+        episode = await _crisis_alerts(request).peek_ack_token(token, now=_now(request))
+    except Exception as exc:
+        return _link_unavailable(exc)
+    return _link_not_valid() if episode is None else _episode_response(episode)
+
+
+@crisis_router.post("/ack/{token}", response_class=HTMLResponse)
+async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
+    """Acknowledge the alert of the link. 409 with the form again when its level rose after the form was shown."""
+    try:
+        alerts, now = _crisis_alerts(request), _now(request)
+        episode = await alerts.peek_ack_token(token, now=now)
+        if episode is None:
+            return _link_not_valid()
+        shown_level = _shown_level(await request.body(), episode)
+        result = await alerts.acknowledge_with_token(token, now=now, shown_level=shown_level)
+        if result.outcome in (AckOutcome.EXPIRED, AckOutcome.INVALID):
+            # A link that still opens was refused only because of the level.
+            episode = await alerts.peek_ack_token(token, now=now)
+            return _link_not_valid() if episode is None else _episode_response(episode, refused=True)
+    except Exception as exc:
+        return _link_unavailable(exc)
+    if result.outcome is AckOutcome.ACKNOWLEDGED:
+        _log_acknowledged(episode.alert_id, "link")
+    return _link_response(render_result_page(result.outcome))
+
+
+@crisis_router.get("", response_model=CrisisAlertList)
+async def list_crisis_alerts(
+    status_filter: Literal["open", "acknowledged"] = Query(alias="status"),
+    _: UUID = Depends(_clinician_id),
+    alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+) -> CrisisAlertList:
+    """List the open or the acknowledged crisis alerts. Requires clinician or admin role."""
+    episodes = await alerts.list_episodes(statuses=[status_filter], limit=CRISIS_ALERT_LIST_LIMIT)
+    return CrisisAlertList(alerts=[CrisisAlertInfo.model_validate(episode) for episode in episodes])
+
+
+@crisis_router.post("/{alert_id}/acknowledge")
+async def acknowledge_crisis_alert(
+    alert_id: UUID,
+    clinician_id: UUID = Depends(_clinician_id),
+    alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+    now: datetime = Depends(_now),
+) -> dict[str, Any]:
+    """Acknowledge an alert by id. Requires clinician or admin role."""
+    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
+    if result.outcome is AckOutcome.NOT_FOUND:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+    if result.outcome is AckOutcome.ALREADY_RESOLVED:
+        raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
+    if result.outcome is AckOutcome.ACKNOWLEDGED:
+        _log_acknowledged(alert_id, "api")
+    return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
+
+
+@crisis_router.post("/{alert_id}/resolve")
+async def resolve_crisis_alert(
+    alert_id: UUID,
+    clinician_id: UUID = Depends(_clinician_id),
+    alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+    now: datetime = Depends(_now),
+) -> dict[str, Any]:
+    """Resolve an alert by id. Requires clinician or admin role."""
+    result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+    if result.outcome is AckOutcome.NOT_FOUND:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+    return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}

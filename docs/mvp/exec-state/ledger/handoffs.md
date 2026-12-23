@@ -168,7 +168,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.4) WS-13.6: call pending_pages with a high limit and order by last try in the pager.
 - [ ] (from WS-13.4) WS-13.6 / WS-13.8 / WS-13.10: inside transaction() call only the tx methods, get and the listings; the others wait for the row or lock the transaction holds.
 - [x] (from WS-13.4) WS-13.8: pass assessment_count=window.assessment_count to mark_risk_sent, or assessments recorded during the send are dropped from the digest.
-- [ ] (from WS-13.4) WS-13.9: peek_ack_token(raw, *, now) exists on the Protocol and both stores. Consider sending the level shown with the confirm form and refusing a POST when it has risen since.
+- [x] (from WS-13.4) WS-13.9: peek_ack_token(raw, *, now) exists on the Protocol and both stores. Consider sending the level shown with the confirm form and refusing a POST when it has risen since.
 - [ ] (from WS-13.4) Unassigned: purge expired crisis_alert_ack_tokens rows.
 - [ ] (from WS-13.4) WS-13.6: a decision that requests a page must set last_event_at = now (the plan already says so for ESCALATE); an older event time would make the new page due for re-paging too early. last_paged_at is the re-page clock, not proof of a delivery.
 - [ ] (from WS-13.4) WS-13.7: EmailChannel returns the relay's free-text reply to DATA as DeliveryResult.message_id. Return a clean id (letters, digits, _ and -) instead, and never log that reply.
@@ -377,3 +377,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.8) WS-05: once the chat accepts the IF-12 body, expect the hops clinician_page and fallback_page to pass.
 - [ ] Owner question for the W2 entry: accept the provisional crisis values as built so that the 23 gated W2 tasks can start (plan/W2-order.md section 6, question 1).
 - [ ] Unowned before WS-15.5 and WS-16.5: move CrisisPublishRetrier from the orchestrator (WS-10.3) to src/solace_events so that therapy and diagnosis retry a failed crisis publish. Needs a small WS-06 task.
+- [ ] (from WS-13.9) WS-05: in tests/e2e/test_crisis_alert_e2e.py::_acknowledge, post the hidden 'level' field of the form. With that, hop ack_link is expected to pass at the W1 barrier.
+- [ ] (from WS-13.9) WS-13.10: the runbook should say that a confirmation can be refused after a rise, that the clinician list is not reachable through Caddy, and that a link lasts 24 h.
+- [ ] (from WS-13.9) WS-13.16 (W4): consider sending the shown level with acknowledge-by-id too.
+- [ ] (from WS-13.9) WS-03.6: the edge still replaces Referrer-Policy on the link pages. The meta referrer tag covers it in browsers.

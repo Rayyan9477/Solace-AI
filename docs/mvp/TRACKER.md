@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 214 | 3 | 5 | 1 | 111 | 0 | 0 | 334 |
+| Tasks | 212 | 4 | 5 | 1 | 112 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 31 / 34 | 13 / 35 | 9 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 0 | 0 |
+| W1 | 31 / 34 | 14 / 35 | 9 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 1 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -38,7 +38,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 7 / 19 |
-| WS-13 | 9 / 19 |
+| WS-13 | 10 / 19 |
 | WS-14 | 9 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
@@ -205,10 +205,10 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-10.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-104-safety-service-check-client-max-only-fusion-and-the-safety-agent) | Safety-service check client, max-only fusion and the safety agent | medium | safety-critical | Opus | no | WS-10.2, WS-10.3 | MVP-166 | `review` | built and reviewed (tree d36c425, pending/WS-10.4.patch on WS-10.2 and WS-10.3); lands after WS-10.2 |
 | [WS-12.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-127-protective-factors-are-evidence-only-and-never-lower-the-published-score) | Protective factors are evidence only and never lower the published score | medium | safety-critical | Opus | no | WS-12.6 | MVP-176 | `todo` |  |
 | [WS-12.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-128-synchronous-outbox-publisher-and-category-only-safety-event-payloads) | Synchronous outbox publisher and category-only safety event payloads | high | safety-critical | Opus | no | WS-12.6 | MVP-081 | `todo` |  |
-| [WS-13.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-139-acknowledgement-one-time-link-and-acknowledge-resolve-and-list-for-clinicians) | Acknowledgement: one-time link, and acknowledge, resolve and list for clinicians | high | safety-critical | Opus | no | WS-13.8 | MVP-082 | `in-progress` | lane started 2026-12-23 |
+| [WS-13.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-139-acknowledgement-one-time-link-and-acknowledge-resolve-and-list-for-clinicians) | Acknowledgement: one-time link, and acknowledge, resolve and list for clinicians | high | safety-critical | Opus | no | WS-13.8 | MVP-082 | `done` | tree 0be9cb8; 1 fix round(s); notification 679 passed 7 skipped, realinfra notification 63, bootstrap 383, contracts 9, alignment 17 |
 | [WS-10.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-105-run_turn-screen-and-page-before-the-graph-one-ingress-deadline-crisis-safe-fallback-refused-message-screen-from_runtime) | run_turn: screen and page before the graph, one ingress deadline, crisis-safe fallback, refused-message screen, from_runtime | blocker | safety-critical | Opus | no | WS-10.1, WS-10.2, WS-10.3, WS-10.4 | MVP-017, MVP-067, MVP-069, MVP-079 | `review` | built and reviewed clean, tree c961383; held patch until WS-11.3 and WS-11.5; lands after WS-06.F1 |
 | [WS-12.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-129-escalation-decisions-recorded-and-published-in-one-transaction-never-delivered-inline) | Escalation decisions recorded and published in one transaction, never delivered inline | high | safety-critical | Opus | yes | WS-12.7, WS-12.8 | MVP-081, MVP-085, MVP-087, MVP-088, MVP-177, MVP-179, MVP-181 | `todo` |  |
-| [WS-13.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1310-re-page-unacknowledged-episodes-to-the-backup-on-call-and-the-fallback-mailbox-plus-the-runbook) | Re-page unacknowledged episodes to the backup on-call and the fallback mailbox, plus the runbook | high | safety-critical | Opus | yes | WS-13.9 | MVP-082 | `todo` |  |
+| [WS-13.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1310-re-page-unacknowledged-episodes-to-the-backup-on-call-and-the-fallback-mailbox-plus-the-runbook) | Re-page unacknowledged episodes to the backup on-call and the fallback mailbox, plus the runbook | high | safety-critical | Opus | yes | WS-13.9 | MVP-082 | `in-progress` | lane started 2026-12-23 |
 | [WS-14.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-145-transactional-signup-fixed-error-messages-and-no-pii-or-exception-text-in-results-or-logs) | Transactional signup, fixed error messages and no PII or exception text in results or logs | high | security-critical | Opus | yes | - | MVP-106, MVP-327 | `done` | tree 315fd0a; 0 fix round(s); user-service 402, realinfra accounts 13 passed |
 | [WS-10.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-106-bounded-crisis-watch-instead-of-a-permanent-crisis-lock-d-06) | Bounded crisis watch instead of a permanent crisis lock (D-06) | blocker | safety-critical | Opus | no | WS-10.5 | MVP-019 | `in-progress` | stacked on the held patches |
 | [WS-11.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-112-agent-and-memory-calls-use-the-compose-urls-and-obo-tokens) | Agent and memory calls use the compose URLs and obo tokens | blocker | security-critical | Opus | no | WS-10.3, WS-10.4 | MVP-020, MVP-021 | `todo` |  |
@@ -242,7 +242,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-14.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1411-slot-012-w2-body-ciphertext-width-pii-columns-the-email-blind-index-and-the-consent-document-version) | Slot 012 (W2 body): ciphertext-width PII columns, the email blind index and the consent document version | medium | standard | Sonnet | yes | - | MVP-218, MVP-220 | `todo` |  |
 | [WS-17.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-173-slot-018-puts-every-memory-phi-table-under-rls-and-records-the-user_facts-decision) | Slot 018 puts every memory PHI table under RLS and records the user_facts decision | high | security-critical | Opus | yes | - | MVP-060, MVP-062 | `todo` | Ruling 2026-11-03: when this task protects its memory tables, remove them from RLS_DEFERRED in tests/migrations/test_chain_real_pg.py (only that constant) |
 | [WS-02.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-028-pool-sizes-that-fit-a-stock-postgres-max_connections) | Pool sizes that fit a stock Postgres max_connections | medium | standard | Sonnet | yes | - | MVP-140 | `todo` |  |
-| [WS-09.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-097-phi-field-codec-if-13) | PHI field codec (IF-13) | high | security-critical | Opus | no | - | MVP-055, MVP-187 | `todo` |  |
+| [WS-09.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-097-phi-field-codec-if-13) | PHI field codec (IF-13) | high | security-critical | Opus | no | - | MVP-055, MVP-187 | `in-progress` | lane started 2026-12-23 |
 | [WS-11.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-116-slot-016-creates-orchestrator_threads-under-rls) | Slot 016 creates orchestrator_threads under RLS | high | security-critical | Opus | yes | WS-14.11 | MVP-070 | `todo` |  |
 | [WS-15.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-153-slot-019-creates-outcome_measures-with-forced-nullif-row-level-security) | Slot 019 creates `outcome_measures` with forced NULLIF row-level security | high | security-critical | Opus | yes | WS-17.3 | MVP-096, MVP-097 | `todo` |  |
 | [WS-02.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-029-a-leak-detector-that-actually-runs-and-query-timeouts-reported-as-query-timeouts) | A leak detector that actually runs, and query timeouts reported as query timeouts | low | standard | Sonnet | no | WS-02.8 | MVP-272, MVP-274 | `todo` |  |

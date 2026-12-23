@@ -236,6 +236,20 @@ async def check_a_used_link_cannot_acknowledge_a_later_rise(episodes, deliveries
     assert (await episodes.get(ep.alert_id)).status == "acknowledged"
 
 
+async def check_a_confirmation_of_a_lower_level_acknowledges_nothing(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    await raise_level(episodes, clock, ep)
+    before = await episodes.get(ep.alert_id)
+    refused = await episodes.acknowledge_with_token(raw, now=clock(), shown_level="HIGH")
+    assert (refused.outcome, await episodes.get(ep.alert_id)) == (AckOutcome.EXPIRED, before)
+    assert await episodes.peek_ack_token(raw, now=clock()) == before  # the link is not used up
+    done = await episodes.acknowledge_with_token(raw, now=clock(), shown_level="CRITICAL")
+    assert done.outcome == AckOutcome.ACKNOWLEDGED
+    late = await episodes.acknowledge_with_token(raw, now=clock(), shown_level="HIGH")  # nothing is left to refuse
+    assert late.outcome == AckOutcome.ALREADY_ACKNOWLEDGED
+
+
 async def check_a_resolved_episode_stays_resolved(episodes, deliveries, clock) -> None:
     ep = await open_episode(episodes, clock, level="HIGH")
     raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
@@ -505,6 +519,7 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
           check_a_rise_reopens_an_acknowledged_episode,
           check_a_requested_page_restarts_the_repage_clock,
           check_a_used_link_cannot_acknowledge_a_later_rise,
+          check_a_confirmation_of_a_lower_level_acknowledges_nothing,
           check_a_resolved_episode_stays_resolved,
           check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported,
           check_peek_reads_the_episode_and_changes_nothing,

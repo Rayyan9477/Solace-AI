@@ -42,6 +42,10 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
     return None
 
 
+def _risen(episode: CrisisEpisode, shown_level: str | None) -> bool:
+    return shown_level is not None and level_rank(episode.max_level) > level_rank(shown_level)
+
+
 class CrisisAlertRepository(Protocol):
     """Episodes, links and risk windows. Both implementations keep ``tests/notification_repo_contract.py``.
 
@@ -92,11 +96,12 @@ class CrisisAlertRepository(Protocol):
         """The episode of a link that still means something, else ``None``. Never writes (mail scanners follow links)."""
         ...
 
-    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+    async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
         """Acknowledge by link; who clicked is unknown, so ``acknowledged_by`` is empty.
 
         A link that was already used answers ``EXPIRED`` when a rise has reopened its episode: it was sent for the
-        lower level and must not silence the new page.
+        lower level and must not silence the new page. ``shown_level`` is the level the clinician saw when confirming:
+        an open episode above it answers ``EXPIRED`` too, but the link is not used up and can be confirmed again.
         """
         ...
 
@@ -229,7 +234,7 @@ class PostgresCrisisAlertRepository:
                 "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
                 hash_ack_token(raw), now))
 
-    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+    async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
         token_hash = hash_ack_token(raw)
         async with self._pool.acquire() as conn, conn.transaction():
             token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
@@ -243,6 +248,8 @@ class PostgresCrisisAlertRepository:
                 return AckResult(AckOutcome.INVALID)
             if (closed := _closed(episode)) is not None:
                 return closed
+            if _risen(episode, shown_level):
+                return AckResult(AckOutcome.EXPIRED)
             # After the episode lock: of two clicks on one link, the second sees the first.
             unused = await conn.fetchval("UPDATE crisis_alert_ack_tokens SET used_at = $2 "
                                          "WHERE token_hash = $1 AND used_at IS NULL RETURNING true", token_hash, now)
@@ -461,7 +468,7 @@ class InMemoryCrisisAlertRepository:
         episode = await self.get(token.alert_id)
         return None if episode is None or (token.used_at is not None and episode.status == "open") else episode
 
-    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+    async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
         async with self._lock:
             token = self._tokens.get(hash_ack_token(raw))
             if token is None:
@@ -471,7 +478,7 @@ class InMemoryCrisisAlertRepository:
             episode = self._episodes[token.alert_id]
             if (closed := _closed(episode)) is not None:
                 return closed
-            if token.used_at is not None:
+            if token.used_at is not None or _risen(episode, shown_level):
                 return AckResult(AckOutcome.EXPIRED)
             token.used_at = now
             return self._acknowledge(episode, clinician_id=None, now=now)

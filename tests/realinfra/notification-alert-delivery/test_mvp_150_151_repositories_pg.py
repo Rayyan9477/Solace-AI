@@ -54,6 +54,24 @@ async def test_mvp_082_a_used_link_leaves_its_hash_on_the_episode_and_a_peek_lea
         hashlib.sha256(raw.encode()).hexdigest(), clock(), 86_400)
 
 
+async def test_mvp_082_a_click_that_waits_for_a_rise_does_not_silence_it(pg_migrated) -> None:
+    """The level is compared under the row lock: comparing it before the click is not enough."""
+    episodes, clock = PostgresCrisisAlertRepository(pg_migrated.app_pool), FixedClock()
+    ep = await contract.open_episode(episodes, clock, level="HIGH")
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, ep.user_id)
+        risen = await episodes.latest_for_user(tx, ep.user_id)
+        click = asyncio.create_task(episodes.acknowledge_with_token(raw, now=clock(), shown_level="HIGH"))
+        await asyncio.sleep(0.3)
+        assert not click.done()
+        risen.max_level, risen.pages_requested = "CRITICAL", risen.pages_requested + 1
+        await episodes.save(tx, risen)
+    assert (await click).outcome == contract.AckOutcome.EXPIRED
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.max_level) == ("open", "CRITICAL")
+
+
 async def test_mvp_150_server_text_and_long_values_never_break_or_leak_into_a_record(pg_migrated) -> None:
     deliveries, clock = PostgresDeliveryRepository(pg_migrated.app_pool), FixedClock()
     claim = await deliveries.claim(kind="api_email", channel="email", template_id="email_verification", title="t" * 300, now=clock())

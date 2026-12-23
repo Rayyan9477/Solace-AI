@@ -37,7 +37,7 @@ from solace_infrastructure.runtime import (
     service_runtime,
 )
 
-from .api import router as notification_router
+from .api import crisis_router, router as notification_router
 
 if TYPE_CHECKING:
     from solace_infrastructure.runtime.bootstrap import ServiceRuntime
@@ -429,7 +429,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = create_service_app(
     SPEC,
     lifespan=lifespan,
-    routers=[(notification_router, "")],
+    routers=[(notification_router, ""), (crisis_router, "")],
     title="Solace-AI Notification Service",
 )
 
