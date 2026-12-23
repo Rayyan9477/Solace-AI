@@ -131,8 +131,6 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 
 **Meaning.** For 3 minutes the notification group has not caught up on `solace.safety`, the topic that carries crisis events. One crisis turn is only a few messages, so any lag counts. The consumer may be running and still make no progress.
 
-**Known false alarm until WS-13.8 is deployed.** Until then notification-service consumes with the group `notification-service-safety-consumer`, while this rule watches `solace-group-notifications`. The rule therefore fires from the first safety event on. Before you treat a firing alert as false, check that crises are really delivered: `solace_crisis_alert_delivery_total{outcome="delivered"}` goes up after a crisis. Do not change the rule or widen the group.
-
 **First checks**
 
 1. `docker compose logs --since 10m notification-service`: is one message retried again and again?

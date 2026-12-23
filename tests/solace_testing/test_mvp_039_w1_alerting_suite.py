@@ -377,11 +377,10 @@ def test_mvp_039_alerting_entries_pin_the_observed_hop_and_cause():
     FAIL instead of reading XFAIL."""
     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
     found = {e.test_id.rsplit("::", 1)[1]: e for e in entries if "::" in e.test_id and "test_w1_crisis_alerting.py" in e.test_id}
-    assert set(found) == set(SUITE_TESTS)
-    refused = ("rest_crisis_object", "AssertionError: chat: HTTP 422\nassert 422 == 200")
-    no_dlq = ("alert_email", "TimeoutError: no DLQUnresolved alert mail to the ops mailbox within 360s")
+    # The dead-letter alert passes in both profiles since WS-13.8, so an entry for it would read as an early pass.
+    assert set(found) == set(SUITE_TESTS) - {"test_dlq_unresolved_alert_reaches_the_ops_mailbox"}
+    hop_name, cause = "rest_crisis_object", "AssertionError: chat: HTTP 422\nassert 422 == 200"
     for name, entry in found.items():
-        hop_name, cause = no_dlq if "dlq" in name else refused
         assert (entry.expected_failing_hop, entry.profiles, entry.target_wave) == (hop_name, ("dev", "strict"), 1), name
         assert entry.cause and entry.cause_matches(cause), name
         assert "WS-" in entry.reason, name

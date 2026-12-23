@@ -112,6 +112,13 @@ class CrisisAlertRepository(Protocol):
         """Open and acknowledged episodes with a page that reached no clinician yet, the longest waiting first."""
         ...
 
+    async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
+        """Acknowledged episodes with a detection after the acknowledgement that no update covers, longest waiting first.
+
+        An update covers the detections up to ``window_seconds`` after it was sent.
+        """
+        ...
+
     async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
         """Open episodes nobody acknowledged within ``after_seconds`` of the last page, while re-pages are left.
 
@@ -280,6 +287,11 @@ class PostgresCrisisAlertRepository:
     async def pending_pages(self, *, limit: int = 100) -> list[CrisisEpisode]:
         return await self._episodes(" WHERE status IN ('open', 'acknowledged') AND pages_requested > page_count "
                                     "ORDER BY last_event_at, alert_id LIMIT $1", limit)
+
+    async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
+        return await self._episodes(" WHERE status = 'acknowledged' AND last_event_at > COALESCE(acknowledged_at, '-infinity') "
+                                    "AND (last_update_sent_at IS NULL OR last_event_at > last_update_sent_at + $1::interval) "
+                                    "ORDER BY last_event_at, alert_id LIMIT $2", timedelta(seconds=window_seconds), limit)
 
     async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
         return await self._episodes(" WHERE status = 'open' AND repage_count < $1 AND COALESCE(last_paged_at, opened_at) <= $2 "
@@ -492,6 +504,13 @@ class InMemoryCrisisAlertRepository:
 
     async def pending_pages(self, *, limit: int = 100) -> list[CrisisEpisode]:
         found = [e for e in self._episodes.values() if e.status != "resolved" and e.pages_requested > e.page_count]
+        return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
+
+    async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
+        window = timedelta(seconds=window_seconds)
+        found = [e for e in self._episodes.values()
+                 if e.status == "acknowledged" and (e.acknowledged_at is None or e.last_event_at > e.acknowledged_at)
+                 and (e.last_update_sent_at is None or e.last_event_at > e.last_update_sent_at + window)]
         return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
 
     async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:

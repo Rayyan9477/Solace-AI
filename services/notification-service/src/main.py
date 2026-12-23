@@ -5,18 +5,23 @@ Multi-channel notification service supporting email, SMS, and push notifications
 
 The app is built by the shared IF-01 runtime (``create_service_app``), and the lifespan is
 bracketed by ``service_runtime``. The runtime owns logging, the start-up guards, the Postgres
-pool, Redis, ``/live``, ``/ready``, ``/health``, ``/metrics``, the error responses and the
-request middleware. This module composes the notification domain on top of it and registers
-every service-owned stop with ``runtime.register_shutdown`` (WS-13.2, MVP-155, MVP-287).
+pool, Redis, the event plane, ``/live``, ``/ready``, ``/health``, ``/metrics``, the error
+responses and the request middleware. This module composes the notification domain on top of it
+and registers every service-owned stop with ``runtime.register_shutdown`` (WS-13.2, MVP-155,
+MVP-287). Crisis pages start from the event plane: ``_start_crisis_consumer`` subscribes the
+pager, and two sweeps retry the pages nobody got and mail the monitoring digests (WS-13.8).
 
 Architecture Layer: Infrastructure
 Principles: 12-Factor App, Dependency Injection, Configuration Externalization
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI
@@ -37,8 +42,12 @@ from .api import router as notification_router
 if TYPE_CHECKING:
     from solace_infrastructure.runtime.bootstrap import ServiceRuntime
 
-    from .consumers import SafetyEventConsumer
+    from .domain.alert_settings import AlertSettings
+    from .domain.crisis_paging import CrisisPager, Notifier, Roster
+    from .domain.monitoring import RiskDigest
     from .domain.service import NotificationService
+    from .infrastructure.crisis_alert_repository import CrisisAlertRepository
+    from .infrastructure.delivery_repository import DeliveryRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -95,23 +104,12 @@ class PushConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PUSH_", env_file=".env", extra="ignore")
 
 
-class KafkaConfig(BaseSettings):
-    """Kafka configuration for event consumption."""
-    enabled: bool = Field(default=False)
-    bootstrap_servers: str = Field(default="localhost:29092")
-    consumer_group_id: str = Field(default="notification-service-safety-consumer")
-    use_mock: bool = Field(default=False)
-
-    model_config = SettingsConfigDict(env_prefix="KAFKA_", env_file=".env", extra="ignore")
-
-
 class NotificationServiceSettings(BaseSettings):
     """Aggregate notification service settings."""
     service: ServiceConfig = Field(default_factory=ServiceConfig)
     email: EmailConfig = Field(default_factory=EmailConfig)
     sms: SMSConfig = Field(default_factory=SMSConfig)
     push: PushConfig = Field(default_factory=PushConfig)
-    kafka: KafkaConfig = Field(default_factory=KafkaConfig)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -123,21 +121,34 @@ class NotificationServiceSettings(BaseSettings):
 
 def _email_problem(email: EmailConfig) -> str | None:
     """Why the email channel cannot carry crisis alerts in strict, in fixed words; None when it can (C-5)."""
-    from .domain.channels import _validate_email_address
+    from .domain.alert_settings import address_problem
 
     if not email.enabled:
         return "EMAIL_ENABLED is false: crisis alerts have no channel"
     if email.smtp_tls_mode == "none":
         return "EMAIL_SMTP_TLS_MODE none sends alerts in plaintext; use starttls or tls"
-    if not _validate_email_address(email.from_email):
-        return "EMAIL_FROM_EMAIL is not a single email address"
+    if problem := address_problem(email.from_email):
+        return f"EMAIL_FROM_EMAIL {problem}"
     host = email.smtp_host.strip().rstrip(".").lower()
     try:
         address = ipaddress.ip_address(host)
         local = address.is_loopback or address.is_unspecified
     except ValueError:
         local = host in ("", "localhost") or host.endswith(".localhost")
-    return "EMAIL_SMTP_HOST is blank or names this host" if local else None
+    if local:
+        return "EMAIL_SMTP_HOST is blank or names this host"
+    if host.partition(".")[0] == "mailhog":
+        return "EMAIL_SMTP_HOST names the development mail catcher: no alert would reach a clinician"
+    return None
+
+
+def _sms_problem(sms: SMSConfig) -> str | None:
+    """Why SMS is switched on but cannot send, naming the variables only; None when it can or is off (C-5)."""
+    if not sms.enabled:
+        return None
+    needed = {"SMS_ACCOUNT_SID": sms.account_sid, "SMS_AUTH_TOKEN": sms.auth_token, "SMS_FROM_NUMBER": sms.from_number}
+    missing = [name for name, value in needed.items() if not value.strip()]
+    return f"SMS_ENABLED is true, but not set: {', '.join(missing)}" if missing else None
 
 
 def _create_notification_service(
@@ -147,11 +158,14 @@ def _create_notification_service(
 
     Raises:
         StartupDependencyError: a strict environment (``environment`` or the bare ``ENVIRONMENT``)
-            with an email channel that is disabled, unencrypted, without a sender or without a relay.
+            with an email channel that is disabled, unencrypted, without a sender or without a relay,
+            or with SMS switched on without its account settings.
     """
     if is_strict_environment(environment) or is_strict_environment():
         if problem := _email_problem(settings.email):
             raise StartupDependencyError("email_channel", problem)
+        if problem := _sms_problem(settings.sms):
+            raise StartupDependencyError("sms_channel", problem)
 
     from .domain.channels import EmailConfig as DomainEmailConfig
     from .domain.channels import SMSConfig as DomainSMSConfig
@@ -213,7 +227,8 @@ SPEC = ServiceRuntimeSpec(
     edge=False,
 )
 
-# The readiness check (and background task) that report the crisis safety-event consumer.
+# The readiness check that reports whether this service consumes the safety events at all. Whether that consumer
+# polls and reaches the broker is part of the runtime's own ``event_plane`` check (CR-2).
 SAFETY_CONSUMER_CHECK = "safety_consumer"
 # The readiness check that reports a delivery-event bridge that failed to start (outside strict).
 EVENT_BRIDGE_CHECK = "event_bridge"
@@ -223,32 +238,9 @@ def _is_strict(settings: Any) -> bool:
     """Strict when the service's own environment OR the bare ``ENVIRONMENT`` is staging/production.
 
     A blank or non-strict ``NOTIFICATION_SERVICE_ENV`` under a strict bare ``ENVIRONMENT`` cannot
-    switch the crisis-consumer guard off while the runtime itself boots strict.
+    switch the crisis-paging guards off while the runtime itself boots strict.
     """
     return is_strict_environment(getattr(settings.service, "env", "") or "") or is_strict_environment()
-
-
-def _require_crisis_consumer_in_strict(settings: Any) -> None:
-    """M1-gate R2 (P0), D-14: the safety-event consumer must run in staging and production.
-
-    Consumer start is gated behind ``settings.kafka.enabled`` (default False). Without this
-    guard a strict deploy that forgets to enable Kafka boots "healthy" and consumes zero
-    crisis events, so crisis alerts are never delivered. A mock consumer is refused in strict
-    too: it reads from an in-process queue, never from the broker.
-
-    Raises:
-        RuntimeError: a strict environment with Kafka disabled or with ``KAFKA_USE_MOCK`` set.
-    """
-    if not _is_strict(settings):
-        return
-    if not settings.kafka.enabled:
-        raise RuntimeError(
-            "the safety-event consumer is required in staging and production; set KAFKA_ENABLED=true"
-        )
-    if getattr(settings.kafka, "use_mock", False):
-        raise RuntimeError(
-            "a mock safety-event consumer is not allowed in staging and production; unset KAFKA_USE_MOCK"
-        )
 
 
 async def _event_bridge_unavailable() -> tuple[bool, str]:
@@ -273,53 +265,119 @@ async def _start_event_bridge(runtime: "ServiceRuntime", initialize: Any) -> Any
         return None
 
 
-async def _safety_consumer_unavailable() -> tuple[bool, str]:
-    """Readiness check for a safety-event consumer that did not start: never ready."""
-    return False, "unavailable"
+def build_stores(runtime: "ServiceRuntime") -> "tuple[CrisisAlertRepository, DeliveryRepository]":
+    """The episode and delivery stores on the runtime's pool.
 
+    Without a pool they are in memory, in development and test only: a restart then loses every open crisis.
 
-async def _start_safety_consumer(
-    runtime: "ServiceRuntime", notification_service: "NotificationService"
-) -> "SafetyEventConsumer | None":
-    """Start the crisis safety-event consumer and register it with the runtime.
-
-    Returns None when Kafka is disabled. In a strict environment a start failure propagates
-    (boot fails); elsewhere it is logged (class name only: the text can carry a broker URL)
-    and a critical readiness check keeps ``/ready`` at 503.
+    Raises:
+        StartupDependencyError: a strict environment without a Postgres pool.
     """
-    if not SETTINGS.kafka.enabled:
-        return None
-    from solace_events.config import KafkaSettings
+    from .infrastructure import crisis_alert_repository as alerts
+    from .infrastructure import delivery_repository as deliveries
 
-    from .consumers import initialize_safety_consumer, shutdown_safety_consumer
-
-    kwargs: dict[str, Any] = {
-        "notification_service": notification_service,
-        "kafka_settings": KafkaSettings(bootstrap_servers=SETTINGS.kafka.bootstrap_servers),
-        "use_mock": SETTINGS.kafka.use_mock,
-    }
+    if runtime.pg_pool is not None:
+        return (alerts.PostgresCrisisAlertRepository(runtime.pg_pool),
+                deliveries.PostgresDeliveryRepository(runtime.pg_pool))
     if _is_strict(SETTINGS):
-        consumer = await initialize_safety_consumer(**kwargs)
-    else:
-        try:
-            consumer = await initialize_safety_consumer(**kwargs)
-        except Exception as exc:
-            logger.warning("safety_consumer_unavailable", error_type=type(exc).__name__)
-            runtime.register_readiness_check(
-                SAFETY_CONSUMER_CHECK, _safety_consumer_unavailable, critical=True)
-            return None
+        raise StartupDependencyError("notification_store", "postgres pool missing")
+    logger.warning("notification_store_in_memory", hint="a restart loses every open crisis; development and test only")
+    return alerts.InMemoryCrisisAlertRepository(), deliveries.InMemoryDeliveryRepository()
 
-    async def _safety_consumer_ready() -> tuple[bool, str]:
-        running = consumer.is_running
-        return running, "running" if running else "stopped"
 
-    # The task first, then its graceful stop: closers run in reverse order, so the graceful
-    # stop runs before the runtime's cancel of the task (LIF-2).
-    runtime.register_background_task(SAFETY_CONSUMER_CHECK, consumer.consume_task)
-    runtime.register_shutdown("safety_consumer_stop", shutdown_safety_consumer)
-    runtime.register_readiness_check(SAFETY_CONSUMER_CHECK, _safety_consumer_ready, critical=True)
-    logger.info("safety_event_consumer_started")
-    return consumer
+@dataclass(frozen=True)
+class Alerting:
+    """The parts that turn a safety event into a page or a digest."""
+
+    episodes: "CrisisAlertRepository"
+    deliveries: "DeliveryRepository"
+    roster: "Roster"
+    pager: "CrisisPager"
+    digest: "RiskDigest"
+
+
+def build_alerting(*, runtime: "ServiceRuntime", alert_settings: "AlertSettings", notifier: "Notifier",
+                   episodes: "CrisisAlertRepository", deliveries: "DeliveryRepository") -> Alerting:
+    """Compose the pager and the monitoring digest on one roster client and the given stores."""
+    from solace_security.service_auth import service_auth_headers
+
+    from .domain.crisis_paging import CrisisPager
+    from .domain.monitoring import RiskDigest
+    from .domain.recipients import RosterClient
+
+    if runtime.service_tokens is None:  # never in strict: the runtime refuses to start
+        logger.warning("roster_unauthenticated", hint="every roster lookup fails, so only the fallback mailbox is paged")
+    roster = RosterClient(alert_settings.user_service_url, headers=lambda: service_auth_headers("user-service"))
+    parts: dict[str, Any] = {"episodes": episodes, "deliveries": deliveries, "roster": roster, "notifier": notifier,
+                             "settings": alert_settings}
+    return Alerting(episodes=episodes, deliveries=deliveries, roster=roster, pager=CrisisPager(**parts),
+                    digest=RiskDigest(**parts))
+
+
+def _start_crisis_consumer(runtime: "ServiceRuntime", *, pager: "CrisisPager", digest: "RiskDigest") -> None:
+    """Subscribe the pager and the digest to the safety events on the runtime's event plane.
+
+    Outside strict the plane can be missing or disabled; the service then starts and is not ready.
+
+    Raises:
+        StartupDependencyError: a strict environment in which nothing would consume the crisis events.
+    """
+    from .consumers import NOTIFICATION_GROUP, register_safety_handlers
+
+    plane = runtime.event_plane
+    if plane is not None:
+        register_safety_handlers(plane, pager=pager, digest=digest)
+
+    def _subscribed() -> bool:
+        return plane is not None and NOTIFICATION_GROUP in plane.consumer_groups()
+
+    if not _subscribed() and _is_strict(SETTINGS):
+        raise StartupDependencyError(SAFETY_CONSUMER_CHECK, "nothing consumes the crisis events: no enabled event plane")
+
+    task_name = f"consumer:{NOTIFICATION_GROUP}"
+    if plane is not None and (task := plane.long_running_tasks().get(task_name)) is not None:
+        # The runtime registered the plane before this subscription. Closers run in reverse order, so the plane's own
+        # stop comes again after the task: it lets a page in hand finish before the task is cancelled.
+        runtime.register_background_task(task_name, task)
+        runtime.register_shutdown("event_plane_drain", plane.stop)
+
+    async def _ready() -> tuple[bool, str]:
+        subscribed = _subscribed()
+        return subscribed, "subscribed" if subscribed else "not consuming"
+
+    runtime.register_readiness_check(SAFETY_CONSUMER_CHECK, _ready, critical=True)
+
+
+def _start_sweeps(runtime: "ServiceRuntime", alerting: Alerting) -> dict[str, "asyncio.Task[None]"]:
+    """Start the retry of undelivered pages and the monitoring digest; ``/live`` fails when one of them ends.
+
+    On shutdown the mails in hand get ``SWEEP_STOP_SECONDS`` and no other is started. What is cut off or left stays
+    pending in the store, and the first sweep of the next process sends it.
+    """
+    from .domain.crisis_paging import CRISIS_PAGE_RETRY_SWEEP_SECONDS
+    from .domain.monitoring import RISK_DIGEST_SWEEP_SECONDS, SWEEP_STOP_SECONDS, run_periodic
+
+    stop = asyncio.Event()
+    sweeps = {
+        "risk_digest": (alerting.digest.send_due, RISK_DIGEST_SWEEP_SECONDS),
+        "crisis_page_retry": (alerting.pager.retry_pending_pages, CRISIS_PAGE_RETRY_SWEEP_SECONDS),
+    }
+    tasks = {}
+    for name, (sweep, seconds) in sweeps.items():
+        tasks[name] = asyncio.create_task(run_periodic(
+            name, partial(sweep, stopping=stop.is_set), interval_seconds=seconds, stop=stop), name=name)
+        runtime.register_background_task(name, tasks[name])
+
+    async def _drain() -> None:
+        stop.set()
+        _, unfinished = await asyncio.wait(tasks.values(), timeout=SWEEP_STOP_SECONDS)
+        if unfinished:
+            logger.warning("sweeps_cut_off", tasks=sorted(task.get_name() for task in unfinished),
+                           hint="the mail in hand stays pending and can reach the same person twice")
+
+    # After the tasks: closers run in reverse order, so the mail in hand is finished before a task is cancelled.
+    runtime.register_shutdown("sweeps_drain", _drain)
+    return tasks
 
 
 @asynccontextmanager
@@ -331,16 +389,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     env=SETTINGS.service.env,
                     email_enabled=SETTINGS.email.enabled,
                     sms_enabled=SETTINGS.sms.enabled,
-                    push_enabled=SETTINGS.push.enabled,
-                    kafka_enabled=SETTINGS.kafka.enabled)
+                    push_enabled=SETTINGS.push.enabled)
 
         # REV-12: PHI-encryption exemption (documented). This service persists no
-        # ClinicalBase entities: Postgres is used only for the durable event outbox
-        # (operational rows). configure_phi_encryption() only affects ClinicalBase, so
+        # ClinicalBase entities: Postgres holds the event plane's tables, the crisis
+        # episodes and the delivery records (ids, codes, times and address hashes).
+        # configure_phi_encryption() only affects ClinicalBase, so
         # it is intentionally NOT configured here (least privilege: no PHI master key).
         # Enforced by tests/integration/test_phi_encryption_activation.py.
+        from .domain.alert_settings import AlertSettings
+
+        alert_settings = AlertSettings()
+        alert_settings.validate_for(SPEC.environment)
         notification_service = _create_notification_service(SETTINGS, environment=SETTINGS.service.env)
         app.state.notification_service = notification_service
+        episodes, deliveries = build_stores(runtime)
 
         # Kafka event bridge for notification delivery events, through the durable outbox on
         # the runtime's pool.
@@ -352,9 +415,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.register_shutdown("event_bridge", event_bridge.stop)
             get_event_publisher().register_callback(event_bridge.bridge_event)
 
-        # M1-gate R2 (P0): fail loud if the crisis consumer is disabled in a strict environment.
-        _require_crisis_consumer_in_strict(SETTINGS)
-        await _start_safety_consumer(runtime, notification_service)
+        alerting = build_alerting(runtime=runtime, alert_settings=alert_settings, notifier=notification_service,
+                                  episodes=episodes, deliveries=deliveries)
+        app.state.pager = alerting.pager
+        app.state.crisis_alerts = alerting.episodes
+        app.state.deliveries = alerting.deliveries
+        _start_crisis_consumer(runtime, pager=alerting.pager, digest=alerting.digest)
+        app.state.background_tasks = _start_sweeps(runtime, alerting)
         logger.info("notification_service_ready")
         yield
 

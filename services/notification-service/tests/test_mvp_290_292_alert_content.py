@@ -155,6 +155,12 @@ def test_c5_strict_accepts_an_encrypted_relay_with_a_sender(monkeypatch, env, mo
     ({"EMAIL_SMTP_HOST": "LocalHost"}, "EMAIL_SMTP_HOST"),
     ({"EMAIL_SMTP_HOST": "127.0.0.1"}, "EMAIL_SMTP_HOST"),
     ({"EMAIL_SMTP_HOST": "::1"}, "EMAIL_SMTP_HOST"),
+    ({"EMAIL_SMTP_HOST": "mailhog"}, "EMAIL_SMTP_HOST"),
+    ({"EMAIL_SMTP_HOST": "MailHog.internal."}, "EMAIL_SMTP_HOST"),
+    ({"EMAIL_FROM_EMAIL": "alerts@localhost.invalid"}, "EMAIL_FROM_EMAIL"),
+    ({"EMAIL_FROM_EMAIL": "alerts@mail.localhost"}, "EMAIL_FROM_EMAIL"),
+    ({"EMAIL_FROM_EMAIL": "alerts@example.com"}, "EMAIL_FROM_EMAIL"),
+    ({"EMAIL_FROM_EMAIL": "alerts@mail.example.net"}, "EMAIL_FROM_EMAIL"),
 ])
 def test_c5_each_unsafe_email_setting_alone_is_refused_in_strict_only(monkeypatch, override, named) -> None:
     with pytest.raises(StartupDependencyError) as exc:
@@ -163,6 +169,31 @@ def test_c5_each_unsafe_email_setting_alone_is_refused_in_strict_only(monkeypatc
     for value in override.values():
         assert not value.strip() or value in ("none", "false") or value not in exc.value.reason
     assert _create(monkeypatch, "development", **override) is not None
+
+
+def test_c5_strict_accepts_the_strict_e2e_relay_and_sender(monkeypatch) -> None:
+    """docker-compose.test.yml pages through mailpit, and the env contract's example sender ends in ``.invalid``."""
+    assert _create(monkeypatch, "production", EMAIL_SMTP_HOST="mailpit", EMAIL_FROM_EMAIL="alerts@solace.example.invalid") is not None
+
+
+SMS_ACCOUNT = {"SMS_ACCOUNT_SID": "AC-synthetic", "SMS_AUTH_TOKEN": "synthetic-token", "SMS_FROM_NUMBER": "+15555550100"}
+
+
+@pytest.mark.parametrize("missing", list(SMS_ACCOUNT))
+def test_c5_sms_without_its_account_settings_is_refused_in_strict_only(monkeypatch, missing) -> None:
+    sms = {"SMS_ENABLED": "true", **SMS_ACCOUNT, missing: " "}
+    with pytest.raises(StartupDependencyError) as exc:
+        _create(monkeypatch, "staging", **sms)
+    assert exc.value.component == "sms_channel" and missing in exc.value.reason
+    assert not [name for name in SMS_ACCOUNT if name != missing and name in exc.value.reason]
+    assert "synthetic" not in str(exc.value)
+    assert _create(monkeypatch, "development", **sms) is not None
+
+
+@pytest.mark.parametrize("sms", [{"SMS_ENABLED": "true", **SMS_ACCOUNT}, {"SMS_ENABLED": "false"}])
+def test_c5_strict_accepts_sms_with_its_account_settings_or_switched_off(monkeypatch, sms) -> None:
+    channel = _create(monkeypatch, "production", **sms).channel_registry.get_channel(ChannelType.SMS)
+    assert (channel is not None) == (sms["SMS_ENABLED"] == "true")
 
 
 def test_c5_a_strict_bare_environment_cannot_be_relaxed_by_the_service_environment(monkeypatch) -> None:

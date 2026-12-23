@@ -404,7 +404,7 @@ async def test_the_sweep_skips_an_update_that_was_settled_after_it_was_listed(mo
     await episodes.resolve(outcome.alert_id, clinician_id=C1.user_id, now=clock())
     async def stale(**kw):
         return listed
-    monkeypatch.setattr(episodes, "list_episodes", stale)
+    monkeypatch.setattr(episodes, "owed_updates", stale)
     notifier.attempts.clear()
     assert await _sweep(pager, clock) == 0 and notifier.attempts == []
 
@@ -448,7 +448,7 @@ async def test_a_failed_list_of_acknowledged_episodes_does_not_stop_the_pending_
     await pager.handle_detection(crisis_signal(uuid4()))
     async def down(**kw):
         raise ConnectionError("pool closed")
-    monkeypatch.setattr(episodes, "list_episodes", down)
+    monkeypatch.setattr(episodes, "owed_updates", down)
     notifier.reject.clear()
     assert await _sweep(pager, clock) == 1
 
@@ -466,6 +466,22 @@ async def _owe_updates(pager, episodes, notifier: FakeNotifier, clock: FixedCloc
         await pager.handle_detection(crisis_signal(user))
         refs.append(str(outcome.alert_id)[:8])
     return refs
+
+
+async def test_settled_episodes_never_push_an_owed_update_off_the_sweeps_list(monkeypatch) -> None:
+    """The sweep reads a bounded list: newer acknowledged episodes that owe nothing must not take its places."""
+    monkeypatch.setattr(crisis_paging, "_MAX_LISTED", 2)
+    clock, notifier = FixedClock(), FakeNotifier()
+    pager, episodes, _ = make_pager(roster=FakeRoster(on_call=[C1]), notifier=notifier, clock=clock, fallback="")
+    [ref] = await _owe_updates(pager, episodes, notifier, clock, 1)
+    notifier.reject = set()
+    for _ in range(2):
+        clock.advance(1)
+        settled = await pager.handle_detection(crisis_signal(uuid4()))
+        await episodes.acknowledge(settled.alert_id, clinician_id=C1.user_id, now=clock())
+    notifier.sent.clear()
+    assert await _sweep(pager, clock) == 1
+    assert [s.subject for s in notifier.sent] == [f"[Solace CRISIS UPDATE CRITICAL] ref {ref}"]
 
 
 async def test_a_page_nobody_has_goes_before_the_updates_that_are_owed(monkeypatch) -> None:

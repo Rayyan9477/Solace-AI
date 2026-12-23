@@ -466,6 +466,36 @@ async def check_concurrent_risks_are_all_counted(episodes, deliveries, clock) ->
     assert (window.assessment_count, window.categories) == (5, ["a", "b", "c", "d", "e"])
 
 
+async def check_owed_updates_are_listed_until_one_is_sent(episodes, deliveries, clock) -> None:
+    """Acknowledged, a detection after the acknowledgement, and no update in the window before that detection."""
+    window = 900
+    async def detected(ep: CrisisEpisode, at) -> None:
+        async with episodes.transaction() as tx:
+            await episodes.save(tx, replace(await episodes.latest_for_user(tx, ep.user_id), last_event_at=at))
+    async def owed() -> list:
+        listed = await episodes.owed_updates(window_seconds=window, limit=EVERYTHING)
+        return [e.alert_id for e in listed if e.alert_id in mine]
+    late, early, quiet, still_open, resolved = [await open_episode(episodes, clock) for _ in range(5)]
+    mine = {e.alert_id for e in (late, early, quiet, still_open, resolved)}
+    for episode in (late, early, quiet, resolved):
+        await acknowledged(episodes, clock, episode)
+    assert await owed() == []                                                     # no detection since the acknowledgement
+    for episode in (early, late, resolved, still_open):
+        clock.advance(10)
+        await detected(episode, clock())
+    await episodes.resolve(resolved.alert_id, clinician_id=uuid4(), now=clock())
+    assert await owed() == [early.alert_id, late.alert_id]                         # the longest waiting first
+    assert len(await episodes.owed_updates(window_seconds=window, limit=1)) == 1
+    sent_at = clock()
+    await episodes.mark_update_sent(early.alert_id, now=sent_at)
+    assert await owed() == [late.alert_id]
+    clock.advance(window)
+    await detected(early, sent_at + timedelta(seconds=window))
+    assert await owed() == [late.alert_id]                                         # the update still covers its window
+    await detected(early, sent_at + timedelta(seconds=window + 1))
+    assert set(await owed()) == {early.alert_id, late.alert_id}
+
+
 CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
@@ -492,4 +522,4 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
           check_updates_and_digests_are_never_taken_for_duplicates,
           check_a_failed_risk_digest_is_retried_until_the_budget_ends,
           check_a_risk_recorded_while_the_digest_is_sent_is_kept,
-          check_concurrent_risks_are_all_counted]
+          check_concurrent_risks_are_all_counted, check_owed_updates_are_listed_until_one_is_sent]

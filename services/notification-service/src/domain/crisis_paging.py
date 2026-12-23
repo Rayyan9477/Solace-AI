@@ -258,12 +258,13 @@ class CrisisPager:
             raise result.errors[0]
         return PageOutcome(episode.alert_id, action, result.clinicians, result.fallback)
 
-    async def retry_pending_pages(self) -> int:
+    async def retry_pending_pages(self, *, stopping: Callable[[], bool] = lambda: False) -> int:
         """Give every pending page and owed update that is due one more pass; return how many reached a clinician.
 
         Pages go first: an update is about a crisis that a clinician has already taken over. A page that fails while
         this runs waits for the next sweep, so no update starts after ``CRISIS_PAGE_RETRY_SWEEP_SECONDS`` of updates;
-        the next sweep goes on with the ones that waited longest. Never raises.
+        the next sweep goes on with the ones that waited longest. Once ``stopping()`` is true nothing
+        else is started, so a shutdown cuts off no mail that could have waited. Never raises.
         """
         waiting: dict[tuple[UUID, int], CrisisEpisode] = {}
         complete = True
@@ -282,18 +283,18 @@ class CrisisPager:
         due.sort(key=lambda key: self._last_tried.get(key, _NEVER))
         slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
         pages = await asyncio.gather(*(
-            self._retry(key, waiting[key].ref, slots) for key in due if key[1] != _UPDATE))
+            self._retry(key, waiting[key].ref, slots, stopping) for key in due if key[1] != _UPDATE))
         stop_at = time.monotonic() + CRISIS_PAGE_RETRY_SWEEP_SECONDS
         updates = await asyncio.gather(*(
-            self._retry(key, waiting[key].ref, slots, stop_at=stop_at) for key in due if key[1] == _UPDATE))
+            self._retry(key, waiting[key].ref, slots, stopping, stop_at=stop_at) for key in due if key[1] == _UPDATE))
         return sum(pages) + sum(updates)
 
     async def _pending_pages(self) -> dict[tuple[UUID, int], CrisisEpisode]:
         return {(e.alert_id, e.pages_requested): e for e in await self._episodes.pending_pages(limit=_MAX_LISTED)}
 
     async def _owed_updates(self) -> dict[tuple[UUID, int], CrisisEpisode]:
-        acknowledged = await self._episodes.list_episodes(statuses=["acknowledged"], limit=_MAX_LISTED)
-        return {(e.alert_id, _UPDATE): e for e in acknowledged if self._update_owed(e)}
+        owed = await self._episodes.owed_updates(window_seconds=self._settings.alert_coalesce_seconds, limit=_MAX_LISTED)
+        return {(e.alert_id, _UPDATE): e for e in owed}
 
     def _update_owed(self, episode: CrisisEpisode) -> bool:
         """True when a detection after the acknowledgement asked for an update that no clinician got."""
@@ -311,11 +312,11 @@ class CrisisPager:
             return True
         return now - self._last_tried.get(key, _NEVER) >= timedelta(seconds=SLOW_RETRY_INTERVAL_SECONDS)
 
-    async def _retry(self, key: tuple[UUID, int], alert_ref: str, slots: asyncio.Semaphore, *,
-                     stop_at: float | None = None) -> bool:
-        """One more pass, or none when its turn comes after ``stop_at`` (monotonic). True: a clinician has it."""
+    async def _retry(self, key: tuple[UUID, int], alert_ref: str, slots: asyncio.Semaphore,
+                     stopping: Callable[[], bool], *, stop_at: float | None = None) -> bool:
+        """One more pass, or none when its turn comes after ``stop_at`` (monotonic) or a stop. True: a clinician has it."""
         async with slots:
-            if stop_at is not None and time.monotonic() >= stop_at:
+            if stopping() or (stop_at is not None and time.monotonic() >= stop_at):
                 return False
             alert_id, number = key
             if any(in_flight == alert_id for in_flight, _ in self._in_flight):

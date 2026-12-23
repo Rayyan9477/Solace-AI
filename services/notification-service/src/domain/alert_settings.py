@@ -16,21 +16,28 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
 
+from .channels import _validate_email_address
+
 logger = structlog.get_logger(__name__)
 
 # One plain ASCII address whose domain has at least one dot; no display name, list or whitespace.
 _ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*")
 _PLACEHOLDER_ADDRESS = "oncall@solace-ai.com"
-_PLACEHOLDER_DOMAIN = "@localhost.invalid"
+# This host, the dev default @localhost.invalid, and example.com and the like. Other .invalid names pass: the strict
+# E2E profile and the examples of the env contract use them.
+_PLACEHOLDER_DOMAIN = re.compile(r"(.+\.)?localhost(\.invalid|\.localdomain)?|(.+\.)?example\.(?!invalid$)[a-z]+")
 
 
-def _address_problem(address: str) -> str | None:
-    """Why ``address`` cannot be the fallback mailbox, in fixed words; None when it can."""
+def address_problem(address: str) -> str | None:
+    """Why ``address`` can be neither the sender nor the fallback mailbox, in fixed words; None when it can.
+
+    What the email channel would refuse to mail is refused here, so a strict start cannot accept it.
+    """
     if not address.strip():
         return "is not set"
-    if not _ADDRESS.fullmatch(address):
+    if not _ADDRESS.fullmatch(address) or not _validate_email_address(address):
         return "is not a single email address"
-    if address.lower() == _PLACEHOLDER_ADDRESS or address.lower().endswith(_PLACEHOLDER_DOMAIN):
+    if address.lower() == _PLACEHOLDER_ADDRESS or _PLACEHOLDER_DOMAIN.fullmatch(address.lower().rpartition("@")[2]):
         return "is a placeholder address"
     return None
 
@@ -97,7 +104,7 @@ class AlertSettings(BaseSettings):
             StartupDependencyError: a strict environment with an unusable setting.
         """
         checks = {
-            "NOTIFICATION_FALLBACK_ONCALL_EMAIL": _address_problem(self.fallback_oncall_email),
+            "NOTIFICATION_FALLBACK_ONCALL_EMAIL": address_problem(self.fallback_oncall_email),
             "NOTIFICATION_ACK_BASE_URL": _url_problem(self.ack_base_url),
             "SERVICE_USER_SERVICE_URL": _url_problem(self.user_service_url),
         }

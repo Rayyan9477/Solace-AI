@@ -36,7 +36,6 @@ class TemplateType(str, Enum):
     # Safety event-driven templates
     CRISIS_ALERT = "crisis_alert"
     CRISIS_UPDATE = "crisis_update"
-    ESCALATION_ALERT = "escalation_alert"
     RISK_ALERT = "risk_alert"
 
 
@@ -306,15 +305,6 @@ class TemplateRegistry:
                 subject_template="[Solace CRISIS UPDATE {{ level }}] ref {{ alert_ref }}",
                 body_template=_EPISODE_LINES,
                 required_variables=list(_EPISODE_VARIABLES),
-            ),
-            NotificationTemplate(
-                template_type=TemplateType.ESCALATION_ALERT,
-                name="Escalation Alert",
-                description="Case escalation notification to clinicians",
-                subject_template="⚡ ESCALATION [{{ priority }}] - Case Requires Attention",
-                body_template="ESCALATION ALERT\n\n🔴 Priority: {{ priority }}\n📝 Reason: {{ escalation_reason }}\n\nUser ID: {{ user_id }}\nSession ID: {{ session_id }}\nAssigned To: {{ assigned_clinician_id }}\n\nTime: {{ timestamp }}\n\n---\nPlease respond to this escalation immediately.\nThis is an automated alert from Solace-AI Safety Service.",
-                html_template="<div style='font-family:sans-serif;max-width:600px;'><h2 style='color:#ff5722;'>⚡ ESCALATION ALERT</h2><table style='width:100%;border-collapse:collapse;'><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Priority</strong></td><td style='padding:8px;border:1px solid #ddd;color:#ff5722;font-weight:bold;'>{{ priority }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Reason</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ escalation_reason }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>User ID</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ user_id }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Assigned To</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ assigned_clinician_id }}</td></tr></table><p style='color:#666;font-size:12px;margin-top:20px;'>Timestamp: {{ timestamp }}</p><p style='background:#fff3e0;padding:10px;border-radius:4px;'><strong>Please respond to this escalation immediately.</strong></p></div>",
-                required_variables=["priority", "escalation_reason", "user_id", "session_id", "assigned_clinician_id", "timestamp"],
             ),
             NotificationTemplate(
                 template_type=TemplateType.RISK_ALERT,

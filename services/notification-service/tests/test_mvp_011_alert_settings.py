@@ -71,6 +71,13 @@ def test_mvp_011_timing_settings_accept_their_bounds(monkeypatch, coalesce, repa
     ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall-team"), ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "ops@localhost"),
     ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "a@clinic.example,b@clinic.example"),
     ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "a@clinic.example\nBcc: b@clinic.example"),
+    # the email channel refuses these, so the mailbox could never be paged
+    ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@clinic.x"), ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@clinic.c0m"),
+    ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "o" * 250 + "@clinic.test"),
+    # documentation and local domains
+    ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@example.com"), ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@Mail.Example.ORG"),
+    ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@localhost.localdomain"),
+    ("NOTIFICATION_FALLBACK_ONCALL_EMAIL", "oncall@mail.localhost"),
     ("NOTIFICATION_ACK_BASE_URL", "http://localhost:8003"), ("NOTIFICATION_ACK_BASE_URL", "api.clinic.example"),
     ("NOTIFICATION_ACK_BASE_URL", "http://api.localhost:8088"), ("NOTIFICATION_ACK_BASE_URL", "http://127.0.0.1:8003"),
     ("NOTIFICATION_ACK_BASE_URL", "http://[::1]:8003"), ("NOTIFICATION_ACK_BASE_URL", "http://0.0.0.0:8003"),
@@ -121,6 +128,13 @@ def test_strict_accepts_the_e2e_overlay_values(monkeypatch) -> None:
     _env(monkeypatch, NOTIFICATION_FALLBACK_ONCALL_EMAIL="fallback-oncall@test.invalid",
          NOTIFICATION_ACK_BASE_URL="http://api.e2e.invalid")
     AlertSettings().validate_for("staging")
+
+
+@pytest.mark.parametrize("address", ["fallback-oncall@clinic.example.invalid", "oncall@myexample.com", "oncall@example-clinic.org"])
+def test_strict_accepts_reserved_invalid_names_and_lookalikes_of_example(monkeypatch, address) -> None:
+    """The strict E2E profile and the env contract's own examples use ``.invalid`` names."""
+    _env(monkeypatch, NOTIFICATION_FALLBACK_ONCALL_EMAIL=address)
+    AlertSettings().validate_for("production")
 
 
 def test_non_strict_tolerates_dev_defaults(monkeypatch) -> None:
