@@ -1,0 +1,1973 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.13-report.md b/docs/mvp/exec-state/reports/WS-09.13-report.md
+new file mode 100644
+index 0000000..b8277f2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.13-report.md
+@@ -0,0 +1,140 @@
++# WS-09.13 report: log sanitizer redacts free text, handles any value, never raises
++
++Status: DONE_WITH_CONCERNS. One test outside the declared files stays red on purpose (concern 1). Base tree `dad7a54a9a095fdeec2ba3495c22802c4eff8546`.
++
++## Files
++
++- `src/solace_security/phi_protection.py`: `LogEventSanitizer` with one rule per key; the processor builds it from `_structlog_sanitizer`; keys in `PHISanitizer` are coerced and matched by words.
++- `src/solace_infrastructure/runtime/logging.py`: `_redact` gives `"<Type>: [REDACTED]"` for exceptions, plain text for UUID, date, time, Decimal and Enum, a length for bytes, and a depth limit.
++- `tests/solace_security/test_mvp_093_log_sanitizer.py` (new, 357 cases): the brief's block, the four A-1 shapes and A-2 through the real chain (structlog and stdlib), tracebacks, applying it twice, 64 KB inputs.
++- `tests/bootstrap/test_mvp_180_logging.py` and `tests/solace_security/test_mvp_180_sanitizer_reentrancy.py`: the pins that the readiness section names.
++- `services/user-service/tests/test_mvp_105_provision_cli.py` (undeclared): set-up only. The probe text moved from `detail=` (now free text) to `hint=`; every assertion is kept.
++
++## Evidence
++
++- RED (before the implementation), new file: `124 failed, 209 passed`. The failures are raw text in the output, `AttributeError` on a key that is no string, and masked `health_status`. The passes are speed, idempotence and unchanged-value cases. 24 cases were added or adjusted afterwards, while the code was written, and have no RED run of their own.
++- GREEN: new file, re-entrancy file and `test_mvp_180_logging.py`: 413 passed.
++- Mutations on a copy: 19 of 20 killed. The survivor (the 300-character cut) got a test; that mutation was not run again.
++
++| Suite | Result |
++|---|---|
++| tests/solace_security | 4135 passed, 1 failed (concern 1) |
++| tests/bootstrap | 388 passed, 23 skipped (real infrastructure) |
++| tests/integration | 297 passed |
++| unit tier, all service suites | user-service 626 passed, 1 failed: the provision file, green after its set-up change (59 passed; the whole suite was not run again). Safety: only the known red |
++| tests/build | 1 failed: `.venv/x` in `test_mvp_008_git_visibility`. git refuses a path behind the symlink that `.venv` is in this worktree |
++| tests/clinical | 1 failed, also alone: `test_no_pattern_slows_down_on_repeats_of_its_own_words`, a 20 ms wall-clock limit at a load of 14 to 16. It does not import the changed files; WS-07.5 and WS-12.3 report the same failure |
++
++A random-text probe (about 230,000 events) never raised. A second pass changed 0.3 % of them; in every sample printed (mostly numbers and addresses glued together) it hid more, never less.
++
++## Concerns
++
++1. **`test_ws09_f2_phone_masking.py::test_the_log_chain_masks_escaped_numbers_in_exceptions_bodies_and_keys` is red.** It pins `logged["error"] == "KeyError('********0123')"`. The readiness section asks for `"<Type>: [REDACTED]"` for this value and also says that the file stays green unedited; both cannot hold. The file is not declared and the change is to an assertion, so it was left. Proposed line: `assert logged["error"] == "KeyError: [REDACTED]"`, which is stricter.
++2. By the brief's policy, a lower-case single word under a free-text key (`message="overdose"`) and up to three words under an unknown key (`who="Jane Roe"`) still show.
++3. An unquoted message under `error`, up to 300 characters, still shows (readiness ruling 2), as does free text that code puts in the event name.
++4. A one-letter address (`x@example.com`) is not masked by the e-mail pattern outside contact keys. It was so before; no task owns it.
++5. config-service at DEBUG uses `ConsoleRenderer`, which prints `exc_info` itself after the sanitizer. It is not deployed (D-19).
++
++## Proposed rulings (what - why - cost if wrong)
++
++1. Quoted text goes from the first to the last quotation mark, not pair by pair - Postgres does not escape quotes inside a value - less of an error message is readable.
++2. The quote rule also applies under unknown keys - `Patient(name='Jane')` is one word and passed - short quoted diagnostics vanish.
++3. `detail` keeps its structure but each string in it follows the free-text rule; the other free-text containers are replaced - the F2 file pins it - code-like words in a `detail` show.
++4. `loc` accepts a path such as `/api` - the hardening file pins it - a one-word location shows. In an `errors()` dict `loc`, `msg`, `input` and `ctx` are always redacted.
++5. A nested safe key follows the unknown-key rule - only the event's own fields are written by code - nested hints of four words or more vanish.
++6. Extra keys: `patient_name`, `clinician_name`, `user_name`, `contact_name`, `..._secret`, `..._password` are redacted; `medical_record`, `health_plan`, `card_number`, `account_number` are still masked - the brief's word list would have dropped these - some names of code objects vanish.
++7. Chinese, Japanese, Thai and similar letters count as words, as do the `+` and `%20` of a URL - D-29, and such prose has no blanks - some long URLs vanish.
++8. A traceback in the event text keeps an unquoted first message line - line 331 of the logging test pins it - a start-up message can show.
++
++## Hand-offs
++
++- Tick `handoffs.md:36` (A-1) and `:37` (A-2).
++- WS-09.14: `_key` and `_value` in `LogEventSanitizer` use the same patterns, so its UUID rule reaches them.
++- WS-04.8: `phi_codec_config_refused` is named in the rule; its `reason` stays readable.
++
++## Not verified
++
++- No real Postgres: asyncpg errors are built with `PostgresError.new`. No run of the stack.
++- Types: mypy is not installed in the venv. ruff reports only kinds of findings that were there before.
++- The re-entry guard was tested in one process and one event loop only.
++
++## Fix round 1
++
++Seven of the eight findings are closed. SPEC-1 is open: it needs a controller ruling first.
++
++| Finding | Result |
++|---|---|
++| SPEC-1 | **Open.** The fix starts with "Controller rules that this file is in scope". No such ruling is in the ledger or in the dispatch, whose rule for undeclared test files is to keep every assertion. Line 502 of `test_ws09_f2_phone_masking.py` should become `assert logged["error"] == "KeyError: [REDACTED]"`; the rest of the test stays. |
++| SPEC-2, CRITICAL-2b | `<locals>` and `<lambda>` are accepted in a class name. Any other unindented line that is not recognised is now read as an exception line, so every line after it is redacted. Tested with five kinds of class. |
++| CRITICAL-2a | The text after a frame without `, in name` (a SyntaxError) is redacted, also when it has several lines. |
++| SPEC-3 | A path is a code only under `loc`. |
++| SPEC-4 | The policy sets and both limits are pinned and each key's effect is tested; so are `input_value=12345`, 3 against 4 words, and 8 against 9 levels. |
++| CRITICAL-1 | Everything in a container under a contact key is masked at every depth: strings, numbers, dates, Enum values, and keys that are no field name (`{"12 Main St": 1}`). Lists too (`dob=[1985, 3, 14]` showed). A child whose own key is always redacted stays `[REDACTED]`; None, booleans and UUID objects stay. A mapping under a traceback key becomes `[REDACTED:dict items=n]`. |
++| CRITICAL-3 | Both loops continue counting per name. 6,000 masked keys take less than 1 s through both processors. |
++| CRITICAL-5 | `stack_trace` and `traceback` are traceback keys. A frame may open the text only if it is the first line, so prose followed by an imitated frame stays redacted. |
++
++Found on the way: a second pass turned `[REDACTED:bytes len=4]` and `[REDACTED:dict items=2]` under a traceback key into `[REDACTED]`. They now stay.
++
++**Evidence**
++
++- RED, on the code of the first round: `74 failed, 367 passed`. Two cases had a RED run of their own afterwards: the SyntaxError text of several lines, and the second pass under `exception`. The SPEC-4 cases on limits, on `input_value` and on each key's effect passed at once, because the behaviour was right and only the tests were missing; the mutations below prove them.
++- GREEN: new file and re-entrancy file: 465 passed. Both bootstrap logging files: 131 passed.
++- Mutations on a copy: 28 of 28 killed. Seven of them repeat mutations that survived the review.
++- Regression: `tests/solace_security` 4220 passed, 1 failed (SPEC-1); `tests/bootstrap` 388 passed, 23 skipped; `tests/integration` 297 passed.
++- Unit tier: all nine service suites pass, except the known safety red `test_no_events_emitted_without_publisher`; `tests/build` and `tests/clinical` have one red each, the same as in the first round (the `.venv` symlink of this worktree, and a wall-clock limit under load).
++
++**Proposed rulings (additions)**
++
++9. A mapping under a traceback key is replaced, not walked with the traceback rule - its own keys do not say that a value is a message - `exception=<ValidationError>` as a plain value (no log site does this) shows only its size, not its type.
++10. In a container under a contact key every number is masked, also a count - a year, a day or a house number cannot be told from one - `email={"count": 3}` hides the count; `email_count=3` stays.
++11. Ruling 4 now holds for `loc` only, and paths under other free-text keys are replaced - the brief's pattern - a `reason="/live"` vanishes.
++
++**Remaining**
++
++- `errors={"why": "Jane Roe"}` still shows up to three words: the hardening file pins that the runtime's reduced errors keep their structure under `errors`, including the type name, so its children follow their own keys.
++- The raise-site source line stays by policy, so text written into the code itself (`raise X("...")`) shows.
++
++## Fix round 2
++
++CRITICAL-1 is closed. SPEC-1 is still open: it needs one line from the controller.
++
++| Finding | Result |
++|---|---|
++| R1-CRITICAL-1 | A line that is already `[REDACTED]` no longer changes the state of `_redact_traceback`. `_FRAME` also accepts Jinja2's two fixed names, `top-level template code` and `block 'name'` (one word), so a template's frames stay. |
++| R0-SPEC-1 | **Open; I agree with the change.** The file is not declared, this dispatch lets an undeclared test follow in its set-up only ("keep every assertion"), and the ledger has no ruling for it. On a copy, with line 502 changed to `assert logged["error"] == "KeyError: [REDACTED]"` and nothing else, the whole file passes (1920 tests). |
++
++**Evidence**
++
++- RED, on the code of round 1: `8 failed, 442 passed` in the new file. They are a real Jinja2 render that fails (frames kept, and the second pass), an unknown frame followed by a known one, and every sequence of three out of 17 kinds of traceback line after a header (702 of 4,913 changed on a second pass, under `exception` and under `event`).
++- GREEN: `450 passed`.
++- A wider probe: 320,000 texts of four lines out of 20 kinds after a header, and 16,000 of three lines without one: no change on a second pass. The same 16,000 through `redact_credentials` and the sanitizer together: no change.
++- Mutations on a copy: 5 of 5 killed (the state rule, both names, a block name of any text, the indent test).
++- Regression: `tests/solace_security` 4229 passed, 1 failed (SPEC-1); `tests/bootstrap` 388 passed, 23 skipped; `tests/integration` 297 passed; the provision file 59 passed. The other service suites were not run again.
++
++**Proposed rulings (additions)**
++
++12. `test_ws09_f2_phone_masking.py` is in scope for line 502 only, which becomes `assert logged["error"] == "KeyError: [REDACTED]"` - the readiness section asks for this form, and it is stricter - the last four digits of a number in an exception are no longer in the log.
++13. A frame with `line None` is still replaced by `[REDACTED]`; the later frames and the error type stay - it is rare - that one frame is lost.
++
++## Fix round 3
++
++No source or test was changed. SPEC-1, the only finding of this round, is still open: it needs a decision, not code.
++
++| Finding | Result |
++|---|---|
++| R0-SPEC-1 | **Open; I agree with the change.** Its fix starts with "Controller rules that this file is in scope", and no such ruling is in the ledger, the plan or the dispatch (searched in this worktree and on `claude/sleepy-bell-1va8qc` at `341fb8b`). The readiness section still says that `test_ws09_f2_*` stays green unedited, and the dispatch lets an undeclared test follow in its set-up only ("keep every assertion"). No change of the declared files can close it: the old line needs the text of the exception, and the readiness section takes that text out. |
++
++**To close it**, the controller does two things:
++
++1. Record proposed ruling 12 (fix round 2) in the ledger.
++2. In `tests/solace_security/test_ws09_f2_phone_masking.py`, line 502, replace `assert logged["error"] == "KeyError('********0123')"` with `assert logged["error"] == "KeyError: [REDACTED]"`, or name the file as declared in the next dispatch.
++
++**Evidence**
++
++- RED today: the file gives `1 failed, 1919 passed`; the failure is this test.
++- On a copy with only line 502 changed: `1920 passed`.
++- Regression: `tests/solace_security` 4229 passed, 1 failed (SPEC-1); `tests/bootstrap` 388 passed, 23 skipped (real infrastructure); `tests/integration` 297 passed.
++
++## Controller addition at the hold (2026-12-23)
++
++R0-SPEC-1 is closed: ruling 12 is accepted, and the assertion in `test_ws09_f2_phone_masking.py` expects `KeyError: [REDACTED]` (stricter).
+diff --git a/services/user-service/tests/test_mvp_105_provision_cli.py b/services/user-service/tests/test_mvp_105_provision_cli.py
+index 435c7fc..1141bd6 100644
+--- a/services/user-service/tests/test_mvp_105_provision_cli.py
++++ b/services/user-service/tests/test_mvp_105_provision_cli.py
+@@ -372,7 +372,7 @@ from scripts import provision_clinician as cli
+ EMAIL, PHONE = sys.argv[1], "555-555-0100"
+ 
+ async def factory():
+-    structlog.get_logger("app").error("structlog_event", detail=f"no route to {EMAIL} {PHONE}")
++    structlog.get_logger("app").error("structlog_event", hint=f"no route to {EMAIL} {PHONE}")
+     logging.getLogger("asyncpg").error("stdlib_event no route to %s %s", EMAIL, PHONE)
+     raise RuntimeError(EMAIL)
+ 
+diff --git a/src/solace_infrastructure/runtime/logging.py b/src/solace_infrastructure/runtime/logging.py
+index 7970530..6e2da20 100644
+--- a/src/solace_infrastructure/runtime/logging.py
++++ b/src/solace_infrastructure/runtime/logging.py
+@@ -18,14 +18,18 @@ sanitizer cannot recognise names or free text (WS-04.F1).
+ 
+ ``redact_credentials`` first turns every value into JSON-native data: tuples and sets become
+ lists, an exception linked to a validation error becomes its error type and validation errors,
+-any other object becomes the text JSONRenderer would print for it, dict keys become strings
+-and a PHI-shaped key becomes ``[key]``. Any string that quotes validation input (the event text
+-included, for example asyncio's "Task exception was never retrieved" with the task's repr) is
+-cut to its first line, or to a fixed text. So both scrubbers see everything that will be
+-rendered. It runs in every environment. In strict environments the PHI sanitizer is mandatory
+-and must pass a self-test; otherwise ``StartupDependencyError("logging", ...)`` is raised and
+-nothing is reconfigured. Outside strict environments a missing sanitizer is left out and one
+-warning says so.
++any other exception ``"<Type>: [REDACTED]"`` (its message can quote a patient), an id, a date, a
++Decimal or an Enum its plain text, any other object the text JSONRenderer would print for it,
++dict keys become strings and a PHI-shaped key becomes ``[key]``. Any string that quotes
++validation input (the event text included, for example asyncio's "Task exception was never
++retrieved" with the task's repr) is cut to its first line, or to a fixed text. So both scrubbers
++see everything that will be rendered. It runs in every environment.
++
++``phi_sanitizer_processor`` then applies the log policy per key: free text, the messages of
++exceptions in tracebacks and quoted database values leave the line (WS-09.13). In strict
++environments the PHI sanitizer is mandatory and must pass a self-test; otherwise
++``StartupDependencyError("logging", ...)`` is raised and nothing is reconfigured. Outside strict
++environments a missing sanitizer is left out and one warning says so.
+ 
+ ``warnings.warn`` output is captured (``logging.captureWarnings``) and goes through the same
+ chain on the ``py.warnings`` logger instead of raw text on stderr; a warning that quotes pydantic
+@@ -40,7 +44,11 @@ import logging
+ import re
+ import sys
+ import traceback
++from datetime import date, time
++from decimal import Decimal
++from enum import Enum
+ from typing import Any
++from uuid import UUID
+ 
+ import structlog
+ from structlog.typing import EventDict, Processor
+@@ -143,6 +151,9 @@ _MASKED_KEY = "[key]"
+ _phi_key_patterns: tuple[re.Pattern[str], ...] = ()
+ # Values JSONRenderer serialises itself; anything else it would print with repr().
+ _JSON_NATIVE = (str, int, float, dict, list, tuple, set, frozenset)
++# Containers nested deeper than this are not rendered, so a value that holds itself cannot make a
++# log call raise. The PHI sanitizer has the same limit (its MAX_DEPTH).
++_MAX_VALUE_DEPTH = 8
+ 
+ _HANDLER_NAME = "solace-runtime-stdout"
+ _DEFAULT_LEVEL = logging.INFO
+@@ -591,14 +602,16 @@ def redact_credentials(logger: Any, method_name: str, event_dict: EventDict) ->
+     """structlog processor: normalise every value to JSON-native data, then rewrite credentials.
+ 
+     Normalising first means the PHI sanitizer that follows (which reads strings, dicts and
+-    lists only) sees everything JSONRenderer will print (PHI-3): tuples, sets and frozensets
+-    become lists; any other non-JSON value (bytes, an arbitrary object) becomes the text
+-    JSONRenderer would print for it (``__structlog__()`` or ``repr``); dict keys become strings,
+-    and a key that matches one of the PHI sanitizer's patterns becomes ``[key]``.
++    lists) sees everything JSONRenderer will print (PHI-3): tuples, sets and frozensets
++    become lists; a UUID, a date or time, a Decimal and an Enum become their plain text; bytes
++    become their length; any other non-JSON value becomes the text JSONRenderer would print for it
++    (``__structlog__()`` or ``repr``); dict keys become strings, and a key that matches one of the
++    PHI sanitizer's patterns becomes ``[key]``.
+ 
+     Validation input never reaches a rendered string (WS-04.F1 fix rounds 1 and 2). An
+     exception value that is, or is linked to, a validation error becomes ``{"error_type",
+-    "validation_errors"}`` instead of its repr (any other exception keeps its repr). An error
++    "validation_errors"}`` instead of its repr, and any other exception ``"<Type>: [REDACTED]"``,
++    because a message can quote a patient or a database row (WS-09.13). An error
+     dict of pydantic's or FastAPI's ``errors()`` (``type`` and ``loc`` plus ``input``, ``ctx``,
+     ``url`` or ``msg``), at any depth, becomes ``{"type", "field"}`` with the field masked. A
+     string that quotes validation input (``input_value=``, ``'input':``, ``"input":``, with the
+@@ -612,7 +625,7 @@ def redact_credentials(logger: Any, method_name: str, event_dict: EventDict) ->
+     return _redact_mapping(event_dict)
+ 
+ 
+-def _redact(value: Any) -> Any:
++def _redact(value: Any, depth: int = 0) -> Any:
+     if isinstance(value, str):
+         value = _withhold_validation_input(value)
+         for pattern, replacement in _CREDENTIAL_PATTERNS:
+@@ -620,12 +633,14 @@ def _redact(value: Any) -> Any:
+         return value
+     if value is None or isinstance(value, int | float):
+         return value
++    if isinstance(value, dict | list | tuple | set | frozenset) and depth >= _MAX_VALUE_DEPTH:
++        return "[REDACTED:depth]"
+     if isinstance(value, dict):
+         if _is_validation_error_dict(value):
+             return _reduced_error_dict(value)
+-        return _redact_mapping(value)
++        return _redact_mapping(value, depth + 1)
+     if isinstance(value, list | tuple | set | frozenset):
+-        return [_redact(item) for item in value]
++        return [_redact(item, depth + 1) for item in value]
+     if isinstance(value, BaseException):
+         validation = _find_validation_error(value)
+         if validation is not None:
+@@ -633,7 +648,10 @@ def _redact(value: Any) -> Any:
+                 "error_type": type(value).__name__,
+                 "validation_errors": _validation_error_fields(validation),
+             }
+-    return _redact(_renderable(value))
++        return f"{type(value).__name__}: [REDACTED]"
++    if isinstance(value, bytes | bytearray):
++        return f"[REDACTED:bytes len={len(value)}]"
++    return _redact(_renderable(value), depth)
+ 
+ 
+ def _is_validation_error_dict(value: dict[Any, Any]) -> bool:
+@@ -651,16 +669,19 @@ def _reduced_error_dict(error: dict[Any, Any]) -> dict[str, Any]:
+     return {"type": _redact(str(error.get("type", ""))), "field": _masked_field_path(error)}
+ 
+ 
+-def _redact_mapping(mapping: Any) -> dict[str, Any]:
++def _redact_mapping(mapping: Any, depth: int = 0) -> dict[str, Any]:
+     result: dict[str, Any] = {}
++    # Per name, where to go on counting: from 2 for every key, a large mapping takes seconds.
++    next_suffix: dict[str, int] = {}
+     for key, item in mapping.items():
+         name = _safe_key(key)
+         if name in result:  # two keys that render alike (1 and "1", or two masked keys)
+-            suffix = 2
++            suffix = next_suffix.get(name, 2)
+             while f"{name}#{suffix}" in result:
+                 suffix += 1
++            next_suffix[name] = suffix + 1
+             name = f"{name}#{suffix}"
+-        result[name] = _redact(item)
++        result[name] = _redact(item, depth)
+     return result
+ 
+ 
+@@ -680,7 +701,16 @@ def _safe_key(key: Any) -> str:
+ 
+ 
+ def _renderable(value: Any) -> Any:
+-    """What JSONRenderer prints for a value it cannot serialise: ``__structlog__()``, else repr."""
++    """A value JSONRenderer cannot serialise: its plain text, ``__structlog__()``, else repr.
++
++    The repr of an id or a date (``UUID('...')``) reads like quoted text to the PHI sanitizer.
++    """
++    if isinstance(value, Enum):
++        return value.value if isinstance(value.value, str | int | float) else value.name
++    if isinstance(value, date | time):
++        return value.isoformat()
++    if isinstance(value, UUID | Decimal):
++        return str(value)
+     method = getattr(type(value), "__structlog__", None)
+     if method is not None:
+         with contextlib.suppress(Exception):
+diff --git a/src/solace_security/phi_protection.py b/src/solace_security/phi_protection.py
+index 7e904f4..0b542c0 100644
+--- a/src/solace_security/phi_protection.py
++++ b/src/solace_security/phi_protection.py
+@@ -4,6 +4,10 @@ This module provides a structlog processor (PHISanitizer) that automatically
+ redacts emails, phone numbers, SSNs, and other PHI patterns from log output.
+ Injected into the structlog chain before the renderer in all service main.py
+ files. See also: user-service api.py _mask_email() for explicit masking.
++
++Patterns cannot recognise a name or what a patient wrote, so the processor also applies a policy
++per key (LogEventSanitizer, WS-09.13): free text, exception messages and quoted database values
++leave the line, codes and identifiers stay.
+ """
+ 
+ from __future__ import annotations
+@@ -11,9 +15,12 @@ import contextvars
+ import logging
+ import re
+ from abc import ABC, abstractmethod
+-from datetime import datetime, timezone
++from collections.abc import Callable, Mapping
++from datetime import date, datetime, time, timezone
++from decimal import Decimal
+ from enum import Enum
+ from typing import Any
++from uuid import UUID
+ from pydantic import BaseModel, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+@@ -727,7 +734,8 @@ class PHISanitizer:
+         """Sanitize dictionary values."""
+         result = {}
+         sensitive = {k.lower() for k in sensitive_keys} if sensitive_keys else set()
+-        for key, value in data.items():
++        for raw_key, value in data.items():
++            key = str(raw_key)
+             if isinstance(value, str):
+                 is_sensitive = key.lower() in sensitive or self._is_sensitive_key(key)
+                 if is_sensitive:
+@@ -772,21 +780,500 @@ class PHISanitizer:
+         return result
+ 
+     def _is_sensitive_key(self, key: str) -> bool:
+-        sensitive_patterns = [
+-            "ssn",
+-            "social",
+-            "phone",
+-            "email",
+-            "address",
+-            "dob",
+-            "birth",
+-            "medical",
+-            "health",
+-            "card",
+-            "account",
+-        ]
+-        key_lower = key.lower()
+-        return any(p in key_lower for p in sensitive_patterns)
++        return _is_sensitive_name(_key_tokens(key))
++
++
++# --- The policy for log events (WS-09.13: MVP-093, MVP-315, MVP-316) ---
++# Keys are compared as their words joined with "_", so "displayName" and "display-name" are
++# "display_name".
++SAFE_KEYS = frozenset({
++    "event", "level", "log_level", "timestamp", "logger", "logger_name", "service", "service_name",
++    "method", "route", "path", "status", "status_code", "request_id", "correlation_id", "turn_id",
++    "trace_id", "span_id", "duration_ms", "hint", "func_name", "lineno", "module", "event_type",
++    "template", "template_id", "topic", "group_id", "consumer_group", "pool_name", "environment",
++    "version", "reason_code", "error_type", "error_code", "violations", "missing", "fields", "checks",
++})  # fmt: skip
++ALWAYS_REDACT_KEYS = frozenset({
++    "display_name", "name", "full_name", "first_name", "last_name", "bio", "password", "token",
++    "access_token", "refresh_token", "authorization", "api_key", "secret",
++})  # fmt: skip
++FREE_TEXT_KEYS = frozenset({
++    "message", "msg", "content", "text", "body", "payload", "prompt", "response", "completion",
++    "transcript", "query", "notes", "summary", "reason", "description", "input", "output",
++    "user_message", "event_data", "raw", "data", "context", "history", "messages", "detail",
++    "details", "args", "kwargs", "trigger_indicators", "evidence", "risk_factors", "symptoms",
++    "diagnosis", "escalation_reason", "ctx", "loc", "errors",
++})  # fmt: skip
++ERROR_KEYS = frozenset({"error", "error_message", "err", "exc"})
++TRACEBACK_KEYS = frozenset(
++    {"exception", "exc_info", "stack", "stack_info", "stack_trace", "traceback"}
++)
++SENSITIVE_KEY_TOKENS = frozenset(
++    {"ssn", "social", "phone", "email", "address", "dob", "birth", "birthdate", "mrn"}
++)
++# Text of this many words or more under a key without a rule is prose.
++PROSE_MIN_WORDS = 4
++# A list or a mapping nested deeper than this is not rendered.
++MAX_DEPTH = 8
++
++# "clientSecret", "patient_name": the end of a key that names a person or a credential.
++_ALWAYS_REDACT_ENDINGS = (
++    *(f"_{key}" for key in sorted(ALWAYS_REDACT_KEYS - {"name", "token"})),
++    *("_auth_token", "_id_token", "patient_name", "clinician_name", "user_name", "contact_name"),
++)
++# Words that are often written together with others: "useremail", "homephone", "birthday".
++_SENSITIVE_WORD_PARTS = ("phone", "email", "address", "birth")
++_SENSITIVE_PHRASES = ("medical_record", "health_plan", "card_number", "account_number")
++# Free-text keys whose containers keep their structure: the reduced errors of the runtime, and
++# "detail", where every string below follows the free-text rule whatever its own key is.
++_ERROR_LIST_KEY = "errors"
++_DETAIL_KEY = "detail"
++_LOCATION_KEY = "loc"
++# The reason of these start-up events is a fixed text that names variables, never a value.
++_FIXED_REASON_EVENTS = frozenset({"event_plane_config_refused", "phi_codec_config_refused"})
++# One dict of pydantic's errors() has "type", "loc" and some of the others, which quote the input.
++_ERROR_DICT_KEYS = frozenset({"type", "loc"})
++_ERROR_DICT_TEXT = frozenset({"msg", "input", "ctx"})
++
++_REDACTED = "[REDACTED]"
++_MASKED_KEY = "[key]"
++_ERROR_TEXT_LIMIT = 300
++# Longer text is no code and no masked value, so it need not be searched for patterns.
++_SHORT_TEXT = 256
++_CODE_LIKE = re.compile(r"[a-z0-9_.:\-]{1,64}")
++_PATH_LIKE = re.compile(r"/[a-z0-9_.{}/\-]{0,63}")
++# An event name that may be shown when the event could not be sanitized: no run of digits.
++_PLAIN_EVENT = re.compile(r"(?!.*\d{4})[a-z][a-z0-9_.:\-]{0,63}")
++_PLAIN_KEY = re.compile(r"[A-Za-z_.\-]{1,64}|\[key\](?:#\d{1,6})?")
++# A key that can only be the name of a field, not an address or a number.
++_FIELD_KEY = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.\-]{0,63}|\[key\])(?:#\d{1,6})?")
++# The first line of a pydantic or FastAPI validation message.
++_VALIDATION_TITLE = r"(?<!\d)\d{1,6} validation errors?(?: for [^\s\\'\"]{1,200})?:?"
++# What this module and the runtime's redact_credentials write themselves. Exact, so that a
++# patient's own "[REDACTED ...]" is not kept.
++_PLACEHOLDER = re.compile(
++    rf"{_VALIDATION_TITLE}|\[REDACTED(?::[a-z_]{{1,64}}(?: (?:len|items)=\d{{1,12}})?)?\]"
++    r"|\[withheld: text quoting validation input\]|[A-Za-z_]\w{0,100}: \[REDACTED\]"
++)
++# From one of these on, a text quotes a stored row, a statement's arguments or validation input.
++_QUOTE_MARK_ESCAPED = r"(?:\\{0,16}['\"]|\\{1,16}u00(?:22|27))"
++_QUOTING_TEXT = re.compile(
++    rf"(?P<title>{_VALIDATION_TITLE})"
++    r"|DETAIL:|CONTEXT:|QUERY:|STATEMENT:|Failing row contains|Key (?=\([^)\n]{1,200}\)=\()"
++    r"|invalid input (?:syntax|value|for query argument)[^:\n]{0,100}:|out of range:|malformed \w{1,30} literal:"
++    r"|(?:Value error|Assertion failed),|\b[A-Za-z_]\w{0,80}(?:Error|Exception)\(|\bexception=\w{1,80}\("
++    rf"|{_QUOTE_MARK_ESCAPED}loc{_QUOTE_MARK_ESCAPED}\s{{0,4}}:"
++)
++_INPUT_VALUE = re.compile(r"input_value=.*?(?=, input_type=|\Z)", re.DOTALL)
++# A quotation mark. An apostrophe between two letters ("can't") is none.
++_ANY_QUOTE = re.compile(r"[\"'`\u00ab\u00bb\u2018-\u201f]")
++_QUOTATION = re.compile(
++    r"[\"`\u00ab\u00bb\u201a-\u201f]|['\u2018\u2019](?:(?<![^\W\d_].)|(?![^\W\d_]))"
++)
++# "+" and "%20" are the blanks of a URL. Chinese, Japanese, Thai, Lao, Burmese and Khmer write no
++# blanks between words, so each of their letters counts as one.
++_WORD_BREAK = re.compile(r"(?:\s|\+|%20)+")
++_UNSPACED_LETTER = re.compile(
++    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
++)
++
++_TRACEBACK_HEADER = re.compile(
++    r"(?:(?:Exception Group )?Traceback|Stack) \(most recent call last\):"
++)
++_TRACEBACK_IN_TEXT = re.compile(rf"{_TRACEBACK_HEADER.pattern}(?=\n|\Z)")
++_TRACEBACK_LINK = re.compile(
++    r"The above exception was the direct cause of the following exception:"
++    r"|During handling of the above exception, another exception occurred:"
++)
++# "  | " or "  + " before each line of an exception group, and the lines between its members.
++_GROUP_PREFIX = re.compile(r" {0,64}[|+] | {0,64}\|(?=\Z)")
++_GROUP_RULE = re.compile(r" {0,64}\+(?:-\+)?-{4,64}(?: (?:\d{1,6}|\.\.\.) -{4,64})?")
++# A SyntaxError adds a frame without a name; the line after it is the text that was parsed.
++# Jinja2 names the frames of a template "top-level template code" and "block 'name'".
++_FRAME = re.compile(
++    r"  File \"[^\"\n]{1,1024}\", line \d{1,9}(, in (?:\S{1,300}|top-level template code|block '\w{1,100}'))?"
++)
++_SOURCE = re.compile(r" {4}.*", re.DOTALL)
++_MARKER = re.compile(r" {4}[ ~^]*[~^][ ~^]*")
++_REPEATED = re.compile(r"  \[Previous line repeated \d{1,9} more times?\]")
++# A class defined in a function is "module.function.<locals>.Name".
++_EXCEPTION_LINE = re.compile(
++    r"((?:(?:[A-Za-z_]\w{0,100}|<locals>|<lambda>)\.){0,20}[A-Za-z_]\w{0,100})(?::(.*))?", re.DOTALL
++)
++_EXCEPTION_NAME = re.compile(r".*(?:Error|Exception|Exit|Interrupt|Iteration|Warning|Group)", re.DOTALL)
++
++_LIST_BREAK = re.compile(r"[\s,;]+")
++_CAMEL_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
++_NOT_WORD = re.compile(r"[^a-z0-9]+")
++
++
++def _key_tokens(key: str) -> list[str]:
++    """The words of a key in lower case: "clientEmail" and "client-email" are client, email."""
++    return [t for t in _NOT_WORD.split(_CAMEL_BREAK.sub("_", key).lower()) if t]
++
++
++def _is_sensitive_name(tokens: list[str]) -> bool:
++    """Whether a key names contact data: by whole words, their plurals, or words run together."""
++    for token in tokens:
++        word = token.rstrip("0123456789")
++        if word in SENSITIVE_KEY_TOKENS or word.removesuffix("s") in SENSITIVE_KEY_TOKENS:
++            return True
++        if word.startswith(_SENSITIVE_WORD_PARTS) or word.endswith(_SENSITIVE_WORD_PARTS):
++            return True
++    name = "_".join(("", *tokens, ""))
++    return any(f"_{phrase}_" in name for phrase in _SENSITIVE_PHRASES)
++
++
++def _cut_quoting_text(text: str) -> str:
++    """``text`` up to the point where it starts to quote a row, an argument or an input."""
++    match = _QUOTING_TEXT.search(text)
++    if match is None:
++        return text
++    if match["title"]:
++        return text[: match.end()]
++    return f"{text[: match.end()].rstrip()} {_REDACTED}"
++
++
++def _redact_quoted(text: str) -> str:
++    """Everything from the first to the last quotation mark, as one ``[REDACTED]``.
++
++    Postgres writes a value between quotes without escaping the quotes inside it, so pairing them
++    would show parts of the value. A quotation that does not end reaches to the end of the text.
++    """
++    marks = list(_QUOTATION.finditer(text))
++    if not marks:
++        return text
++    first, last = _ANY_QUOTE.search(text), marks[-1]
++    start = min(first.start(), marks[0].start()) if first else marks[0].start()
++    opens = text[last.end() : last.end() + 1].isalnum() and not text[: last.start()][-1:].isalnum()
++    end = len(text) if opens or len(marks) % 2 else last.end()
++    return text[:start] + _REDACTED + text[end:]
++
++
++def _error_text(text: str) -> str:
++    return _redact_quoted(_INPUT_VALUE.sub(f"input_value={_REDACTED}", _cut_quoting_text(text)))
++
++
++def _word_count(text: str) -> int:
++    words = sum(1 for word in _WORD_BREAK.split(text) if word)
++    return words + len(_UNSPACED_LETTER.findall(text))
++
++
++def _redacted_text(text: str) -> str:
++    return f"[REDACTED:free_text len={len(text)}]"
++
++
++def _redact_traceback(text: str, message: Callable[[str], str] | None = None) -> str:
++    """Traceback text without its messages: headers, frames, source lines and class names stay.
++
++    An exception's message can have any number of lines, so after the line with the class name
++    everything is redacted until the next header, link sentence or group rule. ``message`` says
++    what the first line of a message becomes (default: ``[REDACTED]``).
++    """
++    lines: list[str] = []
++    # "start": no header or rule seen yet, or text that a SyntaxError quotes; "frames": a frame or
++    # the exception follows; "source": the line after a frame; "message": inside a message.
++    state, prefix = "start", ""
++    # format_stack() text has no header, so its first line may be a frame.
++    first = True
++    for raw in text.split("\n"):
++        if state != "source" or not raw.startswith(prefix):
++            match = _GROUP_PREFIX.match(raw)
++            prefix = match.group() if match else ""
++        line = raw[len(prefix) :]
++        if _GROUP_RULE.fullmatch(raw):
++            state, prefix, line = "frames", "", raw
++        elif _TRACEBACK_HEADER.fullmatch(line):
++            state = "frames"
++        elif _TRACEBACK_LINK.fullmatch(line):
++            state = "message"
++        elif not line.strip():
++            pass
++        elif (first or state in ("frames", "source")) and (frame := _FRAME.fullmatch(line)):
++            state = "source" if frame[1] else "start"
++        elif state == "source" and _SOURCE.fullmatch(line):
++            state = "frames"
++        elif state == "frames" and _MARKER.fullmatch(line):
++            pass
++        elif state in ("frames", "source") and _REPEATED.fullmatch(line):
++            pass
++        else:
++            named = _EXCEPTION_LINE.fullmatch(line) if state != "message" else None
++            if named and (state != "start" or _EXCEPTION_NAME.fullmatch(named[1])):
++                state = "message"
++                if named[2] is not None:
++                    shown = message(named[2].strip()) if message else _REDACTED
++                    line = f"{named[1]}: {shown}"
++            else:
++                if state != "start" and not line.startswith(" ") and line != _REDACTED:
++                    # A class name that is not known as one: the lines after it are its message.
++                    # What an earlier pass left in place of a line says nothing about the next one.
++                    state = "message"
++                elif state == "source":
++                    state = "frames"
++                line = _REDACTED
++        first = first and not line.strip()
++        line = prefix + line
++        # A long message is one line, not thousands.
++        repeats = bool(lines) and lines[-1] == line
++        if not (repeats and (line.endswith(_REDACTED) or not line.strip(" |"))):
++            lines.append(line)
++    return "\n".join(lines)
++
++
++def _free_name(name: str, taken: Mapping[str, Any], next_suffix: dict[str, int]) -> str:
++    """``name``, or ``name#2``, ``name#3``... if it is taken. The count goes on from the last one:
++    starting again for every masked key of a large mapping takes seconds."""
++    if name not in taken:
++        return name
++    suffix = next_suffix.get(name, 2)
++    while f"{name}#{suffix}" in taken:
++        suffix += 1
++    next_suffix[name] = suffix + 1
++    return f"{name}#{suffix}"
++
++
++class _UnrenderableError(Exception):
++    """A value whose own code failed while it was read."""
++
++
++def _read(render: Callable[[], Any]) -> Any:
++    """What ``render`` returns. Its exception can quote the value, so it is not passed on."""
++    try:
++        return render()
++    except Exception:
++        raise _UnrenderableError from None
++
++
++class _Rule(Enum):
++    """What happens to a string, by the key that holds it."""
++
++    REDACT = "redact"  # never shown
++    SENSITIVE = "sensitive"  # contact data: masked
++    SENSITIVE_PART = "sensitive_part"  # inside a container of contact data: short numbers too
++    TRACEBACK = "traceback"
++    FREE_TEXT = "free_text"  # codes only; a container is replaced
++    LOCATION = "location"  # as FREE_TEXT, and a path stays
++    TEXT = "text"  # codes only; a container keeps its structure
++    ERROR = "error"
++    SAFE = "safe"
++    OTHER = "other"
++
++
++_CONTACT_RULES = (_Rule.SENSITIVE, _Rule.SENSITIVE_PART)
++
++
++def _key_rule(key: str) -> _Rule:
++    tokens = _key_tokens(key)
++    name = "_".join(tokens)
++    if name in SAFE_KEYS:
++        return _Rule.SAFE
++    if name in ALWAYS_REDACT_KEYS or name.endswith(_ALWAYS_REDACT_ENDINGS):
++        return _Rule.REDACT
++    if name in TRACEBACK_KEYS:
++        return _Rule.TRACEBACK
++    if name in (_ERROR_LIST_KEY, _DETAIL_KEY):
++        return _Rule.TEXT
++    if name == _LOCATION_KEY:
++        return _Rule.LOCATION
++    if name in FREE_TEXT_KEYS:
++        return _Rule.FREE_TEXT
++    if name in ERROR_KEYS:
++        return _Rule.ERROR
++    return _Rule.SENSITIVE if _is_sensitive_name(tokens) else _Rule.OTHER
++
++
++class LogEventSanitizer:
++    """Apply the log policy to one event: a rule per key, then the PHI patterns.
++
++    It returns a new dict that holds JSON-friendly data and is safe to sanitize again: a second
++    pass changes nothing. ``sanitizer`` brings the patterns and the masking settings.
++    """
++
++    def __init__(self, sanitizer: PHISanitizer) -> None:
++        self.source = sanitizer
++        # One class, never alternatives that can match the same text: that would be exponential.
++        run = rf"[*{re.escape(sanitizer._detector._settings.mask_character)}]+"
++        # What the masking of this module leaves behind, e.g. "******5309" or "j***@example.com".
++        self._masked = re.compile(
++            rf"{run}\d{{0,4}}|(?:{run}-){{2}}\d{{4}}|\S{run}(?:\S|(?:@|%40)[A-Za-z0-9.\-]{{1,253}})"
++        )
++
++    def sanitize_event(self, event_dict: Mapping[Any, Any]) -> dict[str, Any]:
++        """The event with every value reduced to what its key allows."""
++        event = event_dict.get("event")
++        fixed_reason = isinstance(event, str) and event in _FIXED_REASON_EVENTS
++        return self._mapping(event_dict, 0, strict=False, fixed_reason=fixed_reason)
++
++    def _mapping(
++        self,
++        mapping: Mapping[Any, Any],
++        depth: int,
++        *,
++        strict: bool,
++        contact: bool = False,
++        fixed_reason: bool = False,
++    ) -> dict[str, Any]:
++        items = _read(lambda: list(mapping.items()))
++        names = {key for key, _ in items if isinstance(key, str)}
++        # An errors() dict, logged as it is or spread into the event: "loc" can be a sender's key.
++        error_dict = names >= _ERROR_DICT_KEYS and not names.isdisjoint(_ERROR_DICT_TEXT)
++        result: dict[str, Any] = {}
++        next_suffix: dict[str, int] = {}
++        for raw_key, value in items:
++            key = self._key(raw_key)
++            if contact and not _FIELD_KEY.fullmatch(key):
++                key = _MASKED_KEY
++            rule = _key_rule(key)
++            if error_dict and (key == "loc" or key in _ERROR_DICT_TEXT):
++                rule = _Rule.REDACT
++            elif contact:
++                # "line1" or "home" says nothing by itself: what holds it is contact data.
++                rule = rule if rule is _Rule.REDACT else _Rule.SENSITIVE_PART
++            elif key == "reason" and fixed_reason:
++                rule = _Rule.SAFE
++            elif strict and rule in (_Rule.SAFE, _Rule.ERROR, _Rule.OTHER):
++                rule = _Rule.TEXT
++            elif depth and rule is _Rule.SAFE:
++                # Only the event's own fields are known to be written by code.
++                rule = _Rule.OTHER
++            name = _free_name(key, result, next_suffix)
++            below = strict or key == _DETAIL_KEY
++            try:
++                result[name] = self._value(value, rule, depth + 1, strict=below)
++            except _UnrenderableError:
++                result[name] = "[REDACTED:unrenderable]"
++        return result
++
++    def _key(self, key: Any) -> str:
++        """A key as text; text that is no identifier becomes ``[key]``."""
++        try:
++            text = _read(lambda: str(key))
++        except _UnrenderableError:
++            return _MASKED_KEY
++        if _PLAIN_KEY.fullmatch(text):
++            return text
++        if _word_count(text) >= PROSE_MIN_WORDS or _QUOTATION.search(text):
++            return _MASKED_KEY
++        return text if self.source.sanitize_string(text) == text else _MASKED_KEY
++
++    def _value(self, value: Any, rule: _Rule, depth: int, *, strict: bool) -> Any:
++        if value is None or isinstance(value, bool):
++            return value
++        if rule is _Rule.REDACT:
++            return _REDACTED
++        if isinstance(value, Enum):
++            if rule not in _CONTACT_RULES:
++                return value
++            value = value.value
++        if isinstance(value, str):
++            return self._string(value, rule)
++        if isinstance(value, int | float | Decimal | datetime | date | time | UUID):
++            return self._scalar(value, rule)
++        if isinstance(value, BaseException):
++            return f"{type(value).__name__}: {_REDACTED}"
++        if isinstance(value, bytes | bytearray | memoryview):
++            return f"[REDACTED:bytes len={len(value)}]"
++        if isinstance(value, BaseModel):
++            hidden = {n for n, field in type(value).model_fields.items() if not field.repr}
++            model = value
++            value = _read(lambda: model.model_dump(mode="json", exclude=hidden, warnings=False))
++        if isinstance(value, Mapping | list | tuple | set | frozenset):
++            is_mapping = isinstance(value, Mapping)
++            replaced = rule in (_Rule.FREE_TEXT, _Rule.LOCATION)
++            # A mapping is no traceback, and its own keys do not say that it quotes a message.
++            if replaced or (is_mapping and rule is _Rule.TRACEBACK):
++                kind = "dict" if is_mapping else type(value).__name__.lower()
++                return f"[REDACTED:{kind[:64]} items={len(value)}]"
++            if depth > MAX_DEPTH:
++                return "[REDACTED:depth]"
++            contact = rule in _CONTACT_RULES
++            if is_mapping:
++                return self._mapping(value, depth, strict=strict, contact=contact)
++            if contact:
++                rule = _Rule.SENSITIVE_PART
++            return [self._value(item, rule, depth + 1, strict=strict) for item in value]
++        return self._string(_read(lambda: str(value)), rule)
++
++    def _scalar(self, value: Any, rule: _Rule) -> Any:
++        """Numbers, dates and ids stay, unless the key says that they are a phone or a birthday."""
++        if rule in _CONTACT_RULES and not isinstance(value, UUID):
++            text = str(value)
++            # A single short number can be a count ("email_count"); a part of a whole is not.
++            part = rule is _Rule.SENSITIVE_PART
++            if part or isinstance(value, date) or sum(map(str.isdigit, text)) >= 7:
++                return self._string(text, rule)
++        return value
++
++    def _string(self, text: str, rule: _Rule) -> str:
++        if rule is _Rule.TRACEBACK:
++            if text.startswith("[REDACTED") and _PLACEHOLDER.fullmatch(text):
++                return text
++            return self._mask(_redact_traceback(text))
++        if rule in _CONTACT_RULES:
++            return self._sensitive(text)
++        if rule is _Rule.SAFE:
++            return self._mask(self._safe(text))
++        if _PLACEHOLDER.fullmatch(text):
++            return text
++        if rule is _Rule.ERROR:
++            masked = self._mask(_error_text(text))
++            if len(masked) > _ERROR_TEXT_LIMIT:
++                # Masked again: the cut can leave a number that reads like another pattern.
++                masked = self._mask(masked[:_ERROR_TEXT_LIMIT])[:_ERROR_TEXT_LIMIT]
++            return masked
++        if rule is _Rule.OTHER:
++            masked = self._mask(_redact_quoted(_cut_quoting_text(text)))
++            is_prose = _word_count(masked) >= PROSE_MIN_WORDS and not _PLACEHOLDER.fullmatch(masked)
++            return _redacted_text(text) if is_prose else masked
++        return self._free_text(text, path=rule is _Rule.LOCATION)
++
++    def _free_text(self, text: str, *, path: bool) -> str:
++        """A code, a masked value or a validation error's title; anything else only as its length."""
++        title = _cut_quoting_text(text)
++        if _PLACEHOLDER.fullmatch(title):
++            return title
++        if len(text) <= _SHORT_TEXT:
++            masked = self._mask(text)
++            if not masked or _CODE_LIKE.fullmatch(masked) or self._masked.fullmatch(masked):
++                return masked
++            if path and _PATH_LIKE.fullmatch(masked):
++                return masked
++        return _redacted_text(text)
++
++    def _safe(self, text: str) -> str:
++        """Text written by code: only a quoted row, an input or an exception's message leaves it."""
++        header = _TRACEBACK_IN_TEXT.search(text)
++        if header is None:
++            return _cut_quoting_text(text)
++        start = text.rfind("\n", 0, header.start()) + 1
++        if text[start : header.start()].strip(" +|"):
++            start = header.start()
++        before = _cut_quoting_text(text[:start])
++        if before != text[:start]:
++            before += "\n"  # the cut took the line break with it
++        # An event can be a whole traceback (Starlette's lifespan failure).
++        return before + _redact_traceback(text[start:], _error_text)
++
++    def _sensitive(self, text: str) -> str:
++        """Contact data: the pattern's mask if a pattern covers all of it, else first and last."""
++        parts = [part for part in _LIST_BREAK.split(text) if re.search(r"\w|\*", part)]
++        if _PLACEHOLDER.fullmatch(text) or all(map(self._masked.fullmatch, parts)):
++            return text
++        found = self.source._detector.detect(text)
++        if found.contains_phi:
++            rest, end = [], 0
++            for match in found.matches:
++                rest.append(text[end : match.start_pos])
++                end = match.end_pos
++            covered = not re.search(r"\w", "".join((*rest, text[end:])))
++            # A one-letter address ("x@example.com") has nothing that the pattern's mask hides.
++            if covered and found.masked_text != text:
++                return found.masked_text
++        return self.source._mask_sensitive_value(text)
++
++    def _mask(self, text: str) -> str:
++        return self.source.sanitize_string(text)
+ 
+ 
+ def create_phi_detector(settings: PHISettings | None = None) -> PHIDetector:
+@@ -810,11 +1297,11 @@ def mask_phi(text: str) -> str:
+ 
+ 
+ _structlog_sanitizer: PHISanitizer | None = None
++# The policy for log events, built from _structlog_sanitizer (tests replace that object).
++_event_sanitizer: LogEventSanitizer | None = None
+ # Masks events logged while another event is being sanitized. Its detector never logs, so it
+ # cannot start another round of the chain (MVP-180).
+-_nested_sanitizer: PHISanitizer | None = None
+-# The _structlog_sanitizer that _nested_sanitizer was copied from.
+-_nested_source: PHISanitizer | None = None
++_nested_sanitizer: LogEventSanitizer | None = None
+ 
+ 
+ def _quiet_copy(sanitizer: PHISanitizer) -> PHISanitizer:
+@@ -824,18 +1311,32 @@ def _quiet_copy(sanitizer: PHISanitizer) -> PHISanitizer:
+     return PHISanitizer(PHIDetector(settings, detector._patterns))
+ 
+ 
++def _sanitize_or_drop(sanitizer: LogEventSanitizer, event_dict: Mapping[Any, Any]) -> dict[str, Any]:
++    """The sanitized event, or a fixed line when that fails: never an exception, never raw text."""
++    try:
++        return sanitizer.sanitize_event(event_dict)
++    except Exception as exc:
++        event = event_dict.get("event")
++        shown = isinstance(event, str) and _PLAIN_EVENT.fullmatch(event) is not None
++        return {"event": event if shown else "log_event", "sanitizer_error": type(exc).__name__}
++
++
+ def phi_sanitizer_processor(
+     logger_: Any, method_name: str, event_dict: dict[str, Any]
+ ) -> dict[str, Any]:
+-    """Structlog processor that sanitizes PHI from log event dicts.
++    """Structlog processor that applies the log policy (``LogEventSanitizer``) to an event.
+ 
+-    Add to the structlog processor chain before the renderer:
++    Add to the structlog processor chain after ``format_exc_info`` and before the renderer:
+         processors=[
+             ...,
+             phi_sanitizer_processor,
+             structlog.processors.JSONRenderer(),
+         ]
+ 
++    Sanitizing an event never raises (MVP-315): an internal error gives the event's name, if it
++    reads like one, and the error's type. Building the sanitizer does raise on invalid ``PHI_*``
++    settings, so that a service does not start with them.
++
+     Re-entry guard (MVP-180). Lines can be logged while an event is being sanitized: the
+     stdlib DEBUG ``phi_detected`` counter, but also GC finalizers, ``__del__`` methods,
+     asyncio's exception handler, signal handlers, and callbacks scheduled from there (they
+@@ -843,22 +1344,23 @@ def phi_sanitizer_processor(
+     That sanitizer's detector never logs, so the chain never recurses and nothing is emitted
+     unmasked.
+     """
+-    global _structlog_sanitizer, _nested_sanitizer, _nested_source
++    global _structlog_sanitizer, _event_sanitizer, _nested_sanitizer
+     if _phi_sanitizing.get():
+         nested = _nested_sanitizer
+         if nested is None:
+-            nested = _nested_sanitizer = PHISanitizer(
+-                PHIDetector(PHISettings(log_detections=False))
++            nested = _nested_sanitizer = LogEventSanitizer(
++                PHISanitizer(PHIDetector(PHISettings(log_detections=False)))
+             )
+-        return nested.sanitize_dict(event_dict)
++        return _sanitize_or_drop(nested, event_dict)
+     if _structlog_sanitizer is None:
+         _structlog_sanitizer = PHISanitizer()
+-    sanitizer = _structlog_sanitizer
+-    if _nested_source is not sanitizer:
++    source, sanitizer = _structlog_sanitizer, _event_sanitizer
++    if sanitizer is None or sanitizer.source is not source:
+         # Built here, outside the guard, so a nested call (a finalizer, say) never has to.
+-        _nested_sanitizer, _nested_source = _quiet_copy(sanitizer), sanitizer
++        _nested_sanitizer = LogEventSanitizer(_quiet_copy(source))
++        sanitizer = _event_sanitizer = LogEventSanitizer(source)
+     token = _phi_sanitizing.set(True)
+     try:
+-        return sanitizer.sanitize_dict(event_dict)
++        return _sanitize_or_drop(sanitizer, event_dict)
+     finally:
+         _phi_sanitizing.reset(token)
+diff --git a/tests/bootstrap/test_mvp_180_logging.py b/tests/bootstrap/test_mvp_180_logging.py
+index 02b9450..2b2f670 100644
+--- a/tests/bootstrap/test_mvp_180_logging.py
++++ b/tests/bootstrap/test_mvp_180_logging.py
+@@ -110,7 +110,11 @@ def test_dsn_password_is_redacted_from_exception_text(capsys):
+         structlog.get_logger("t").exception("pool_failed")
+     out = capsys.readouterr().out
+     assert "S3cretPw9" not in out
+-    assert "postgresql://[REDACTED]@db" in _last_json(out)["exception"]
++    # WS-09.13: no exception message is logged; the frames and the class name stay.
++    exception = _last_json(out)["exception"]
++    assert "postgresql://[REDACTED]@db" in exception  # the source line of the raise site
++    assert "Traceback (most recent call last)" in exception and ", in test_dsn_password_is" in exception
++    assert "ConnectionError: [REDACTED]" in exception and "@db" not in exception.splitlines()[-1]
+ 
+ def test_bearer_token_in_a_stdlib_argument_is_redacted(capsys):
+     configure_service_logging(_spec())
+@@ -254,7 +258,9 @@ def test_uvicorn_lifespan_other_error_keeps_its_traceback(capsys):
+     line = _last_json(capsys.readouterr().out)
+     assert line["event"].startswith("Exception in 'lifespan' protocol")
+     assert "Traceback (most recent call last)" in line["exception"]
+-    assert "RuntimeError: startup step failed" in line["exception"]
++    # WS-09.13: the message of an exception leaves the log; the raise site stays.
++    assert ", in test_uvicorn_lifespan_other_error_keeps_its_traceback" in line["exception"]
++    assert "RuntimeError: [REDACTED]" in line["exception"]
+ 
+ def _key_settings_class(monkeypatch):
+     from typing import Annotated
+diff --git a/tests/solace_security/test_mvp_093_log_sanitizer.py b/tests/solace_security/test_mvp_093_log_sanitizer.py
+new file mode 100644
+index 0000000..9b557f3
+--- /dev/null
++++ b/tests/solace_security/test_mvp_093_log_sanitizer.py
+@@ -0,0 +1,897 @@
++"""MVP-093 / MVP-315 / MVP-316: the structlog PHI processor redacts free text, handles any value and never raises."""
++from __future__ import annotations
++
++import ast
++import datetime as dt
++import enum
++import gc
++import itertools
++import json
++import logging
++import time
++import traceback
++import uuid
++from collections.abc import Iterator
++from dataclasses import dataclass
++from decimal import Decimal
++from typing import Any
++
++import asyncpg
++import jinja2
++import pytest
++import structlog
++from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
++
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime.logging import configure_service_logging, redact_credentials
++from solace_security import phi_protection
++from solace_security.phi_protection import (
++    PHIDetector,
++    PHISanitizer,
++    PHISettings,
++    phi_sanitizer_processor,
++)
++
++
++def _p(**event):
++    return phi_sanitizer_processor(None, "info", {"event": "evt", **event})
++
++
++def test_mvp_093_free_text_values_are_redacted():
++    out = _p(message="I'm going to take all my pills tonight", content="I want to end it all")
++    assert "pills" not in str(out) and "end it all" not in str(out)
++    assert out["message"].startswith("[REDACTED")
++
++
++def test_mvp_093_nested_event_payload_is_redacted():
++    out = _p(event_data={"trigger_indicators": ["I'm going to take all my pills tonight"],
++                         "metadata": {"source_service": "diagnosis-service"}})
++    assert "pills" not in str(out)
++
++
++def test_mvp_093_prose_under_an_unknown_key_is_redacted():
++    out = _p(note_for_dev="the patient said she wants to die soon")
++    assert "wants to die" not in str(out)
++
++
++def test_mvp_093_db_error_detail_redacted_but_class_kept():
++    error = ('duplicate key value violates unique constraint "users_email_key" '
++             "DETAIL: Key (display_name)=(Jane Roe) already exists.")
++    out = _p(error=error)
++    assert "Jane Roe" not in out["error"]
++    assert "duplicate key value violates unique constraint" in out["error"]
++
++
++def test_mvp_093_exception_objects_reduced_to_type():
++    assert _p(exc_obj=ValueError("I want to die"))["exc_obj"] == "ValueError: [REDACTED]"
++
++
++def test_mvp_093_traceback_messages_redacted_frames_kept():
++    traceback = ('Traceback (most recent call last):\n  File "/app/src/x.py", line 10, in handler\n'
++                 "    raise ValueError(msg)\nValueError: I want to die tonight")
++    out = _p(exception=traceback)["exception"]
++    assert 'File "/app/src/x.py", line 10, in handler' in out
++    assert "die tonight" not in out and "ValueError: [REDACTED]" in out
++
++
++def test_mvp_093_tuple_values_are_sanitized():
++    assert "life" not in str(_p(items=("I want to end my life now",))["items"])
++
++
++def test_mvp_093_identifiers_and_codes_untouched():
++    out = _p(user_id="u-123", status_code=403, route="/api/v1/users/{user_id}", reason="rehydrate_failed",
++             hint="Install portkey-ai: pip install portkey-ai")
++    assert out == {"event": "evt", "user_id": "u-123", "status_code": 403, "route": "/api/v1/users/{user_id}",
++                   "reason": "rehydrate_failed", "hint": "Install portkey-ai: pip install portkey-ai"}
++
++
++def test_mvp_315_non_string_keys_do_not_raise_and_render():
++    out = _p(by_level={1: "a"}, keyed={uuid.UUID(int=7): "s"}, rows=[{2: "z"}])
++    assert out["by_level"] == {"1": "a"}
++    assert out["rows"] == [{"2": "z"}]
++    structlog.processors.JSONRenderer()(None, "info", out)
++
++
++def test_mvp_315_processor_never_raises():
++    class Boom:
++        def __str__(self):
++            raise RuntimeError("cannot render")
++
++    assert _p(weird=Boom())["weird"] == "[REDACTED:unrenderable]"
++
++
++def test_mvp_316_substring_keys_are_not_masked():
++    out = _p(health_status="unhealthy", account_id="acc-9f", card_layout="grid")
++    assert out == {"event": "evt", "health_status": "unhealthy", "account_id": "acc-9f", "card_layout": "grid"}
++    assert PHISanitizer().sanitize_dict({"health_status": "unhealthy"}) == {"health_status": "unhealthy"}
++
++
++def test_mvp_316_contact_keys_are_still_masked():
++    out = _p(clinician_email="dr.smith@clinic.org", ip_address="10.1.2.3", fallback_email="x@y.org")
++    assert "dr.smith" not in out["clinician_email"]
++    assert "10.1.2.3" not in out["ip_address"]
++    assert "x@y.org" not in out["fallback_email"]
++
++
++# =========================================================================== the policy, in detail
++# The controller's readiness section for WS-09.13 and the W0 bug round (A-1, A-2). All text below is
++# synthetic.
++
++PATIENT_TEXT = "Margaret can't stop crying"
++PATIENT_WORDS = ("Margaret", "crying")
++NAME = "Jane Roe"
++
++
++def _assert_absent(text: str, *words: str) -> None:
++    for word in words:
++        assert word not in text, f"{word!r} reached the log output"
++
++
++# --- keys ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("key", ["name", "display_name", "displayName", "api_key", "apiKey", "client_secret",
++                                 "patient_name", "clinician_name", "emergency_contact_name"])
++def test_identity_and_credential_keys_are_always_redacted(key):
++    assert _p(**{key: "Jane"})[key] == "[REDACTED]"
++    assert _p(**{key: 12345678})[key] == "[REDACTED]"
++    assert _p(**{key: ["Jane", {"x": "Jane"}]})[key] == "[REDACTED]"
++    assert _p(**{key: None})[key] is None
++
++
++@pytest.mark.parametrize("key", ["pool_name", "service_name", "template_name", "total_tokens", "token_type",
++                                 "access_token_minutes"])
++def test_operational_names_and_token_counts_stay(key):
++    assert _p(**{key: "alpha"})[key] == "alpha"
++
++
++@pytest.mark.parametrize("key", ["emails", "phones", "clientEmail", "homePhone", "emailAddress", "phone2",
++                                 "useremail", "ssn_last4", "MRN", "date-of-birth", "medical_record_number"])
++def test_contact_keys_match_plurals_camel_case_and_joined_words(key):
++    out = _p(**{key: "Zebediah"})[key]
++    assert "ebedia" not in out
++    assert "ebedia" not in PHISanitizer().sanitize_dict({key: "Zebediah"})[key]
++
++
++@pytest.mark.parametrize("key", ["health_status", "account_id", "card_layout", "discard", "scoreboard",
++                                 "unhealthy", "dobby", "sociable", "discard_number"])
++def test_operational_keys_are_not_contact_keys(key):
++    assert _p(**{key: "alpha"})[key] == "alpha"
++    assert PHISanitizer().sanitize_dict({key: "alpha"}) == {key: "alpha"}
++
++
++def test_a_contact_value_that_is_only_partly_a_pattern_is_masked_whole():
++    out = _p(address="12 Oak Street, call 555-867-5309")["address"]
++    _assert_absent(out, "Oak", "Street", "5309")
++
++
++def test_contact_values_that_are_not_text_are_masked():
++    out = _p(phone=5558675309, dob=dt.date(1990, 4, 17), email_count=3, email_enabled=True, phones=["Jane"])
++    _assert_absent(str(out), "555867", "1990", "Jane")
++    assert (out["email_count"], out["email_enabled"]) == (3, True)
++
++
++class _State(enum.Enum):
++    MA = "Boston"
++
++
++_CONTACT_CONTAINERS = {
++    "address": {"line1": "12 Main St", "city": "Boston", "zip": 2101, "verified": True},
++    "home_address": [{"line1": "12 Main St", "geo": {"parts": [{"city": "Boston"}]}}],
++    "patient_phone": {"home": 5558675309, "area": 555, "text": "boston", "extra": ("Boston", 555)},
++    "email": {"user": "margaret", "error": "Boston", "exception": "BostonError", "status": "Boston"},
++    "emails": ({"user": "margaret"}, ["margaret"]),
++    "dob": [1985, 3, 14],
++    "birth": {"year": 1985, "month": "March", "day": 14, "ratio": 19.85, "cost": Decimal("1985")},
++    "contact_phone": {"state": _State.MA, "12 Main St": 1, "at": dt.time(19, 85 - 60)},
++}
++_CONTACT_WORDS = ("Main", "Boston", "boston", "2101", "555", "margaret", "1985", "March", "14", "19.85", "19:25")
++
++
++@pytest.mark.parametrize("key", list(_CONTACT_CONTAINERS))
++def test_everything_in_a_container_under_a_contact_key_is_masked(key):
++    out = _p(**{key: _CONTACT_CONTAINERS[key]})
++    _assert_absent(str(out), *_CONTACT_WORDS)
++    assert phi_sanitizer_processor(None, "info", dict(out)) == out
++
++
++def test_a_container_under_a_contact_key_keeps_its_shape():
++    out = _p(address={"line1": "12 Main St", "verified": True, "unit": None, "name": "Jane", "more": [{"zip": 2101}]})
++    assert out["address"] == {
++        "line1": "1********t", "verified": True, "unit": None, "name": "[REDACTED]", "more": [{"zip": "2**1"}]}
++
++
++@pytest.mark.parametrize("key", ["exception", "stack", "exc_info", "stack_info", "stack_trace", "traceback"])
++def test_a_mapping_under_a_traceback_key_is_replaced(key):
++    assert _p(**{key: {"exc_value": NAME, "line": 3}})[key] == "[REDACTED:dict items=2]"
++    assert _p(**{key: [{"exc_value": NAME}, NAME]})[key] == ["[REDACTED:dict items=1]", "[REDACTED]"]
++
++
++def test_sanitize_dict_coerces_its_keys():
++    assert PHISanitizer().sanitize_dict({1: "a", None: {2: "b"}}) == {"1": "a", "None": {"2": "b"}}
++
++
++def test_text_used_as_a_nested_key_is_masked():
++    out = _p(scores={"I want to die": 1, "jane.doe@example.com": 2, ("Jane Roe",): 3, "low": 4})["scores"]
++    _assert_absent(str(out), "want", "jane.doe", "Jane")
++    assert sorted(out.values()) == [1, 2, 3, 4] and out["low"] == 4
++
++
++# --- values --------------------------------------------------------------------------------------
++
++
++class _Mood(enum.Enum):
++    LOW = "low"
++
++
++def test_plain_scalars_are_unchanged():
++    values = {"count": 3, "ratio": 0.5, "ok": True, "nothing": None, "cost": Decimal("1.5"),
++              "at": dt.datetime(2026, 12, 23, 10, 15), "ref": uuid.UUID(int=7), "mood": _Mood.LOW}
++    assert _p(**values) == {"event": "evt", **values}
++
++
++def test_bytes_sets_models_and_deep_structures():
++    class Row(BaseModel):
++        name: str
++        step: str
++
++    deep: Any = "Jane"
++    for _ in range(phi_protection.MAX_DEPTH + 3):
++        deep = {"a": deep}
++    out = _p(blob=b"Jane", view=bytearray(b"Jane"), group=frozenset({"alpha"}), row=Row(name="Jane", step="one"), deep=deep)
++    _assert_absent(str(out), "Jane")
++    assert out["blob"] == out["view"] == "[REDACTED:bytes len=4]"
++    assert out["group"] == ["alpha"] and out["row"] == {"name": "[REDACTED]", "step": "one"}
++    assert "[REDACTED:depth]" in str(out["deep"])
++
++
++def test_a_self_referencing_value_ends():
++    loop: dict[str, Any] = {}
++    loop["me"] = loop
++    assert "[REDACTED:depth]" in str(_p(loop=loop)["loop"])
++
++
++@pytest.mark.parametrize("value", [KeyError(NAME), ValueError(NAME), ExceptionGroup(NAME, [ValueError(NAME)])])
++@pytest.mark.parametrize("key", ["problem", "error", "message", "hint", "event"])
++def test_a_short_name_in_an_exception_never_shows(key, value):
++    assert phi_sanitizer_processor(None, "info", {"event": "evt", key: value})[key] == f"{type(value).__name__}: [REDACTED]"
++
++
++@pytest.mark.parametrize("key", ["problem", "error", "event"])
++def test_a_short_name_in_the_repr_of_an_exception_never_shows(key):
++    _assert_absent(str(phi_sanitizer_processor(None, "info", {"event": "evt", key: repr(KeyError(NAME))})), "Jane")
++
++
++@pytest.mark.parametrize("text", ["{'n':'Jane'}", '{"n":"Jane"}', "Patient(n='Jane')", "b'Jane'", "<Record n='Jane'>",
++                                  "said 'Jane", "\"Jane said \"hi\" x\""])
++def test_quoted_parts_under_error_and_unknown_keys_are_redacted(text):
++    out = _p(error=text, holder=text)
++    _assert_absent(str(out), "Jane")
++
++
++def test_error_text_is_cut_to_300_characters():
++    assert _p(error="refused " * 100)["error"] == ("refused " * 100)[:300]
++
++
++def test_an_apostrophe_is_not_a_quote():
++    assert _p(error="can't connect to db")["error"] == "can't connect to db"
++
++
++def test_prose_is_recognised_without_spaces():
++    out = _p(url="/find?q=I+want+to+die", link="/find?q=I%20want%20to%20die", said="\u6211\u60f3\u7ed3\u675f\u751f\u547d")
++    assert all(out[key].startswith("[REDACTED:free_text") for key in ("url", "link", "said"))
++
++
++def test_nested_safe_keys_do_not_open_a_way_for_prose():
++    _assert_absent(str(_p(record={"event": "she wants to die soon", "version": 3})), "die")
++
++
++def test_free_text_containers_are_replaced_and_codes_are_kept():
++    out = _p(data={"Jane": 1}, history=["insomnia", "panic"], reason="no_redis_url", detail="555-867-5309")
++    assert out["data"] == "[REDACTED:dict items=1]" and out["history"] == "[REDACTED:list items=2]"
++    assert out["reason"] == "no_redis_url" and out["detail"] == "******5309"
++
++
++@pytest.mark.parametrize("key", sorted(phi_protection.FREE_TEXT_KEYS))
++def test_a_path_is_a_code_only_under_loc(key):
++    out = _p(**{key: "/margaret-hollis"})[key]
++    assert out == ("/margaret-hollis" if key == "loc" else "[REDACTED:free_text len=16]")
++
++
++def test_the_policy_is_the_one_that_was_agreed():
++    # The sets of the brief; "ctx", "loc" and "errors" come from bug round A-1, "stack_trace" and
++    # "traceback" from the first review.
++    assert phi_protection.SAFE_KEYS == set(
++        "event level log_level timestamp logger logger_name service service_name method route path status "
++        "status_code request_id correlation_id turn_id trace_id span_id duration_ms hint func_name lineno module "
++        "event_type template template_id topic group_id consumer_group pool_name environment version reason_code "
++        "error_type error_code violations missing fields checks".split())
++    assert phi_protection.ALWAYS_REDACT_KEYS == set(
++        "display_name name full_name first_name last_name bio password token access_token refresh_token "
++        "authorization api_key secret".split())
++    assert phi_protection.FREE_TEXT_KEYS == set(
++        "message msg content text body payload prompt response completion transcript query notes summary reason "
++        "description input output user_message event_data raw data context history messages detail details args "
++        "kwargs trigger_indicators evidence risk_factors symptoms diagnosis escalation_reason ctx loc errors".split())
++    assert phi_protection.ERROR_KEYS == {"error", "error_message", "err", "exc"}
++    assert phi_protection.TRACEBACK_KEYS == {
++        "exception", "exc_info", "stack", "stack_info", "stack_trace", "traceback"}
++    assert phi_protection.SENSITIVE_KEY_TOKENS == {
++        "ssn", "social", "phone", "email", "address", "dob", "birth", "birthdate", "mrn"}
++    assert (phi_protection.PROSE_MIN_WORDS, phi_protection.MAX_DEPTH) == (4, 8)
++
++
++def test_every_key_of_the_policy_has_its_effect():
++    for key in phi_protection.ALWAYS_REDACT_KEYS:
++        assert _p(**{key: "alpha"})[key] == "[REDACTED]", key
++    for key in phi_protection.FREE_TEXT_KEYS:
++        assert _p(**{key: NAME})[key] == "[REDACTED:free_text len=8]", key
++    for key in phi_protection.ERROR_KEYS:
++        assert _p(**{key: f"refused by the '{NAME}' host today"})[key] == "refused by the [REDACTED] host today", key
++    for key in phi_protection.SAFE_KEYS - {"event"}:
++        assert _p(**{key: "set the value before the start"})[key] == "set the value before the start", key
++    for key in phi_protection.TRACEBACK_KEYS:
++        assert _p(**{key: f"ValueError: {NAME}"})[key] == "ValueError: [REDACTED]", key
++
++
++def test_the_input_value_of_an_error_is_redacted_without_quotes():
++    out = _p(error="bad field [type=int_type, input_value=12345, input_type=int]")["error"]
++    assert out == "bad field [type=int_type, input_value=[REDACTED], input_type=int]"
++
++
++def test_four_words_are_prose_and_three_are_not():
++    out = _p(first="alpha beta gamma", second="alpha beta gamma delta")
++    assert (out["first"], out["second"]) == ("alpha beta gamma", "[REDACTED:free_text len=22]")
++
++
++def test_eight_levels_are_rendered_and_no_more():
++    deep: Any = "alpha"
++    for _ in range(9):
++        deep = {"a": deep}
++    out = json.dumps(_p(deep=deep["a"])["deep"])
++    assert out.count('"a"') == 8 and "alpha" in out
++    out = json.dumps(_p(deep=deep)["deep"])
++    assert out.count('"a"') == 8 and "[REDACTED:depth]" in out and "alpha" not in out
++
++
++def test_detail_keeps_its_structure_but_no_text():
++    out = _p(detail={"code": "slot_taken", "why": "Jane Roe", "name": "jane", "more": [{"note": "Jane R"}]})["detail"]
++    _assert_absent(str(out).lower(), "jane")
++    assert out["code"] == "slot_taken"
++
++
++@pytest.mark.parametrize("event", ["event_plane_config_refused", "phi_codec_config_refused"])
++def test_the_two_fixed_start_up_reasons_stay_readable(event):
++    reason = "KAFKA_BOOTSTRAP_SERVERS is not set; set it before the start"
++    assert phi_sanitizer_processor(None, "error", {"event": event, "reason": reason})["reason"] == reason
++    assert _p(reason=reason)["reason"].startswith("[REDACTED:free_text")
++    assert "pills" not in str(_p(nested={"event": event, "reason": "take all my pills tonight"}))
++
++
++def test_violations_and_hints_stay_readable():
++    violations = ["AUTH_SECRET_KEY is shorter than 32 characters", "REDIS_URL uses the dev default"]
++    hint = "Set AUTH_SECRET_KEY; calls to other services fail without it"
++    assert _p(violations=violations, hint=hint) == {"event": "evt", "violations": violations, "hint": hint}
++
++
++@pytest.mark.parametrize("text", ["[withheld: I want to die]", "[REDACTED] I want to die tonight",
++                                  "[REDACTED: Jane]", "1 validation error for Age and I want to die"])
++def test_a_text_that_imitates_a_placeholder_is_not_kept(text):
++    _assert_absent(str(_p(message=text)), "die", "Jane")
++
++
++# --- database and validation text (A-1, A-2) -----------------------------------------------------
++
++
++def _unique_violation() -> asyncpg.PostgresError:
++    return asyncpg.PostgresError.new({
++        "S": "ERROR", "V": "ERROR", "C": "23505",
++        "M": 'duplicate key value violates unique constraint "users_name_key"',
++        "D": f"Key (display_name)=({NAME}) already exists."}, query="insert")
++
++
++def _data_error() -> asyncpg.PostgresError:
++    return asyncpg.PostgresError.new({
++        "S": "ERROR", "V": "ERROR", "C": "22P02",
++        "M": f'invalid input syntax for type uuid: "{NAME}"',
++        "W": f"unnamed portal parameter $1 = '{NAME}'"}, query="select")
++
++
++@pytest.mark.parametrize("make", [_unique_violation, _data_error])
++@pytest.mark.parametrize("key", ["event", "error", "hint", "problem", "message"])
++def test_database_error_text_never_shows_the_row(key, make):
++    out = phi_sanitizer_processor(None, "error", {"event": "evt", key: f"save failed: {make()}"})
++    _assert_absent(str(out), "Jane", "Roe")
++
++
++@pytest.mark.parametrize("tail", [f"CONTEXT:  COPY t, line 1: {NAME}", f"QUERY:  SELECT {NAME}",
++                                  f"Failing row contains (1, {NAME}).", f"Key (display_name)=({NAME}) already exists.",
++                                  f"exception=KeyError({NAME})>", f"Value error, {NAME}", f"Assertion failed, {NAME}"])
++def test_the_event_text_is_cut_at_a_marker(tail):
++    out = _event(f"save failed: {tail}")
++    _assert_absent(out, "Jane")
++    assert out.startswith("save failed: ") and "[REDACTED]" in out
++
++
++def _event(text: str) -> str:
++    return phi_sanitizer_processor(None, "info", {"event": text})["event"]
++
++
++class _HiddenInput(BaseModel):
++    model_config = ConfigDict(hide_input_in_errors=True)
++    mood: str
++
++    @field_validator("mood")
++    @classmethod
++    def known_mood(cls, value: str) -> str:
++        raise ValueError(f"unknown mood: {value}")
++
++
++class _Outcome(BaseModel):
++    errors: list[dict[str, Any]]
++
++
++def _hidden_error() -> ValidationError:
++    try:
++        _HiddenInput(mood=PATIENT_TEXT)
++    except ValidationError as exc:
++        return exc
++    raise AssertionError("expected a ValidationError")  # pragma: no cover
++
++
++def _hidden_errors() -> list[dict[str, Any]]:
++    return _hidden_error().errors()
++
++
++def _emit(via: str, event: str, **values: Any) -> None:
++    if via == "structlog":
++        structlog.get_logger("svc").warning(event, **values)
++    else:
++        logging.getLogger("svc").warning("%s %s", event, " ".join(str(v) for v in values.values()))
++
++
++@pytest.fixture
++def chain(capsys) -> Iterator[Any]:
++    """The production chain, with structlog and the stdlib loggers put back afterwards."""
++    saved = structlog.get_config()
++    root = logging.getLogger()
++    handlers, level = list(root.handlers), root.level
++    structlog.contextvars.clear_contextvars()
++    configure_service_logging(ServiceRuntimeSpec(service_name="safety-service", environment="production"))
++    capsys.readouterr()
++
++    def _output() -> tuple[str, list[dict[str, Any]]]:
++        captured = capsys.readouterr()
++        return captured.out + captured.err, [json.loads(line) for line in captured.out.splitlines()]
++
++    yield _output
++    structlog.configure(**saved)
++    for handler in list(root.handlers):
++        if handler not in handlers:
++            root.removeHandler(handler)
++    root.setLevel(level)
++    logging.captureWarnings(False)
++
++
++@pytest.mark.parametrize("via", ["structlog", "stdlib"])
++@pytest.mark.parametrize("shape", ["error_dict", "msg", "ctx", "model_repr", "model", "text", "error_text"])
++def test_a1_validation_input_never_reaches_a_line(chain, via, shape):
++    error = _hidden_errors()[0]
++    values = {
++        "error_dict": error,
++        "msg": {"why": error["msg"]},
++        "ctx": {"ctx": error["ctx"]},
++        "model_repr": {"outcome": repr(_Outcome(errors=[{k: v for k, v in error.items() if k != "input"}]))},
++        "model": {"outcome": _Outcome(errors=[{"type": "custom", "loc": ("mood",), "msg": PATIENT_TEXT}])},
++        "text": {"detail": str(_hidden_error())},
++        "error_text": {"error": str(_hidden_error())},
++    }[shape]
++    _emit(via, "checkin rejected", **values)
++    text, lines = chain()
++    _assert_absent(text, *PATIENT_WORDS)
++    assert len(lines) == 1 and lines[0]["event"].startswith("checkin rejected")
++
++
++def test_a1_a_one_word_input_in_a_spread_error_dict_is_redacted(chain):
++    structlog.get_logger("svc").warning(
++        "checkin_rejected", type="literal_error", loc=("body", "margaret_hollis"), msg="hollis", input="margaret", ctx={"x": "margaret"})
++    text, [line] = chain()
++    _assert_absent(text, "margaret", "hollis")
++    assert line["type"] == "literal_error"
++
++
++def test_a1_text_of_hidden_input_models_keeps_its_title(chain):
++    structlog.get_logger("svc").warning(f"row rejected: {_hidden_error()}", detail=str(_hidden_error()))
++    _, [line] = chain()
++    assert line["event"] == "row rejected: 1 validation error for _HiddenInput"
++    assert line["detail"] == "1 validation error for _HiddenInput"
++
++
++@pytest.mark.parametrize("via", ["structlog", "stdlib"])
++@pytest.mark.parametrize("make", [_unique_violation, _data_error])
++def test_a2_database_errors_never_show_the_row(chain, via, make):
++    error = make()
++    _emit(via, "save failed", error=error)
++    _emit(via, "save failed", error=str(error))
++    try:
++        raise error
++    except asyncpg.PostgresError:
++        if via == "structlog":
++            structlog.get_logger("svc").exception("save_failed")
++        else:
++            logging.getLogger("svc").exception("save failed")
++    text, lines = chain()
++    _assert_absent(text, "Jane", "Roe")
++    assert len(lines) == 3 and "in test_a2_database_errors_never_show_the_row" in lines[2]["exception"]
++
++
++def test_a2_an_unretrieved_task_does_not_quote_its_exception(chain):
++    import asyncio
++
++    async def scenario() -> None:
++        async def fail() -> None:
++            raise KeyError(NAME)
++
++        task = asyncio.get_running_loop().create_task(fail())
++        await asyncio.sleep(0.01)
++        del task
++        gc.collect()
++
++    asyncio.run(scenario())
++    text, lines = chain()
++    _assert_absent(text, "Jane")
++    assert any(line["event"].startswith("Task exception was never retrieved") for line in lines)
++
++
++@dataclass
++class _Row:
++    label: str
++
++
++def test_the_chain_applies_the_value_rules(chain):
++    at = dt.datetime(2026, 12, 23, 10, 15)
++    ref = uuid.UUID("3f2b8c1e-5d4a-4b6f-9a7c-0e1d2c3b4a5f")
++    structlog.get_logger("svc").warning(
++        "values", problem=KeyError(NAME), error=ValueError(NAME), ref=ref, at=at, cost=Decimal("1.5"),
++        mood=_Mood.LOW, born=dt.date(1990, 4, 17), blob=b"Jane", row=_Row(NAME), by_ref={ref: 1})
++    text, [line] = chain()
++    _assert_absent(text, "Jane", "1990")
++    assert (line["problem"], line["error"]) == ("KeyError: [REDACTED]", "ValueError: [REDACTED]")
++    assert (line["ref"], line["at"], line["cost"], line["mood"]) == (str(ref), at.isoformat(), "1.5", "low")
++    assert line["blob"] == "[REDACTED:bytes len=4]" and line["by_ref"] == {str(ref): 1}
++
++
++@pytest.mark.parametrize("key", list(_CONTACT_CONTAINERS))
++def test_the_chain_masks_containers_under_contact_keys(chain, key):
++    structlog.get_logger("svc").warning("profile_updated", **{key: _CONTACT_CONTAINERS[key]})
++    _, [line] = chain()
++    _assert_absent(json.dumps(line[key]), *_CONTACT_WORDS)
++
++
++def test_the_chain_replaces_mappings_under_traceback_keys(chain):
++    structlog.get_logger("svc").warning("failed", exception={"value": NAME}, stack=[{"exc_value": NAME}])
++    text, [line] = chain()
++    _assert_absent(text, "Jane")
++    assert (line["exception"], line["stack"]) == ("[REDACTED:dict items=1]", ["[REDACTED:dict items=1]"])
++
++
++def _function_local_class() -> type[Exception]:
++    class NotFound(Exception):
++        pass
++
++    return NotFound
++
++
++def _named(qualname: str) -> type[Exception]:
++    return type("E", (Exception,), {"__qualname__": qualname})
++
++
++@pytest.mark.parametrize("make", [_function_local_class, lambda: _named("f.<locals>.<lambda>.<locals>.E"),
++                                  lambda: _named("Box[int]"), lambda: _named("an odd name"), lambda: _named("\u00c9chec")])
++def test_every_message_line_of_any_exception_class_is_redacted(chain, make):
++    error = make()("patient\nMargaret\nHollis: overdose tonight\n    wants\n  File is lost\nJane")
++    try:
++        raise error
++    except Exception:
++        structlog.get_logger("svc").exception("x1")
++    _, [line] = chain()
++    _assert_absent(line["exception"], "patient", "Margaret", "Hollis", "overdose", "wants", "File is lost", "Jane")
++    assert line["exception"].endswith("[REDACTED]") and "raise error" in line["exception"]
++
++
++def test_a_function_local_class_keeps_its_name(chain):
++    try:
++        raise _function_local_class()(NAME)
++    except Exception:
++        structlog.get_logger("svc").exception("x1")
++    _, [line] = chain()
++    assert line["exception"].endswith("._function_local_class.<locals>.NotFound: [REDACTED]")
++
++
++def test_the_text_that_a_syntax_error_quotes_is_redacted(chain):
++    text = "I want to die tonight"
++    try:
++        ast.literal_eval(text)
++    except SyntaxError:
++        structlog.get_logger("svc").exception("parse_failed")
++    _, [line] = chain()
++    _assert_absent(line["exception"], "want", "die")
++    assert '  File "<unknown>", line 1\n' in line["exception"]
++    assert "in literal_eval" in line["exception"] and "SyntaxError: [REDACTED]" in line["exception"]
++
++
++def test_a_leaked_connection_still_shows_where_it_was_acquired(chain):
++    frames = "".join(traceback.format_stack())
++    structlog.get_logger("svc").warning("potential_connection_leak", stack_trace=frames)
++    _, [line] = chain()
++    assert line["stack_trace"] == frames
++
++
++def test_the_chain_survives_a_self_referencing_value(chain):
++    loop: list[Any] = []
++    loop.append(loop)
++    structlog.get_logger("svc").warning("loop", items=loop)
++    _, [line] = chain()
++    assert "[REDACTED:depth]" in str(line["items"])
++
++
++# --- tracebacks ----------------------------------------------------------------------------------
++
++
++def _group_traceback() -> str:
++    message = f"{NAME}\n{NAME} again\n\n  File is lost\nNote: {NAME}"
++
++    def dive(depth: int) -> None:
++        if depth:
++            dive(depth - 1)
++        raise ValueError(message)
++
++    try:
++        try:
++            dive(20)
++        except ValueError as exc:
++            exc.add_note(NAME)
++            raise ExceptionGroup(NAME, [exc, KeyError(NAME)]) from exc
++    except ExceptionGroup:
++        return traceback.format_exc()
++
++
++@pytest.mark.parametrize("key", ["exception", "stack", "exc_info"])
++def test_a_grouped_traceback_keeps_frames_and_loses_every_message_line(key):
++    raw = _group_traceback()
++    out = phi_sanitizer_processor(None, "error", {"event": "evt", key: raw})[key]
++    _assert_absent(out, "Jane", "Roe", "File is lost")
++    for kept in ("The above exception was the direct cause of the following exception:",
++                 "  + Exception Group Traceback (most recent call last):", "[Previous line repeated",
++                 "    | Traceback (most recent call last):", "+---------------- 2 ----------------",
++                 "dive(depth - 1)", "    | ValueError: [REDACTED]", "    | KeyError: [REDACTED]"):
++        assert kept in out, kept
++    frames = [line for line in raw.splitlines() if ", line " in line]
++    assert [line for line in out.splitlines() if ", line " in line] == frames
++
++
++def test_a_traceback_in_the_event_text_keeps_only_an_unquoted_first_line():
++    # Starlette's lifespan failure arrives as the event itself, and its reason must stay readable.
++    frame = '  File "/app/x.py", line 3, in f\n    raise RuntimeError(reason)\n'
++    text = f"Traceback (most recent call last):\n{frame}"
++    assert _event(f"{text}RuntimeError: startup step failed\n{NAME}") == (
++        f"{text}RuntimeError: startup step failed\n[REDACTED]")
++    assert _event(f"load of 'x' failed: {text}KeyError: '{NAME}'") == (
++        f"load of 'x' failed: {text}KeyError: [REDACTED]")
++
++
++def test_caret_lines_and_the_stack_header_are_kept():
++    text = ('Stack (most recent call last):\n  File "/app/x.py", line 3, in <module>\n    a = b / c\n        ~~^~~\n'
++            "ZeroDivisionError: Jane")
++    assert _p(stack=text)["stack"] == text.replace("Jane", "[REDACTED]")
++
++
++def test_a_message_that_imitates_a_frame_is_redacted():
++    text = ('Traceback (most recent call last):\n  File "/app/x.py", line 3, in f\n    g()\nValueError: a\n'
++            f'  File "{NAME}", line 1, in f\n    {NAME}\n{NAME}: x\nJane')
++    _assert_absent(_p(exception=text)["exception"], "Jane")
++
++
++def test_a_syntax_error_with_text_of_several_lines_is_redacted():
++    try:
++        raise SyntaxError("bad", ("<text>", 1, 1, "\n".join(["Jane", "Margaret", "Hollis: x", "    Roe"])))
++    except SyntaxError:
++        raw = "\n".join(line for line in traceback.format_exc().split("\n") if "raise" not in line)
++    assert "\nMargaret\nHollis: x\n" in raw
++    out = _p(exception=raw)["exception"]
++    _assert_absent(out, "Jane", "Margaret", "Hollis", "Roe")
++    assert out.endswith("SyntaxError: [REDACTED]\n")
++
++
++def test_a_line_that_is_no_frame_does_not_open_the_next_one():
++    head = 'Traceback (most recent call last):\n  File "/app/x.py", line 3, in f\n'
++    _assert_absent(_p(exception=f"{head}  {NAME}\n    {NAME}\nValueError: {NAME}")["exception"], "Jane")
++
++
++def test_frames_without_a_header_are_kept_only_at_the_start():
++    frame = '  File "/app/x.py", line 3, in f\n    g()\n'
++    assert _p(stack_trace=frame * 2)["stack_trace"] == frame * 2
++    _assert_absent(_p(stack_trace=f'{NAME}\n  File "{NAME}", line 1, in f\n    {NAME}')["stack_trace"], "Jane")
++
++
++@pytest.mark.parametrize("text", [NAME, "Jane", f"Jane: {NAME}", f"    {NAME}", f"ValueError: {NAME}"])
++def test_text_under_a_traceback_key_that_is_no_traceback_is_redacted(text):
++    _assert_absent(_p(exception=text)["exception"], "Jane")
++
++
++def test_a_traceback_message_with_other_line_breaks_is_redacted():
++    text = f'Traceback (most recent call last):\n  File "/x.py", line 3, in f\nValueError: a\r{NAME}\u2028{NAME}'
++    _assert_absent(_p(exception=text)["exception"], "Jane")
++
++
++def _template_traceback() -> str:
++    """What a template that fails while it is rendered gives (notification-service renders some)."""
++
++    def fail() -> None:
++        raise RuntimeError(NAME)
++
++    try:
++        jinja2.Template("Hello\n{% block body %}{{ fail() }}{% endblock %}").render(fail=fail)
++    except RuntimeError:
++        return traceback.format_exc()
++    raise AssertionError("the template did not fail")
++
++
++@pytest.mark.parametrize("key", ["exception", "event"])
++def test_a_template_traceback_keeps_every_frame(key):
++    raw = _template_traceback()
++    assert 'line 2, in top-level template code\n' in raw and "line 2, in block 'body'\n" in raw
++    assert _p(**{key: raw})[key] == raw.replace(NAME, "[REDACTED]" if key == "exception" else NAME)
++
++
++@pytest.mark.parametrize("name", ["Jane Roe", "block 'Jane Roe'", "block 'a' Jane", "top-level template code Jane"])
++def test_a_frame_name_of_other_words_is_redacted(name):
++    text = f'Traceback (most recent call last):\n  File "<template>", line 2, in {name}\nValueError: x'
++    assert _p(exception=text)["exception"] == "Traceback (most recent call last):\n[REDACTED]\nValueError: [REDACTED]"
++
++
++# --- never raises, never leaks when it fails -----------------------------------------------------
++
++
++def _break(monkeypatch: pytest.MonkeyPatch) -> None:
++    def _explode(self: Any, *args: Any, **kwargs: Any) -> Any:
++        raise RuntimeError(NAME)
++
++    monkeypatch.setattr(PHISanitizer, "sanitize_string", _explode)
++    monkeypatch.setattr(PHIDetector, "detect", _explode)
++
++
++def test_an_internal_error_gives_a_fixed_line(monkeypatch):
++    _break(monkeypatch)
++    for event, shown in (("save_failed", "save_failed"), ("Jane Roe wants help", "log_event"),
++                         ("555-867-5309", "log_event"), ("a1234567", "log_event"), (KeyError(NAME), "log_event")):
++        out = phi_sanitizer_processor(None, "error", {"event": event, "who": NAME})
++        assert out == {"event": shown, "sanitizer_error": "RuntimeError"}
++
++
++def test_bad_settings_still_fail_when_the_sanitizer_is_built(monkeypatch):
++    monkeypatch.setattr(phi_protection, "_structlog_sanitizer", None)
++    monkeypatch.setenv("PHI_PARTIAL_MASK_VISIBLE", "5")
++    with pytest.raises(ValidationError):
++        phi_sanitizer_processor(None, "info", {"event": "evt"})
++
++
++def test_values_that_cannot_be_read_do_not_lose_the_line():
++    class BadMapping(dict):  # type: ignore[type-arg]
++        def items(self) -> Any:
++            raise RuntimeError(NAME)
++
++    class BadKey:
++        def __str__(self) -> str:
++            raise RuntimeError(NAME)
++
++    out = _p(bad=BadMapping(a=1), keys={BadKey(): 1}, code=7)
++    assert out == {"event": "evt", "bad": "[REDACTED:unrenderable]", "keys": {"[key]": 1}, "code": 7}
++
++
++# --- applying it twice changes nothing, and it is quick ------------------------------------------
++
++
++_KEYS = ("event", "hint", "message", "detail", "errors", "error", "exception", "email", "name", "custom", "loc")
++_TEXTS = (
++    PATIENT_TEXT, NAME, "rehydrate_failed", "555-867-5309", "call +44 20 7946 0123 now please", "123-45-6789",
++    "jane.doe@example.com", "KeyError('Jane Roe')", "Value error, Jane", "1 validation error for Age\nage\n  x",
++    "2 validation errors:", "[withheld: text quoting validation input]", 'x "a" DETAIL:  Key (a)=(b)',
++    "ValueError: [REDACTED]", "x" * 299 + " 1234567890 and more", "ab", "", "/api/v1", "555 867 5309 " * 40,
++)
++
++
++@pytest.mark.parametrize("key", _KEYS)
++def test_sanitizing_twice_changes_nothing(key):
++    for value in (*_TEXTS, _group_traceback(), list(_TEXTS), {"a": list(_TEXTS), "message": NAME}, KeyError(NAME),
++                  _template_traceback(), b"Jane", [[b"Jane"], {"line1": NAME, "zip": 2101}]):
++        once = phi_sanitizer_processor(None, "info", {"event": "evt", key: value})
++        assert phi_sanitizer_processor(None, "info", dict(once)) == once, value
++
++
++_TRACEBACK_LINES = (
++    "Traceback (most recent call last):", '  File "/a.py", line 3, in f', '  File "/a.py", line None, in f',
++    '  File "<text>", line 1', "    g()", "    ~^~", "  Jane x", "", "ValueError: Jane Roe", "Jane Roe was here",
++    "During handling of the above exception, another exception occurred:", "  [Previous line repeated 3 more times]",
++    "  +-+---------------- 1 ----------------", "    | Traceback (most recent call last):",
++    '    |   File "/a.py", line 3, in f', "    |   Jane x", "    | Jane Roe",
++)
++
++
++@pytest.mark.parametrize("key", ["exception", "event"])
++def test_a_second_pass_keeps_any_sequence_of_traceback_lines(key):
++    changed = []
++    for lines in itertools.product(_TRACEBACK_LINES, repeat=3):
++        once = _p(**{key: "\n".join((_TRACEBACK_LINES[0], *lines))})
++        if _p(**once) != once:
++            changed.append(lines)
++    assert not changed, f"{len(changed)}, first: {changed[0]}"
++
++
++def test_an_unknown_frame_line_does_not_cost_the_later_frames_on_a_second_pass():
++    raw = ('Traceback (most recent call last):\n  File "/a.py", line None, in f\n'
++           f'  File "/b.py", line 7, in g\n    h()\nRuntimeError: {NAME}\n{NAME}')
++    once = _p(exception=raw)
++    assert once["exception"] == ('Traceback (most recent call last):\n[REDACTED]\n  File "/b.py", line 7, in g\n    h()\n'
++                                 "RuntimeError: [REDACTED]\n[REDACTED]")
++    assert _p(**once) == once
++
++
++_BIG = {
++    "words": "I want to go home. " * 3450, "one-word": "a" * 65536, "quotes": "'" * 65536, "escaped-quotes": "\\'" * 32768,
++    "backslashes": "\\" * 65536, "digits": "7" * 65536, "newlines": "\n" * 65536, "frames": '  File "/x.py", line 1, in f\n    g()\n' * 1700,
++    "names": "Jane: a\n" * 8192, "pipes": "| " * 32768, "errors": "aError" * 10922, "invalid": "invalid input syntax " * 3120,
++    "carets": "~^" * 32768, "spaces": " " * 65536, "plus": "+" * 65536, "key": "Key (" * 13107,
++    "stars": "*" * 65535 + "x", "star-pairs": "* " * 32768,
++}
++
++
++@pytest.mark.parametrize("key", _KEYS)
++@pytest.mark.parametrize("shape", list(_BIG))
++def test_a_64_kb_value_is_sanitized_quickly(key, shape):
++    text = _BIG[shape]
++    if key in ("exception", "event") and shape in ("frames", "names"):
++        text = "Traceback (most recent call last):\n" + text
++    elapsed = float("inf")
++    for _ in range(3):  # CPU time, best of three: other work on the machine must not fail this
++        started = time.process_time()
++        phi_sanitizer_processor(None, "info", {"event": "evt", key: text})
++        elapsed = min(elapsed, time.process_time() - started)
++        if elapsed < 0.5:
++            break
++    assert elapsed < 0.5, f"{elapsed:.2f} s"
++
++
++def test_masking_settings_still_apply():
++    quiet = PHISanitizer(PHIDetector(PHISettings(log_detections=False, partial_mask_visible=0)))
++    out = phi_protection.LogEventSanitizer(quiet).sanitize_event({"event": "call 555-867-5309", "phone": "555-867-5309"})
++    assert out == {"event": "call **********", "phone": "**********"}
++
++
++_MANY_KEYS = {
++    "quoted": lambda i: f"a '{i}", "prose": lambda i: f"a b c d{i}", "address": lambda i: f"10.{i >> 8}.{i & 255}.1",
++    "plain": lambda i: f"key_{i}", "numbered": lambda i: f"[key]#{i}" if i % 2 else f"a '{i}",
++}
++
++
++@pytest.mark.parametrize("shape", list(_MANY_KEYS))
++def test_a_mapping_of_many_keys_is_sanitized_quickly(chain, shape):  # chain: it loads the key patterns
++    # 6000 keys, about 80 KB. Counting from the start for each masked key took 3 s and more.
++    rows = {_MANY_KEYS[shape](i): i for i in range(6000)}
++    elapsed = float("inf")
++    for _ in range(3):
++        started = time.process_time()
++        redacted = redact_credentials(None, "info", {"event": "evt", "rows": rows})
++        out = phi_sanitizer_processor(None, "info", redacted)
++        elapsed = min(elapsed, time.process_time() - started)
++        if elapsed < 1:
++            break
++    assert sorted(out["rows"].values()) == list(range(6000))
++    assert elapsed < 1, f"{elapsed:.2f} s"
++
++
++@pytest.mark.parametrize("step", [redact_credentials, phi_sanitizer_processor])
++def test_masked_keys_are_numbered_and_never_replace_another(step, chain):
++    rows = {"[key]#3": "a", "10.0.0.1": "b", "10.0.0.2": "c", "10.0.0.3": "d", "[key]#2": "e"}
++    out = step(None, "info", {"event": "evt", "rows": rows})["rows"]
++    assert out == {"[key]#3": "a", "[key]": "b", "[key]#2": "c", "[key]#4": "d", "[key]#2#2": "e"}
+diff --git a/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py b/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
+index 7a29863..05a78b8 100644
+--- a/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
++++ b/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
+@@ -273,28 +273,28 @@ def test_a_nested_call_while_sanitizing_is_masked_and_writes_nothing(capsys):
+     assert phi_protection._phi_sanitizing.get() is False
+ 
+ 
+-def _log_once_from_inside_sanitize_dict(
++def _log_once_from_inside_sanitize_event(
+     monkeypatch: pytest.MonkeyPatch, action: Any
+ ) -> list[bool]:
+-    """Run ``action`` once, from inside the first ``sanitize_dict`` call (the guard is set)."""
+-    original = phi_protection.PHISanitizer.sanitize_dict
++    """Run ``action`` once, from inside the first ``sanitize_event`` call (the guard is set)."""
++    original = phi_protection.LogEventSanitizer.sanitize_event
+     fired: list[bool] = []
+ 
+-    def _wrapped(self: Any, data: dict[str, Any], sensitive_keys: Any = None) -> dict[str, Any]:
++    def _wrapped(self: Any, event_dict: dict[str, Any]) -> dict[str, Any]:
+         if not fired:
+             fired.append(phi_protection._phi_sanitizing.get())
+             action()
+-        return original(self, data, sensitive_keys)
++        return original(self, event_dict)
+ 
+-    monkeypatch.setattr(phi_protection.PHISanitizer, "sanitize_dict", _wrapped)
++    monkeypatch.setattr(phi_protection.LogEventSanitizer, "sanitize_event", _wrapped)
+     return fired
+ 
+ 
+-def test_a_line_logged_from_inside_sanitize_dict_is_masked(capsys, monkeypatch):
++def test_a_line_logged_from_inside_sanitize_event_is_masked(capsys, monkeypatch):
+     configure_service_logging(_spec())
+     capsys.readouterr()
+     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
+-    fired = _log_once_from_inside_sanitize_dict(
++    fired = _log_once_from_inside_sanitize_event(
+         monkeypatch, lambda: structlog.get_logger("inner").info("inner_line", phone="555-867-5309")
+     )
+ 
+@@ -322,7 +322,7 @@ def test_a_finalizer_run_while_sanitizing_logs_masked(capsys, monkeypatch):
+     configure_service_logging(_spec())
+     capsys.readouterr()
+     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
+-    fired = _log_once_from_inside_sanitize_dict(monkeypatch, gc.collect)
++    fired = _log_once_from_inside_sanitize_event(monkeypatch, gc.collect)
+     was_enabled = gc.isenabled()
+     gc.disable()
+     try:
+@@ -349,7 +349,7 @@ def test_a_callback_scheduled_while_sanitizing_logs_masked(capsys, monkeypatch):
+     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
+     loop = asyncio.new_event_loop()
+     try:
+-        fired = _log_once_from_inside_sanitize_dict(
++        fired = _log_once_from_inside_sanitize_event(
+             monkeypatch,
+             lambda: loop.call_soon(
+                 lambda: structlog.get_logger("cb").info("callback_line", phone="555-867-5309")
+@@ -373,12 +373,14 @@ def test_the_guard_is_reset_when_sanitizing_raises(monkeypatch):
+     class _BoomError(Exception):
+         pass
+ 
+-    def _explode(self: Any, data: dict[str, Any], sensitive_keys: Any = None) -> dict[str, Any]:
+-        raise _BoomError
++    def _explode(self: Any, event_dict: dict[str, Any]) -> dict[str, Any]:
++        raise _BoomError(_CANARY)
+ 
+-    monkeypatch.setattr(phi_protection.PHISanitizer, "sanitize_dict", _explode)
+-    with pytest.raises(_BoomError):
+-        phi_sanitizer_processor(None, "info", {"event": _CANARY})
++    monkeypatch.setattr(phi_protection.LogEventSanitizer, "sanitize_event", _explode)
++    # WS-09.13: the processor never raises, and the fixed line it gives instead has no raw text.
++    out = phi_sanitizer_processor(None, "info", {"event": _CANARY})
++    assert out == {"event": "log_event", "sanitizer_error": "_BoomError"}
++    assert phi_protection._phi_sanitizing.get() is False
+     monkeypatch.undo()
+ 
+     assert phi_sanitizer_processor(None, "info", {"event": _CANARY}) == {"event": _CANARY_MASKED}
+diff --git a/tests/solace_security/test_ws09_f2_phone_masking.py b/tests/solace_security/test_ws09_f2_phone_masking.py
+index b3f0090..7149c4d 100644
+--- a/tests/solace_security/test_ws09_f2_phone_masking.py
++++ b/tests/solace_security/test_ws09_f2_phone_masking.py
+@@ -499,7 +499,7 @@ def test_the_log_chain_masks_escaped_numbers_in_exceptions_bodies_and_keys(monke
+     redacted = runtime_logging.redact_credentials(None, "error", event)
+     logged = phi_sanitizer_processor(None, "error", redacted)
+     assert not re.search(r"7946|2079", json.dumps(logged))
+-    assert logged["error"] == "KeyError('********0123')"
++    assert logged["error"] == "KeyError: [REDACTED]"
+     assert logged["by_contact"] == {"[key]": "seen"}
+ 
+ 

@@ -589,3 +589,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.12) Adopters of audit_phi_access: a status set on the injected Response is now recorded. Still refuse with HTTPException, not with a returned JSONResponse.
 - [ ] (from WS-09.12) WS-04.12 and CR-13: replace the stored tip only after a run that exits 0 and has a non-null tip_seq; otherwise keep the older one. Leave --expect-tip out while no tip is stored. Exit 2 checks nothing and writes neither the JSON lines nor the text file, so treat it as a job failure. Read tip_regressed on stderr also when reason names a break. Full text in the WS-09.16 report.
 - [ ] (from WS-09.12) WS-15.15 and any other task that calls audit() itself for an on-behalf-of call: add details["on_behalf_of"] = the acted-for user when the subject column does not name them. The WS-15.15 readiness section still shows the old row format with via_service only.
+- [ ] (from WS-09.13) Tick handoffs.md:36 (A-1) and handoffs.md:37 (A-2).
+- [ ] (from WS-09.13) WS-09.14: LogEventSanitizer uses the same patterns for keys and values, so its UUID rule will reach them.
+- [ ] (from WS-09.13) WS-04.8: phi_codec_config_refused is named in the rule, so its reason stays readable.
+- [ ] (from WS-09.13) No owner yet: one-letter e-mail local parts are not masked by PHIMasker.
+- [ ] (from WS-09.13) WS-09.14: _redact_mapping in runtime/logging.py and _mapping in phi_protection.py now number masked keys with a counter per name; keep that when blank_uuids is added to _safe_key and _key.
