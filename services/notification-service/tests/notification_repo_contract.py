@@ -1,0 +1,495 @@
+"""Repository contract shared by the in-memory (unit) and Postgres (real-infra) tests. MVP-150/151, MVP-082."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+
+from src.domain.episodes import AckOutcome, CrisisEpisode
+
+KEY = dict(kind="crisis_page", channel="email", template_id="crisis_alert", recipient_hash="a" * 64, recipient_role="on_call")
+EVERYTHING = 100_000  # the real-infra database is shared by the session: ask for all rows, then filter on our own ids
+
+
+async def open_episode(episodes, clock, *, user=None, level="CRITICAL", turn=None) -> CrisisEpisode:
+    ep = CrisisEpisode(alert_id=uuid4(), user_id=user or uuid4(), opened_at=clock(), last_event_at=clock(),
+                       max_level=level, correlation_ids=[turn or uuid4()], sources=["safety-service"],
+                       categories=["suicidal_ideation"], pages_requested=1)
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, ep.user_id)
+        await episodes.insert(tx, ep)
+    return ep
+
+
+async def check_claim_is_idempotent_per_recipient_and_page(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+    first = await deliveries.claim(**key, now=clock())
+    assert (await deliveries.claim(**key, now=clock())).notification_id == first.notification_id
+    await deliveries.record_attempt(first, delivered=False, error_code="SMTPRecipientsRefused", duration_ms=12, now=clock())
+    second = await deliveries.claim(**key, now=clock())
+    assert (second.already_delivered, second.attempt_number) == (False, 2)
+    await deliveries.record_attempt(second, delivered=True, error_code=None, duration_ms=30, now=clock())
+    assert (await deliveries.claim(**key, now=clock())).already_delivered is True
+    assert (await deliveries.claim(**dict(key, page_seq=2), now=clock())).notification_id != first.notification_id
+    assert await deliveries.page_status(alert_id=ep.alert_id, page_seq=1) == {("a" * 64, "email"): "DELIVERED"}
+
+
+async def check_concurrent_claims_share_one_record(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+    claims = await asyncio.gather(*(deliveries.claim(**key, now=clock()) for _ in range(5)))
+    assert len({c.notification_id for c in claims}) == 1
+
+
+async def check_ack_token_is_one_time(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    assert len(raw) >= 43
+    first = await episodes.acknowledge_with_token(raw, now=clock())
+    assert (first.outcome, first.alert_id) == (AckOutcome.ACKNOWLEDGED, ep.alert_id)
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.acknowledged_by, stored.acknowledged_at) == ("acknowledged", None, clock())
+    assert (await episodes.acknowledge_with_token(raw, now=clock())).outcome == AckOutcome.ALREADY_ACKNOWLEDGED
+
+
+async def check_expired_and_unknown_tokens_change_nothing(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    assert (await episodes.acknowledge_with_token("x" * 43, now=clock())).outcome == AckOutcome.INVALID
+    clock.advance(86_401)
+    assert (await episodes.acknowledge_with_token(raw, now=clock())).outcome == AckOutcome.EXPIRED
+    assert (await episodes.get(ep.alert_id)).status == "open"
+
+
+async def check_claim_repage_wins_once(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    results = await asyncio.gather(
+        episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock()),
+        episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock()))
+    won = [r for r in results if r is not None]
+    assert len(won) == 1 and (won[0].repage_count, won[0].pages_requested) == (1, 2)
+
+
+async def check_ack_before_claim_blocks_the_repage(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    assert (await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock())).outcome == AckOutcome.ACKNOWLEDGED
+    assert await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock()) is None
+
+
+async def check_due_for_repage_respects_interval_and_budget(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    await episodes.mark_page_complete(ep.alert_id, page_seq=1, paged_at=clock())
+    clock.advance(899)
+    assert ep.alert_id not in {e.alert_id for e in await episodes.due_for_repage(now=clock(), after_seconds=900, max_repages=3)}
+    clock.advance(1)
+    assert ep.alert_id in {e.alert_id for e in await episodes.due_for_repage(now=clock(), after_seconds=900, max_repages=3)}
+    assert ep.alert_id not in {e.alert_id for e in await episodes.due_for_repage(now=clock(), after_seconds=900, max_repages=0)}
+
+
+async def check_correlation_lookup_and_latest(episodes, deliveries, clock) -> None:
+    user, old_turn = uuid4(), uuid4()
+    old = await open_episode(episodes, clock, user=user, turn=old_turn)
+    clock.advance(3600)
+    new = await open_episode(episodes, clock, user=user)
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, user)
+        assert (await episodes.find_by_correlation(tx, user, old_turn)).alert_id == old.alert_id
+        assert (await episodes.latest_for_user(tx, user)).alert_id == new.alert_id
+
+
+async def check_risk_windows_coalesce_per_user(episodes, deliveries, clock) -> None:
+    user = uuid4()
+    for level in ("ELEVATED", "ELEVATED", "HIGH"):
+        await episodes.record_risk(user_id=user, level=level, categories=["hopelessness"], now=clock())
+    assert user not in {w.user_id for w in await episodes.due_risk_windows(now=clock(), window_seconds=900)}
+    clock.advance(900)
+    [window] = [w for w in await episodes.due_risk_windows(now=clock(), window_seconds=900) if w.user_id == user]
+    assert (window.assessment_count, window.max_level, window.status) == (3, "HIGH", "pending")
+    await episodes.mark_risk_sent(user, now=clock())
+    restarted = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    assert (restarted.assessment_count, restarted.status) == (1, "pending")
+
+
+# Beyond the brief: the W1 readiness corrections and the WS-13.3 hand-offs, on both stores.
+async def acknowledged(episodes, clock, ep: CrisisEpisode) -> str:
+    """Acknowledge ``ep`` by link and return the used token."""
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    assert (await episodes.acknowledge_with_token(raw, now=clock())).outcome == AckOutcome.ACKNOWLEDGED
+    return raw
+
+
+async def raise_level(episodes, clock, ep: CrisisEpisode, **changes) -> None:
+    """What the pager does for a rise: a higher level, a new page, status open and a fresh re-page budget."""
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, ep.user_id)
+        found = await episodes.latest_for_user(tx, ep.user_id)
+        found = replace(found, max_level="CRITICAL", pages_requested=found.pages_requested + 1, status="open",
+                        repage_count=0, last_event_at=clock())
+        await episodes.save(tx, replace(found, **changes))
+
+
+async def _ack_during_transaction(episodes, clock, ep: CrisisEpisode, find) -> None:
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, ep.user_id)
+        found = await find(tx)
+        ack = asyncio.create_task(episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock()))
+        await asyncio.sleep(0.2)
+        assert not ack.done()  # the row is held until the decision commits
+        await episodes.save(tx, replace(found, sources=[*found.sources, "orchestrator-service"]))
+    assert (await asyncio.wait_for(ack, 10)).outcome == AckOutcome.ACKNOWLEDGED
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.sources) == ("acknowledged", ["safety-service", "orchestrator-service"])
+
+
+async def check_an_acknowledgement_between_find_and_save_survives(episodes, deliveries, clock) -> None:
+    turn = uuid4()
+    ep = await open_episode(episodes, clock, turn=turn)
+    await _ack_during_transaction(episodes, clock, ep, lambda tx: episodes.find_by_correlation(tx, ep.user_id, turn))
+    ep = await open_episode(episodes, clock)
+    await _ack_during_transaction(episodes, clock, ep, lambda tx: episodes.latest_for_user(tx, ep.user_id))
+
+
+async def check_save_writes_only_the_decision(episodes, deliveries, clock) -> None:
+    detected, turn = clock() - timedelta(hours=3), uuid4()
+    ep = replace(await open_episode(episodes, clock), alert_id=uuid4(), first_detected_at=detected)
+    async with episodes.transaction() as tx:
+        await episodes.insert(tx, ep)
+    clock.advance(60)
+    await episodes.mark_page_complete(ep.alert_id, page_seq=1, paged_at=clock())
+    await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock())
+    clinician, acked_at = uuid4(), clock()
+    await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=acked_at)
+    await episodes.mark_update_sent(ep.alert_id, now=acked_at)
+    clock.advance(60)
+    stale = replace(ep, first_detected_at=clock(), opened_at=clock(), last_event_at=clock(), pages_requested=2,
+                    correlation_ids=[*ep.correlation_ids, turn], sources=["safety-service", "orchestrator-service"],
+                    categories=["suicidal_ideation", "means_access"])
+    async with episodes.transaction() as tx:
+        await episodes.save(tx, stale)  # read before all of the above
+    stored = await episodes.get(ep.alert_id)
+    assert stored == replace(stale, first_detected_at=detected, opened_at=ep.opened_at, status="acknowledged",
+                             page_count=1, repage_count=1, last_paged_at=acked_at, acknowledged_by=clinician,
+                             acknowledged_at=acked_at, last_update_sent_at=acked_at)
+    with pytest.raises(LookupError):
+        async with episodes.transaction() as tx:
+            await episodes.save(tx, replace(ep, alert_id=uuid4()))
+
+
+async def check_a_rise_reopens_an_acknowledged_episode(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock())
+    clinician, acked_at = uuid4(), clock()
+    await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=acked_at)
+    clock.advance(300)
+    await raise_level(episodes, clock, ep)
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.max_level, stored.pages_requested, stored.repage_count) == ("open", "CRITICAL", 3, 0)
+    assert (stored.acknowledged_by, stored.acknowledged_at) == (clinician, acked_at)  # history is kept
+    clock.advance(900)
+    assert ep.alert_id in {e.alert_id for e in await episodes.due_for_repage(now=clock(), after_seconds=900, max_repages=3)}
+    assert (await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock())).repage_count == 1
+    second = uuid4()
+    assert (await episodes.acknowledge(ep.alert_id, clinician_id=second, now=clock())).outcome == AckOutcome.ACKNOWLEDGED
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.acknowledged_by, stored.acknowledged_at) == ("acknowledged", second, clock())
+
+
+async def _due(episodes, clock, ep: CrisisEpisode) -> bool:
+    return ep.alert_id in {e.alert_id for e in await episodes.due_for_repage(now=clock(), after_seconds=900, max_repages=3)}
+
+
+async def check_a_requested_page_restarts_the_repage_clock(episodes, deliveries, clock) -> None:
+    acked, exhausted, undelivered = [await open_episode(episodes, clock, level="HIGH") for _ in range(3)]
+    for ep in (acked, exhausted):
+        await episodes.mark_page_complete(ep.alert_id, page_seq=1, paged_at=clock())
+    await episodes.acknowledge(acked.alert_id, clinician_id=uuid4(), now=clock())
+    for count in range(3):
+        await episodes.claim_repage(exhausted.alert_id, expected_repage_count=count, now=clock())
+    clock.advance(1200)
+    for ep in (acked, exhausted, undelivered):
+        await raise_level(episodes, clock, ep)
+        stored = await episodes.get(ep.alert_id)
+        assert (stored.status, stored.repage_count, stored.last_paged_at) == ("open", 0, clock())
+        assert not await _due(episodes, clock, ep)  # the new page is still on its way
+    requested = clock()
+    clock.advance(899)
+    assert not any([await _due(episodes, clock, ep) for ep in (acked, exhausted, undelivered)])
+    clock.advance(1)
+    assert all([await _due(episodes, clock, ep) for ep in (acked, exhausted, undelivered)])
+    await episodes.claim_repage(acked.alert_id, expected_repage_count=0, now=clock())
+    await raise_level(episodes, clock, acked, last_event_at=requested)  # an older request never moves the clock back
+    assert (await episodes.get(acked.alert_id)).last_paged_at == clock()
+
+
+async def check_a_used_link_cannot_acknowledge_a_later_rise(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    used = await acknowledged(episodes, clock, ep)
+    await raise_level(episodes, clock, ep)
+    assert (await episodes.acknowledge_with_token(used, now=clock())).outcome == AckOutcome.EXPIRED
+    assert await episodes.peek_ack_token(used, now=clock()) is None
+    assert (await episodes.get(ep.alert_id)).status == "open"
+    await acknowledged(episodes, clock, ep)  # the link of the new page still works
+    assert (await episodes.get(ep.alert_id)).status == "acknowledged"
+
+
+async def check_a_resolved_episode_stays_resolved(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    first, resolved_at = uuid4(), clock()
+    done = await episodes.resolve(ep.alert_id, clinician_id=first, now=resolved_at)
+    assert (done.outcome, done.alert_id, done.at) == (AckOutcome.RESOLVED, ep.alert_id, resolved_at)
+    clock.advance(60)
+    for result in (await episodes.resolve(ep.alert_id, clinician_id=uuid4(), now=clock()),
+                   await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock()),
+                   await episodes.acknowledge_with_token(raw, now=clock())):
+        assert (result.outcome, result.at) == (AckOutcome.ALREADY_RESOLVED, resolved_at)
+    await raise_level(episodes, clock, ep)
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.resolved_by, stored.resolved_at) == ("resolved", first, resolved_at)
+    assert await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock()) is None
+
+
+async def check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported(episodes, deliveries, clock) -> None:
+    ep, first, acked_at = await open_episode(episodes, clock), uuid4(), clock()
+    done = await episodes.acknowledge(ep.alert_id, clinician_id=first, now=acked_at)
+    assert (done.outcome, done.alert_id, done.at) == (AckOutcome.ACKNOWLEDGED, ep.alert_id, acked_at)
+    clock.advance(60)
+    again = await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock())
+    assert (again.outcome, again.at) == (AckOutcome.ALREADY_ACKNOWLEDGED, acked_at)
+    assert (await episodes.get(ep.alert_id)).acknowledged_by == first
+    assert (await episodes.acknowledge(uuid4(), clinician_id=first, now=clock())).outcome == AckOutcome.NOT_FOUND
+    assert (await episodes.resolve(uuid4(), clinician_id=first, now=clock())).outcome == AckOutcome.NOT_FOUND
+    assert await episodes.get(uuid4()) is None
+
+
+async def check_peek_reads_the_episode_and_changes_nothing(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
+    before = await episodes.get(ep.alert_id)
+    for _ in range(2):
+        assert await episodes.peek_ack_token(raw, now=clock()) == before
+    assert await episodes.get(ep.alert_id) == before
+    assert await episodes.peek_ack_token("x" * 43, now=clock()) is None
+    assert (await episodes.acknowledge_with_token(raw, now=clock())).outcome == AckOutcome.ACKNOWLEDGED  # not used up
+    assert (await episodes.peek_ack_token(raw, now=clock())).status == "acknowledged"
+    clock.advance(86_401)
+    assert await episodes.peek_ack_token(raw, now=clock()) is None
+
+
+async def check_an_expired_link_is_refused_from_its_last_second(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    raw = await episodes.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=60)
+    clock.advance(60)
+    assert await episodes.peek_ack_token(raw, now=clock()) is None
+    assert (await episodes.acknowledge_with_token(raw, now=clock())).outcome == AckOutcome.EXPIRED
+
+
+async def check_pending_pages_are_listed_oldest_first(episodes, deliveries, clock) -> None:
+    waiting = await open_episode(episodes, clock)
+    clock.advance(60)
+    acked = await open_episode(episodes, clock)
+    await acknowledged(episodes, clock, acked)
+    clock.advance(60)
+    delivered, closed = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    await episodes.mark_page_complete(delivered.alert_id, page_seq=1, paged_at=clock())
+    await episodes.resolve(closed.alert_id, clinician_id=uuid4(), now=clock())
+    mine = {e.alert_id for e in (waiting, acked, delivered, closed)}
+    pending = [e for e in await episodes.pending_pages(limit=EVERYTHING) if e.alert_id in mine]
+    assert [e.alert_id for e in pending] == [waiting.alert_id, acked.alert_id]
+    assert len(await episodes.pending_pages(limit=1)) == 1
+    await episodes.claim_repage(delivered.alert_id, expected_repage_count=0, now=clock())
+    assert delivered.alert_id in {e.alert_id for e in await episodes.pending_pages(limit=EVERYTHING)}
+
+
+async def check_a_late_first_page_does_not_undo_a_newer_one(episodes, deliveries, clock) -> None:
+    ep, early = await open_episode(episodes, clock), clock()
+    clock.advance(30)
+    await episodes.mark_page_complete(ep.alert_id, page_seq=2, paged_at=clock())
+    await episodes.mark_page_complete(ep.alert_id, page_seq=1, paged_at=early)
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.page_count, stored.last_paged_at) == (2, clock())
+
+
+async def check_listing_is_newest_first_and_open_episodes_are_counted(episodes, deliveries, clock) -> None:
+    before = await episodes.count_open()
+    old = await open_episode(episodes, clock)
+    clock.advance(1)
+    new, acked = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    await acknowledged(episodes, clock, acked)
+    assert await episodes.count_open() == before + 2
+    mine = {old.alert_id, new.alert_id, acked.alert_id}
+    listed = [e for e in await episodes.list_episodes(statuses=["open"], limit=EVERYTHING) if e.alert_id in mine]
+    assert [e.alert_id for e in listed] == [new.alert_id, old.alert_id]
+    both = await episodes.list_episodes(statuses=["open", "acknowledged"], limit=EVERYTHING)
+    assert mine <= {e.alert_id for e in both}
+    assert len(await episodes.list_episodes(statuses=["open"], limit=1)) == 1
+
+
+async def check_a_reused_turn_id_finds_the_latest_episode_of_that_user_only(episodes, deliveries, clock) -> None:
+    user, turn = uuid4(), uuid4()
+    await open_episode(episodes, clock, user=user, turn=turn)
+    clock.advance(60)
+    latest = await open_episode(episodes, clock, user=user, turn=turn)
+    clock.advance(60)
+    await open_episode(episodes, clock, turn=turn)  # another user
+    async with episodes.transaction() as tx:
+        assert (await episodes.find_by_correlation(tx, user, turn)).alert_id == latest.alert_id
+        assert await episodes.find_by_correlation(tx, uuid4(), turn) is None
+        assert await episodes.latest_for_user(tx, uuid4()) is None
+
+
+async def check_a_failed_transaction_stores_nothing(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    fresh = replace(ep, alert_id=uuid4())
+    with pytest.raises(ConnectionError):
+        async with episodes.transaction() as tx:
+            await episodes.insert(tx, fresh)
+            await episodes.save(tx, replace(ep, sources=["orchestrator-service"]))
+            raise ConnectionError("synthetic")
+    assert await episodes.get(fresh.alert_id) is None and await episodes.get(ep.alert_id) == ep
+
+
+async def check_returned_episodes_are_copies(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    for held in (ep, await episodes.get(ep.alert_id)):
+        held.status = "resolved"
+        held.sources.append("changed")
+    stored = await episodes.get(ep.alert_id)
+    assert (stored.status, stored.sources) == ("open", ["safety-service"])
+
+
+async def check_levels_below_high_are_never_an_episode(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    for bad in (replace(ep, alert_id=uuid4(), max_level="ELEVATED"), replace(ep, alert_id=uuid4(), status="closed")):
+        with pytest.raises(ValueError):
+            async with episodes.transaction() as tx:
+                await episodes.insert(tx, bad)
+        assert await episodes.get(bad.alert_id) is None
+
+
+async def check_a_late_failure_never_reopens_a_delivered_page(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+    slow, fast = await deliveries.claim(**key, now=clock()), await deliveries.claim(**key, now=clock())
+    await deliveries.record_attempt(fast, delivered=True, error_code=None, duration_ms=5, now=clock())
+    await deliveries.record_attempt(slow, delivered=False, error_code="TimeoutError", duration_ms=8000, now=clock())
+    again = await deliveries.claim(**key, now=clock())
+    assert (again.already_delivered, again.attempt_number) == (True, 3)
+    assert await deliveries.page_status(alert_id=ep.alert_id, page_seq=1) == {("a" * 64, "email"): "DELIVERED"}
+
+
+async def check_every_recipient_channel_and_alert_has_its_own_record(episodes, deliveries, clock) -> None:
+    ep, other = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    a, b = "a" * 64, "b" * 64
+    key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+    first = await deliveries.claim(**key, now=clock())
+    await deliveries.record_attempt(first, delivered=True, error_code=None, duration_ms=5, now=clock())
+    keys = {"recipient": dict(key, recipient_hash=b), "channel": dict(key, channel="sms"),
+            "alert": dict(key, alert_id=other.alert_id, subject_user_id=other.user_id)}
+    claims = {name: await deliveries.claim(**changed, now=clock()) for name, changed in keys.items()}
+    for name, claim in claims.items():  # the first delivery must not count for any of them
+        assert (claim.already_delivered, claim.attempt_number) == (False, 1), name
+    assert len({first.notification_id, *(c.notification_id for c in claims.values())}) == 4
+    await deliveries.record_attempt(claims["recipient"], delivered=False, error_code="TimeoutError", duration_ms=9, now=clock())
+    again = await deliveries.claim(**keys["recipient"], now=clock())
+    assert (again.notification_id, again.already_delivered, again.attempt_number) == (claims["recipient"].notification_id, False, 2)
+    for name in ("channel", "alert"):
+        again = await deliveries.claim(**keys[name], now=clock())
+        assert (again.notification_id, again.already_delivered, again.attempt_number) == (claims[name].notification_id, False, 1), name
+    assert await deliveries.page_status(alert_id=ep.alert_id, page_seq=1) == {
+        (a, "email"): "DELIVERED", (b, "email"): "FAILED", (a, "sms"): "PENDING"}
+    assert await deliveries.page_status(alert_id=other.alert_id, page_seq=1) == {(a, "email"): "PENDING"}
+    assert await deliveries.page_status(alert_id=ep.alert_id, page_seq=2) == {}
+
+
+async def check_a_page_without_its_full_key_is_refused(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
+    for bad in ({"alert_id": None}, {"page_seq": None}, {"recipient_hash": None}, {"recipient_hash": "a" * 63},
+                {"recipient_hash": "clin-a@test.invalid"}):
+        with pytest.raises(ValueError):
+            await deliveries.claim(**dict(key, **bad), now=clock())
+    assert await deliveries.page_status(alert_id=ep.alert_id, page_seq=1) == {}
+    with pytest.raises(ValueError):
+        await episodes.issue_ack_token(ep.alert_id, recipient_hash="clin-a@test.invalid", now=clock(), ttl_seconds=60)
+
+
+async def check_updates_and_digests_are_never_taken_for_duplicates(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock)
+    update = dict(KEY, kind="crisis_update", template_id="crisis_update", alert_id=ep.alert_id, subject_user_id=ep.user_id)
+    digest = dict(KEY, kind="risk_digest", template_id="risk_alert", subject_user_id=ep.user_id)
+    for key in (update, digest):
+        first = await deliveries.claim(**key, now=clock())
+        await deliveries.record_attempt(first, delivered=True, error_code=None, duration_ms=5, now=clock())
+        second = await deliveries.claim(**key, now=clock())
+        assert second.notification_id != first.notification_id and not second.already_delivered
+
+
+async def check_a_failed_risk_digest_is_retried_until_the_budget_ends(episodes, deliveries, clock) -> None:
+    user = uuid4()
+    await episodes.record_risk(user_id=user, level="HIGH", categories=["means_access"], now=clock())
+    first = await episodes.mark_risk_failed_attempt(user, max_attempts=2)
+    assert (first.attempts, first.status) == (1, "pending")
+    lower = await episodes.record_risk(user_id=user, level="ELEVATED", categories=["hopelessness", "means_access"], now=clock())
+    assert (lower.max_level, lower.categories, lower.attempts) == ("HIGH", ["hopelessness", "means_access"], 1)
+    last = await episodes.mark_risk_failed_attempt(user, max_attempts=2)
+    assert (last.attempts, last.status) == (2, "failed")
+    assert user not in {w.user_id for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING)}
+    clock.advance(5)
+    fresh = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    assert (fresh.max_level, fresh.categories, fresh.attempts, fresh.status) == ("ELEVATED", [], 0, "pending")
+    assert (fresh.window_started_at, fresh.sent_at) == (clock(), None)
+    with pytest.raises(LookupError):
+        await episodes.mark_risk_failed_attempt(uuid4(), max_attempts=2)
+    with pytest.raises(ValueError):
+        await episodes.record_risk(user_id=user, level="WORRYING", categories=[], now=clock())
+
+
+async def check_a_risk_recorded_while_the_digest_is_sent_is_kept(episodes, deliveries, clock) -> None:
+    user = uuid4()
+    sent = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    await episodes.record_risk(user_id=user, level="ELEVATED", categories=["means_access"], now=clock())
+    await episodes.mark_risk_sent(user, now=clock(), assessment_count=sent.assessment_count)
+    [window] = [w for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING) if w.user_id == user]
+    await episodes.mark_risk_sent(user, now=clock(), assessment_count=window.assessment_count)
+    assert user not in {w.user_id for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING)}
+
+
+async def check_concurrent_risks_are_all_counted(episodes, deliveries, clock) -> None:
+    user = uuid4()
+    await asyncio.gather(*(episodes.record_risk(user_id=user, level="ELEVATED", categories=[c], now=clock()) for c in "abcde"))
+    [window] = [w for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING) if w.user_id == user]
+    assert (window.assessment_count, window.categories) == (5, ["a", "b", "c", "d", "e"])
+
+
+CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
+          check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
+          check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
+          check_correlation_lookup_and_latest, check_risk_windows_coalesce_per_user,
+          check_an_acknowledgement_between_find_and_save_survives,
+          check_save_writes_only_the_decision,
+          check_a_rise_reopens_an_acknowledged_episode,
+          check_a_requested_page_restarts_the_repage_clock,
+          check_a_used_link_cannot_acknowledge_a_later_rise,
+          check_a_resolved_episode_stays_resolved,
+          check_the_first_acknowledger_is_kept_and_unknown_alerts_are_reported,
+          check_peek_reads_the_episode_and_changes_nothing,
+          check_an_expired_link_is_refused_from_its_last_second,
+          check_pending_pages_are_listed_oldest_first,
+          check_a_late_first_page_does_not_undo_a_newer_one,
+          check_listing_is_newest_first_and_open_episodes_are_counted,
+          check_a_reused_turn_id_finds_the_latest_episode_of_that_user_only,
+          check_a_failed_transaction_stores_nothing,
+          check_returned_episodes_are_copies,
+          check_levels_below_high_are_never_an_episode,
+          check_a_late_failure_never_reopens_a_delivered_page,
+          check_every_recipient_channel_and_alert_has_its_own_record,
+          check_a_page_without_its_full_key_is_refused,
+          check_updates_and_digests_are_never_taken_for_duplicates,
+          check_a_failed_risk_digest_is_retried_until_the_budget_ends,
+          check_a_risk_recorded_while_the_digest_is_sent_is_kept,
+          check_concurrent_risks_are_all_counted]

@@ -162,3 +162,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.4) WS-13.8 and WS-18: handlers of one consumer now run concurrently across partitions, so any shared handler state must allow that. Order within a partition is kept.
 - [ ] (from WS-06.4) WS-06.13: the OffsetTracker pruning now concerns a class the consumer no longer uses; prune it or retire it there.
 - [ ] (from WS-06.4) Integrator: WS-06.6 runs in another worktree and shares suites. After landing both, re-run tests/solace_events, tests/realinfra/event-plane, and the notification and analytics suites.
+- [ ] (from WS-13.4) WS-13.6: set first_detected_at from the event's detection time on OPEN; insert() stores it and save() never changes it.
+- [ ] (from WS-13.4) WS-13.6: for a rise on an acknowledged episode, and for the exhausted re-page case, decide_episode sets status='open', repage_count=0 and pages_requested+1 in one save(). Without the extra page, save() ignores status and repage_count.
+- [ ] (from WS-13.4) WS-13.6: claim() shares a record but is not a lock; the in-process guard per (alert_id, page_seq) is still needed.
+- [ ] (from WS-13.4) WS-13.6: call pending_pages with a high limit and order by last try in the pager.
+- [ ] (from WS-13.4) WS-13.6 / WS-13.8 / WS-13.10: inside transaction() call only the tx methods, get and the listings; the others wait for the row or lock the transaction holds.
+- [ ] (from WS-13.4) WS-13.8: pass assessment_count=window.assessment_count to mark_risk_sent, or assessments recorded during the send are dropped from the digest.
+- [ ] (from WS-13.4) WS-13.9: peek_ack_token(raw, *, now) exists on the Protocol and both stores. Consider sending the level shown with the confirm form and refusing a POST when it has risen since.
+- [ ] (from WS-13.4) Unassigned: purge expired crisis_alert_ack_tokens rows.
+- [ ] (from WS-13.4) WS-13.6: a decision that requests a page must set last_event_at = now (the plan already says so for ESCALATE); an older event time would make the new page due for re-paging too early. last_paged_at is the re-page clock, not proof of a delivery.
+- [ ] (from WS-13.4) WS-13.7: EmailChannel returns the relay's free-text reply to DATA as DeliveryResult.message_id. Return a clean id (letters, digits, _ and -) instead, and never log that reply.

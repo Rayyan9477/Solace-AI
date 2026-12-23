@@ -1,0 +1,548 @@
+"""
+Solace-AI Notification Service - Crisis episodes, one-time acknowledgement links and risk windows (MVP-082, MVP-156).
+
+notification-service is the system of record of a crisis episode (IF-09, slot 015). The pager decides inside
+``transaction()``; acknowledgements and the sweeps change single rows outside it. The tables are not under row level
+security (IF-03): consumers, sweeps and anonymous link clicks have no user context.
+"""
+from __future__ import annotations
+
+import asyncio
+import secrets
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, fields, replace
+from datetime import datetime, timedelta
+from typing import Any, Protocol
+from uuid import UUID
+
+from solace_clinical.fusion import level_rank
+from solace_common.enums import CrisisLevel
+
+from ..domain.episodes import AckOutcome, AckResult, CrisisEpisode, RiskWindow, hash_ack_token
+from .delivery_repository import require_recipient_hash
+
+_EPISODE_LEVELS = frozenset({"HIGH", "CRITICAL"})
+_EPISODE_STATUSES = frozenset({"open", "acknowledged", "resolved"})
+_LEVELS = [level.value for level in sorted(CrisisLevel, key=level_rank)]
+
+
+def _require_storable(episode: CrisisEpisode) -> None:
+    """The CHECK constraints of slot 015, so that development fails on the same input as Postgres."""
+    if episode.max_level not in _EPISODE_LEVELS or episode.status not in _EPISODE_STATUSES:
+        raise ValueError("a crisis episode is HIGH or CRITICAL, and open, acknowledged or resolved")
+
+
+def _closed(episode: CrisisEpisode) -> AckResult | None:
+    """The answer when there is nothing left to acknowledge. Status decides: a rise reopens and keeps the history."""
+    if episode.status == "resolved":
+        return AckResult(AckOutcome.ALREADY_RESOLVED, episode.alert_id, episode.resolved_at)
+    if episode.status == "acknowledged":
+        return AckResult(AckOutcome.ALREADY_ACKNOWLEDGED, episode.alert_id, episode.acknowledged_at)
+    return None
+
+
+class CrisisAlertRepository(Protocol):
+    """Episodes, links and risk windows. Both implementations keep ``tests/notification_repo_contract.py``.
+
+    ``find_by_correlation`` and ``latest_for_user`` hold the row until the transaction ends, so an acknowledgement
+    waits for the decision instead of being overwritten. Do not call the methods without ``tx`` inside it, except
+    ``get`` and the listings: the others would wait for the transaction that is waiting for them.
+    """
+
+    def transaction(self) -> AbstractAsyncContextManager[Any]:
+        """One decision. It is stored when the block ends and dropped when the block raises."""
+        ...
+
+    async def lock_user(self, tx: Any, user_id: UUID) -> None:
+        """Serialize the decisions about one user; call it first."""
+        ...
+
+    async def find_by_correlation(self, tx: Any, user_id: UUID, correlation_id: UUID) -> CrisisEpisode | None:
+        """The latest episode of this user that already holds this turn, in any status."""
+        ...
+
+    async def latest_for_user(self, tx: Any, user_id: UUID) -> CrisisEpisode | None:
+        """The episode of this user with the latest event, in any status."""
+        ...
+
+    async def insert(self, tx: Any, episode: CrisisEpisode) -> None: ...
+
+    async def save(self, tx: Any, episode: CrisisEpisode) -> None:
+        """Store a decision: level, pages requested, turns, sources, categories and the time of the last event.
+
+        Only a decision that requests another page may also reopen an acknowledged episode and set ``repage_count``. It
+        restarts the re-page clock at ``last_event_at``, as ``claim_repage`` does, so the new page gets its full time.
+        Everything else belongs to other writers and is left as stored: an acknowledgement, a completed page, a
+        resolution and ``first_detected_at``. Raises ``LookupError`` when the episode does not exist.
+        """
+        ...
+
+    async def get(self, alert_id: UUID) -> CrisisEpisode | None: ...
+
+    async def mark_page_complete(self, alert_id: UUID, *, page_seq: int, paged_at: datetime) -> None:
+        """Page ``page_seq`` reached a clinician. A late report of an earlier page changes nothing."""
+        ...
+
+    async def issue_ack_token(self, alert_id: UUID, *, recipient_hash: str, now: datetime, ttl_seconds: int) -> str:
+        """Return a new one-time token for one recipient. Only its hash is stored, so it cannot be shown again."""
+        ...
+
+    async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+        """The episode of a link that still means something, else ``None``. Never writes (mail scanners follow links)."""
+        ...
+
+    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+        """Acknowledge by link; who clicked is unknown, so ``acknowledged_by`` is empty.
+
+        A link that was already used answers ``EXPIRED`` when a rise has reopened its episode: it was sent for the
+        lower level and must not silence the new page.
+        """
+        ...
+
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
+
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
+
+    async def list_episodes(self, *, statuses: Sequence[str], limit: int = 100) -> list[CrisisEpisode]:
+        """Newest first, for display. Use ``pending_pages`` for the retry sweep: this list hides the oldest episodes."""
+        ...
+
+    async def pending_pages(self, *, limit: int = 100) -> list[CrisisEpisode]:
+        """Open and acknowledged episodes with a page that reached no clinician yet, the longest waiting first."""
+        ...
+
+    async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
+        """Open episodes nobody acknowledged within ``after_seconds`` of the last page, while re-pages are left.
+
+        The last page is the latest one that was requested or completed; before that, the opening counts.
+        """
+        ...
+
+    async def claim_repage(self, alert_id: UUID, *, expected_repage_count: int, now: datetime) -> CrisisEpisode | None:
+        """Request one re-page. ``None`` when the episode is no longer open or another sweep was first."""
+        ...
+
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None: ...
+
+    async def count_open(self) -> int: ...
+
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
+        """Add one assessment to the user's pending window, or start a new one after it was sent or given up."""
+        ...
+
+    async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]: ...
+
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
+        """Close the window. Pass the count that was reported: when more arrived meanwhile, the window stays pending."""
+        ...
+
+    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
+        """Count one failed attempt; the window is ``failed`` at ``max_attempts``. ``LookupError`` without a window."""
+        ...
+
+
+_EPISODE_COLUMNS = [f.name for f in fields(CrisisEpisode)]
+_SELECT_EPISODE = f"SELECT {', '.join(_EPISODE_COLUMNS)} FROM crisis_alerts"  # noqa: S608 - names of the dataclass
+_INSERT_EPISODE = (f"INSERT INTO crisis_alerts ({', '.join(_EPISODE_COLUMNS)}) "  # noqa: S608 - as above
+                   f"VALUES ({', '.join(f'${i}' for i in range(1, len(_EPISODE_COLUMNS) + 1))})")
+_RETURNING_EPISODE = f" RETURNING {', '.join(_EPISODE_COLUMNS)}"
+_WINDOW_COLUMNS = ", ".join(f.name for f in fields(RiskWindow))
+_SELECT_WINDOW = f"SELECT {_WINDOW_COLUMNS} FROM risk_alert_windows"  # noqa: S608 - as above
+_RETURNING_WINDOW = f" RETURNING {_WINDOW_COLUMNS}"
+_LATEST_FOR_UPDATE = " ORDER BY last_event_at DESC, opened_at DESC, alert_id LIMIT 1 FOR UPDATE"
+
+
+def _episode(row: Any) -> CrisisEpisode | None:
+    return None if row is None else CrisisEpisode(**dict(row))
+
+
+class PostgresCrisisAlertRepository:
+    """``crisis_alerts``, ``crisis_alert_ack_tokens`` and ``risk_alert_windows`` as ``solace_app``."""
+
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[Any]:
+        async with self._pool.acquire() as conn, conn.transaction():
+            yield conn
+
+    async def lock_user(self, tx: Any, user_id: UUID) -> None:
+        await tx.execute("SELECT pg_advisory_xact_lock(hashtext('crisis_alerts:' || $1::text))", str(user_id))
+
+    async def find_by_correlation(self, tx: Any, user_id: UUID, correlation_id: UUID) -> CrisisEpisode | None:
+        return _episode(await tx.fetchrow(
+            _SELECT_EPISODE + " WHERE user_id = $1 AND correlation_ids @> ARRAY[$2]::uuid[]" + _LATEST_FOR_UPDATE,
+            user_id, correlation_id))
+
+    async def latest_for_user(self, tx: Any, user_id: UUID) -> CrisisEpisode | None:
+        return _episode(await tx.fetchrow(_SELECT_EPISODE + " WHERE user_id = $1" + _LATEST_FOR_UPDATE, user_id))
+
+    async def insert(self, tx: Any, episode: CrisisEpisode) -> None:
+        _require_storable(episode)
+        await tx.execute(_INSERT_EPISODE, *(getattr(episode, name) for name in _EPISODE_COLUMNS))
+
+    async def save(self, tx: Any, episode: CrisisEpisode) -> None:
+        _require_storable(episode)
+        saved = await tx.fetchval(
+            "UPDATE crisis_alerts SET max_level = $2, correlation_ids = $3, sources = $4, categories = $5, "
+            "last_event_at = $6, pages_requested = $7, "
+            "status = CASE WHEN $7 > pages_requested AND status = 'acknowledged' AND $8 = 'open' THEN 'open' ELSE status END, "
+            "repage_count = CASE WHEN $7 > pages_requested THEN $9 ELSE repage_count END, "
+            "last_paged_at = CASE WHEN $7 > pages_requested THEN GREATEST(last_paged_at, $6) ELSE last_paged_at END "
+            "WHERE alert_id = $1 RETURNING alert_id",
+            episode.alert_id, episode.max_level, episode.correlation_ids, episode.sources, episode.categories,
+            episode.last_event_at, episode.pages_requested, episode.status, episode.repage_count)
+        if saved is None:
+            raise LookupError("the crisis episode to save does not exist")
+
+    async def get(self, alert_id: UUID) -> CrisisEpisode | None:
+        async with self._pool.acquire() as conn:
+            return _episode(await conn.fetchrow(_SELECT_EPISODE + " WHERE alert_id = $1", alert_id))
+
+    async def mark_page_complete(self, alert_id: UUID, *, page_seq: int, paged_at: datetime) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE crisis_alerts SET page_count = GREATEST(page_count, $2), "
+                               "last_paged_at = GREATEST(last_paged_at, $3) WHERE alert_id = $1", alert_id, page_seq, paged_at)
+
+    async def issue_ack_token(self, alert_id: UUID, *, recipient_hash: str, now: datetime, ttl_seconds: int) -> str:
+        require_recipient_hash(recipient_hash)
+        raw = secrets.token_urlsafe(32)
+        async with self._pool.acquire() as conn:
+            await conn.execute("INSERT INTO crisis_alert_ack_tokens (token_hash, alert_id, recipient_hash, issued_at, expires_at) "
+                               "VALUES ($1, $2, $3, $4, $5)",
+                               hash_ack_token(raw), alert_id, recipient_hash, now, now + timedelta(seconds=ttl_seconds))
+        return raw
+
+    async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+        async with self._pool.acquire() as conn:
+            return _episode(await conn.fetchrow(
+                _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
+                "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
+                hash_ack_token(raw), now))
+
+    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+        token_hash = hash_ack_token(raw)
+        async with self._pool.acquire() as conn, conn.transaction():
+            token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
+                                        token_hash)
+            if token is None:
+                return AckResult(AckOutcome.INVALID)
+            if token["expires_at"] <= now:
+                return AckResult(AckOutcome.EXPIRED)
+            episode = await self._lock_episode(conn, token["alert_id"])
+            if episode is None:
+                return AckResult(AckOutcome.INVALID)
+            if (closed := _closed(episode)) is not None:
+                return closed
+            # After the episode lock: of two clicks on one link, the second sees the first.
+            unused = await conn.fetchval("UPDATE crisis_alert_ack_tokens SET used_at = $2 "
+                                         "WHERE token_hash = $1 AND used_at IS NULL RETURNING true", token_hash, now)
+            if not unused:
+                return AckResult(AckOutcome.EXPIRED)
+            return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
+
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+        async with self._pool.acquire() as conn, conn.transaction():
+            episode = await self._lock_episode(conn, alert_id)
+            if episode is None:
+                return AckResult(AckOutcome.NOT_FOUND)
+            return _closed(episode) or await self._acknowledge(
+                conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
+
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+        async with self._pool.acquire() as conn, conn.transaction():
+            episode = await self._lock_episode(conn, alert_id)
+            if episode is None:
+                return AckResult(AckOutcome.NOT_FOUND)
+            if episode.status == "resolved":
+                return AckResult(AckOutcome.ALREADY_RESOLVED, alert_id, episode.resolved_at)
+            await conn.execute("UPDATE crisis_alerts SET status = 'resolved', resolved_by = $2, resolved_at = $3 "
+                               "WHERE alert_id = $1", alert_id, clinician_id, now)
+            return AckResult(AckOutcome.RESOLVED, alert_id, now)
+
+    @staticmethod
+    async def _lock_episode(conn: Any, alert_id: UUID) -> CrisisEpisode | None:
+        return _episode(await conn.fetchrow(_SELECT_EPISODE + " WHERE alert_id = $1 FOR UPDATE", alert_id))
+
+    @staticmethod
+    async def _acknowledge(conn: Any, alert_id: UUID, *, clinician_id: UUID | None, token_hash: str | None,
+                           now: datetime) -> AckResult:
+        await conn.execute("UPDATE crisis_alerts SET status = 'acknowledged', acknowledged_by = $2, acknowledged_at = $3, "
+                           "ack_token_hash = $4 WHERE alert_id = $1", alert_id, clinician_id, now, token_hash)
+        return AckResult(AckOutcome.ACKNOWLEDGED, alert_id, now)
+
+    async def list_episodes(self, *, statuses: Sequence[str], limit: int = 100) -> list[CrisisEpisode]:
+        return await self._episodes(" WHERE status = ANY($1::text[]) ORDER BY opened_at DESC, alert_id LIMIT $2",
+                                    list(statuses), limit)
+
+    async def pending_pages(self, *, limit: int = 100) -> list[CrisisEpisode]:
+        return await self._episodes(" WHERE status IN ('open', 'acknowledged') AND pages_requested > page_count "
+                                    "ORDER BY last_event_at, alert_id LIMIT $1", limit)
+
+    async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
+        return await self._episodes(" WHERE status = 'open' AND repage_count < $1 AND COALESCE(last_paged_at, opened_at) <= $2 "
+                                    "ORDER BY COALESCE(last_paged_at, opened_at), alert_id",
+                                    max_repages, now - timedelta(seconds=after_seconds))
+
+    async def _episodes(self, where: str, *args: Any) -> list[CrisisEpisode]:
+        async with self._pool.acquire() as conn:
+            return [CrisisEpisode(**dict(row)) for row in await conn.fetch(_SELECT_EPISODE + where, *args)]
+
+    async def claim_repage(self, alert_id: UUID, *, expected_repage_count: int, now: datetime) -> CrisisEpisode | None:
+        async with self._pool.acquire() as conn:
+            return _episode(await conn.fetchrow(
+                "UPDATE crisis_alerts SET repage_count = repage_count + 1, pages_requested = pages_requested + 1, "  # noqa: S608 - dataclass names
+                "last_paged_at = $3 WHERE alert_id = $1 AND status = 'open' AND repage_count = $2" + _RETURNING_EPISODE,
+                alert_id, expected_repage_count, now))
+
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1", alert_id, now)
+
+    async def count_open(self) -> int:
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval("SELECT count(*) FROM crisis_alerts WHERE status = 'open'")
+
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
+        level_rank(level)  # an unknown level raises ValueError here, and would sort as NULL in the statement
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "INSERT INTO risk_alert_windows AS w (user_id, window_started_at, last_event_at, max_level, assessment_count, "  # noqa: S608 - as above
+                "categories) VALUES ($1, $2, $2, $3, 1, $4) ON CONFLICT (user_id) DO UPDATE SET "
+                "last_event_at = $2, status = 'pending', sent_at = NULL, "
+                "window_started_at = CASE WHEN w.status = 'pending' THEN w.window_started_at ELSE $2 END, "
+                "attempts = CASE WHEN w.status = 'pending' THEN w.attempts ELSE 0 END, "
+                "assessment_count = CASE WHEN w.status = 'pending' THEN w.assessment_count + 1 ELSE 1 END, "
+                "max_level = CASE WHEN w.status = 'pending' AND array_position($5::text[], w.max_level::text) "
+                "> array_position($5::text[], $3::text) THEN w.max_level ELSE $3 END, "
+                "categories = CASE WHEN w.status = 'pending' "
+                "THEN ARRAY(SELECT DISTINCT c COLLATE \"C\" FROM unnest(w.categories || $4::text[]) AS c ORDER BY 1) ELSE $4 END"
+                + _RETURNING_WINDOW,
+                user_id, now, level, sorted(set(categories)), _LEVELS)
+        return RiskWindow(**dict(row))
+
+    async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                _SELECT_WINDOW + " WHERE status = 'pending' AND window_started_at <= $1 ORDER BY window_started_at, user_id LIMIT $2",
+                now - timedelta(seconds=window_seconds), limit)
+        return [RiskWindow(**dict(row)) for row in rows]
+
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute("UPDATE risk_alert_windows SET status = 'sent', sent_at = $2 WHERE user_id = $1 "
+                               "AND status = 'pending' AND assessment_count = COALESCE($3, assessment_count)",
+                               user_id, now, assessment_count)
+
+    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE risk_alert_windows SET attempts = attempts + 1, "  # noqa: S608 - as above
+                "status = CASE WHEN status = 'pending' AND attempts + 1 >= $2 THEN 'failed' ELSE status END "
+                "WHERE user_id = $1" + _RETURNING_WINDOW, user_id, max_attempts)
+        if row is None:
+            raise LookupError("no risk window for this user")
+        return RiskWindow(**dict(row))
+
+
+@dataclass
+class _Token:
+    alert_id: UUID
+    expires_at: datetime
+    used_at: datetime | None = None
+
+
+def _copy(episode: CrisisEpisode) -> CrisisEpisode:
+    return replace(episode, correlation_ids=list(episode.correlation_ids), sources=list(episode.sources),
+                   categories=list(episode.categories))
+
+
+def _event_order(episode: CrisisEpisode) -> tuple[datetime, datetime]:
+    return episode.last_event_at, episode.opened_at
+
+
+def _paged_or_opened(episode: CrisisEpisode) -> datetime:
+    return episode.last_paged_at or episode.opened_at
+
+
+class InMemoryCrisisAlertRepository:
+    """Development and test only: a restart loses every open crisis.
+
+    One lock stands in for the row and user locks. A transaction works on its own copy of the store (``tx``), which
+    replaces the store when the block ends, so readers never see a decision that may still be dropped.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._episodes: dict[UUID, CrisisEpisode] = {}
+        self._tokens: dict[str, _Token] = {}
+        self._windows: dict[UUID, RiskWindow] = {}
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[Any]:
+        async with self._lock:
+            working = dict(self._episodes)
+            yield working
+            self._episodes = working
+
+    async def lock_user(self, tx: Any, user_id: UUID) -> None:
+        """``transaction()`` already holds the only lock."""
+
+    async def find_by_correlation(self, tx: Any, user_id: UUID, correlation_id: UUID) -> CrisisEpisode | None:
+        found = [e for e in tx.values() if e.user_id == user_id and correlation_id in e.correlation_ids]
+        return _copy(max(found, key=_event_order)) if found else None
+
+    async def latest_for_user(self, tx: Any, user_id: UUID) -> CrisisEpisode | None:
+        found = [e for e in tx.values() if e.user_id == user_id]
+        return _copy(max(found, key=_event_order)) if found else None
+
+    async def insert(self, tx: Any, episode: CrisisEpisode) -> None:
+        _require_storable(episode)
+        if episode.alert_id in tx:
+            raise ValueError("this crisis episode is already stored")
+        tx[episode.alert_id] = _copy(episode)
+
+    async def save(self, tx: Any, episode: CrisisEpisode) -> None:
+        _require_storable(episode)
+        stored = tx.get(episode.alert_id)
+        if stored is None:
+            raise LookupError("the crisis episode to save does not exist")
+        new_page = episode.pages_requested > stored.pages_requested
+        reopened = new_page and stored.status == "acknowledged" and episode.status == "open"
+        tx[episode.alert_id] = _copy(replace(
+            stored, max_level=episode.max_level, correlation_ids=episode.correlation_ids, sources=episode.sources,
+            categories=episode.categories, last_event_at=episode.last_event_at, pages_requested=episode.pages_requested,
+            status="open" if reopened else stored.status,
+            repage_count=episode.repage_count if new_page else stored.repage_count,
+            last_paged_at=max(stored.last_paged_at or episode.last_event_at, episode.last_event_at) if new_page
+            else stored.last_paged_at))
+
+    async def get(self, alert_id: UUID) -> CrisisEpisode | None:
+        stored = self._episodes.get(alert_id)
+        return _copy(stored) if stored is not None else None
+
+    async def _change(self, alert_id: UUID, change: Callable[[CrisisEpisode], dict[str, Any]]) -> None:
+        async with self._lock:
+            stored = self._episodes.get(alert_id)
+            if stored is not None:
+                self._episodes[alert_id] = replace(stored, **change(stored))
+
+    async def mark_page_complete(self, alert_id: UUID, *, page_seq: int, paged_at: datetime) -> None:
+        await self._change(alert_id, lambda e: {"page_count": max(e.page_count, page_seq),
+                                                "last_paged_at": max(e.last_paged_at or paged_at, paged_at)})
+
+    async def issue_ack_token(self, alert_id: UUID, *, recipient_hash: str, now: datetime, ttl_seconds: int) -> str:
+        require_recipient_hash(recipient_hash)
+        raw = secrets.token_urlsafe(32)
+        async with self._lock:
+            if alert_id not in self._episodes:
+                raise LookupError("no crisis episode for this link")
+            self._tokens[hash_ack_token(raw)] = _Token(alert_id, now + timedelta(seconds=ttl_seconds))
+        return raw
+
+    async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+        token = self._tokens.get(hash_ack_token(raw))
+        if token is None or token.expires_at <= now:
+            return None
+        episode = await self.get(token.alert_id)
+        return None if episode is None or (token.used_at is not None and episode.status == "open") else episode
+
+    async def acknowledge_with_token(self, raw: str, *, now: datetime) -> AckResult:
+        async with self._lock:
+            token = self._tokens.get(hash_ack_token(raw))
+            if token is None:
+                return AckResult(AckOutcome.INVALID)
+            if token.expires_at <= now:
+                return AckResult(AckOutcome.EXPIRED)
+            episode = self._episodes[token.alert_id]
+            if (closed := _closed(episode)) is not None:
+                return closed
+            if token.used_at is not None:
+                return AckResult(AckOutcome.EXPIRED)
+            token.used_at = now
+            return self._acknowledge(episode, clinician_id=None, now=now)
+
+    async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+        async with self._lock:
+            episode = self._episodes.get(alert_id)
+            if episode is None:
+                return AckResult(AckOutcome.NOT_FOUND)
+            return _closed(episode) or self._acknowledge(episode, clinician_id=clinician_id, now=now)
+
+    def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
+        self._episodes[episode.alert_id] = replace(episode, status="acknowledged", acknowledged_by=clinician_id,
+                                                   acknowledged_at=now)
+        return AckResult(AckOutcome.ACKNOWLEDGED, episode.alert_id, now)
+
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+        async with self._lock:
+            episode = self._episodes.get(alert_id)
+            if episode is None:
+                return AckResult(AckOutcome.NOT_FOUND)
+            if episode.status == "resolved":
+                return AckResult(AckOutcome.ALREADY_RESOLVED, alert_id, episode.resolved_at)
+            self._episodes[alert_id] = replace(episode, status="resolved", resolved_by=clinician_id, resolved_at=now)
+            return AckResult(AckOutcome.RESOLVED, alert_id, now)
+
+    async def list_episodes(self, *, statuses: Sequence[str], limit: int = 100) -> list[CrisisEpisode]:
+        found = [e for e in self._episodes.values() if e.status in statuses]
+        return [_copy(e) for e in sorted(found, key=lambda e: e.opened_at, reverse=True)[:limit]]
+
+    async def pending_pages(self, *, limit: int = 100) -> list[CrisisEpisode]:
+        found = [e for e in self._episodes.values() if e.status != "resolved" and e.pages_requested > e.page_count]
+        return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
+
+    async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
+        before = now - timedelta(seconds=after_seconds)
+        found = [e for e in self._episodes.values()
+                 if e.status == "open" and e.repage_count < max_repages and _paged_or_opened(e) <= before]
+        return [_copy(e) for e in sorted(found, key=_paged_or_opened)]
+
+    async def claim_repage(self, alert_id: UUID, *, expected_repage_count: int, now: datetime) -> CrisisEpisode | None:
+        async with self._lock:
+            stored = self._episodes.get(alert_id)
+            if stored is None or stored.status != "open" or stored.repage_count != expected_repage_count:
+                return None
+            self._episodes[alert_id] = replace(stored, repage_count=stored.repage_count + 1,
+                                               pages_requested=stored.pages_requested + 1, last_paged_at=now)
+            return _copy(self._episodes[alert_id])
+
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
+        await self._change(alert_id, lambda e: {"last_update_sent_at": now})
+
+    async def count_open(self) -> int:
+        return sum(e.status == "open" for e in self._episodes.values())
+
+    # Risk windows: no method below yields, so each one is atomic without the lock.
+    async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
+        level_rank(level)
+        window = self._windows.get(user_id)
+        if window is None or window.status != "pending":
+            window = RiskWindow(user_id, now, now, level, 1, sorted(set(categories)))
+        else:
+            window = replace(window, last_event_at=now, assessment_count=window.assessment_count + 1,
+                             max_level=max(window.max_level, level, key=level_rank),
+                             categories=sorted({*window.categories, *categories}))
+        self._windows[user_id] = window
+        return replace(window, categories=list(window.categories))
+
+    async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]:
+        before = now - timedelta(seconds=window_seconds)
+        found = [w for w in self._windows.values() if w.status == "pending" and w.window_started_at <= before]
+        return [replace(w, categories=list(w.categories)) for w in sorted(found, key=lambda w: w.window_started_at)[:limit]]
+
+    async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
+        window = self._windows.get(user_id)
+        if window is not None and window.status == "pending" and assessment_count in (None, window.assessment_count):
+            self._windows[user_id] = replace(window, status="sent", sent_at=now)
+
+    async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
+        window = self._windows.get(user_id)
+        if window is None:
+            raise LookupError("no risk window for this user")
+        attempts = window.attempts + 1
+        failed = window.status == "pending" and attempts >= max_attempts
+        self._windows[user_id] = window = replace(window, attempts=attempts, status="failed" if failed else window.status)
+        return replace(window, categories=list(window.categories))
