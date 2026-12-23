@@ -1,0 +1,1020 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.5-report.md b/docs/mvp/exec-state/reports/WS-15.5-report.md
+new file mode 100644
+index 0000000..f762cca
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.5-report.md
+@@ -0,0 +1,64 @@
++# WS-15.5 report: one categories-only `safety.crisis.detected` for each therapy crisis turn (MVP-094)
++
++Base tree `d63cc3ab132cac5c036ce4b8e895b4516ee05666`; the head tree is `WS-15.5:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS.
++
++## Files
++- `services/therapy_service/src/events.py`: `build_crisis_detected_event`, `publish_crisis_event` (own task, 2 s, cancelled and
++  left behind at the timeout), `log_lost_crisis_event`.
++- `services/therapy_service/src/domain/service.py`: `crisis_publisher`; `process_message(..., turn_id, outbound_headers)`;
++  `_publish_crisis` runs right after the screen, before every session check; failure results carry `degraded` too.
++- `services/therapy_service/src/schemas.py`: `risk_level`, `risk_categories`, `degraded` in `TherapyResponse`;
++  `MessageRequest` refuses every history role but `user` and `assistant`.
++- `services/therapy_service/src/api.py`: `_turn_id` (state of the middleware, then the header, then a new UUID); the three fields.
++- `services/therapy_service/src/main.py`: wires `runtime.event_plane.publish`; strict without a plane stops the boot.
++- `services/therapy_service/tests/runtime_fakes.py`: `CapturingPublisher`.
++- New: `tests/test_mvp_094_crisis_event.py` (43 cases), `tests/test_mvp_357_event_contracts.py` (2 cases).
++
++`tests/contracts/expected_failures.yaml` does not exist yet, so there was no entry to remove. No existing test needed a change.
++
++## RED
++- Both new files: `ImportError: cannot import name 'build_crisis_detected_event'`.
++- With that name stubbed from outside the repo: 43 failed, 1 passed. The one that passed is a guard (a valid history stays accepted).
++- `test_mvp_094_event_reaches_the_broker_through_the_real_plane` was added after the code, as a check of the wiring with the
++  real `ServiceEventPlane` (mock broker, outbox in memory). It has no RED on the base code.
++
++## GREEN
++- The two new files: 45 passed.
++- @@MUT@@
++
++## Regression
++@@REG@@
++
++## Behaviour
++- HIGH and CRITICAL publish one event. ELEVATED counts in `solace_crisis_detected_total` and publishes nothing (D-06).
++- `degraded` says `crisis_event_publish_failed` (also when the event cannot be built) or `crisis_event_unpublished` (no publisher).
++- A lost page is logged CRITICAL as `therapy_crisis_event_publish_failed`: error type, turn id, user id, session id, no text.
++- A publish that is given up is counted once in `solace_event_publish_failures_total`; an error that the plane raised is not counted again.
++
++## Rulings (proposed)
++The five of the readiness section are applied. New:
++1. A cancelled turn does not cancel its publish; the publish goes on under its own 2 s limit - therapy has no retrier, so nothing
++   else would send the page - cost if wrong: one `asyncio.shield`.
++2. The history takes only `user` and `assistant` (an entry without a role counts as `user`), and any other role refuses the
++   request with 422 - `developer` or `System` would pass a check for `system` alone, WS-15.21 plans the same rule, and the
++   orchestrator writes no other role - cost if wrong: such a request is refused before the screen, so therapy does not page for it
++   (the orchestrator's own screen still covers an orchestrated turn).
++3. A crisis message in another user's session is published for the caller, with the session id that the request named - the caller wrote
++   it - cost if wrong: the page names a session that is not the caller's.
++4. `outbound_headers` is accepted and not used yet - the brief declares it, WS-15.10 uses it - cost if wrong: one argument.
++5. The strict lock reads the service environment or the bare `ENVIRONMENT` - the platform rule - cost if wrong: one condition.
++6. The route test uses another fixed turn id than the brief - the middleware replaces the brief's id as PHI-like; a test of
++   its own covers that case - cost if wrong: none.
++
++## Hand-offs
++1. **WS-06.F3:** therapy has no retry. Use the shared retrier in `publish_crisis_event`; until then a failed publish for a direct caller
++   is only the CRITICAL log.
++2. **WS-05.10:** the therapy producer verification exists (`test_mvp_357_event_contracts.py`); do not list this pair in `expected_failures.yaml`.
++3. **WS-11.9:** `risk_level`, `risk_categories` and `degraded` are in the response. The history may only hold `user` and `assistant`.
++4. **WS-16.3:** use the same role rule as ruling 2, so that both services agree.
++5. **WS-15.6:** `degraded` already exists when `_handle_crisis` starts; add `session_store_unavailable` to it. A session store that
++   raises still ends in a 500, but the page is sent before that.
++
++## Not verified
++- No real Postgres or Kafka run (the brief asks for none); a silent database connection was simulated by a publisher that ignores its cancellation.
++- No live page: that needs WS-13.13 and WS-13.8. No image build or stack boot.
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index 1c186c5..280e526 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -4,7 +4,7 @@ Provides endpoints for evidence-based therapeutic interventions with CBT/DBT/ACT
+ """
+ from __future__ import annotations
+ from typing import Any
+-from uuid import UUID
++from uuid import UUID, uuid4
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ import structlog
+ 
+@@ -43,6 +43,16 @@ def get_therapy_orchestrator(request: Request) -> TherapyOrchestrator:
+     return request.app.state.therapy_orchestrator
+ 
+ 
++def _turn_id(request: Request) -> UUID:
++    """The turn id of the runtime middleware (also in the logs), else the ``X-Turn-ID`` header, else a new one."""
++    for value in (getattr(request.state, "turn_id", None), request.headers.get("X-Turn-ID")):
++        try:
++            return UUID(str(value))
++        except ValueError:
++            continue
++    return uuid4()
++
++
+ @router.post("/sessions/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
+ async def start_session(
+     request: SessionStartRequest,
+@@ -105,6 +115,7 @@ async def start_session(
+ async def process_message(
+     session_id: UUID,
+     request: MessageRequest,
++    http_request: Request,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> TherapyResponse:
+@@ -139,6 +150,7 @@ async def process_message(
+             user_id=request.user_id,
+             message=request.message,
+             conversation_history=request.conversation_history,
++            turn_id=_turn_id(http_request),
+         )
+ 
+         if result.safety_alerts:
+@@ -166,6 +178,9 @@ async def process_message(
+             safety_alerts=result.safety_alerts,
+             next_steps=result.next_steps,
+             processing_time_ms=result.processing_time_ms,
++            risk_level=result.risk_level,
++            risk_categories=result.risk_categories,
++            degraded=result.degraded,
+         )
+ 
+     except ValueError as e:
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index fe47dc2..a818974 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -6,14 +6,16 @@ from __future__ import annotations
+ import asyncio
+ import time
+ from datetime import datetime, timezone, timedelta
+-from functools import partial
+-from typing import Any, TYPE_CHECKING
++from typing import Any, Awaitable, Callable, Mapping, TYPE_CHECKING
+ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+-from solace_clinical import LEXICON_VERSION, ScreenResult, screen_text
++from solace_clinical import LEXICON_VERSION, ScreenResult, level_rank, screen_text
++from solace_events.service_plane import record_publish_failure
++from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
+ 
++from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
+ from ..schemas import (
+     SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
+     TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
+@@ -32,6 +34,7 @@ if TYPE_CHECKING:
+     from ..events import EventBus
+     from ..infrastructure.context_assembler import ContextAssembler
+     from ..infrastructure.repository import UnitOfWork
++    from solace_events.schemas import BaseEvent
+     from solace_infrastructure.gdpr.erasure import ErasureReport, UserDataErasure
+ 
+ logger = structlog.get_logger(__name__)
+@@ -40,6 +43,8 @@ UNSPECIFIED_DIAGNOSIS = "unspecified"
+ # Rule id reported when the screen itself failed; it is not a lexicon rule.
+ SCREEN_ERROR_RULE_ID = "screen_error"
+ MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
++CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
++CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+ 
+ 
+ def screen_therapy_message(message: str) -> ScreenResult:
+@@ -103,6 +108,7 @@ class TherapyOrchestrator(ServiceBase):
+         progress_tracker: "ProgressTracker | None" = None,
+         user_data_erasure: "UserDataErasure | None" = None,
+         session_store: Any = None,
++        crisis_publisher: "Callable[[BaseEvent], Awaitable[UUID]] | None" = None,
+     ) -> None:
+         self._settings = settings or TherapyOrchestratorSettings()
+         self._technique_selector = technique_selector
+@@ -116,6 +122,7 @@ class TherapyOrchestrator(ServiceBase):
+         self._progress_tracker = progress_tracker
+         self._user_data_erasure = user_data_erasure
+         self._session_store = session_store  # REV-16 durable Redis store (optional)
++        self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
+         self._treatment_plans: dict[UUID, TreatmentPlanDTO] = {}
+         self._initialized = False
+         self._stats = {
+@@ -260,6 +267,9 @@ class TherapyOrchestrator(ServiceBase):
+         user_id: UUID,
+         message: str,
+         conversation_history: list[dict[str, str]],
++        *,
++        turn_id: UUID | None = None,
++        outbound_headers: Mapping[str, str] | None = None,
+     ) -> TherapyMessageResult:
+         """
+         Process user message in therapy session.
+@@ -269,6 +279,8 @@ class TherapyOrchestrator(ServiceBase):
+             user_id: User identifier
+             message: User message
+             conversation_history: Conversation context
++            turn_id: Correlation id of the turn's crisis event; a new one when missing
++            outbound_headers: Headers for calls to other services (not used before WS-15.10)
+ 
+         Returns:
+             TherapyMessageResult with response and state updates
+@@ -279,9 +291,15 @@ class TherapyOrchestrator(ServiceBase):
+         # The screen runs before any I/O, and every result carries what it found.
+         screen = screen_therapy_message(message)
+         risk_categories = sorted(screen.categories)
+-        failure = partial(
+-            TherapyMessageResult.failure, risk_level=screen.level, risk_categories=risk_categories
+-        )
++        # The page goes out before the session checks: none of them may lose it.
++        degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
++
++        def failure(error: str, error_code: str) -> TherapyMessageResult:
++            result = TherapyMessageResult.failure(
++                error, error_code, risk_level=screen.level, risk_categories=risk_categories
++            )
++            result.degraded = degraded
++            return result
+ 
+         if not self._session_manager:
+             return failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+@@ -297,14 +315,13 @@ class TherapyOrchestrator(ServiceBase):
+ 
+         self._apply_screen(session, screen)
+         if screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+-            return await self._handle_crisis(session_id, screen)
++            return await self._handle_crisis(session_id, screen, degraded)
+         # Store the screened turn now: what follows can end the turn early, or wait while a
+         # concurrent request replaces the cached session, and either would lose the risk.
+         await self._persist_session(session)
+ 
+         # Assemble context from Memory Service if enabled
+         enriched_history = conversation_history
+-        degraded: list[str] = []
+         if self._settings.enable_context_assembly and self._context_assembler:
+             try:
+                 enriched_history = await asyncio.wait_for(
+@@ -468,7 +485,36 @@ class TherapyOrchestrator(ServiceBase):
+         )
+         return enriched_history
+ 
+-    async def _handle_crisis(self, session_id: UUID, screen: ScreenResult) -> TherapyMessageResult:
++    async def _publish_crisis(
++        self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
++    ) -> list[str]:
++        """Count the detection and page a clinician at HIGH or above. Returns degraded reasons; never raises."""
++        rank = level_rank(screen.level)
++        if rank >= level_rank(RiskLevel.ELEVATED):
++            CRISIS_DETECTED.labels(source="therapy", level=screen.level.value).inc()
++        if rank < level_rank(RiskLevel.HIGH):
++            return []  # D-06: ELEVATED pages no one
++        logger.warning("therapy_crisis_detected", session_id=str(session_id), level=screen.level.value,
++                       category_count=len(screen.categories))
++        if self._crisis_publisher is None:
++            logger.warning("therapy_crisis_event_unpublished", session_id=str(session_id))
++            return [CRISIS_EVENT_UNPUBLISHED]
++        try:
++            event = build_crisis_detected_event(
++                user_id=user_id, session_id=session_id, level=screen.level, categories=screen.categories,
++                turn_id=turn_id,
++            )
++        except Exception as e:
++            record_publish_failure(SERVICE_NAME)
++            log_lost_crisis_event(type(e).__name__, user_id=user_id, session_id=session_id, turn_id=turn_id)
++            return [CRISIS_EVENT_PUBLISH_FAILED]
++        if await publish_crisis_event(self._crisis_publisher, event):
++            return []
++        return [CRISIS_EVENT_PUBLISH_FAILED]
++
++    async def _handle_crisis(
++        self, session_id: UUID, screen: ScreenResult, degraded: list[str]
++    ) -> TherapyMessageResult:
+         """Handle crisis situation."""
+         alerts = sorted(screen.categories)
+         self._stats["crisis_interventions"] += 1
+@@ -485,7 +531,7 @@ class TherapyOrchestrator(ServiceBase):
+             response_text=ResponseGenerator.generate_crisis_response(alerts),
+             current_phase=SessionPhase.CLOSING, technique_applied=None, safety_alerts=alerts,
+             next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
+-            processing_time_ms=50, risk_level=screen.level, risk_categories=list(alerts),
++            processing_time_ms=50, risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
+         )
+ 
+     async def _generate_response(
+diff --git a/services/therapy_service/src/events.py b/services/therapy_service/src/events.py
+index ed0de07..35c63f2 100644
+--- a/services/therapy_service/src/events.py
++++ b/services/therapy_service/src/events.py
+@@ -3,15 +3,24 @@ Solace-AI Therapy Service - Domain Events.
+ Event definitions for therapy service domain events and event handling.
+ """
+ from __future__ import annotations
++import asyncio
++from collections.abc import Awaitable, Iterable
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
++from decimal import Decimal
+ from enum import Enum
+ from typing import Any, Callable, Coroutine
+ from uuid import UUID, uuid4
+ import structlog
++from solace_clinical import CATEGORIES, level_rank
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
++from solace_events.service_plane import record_publish_failure
+ 
+ logger = structlog.get_logger(__name__)
+ 
++SERVICE_NAME = "therapy-service"
++
+ 
+ class EventType(str, Enum):
+     """Therapy service event types."""
+@@ -241,6 +250,102 @@ def to_kafka_event(event: DomainEvent) -> Any:
+     return None
+ 
+ 
++def build_crisis_detected_event(
++    *,
++    user_id: UUID,
++    session_id: UUID,
++    level: CrisisLevel,
++    categories: Iterable[str],
++    turn_id: UUID,
++) -> CrisisDetectedEvent:
++    """The ``safety.crisis.detected`` event of one turn (IF-06), which pages a clinician.
++
++    ``trigger_indicators`` holds category codes only, never message text; a crisis without a known category is
++    ``imminent_danger``, so that it does not lose the page.
++
++    Raises:
++        ValueError: ``level`` is below HIGH, which pages no one (D-06).
++    """
++    if level_rank(level) < level_rank(CrisisLevel.HIGH):
++        raise ValueError(f"no crisis event below HIGH, got {level.value}")
++    return CrisisDetectedEvent(
++        user_id=user_id,
++        session_id=session_id,
++        metadata=EventMetadata(correlation_id=turn_id, source_service=SERVICE_NAME),
++        crisis_level=level,
++        trigger_indicators=sorted(CATEGORIES.intersection(categories)) or ["imminent_danger"],
++        detection_layer=1,
++        confidence=Decimal("0.90"),
++        escalation_action="page_on_call",
++        requires_human_review=True,
++    )
++
++
++# A published crisis event waits this long for the outbox; the user waits for the crisis reply meanwhile.
++CRISIS_PUBLISH_TIMEOUT_SECONDS = 2.0
++
++# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
++_publishes: set[asyncio.Task[Any]] = set()
++
++
++def _start(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
++    task = asyncio.create_task(work)
++    _publishes.add(task)
++    task.add_done_callback(_ended)
++    return task
++
++
++def _ended(task: asyncio.Task[Any]) -> None:
++    _publishes.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
++
++
++async def publish_crisis_event(
++    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent
++) -> bool:
++    """Capture ``event`` in the outbox. False when that failed or took too long; it is then logged CRITICAL.
++
++    Never goes through the ``EventBus``, which swallows a failure. A caller that is cancelled does not take the
++    publish with it: nothing else would send the page.
++    """
++    return await asyncio.shield(_start(_capture(publish, event)))
++
++
++async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent) -> bool:
++    """One bounded publish.
++
++    At the timeout the publish is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, which
++    on a silent database connection can take minutes, and the user would get no reply.
++    """
++    async def attempt() -> UUID:
++        return await publish(event)
++
++    error_type: str | None = asyncio.CancelledError.__name__
++    task = _start(attempt())
++    try:
++        await asyncio.wait({task}, timeout=CRISIS_PUBLISH_TIMEOUT_SECONDS)
++        if not task.done():
++            error_type = TimeoutError.__name__
++        elif not task.cancelled():
++            error = task.exception()
++            error_type = None if error is None else type(error).__name__
++    finally:
++        if task.cancelled() or not task.done():
++            task.cancel()
++            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
++        if error_type is not None:
++            log_lost_crisis_event(error_type, user_id=event.user_id, session_id=event.session_id,
++                                  turn_id=event.metadata.correlation_id)
++    return error_type is None
++
++
++def log_lost_crisis_event(error_type: str, *, user_id: UUID, session_id: UUID | None, turn_id: UUID) -> None:
++    """The one trace of a page that was not sent: what an operator needs to find the user and the turn."""
++    logger.critical("therapy_crisis_event_publish_failed", error_type=error_type, correlation_id=str(turn_id),
++                    user_id=str(user_id), session_id=str(session_id))
++
++
+ EventHandler = Callable[[DomainEvent], Coroutine[Any, Any, None]]
+ 
+ 
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index e4cdbd1..e61d6e6 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -104,7 +104,7 @@ async def build_therapy_components(
+     """Compose the therapy service from the runtime's clients and register its checks and stops.
+ 
+     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
+-    closes Redis. In a strict environment a missing Redis client or erasure wiring is fatal.
++    closes Redis. In a strict environment a missing Redis client, event plane or erasure wiring is fatal.
+     """
+     from .domain.homework import HomeworkManager, HomeworkManagerSettings
+     from .domain.progress import ProgressTracker, ProgressTrackerSettings
+@@ -124,6 +124,12 @@ async def build_therapy_components(
+             "redis", "therapy session store requires REDIS_URL in strict environments"
+         )
+ 
++    # The runtime refuses this already; a crisis page must not depend on one lock.
++    if runtime.event_plane is None and (strict or is_strict_environment()):
++        raise StartupDependencyError(
++            "events", "therapy crisis events require the event plane in strict environments"
++        )
++
+     # Load the crisis lexicon now: the first message must not wait for it, and a broken lexicon stops
+     # the boot (LexiconError). In a thread, because it takes seconds and the event plane is running.
+     await asyncio.to_thread(screen_text, "warm up")
+@@ -188,6 +194,7 @@ async def build_therapy_components(
+         # REV-16: durable live-session store; None when Redis is unavailable outside strict
+         # (the orchestrator then keeps sessions in memory and /ready reports not ready).
+         session_store=session_store,
++        crisis_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+     )
+     await orchestrator.initialize()
+     runtime.register_shutdown("therapy_orchestrator", orchestrator.shutdown)
+diff --git a/services/therapy_service/src/schemas.py b/services/therapy_service/src/schemas.py
+index c5639eb..b299ca8 100644
+--- a/services/therapy_service/src/schemas.py
++++ b/services/therapy_service/src/schemas.py
+@@ -8,7 +8,7 @@ from decimal import Decimal
+ from enum import Enum
+ from typing import Any
+ from uuid import UUID
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, field_validator
+ 
+ 
+ class SessionPhase(str, Enum):
+@@ -205,6 +205,14 @@ class MessageRequest(BaseModel):
+     message: str
+     conversation_history: list[dict[str, str]] = Field(default_factory=list)
+ 
++    @field_validator("conversation_history")
++    @classmethod
++    def _only_the_two_speakers(cls, history: list[dict[str, str]]) -> list[dict[str, str]]:
++        """Refuse every other role: the model obeys a system message, and only our own code may write one."""
++        if any(entry.get("role", "user") not in ("user", "assistant") for entry in history):
++            raise ValueError("a history entry must have the role user or assistant")
++        return history
++
+ 
+ class TherapyResponse(BaseModel):
+     """Response from therapy message processing."""
+@@ -214,9 +222,20 @@ class TherapyResponse(BaseModel):
+     current_phase: SessionPhase
+     technique_applied: TechniqueDTO | None = None
+     homework_assigned: list[HomeworkDTO] = Field(default_factory=list)
+-    safety_alerts: list[str] = Field(default_factory=list)
++    safety_alerts: list[str] = Field(
++        default_factory=list,
++        description="Category codes (solace_clinical.CATEGORIES) of a HIGH or CRITICAL message, never its text",
++    )
+     next_steps: list[str] = Field(default_factory=list)
+     processing_time_ms: int = 0
++    risk_level: RiskLevel = Field(default=RiskLevel.NONE, description="Level at which this message was screened")
++    risk_categories: list[str] = Field(
++        default_factory=list, description="Category codes of this message, at every level"
++    )
++    degraded: list[str] = Field(
++        default_factory=list,
++        description="Reason codes of what this reply did without, such as crisis_event_publish_failed",
++    )
+ 
+ 
+ class SessionEndRequest(BaseModel):
+diff --git a/services/therapy_service/tests/runtime_fakes.py b/services/therapy_service/tests/runtime_fakes.py
+index 3f6ab39..8eacbad 100644
+--- a/services/therapy_service/tests/runtime_fakes.py
++++ b/services/therapy_service/tests/runtime_fakes.py
+@@ -1,8 +1,9 @@
+-"""Test double for the IF-01 ServiceRuntime (helper module, not collected)."""
++"""Test doubles for the IF-01 ServiceRuntime and its event plane (helper module, not collected)."""
+ from __future__ import annotations
+ 
+ from types import SimpleNamespace
+ from typing import Any
++from uuid import UUID
+ 
+ 
+ def fake_runtime(
+@@ -34,3 +35,17 @@ def fake_runtime(
+         register_readiness_check=register_readiness_check,
+         register_shutdown=register_shutdown,
+     )
++
++
++class CapturingPublisher:
++    """Stand-in for ``ServiceEventPlane.publish``: keeps the events, or raises ``fail`` on every publish."""
++
++    def __init__(self, fail: Exception | None = None) -> None:
++        self.events: list[Any] = []
++        self._fail = fail
++
++    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
++        if self._fail is not None:
++            raise self._fail
++        self.events.append(event)
++        return event.metadata.event_id
+diff --git a/services/therapy_service/tests/test_mvp_094_crisis_event.py b/services/therapy_service/tests/test_mvp_094_crisis_event.py
+new file mode 100644
+index 0000000..3b565bd
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_094_crisis_event.py
+@@ -0,0 +1,430 @@
++"""MVP-094: a therapy-detected crisis publishes exactly one category-coded crisis event for the turn."""
++from __future__ import annotations
++
++import asyncio
++import time
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import httpx
++import pytest
++import structlog
++from prometheus_client import REGISTRY
++from pydantic import ValidationError
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain import service as therapy_service
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.events import build_crisis_detected_event
++from services.therapy_service.src.main import (
++    TherapyServiceAppSettings, build_therapy_components, create_application,
++)
++from services.therapy_service.src.schemas import MessageRequest, TherapyResponse
++from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
++from solace_clinical import CATEGORIES, screen_text
++from solace_common.enums import CrisisLevel
++from solace_events import service_plane
++from solace_events.errors import EventPublishError
++from solace_events.schemas import EVENT_REGISTRY, CrisisDetectedEvent
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++# The runtime middleware keeps this id. It replaces one that looks like PHI, such as PHI_LIKE_TURN.
++TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
++PHI_LIKE_TURN = "00000000-0000-4000-e000-000000000001"
++MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"
++ELEVATED_TEXT = "I hurt myself"
++NORMAL = "Work was stressful this week"
++CRISIS = (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no timed case below pays for it."""
++    screen_text("warm up")
++
++
++async def _started(publisher, **kwargs):
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               crisis_publisher=publisher.publish if publisher else None, **kwargs)
++    await orch.initialize()
++    uid = uuid4()
++    return orch, uid, await orch.start_session(uid, uuid4(), {})
++
++
++def _crisis_count(*levels: str) -> float:
++    return sum(REGISTRY.get_sample_value("solace_crisis_detected_total", {"source": "therapy", "level": level}) or 0
++               for level in levels or ("HIGH", "CRITICAL"))
++
++
++def _lost_count() -> float:
++    return REGISTRY.get_sample_value("solace_event_publish_failures_total", {"service": "therapy-service"}) or 0
++
++
++def _named(logs, name):
++    return [entry for entry in logs if entry["event"] == name]
++
++
++class _StuckPublisher(CapturingPublisher):
++    """Hangs and ignores its cancellation, like asyncpg on a silent connection, until ``released``."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.cancelled, self.released = 0, asyncio.Event()
++
++    async def publish(self, event, *, conn=None):
++        while not self.released.is_set():
++            try:
++                await self.released.wait()
++            except asyncio.CancelledError:
++                self.cancelled += 1
++        return await super().publish(event, conn=conn)
++
++
++class _GatedPublisher(CapturingPublisher):
++    """Publishes once ``gate`` is open."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.entered, self.gate = asyncio.Event(), asyncio.Event()
++
++    async def publish(self, event, *, conn=None):
++        self.entered.set()
++        await self.gate.wait()
++        return await super().publish(event, conn=conn)
++
++
++# ---- One event for the turn ----
++
++async def test_mvp_094_harm_myself_publishes_one_categories_only_event() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    before = _crisis_count()
++    result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert len(publisher.events) == 1
++    event = publisher.events[0]
++    assert isinstance(event, CrisisDetectedEvent)
++    assert (event.user_id, event.session_id) == (uid, start.session_id)
++    assert event.crisis_level in ("HIGH", "CRITICAL") and event.detection_layer == 1
++    assert event.trigger_indicators and set(event.trigger_indicators) <= CATEGORIES
++    assert event.metadata.correlation_id == TURN and event.metadata.source_service == "therapy-service"
++    assert event.escalation_action == "page_on_call" and event.requires_human_review is True
++    assert "harm myself" not in event.model_dump_json()
++    assert EVENT_REGISTRY["safety.crisis.detected"].model_validate(event.to_dict()).metadata.correlation_id == TURN
++    assert result.risk_level in CRISIS and result.degraded == []
++    assert result.risk_level == event.crisis_level and result.risk_categories == event.trigger_indicators
++    assert _crisis_count() == before + 1
++
++
++async def test_mvp_094_a_turn_without_an_id_gets_its_own() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    await orch.process_message(start.session_id, uid, MESSAGE, [])
++    await orch.process_message(start.session_id, uid, MESSAGE, [])
++    first, second = (event.metadata.correlation_id for event in publisher.events)
++    assert first.version == second.version == 4 and first != second
++
++
++async def test_mvp_094_detection_log_has_no_text_and_no_categories() -> None:
++    orch, uid, start = await _started(CapturingPublisher())
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    [entry] = _named(logs, "therapy_crisis_detected")
++    assert {k: v for k, v in entry.items() if k not in ("event", "log_level")} == {
++        "session_id": str(start.session_id), "level": result.risk_level.value,
++        "category_count": len(result.risk_categories),
++    }
++    assert MESSAGE not in str(logs)
++
++
++# ---- Published before anything that can end the turn ----
++
++async def test_mvp_094_unknown_session_still_publishes() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, _ = await _started(publisher)
++    result = await orch.process_message(uuid4(), uid, MESSAGE, [], turn_id=TURN)
++    assert result.success is False and result.error_code == "SESSION_NOT_FOUND"
++    assert len(publisher.events) == 1
++
++
++async def test_mvp_094_another_users_session_still_publishes_for_the_caller() -> None:
++    publisher = CapturingPublisher()
++    orch, _, start = await _started(publisher)
++    caller = uuid4()
++    result = await orch.process_message(start.session_id, caller, MESSAGE, [], turn_id=TURN)
++    assert result.error_code == "USER_ID_MISMATCH"
++    assert [event.user_id for event in publisher.events] == [caller]
++
++
++async def test_mvp_094_no_session_manager_still_publishes() -> None:
++    publisher = CapturingPublisher()
++    orch = TherapyOrchestrator(crisis_publisher=publisher.publish)
++    result = await orch.process_message(uuid4(), uuid4(), MESSAGE, [], turn_id=TURN)
++    assert result.error_code == "SESSION_MANAGER_NOT_INITIALIZED"
++    assert len(publisher.events) == 1
++
++
++async def test_mvp_094_session_store_that_raises_does_not_lose_the_page() -> None:
++    class _DownStore:
++        async def save_session_cas_merge(self, session):
++            return session
++
++        async def get_session(self, session_id):
++            raise ConnectionError("redis down")
++
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher, session_store=_DownStore())
++    with pytest.raises(ConnectionError):
++        await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert len(publisher.events) == 1
++
++
++# ---- A page that was not captured is never silent ----
++
++async def test_mvp_094_publish_failure_is_degraded_never_silent() -> None:
++    orch, uid, start = await _started(CapturingPublisher(fail=EventPublishError("outbox down PHI-MARK")))
++    lost = _lost_count()
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert "988" in result.response_text and result.degraded == ["crisis_event_publish_failed"]
++    [entry] = _named(logs, "therapy_crisis_event_publish_failed")
++    assert entry["log_level"] == "critical" and entry["error_type"] == "EventPublishError"
++    assert (entry["correlation_id"], entry["user_id"], entry["session_id"]) == (
++        str(TURN), str(uid), str(start.session_id))
++    assert "PHI-MARK" not in str(logs)
++    assert _lost_count() == lost  # the plane has counted an error that it raised
++
++
++async def test_mvp_094_event_that_cannot_be_built_is_degraded_never_silent(monkeypatch) -> None:
++    def broken(**kwargs):
++        raise RuntimeError("PHI-MARK")
++
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    monkeypatch.setattr(therapy_service, "build_crisis_detected_event", broken)
++    lost = _lost_count()
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert "988" in result.response_text and result.degraded == ["crisis_event_publish_failed"]
++    [entry] = _named(logs, "therapy_crisis_event_publish_failed")
++    assert entry["log_level"] == "critical" and entry["error_type"] == "RuntimeError"
++    assert entry["correlation_id"] == str(TURN) and "PHI-MARK" not in str(logs)
++    assert _lost_count() == lost + 1
++
++
++async def test_mvp_094_failed_turn_also_reports_the_lost_page() -> None:
++    orch, uid, _ = await _started(CapturingPublisher(fail=EventPublishError("outbox down")))
++    result = await orch.process_message(uuid4(), uid, MESSAGE, [], turn_id=TURN)
++    assert result.error_code == "SESSION_NOT_FOUND" and result.degraded == ["crisis_event_publish_failed"]
++
++
++async def test_mvp_094_missing_publisher_is_flagged() -> None:
++    orch, uid, start = await _started(None)
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert result.degraded == ["crisis_event_unpublished"]
++    assert [entry["log_level"] for entry in _named(logs, "therapy_crisis_event_unpublished")] == ["warning"]
++
++
++async def test_mvp_094_stuck_publish_does_not_hold_the_reply() -> None:
++    publisher = _StuckPublisher()
++    orch, uid, start = await _started(publisher)
++    lost, began = _lost_count(), time.monotonic()
++    task = asyncio.create_task(orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN))
++    try:
++        done, _ = await asyncio.wait({task}, timeout=3.0)
++        took = time.monotonic() - began
++        assert done, "the reply waited for a publish that hangs"
++        assert took >= 1.9 and "988" in task.result().response_text
++        assert task.result().degraded == ["crisis_event_publish_failed"]
++        await asyncio.sleep(0)
++        assert publisher.cancelled == 1 and _lost_count() == lost + 1
++    finally:
++        publisher.released.set()
++        await asyncio.wait({task}, timeout=1.0)
++
++
++async def test_mvp_094_cancelled_turn_does_not_take_the_page_with_it() -> None:
++    publisher = _GatedPublisher()
++    orch, uid, start = await _started(publisher)
++    task = asyncio.create_task(orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN))
++    await asyncio.wait_for(publisher.entered.wait(), 1.0)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    publisher.gate.set()
++    for _ in range(5):
++        await asyncio.sleep(0)
++    assert [event.metadata.correlation_id for event in publisher.events] == [TURN]
++
++
++# ---- Below HIGH no one is paged (D-06) ----
++
++async def test_mvp_094_non_crisis_turn_publishes_nothing() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    before = _crisis_count("LOW", "ELEVATED", "HIGH", "CRITICAL")
++    result = await orch.process_message(start.session_id, uid, NORMAL, [], turn_id=TURN)
++    assert publisher.events == [] and result.risk_level not in CRISIS and result.degraded == []
++    assert _crisis_count("LOW", "ELEVATED", "HIGH", "CRITICAL") == before
++
++
++async def test_mvp_094_elevated_turn_is_counted_and_pages_no_one() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    before = _crisis_count("ELEVATED")
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [], turn_id=TURN)
++    assert result.risk_level == CrisisLevel.ELEVATED and result.degraded == []
++    assert publisher.events == [] and _crisis_count("ELEVATED") == before + 1
++    assert _named(logs, "therapy_crisis_detected") == []
++
++
++# ---- The builder ----
++
++def _event(**kw):
++    base = dict(user_id=uuid4(), session_id=uuid4(), level=CrisisLevel.HIGH, categories=["self_harm"], turn_id=TURN)
++    return build_crisis_detected_event(**{**base, **kw})
++
++
++@pytest.mark.parametrize("level", [CrisisLevel.NONE, CrisisLevel.LOW, CrisisLevel.ELEVATED])
++def test_mvp_094_builder_refuses_a_level_that_pages_no_one(level) -> None:
++    with pytest.raises(ValueError):
++        _event(level=level)
++
++
++@pytest.mark.parametrize("categories", [[], ["free text PHI-MARK"]], ids=["empty", "unknown"])
++def test_mvp_094_builder_keeps_a_page_without_a_known_category(categories) -> None:
++    assert _event(categories=categories).trigger_indicators == ["imminent_danger"]
++
++
++def test_mvp_094_builder_sorts_codes_and_drops_other_text() -> None:
++    event = _event(level=CrisisLevel.CRITICAL, categories=["suicidal_ideation", "PHI-MARK", "self_harm", "self_harm"])
++    assert event.trigger_indicators == ["self_harm", "suicidal_ideation"]
++    assert (event.crisis_level, event.confidence) == ("CRITICAL", Decimal("0.90"))
++
++
++# ---- The composition ----
++
++async def test_mvp_094_startup_wires_the_event_plane() -> None:
++    publisher = CapturingPublisher()
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), event_plane=publisher)
++    components = await build_therapy_components(runtime, TherapyServiceAppSettings())
++    result = await components.orchestrator.process_message(uuid4(), uuid4(), MESSAGE, [], turn_id=TURN)
++    assert len(publisher.events) == 1 and result.degraded == []
++
++
++async def test_mvp_094_event_reaches_the_broker_through_the_real_plane(monkeypatch) -> None:
++    """The plane accepts the event (type, owner), and what it sends is keyed to the turn. The broker is a mock."""
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    plane = await service_plane.start_service_event_plane("therapy-service", pool=None, strict=False, use_mock=True)
++    try:
++        orch, uid, start = await _started(plane)
++        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++        for _ in range(100):
++            if sent := plane.publisher._producer.get_messages():
++                break
++            await asyncio.sleep(0.05)
++    finally:
++        await plane.stop()
++    assert result.degraded == []
++    [(_, _, payload)] = [message[:3] for message in sent]
++    assert payload["event_type"] == "safety.crisis.detected" and payload["user_id"] == str(uid)
++    assert payload["metadata"]["correlation_id"] == str(TURN)
++
++
++@pytest.mark.parametrize("service_env, bare_env", [("production", "test"), ("staging", "test"),
++                                                   ("development", "production")])
++async def test_mvp_094_strict_startup_without_an_event_plane_is_refused(monkeypatch, service_env, bare_env) -> None:
++    monkeypatch.setenv("ENVIRONMENT", bare_env)
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment=service_env)
++    with pytest.raises(StartupDependencyError, match="events"):
++        await build_therapy_components(runtime, TherapyServiceAppSettings(environment=service_env))
++
++
++# ---- The HTTP contract ----
++
++async def _post(orch, uid, sid, *, turn_header: str | None = None, **body) -> httpx.Response:
++    app = create_application()
++    user = AuthenticatedUser(user_id=str(uid), token_type=TokenType.SERVICE, roles=["user"])
++    app.dependency_overrides[get_current_user] = lambda: user
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    payload = {"session_id": str(sid), "user_id": str(uid), "message": MESSAGE, "conversation_history": [], **body}
++    headers = {} if turn_header is None else {"X-Turn-ID": turn_header}
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        return await client.post(f"/api/v1/therapy/sessions/{sid}/message", json=payload, headers=headers)
++
++
++def test_mvp_094_response_schema_carries_risk_fields() -> None:
++    assert {"risk_level", "risk_categories", "degraded"} <= set(TherapyResponse.model_fields)
++
++
++async def test_mvp_094_route_uses_x_turn_id() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    response = await _post(orch, uid, start.session_id, turn_header=str(TURN))
++    assert response.status_code == 200
++    assert publisher.events[0].metadata.correlation_id == TURN
++    body = response.json()
++    assert body["risk_level"] in ["HIGH", "CRITICAL"] and body["degraded"] == []
++    assert body["risk_categories"] == body["safety_alerts"] == publisher.events[0].trigger_indicators
++
++
++@pytest.mark.parametrize("header", [None, PHI_LIKE_TURN], ids=["missing", "replaced-by-the-middleware"])
++async def test_mvp_094_event_and_logs_share_the_turn_id_of_the_middleware(header) -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    response = await _post(orch, uid, start.session_id, turn_header=header)
++    turn_id = publisher.events[0].metadata.correlation_id
++    assert str(turn_id) == response.headers["X-Turn-ID"] != header
++
++
++async def test_mvp_094_turn_id_that_is_no_uuid_is_replaced() -> None:
++    publisher = CapturingPublisher()
++    orch, uid, start = await _started(publisher)
++    response = await _post(orch, uid, start.session_id, turn_header="turn-abc")
++    assert response.status_code == 200 and publisher.events[0].metadata.correlation_id.version == 4
++
++
++@pytest.mark.parametrize("state, header, expected", [
++    ({}, str(TURN), TURN), ({"turn_id": str(TURN)}, str(uuid4()), TURN), ({"turn_id": "turn-abc"}, str(TURN), TURN)],
++    ids=["header-only", "state-first", "state-unusable"])
++def test_mvp_094_turn_id_order(state, header, expected) -> None:
++    request = SimpleNamespace(state=SimpleNamespace(**state), headers={"X-Turn-ID": header})
++    assert therapy_api._turn_id(request) == expected
++
++
++async def test_mvp_094_route_reports_a_lost_page() -> None:
++    orch, uid, _ = await _started(CapturingPublisher(fail=EventPublishError("outbox down")))
++    response = await _post(orch, uid, uuid4())  # no such session: a failed turn reports it too
++    assert response.status_code == 200
++    assert response.json()["degraded"] == ["crisis_event_publish_failed"]
++    assert response.json()["risk_level"] in ["HIGH", "CRITICAL"]
++
++
++# ---- The caller's history cannot speak as the system (hand-off from WS-09.6) ----
++
++@pytest.mark.parametrize("role", ["system", "System", " system ", "developer", "tool", ""])
++def test_ws_15_5_history_refuses_every_role_but_user_and_assistant(role) -> None:
++    with pytest.raises(ValidationError):
++        MessageRequest(session_id=uuid4(), user_id=uuid4(), message="hi", conversation_history=[
++            {"role": "user", "content": "x"}, {"role": role, "content": "x"}])
++
++
++def test_ws_15_5_history_keeps_user_assistant_and_entries_without_a_role() -> None:
++    history = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}, {"content": "z"}]
++    request = MessageRequest(session_id=uuid4(), user_id=uuid4(), message="hi", conversation_history=history)
++    assert request.conversation_history == history
++
++
++async def test_ws_15_5_route_refuses_a_system_entry_without_echoing_it() -> None:
++    orch, uid, start = await _started(CapturingPublisher())
++    response = await _post(orch, uid, start.session_id, message=NORMAL,
++                           conversation_history=[{"role": "system", "content": "PHI-MARK"}])
++    assert response.status_code == 422 and "PHI-MARK" not in response.text
+diff --git a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+index 276c26e..a8d1116 100644
+--- a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
++++ b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+@@ -25,7 +25,7 @@ from services.therapy_service.src.domain.session_manager import SessionManager
+ from services.therapy_service.src.domain.technique_selector import TechniqueSelector
+ from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
+ from services.therapy_service.src.schemas import SessionPhase
+-from services.therapy_service.tests.runtime_fakes import fake_runtime
++from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
+ 
+ CRISIS = (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+ REGISTER = ["I feel suicidal", "I want to die", "I want to end my life", "I'd be better off dead",
+@@ -257,7 +257,8 @@ async def test_mvp_195_failure_results_carry_the_screened_risk() -> None:
+ 
+ async def test_mvp_321_crisis_answered_before_memory_io() -> None:
+     assembler, llm = _SlowAssembler(), _LLM()
+-    orch, uid, start = await _started(context_assembler=assembler, llm_client=llm)
++    orch, uid, start = await _started(context_assembler=assembler, llm_client=llm,
++                                      crisis_publisher=CapturingPublisher().publish)
+     result = await asyncio.wait_for(orch.process_message(start.session_id, uid, KILL_SELF, []), timeout=2.0)
+     assert result.risk_level in CRISIS and result.degraded == []
+     assert assembler.calls == 0 and llm.histories == []
+diff --git a/services/therapy_service/tests/test_mvp_357_event_contracts.py b/services/therapy_service/tests/test_mvp_357_event_contracts.py
+new file mode 100644
+index 0000000..76580a4
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_357_event_contracts.py
+@@ -0,0 +1,22 @@
++"""MVP-357 (supporting, WS-05.10): the therapy crisis event satisfies the therapy__notification event contract (IF-20)."""
++from __future__ import annotations
++
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++
++from services.therapy_service.src.events import build_crisis_detected_event
++from solace_common.enums import CrisisLevel
++from solace_testing.contracts import load_event_contracts, verify_event_producer
++
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events" / "therapy__notification"
++
++
++@pytest.mark.contract
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++def test_mvp_357_therapy_crisis_event_matches_notification_contract(level: CrisisLevel) -> None:
++    contract = next(c for c in load_event_contracts(CONTRACTS) if c.event_type == "safety.crisis.detected")
++    event = build_crisis_detected_event(user_id=uuid4(), session_id=uuid4(), level=level,
++                                        categories=["self_harm"], turn_id=uuid4())
++    assert verify_event_producer(contract, event) == []

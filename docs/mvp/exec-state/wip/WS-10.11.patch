@@ -1,0 +1,561 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.11-report.md b/docs/mvp/exec-state/reports/WS-10.11-report.md
+new file mode 100644
+index 0000000..4e4b6a5
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.11-report.md
+@@ -0,0 +1,59 @@
++# WS-10.11: the chat LLM gets the thread's history, and an LLM outage is reported
++
++Covers MVP-073 and the chat-agent half of CR-7. Base and head trees: `WS-10.11:base`, `WS-10.11:head`. No git writes. **Held patch**, stacked
++on WS-10.2 to 10.8, 11.2, 11.4 and 11.5.
++
++## What it does
++
++- `ChatAgent` passes `conversation_history`: the newest 10 earlier user and assistant messages of the thread, role and content only (D-04).
++  Only the last entry is dropped, and only when it is this turn's message. System, blank and non-text entries are left out. No history gives `None`.
++- An LLM that fails, or gives no reply within `ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS` (10 s, also the maximum), gives the template reply,
++  `degraded: ["llm_unavailable"]`, and one count in `solace_llm_fallback_total` under the reason of the error (`timeout`; `error` for a bug).
++- An LLM that is off or not configured stays silent: templates are normal then (D-04). Cancellation passes through.
++- The failure log has the reason and the exception class; before, it had the text of the exception.
++
++## Files
++
++- `services/orchestrator_service/src/agents/chat_agent.py`
++- `services/orchestrator_service/tests/test_mvp_073_chat_history.py` (new, 26 cases)
++
++`test_agents.py` needed no change.
++
++## RED (base code)
++
++19 failed, 7 passed: 9 `KeyError: 'conversation_history'`, 1 `KeyError: 'degraded'`, 6 "0.0 == (0.0 + 1)" on the metric, no timeout and no
++timeout setting, and the message text in the log. The 7 that passed are guards (cancellation, LLM off, answered turn, context apart, two log cases).
++One more RED during the work: a history entry whose content is no text raised `AttributeError`.
++
++19 mutations on a `cp -r` copy (removed; 25 cases, without the graph case): all caught.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 26 passed |
++| `services/orchestrator_service/tests` | 6788 passed, 1 xfailed (was there before) |
++| `tests/alignment`, `tests/contracts` | 17 passed, 9 passed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases of `test_crisis_flow.py` that wait for WS-12.3 |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 14 passed, 4 passed |
++| `tests/bootstrap -k orchestrator` | 2 passed |
++
++## Rulings
++
++Accepted before (W2-readiness): the metric label is the error's own reason, not `unavailable`; the call has a 10 s limit. Proposed:
++
++1. The limit cannot be set above 10 s - safety check (2), memory (3) and classifier (4) can use 9 s of the 20 s turn - cost if wrong: a higher
++   value in the environment is refused at the first chat turn, not at start-up, because the agent is built then.
++2. The brief's `LLMUnavailableError("down")` in the outage test is a real reason (`timeout`) here - cost: none.
++
++## Hand-offs
++
++- Env contract (WS-03/WS-05 owner): `ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS` has no row; neither has the supervisor's (WS-10.7).
++- WS-10.13 edits the same file next; the template guard there must keep the `degraded` argument of `_build_state_update`.
++
++## Not verified
++
++- No real LLM call: whether 10 s is enough for Bedrock with 10 messages of history, and the quality of the replies, are unknown.
++- A Bedrock call that is given up keeps its worker thread until botocore ends it (10 workers, shared with the supervisor).
++- The history has no size limit besides 10 messages; ten messages of the maximum length make a long prompt.
++- If all earlier limits and the chat limit are used up in one turn, 1 s is left; no test runs that sum.
+diff --git a/services/orchestrator_service/src/agents/chat_agent.py b/services/orchestrator_service/src/agents/chat_agent.py
+index 981bc52..7808113 100644
+--- a/services/orchestrator_service/src/agents/chat_agent.py
++++ b/services/orchestrator_service/src/agents/chat_agent.py
+@@ -3,6 +3,7 @@ Solace-AI Orchestrator Service - Chat Agent.
+ Handles general conversation with empathetic, supportive responses.
+ """
+ from __future__ import annotations
++import asyncio
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
+@@ -12,12 +13,16 @@ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from services.shared.infrastructure.llm_client import LLMUnavailableError
++from solace_infrastructure.runtime.metrics import LLM_FALLBACK
++
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+     AgentResult,
+     MessageEntry,
+ )
++from ..langgraph.supervisor import LLM_UNAVAILABLE
+ 
+ if TYPE_CHECKING:
+     from services.shared.infrastructure.llm_client import UnifiedLLMClient
+@@ -28,10 +33,14 @@ logger = structlog.get_logger(__name__)
+ _llm_client: UnifiedLLMClient | None = None
+ _cached_chat_agent: ChatAgent | None = None
+ 
++# How many of the thread's earlier messages the LLM gets.
++_MAX_HISTORY_MESSAGES = 10
++
+ 
+ def configure_chat_agent_llm(client: UnifiedLLMClient | None) -> None:
+-    """Set the LLM client for the chat agent. Called during orchestrator startup."""
+-    global _llm_client
++    """Build the chat agent with this LLM client. Called during orchestrator startup, which a bad setting stops."""
++    global _llm_client, _cached_chat_agent
++    _cached_chat_agent = ChatAgent(llm_client=client)
+     _llm_client = client
+ 
+ 
+@@ -78,6 +87,8 @@ class ChatAgentSettings(BaseSettings):
+     max_response_length: int = Field(default=500, ge=100, le=2000)
+     include_follow_up_questions: bool = Field(default=True)
+     empathy_phrases_enabled: bool = Field(default=True)
++    # The safety check, the memory and the classifier can use 9 s of the 20 s turn before this call.
++    llm_timeout_seconds: float = Field(default=10.0, gt=0.0, le=10.0)
+     model_config = SettingsConfigDict(
+         env_prefix="ORCHESTRATOR_CHAT_AGENT_",
+         env_file=".env",
+@@ -402,6 +413,8 @@ class ChatAgent:
+         )
+         topic = self._topic_classifier.classify(message)
+ 
++        degraded: list[str] = []
++
+         # Use LLM for nuanced topics, templates for formulaic ones
+         _llm_topics = (
+             TopicCategory.GENERAL,
+@@ -416,8 +429,11 @@ class ChatAgent:
+         ):
+             llm_response = await self._generate_llm_response(
+                 message, topic, assembled_context, conversation_context, personality_style,
++                self._history_for_llm(state),
+             )
+-            if llm_response:
++            if llm_response is None:
++                degraded = [LLM_UNAVAILABLE]
++            else:
+                 warmth = personality_style.get("warmth", self._settings.default_warmth)
+                 return self._build_state_update(
+                     ChatResponse(
+@@ -439,7 +455,23 @@ class ChatAgent:
+             conversation_context=conversation_context,
+             memory_context=memory_context,
+         )
+-        return self._build_state_update(response, topic)
++        return self._build_state_update(response, topic, degraded)
++
++    @staticmethod
++    def _history_for_llm(state: OrchestratorState) -> list[dict[str, str]] | None:
++        """The thread's newest earlier messages, role and content only (D-04); None when there are none."""
++        messages = state.get("messages") or []
++        # Only the last entry can be this turn's message: the same text further back was sent before.
++        if messages and messages[-1].get("role") == "user" and messages[-1].get("content") == state.get("current_message"):
++            messages = messages[:-1]
++        history = [
++            {"role": message["role"], "content": message["content"]}
++            for message in messages
++            if message.get("role") in ("user", "assistant")
++            and isinstance(message.get("content"), str)
++            and message["content"].strip()
++        ]
++        return history[-_MAX_HISTORY_MESSAGES:] or None
+ 
+     async def _generate_llm_response(
+         self,
+@@ -448,8 +480,9 @@ class ChatAgent:
+         assembled_context: str,
+         conversation_context: str,
+         personality_style: dict[str, Any],
+-    ) -> str:
+-        """Generate response using LLM with context. Returns empty string on failure."""
++        history: list[dict[str, str]] | None,
++    ) -> str | None:
++        """Generate response using LLM with history and context. Returns None when the LLM gave no reply in time."""
+         try:
+             warmth = personality_style.get("warmth", self._settings.default_warmth)
+             style_instruction = ""
+@@ -461,29 +494,42 @@ class ChatAgent:
+             system_prompt = CHAT_SYSTEM_PROMPT + style_instruction
+             context = assembled_context or conversation_context or None
+ 
+-            response = await self._llm_client.generate(
+-                system_prompt=system_prompt,
+-                user_message=message,
+-                context=context,
+-                service_name="orchestrator_chat_agent",
+-                task_type="therapy",
+-                max_tokens=self._settings.max_response_length,
++            response = await asyncio.wait_for(
++                self._llm_client.generate(
++                    system_prompt=system_prompt,
++                    user_message=message,
++                    conversation_history=history,
++                    context=context,
++                    service_name="orchestrator_chat_agent",
++                    task_type="therapy",
++                    max_tokens=self._settings.max_response_length,
++                ),
++                self._settings.llm_timeout_seconds,
++            )
++            logger.info(
++                "chat_agent_llm_response_generated",
++                topic=topic.category.value,
++                length=len(response),
+             )
+-            if response:
+-                logger.info(
+-                    "chat_agent_llm_response_generated",
+-                    topic=topic.category.value,
+-                    length=len(response),
+-                )
+             return response
++        except LLMUnavailableError as e:
++            return self._llm_failed(topic, e.reason)
++        except TimeoutError:
++            return self._llm_failed(topic, "timeout")
+         except Exception as e:
+-            logger.warning("chat_agent_llm_failed", error=str(e), topic=topic.category.value)
+-            return ""
++            return self._llm_failed(topic, "error", type(e).__name__)
++
++    @staticmethod
++    def _llm_failed(topic: TopicClassification, reason: str, error_type: str | None = None) -> None:
++        """Log and count a failed LLM call. Codes only: the text of an exception can quote the conversation."""
++        logger.warning("chat_agent_llm_failed", reason=reason, error_type=error_type, topic=topic.category.value)
++        LLM_FALLBACK.labels(service="orchestrator-service", reason=reason).inc()
+ 
+     def _build_state_update(
+         self,
+         response: ChatResponse,
+         topic: TopicClassification,
++        degraded: list[str] | None = None,
+     ) -> dict[str, Any]:
+         """Build state update from chat response."""
+         agent_result = AgentResult(
+@@ -504,9 +550,10 @@ class ChatAgent:
+             tone=response.tone.value,
+             response_length=len(response.content),
+         )
+-        return {
+-            "agent_results": [agent_result.to_dict()],
+-        }
++        update: dict[str, Any] = {"agent_results": [agent_result.to_dict()]}
++        if degraded:
++            update["degraded"] = degraded
++        return update
+ 
+     def get_statistics(self) -> dict[str, Any]:
+         """Get agent statistics."""
+diff --git a/services/orchestrator_service/tests/test_mvp_073_chat_history.py b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+new file mode 100644
+index 0000000..c4059a3
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+@@ -0,0 +1,304 @@
++"""MVP-073: the general-chat LLM sees the earlier turns of the same thread, and an LLM outage is reported."""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from prometheus_client import REGISTRY
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import main
++from services.orchestrator_service.src.agents import chat_agent
++from services.orchestrator_service.src.agents.chat_agent import ChatAgent, ChatAgentSettings
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
++from services.orchestrator_service.src.langgraph.state_schema import MessageEntry, create_initial_state
++from services.shared.infrastructure.llm_client import LLMUnavailableError
++
++FIRST = "my dog Max died yesterday and I am really sad about it"
++REPLY = "I'm so sorry about Max."
++CURRENT = "I keep thinking about him all the time lately honestly"
++
++
++class RecordingLLM:
++    def __init__(self, exc=None, available=True, delay=0.0):
++        self.calls, self.exc, self.is_available, self.delay = [], exc, available, delay
++
++    async def generate(self, **kwargs):
++        self.calls.append(kwargs)
++        if self.delay:
++            await asyncio.sleep(self.delay)
++        if self.exc:
++            raise self.exc
++        return REPLY
++
++
++def _user(text):
++    return MessageEntry.user_message(text).to_dict()
++
++
++def _assistant(text):
++    return MessageEntry.assistant_message(text, metadata={"x": 1}).to_dict()
++
++
++def _state(*messages):
++    s = create_initial_state("user-1", "s1", CURRENT)
++    s["messages"] = list(messages) or [_user(FIRST), _assistant(REPLY), _user(CURRENT)]
++    return s
++
++
++async def _history(*messages):
++    llm = RecordingLLM()
++    await ChatAgent(llm_client=llm).process(_state(*messages))
++    return llm.calls[0]["conversation_history"]
++
++
++def _fallbacks(reason):
++    labels = {"service": "orchestrator-service", "reason": reason}
++    return REGISTRY.get_sample_value("solace_llm_fallback_total", labels) or 0.0
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_chat_llm_receives_prior_turns():
++    assert await _history() == [{"role": "user", "content": FIRST}, {"role": "assistant", "content": REPLY}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_the_first_turn_has_no_history():
++    assert await _history(_user(CURRENT)) is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_a_user_turn_without_a_reply_is_kept():
++    # A turn that failed left its message in the thread, with no reply after it.
++    assert await _history(_user(FIRST), _user("are you there?"), _user(CURRENT)) == [
++        {"role": "user", "content": FIRST}, {"role": "user", "content": "are you there?"},
++    ]
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_a_message_sent_twice_is_in_the_history_once():
++    assert await _history(_user(CURRENT), _user(CURRENT)) == [{"role": "user", "content": CURRENT}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("last", [_user("something else"), _assistant(CURRENT)], ids=["other text", "other role"])
++async def test_mvp_073_a_last_entry_that_is_not_the_current_message_is_kept(last):
++    history = await _history(_user(FIRST), last)
++    assert history[-1] == {"role": last["role"], "content": last["content"]} and len(history) == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_system_and_blank_entries_are_left_out():
++    system = {**_user("internal note"), "role": "system"}
++    blank = [_assistant(""), _user("  \n"), {**_assistant("x"), "content": None}, {**_user("x"), "content": 7}]
++    assert await _history(system, _user(FIRST), *blank, _user(CURRENT)) == [{"role": "user", "content": FIRST}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_history_is_the_ten_newest_real_turns():
++    turns = [(_user if i % 2 == 0 else _assistant)(f"turn {i}") for i in range(14)]
++    # The entries that are left out do not use up the ten.
++    history = await _history(*turns, _assistant(""), _user(CURRENT))
++    assert [h["content"] for h in history] == [f"turn {i}" for i in range(4, 14)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_memory_context_stays_apart_from_the_history():
++    llm, state = RecordingLLM(), _state()
++    state["assembled_context"] = "The user has a dog."
++    await ChatAgent(llm_client=llm).process(state)
++    assert llm.calls[0]["context"] == "The user has a dog." and llm.calls[0]["user_message"] == CURRENT
++    assert "metadata" not in llm.calls[0]  # D-04: no ids leave the orchestrator
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_llm_outage_is_degraded_not_silent():
++    out = await ChatAgent(llm_client=RecordingLLM(exc=LLMUnavailableError("timeout"))).process(_state())
++    template = await ChatAgent().process(_state())
++    assert out["degraded"] == ["llm_unavailable"]
++    assert out["agent_results"][0]["response_content"] == template["agent_results"][0]["response_content"]
++    # The template is an answer of the chat agent: TurnResult.agents leaves out what is marked as a fallback.
++    assert "fallback_mode" not in out["agent_results"][0]["metadata"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("exc", "reason"),
++    [
++        *((LLMUnavailableError(r), r) for r in ("not_configured", "disabled", "timeout", "provider_error", "empty_response")),
++        (RuntimeError("bug"), "error"),
++    ],
++    ids=lambda v: v if isinstance(v, str) else "",
++)
++async def test_mvp_073_each_failure_counts_once_under_its_reason(exc, reason):
++    before = _fallbacks(reason)
++    out = await ChatAgent(llm_client=RecordingLLM(exc=exc)).process(_state())
++    assert _fallbacks(reason) == before + 1
++    assert out["degraded"] == ["llm_unavailable"] and out["agent_results"][0]["response_content"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_a_slow_llm_gives_the_template_in_time():
++    before = _fallbacks("timeout")
++    agent = ChatAgent(ChatAgentSettings(llm_timeout_seconds=0.05), llm_client=RecordingLLM(delay=30))
++    out = await asyncio.wait_for(agent.process(_state()), 5)
++    assert out["degraded"] == ["llm_unavailable"] and out["agent_results"][0]["response_content"]
++    assert _fallbacks("timeout") == before + 1
++
++
++def test_mvp_073_the_llm_timeout_stays_below_the_turn():
++    # Up to 9 s of the 20 s turn are gone before the chat agent: safety check, memory, classifier.
++    assert ChatAgentSettings().llm_timeout_seconds == 10.0
++    for value in (0, 10.1):
++        with pytest.raises(ValidationError):
++            ChatAgentSettings(llm_timeout_seconds=value)
++
++
++@pytest.fixture
++def chat_module(monkeypatch):
++    """The module's client and agent, empty as in a new process, and put back after the test."""
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    return chat_agent
++
++
++@pytest.mark.parametrize("client", [None, RecordingLLM(available=False), RecordingLLM()], ids=["no client", "LLM off", "LLM on"])
++@pytest.mark.parametrize(
++    ("name", "value"),
++    [("LLM_TIMEOUT_SECONDS", "15"), ("LLM_TIMEOUT_SECONDS", "0"), ("LLM_TIMEOUT_SECONDS", "ten"),
++     ("MAX_RESPONSE_LENGTH", "5"), ("DEFAULT_WARMTH", "2")],
++)
++def test_mvp_073_a_bad_setting_is_refused_when_the_client_is_configured(monkeypatch, chat_module, name, value, client):
++    monkeypatch.setenv(f"ORCHESTRATOR_CHAT_AGENT_{name}", value)
++    with pytest.raises(ValidationError):
++        chat_module.configure_chat_agent_llm(client)
++    assert chat_module._llm_client is None and chat_module._cached_chat_agent is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", ["10", "15"])
++async def test_mvp_073_the_service_does_not_start_with_a_bad_timeout(monkeypatch, chat_module, value):
++    from fastapi import FastAPI
++
++    from services.orchestrator_service.src.langgraph import supervisor
++
++    async def nothing(*args, **kwargs):
++        return None
++
++    async def bridge(**kwargs):
++        return SimpleNamespace(stop=nothing)
++
++    @asynccontextmanager
++    async def runtime(app, spec):
++        yield SimpleNamespace(pg_pool=object(), redis=None, register_shutdown=lambda name, closer: None)
++
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, is_available=False)
++    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
++    monkeypatch.setattr(main, "service_runtime", runtime)
++    monkeypatch.setattr(main, "initialize_event_bridge", bridge)
++    monkeypatch.setattr(main, "UnifiedLLMClient", lambda settings: llm)
++    monkeypatch.setenv("ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS", value)
++    started = False
++    try:
++        async with main.lifespan(FastAPI()):
++            started = True
++    except ValidationError as exc:
++        assert exc.title == "ChatAgentSettings"
++    assert started is (value == "10")
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_turns_use_the_agent_that_start_up_checked(monkeypatch, chat_module):
++    llm = RecordingLLM()
++    chat_module.configure_chat_agent_llm(llm)
++    agent = chat_module._cached_chat_agent
++    # The turn does not read the settings again, so it cannot fail on them.
++    monkeypatch.setenv("ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS", "15")
++    out = await chat_module.chat_agent_node(_state())
++    assert out["agent_results"][0]["response_content"] == REPLY and len(llm.calls) == 1
++    assert chat_module._cached_chat_agent is agent
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_a_new_client_replaces_the_agent(chat_module):
++    old, new = RecordingLLM(), RecordingLLM()
++    chat_module.configure_chat_agent_llm(old)
++    chat_module.configure_chat_agent_llm(new)
++    await chat_module.chat_agent_node(_state())
++    assert (len(old.calls), len(new.calls)) == (0, 1)
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_cancellation_is_not_swallowed():
++    task = asyncio.create_task(ChatAgent(llm_client=RecordingLLM(delay=30)).process(_state()))
++    await asyncio.sleep(0.05)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("llm", [None, RecordingLLM(available=False)], ids=["no client", "LLM off"])
++async def test_mvp_073_templates_are_normal_while_the_llm_is_off(llm):
++    out = await ChatAgent(llm_client=llm).process(_state())  # D-04
++    assert "degraded" not in out and out["agent_results"][0]["response_content"]
++    assert llm is None or not llm.calls
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_an_answered_turn_is_not_degraded():
++    out = await ChatAgent(llm_client=RecordingLLM()).process(_state())
++    assert "degraded" not in out and out["agent_results"][0]["response_content"] == REPLY
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("exc", [None, RuntimeError(f"bad prompt: {CURRENT} {FIRST}"), LLMUnavailableError("timeout")])
++async def test_mvp_073_the_log_has_no_message_text(exc):
++    with capture_logs() as logs:
++        await ChatAgent(llm_client=RecordingLLM(exc=exc)).process(_state())
++    assert not any(text in repr(logs) for text in (CURRENT, FIRST, REPLY))
++    failed = [entry for entry in logs if entry["event"] == "chat_agent_llm_failed"]
++    if isinstance(exc, RuntimeError):
++        assert (failed[0]["reason"], failed[0]["error_type"]) == ("error", "RuntimeError")
++    assert len(failed) == (0 if exc is None else 1)
++
++
++@pytest.mark.asyncio
++async def test_mvp_073_through_the_graph_the_second_turn_has_the_first(monkeypatch):
++    llm = RecordingLLM()
++    agent = ChatAgent(llm_client=llm)
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: {**nodes, "chat": agent.process})
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    cs.warm_up()
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True))
++    builder.compile()
++
++    async def turn(text):
++        return await builder.run_turn(user_id=str(uuid4()), thread_id="t-073", session_id="s1", message=text,
++                                      turn_id=uuid4(), channel="rest")
++
++    first_text, second_text = "we went to the lake with the whole family", "the water was colder than we all expected"
++    first = await turn(first_text)
++    llm.exc = LLMUnavailableError("provider_error")
++    second = await turn(second_text)
++    assert first.degraded == [] and first.response_text == REPLY
++    assert [call["conversation_history"] for call in llm.calls] == [
++        None, [{"role": "user", "content": first_text}, {"role": "assistant", "content": REPLY}],
++    ]
++    assert second.degraded == ["llm_unavailable"] and second.response_text
++    assert second.agents == first.agents == ["chat"]

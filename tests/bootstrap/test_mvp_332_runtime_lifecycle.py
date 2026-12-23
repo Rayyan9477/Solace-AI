@@ -95,8 +95,8 @@ def test_required_secrets_follow_the_spec():
 # Readiness turns red when a started datastore goes down; a failed or cancelled start-up closes
 # what it started; the readiness refresher runs on its own; a cancelled stop leaves the closers it
 # has not reached for the next stop; a strict Postgres configuration error is fatal before any
-# connection attempt. The fakes fixture's Pool has no methods, so tests that probe Postgres give
-# the returned pool instance an async fetchval.
+# connection attempt. The fakes fixture's Pool has no fetchval, so tests that probe Postgres give
+# the returned pool instance an async one.
 
 _REAL_SCHEMA_HEAD_CHECK = ds._schema_head_check
 _REAL_GET_POOL = ds.ConnectionPoolManager.__dict__["get_pool"]
@@ -141,6 +141,74 @@ async def test_readiness_turns_red_when_a_started_postgres_goes_down(fakes, monk
         assert report.checks["postgres"].detail == "ConnectionResetError"
         state["down"] = False
         assert (await rt.evaluate_readiness()).ready
+    finally:
+        await stop_service_runtime(rt)
+
+
+async def test_ready_answers_while_a_check_cannot_be_cancelled(fakes, monkeypatch):
+    """asyncpg does not end a cancelled query while the server is silent (WS-04.F3)."""
+    _probe_every_evaluation(monkeypatch)
+    monkeypatch.setattr(bs, "READINESS_CHECK_TIMEOUT_SECONDS", 0.05)
+    fakes.fetchval = lambda sql: asyncio.sleep(0, result=1)
+    silent, answers = True, asyncio.Event()
+
+    async def stuck():
+        while silent:
+            try:
+                await answers.wait()
+            except asyncio.CancelledError:
+                continue
+        return True, "ok"
+
+    rt = await start_service_runtime(FastAPI(), _spec("development"))
+    try:
+        rt.register_readiness_check("stuck", stuck, critical=True)
+        for _ in range(3):
+            evaluation = asyncio.ensure_future(rt.evaluate_readiness())
+            done, _pending = await asyncio.wait({evaluation}, timeout=1)  # a cancel could not end a stuck one
+            assert done, "no answer"
+            report = evaluation.result()
+            assert report.ready is False and report.checks["postgres"].ok
+            assert (report.checks["stuck"].ok, report.checks["stuck"].detail) == (False, "TimeoutError")
+        assert bs.SERVICE_READY.labels(service="memory-service")._value.get() == 0
+        silent = False
+        answers.set()
+        assert (await rt.evaluate_readiness()).ready
+    finally:
+        silent = False
+        answers.set()
+        await stop_service_runtime(rt)
+
+
+async def test_a_check_that_cancels_itself_is_a_failed_check(fakes):
+    """Otherwise the cancellation would end the readiness refresher, and /live would restart the service."""
+    async def cancelled():
+        raise asyncio.CancelledError
+
+    rt = await start_service_runtime(FastAPI(), _spec("development"))
+    try:
+        rt.register_readiness_check("cancelled", cancelled, critical=True)
+        report = await rt.evaluate_readiness()
+        assert (report.checks["cancelled"].ok, report.checks["cancelled"].detail) == (False, "CancelledError")
+        assert len(_live_refreshers()) == 1
+    finally:
+        await stop_service_runtime(rt)
+
+
+async def test_a_postgres_probe_that_is_cut_off_closes_its_connection(fakes, monkeypatch, calls):
+    """Otherwise every evaluation of an outage would leave one more silent connection in the pool."""
+    _probe_every_evaluation(monkeypatch)
+    monkeypatch.setattr(bs, "READINESS_CHECK_TIMEOUT_SECONDS", 0.05)
+    fakes.fetchval = lambda sql: asyncio.Event().wait()
+    rt = await start_service_runtime(FastAPI(), _spec("development"))
+    try:
+        assert (await rt.evaluate_readiness()).checks["postgres"].detail == "TimeoutError"
+        assert await _eventually(lambda: "pg.release" in calls)
+        assert calls.index("pg.terminate") < calls.index("pg.release")
+        calls.clear()
+        fakes.fetchval = lambda sql: asyncio.sleep(0, result=1)
+        assert (await rt.evaluate_readiness()).ready
+        assert "pg.terminate" not in calls and "pg.release" in calls
     finally:
         await stop_service_runtime(rt)
 

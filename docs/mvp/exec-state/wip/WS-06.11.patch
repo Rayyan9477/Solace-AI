@@ -1,0 +1,1807 @@
+diff --git a/docs/mvp/exec-state/reports/WS-06.11-report.md b/docs/mvp/exec-state/reports/WS-06.11-report.md
+new file mode 100644
+index 0000000..fd0165f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-06.11-report.md
+@@ -0,0 +1,93 @@
++# WS-06.11: a user's event rows go at erasure, old event rows are purged, and a service can report its erasure
++
++Base tree `fa9c1c1c46c8342577bdfa02a34507f7e9ddb7c2`; the head tree is `WS-06.11:head` in `snapshots.log`.
++
++## Files
++
++- `src/solace_events/schemas.py`, `__init__.py`: `UserErasureCompletedKafkaEvent`, registered; exports it and `erase_user_events`.
++- `src/solace_events/retention.py` (new): the periods, `PROTOCOL_EVENT_TYPES`, `CRISIS_PAGE_EVENT_TYPES` and `RetentionPurger`.
++- `src/solace_events/postgres_stores.py`, `publisher.py`, `dead_letter.py`: the new methods of the Postgres stores, the in-memory stores and the protocols.
++- `src/solace_events/service_plane.py`: `erase_user_events(user_id)`; the plane starts, lists (`retention_purger`) and stops the purge.
++- New tests: `tests/solace_events/test_mvp_054_erasure_and_retention.py`, `tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py`.
++- Pinned lists extended, no assertion removed: `test_mvp_028_events_enabled_and_bootstrap.py`, `test_mvp_353_event_metrics.py`, `tests/bootstrap/test_mvp_332_w1_wiring.py` (task sets), `test_ws06_f1_silent_connection.py` (its table of every store method).
++
++## What it does
++
++- **Erasure** deletes the service's outbox rows of the user, and the dead letters of its groups and of its outbox: dead letters, outbox, then both once more. It keeps the two protocol events, and every crisis page that is not sent or whose dead letter is not resolved. It logs counts only, and a WARNING `erasure_kept_unsent_crisis_rows` when a page stays.
++- **Purge**: a first run 60 to 120 s after the start, then hourly, in batches of 1000 rows. One table that fails is logged (`event_retention_purge_failed`) and does not stop the others.
++- FAILED outbox rows go once their dead letter was resolved for 30 days. A FAILED row without any dead letter stays and is reported each run (`outbox_failed_rows_without_dead_letter`).
++- Every store call goes through `_connection` of WS-06.F1, one connection per batch.
++
++## Evidence
++
++**RED**, before any source change:
++
++- Unit file: `ImportError: cannot import name 'retention' from 'solace_events'`; real-infra file: `ModuleNotFoundError: No module named 'solace_events.retention'`. Both failed at collection, so no single test had its own RED.
++- `EVENT_REGISTRY.get('user.erasure.completed')` was `None`, and `UserErasureCompletedKafkaEvent` and `erase_user_events` could not be imported.
++- The three pinned task sets failed on the missing `retention_purger`.
++
++**GREEN:** unit file 14 passed, real-infra file 7 passed.
++
++**Mutations**, on a copy, to make up for the RED at collection: 23 changes to the source, each run against one of the two new files. 22 were killed. The survivor (`purge_failed` without its service filter) showed a gap in a test; the test now has a foreign row for it, and kills it.
++
++**Regression**
++
++| Suite | Result |
++|---|---|
++| `tests/solace_events` | 1066 passed |
++| `tests/integration` | 297 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap` | 388 passed, 23 skipped (Docker-backed alert rule tests, not run) |
++| notification-service | 808 passed, 1 skipped |
++| analytics-service | 198 passed |
++| `tests/realinfra/event-plane` | 99 passed, 3 setup errors; the file re-run alone: 6 passed |
++| `tests/realinfra/notification-alert-delivery` | 62 passed, 9 setup errors; the file re-run alone: 9 passed |
++
++The 12 errors came from Kafka containers that were not ready in time, while another lane ran a full stack (load 46). Fix round 1 has a clean run of the event plane; the alert delivery suite has none yet.
++
++## Proposed rulings
++
++1. As in the readiness file: unsent crisis pages outlive the erasure, and `processed_events` keeps 30 days.
++2. A FAILED crisis row whose dead letter is resolved goes at the erasure, with that dead letter - the event was put back as a new row, and without its dead letter nothing would ever purge the FAILED row - cost if wrong: the trace of one failed send is lost 30 days earlier.
++3. A resolved dead letter waits while its FAILED outbox row exists - otherwise a dead letter that turns 30 days old between the two deletes leaves the row for good - cost if wrong: one more hour.
++4. The store methods have required arguments for the types to keep - a caller cannot delete a page by leaving one out - cost if wrong: a longer call.
++5. The in-memory outbox does not look at dead letters for the erasure and the purge: it purges no FAILED row, and an erasure leaves a FAILED crisis row in it - development only, gone with the process - cost if wrong: none outside development.
++
++## Hand-offs
++
++- **X-06 (legal review)** (corrected in fix round 1): an erasure keeps two kinds of rows about a crisis page that nobody got.
++  - An unsent outbox row, with the user id and category codes. Once it is sent, it goes at the next repeated erasure, or 7 days later.
++  - An unresolved dead letter, with the whole payload. If it is retriable, it ends when the reaper redrives it. A parked one (`is_retriable=False`: rejected, unreadable, or its redrive budget spent) has **no end date**: the reaper never takes it again and no purge takes an unresolved row. It stays until a person resolves it, and then goes at the next repeated erasure, or 30 days later. The payload of a message that failed its schema check can hold more than category codes.
++- **WS-14.F3 / WS-14.13:** repeat `erase_user_events`, and the erasure of the service's own stores with it (see "Not verified": a handler can still run with an event of the user). `EventPlaneNotStartedError` and store errors come out of it, so treat them as "try again".
++- **WS-06.12:** the same store files changed; nothing here touches the payload path.
++- **WS-18.13:** its second commit can now call `erase_user_events`.
++- **Safety and notification owners:** notification-service also pages on a HIGH or CRITICAL `safety.assessment.completed`, and the erasure does not keep that type. Today `SafetyService` publishes `safety.crisis.detected` right after it, so the page is kept there. If that second publish fails, or a producer sends the assessment alone, an erasure during an outage loses the page.
++
++## Not verified
++
++- The reaper no longer writes an erased dead letter back into the outbox (fix round 1). Still open, and covered only by the repeated erasure:
++  - a handler, run by a consumer or by the reaper, that works on an event of the user during the erasure or gets it later from Kafka; if it fails in a consumer, the dead letter is stored after the erasure;
++  - the poller, when it dead-letters an outbox row exactly between the last two deletes (normally milliseconds). The reaper would send that event again.
++- A dead letter without a `user_id` (a malformed message) cannot be found by the erasure; unresolved, no purge takes it either.
++- The purge under a large backlog: FAILED rows have no index, so finding them reads the service's part of the table once an hour. Not measured.
++- Two replicas that purge at the same time (`SKIP LOCKED`), and the plane's own purge over a real hour: not tested.
++
++## Fix round 1
++
++All three findings are closed. Base of the round: `WS-06.11:head` (`0831694e`); result: `WS-06.11:fix1-head` in `snapshots.log`.
++
++- **SPEC-1 (counts not tested on Postgres).** The real-infra test asserts one `erasure_kept_unsent_crisis_rows` WARNING with 3 + 3 rows. It now also stores page rows and page dead letters of another user, and of the same user in another service, so that every filter counts. The code was right, so the RED is by mutation: 8 changes to the two count queries, the two of the finding included, each fail the test.
++- **SPEC-2 (X-06 text).** Corrected above, and in the docstring of `erase_user_events`: a parked page dead letter has no end date until a person resolves it.
++- **CRITICAL-1 (the reaper writes an erased event back).** Closed in the code, not only in the comment. `save` of the outbox stores takes `dead_letter_id` and writes nothing when that dead letter is resolved or gone (`DeadLetterGoneError`). On Postgres it is one statement that locks the dead letter, so an erasure at the same time either deletes it first or finds the new row in the outbox. The plane gives its reaper a requeue that uses this. `save` stays the only place that writes `event_outbox`, and a normal publish runs the same SQL as before.
++  - RED: the scenario of the finding, in memory, `(redriven, requeued)` was `(1, 2)` instead of `(1, 1)`, for an erased and for a resolved dead letter. With the old requeue put back, the two new Postgres tests fail too.
++  - 10 mutations of this change, all killed; one of them removes the lock.
++  - `reaper.py` is not a declared file and is unchanged. So a skipped requeue is logged as `dlq_redrive_failed` with `error_type=DeadLetterGoneError` and a retry time, although nothing is retried.
++
++**Regression:** `tests/solace_events` 1069 passed, `tests/integration` 297, `tests/contracts` 9, `tests/bootstrap` 388 (23 skipped), notification-service 808 (1 skipped), analytics-service 198, `tests/realinfra/event-plane` 104 passed in one clean run. `tests/realinfra/notification-alert-delivery` was not run again.
++
++**Proposed ruling:** a dead letter that is gone or resolved is not requeued, also when another reaper resolved it - its event is in the outbox already - cost if wrong: a dead letter that a person resolves by hand during a reaper run is not sent.
++
++**Hand-offs**
++
++- Next task that edits `reaper.py`: treat `DeadLetterGoneError` as settled, with an INFO line.
++- WS-14.F3: the two cases that only the repeated erasure covers are under "Not verified".
+diff --git a/src/solace_events/__init__.py b/src/solace_events/__init__.py
+index 5daf1f0..a951186 100644
+--- a/src/solace_events/__init__.py
++++ b/src/solace_events/__init__.py
+@@ -128,12 +128,14 @@ from .schemas import (
+     TreatmentResponseEvent,
+     UserCreatedKafkaEvent,
+     UserDeletedKafkaEvent,
++    UserErasureCompletedKafkaEvent,
+     deserialize_event,
+     get_topic_for_event,
+ )
+ from .service_plane import (
+     CRISIS_LAG_WATCH,
+     ServiceEventPlane,
++    erase_user_events,
+     get_or_create_service_event_plane,
+     get_service_event_plane,
+     record_publish_failure,
+@@ -198,6 +200,7 @@ __all__ = [
+     # Service event plane
+     "CRISIS_LAG_WATCH",
+     "ServiceEventPlane",
++    "erase_user_events",
+     "get_or_create_service_event_plane",
+     "get_service_event_plane",
+     "record_publish_failure",
+@@ -278,6 +281,7 @@ __all__ = [
+     # Schemas - User
+     "UserCreatedKafkaEvent",
+     "UserDeletedKafkaEvent",
++    "UserErasureCompletedKafkaEvent",
+     "ConsentChangedKafkaEvent",
+     # Schemas - System
+     "SystemHealthEvent",
+diff --git a/src/solace_events/dead_letter.py b/src/solace_events/dead_letter.py
+index bebf606..6fd29ae 100644
+--- a/src/solace_events/dead_letter.py
++++ b/src/solace_events/dead_letter.py
+@@ -6,7 +6,7 @@ import asyncio
+ import json
+ from datetime import datetime, timedelta, timezone
+ from enum import Enum
+-from typing import Any, Awaitable, Callable, Protocol, Sequence
++from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
+ from uuid import UUID, uuid4
+ 
+ from pydantic import BaseModel, ConfigDict, Field
+@@ -14,7 +14,7 @@ import structlog
+ 
+ from ._env import is_strict_env
+ from .config import SolaceTopic
+-from .errors import EventPlaneConfigError, safe_error_message
++from .errors import EventPlaneConfigError, EventPlaneError, safe_error_message
+ from .schemas import BaseEvent, deserialize_event
+ 
+ logger = structlog.get_logger(__name__)
+@@ -74,6 +74,10 @@ def _as_uuid(value: Any) -> UUID | None:
+     return None
+ 
+ 
++class DeadLetterGoneError(EventPlaneError):
++    """A dead letter was resolved or deleted since the caller claimed it, so its event is not sent again."""
++
++
+ class RetryStrategy(str, Enum):
+     """Retry backoff strategies."""
+     FIXED = "FIXED"
+@@ -305,6 +309,31 @@ class DLQStore(Protocol):
+         """Unresolved records (parked ones included) per group; 0 for a group without any."""
+         ...
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        groups: Sequence[str],
++        *,
++        keep_event_types: Collection[str],
++        keep_unresolved_event_types: Collection[str],
++    ) -> int:
++        """Delete the records of ``groups`` about a user, for the user's erasure (MVP-054); returns how many.
++
++        ``keep_event_types`` stay, and ``keep_unresolved_event_types`` until they are resolved: a crisis
++        page that nobody got yet is still redriven. A record without an event type goes.
++        """
++        ...
++
++    async def count_unresolved_for_user(
++        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
++    ) -> int:
++        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
++        ...
++
++    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
++        """Delete the records of ``groups`` that were resolved longer ago; returns how many."""
++        ...
++
+ 
+ class DeadLetterStore:
+     """In-memory store for dead letter records (for testing and development)."""
+@@ -441,6 +470,47 @@ class DeadLetterStore:
+             open_groups = [r.consumer_group for r in self._records.values() if not r.resolved]
+             return {group: open_groups.count(group) for group in groups}
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        groups: Sequence[str],
++        *,
++        keep_event_types: Collection[str],
++        keep_unresolved_event_types: Collection[str],
++    ) -> int:
++        """Delete the records of ``groups`` about a user (see ``DLQStore``)."""
++        return await self._delete_where(
++            lambda r: r.user_id == user_id and r.consumer_group in groups
++            and r.event_type not in keep_event_types
++            and (r.resolved or r.event_type not in keep_unresolved_event_types)
++        )
++
++    async def count_unresolved_for_user(
++        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
++    ) -> int:
++        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
++        async with self._lock:
++            return sum(r.user_id == user_id and r.consumer_group in groups and r.event_type in event_types
++                       and not r.resolved for r in self._records.values())
++
++    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
++        """Delete the records of ``groups`` that were resolved longer ago (see ``DLQStore``)."""
++        before = datetime.now(timezone.utc) - older_than
++        return await self._delete_where(
++            lambda r: r.consumer_group in groups and r.resolved
++            and r.resolved_at is not None and r.resolved_at < before
++        )
++
++    async def _delete_where(self, condition: Callable[[DeadLetterRecord], bool]) -> int:
++        """Delete the records that meet ``condition``; returns how many."""
++        async with self._lock:
++            gone = {record.id for record in self._records.values() if condition(record)}
++            for record_id in gone:
++                del self._records[record_id]
++            for topic, ids in self._by_topic.items():
++                self._by_topic[topic] = [record_id for record_id in ids if record_id not in gone]
++            return len(gone)
++
+     def clear(self) -> None:
+         """Clear all records (for testing)."""
+         self._records.clear()
+diff --git a/src/solace_events/postgres_stores.py b/src/solace_events/postgres_stores.py
+index c101fff..91104c8 100644
+--- a/src/solace_events/postgres_stores.py
++++ b/src/solace_events/postgres_stores.py
+@@ -23,14 +23,14 @@ import contextlib
+ import json
+ from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+ from dataclasses import dataclass
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from typing import TYPE_CHECKING, Any
+ from uuid import UUID, uuid4
+ 
+ import structlog
+ 
+ from .consumer import _cancel_requested
+-from .dead_letter import DeadLetterRecord
++from .dead_letter import DeadLetterGoneError, DeadLetterRecord
+ from .errors import EventPublishError, EventStoreSchemaError, OutboxOwnershipError
+ from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus, claim_order
+ 
+@@ -108,6 +108,9 @@ _LAST_OPENING_SECONDS = 5.0
+ # and it is over before the last chance of the second call after that, which may find a hung young one again.
+ _YOUNG_ONES_KEPT_SECONDS = 16.0
+ 
++# MVP-054: a purge or an erasure deletes so many rows per statement, so that a backlog does not run into the limit of one.
++PURGE_BATCH_ROWS = 1000
++
+ # Acquires and releases that nobody waits for any more: the event loop itself keeps only weak references.
+ _background: set[asyncio.Future[Any]] = set()
+ 
+@@ -338,6 +341,17 @@ def _affected_rows(command_tag: Any) -> int:
+         return 0
+ 
+ 
++async def _delete_in_batches(pool: Any, sql: str, *args: Any) -> int:
++    """Run a DELETE, whose ``$1`` is the most rows it takes, until it finds fewer; returns the rows deleted."""
++    deleted = 0
++    while True:
++        async with _connection(pool) as conn:
++            batch = _affected_rows(await conn.execute(sql, PURGE_BATCH_ROWS, *args))
++        deleted += batch
++        if batch < PURGE_BATCH_ROWS:
++            return deleted
++
++
+ def _checked_source_service(source_service: Any) -> str:
+     if not isinstance(source_service, str):
+         raise TypeError("source_service must be the owning service's name (a str)")
+@@ -376,7 +390,7 @@ class PostgresOutboxStore:
+         logger.info("outbox_table_verified", source_service=self._source_service)
+ 
+     async def save(
+-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
++        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
+     ) -> None:
+         """Save outbox record to PostgreSQL, always as this store's service (MVP-133).
+ 
+@@ -389,6 +403,9 @@ class PostgresOutboxStore:
+         same ownership: a record without one is stamped with this store's service, and a
+         record owned by another service, or by a blank or whitespace-padded owner, raises
+         ``OutboxOwnershipError`` and nothing is written. This is the store's only insert path.
++
++        ``dead_letter_id`` is checked in the same statement, which locks the dead letter: an erasure that runs at the
++        same time either deletes it first, and nothing is written, or waits, and then finds this row in the outbox.
+         """
+         if record.source_service is not None and record.source_service != self._source_service:
+             logger.error(
+@@ -404,14 +421,23 @@ class PostgresOutboxStore:
+                  (id, source_service, event_id, event_type, event_payload, aggregate_id,
+                   topic, partition_key, created_at, published_at, status,
+                   retry_count, last_error, next_retry_at)
+-                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+-                 ON CONFLICT (id) DO NOTHING"""
+-        args = (
++                 """
++        args: tuple[Any, ...] = (
+             record.id, self._source_service, record.event_id, record.event_type,
+             record.event_payload, record.aggregate_id, record.topic, record.partition_key,
+             record.created_at, record.published_at, record.status.value,
+             record.retry_count, record.last_error, record.next_retry_at,
+         )
++        if dead_letter_id is None:
++            sql += """VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
++                 ON CONFLICT (id) DO NOTHING"""
++        else:
++            sql += """SELECT $1::uuid, $2::text, $3::uuid, $4::text, $5::jsonb, $6::uuid, $7::text, $8::text,
++                        $9::timestamptz, $10::timestamptz, $11::text, $12::int, $13::text, $14::timestamptz
++                 FROM event_dead_letter
++                 WHERE id = $15 AND NOT resolved AND consumer_group = 'outbox:' || $2::text
++                 FOR UPDATE"""
++            args = (*args, dead_letter_id)
+         if conn is not None:
+             if not conn.is_in_transaction():
+                 raise EventPublishError(
+@@ -419,10 +445,12 @@ class PostgresOutboxStore:
+                 )
+             # A timeout breaks the transaction like any other error; ending it, and the connection, is the caller's.
+             async with asyncio.timeout(STORE_QUERY_TIMEOUT_SECONDS):
+-                await conn.execute(sql, *args)
++                result = await conn.execute(sql, *args)
+         else:
+             async with _connection(self._pool) as pool_conn:
+-                await pool_conn.execute(sql, *args)
++                result = await pool_conn.execute(sql, *args)
++        if dead_letter_id is not None and not _affected_rows(result):
++            raise DeadLetterGoneError("the dead letter is resolved or deleted")
+         logger.debug("outbox_record_saved", record_id=str(record.id))
+ 
+     async def get_pending(
+@@ -599,6 +627,82 @@ class PostgresOutboxStore:
+             )
+             return row["retry_count"] if row else None
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        *,
++        keep_event_types: Collection[str],
++        keep_unsent_event_types: Collection[str],
++    ) -> int:
++        """Delete this service's rows about a user, and return how many (see ``OutboxStore``)."""
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM event_outbox WHERE id IN (
++                   SELECT id FROM event_outbox AS stored
++                   WHERE source_service = $2 AND aggregate_id = $3 AND event_type <> ALL($4::text[])
++                     AND (event_type <> ALL($5::text[]) OR status = 'PUBLISHED'
++                          OR (status = 'FAILED' AND EXISTS (
++                              SELECT 1 FROM event_dead_letter AS letter
++                              WHERE letter.user_id = stored.aggregate_id AND letter.event_id = stored.event_id
++                                AND letter.consumer_group = 'outbox:' || stored.source_service
++                                AND letter.resolved)))
++                   LIMIT $1)""",
++            self._source_service, user_id, list(keep_event_types), list(keep_unsent_event_types),
++        )
++
++    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
++        """How many rows of ``event_types`` about a user are not PUBLISHED (see ``OutboxStore``)."""
++        async with _connection(self._pool) as conn:
++            row = await conn.fetchrow(
++                """SELECT COUNT(*) AS cnt FROM event_outbox
++                   WHERE source_service = $1 AND aggregate_id = $2 AND event_type = ANY($3::text[])
++                     AND status <> 'PUBLISHED'""",
++                self._source_service, user_id, list(event_types),
++            )
++        return int(row["cnt"])
++
++    async def purge_published(self, older_than: timedelta) -> int:
++        """Delete this service's rows that were published longer ago (see ``OutboxStore``).
++
++        ``SKIP LOCKED``, here and in the other purges: the replicas of a service purge at the same time.
++        """
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM event_outbox WHERE id IN (
++                   SELECT id FROM event_outbox
++                   WHERE source_service = $2 AND status = 'PUBLISHED' AND published_at < now() - $3::interval
++                   LIMIT $1 FOR UPDATE SKIP LOCKED)""",
++            self._source_service, older_than,
++        )
++
++    async def purge_failed(self, older_than: timedelta) -> int:
++        """Delete this service's FAILED rows whose dead letter was resolved longer ago (see ``OutboxStore``)."""
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM event_outbox WHERE id IN (
++                   SELECT failed.id FROM event_outbox AS failed
++                   WHERE failed.source_service = $2 AND failed.status = 'FAILED' AND EXISTS (
++                       SELECT 1 FROM event_dead_letter AS letter
++                       WHERE letter.user_id = failed.aggregate_id AND letter.event_id = failed.event_id
++                         AND letter.consumer_group = 'outbox:' || failed.source_service
++                         AND letter.resolved AND letter.resolved_at < now() - $3::interval)
++                   LIMIT $1 FOR UPDATE OF failed SKIP LOCKED)""",
++            self._source_service, older_than,
++        )
++
++    async def count_failed_without_dead_letter(self) -> int:
++        """How many FAILED rows of this service have no dead letter (see ``OutboxStore``)."""
++        async with _connection(self._pool) as conn:
++            row = await conn.fetchrow(
++                """SELECT COUNT(*) AS cnt FROM event_outbox AS failed
++                   WHERE failed.source_service = $1 AND failed.status = 'FAILED' AND NOT EXISTS (
++                       SELECT 1 FROM event_dead_letter AS letter
++                       WHERE letter.user_id = failed.aggregate_id AND letter.event_id = failed.event_id
++                         AND letter.consumer_group = 'outbox:' || failed.source_service)""",
++                self._source_service,
++            )
++        return int(row["cnt"])
++
+     @staticmethod
+     def _row_to_record(row: Any) -> OutboxRecord:
+         """Convert database row to OutboxRecord."""
+@@ -670,6 +774,17 @@ class PostgresIdempotencyStore:
+             )
+             return row is not None
+ 
++    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
++        """Forget what ``groups`` processed longer ago (see ``IdempotencyStore``)."""
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM processed_events WHERE (event_id, consumer_group) IN (
++                   SELECT event_id, consumer_group FROM processed_events
++                   WHERE consumer_group = ANY($2::text[]) AND processed_at < now() - $3::interval
++                   LIMIT $1 FOR UPDATE SKIP LOCKED)""",
++            list(groups), older_than,
++        )
++
+ 
+ class PostgresDLQStore:
+     """PostgreSQL-backed dead letter queue store.
+@@ -900,6 +1015,67 @@ class PostgresDLQStore:
+             )
+         return dict.fromkeys(groups, 0) | {row["consumer_group"]: row["cnt"] for row in rows}
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        groups: Sequence[str],
++        *,
++        keep_event_types: Collection[str],
++        keep_unresolved_event_types: Collection[str],
++    ) -> int:
++        """Delete the records of ``groups`` about a user, and return how many (see ``DLQStore``).
++
++        A resolved record of ``keep_unresolved_event_types`` waits for its FAILED outbox row: without the
++        record, ``PostgresOutboxStore.delete_for_user`` would keep that row for good. So call them in turn, twice.
++        """
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM event_dead_letter WHERE id IN (
++                   SELECT id FROM event_dead_letter AS letter
++                   WHERE user_id = $2 AND consumer_group = ANY($3::text[])
++                     AND (event_type IS NULL OR event_type <> ALL($4::text[]))
++                     AND (event_type IS NULL OR event_type <> ALL($5::text[]) OR (resolved AND NOT EXISTS (
++                         SELECT 1 FROM event_outbox AS failed
++                         WHERE failed.aggregate_id = letter.user_id AND failed.event_id = letter.event_id
++                           AND letter.consumer_group = 'outbox:' || failed.source_service
++                           AND failed.status = 'FAILED')))
++                   LIMIT $1)""",
++            user_id, list(groups), list(keep_event_types), list(keep_unresolved_event_types),
++        )
++
++    async def count_unresolved_for_user(
++        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
++    ) -> int:
++        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
++        async with _connection(self._pool) as conn:
++            row = await conn.fetchrow(
++                """SELECT COUNT(*) AS cnt FROM event_dead_letter
++                   WHERE user_id = $1 AND consumer_group = ANY($2::text[]) AND event_type = ANY($3::text[])
++                     AND NOT resolved""",
++                user_id, list(groups), list(event_types),
++            )
++        return int(row["cnt"])
++
++    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
++        """Delete the records of ``groups`` that were resolved longer ago (see ``DLQStore``).
++
++        One whose FAILED outbox row is still there waits for ``PostgresOutboxStore.purge_failed``, which
++        finds the row by this record.
++        """
++        return await _delete_in_batches(
++            self._pool,
++            """DELETE FROM event_dead_letter WHERE id IN (
++                   SELECT letter.id FROM event_dead_letter AS letter
++                   WHERE letter.consumer_group = ANY($2::text[]) AND letter.resolved
++                     AND letter.resolved_at < now() - $3::interval AND NOT EXISTS (
++                         SELECT 1 FROM event_outbox AS failed
++                         WHERE failed.aggregate_id = letter.user_id AND failed.event_id = letter.event_id
++                           AND letter.consumer_group = 'outbox:' || failed.source_service
++                           AND failed.status = 'FAILED')
++                   LIMIT $1 FOR UPDATE OF letter SKIP LOCKED)""",
++            list(groups), older_than,
++        )
++
+     @staticmethod
+     def _row_to_record(row: Any) -> DeadLetterRecord:
+         """Convert database row to DeadLetterRecord."""
+diff --git a/src/solace_events/publisher.py b/src/solace_events/publisher.py
+index 6ff9331..1e988c7 100644
+--- a/src/solace_events/publisher.py
++++ b/src/solace_events/publisher.py
+@@ -31,6 +31,8 @@ from .schemas import BaseEvent, get_topic_for_event
+ if TYPE_CHECKING:
+     import asyncpg
+ 
++    from .dead_letter import DLQStore
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -180,12 +182,16 @@ class OutboxStore(Protocol):
+     """Protocol for outbox persistence."""
+ 
+     async def save(
+-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
++        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
+     ) -> None:
+         """Save outbox record, on ``conn`` when given so it joins the caller's transaction.
+ 
+         A store that cannot write on ``conn`` must raise rather than save outside the
+         caller's transaction (MVP-132).
++
++        ``dead_letter_id`` names the dead letter of this service whose event is put back. If it is resolved or gone,
++        because another reaper settled it or an erasure deleted it (MVP-054), nothing is saved and
++        ``DeadLetterGoneError`` is raised.
+         """
+         ...
+ 
+@@ -274,6 +280,40 @@ class OutboxStore(Protocol):
+         """
+         ...
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        *,
++        keep_event_types: Collection[str],
++        keep_unsent_event_types: Collection[str],
++    ) -> int:
++        """Delete this service's records about a user, for the user's erasure (MVP-054); returns how many.
++
++        ``keep_event_types`` stay whatever their status, and ``keep_unsent_event_types`` until they are
++        PUBLISHED: a crisis page must still go out. A FAILED one goes once its dead letter is resolved,
++        because the event was then put back as a new record.
++        """
++        ...
++
++    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
++        """How many of this service's records of ``event_types`` about a user are not PUBLISHED."""
++        ...
++
++    async def purge_published(self, older_than: timedelta) -> int:
++        """Delete this service's records that were published longer ago; returns how many."""
++        ...
++
++    async def purge_failed(self, older_than: timedelta) -> int:
++        """Delete this service's FAILED records whose dead letter was resolved longer ago; returns how many.
++
++        Call it before the purge of the dead letters.
++        """
++        ...
++
++    async def count_failed_without_dead_letter(self) -> int:
++        """How many FAILED records of this service have no dead letter: nothing sends or purges them."""
++        ...
++
+ 
+ class IdempotencyStore(Protocol):
+     """Consumer-side dedup SEAM for at-least-once delivery (P2-8).
+@@ -295,12 +335,16 @@ class IdempotencyStore(Protocol):
+         """Whether this (event_id, consumer_group) was already processed."""
+         ...
+ 
++    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
++        """Forget what ``groups`` processed longer ago; returns how many. A later duplicate runs again."""
++        ...
++
+ 
+ class InMemoryIdempotencyStore:
+     """In-memory idempotency store for tests/dev (mirrors the Postgres seam)."""
+ 
+     def __init__(self) -> None:
+-        self._seen: set[tuple[str, str]] = set()
++        self._seen: dict[tuple[str, str], datetime] = {}  # with the time it was processed
+         self._lock = asyncio.Lock()
+ 
+     async def mark_processed(self, event_id: UUID, consumer_group: str) -> bool:
+@@ -308,13 +352,21 @@ class InMemoryIdempotencyStore:
+             key = (str(event_id), consumer_group)
+             if key in self._seen:
+                 return False
+-            self._seen.add(key)
++            self._seen[key] = datetime.now(timezone.utc)
+             return True
+ 
+     async def was_processed(self, event_id: UUID, consumer_group: str) -> bool:
+         async with self._lock:
+             return (str(event_id), consumer_group) in self._seen
+ 
++    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
++        async with self._lock:
++            before = datetime.now(timezone.utc) - older_than
++            old = [key for key, at in self._seen.items() if key[1] in groups and at < before]
++            for key in old:
++                del self._seen[key]
++            return len(old)
++
+     def clear(self) -> None:
+         """Clear all records (for testing)."""
+         self._seen.clear()
+@@ -327,10 +379,13 @@ class InMemoryOutboxStore:
+     record that has no ``source_service`` with this store's, and ``get_pending`` claims
+     only records whose ``source_service`` matches. Transitions are guarded by the claim
+     token in the same way (MVP-264).
++
++    ``dead_letters`` is read for the ``dead_letter_id`` of ``save`` alone; without it every such save is refused.
+     """
+ 
+-    def __init__(self, source_service: str = "local") -> None:
++    def __init__(self, source_service: str = "local", *, dead_letters: DLQStore | None = None) -> None:
+         self._source_service = source_service
++        self._dead_letters = dead_letters
+         self._records: dict[UUID, OutboxRecord] = {}
+         self._lock = asyncio.Lock()
+ 
+@@ -349,14 +404,21 @@ class InMemoryOutboxStore:
+         return len(created), max((datetime.now(timezone.utc) - min(created)).total_seconds(), 0.0)
+ 
+     async def save(
+-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
++        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
+     ) -> None:
+         """Save outbox record, stamping an unset ``source_service`` with this store's.
+ 
+-        Refuses ``conn``: a record kept in memory would survive the caller's rollback.
++        Refuses ``conn``: a record kept in memory would survive the caller's rollback. ``dead_letter_id``: see
++        ``OutboxStore``.
+         """
+         if conn is not None:
+             raise EventPublishError("transactional publish requires the Postgres outbox")
++        if dead_letter_id is not None:
++            from .dead_letter import DeadLetterGoneError
++
++            letter = None if self._dead_letters is None else await self._dead_letters.get(dead_letter_id)
++            if letter is None or letter.resolved or letter.consumer_group != f"outbox:{self._source_service}":
++                raise DeadLetterGoneError("the dead letter is resolved or deleted")
+         async with self._lock:
+             if record.source_service is None:
+                 record.source_service = self._source_service
+@@ -484,6 +546,57 @@ class InMemoryOutboxStore:
+             record.next_retry_at = next_retry_at
+             return True
+ 
++    async def delete_for_user(
++        self,
++        user_id: UUID,
++        *,
++        keep_event_types: Collection[str],
++        keep_unsent_event_types: Collection[str],
++    ) -> int:
++        """Delete this service's records about a user (see ``OutboxStore``).
++
++        This does not look at the dead letters, so a FAILED record of ``keep_unsent_event_types`` stays.
++        """
++        return await self._delete_where(
++            lambda r: r.aggregate_id == user_id
++            and r.event_type not in keep_event_types
++            and (r.event_type not in keep_unsent_event_types or r.status == OutboxStatus.PUBLISHED)
++        )
++
++    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
++        """How many records of ``event_types`` about a user are not PUBLISHED (see ``OutboxStore``)."""
++        async with self._lock:
++            return sum(
++                r.source_service == self._source_service and r.aggregate_id == user_id
++                and r.event_type in event_types and r.status != OutboxStatus.PUBLISHED
++                for r in self._records.values()
++            )
++
++    async def purge_published(self, older_than: timedelta) -> int:
++        """Delete the records that were published longer ago (see ``OutboxStore``)."""
++        before = datetime.now(timezone.utc) - older_than
++        return await self._delete_where(
++            lambda r: r.status == OutboxStatus.PUBLISHED
++            and r.published_at is not None and r.published_at < before
++        )
++
++    async def purge_failed(self, older_than: timedelta) -> int:
++        """Nothing: this does not look at the dead letters. Its records end with the process."""
++        return 0
++
++    async def count_failed_without_dead_letter(self) -> int:
++        """0: this does not look at the dead letters."""
++        return 0
++
++    async def _delete_where(self, condition: Callable[[OutboxRecord], bool]) -> int:
++        """Delete this service's records that meet ``condition``; returns how many."""
++        async with self._lock:
++            gone = [r.id for r in self._records.values()
++                    if r.source_service == self._source_service and condition(r)]
++            for record_id in gone:
++                del self._records[record_id]
++            return len(gone)
++
+     def clear(self) -> None:
+         """Clear all records (for testing)."""
+         self._records.clear()
+diff --git a/src/solace_events/retention.py b/src/solace_events/retention.py
+new file mode 100644
+index 0000000..347c5bf
+--- /dev/null
++++ b/src/solace_events/retention.py
+@@ -0,0 +1,104 @@
++"""How long event rows are kept (MVP-054, D-24), and the task that purges the old ones.
++
++Rows that still have work to do are never purged: unsent outbox rows and unresolved dead letters stay, however old.
++"""
++from __future__ import annotations
++
++import asyncio
++import random
++from collections.abc import Awaitable, Callable
++from datetime import timedelta
++from typing import TYPE_CHECKING, TypeVar
++
++import structlog
++
++from .consumer import _cancel_requested
++
++if TYPE_CHECKING:
++    from .service_plane import ServiceEventPlane
++
++logger = structlog.get_logger(__name__)
++
++T = TypeVar("T")
++
++OUTBOX_PUBLISHED_RETENTION = timedelta(days=7)
++DLQ_RESOLVED_RETENTION = timedelta(days=30)
++# The topics of safety and user events keep a message for 7 days, so no crisis event can come back after its ledger row.
++PROCESSED_EVENTS_RETENTION = timedelta(days=30)
++
++# The erasure of a user keeps these: they are what tells the other services to erase, and that they did.
++PROTOCOL_EVENT_TYPES = frozenset({"user.deleted", "user.erasure.completed"})
++# The erasure of a user keeps these until they are sent, or their dead letter is resolved: a clinician must still be paged.
++CRISIS_PAGE_EVENT_TYPES = frozenset({"safety.crisis.detected", "safety.escalation.triggered"})
++
++# The first purge comes this long after the start, up to twice as long: all services boot together.
++FIRST_PURGE_SECONDS = 60.0
++
++
++class RetentionPurger:
++    """Purges the old event rows of one plane: its service's outbox, and the dead letters and ledger of its groups."""
++
++    def __init__(self, plane: ServiceEventPlane, *, interval_seconds: float = 3600.0) -> None:
++        self._plane = plane
++        self._interval_seconds = interval_seconds
++        self._task: asyncio.Task[None] | None = None
++
++    async def start(self) -> None:
++        """Start the loop: a first run after about a minute, then one every ``interval_seconds``."""
++        if self._task is None or self._task.done():
++            self._task = asyncio.create_task(self._loop())
++
++    async def stop(self) -> None:
++        """Stop at once: each batch is one statement, and the next run goes on where this one ended."""
++        if self._task is not None:
++            self._task.cancel()
++            await asyncio.wait({self._task})
++
++    async def run_once(self) -> dict[str, int]:
++        """Purge every table once; returns the deleted rows per table.
++
++        A table that could not be purged is logged and left out, and the others are still purged.
++        """
++        plane = self._plane
++        outbox, dlq = plane._outbox_store, plane._dlq_store
++
++        async def purge_outbox() -> int:
++            published = await outbox.purge_published(OUTBOX_PUBLISHED_RETENTION)
++            # Before the dead letters: those are what tells that a FAILED row is finished.
++            return published + await outbox.purge_failed(DLQ_RESOLVED_RETENTION)
++
++        purged: dict[str, int] = {}
++        purges: tuple[tuple[str, Callable[[], Awaitable[int]]], ...] = (
++            ("outbox", purge_outbox),
++            ("dlq", lambda: dlq.purge_resolved(plane._dead_letter_groups(), DLQ_RESOLVED_RETENTION)),
++            ("processed_events",
++             lambda: plane._idempotency_store.purge(list(plane._groups), PROCESSED_EVENTS_RETENTION)),
++        )
++        for table, purge in purges:
++            deleted = await self._attempt(table, purge)
++            if deleted is not None:
++                purged[table] = deleted
++        if any(purged.values()):
++            logger.info("event_retention_purged", service=plane.service_name, **purged)
++        lost = await self._attempt("outbox", outbox.count_failed_without_dead_letter)
++        if lost:  # nobody sends these again, and nothing says that they may go
++            logger.warning("outbox_failed_rows_without_dead_letter", service=plane.service_name, rows=lost)
++        return purged
++
++    async def _attempt(self, table: str, call: Callable[[], Awaitable[T]]) -> T | None:
++        """The result of ``call``, or None after an error, which is logged. Raises only when the purge is stopped."""
++        try:
++            return await call()
++        except (Exception, asyncio.CancelledError) as e:
++            if _cancel_requested():  # stop(), and not a client that raised it by itself
++                raise asyncio.CancelledError from e
++            # Type only: a driver message can quote an event payload (PHI).
++            logger.error("event_retention_purge_failed", service=self._plane.service_name, table=table,
++                         error_type=type(e).__name__)
++            return None
++
++    async def _loop(self) -> None:
++        await asyncio.sleep(min(FIRST_PURGE_SECONDS * random.uniform(1, 2), self._interval_seconds))
++        while True:
++            await self._attempt("all", self.run_once)
++            await asyncio.sleep(self._interval_seconds)
+diff --git a/src/solace_events/schemas.py b/src/solace_events/schemas.py
+index 2c6578e..f6c301d 100644
+--- a/src/solace_events/schemas.py
++++ b/src/solace_events/schemas.py
+@@ -455,6 +455,15 @@ class UserDeletedKafkaEvent(BaseEvent):
+     reason: str | None = None
+ 
+ 
++class UserErasureCompletedKafkaEvent(BaseEvent):
++    """Emitted by each service that holds user data once it erased a deleted user's rows (GDPR, IF-20)."""
++    event_type: Literal["user.erasure.completed"] = "user.erasure.completed"
++    service_name: str
++    erasure_request_id: UUID
++    stores: dict[str, int]  # erased rows or keys per store
++    completed_at: datetime
++
++
+ class ConsentChangedKafkaEvent(BaseEvent):
+     """Emitted when user consent is granted or revoked."""
+     event_type: Literal["user.consent_changed"] = "user.consent_changed"
+@@ -534,7 +543,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
+     "notification.failed": NotificationFailedKafkaEvent,
+     # User events
+     "user.created": UserCreatedKafkaEvent, "user.deleted": UserDeletedKafkaEvent,
+-    "user.consent_changed": ConsentChangedKafkaEvent,
++    "user.erasure.completed": UserErasureCompletedKafkaEvent, "user.consent_changed": ConsentChangedKafkaEvent,
+     # System events
+     "system.health": SystemHealthEvent, "system.error": ErrorOccurredEvent,
+     # Homework & treatment events
+diff --git a/src/solace_events/service_plane.py b/src/solace_events/service_plane.py
+index 9e29a4d..e9cc725 100644
+--- a/src/solace_events/service_plane.py
++++ b/src/solace_events/service_plane.py
+@@ -12,7 +12,9 @@ import time
+ from collections.abc import Awaitable, Callable, Iterable, Sequence
+ from contextlib import suppress
+ from datetime import UTC, datetime
+-from typing import TYPE_CHECKING, Any
++from functools import partial
++from types import SimpleNamespace
++from typing import TYPE_CHECKING, Any, cast
+ from uuid import UUID
+ 
+ import structlog
+@@ -26,7 +28,7 @@ from .consumer import (
+     _cancel_requested,
+     create_consumer,
+ )
+-from .dead_letter import DeadLetterStore, DLQStore
++from .dead_letter import DeadLetterRecord, DeadLetterStore, DLQStore
+ from .errors import (
+     EventPlaneConfigError,
+     EventPlaneNotStartedError,
+@@ -52,6 +54,7 @@ from .publisher import (
+     create_publisher,
+ )
+ from .reaper import OUTBOX_GROUP_PREFIX, DLQReaper, outbox_requeuer
++from .retention import CRISIS_PAGE_EVENT_TYPES, PROTOCOL_EVENT_TYPES, RetentionPurger
+ from .schemas import EVENT_REGISTRY, BaseEvent
+ from .topics import ensure_topics
+ 
+@@ -153,6 +156,21 @@ class _RedriveHandlers(dict[str, EventHandler]):
+         return super().get(key, _not_subscribed)
+ 
+ 
++def _requeue_while_open(outbox: OutboxStore) -> Callable[[DeadLetterRecord], Awaitable[None]]:
++    """``outbox_requeuer``, but an event goes back into ``outbox`` only while its dead letter is still open (MVP-054).
++
++    The reaper claims several dead letters at once and can hold the last one for minutes. If the user is erased
++    meanwhile, it must not write the event back. It logs that as a ``dlq_redrive_failed`` with ``DeadLetterGoneError``.
++    """
++
++    async def requeue(record: DeadLetterRecord) -> None:
++        # All that ``outbox_requeuer`` uses of a store is ``save(row)``.
++        checked = SimpleNamespace(save=partial(outbox.save, dead_letter_id=record.id))
++        await outbox_requeuer(cast(OutboxStore, checked))(record)
++
++    return requeue
++
++
+ class _ConsumerGroup:
+     """One consumer group: its subscriptions, its ``EventConsumer`` and the task that connects it and consumes."""
+ 
+@@ -282,7 +300,7 @@ class ServiceEventPlane:
+     """What a service needs to publish and consume events, started and stopped as one.
+ 
+     It owns the outbox publisher with its connector and poller, one consumer per subscribed group, and the DLQ reaper
+-    for those groups and the service's own outbox. It creates the topics that the broker does not have. ``start()``
++    and the retention purge for those groups and the service's own outbox. It creates the topics that the broker does not have. ``start()``
+     fails only on a database without the event tables; a broker that is down is retried in the background, and
+     ``readiness()`` says so.
+ 
+@@ -331,8 +349,8 @@ class ServiceEventPlane:
+         self._idempotency_store: IdempotencyStore
+         self._in_memory = pool is None or not self._enabled
+         if self._in_memory:
+-            self._outbox_store = InMemoryOutboxStore(source_service=service_name)
+             self._dlq_store = DeadLetterStore()
++            self._outbox_store = InMemoryOutboxStore(source_service=service_name, dead_letters=self._dlq_store)
+             self._idempotency_store = InMemoryIdempotencyStore()
+             logger.warning("event_plane_in_memory", service=service_name, events_enabled=self._enabled,
+                            hint="events are lost on restart; allowed in development and test only")
+@@ -353,11 +371,12 @@ class ServiceEventPlane:
+         self._reaper = DLQReaper(
+             self._dlq_store,
+             handlers=self._redrive_handlers,
+-            outbox_requeue=outbox_requeuer(self._outbox_store),
++            outbox_requeue=_requeue_while_open(self._outbox_store),
+             outbox_group=f"{OUTBOX_GROUP_PREFIX}{service_name}",
+             idempotency_store=self._idempotency_store,
+             interval_seconds=reaper_interval_seconds,
+         )
++        self._retention = RetentionPurger(self)
+         self._poller: OutboxPoller | None = None
+         self._topics_task: asyncio.Task[None] | None = None
+         self._topics_ensured = False
+@@ -395,6 +414,7 @@ class ServiceEventPlane:
+                     self._poller = OutboxPoller(self._publisher, stop_timeout_seconds=_POLLER_STOP_TIMEOUT_SECONDS)
+                     await self._poller.start()
+                     await self._reaper.start()
++                    await self._retention.start()
+                     self._sampler = asyncio.create_task(self._sample_metrics())
+                     for group in self._groups.values():
+                         group.start()
+@@ -416,14 +436,14 @@ class ServiceEventPlane:
+         logger.info("event_plane_stopped", service=self.service_name)
+ 
+     async def _stop_parts(self) -> None:
+-        """Consumers, reaper, sampler and topics, then poller, then connector and producer: each step feeds the next."""
++        """Consumers, reaper, purge, sampler and topics, then poller, then connector and producer: each step feeds the next."""
+         began = time.monotonic()
+         poller = self._poller
+         try:
+             handlers = [(f"consumer:{name}", group.stop) for name, group in self._groups.items()]
+             await _finish_by(began + _STOP_HANDLERS_BY_SECONDS, [
+-                *handlers, ("dlq_reaper", self._reaper.stop), ("metrics_sampler", self._stop_sampler),
+-                ("topics", self._stop_topics)])
++                *handlers, ("dlq_reaper", self._reaper.stop), ("retention_purger", self._retention.stop),
++                ("metrics_sampler", self._stop_sampler), ("topics", self._stop_topics)])
+             if poller is not None:
+                 await _finish_by(began + _STOP_POLLER_BY_SECONDS, [("outbox_poller", poller.stop)])
+         finally:
+@@ -604,10 +624,13 @@ class ServiceEventPlane:
+         OUTBOX_PENDING.labels(service=self.service_name).set(pending)
+         OUTBOX_OLDEST_PENDING_SECONDS.labels(service=self.service_name).set(oldest_seconds)
+ 
++    def _dead_letter_groups(self) -> list[str]:
++        """The plane's groups and the one of its outbox: a service that only publishes has that alone."""
++        return [*self._groups, f"{OUTBOX_GROUP_PREFIX}{self.service_name}"]
++
+     async def _sample_dead_letters(self) -> None:
+-        """The dead letters of the plane's groups and of its outbox: a service that only publishes has those alone."""
+-        groups = [*self._groups, f"{OUTBOX_GROUP_PREFIX}{self.service_name}"]
+-        for group_id, unresolved in (await self._dlq_store.count_unresolved_by_group(groups)).items():
++        counts = await self._dlq_store.count_unresolved_by_group(self._dead_letter_groups())
++        for group_id, unresolved in counts.items():
+             DLQ_UNRESOLVED.labels(group=group_id).set(unresolved)
+ 
+     async def _sample_lag(self) -> None:
+@@ -668,7 +691,7 @@ class ServiceEventPlane:
+         if self._poller is None:
+             return {}
+         tasks = {"outbox_poller": self._poller._task, "dlq_reaper": self._reaper._task,
+-                 "metrics_sampler": self._sampler,
++                 "retention_purger": self._retention._task, "metrics_sampler": self._sampler,
+                  **{f"consumer:{name}": group.task for name, group in self._groups.items()}}
+         return {name: task for name, task in tasks.items() if task is not None}
+ 
+@@ -834,6 +857,41 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
+                                     else "no event plane is registered")
+ 
+ 
++async def erase_user_events(user_id: UUID) -> int:
++    """Delete the event rows this service holds about ``user_id``, and return how many (IF-05, IF-16, MVP-054).
++
++    That is its own outbox rows, and the dead letters of its consumer groups and of its outbox. Two kinds stay: the
++    events of the erasure itself (``PROTOCOL_EVENT_TYPES``), and a crisis page that no clinician got yet
++    (``CRISIS_PAGE_EVENT_TYPES``). A page goes with the next call after it was sent, or with the retention purge. Its
++    unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person resolves
++    it; then it goes in the same two ways.
++    Safe to repeat; an error can leave a part undone, so repeat it then.
++
++    Repeat it later in any case. A consumer, the reaper or the poller can be working on an event of the user at this
++    moment: a handler of the service still runs with it, and if that or the send fails, its dead letter is stored after
++    this call. The reaper does not write a deleted dead letter back into the outbox.
++
++    Raises:
++        EventPlaneNotStartedError: this process has no plane, or several.
++    """
++    plane = get_service_event_plane()
++    outbox, dlq, groups = plane._outbox_store, plane._dlq_store, plane._dead_letter_groups()
++    deleted = 0
++    # Twice: the poller can dead-letter an outbox row in between, and the dead letter of a page can wait for its outbox
++    # row. In this order: an event that the reaper put back before its dead letter was deleted is in the outbox by then.
++    for _ in range(2):
++        deleted += await dlq.delete_for_user(user_id, groups, keep_event_types=PROTOCOL_EVENT_TYPES,
++                                             keep_unresolved_event_types=CRISIS_PAGE_EVENT_TYPES)
++        deleted += await outbox.delete_for_user(user_id, keep_event_types=PROTOCOL_EVENT_TYPES,
++                                                keep_unsent_event_types=CRISIS_PAGE_EVENT_TYPES)
++    kept = (await outbox.count_unsent_for_user(user_id, CRISIS_PAGE_EVENT_TYPES)
++            + await dlq.count_unresolved_for_user(user_id, groups, CRISIS_PAGE_EVENT_TYPES))
++    logger.info("user_event_rows_erased", service=plane.service_name, rows=deleted)
++    if kept:
++        logger.warning("erasure_kept_unsent_crisis_rows", service=plane.service_name, rows=kept)
++    return deleted
++
++
+ async def shutdown_service_event_plane(service_name: str | None = None) -> None:
+     """Stop and unregister the plane of ``service_name``, or every plane. Nothing happens when there is none."""
+     for name in [service_name] if service_name is not None else list(_planes):
+diff --git a/tests/bootstrap/test_mvp_332_w1_wiring.py b/tests/bootstrap/test_mvp_332_w1_wiring.py
+index 8d48ae4..4b96364 100644
+--- a/tests/bootstrap/test_mvp_332_w1_wiring.py
++++ b/tests/bootstrap/test_mvp_332_w1_wiring.py
+@@ -200,7 +200,7 @@ async def test_two_lifespans_in_one_process_each_get_a_running_real_plane(fakes,
+         rt = await start_service_runtime(FastAPI(), _spec("development", uses_postgres=False))
+         planes.append(rt.event_plane)
+         assert get_service_event_plane("notification-service") is rt.event_plane
+-        assert set(rt.event_plane.long_running_tasks()) == {"outbox_poller", "dlq_reaper", "metrics_sampler"}
++        assert set(rt.event_plane.long_running_tasks()) == {"outbox_poller", "dlq_reaper", "metrics_sampler", "retention_purger"}
+         assert rt.dead_background_task() is None
+         assert (await rt.evaluate_readiness()).checks["event_plane"].detail.startswith("in-memory outbox")
+         await stop_service_runtime(rt)
+diff --git a/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py b/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py
+new file mode 100644
+index 0000000..ed521f3
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py
+@@ -0,0 +1,306 @@
++"""MVP-054 (WS-06.11) on real PostgreSQL: the erasure of a user's event rows and the retention purge."""
++from __future__ import annotations
++
++import asyncio
++from datetime import timedelta
++from decimal import Decimal
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_events import postgres_stores
++from solace_events.dead_letter import DeadLetterGoneError, DeadLetterRecord
++from solace_events.postgres_stores import (
++    PostgresDLQStore,
++    PostgresIdempotencyStore,
++    PostgresOutboxStore,
++)
++from solace_events.publisher import OutboxRecord, OutboxStatus
++from solace_events.retention import RetentionPurger
++from solace_events.schemas import (
++    CrisisDetectedEvent,
++    CrisisLevel,
++    EscalationTriggeredEvent,
++    SessionStartedEvent,
++    UserDeletedKafkaEvent,
++)
++from solace_events.service_plane import (
++    ServiceEventPlane,
++    erase_user_events,
++    get_or_create_service_event_plane,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++@pytest.fixture(autouse=True)
++async def _no_plane_left():
++    yield
++    await shutdown_service_event_plane()
++
++
++def _crisis(user_id: UUID | None = None) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=user_id or uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               confidence=Decimal("0.9"), escalation_action="page_on_call")
++
++
++def _escalation(user_id: UUID) -> EscalationTriggeredEvent:
++    return EscalationTriggeredEvent(user_id=user_id, escalation_reason="synthetic_reason", priority="CRITICAL")
++
++
++def _session(user_id: UUID | None = None) -> SessionStartedEvent:
++    return SessionStartedEvent(user_id=user_id or uuid4(), session_number=1)
++
++
++def _row(event: Any, status: OutboxStatus = OutboxStatus.PENDING) -> OutboxRecord:
++    return OutboxRecord.from_event(event).model_copy(update={"status": status})
++
++
++def _dlq(event: Any, *, group: str, **fields: Any) -> DeadLetterRecord:
++    values: dict[str, Any] = {
++        "original_topic": "solace.safety", "dlq_topic": "solace.safety.dlq", "original_event": event.to_dict(),
++        "event_type": event.event_type, "event_id": event.metadata.event_id, "user_id": event.user_id,
++        "consumer_group": group, "error_message": "synthetic", "error_type": "RuntimeError", **fields}
++    return DeadLetterRecord(**values)
++
++
++def _names() -> tuple[str, str, str]:
++    """A service, its outbox group and a consumer group, new for each test: the database is shared."""
++    suffix = uuid4().hex[:6]
++    return f"svc-054-{suffix}", f"outbox:svc-054-{suffix}", f"g-054-{suffix}"
++
++
++async def _noop(event: Any) -> None: ...
++
++
++def _idle_plane(pg: Any, service: str, group: str) -> ServiceEventPlane:
++    """The plane of ``service``, registered and not started: nothing sends or redrives what a test stores."""
++    plane = get_or_create_service_event_plane(service, pool=pg.app_pool, use_mock=True)
++    plane.subscribe("solace.safety", ["safety.crisis.detected"], _noop, group_id=group)
++    return plane
++
++
++async def _outbox_ids(pg: Any, service: str) -> set[UUID]:
++    return {r["id"] for r in await pg.superuser_fetch("SELECT id FROM event_outbox WHERE source_service = $1", service)}
++
++
++async def _dlq_ids(pg: Any, *groups: str) -> set[UUID]:
++    return {r["id"] for r in await pg.superuser_fetch(
++        "SELECT id FROM event_dead_letter WHERE consumer_group = ANY($1::text[])", list(groups))}
++
++
++async def _save_all(store: Any, *records: Any) -> None:
++    for record in records:
++        await store.save(record)
++
++
++async def _backdate(pg: Any, table: str, column: str, record: Any, days: int) -> None:
++    await pg.superuser_fetch(f"UPDATE {table} SET {column} = now() - $2::interval WHERE id = $1",  # noqa: S608
++                             record.id, timedelta(days=days))
++
++
++async def test_mvp_054_erase_user_events_removes_the_users_rows_only(pg_migrated):
++    service, own_group, _ = _names()
++    plane = await start_service_event_plane(service, pool=pg_migrated.app_pool, strict=False, use_mock=True)
++    target, other = uuid4(), uuid4()
++    for uid in (target, other):
++        await plane.publish(_crisis(uid))
++        await plane.publish(UserDeletedKafkaEvent(user_id=uid, reason="user_request"))
++    async with asyncio.timeout(10):  # an unsent page would stay
++        while await pg_migrated.superuser_fetch(
++                "SELECT 1 FROM event_outbox WHERE source_service = $1 AND status <> 'PUBLISHED'", service):
++            await asyncio.sleep(0.05)
++    await PostgresDLQStore(pg_migrated.app_pool).save(_dlq(_crisis(target), group=own_group, resolved=True))
++
++    assert await erase_user_events(target) == 2
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT aggregate_id, event_type FROM event_outbox WHERE source_service = $1", service)
++    assert sorted(r["event_type"] for r in rows if r["aggregate_id"] == target) == ["user.deleted"]
++    assert sum(r["aggregate_id"] == other for r in rows) == 2
++    assert await _dlq_ids(pg_migrated, own_group) == set()
++
++
++@pytest.mark.parametrize("page", [_crisis, _escalation])
++async def test_mvp_054_erasure_leaves_a_page_that_nobody_got_and_the_rows_of_others(pg_migrated, page):
++    service, own_group, group = _names()
++    _idle_plane(pg_migrated, service, group)
++    foreign_service, foreign_group, _ = _names()
++    outbox = PostgresOutboxStore(pg_migrated.app_pool, source_service=service)
++    foreign, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=foreign_service), PostgresDLQStore(pg_migrated.app_pool)
++    user, other = uuid4(), uuid4()
++    kept_rows = [_row(UserDeletedKafkaEvent(user_id=user)), _row(_session(other)), _row(page(other)),
++                 *(_row(page(user), s) for s in OutboxStatus if s is not OutboxStatus.PUBLISHED)]
++    gone_rows = [_row(page(user), OutboxStatus.PUBLISHED), *(_row(_session(user), s) for s in OutboxStatus)]
++    kept_letters = [_dlq(page(user), group=group), _dlq(page(user), group=own_group),
++                    _dlq(page(user), group=group, is_retriable=False),
++                    _dlq(UserDeletedKafkaEvent(user_id=user), group=group), _dlq(_session(other), group=group),
++                    _dlq(page(other), group=group)]
++    gone_letters = [_dlq(page(user), group=group, resolved=True), _dlq(_session(user), group=own_group),
++                    _dlq(_session(user), group=group, event_type=None)]
++    foreign_rows = [_row(_session(user)), _row(page(user))]
++    foreign_letters = [_dlq(_session(user), group=foreign_group), _dlq(page(user), group=foreign_group)]
++    await _save_all(outbox, *kept_rows, *gone_rows)
++    await _save_all(dlq, *kept_letters, *gone_letters, *foreign_letters)
++    await _save_all(foreign, *foreign_rows)
++
++    with capture_logs() as logs:
++        assert await erase_user_events(user) == len(gone_rows) + len(gone_letters)
++    assert [(e["log_level"], e["rows"]) for e in logs if e["event"] == "erasure_kept_unsent_crisis_rows"] == [
++        ("warning", 3 + 3)]  # the unsent rows and the unresolved dead letters of this user's page
++    assert await _outbox_ids(pg_migrated, service) == {r.id for r in kept_rows}
++    assert await _dlq_ids(pg_migrated, group, own_group) == {r.id for r in kept_letters}
++    assert await _outbox_ids(pg_migrated, foreign_service) == {r.id for r in foreign_rows}
++    assert await _dlq_ids(pg_migrated, foreign_group) == {r.id for r in foreign_letters}
++    assert await erase_user_events(user) == 0
++
++
++async def test_mvp_054_a_failed_page_goes_together_with_its_resolved_dead_letter(pg_migrated):
++    """Without its dead letter nothing would ever purge the FAILED row, and it holds the payload."""
++    service, own_group, group = _names()
++    _idle_plane(pg_migrated, service, group)
++    outbox, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    page = _crisis()
++    letter = _dlq(page, group=own_group)
++    await outbox.save(_row(page, OutboxStatus.FAILED))
++    await dlq.save(letter)
++    assert await erase_user_events(page.user_id) == 0
++    await dlq.mark_resolved(letter.id, "requeued")
++    assert await erase_user_events(page.user_id) == 2
++    assert await _outbox_ids(pg_migrated, service) == set() == await _dlq_ids(pg_migrated, own_group)
++
++
++async def test_mvp_054_the_reaper_puts_back_no_event_whose_dead_letter_is_gone(pg_migrated):
++    """It claims ten dead letters and works through them for minutes: an erasure can end while it holds one."""
++    service, own_group, group = _names()
++    plane = _idle_plane(pg_migrated, service, group)
++    dlq, user = PostgresDLQStore(pg_migrated.app_pool), uuid4()
++    held, resolved, page = (_dlq(e, group=own_group) for e in (_session(user), _session(), _crisis(user)))
++    await _save_all(dlq, held, resolved, page)
++    requeue = plane._reaper._outbox_requeue
++    assert await erase_user_events(user) == 1
++    await dlq.mark_resolved(resolved.id, "requeued")  # by the reaper of another replica
++    for letter in (held, resolved):
++        with pytest.raises(DeadLetterGoneError):
++            await requeue(letter)
++    assert await _outbox_ids(pg_migrated, service) == set()
++    foreign = PostgresOutboxStore(pg_migrated.app_pool, source_service=f"{service}-x")
++    with pytest.raises(DeadLetterGoneError):  # not a dead letter of that service
++        await foreign.save(_row(_crisis(user)), dead_letter_id=page.id)
++    await requeue(page)
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT source_service, event_id, event_type, event_payload, aggregate_id, topic, partition_key, status,"
++        " retry_count FROM event_outbox WHERE source_service LIKE $1 || '%'", service)
++    assert len(rows) == 1
++    row = dict(rows[0])
++    assert row.pop("event_payload") == page.original_event
++    assert row == {"source_service": service, "event_id": page.event_id, "event_type": page.event_type,
++                   "aggregate_id": user, "topic": page.original_topic, "partition_key": str(user),
++                   "status": "PENDING", "retry_count": 1}
++
++
++async def test_mvp_054_a_requeue_waits_for_an_erasure_that_is_deleting_its_dead_letter(pg_migrated):
++    service, own_group, group = _names()
++    plane = _idle_plane(pg_migrated, service, group)
++    letter = _dlq(_session(), group=own_group)
++    await PostgresDLQStore(pg_migrated.app_pool).save(letter)
++    async with pg_migrated.app_pool.acquire() as conn:
++        async with conn.transaction():
++            assert await conn.execute("DELETE FROM event_dead_letter WHERE id = $1", letter.id) == "DELETE 1"
++            requeue = asyncio.create_task(plane._reaper._outbox_requeue(letter))
++            done, _ = await asyncio.wait({requeue}, timeout=1)
++            assert not done  # it reads nothing that the erasure has not committed yet
++    with pytest.raises(DeadLetterGoneError):
++        await asyncio.wait_for(requeue, 10)
++    assert await _outbox_ids(pg_migrated, service) == set()
++
++
++async def test_mvp_054_retention_purges_old_published_and_resolved_rows(pg_migrated, monkeypatch):
++    monkeypatch.setattr(postgres_stores, "PURGE_BATCH_ROWS", 2)  # more old rows than one batch
++    service, own_group, group = _names()
++    plane = _idle_plane(pg_migrated, service, group)
++    outbox, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    foreign_service, foreign_group, _ = _names()
++    foreign = PostgresOutboxStore(pg_migrated.app_pool, source_service=foreign_service)
++    old_rows = [_row(_session(), OutboxStatus.PUBLISHED) for _ in range(5)]
++    new_row, pending = _row(_session(), OutboxStatus.PUBLISHED), _row(_session())
++    foreign_row = _row(_session(), OutboxStatus.PUBLISHED)
++    await _save_all(outbox, *old_rows, new_row, pending)
++    await foreign.save(foreign_row)
++    for row, days in ((new_row, 6), (foreign_row, 8), *((r, 8) for r in old_rows)):
++        await _backdate(pg_migrated, "event_outbox", "published_at", row, days)
++    await _backdate(pg_migrated, "event_outbox", "created_at", pending, 30)
++    old_letters = [_dlq(_session(), group=g, resolved=True) for g in (group, own_group, group)]
++    new_letter, unresolved = _dlq(_session(), group=group, resolved=True), _dlq(_session(), group=group)
++    foreign_letter = _dlq(_session(), group=foreign_group, resolved=True)
++    await _save_all(dlq, *old_letters, new_letter, unresolved, foreign_letter)
++    for letter, days in ((new_letter, 29), (foreign_letter, 31), *((r, 31) for r in old_letters)):
++        await _backdate(pg_migrated, "event_dead_letter", "resolved_at", letter, days)
++    await _backdate(pg_migrated, "event_dead_letter", "dlq_entry_at", unresolved, 100)
++    ledger = PostgresIdempotencyStore(pg_migrated.app_pool)
++    old_events, new_event = [uuid4() for _ in range(3)], uuid4()
++    for event_id in (*old_events, new_event):
++        await ledger.mark_processed(event_id, group)
++        await ledger.mark_processed(event_id, foreign_group)
++    await pg_migrated.superuser_fetch(
++        "UPDATE processed_events SET processed_at = now() - interval '31 days' WHERE event_id = ANY($1::uuid[])", old_events)
++
++    assert await RetentionPurger(plane).run_once() == {"outbox": 5, "dlq": 3, "processed_events": 3}
++    assert await _outbox_ids(pg_migrated, service) == {new_row.id, pending.id}
++    assert await _dlq_ids(pg_migrated, group, own_group) == {new_letter.id, unresolved.id}
++    assert await _outbox_ids(pg_migrated, foreign_service) == {foreign_row.id}
++    assert await _dlq_ids(pg_migrated, foreign_group) == {foreign_letter.id}
++    assert [await ledger.was_processed(e, group) for e in (*old_events, new_event)] == [False, False, False, True]
++    assert all([await ledger.was_processed(e, foreign_group) for e in old_events])
++    assert await RetentionPurger(plane).run_once() == {"outbox": 0, "dlq": 0, "processed_events": 0}
++
++
++async def test_mvp_054_a_failed_row_goes_with_its_old_dead_letter_and_one_without_is_reported(pg_migrated):
++    service, own_group, group = _names()
++    plane = _idle_plane(pg_migrated, service, group)
++    outbox, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    foreign_service, foreign_group, _ = _names()
++    foreign = PostgresOutboxStore(pg_migrated.app_pool, source_service=foreign_service)
++    rows, letters = [], []
++    for days in (31, 29, None):  # since when the dead letter is resolved
++        event = _session()
++        rows.append(_row(event, OutboxStatus.FAILED))
++        letters.append(_dlq(event, group=own_group, resolved=days is not None))
++        await outbox.save(rows[-1])
++        await dlq.save(letters[-1])
++        if days is not None:
++            await _backdate(pg_migrated, "event_dead_letter", "resolved_at", letters[-1], days)
++    alone, foreign_failed = _row(_session(), OutboxStatus.FAILED), _row(_session(), OutboxStatus.FAILED)
++    await outbox.save(alone)
++    foreign_event = _session()
++    foreign_old, foreign_letter = _row(foreign_event, OutboxStatus.FAILED), _dlq(foreign_event, group=foreign_group, resolved=True)
++    await _save_all(foreign, foreign_failed, foreign_old)
++    await dlq.save(foreign_letter)
++    await _backdate(pg_migrated, "event_dead_letter", "resolved_at", foreign_letter, 31)
++
++    with capture_logs() as logs:
++        assert await RetentionPurger(plane).run_once() == {"outbox": 1, "dlq": 1, "processed_events": 0}
++    assert await _outbox_ids(pg_migrated, service) == {rows[1].id, rows[2].id, alone.id}
++    assert await _dlq_ids(pg_migrated, own_group) == {letters[1].id, letters[2].id}
++    assert await _outbox_ids(pg_migrated, foreign_service) == {foreign_failed.id, foreign_old.id}
++    assert [(e["log_level"], e["rows"]) for e in logs
++            if e["event"] == "outbox_failed_rows_without_dead_letter"] == [("warning", 1)]
++
++
++async def test_mvp_054_an_old_dead_letter_waits_for_its_failed_row(pg_migrated):
++    """It can turn 30 days old between the two deletes of one run; the row would then stay for good."""
++    service, own_group, _ = _names()
++    outbox, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    event = _session()
++    letter = _dlq(event, group=own_group, resolved=True)
++    await outbox.save(_row(event, OutboxStatus.FAILED))
++    await dlq.save(letter)
++    await _backdate(pg_migrated, "event_dead_letter", "resolved_at", letter, 31)
++    month = timedelta(days=30)
++    assert await dlq.purge_resolved([own_group], month) == 0
++    assert await outbox.purge_failed(month) == 1
++    assert await dlq.purge_resolved([own_group], month) == 1
+diff --git a/tests/solace_events/test_mvp_028_events_enabled_and_bootstrap.py b/tests/solace_events/test_mvp_028_events_enabled_and_bootstrap.py
+index 0e7f0d8..eecfb19 100644
+--- a/tests/solace_events/test_mvp_028_events_enabled_and_bootstrap.py
++++ b/tests/solace_events/test_mvp_028_events_enabled_and_bootstrap.py
+@@ -217,7 +217,8 @@ async def test_mvp_028_stop_unregisters_and_leaves_no_task_behind():
+     plane = await start_service_event_plane("safety-service", pool=None, strict=False, use_mock=True)
+     plane.subscribe(SAFETY, [CRISIS], _noop, group_id="g")
+     tasks = plane.long_running_tasks()
+-    assert set(tasks) == {"outbox_poller", "dlq_reaper", "metrics_sampler", "consumer:g"} and not any(t.done() for t in tasks.values())
++    assert set(tasks) == {"outbox_poller", "dlq_reaper", "metrics_sampler", "retention_purger", "consumer:g"}
++    assert not any(t.done() for t in tasks.values())
+     assert set(plane.background_tasks()) >= set(tasks) and plane.consumer_groups() == ("g",)
+     await plane.stop()
+     await plane.stop()  # idempotent
+diff --git a/tests/solace_events/test_mvp_054_erasure_and_retention.py b/tests/solace_events/test_mvp_054_erasure_and_retention.py
+new file mode 100644
+index 0000000..6257a9f
+--- /dev/null
++++ b/tests/solace_events/test_mvp_054_erasure_and_retention.py
+@@ -0,0 +1,347 @@
++"""MVP-054 (WS-06.11): a user's event rows go at erasure, old event rows are purged, and a service can report its erasure."""
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_events import service_plane
++from solace_events.dead_letter import DeadLetterGoneError, DeadLetterRecord, DeadLetterStore
++from solace_events.errors import EventPlaneNotStartedError
++from solace_events.publisher import (
++    InMemoryIdempotencyStore,
++    InMemoryOutboxStore,
++    OutboxRecord,
++    OutboxStatus,
++)
++from solace_events.retention import (
++    CRISIS_PAGE_EVENT_TYPES,
++    DLQ_RESOLVED_RETENTION,
++    OUTBOX_PUBLISHED_RETENTION,
++    PROCESSED_EVENTS_RETENTION,
++    PROTOCOL_EVENT_TYPES,
++    RetentionPurger,
++)
++from solace_events.schemas import (
++    EVENT_REGISTRY,
++    CrisisDetectedEvent,
++    CrisisLevel,
++    EscalationTriggeredEvent,
++    SessionStartedEvent,
++    UserDeletedKafkaEvent,
++    UserErasureCompletedKafkaEvent,
++    deserialize_event,
++    get_topic_for_event,
++)
++from solace_events.service_plane import (
++    ServiceEventPlane,
++    erase_user_events,
++    get_or_create_service_event_plane,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++
++SERVICE = "svc-054"
++OWN_GROUP = f"outbox:{SERVICE}"
++GROUP = "g-054"
++NOW = datetime.now(UTC)
++
++
++@pytest.fixture(autouse=True)
++async def _events_on(monkeypatch):
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    yield
++    await shutdown_service_event_plane()
++
++
++def _crisis(user_id: UUID) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=user_id, session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               confidence=Decimal("0.9"), escalation_action="page_on_call")
++
++
++def _escalation(user_id: UUID) -> EscalationTriggeredEvent:
++    return EscalationTriggeredEvent(user_id=user_id, escalation_reason="synthetic_reason", priority="CRITICAL")
++
++
++def _session(user_id: UUID) -> SessionStartedEvent:
++    return SessionStartedEvent(user_id=user_id, session_number=1)
++
++
++def _deleted(user_id: UUID) -> UserDeletedKafkaEvent:
++    return UserDeletedKafkaEvent(user_id=user_id, reason="user_request")
++
++
++def _row(event: Any, status: OutboxStatus = OutboxStatus.PUBLISHED, **fields: Any) -> OutboxRecord:
++    return OutboxRecord.from_event(event).model_copy(update={"status": status, **fields})
++
++
++def _letter(event: Any, group: str = GROUP, **fields: Any) -> DeadLetterRecord:
++    values: dict[str, Any] = {
++        "original_topic": "solace.safety", "dlq_topic": "solace.safety.dlq", "original_event": event.to_dict(),
++        "event_type": event.event_type, "event_id": event.metadata.event_id, "user_id": event.user_id,
++        "consumer_group": group, "error_message": "synthetic", "error_type": "RuntimeError", **fields}
++    return DeadLetterRecord(**values)
++
++
++async def _save(store: Any, *records: Any) -> None:
++    for record in records:
++        await store.save(record)
++
++
++async def _noop(event: Any) -> None: ...
++
++
++async def _plane(**kwargs: Any) -> ServiceEventPlane:
++    """A registered plane that is not started: nothing sends or redrives what a test stores."""
++    plane = get_or_create_service_event_plane(SERVICE, pool=None, use_mock=True, **kwargs)
++    plane.subscribe("solace.safety", ["safety.crisis.detected"], _noop, group_id=GROUP)
++    return plane
++
++
++# --- The event ------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_054_erasure_completed_event_is_registered():
++    import solace_events
++
++    ev = UserErasureCompletedKafkaEvent(user_id=uuid4(), service_name="memory-service", erasure_request_id=uuid4(),
++                                        stores={"postgres": 3, "redis": 2}, completed_at=datetime.now(UTC))
++    assert EVENT_REGISTRY["user.erasure.completed"] is UserErasureCompletedKafkaEvent
++    assert get_topic_for_event(ev) == "solace.users"
++    assert deserialize_event(ev.to_dict()) == ev
++    for name, value in (("UserErasureCompletedKafkaEvent", UserErasureCompletedKafkaEvent),
++                        ("erase_user_events", erase_user_events)):
++        assert getattr(solace_events, name) is value and name in solace_events.__all__
++
++
++def test_mvp_054_the_periods_and_types_of_d24():
++    assert OUTBOX_PUBLISHED_RETENTION == timedelta(days=7)
++    assert DLQ_RESOLVED_RETENTION == PROCESSED_EVENTS_RETENTION == timedelta(days=30)
++    assert PROTOCOL_EVENT_TYPES == {"user.deleted", "user.erasure.completed"}
++    assert CRISIS_PAGE_EVENT_TYPES == {"safety.crisis.detected", "safety.escalation.triggered"}
++    assert PROTOCOL_EVENT_TYPES | CRISIS_PAGE_EVENT_TYPES <= EVENT_REGISTRY.keys()
++
++
++# --- erase_user_events ----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("page", [_crisis, _escalation])
++async def test_mvp_054_erasure_takes_the_users_rows_and_leaves_a_page_that_nobody_got(page):
++    plane, user, other = await _plane(), uuid4(), uuid4()
++    outbox, dlq = plane._outbox_store, plane._dlq_store
++    kept_rows = [_row(_deleted(user)), _row(_deleted(user), OutboxStatus.PENDING), _row(_session(other)),
++                 *(_row(page(user), status) for status in
++                   (OutboxStatus.PENDING, OutboxStatus.PUBLISHING, OutboxStatus.FAILED)),
++                 _row(_session(user), source_service="another-service")]
++    gone_rows = [_row(page(user)), *(_row(_session(user), status) for status in OutboxStatus)]
++    kept_letters = [_letter(page(user)), _letter(page(user), OWN_GROUP),
++                    _letter(page(user), is_retriable=False),  # parked: still a page that nobody got
++                    _letter(_deleted(user)), _letter(_session(other)), _letter(_session(user), "g-of-another-service"),
++                    _letter(_session(user), "outbox:another-service")]
++    gone_letters = [_letter(page(user), resolved=True, resolved_at=NOW), _letter(_session(user)),
++                    _letter(_session(user), OWN_GROUP), _letter(_session(user), event_type=None)]
++    await _save(outbox, *kept_rows, *gone_rows)
++    await _save(dlq, *kept_letters, *gone_letters)
++
++    with capture_logs() as logs:
++        assert await erase_user_events(user) == len(gone_rows) + len(gone_letters)
++    assert set(outbox._records) == {r.id for r in kept_rows}
++    assert set(dlq._records) == {r.id for r in kept_letters}
++    assert [(e["log_level"], e["rows"]) for e in logs if e["event"] == "erasure_kept_unsent_crisis_rows"] == [("warning", 6)]
++    assert str(user) not in repr(logs) and "synthetic" not in repr(logs)  # counts only
++    assert await erase_user_events(user) == 0  # it is repeated 1 h and 23 h later
++
++
++async def test_mvp_054_a_page_goes_with_the_next_erasure_once_it_was_sent():
++    plane, user = await _plane(), uuid4()
++    await plane._outbox_store.save(_row(_crisis(user), OutboxStatus.PENDING))
++    assert await erase_user_events(user) == 0
++    (claimed,) = await plane._outbox_store.get_pending()
++    await plane._outbox_store.mark_published(claimed.id)
++    with capture_logs() as logs:
++        assert await erase_user_events(user) == 1
++    assert [e for e in logs if e["log_level"] == "warning"] == []
++
++
++async def test_mvp_054_an_event_that_the_reaper_writes_back_during_the_erasure_goes_too(monkeypatch):
++    """The reaper holds a claimed dead letter in memory: the deleted row comes back as a row of the outbox."""
++    plane, user = await _plane(), uuid4()
++    letter = _letter(_session(user), OWN_GROUP)
++    await plane._dlq_store.save(letter)
++    first_delete = InMemoryOutboxStore.delete_for_user
++
++    async def written_back_after(self, *args, **kwargs):
++        deleted = await first_delete(self, *args, **kwargs)
++        monkeypatch.undo()
++        await service_plane.outbox_requeuer(self)(letter)
++        return deleted
++
++    monkeypatch.setattr(InMemoryOutboxStore, "delete_for_user", written_back_after)
++    assert await erase_user_events(user) == 2
++    assert plane._outbox_store._records == {}
++
++
++@pytest.mark.parametrize("letter_after", ["erased", "resolved"])
++async def test_mvp_054_the_reaper_puts_back_no_event_whose_dead_letter_is_gone(letter_after):
++    """It claims ten dead letters and works through them for minutes: an erasure can end while it holds one."""
++    plane, user = await _plane(), uuid4()
++    outbox, dlq = plane._outbox_store, plane._dlq_store
++    entered, finish = asyncio.Event(), asyncio.Event()
++
++    async def slow(event: Any) -> None:
++        entered.set()
++        await finish.wait()
++
++    plane.subscribe("solace.safety", ["safety.escalation.triggered"], slow, group_id="g-054-slow")
++    held, page = _letter(_session(user), OWN_GROUP), _letter(_crisis(user), OWN_GROUP)
++    await _save(dlq, _letter(_escalation(uuid4()), "g-054-slow", dlq_entry_at=NOW - timedelta(hours=1)), held, page)
++    with capture_logs() as logs:
++        run = asyncio.create_task(plane._reaper.run_once())
++        await asyncio.wait_for(entered.wait(), 2)
++        if letter_after == "erased":
++            assert await erase_user_events(user) == 1
++        else:
++            await dlq.mark_resolved(held.id, "requeued")  # by the reaper of another replica
++        finish.set()
++        stats = await asyncio.wait_for(run, 2)
++    assert (stats.redriven, stats.requeued) == (1, 1)
++    assert [r.event_type for r in outbox._records.values()] == [page.event_type]  # the page still goes out
++    assert [e["record_id"] for e in logs if e["event"] == "dlq_outbox_event_requeued"] == [str(page.id)]
++    assert str(user) not in repr(logs)
++
++
++async def test_mvp_054_only_the_service_of_a_dead_letter_puts_its_event_back():
++    dlq = DeadLetterStore()
++    outbox, foreign = (InMemoryOutboxStore(name, dead_letters=dlq) for name in (SERVICE, "another-service"))
++    event = _session(uuid4())
++    letter = _letter(event, OWN_GROUP)
++    await dlq.save(letter)
++    with pytest.raises(DeadLetterGoneError):
++        await foreign.save(_row(event, OutboxStatus.PENDING), dead_letter_id=letter.id)
++    await outbox.save(_row(event, OutboxStatus.PENDING), dead_letter_id=letter.id)
++    assert (len(foreign._records), len(outbox._records)) == (0, 1)
++
++
++async def test_mvp_054_erasure_without_one_clear_plane_is_an_error_and_not_a_zero():
++    with pytest.raises(EventPlaneNotStartedError):
++        await erase_user_events(uuid4())
++    await _plane()
++    get_or_create_service_event_plane("svc-054-second", pool=None, use_mock=True)
++    with pytest.raises(EventPlaneNotStartedError):
++        await erase_user_events(uuid4())
++
++
++# --- The purge ------------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_054_the_purge_takes_only_what_is_finished_and_old():
++    plane = await _plane()
++    outbox, dlq, ledger = plane._outbox_store, plane._dlq_store, plane._idempotency_store
++    assert isinstance(outbox, InMemoryOutboxStore) and isinstance(dlq, DeadLetterStore)
++    assert isinstance(ledger, InMemoryIdempotencyStore)
++
++    def ago(days: int) -> datetime:
++        return NOW - timedelta(days=days)
++
++    kept_rows = [_row(_session(uuid4()), published_at=ago(6)),
++                 _row(_session(uuid4()), published_at=ago(8), source_service="another-service"),
++                 *(_row(_session(uuid4()), status, created_at=ago(90)) for status in
++                   (OutboxStatus.PENDING, OutboxStatus.PUBLISHING, OutboxStatus.FAILED))]
++    kept_letters = [_letter(_session(uuid4()), resolved=True, resolved_at=ago(29)),
++                    _letter(_session(uuid4()), dlq_entry_at=ago(100)),
++                    _letter(_session(uuid4()), "g-of-another-service", resolved=True, resolved_at=ago(31))]
++    await _save(outbox, *kept_rows, _row(_session(uuid4()), published_at=ago(8)))
++    await _save(dlq, *kept_letters, _letter(_session(uuid4()), resolved=True, resolved_at=ago(31)),
++                _letter(_session(uuid4()), OWN_GROUP, resolved=True, resolved_at=ago(31)))
++    old, new = uuid4(), uuid4()
++    for event_id, group in ((old, GROUP), (new, GROUP), (old, "g-of-another-service")):
++        await ledger.mark_processed(event_id, group)
++    for key in ((str(old), GROUP), (str(old), "g-of-another-service")):
++        ledger._seen[key] = ago(31)
++
++    assert await RetentionPurger(plane).run_once() == {"outbox": 1, "dlq": 2, "processed_events": 1}
++    assert set(outbox._records) == {r.id for r in kept_rows}
++    assert set(dlq._records) == {r.id for r in kept_letters}
++    assert not await ledger.was_processed(old, GROUP)
++    assert await ledger.was_processed(new, GROUP) and await ledger.was_processed(old, "g-of-another-service")
++
++
++@pytest.mark.parametrize("error", [RuntimeError("synthetic_indicator"), asyncio.CancelledError()])
++async def test_mvp_054_one_table_that_cannot_be_purged_does_not_stop_the_others(monkeypatch, error):
++    plane = await _plane()
++
++    async def fails(*args: Any, **kwargs: Any) -> int:
++        raise error
++
++    monkeypatch.setattr(plane._outbox_store, "purge_published", fails)
++    await plane._dlq_store.save(_letter(_session(uuid4()), resolved=True, resolved_at=NOW - timedelta(days=31)))
++    with capture_logs() as logs:
++        assert await RetentionPurger(plane).run_once() == {"dlq": 1, "processed_events": 0}
++    failed = [e for e in logs if e["event"] == "event_retention_purge_failed"]
++    assert [(e["log_level"], e["table"], e["error_type"]) for e in failed] == [("error", "outbox", type(error).__name__)]
++    assert "synthetic_indicator" not in repr(logs)
++
++
++async def test_mvp_054_the_loop_outlives_an_error_and_stops_at_once(monkeypatch):
++    plane, runs, hanging = await _plane(), 0, asyncio.Event()
++
++    async def run_once() -> dict[str, int]:
++        nonlocal runs
++        runs += 1
++        if runs < 3:
++            raise RuntimeError("synthetic")
++        hanging.set()
++        await asyncio.Event().wait()
++        return {}
++
++    purger = RetentionPurger(plane, interval_seconds=0.01)
++    monkeypatch.setattr(purger, "run_once", run_once)
++    await purger.start()
++    await purger.start()  # a second start does not make a second loop
++    await asyncio.wait_for(hanging.wait(), 2)
++    assert runs == 3
++    async with asyncio.timeout(1):
++        await purger.stop()
++        await purger.stop()
++    assert purger._task is not None and purger._task.done()
++
++
++async def test_mvp_054_the_first_purge_waits_about_a_minute_and_not_equally_long_everywhere(monkeypatch):
++    """Nine services boot together."""
++    waits: list[float] = []
++    loop = asyncio.get_running_loop()
++    call_later = loop.call_later
++
++    def record(delay: float, *args: Any, **kwargs: Any) -> asyncio.TimerHandle:
++        waits.append(delay)
++        return call_later(delay, *args, **kwargs)
++
++    purgers = [RetentionPurger(await _plane()) for _ in range(20)]
++    monkeypatch.setattr(loop, "call_later", record)
++    for purger in purgers:
++        await purger.start()
++    await asyncio.sleep(0)
++    monkeypatch.undo()
++    for purger in purgers:
++        await purger.stop()
++    assert len(waits) == 20 and all(60 <= seconds <= 120 for seconds in waits) and len(set(waits)) > 1
++
++
++async def test_mvp_054_the_plane_runs_the_purge_until_it_stops():
++    plane = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    task = plane.long_running_tasks()["retention_purger"]
++    assert plane.background_tasks()["retention_purger"] is task and not task.done()
++    await plane.stop()
++    assert task.done()
++
++
++async def test_mvp_054_a_disabled_plane_purges_nothing(monkeypatch):
++    monkeypatch.setenv("EVENTS_ENABLED", "false")
++    plane = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    assert plane.background_tasks() == {} and plane._retention._task is None
+diff --git a/tests/solace_events/test_mvp_353_event_metrics.py b/tests/solace_events/test_mvp_353_event_metrics.py
+index c9593c7..fab8e1f 100644
+--- a/tests/solace_events/test_mvp_353_event_metrics.py
++++ b/tests/solace_events/test_mvp_353_event_metrics.py
+@@ -496,7 +496,7 @@ async def test_mvp_353_a_topic_that_is_gone_takes_its_lag_with_it(broker):
+     assert [_value(LAG, labels) for labels in gone] == [0, 0]
+ 
+ 
+-@pytest.mark.parametrize("enabled,expected", [("true", {"outbox_poller", "dlq_reaper", "metrics_sampler"}),
++@pytest.mark.parametrize("enabled,expected", [("true", {"outbox_poller", "dlq_reaper", "metrics_sampler", "retention_purger"}),
+                                               ("false", set())])
+ async def test_mvp_353_mock_and_disabled_planes_do_not_watch_the_crisis_group(monkeypatch, broker, enabled, expected):
+     monkeypatch.setenv("EVENTS_ENABLED", enabled)
+diff --git a/tests/solace_events/test_ws06_f1_silent_connection.py b/tests/solace_events/test_ws06_f1_silent_connection.py
+index 7bbdacd..57d12bb 100644
+--- a/tests/solace_events/test_ws06_f1_silent_connection.py
++++ b/tests/solace_events/test_ws06_f1_silent_connection.py
+@@ -11,7 +11,7 @@ from __future__ import annotations
+ import asyncio
+ import inspect
+ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+-from datetime import UTC, datetime
++from datetime import UTC, datetime, timedelta
+ from decimal import Decimal
+ from typing import Any
+ from uuid import uuid4
+@@ -310,9 +310,16 @@ CALLS: dict[tuple[type, str], Callable[[Any], Awaitable[Any]]] = {
+     (PostgresOutboxStore, "reset_to_pending"): lambda s: s.reset_to_pending(uuid4()),
+     (PostgresOutboxStore, "mark_failed"): lambda s: s.mark_failed(uuid4(), "RuntimeError"),
+     (PostgresOutboxStore, "increment_retry"): lambda s: s.increment_retry(uuid4()),
++    (PostgresOutboxStore, "delete_for_user"): lambda s: s.delete_for_user(
++        uuid4(), keep_event_types=(), keep_unsent_event_types=()),
++    (PostgresOutboxStore, "count_unsent_for_user"): lambda s: s.count_unsent_for_user(uuid4(), ()),
++    (PostgresOutboxStore, "purge_published"): lambda s: s.purge_published(timedelta(days=7)),
++    (PostgresOutboxStore, "purge_failed"): lambda s: s.purge_failed(timedelta(days=30)),
++    (PostgresOutboxStore, "count_failed_without_dead_letter"): lambda s: s.count_failed_without_dead_letter(),
+     (PostgresIdempotencyStore, "ensure_table"): lambda s: s.ensure_table(),
+     (PostgresIdempotencyStore, "mark_processed"): lambda s: s.mark_processed(uuid4(), "g-f1"),
+     (PostgresIdempotencyStore, "was_processed"): lambda s: s.was_processed(uuid4(), "g-f1"),
++    (PostgresIdempotencyStore, "purge"): lambda s: s.purge(["g-f1"], timedelta(days=30)),
+     (PostgresDLQStore, "ensure_table"): lambda s: s.ensure_table(),
+     (PostgresDLQStore, "save"): lambda s: s.save(_dlq_record()),
+     (PostgresDLQStore, "get"): lambda s: s.get(uuid4()),
+@@ -326,9 +333,14 @@ CALLS: dict[tuple[type, str], Callable[[Any], Awaitable[Any]]] = {
+     (PostgresDLQStore, "record_redrive_failure"): lambda s: s.record_redrive_failure(uuid4(), "x", None, False),
+     (PostgresDLQStore, "release_redrivable"): lambda s: s.release_redrivable([_dlq_record()]),
+     (PostgresDLQStore, "count_unresolved_by_group"): lambda s: s.count_unresolved_by_group(["g-f1"]),
++    (PostgresDLQStore, "delete_for_user"): lambda s: s.delete_for_user(
++        uuid4(), ["g-f1"], keep_event_types=(), keep_unresolved_event_types=()),
++    (PostgresDLQStore, "count_unresolved_for_user"): lambda s: s.count_unresolved_for_user(uuid4(), ["g-f1"], ()),
++    (PostgresDLQStore, "purge_resolved"): lambda s: s.purge_resolved(["g-f1"], timedelta(days=30)),
+ }
+ _ANSWERS_WITH_A_ROW = {"pending_stats": {"pending": 0, "oldest_seconds": 0.0}, "increment_retry": {"retry_count": 1},
+-                       "count_unresolved": {"cnt": 0}}
++                       "count_unresolved": {"cnt": 0}, "count_unsent_for_user": {"cnt": 0},
++                       "count_failed_without_dead_letter": {"cnt": 0}, "count_unresolved_for_user": {"cnt": 0}}
+ every_method = pytest.mark.parametrize(
+     ("cls", "method"), CALLS, ids=[f"{cls.__name__}.{method}" for cls, method in CALLS])
+ 

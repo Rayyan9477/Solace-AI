@@ -1,0 +1,936 @@
+diff --git a/services/safety_service/src/events.py b/services/safety_service/src/events.py
+index 984af7a..d42e4a8 100644
+--- a/services/safety_service/src/events.py
++++ b/services/safety_service/src/events.py
+@@ -3,7 +3,6 @@ Solace-AI Safety Service - Domain Events.
+ Safety domain events for inter-service communication and audit logging.
+ """
+ from __future__ import annotations
+-import asyncio
+ import json
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable, Awaitable
+@@ -11,12 +10,39 @@ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from decimal import Decimal
+ from enum import Enum
+-from typing import Any, Generic, TypeVar
++from typing import TYPE_CHECKING, Any, Generic, TypeVar
+ from uuid import UUID, uuid4
+ from pydantic import BaseModel, Field
+ import structlog
+ 
++from solace_clinical import CATEGORIES, parse_escalation_reason
++from solace_events.errors import EventPlaneNotStartedError, EventPublishError
++from solace_events.schemas import (
++    EventMetadata as KafkaMetadata,
++    CrisisLevel as KafkaCrisisLevel,
++    CrisisDetectedEvent as KafkaCrisisDetected,
++    CrisisResolvedEvent as KafkaCrisisResolved,
++    RiskFactor as KafkaRiskFactor,
++    SafetyAssessmentEvent as KafkaSafetyAssessment,
++    EscalationTriggeredEvent as KafkaEscalationTriggered,
++    EscalationAcknowledgedEvent as KafkaEscalationAcknowledged,
++    EscalationResolvedEvent as KafkaEscalationResolved,
++    RiskLevelChangedEvent as KafkaRiskLevelChanged,
++    IncidentCreatedEvent as KafkaIncidentCreated,
++    IncidentResolvedEvent as KafkaIncidentResolved,
++    SafetyPlanCreatedEvent as KafkaSafetyPlanCreated,
++    SafetyPlanActivatedEvent as KafkaSafetyPlanActivated,
++    SafetyPlanUpdatedEvent as KafkaSafetyPlanUpdated,
++    OutputFilteredEvent as KafkaOutputFiltered,
++    TrajectoryAlertEvent as KafkaTrajectoryAlert,
++)
++from solace_events.service_plane import ServiceEventPlane, get_service_event_plane, record_publish_failure
++
++if TYPE_CHECKING:  # pragma: no cover - static typing only
++    import asyncpg
++
+ logger = structlog.get_logger(__name__)
++SERVICE_NAME = "safety-service"
+ T = TypeVar("T", bound="SafetyEvent")
+ 
+ 
+@@ -68,7 +94,6 @@ class CrisisDetectedEvent(SafetyEvent):
+     trigger_indicators: list[str] = Field(default_factory=list)
+     detection_layers: list[int] = Field(default_factory=list)
+     detection_time_ms: int = Field(default=0, ge=0)
+-    content_preview: str | None = Field(default=None)
+     requires_escalation: bool = Field(default=False)
+     requires_human_review: bool = Field(default=False)
+ 
+@@ -118,6 +143,8 @@ class SafetyCheckCompletedEvent(SafetyEvent):
+     is_safe: bool = Field(...)
+     crisis_level: str = Field(default="NONE")
+     risk_score: Decimal = Field(default=Decimal("0.0"))
++    detection_layer: int = Field(default=1, ge=1, le=4)
++    categories: list[str] = Field(default_factory=list)
+     detection_time_ms: int = Field(default=0, ge=0)
+ 
+ 
+@@ -188,52 +215,34 @@ class TrajectoryAlertEvent(SafetyEvent):
+     risk_score_delta: Decimal = Field(default=Decimal("0.0"))
+ 
+ 
++def _category_codes(values: list[str]) -> list[str]:
++    """The values that are risk category codes. Anything else, message text included, stays in the service."""
++    return [value for value in values if value in CATEGORIES]
++
++
+ def to_kafka_event(event: SafetyEvent) -> Any:
+     """Convert local safety event to canonical Kafka event for inter-service messaging.
+ 
+-    Returns a canonical BaseEvent subclass, or None if no mapping exists
+-    or solace_events is not available.
++    Crisis, escalation and assessment events carry category codes, never message text (IF-06).
++    Returns a canonical BaseEvent subclass, or None if no mapping exists or the event has no user.
+     """
+-    try:
+-        from solace_events.schemas import (
+-            EventMetadata as KafkaMetadata,
+-            CrisisLevel as KafkaCrisisLevel,
+-            CrisisDetectedEvent as KafkaCrisisDetected,
+-            CrisisResolvedEvent as KafkaCrisisResolved,
+-            SafetyAssessmentEvent as KafkaSafetyAssessment,
+-            EscalationTriggeredEvent as KafkaEscalationTriggered,
+-            EscalationAcknowledgedEvent as KafkaEscalationAcknowledged,
+-            EscalationResolvedEvent as KafkaEscalationResolved,
+-            RiskLevelChangedEvent as KafkaRiskLevelChanged,
+-            IncidentCreatedEvent as KafkaIncidentCreated,
+-            IncidentResolvedEvent as KafkaIncidentResolved,
+-            SafetyPlanCreatedEvent as KafkaSafetyPlanCreated,
+-            SafetyPlanActivatedEvent as KafkaSafetyPlanActivated,
+-            SafetyPlanUpdatedEvent as KafkaSafetyPlanUpdated,
+-            OutputFilteredEvent as KafkaOutputFiltered,
+-            TrajectoryAlertEvent as KafkaTrajectoryAlert,
+-        )
+-    except ImportError:
+-        logger.debug("solace_events_not_available_for_bridge")
+-        return None
+-
+     if not event.user_id:
+         return None
+ 
+     meta = KafkaMetadata(
+         event_id=event.event_id, timestamp=event.timestamp,
+-        correlation_id=event.correlation_id, source_service="safety-service",
++        correlation_id=event.correlation_id, source_service=SERVICE_NAME,
+     )
+     base: dict[str, Any] = {"user_id": event.user_id, "session_id": event.session_id, "metadata": meta}
+ 
+     if isinstance(event, CrisisDetectedEvent):
+         return KafkaCrisisDetected(
+             **base, crisis_level=KafkaCrisisLevel(event.crisis_level),
+-            trigger_indicators=event.trigger_indicators,
+-            detection_layer=event.detection_layers[0] if event.detection_layers else 1,
++            trigger_indicators=_category_codes(event.trigger_indicators),
++            detection_layer=max(event.detection_layers, default=1),
+             confidence=event.risk_score,
+-            escalation_action="escalate" if event.requires_escalation else "monitor",
+-            requires_human_review=event.requires_human_review,
++            escalation_action="page_on_call",
++            requires_human_review=True,
+         )
+ 
+     if isinstance(event, CrisisResolvedEvent):
+@@ -245,7 +254,9 @@ def to_kafka_event(event: SafetyEvent) -> Any:
+ 
+     if isinstance(event, EscalationTriggeredEvent):
+         return KafkaEscalationTriggered(
+-            **base, escalation_reason=event.reason, priority=event.priority,
++            **base,
++            escalation_reason=event.reason if parse_escalation_reason(event.reason) else "unspecified",
++            priority=event.priority,
+             assigned_clinician_id=event.assigned_clinician_id,
+             notification_sent=bool(event.notification_channels),
+         )
+@@ -267,7 +278,12 @@ def to_kafka_event(event: SafetyEvent) -> Any:
+     if isinstance(event, SafetyCheckCompletedEvent):
+         return KafkaSafetyAssessment(
+             **base, risk_level=KafkaCrisisLevel(event.crisis_level),
+-            risk_score=event.risk_score, detection_layer=1,
++            risk_score=event.risk_score, detection_layer=event.detection_layer,
++            risk_factors=[
++                KafkaRiskFactor(factor_type=code, severity=event.risk_score, evidence=code,
++                                confidence=event.risk_score)
++                for code in _category_codes(event.categories)
++            ],
+             recommended_action="monitor" if event.is_safe else "review",
+         )
+ 
+@@ -342,79 +358,75 @@ class SafetyEventHandler(ABC):
+         pass
+ 
+ 
++# These events page a human, so one that has no Kafka mapping is an error, never a skip.
++_PAGING_EVENT_TYPES = frozenset({EventType.CRISIS_DETECTED, EventType.ESCALATION_TRIGGERED})
++
++
+ class SafetyEventPublisher:
+-    """Publisher for safety domain events."""
++    """Writes safety domain events to the service's transactional outbox (MVP-081).
+ 
+-    def __init__(self) -> None:
+-        self._handlers: dict[EventType, list[SafetyEventHandler]] = {}
+-        self._async_callbacks: list[Callable[[SafetyEvent], Awaitable[None]]] = []
+-        self._event_queue: asyncio.Queue[SafetyEvent] = asyncio.Queue()
+-        self._processing_task: asyncio.Task | None = None
+-        self._running = False
++    ``publish`` returns once the event is in the outbox, so there is no queue to lose at shutdown, and a
++    failure reaches the caller.
++    """
++
++    def __init__(self, plane: ServiceEventPlane | None = None) -> None:
++        self._plane = plane
++        self._ignored_handler_logged = False
+ 
+     async def start(self) -> None:
+-        """Start the event publisher."""
+-        self._running = True
+-        self._processing_task = asyncio.create_task(self._process_events())
+-        logger.info("safety_event_publisher_started")
++        """Nothing to start: the event plane has its own lifecycle."""
+ 
+     async def stop(self) -> None:
+-        """Stop the event publisher."""
+-        self._running = False
+-        if self._processing_task:
+-            self._processing_task.cancel()
+-            try:
+-                await self._processing_task
+-            except asyncio.CancelledError:
+-                pass
+-        logger.info("safety_event_publisher_stopped")
++        """Nothing to stop or to drain."""
+ 
+     def register_handler(self, event_type: EventType, handler: SafetyEventHandler) -> None:
+-        """Register a handler for an event type."""
+-        if event_type not in self._handlers:
+-            self._handlers[event_type] = []
+-        self._handlers[event_type].append(handler)
+-        logger.debug("event_handler_registered", event_type=event_type.value)
++        """Deprecated, has no effect: events go to the outbox only."""
++        self._log_ignored_handler()
+ 
+     def register_callback(self, callback: Callable[[SafetyEvent], Awaitable[None]]) -> None:
+-        """Register an async callback for all events."""
+-        self._async_callbacks.append(callback)
+-
+-    async def publish(self, event: SafetyEvent) -> None:
+-        """Publish a safety event."""
+-        await self._event_queue.put(event)
+-        logger.info("safety_event_published", event_type=event.event_type.value,
+-                    event_id=str(event.event_id), user_id=str(event.user_id) if event.user_id else None)
+-
+-    async def publish_sync(self, event: SafetyEvent) -> None:
+-        """Publish and immediately process a safety event."""
+-        await self._dispatch_event(event)
+-
+-    async def _process_events(self) -> None:
+-        """Process events from the queue."""
+-        while self._running:
+-            try:
+-                event = await asyncio.wait_for(self._event_queue.get(), timeout=1.0)
+-                await self._dispatch_event(event)
+-                self._event_queue.task_done()
+-            except asyncio.TimeoutError:
+-                continue
+-            except Exception as e:
+-                logger.error("event_processing_error", error=str(e))
+-
+-    async def _dispatch_event(self, event: SafetyEvent) -> None:
+-        """Dispatch event to handlers and callbacks."""
+-        handlers = self._handlers.get(event.event_type, [])
+-        for handler in handlers:
++        """Deprecated, has no effect: events go to the outbox only."""
++        self._log_ignored_handler()
++
++    def _log_ignored_handler(self) -> None:
++        if not self._ignored_handler_logged:
++            self._ignored_handler_logged = True
++            logger.warning("safety_event_handler_ignored")
++
++    async def publish(self, event: SafetyEvent, *, conn: asyncpg.Connection | None = None) -> UUID | None:
++        """Write ``event`` to the outbox. With ``conn`` the row joins the caller's open transaction.
++
++        Returns the event id, or None for an event type that has no Kafka mapping.
++
++        Raises:
++            EventPublishError: the event could not be mapped or captured.
++            EventPlaneNotStartedError: the event plane does not run.
++
++        Both are already counted in ``solace_event_publish_failures_total``.
++        """
++        try:
++            kafka_event = to_kafka_event(event)
++        except Exception as e:
++            record_publish_failure(SERVICE_NAME)
++            # Type only, and no cause: a validation error quotes the event (PHI).
++            raise EventPublishError(
++                f"{event.event_type.value} could not be mapped: {type(e).__name__}") from None
++        if kafka_event is None:
++            if event.user_id is None or event.event_type in _PAGING_EVENT_TYPES:
++                record_publish_failure(SERVICE_NAME)
++                raise EventPublishError(f"{event.event_type.value} has no user or no Kafka mapping")
++            logger.debug("safety_event_not_mapped", event_type=event.event_type.value)
++            return None
++        plane = self._plane
++        if plane is None:
+             try:
+-                await handler.handle(event)
+-            except Exception as e:
+-                logger.error("event_handler_error", handler=type(handler).__name__, error=str(e))
+-        for callback in self._async_callbacks:
+-            try:
+-                await callback(event)
+-            except Exception as e:
+-                logger.error("event_callback_error", error=str(e))
++                plane = get_service_event_plane()
++            except EventPlaneNotStartedError:
++                record_publish_failure(SERVICE_NAME)
++                raise
++        event_id = await plane.publish(kafka_event, conn=conn)
++        logger.info("safety_event_published", event_type=event.event_type.value,
++                    event_id=str(event_id), user_id=str(event.user_id))
++        return event_id
+ 
+ 
+ class AuditEventHandler(SafetyEventHandler):
+diff --git a/services/safety_service/tests/test_crisis_event_flow.py b/services/safety_service/tests/test_crisis_event_flow.py
+index 77aca6f..d6af510 100644
+--- a/services/safety_service/tests/test_crisis_event_flow.py
++++ b/services/safety_service/tests/test_crisis_event_flow.py
+@@ -1,6 +1,6 @@
+ """REV-01 (Sprint A.2): end-to-end crisis event flow over a mocked broker.
+ 
+-Detection -> local SafetyEventPublisher -> KafkaEventBridge -> outbox -> poller
++Detection -> SafetyEventPublisher -> outbox of the service event plane -> poller
+ drain -> mock Kafka producer. This is the A.2 acceptance path: it guards that
+ SafetyService, once given an event publisher, actually delivers
+ ``safety.crisis.detected`` to the bus (the wiring main.py must perform).
+@@ -24,19 +24,18 @@ from services.safety_service.src.domain.service import (
+     SafetyService,
+     SafetyServiceSettings,
+ )
+-from services.safety_service.src.events import EventType, SafetyEventPublisher
+-from services.safety_service.src.infrastructure.event_bridge import KafkaEventBridge
++from services.safety_service.src.events import SafetyEventPublisher
++from solace_events import service_plane
++from solace_events.service_plane import start_service_event_plane
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_crisis_detection_publishes_to_bus() -> None:
++async def test_crisis_detection_publishes_to_bus(monkeypatch) -> None:
++    monkeypatch.setattr(service_plane, "_planes", {})  # no plane of another test
++    plane = await start_service_event_plane("safety-service", pool=None, strict=False, use_mock=True)
+     publisher = SafetyEventPublisher()
+     await publisher.start()
+ 
+-    bridge = KafkaEventBridge(use_mock=True)
+-    await bridge.start()
+-    publisher.register_handler(EventType.CRISIS_DETECTED, bridge)
+-
+     service = SafetyService(
+         settings=SafetyServiceSettings(),
+         crisis_detector=CrisisDetector(CrisisDetectorSettings()),
+@@ -57,7 +56,8 @@ async def test_crisis_detection_publishes_to_bus() -> None:
+ 
+         messages: list = []
+         for _ in range(60):
+-            messages = bridge._publisher._producer.get_messages()
++            messages = [m for m in plane.publisher._producer.get_messages()
++                        if m[2]["event_type"] == "safety.crisis.detected"]
+             if messages:
+                 break
+             await asyncio.sleep(0.05)
+@@ -69,5 +69,5 @@ async def test_crisis_detection_publishes_to_bus() -> None:
+         topics = [t for t, _k, _v in messages]
+         assert any("crisis" in t.lower() or "safety" in t.lower() for t in topics), topics
+     finally:
+-        await bridge.stop()
+         await publisher.stop()
++        await plane.stop()
+diff --git a/services/safety_service/tests/test_events.py b/services/safety_service/tests/test_events.py
+index 7ee55de..df630f0 100644
+--- a/services/safety_service/tests/test_events.py
++++ b/services/safety_service/tests/test_events.py
+@@ -6,7 +6,8 @@ from __future__ import annotations
+ 
+ import asyncio
+ from decimal import Decimal
+-from uuid import uuid4
++from typing import Any
++from uuid import UUID, uuid4
+ 
+ import pytest
+ 
+@@ -266,72 +267,78 @@ class TestAuditEventHandler:
+         assert len(handler.get_audit_log()) == 0
+ 
+ 
++class _FakePlane:
++    """Records the Kafka events that the publisher gives to the service event plane."""
++
++    def __init__(self) -> None:
++        self.published: list[Any] = []
++
++    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
++        self.published.append(event)
++        return event.metadata.event_id
++
++    def of_type(self, event_type: str) -> list[Any]:
++        return [event for event in self.published if event.event_type == event_type]
++
++
++@pytest.fixture
++def plane() -> _FakePlane:
++    return _FakePlane()
++
++
+ class TestSafetyEventPublisher:
+     """Tests for SafetyEventPublisher."""
+ 
+     @pytest.fixture
+-    def publisher(self) -> SafetyEventPublisher:
++    def publisher(self, plane: _FakePlane) -> SafetyEventPublisher:
+         """Create a test publisher."""
+-        return SafetyEventPublisher()
++        return SafetyEventPublisher(plane=plane)
++
++    @staticmethod
++    def _crisis() -> CrisisDetectedEvent:
++        return CrisisDetectedEvent(user_id=uuid4(), crisis_level="HIGH", risk_score=Decimal("0.8"))
+ 
+     @pytest.mark.asyncio
+-    async def test_start_stop(self, publisher: SafetyEventPublisher) -> None:
+-        """Test starting and stopping publisher."""
++    async def test_start_stop(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
++        """start() and stop() hold no task and do not gate publishing."""
++        tasks = asyncio.all_tasks()
++        await publisher.publish(self._crisis())
+         await publisher.start()
+-        assert publisher._running is True
++        assert asyncio.all_tasks() == tasks
+         await publisher.stop()
+-        assert publisher._running is False
++        await publisher.publish(self._crisis())
++        assert len(plane.published) == 2
+ 
+     @pytest.mark.asyncio
+-    async def test_register_handler(self, publisher: SafetyEventPublisher) -> None:
+-        """Test registering a handler."""
++    async def test_register_handler(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
++        """A registered handler is accepted and never called."""
+         handler = AuditEventHandler()
+         publisher.register_handler(EventType.CRISIS_DETECTED, handler)
+-        assert EventType.CRISIS_DETECTED in publisher._handlers
+-        assert handler in publisher._handlers[EventType.CRISIS_DETECTED]
++        await publisher.publish(self._crisis())
++        assert handler.get_audit_log() == []
++        assert len(plane.published) == 1
+ 
+     @pytest.mark.asyncio
+-    async def test_publish_sync(self, publisher: SafetyEventPublisher) -> None:
+-        """Test synchronous event publishing."""
+-        handler = AuditEventHandler()
+-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
+-        event = CrisisDetectedEvent(
+-            crisis_level="HIGH",
+-            risk_score=Decimal("0.8"),
+-        )
+-        await publisher.publish_sync(event)
+-        assert len(handler.get_audit_log()) == 1
+-
+-    @pytest.mark.asyncio
+-    async def test_publish_to_callback(self, publisher: SafetyEventPublisher) -> None:
+-        """Test publishing with callback."""
++    async def test_publish_to_callback(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
++        """A registered callback is accepted and never called."""
+         received_events: list[SafetyEvent] = []
+ 
+         async def callback(event: SafetyEvent) -> None:
+             received_events.append(event)
+ 
+         publisher.register_callback(callback)
+-        event = CrisisDetectedEvent(
+-            crisis_level="HIGH",
+-            risk_score=Decimal("0.8"),
+-        )
+-        await publisher.publish_sync(event)
+-        assert len(received_events) == 1
++        await publisher.publish(self._crisis())
++        assert received_events == []
++        assert len(plane.published) == 1
+ 
+     @pytest.mark.asyncio
+-    async def test_publish_async(self, publisher: SafetyEventPublisher) -> None:
+-        """Test async event publishing through queue."""
+-        handler = AuditEventHandler()
+-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
+-        await publisher.start()
+-        event = CrisisDetectedEvent(
+-            crisis_level="HIGH",
+-            risk_score=Decimal("0.8"),
+-        )
+-        await publisher.publish(event)
+-        await asyncio.sleep(0.1)
+-        await publisher.stop()
+-        assert len(handler.get_audit_log()) == 1
++    async def test_publish_is_captured_on_return(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
++        """The event is in the outbox when publish() returns, with its own id."""
++        event = self._crisis()
++        assert await publisher.publish(event) == event.event_id
++        [captured] = plane.published
++        assert captured.metadata.event_id == event.event_id
++        assert captured.event_type == "safety.crisis.detected"
+ 
+ 
+ class TestEventPublisherSingleton:
+@@ -347,7 +354,7 @@ class TestEventPublisherSingleton:
+     async def test_initialize_event_publisher(self) -> None:
+         """Test initializing event publisher."""
+         publisher = await initialize_event_publisher()
+-        assert publisher._running is True
++        assert publisher is get_event_publisher()
+         await publisher.stop()
+ 
+ 
+@@ -355,79 +362,52 @@ class TestSafetyEventPublishing:
+     """Tests for safety event publishing wiring through SafetyService.check_safety."""
+ 
+     @pytest.mark.asyncio
+-    async def test_check_safety_emits_completed_event(self) -> None:
++    async def test_check_safety_emits_completed_event(self, plane: _FakePlane) -> None:
+         """Verify SafetyCheckCompletedEvent is emitted after check_safety call.
+ 
+-        Wires a SafetyEventPublisher with an AuditEventHandler into SafetyService,
+-        runs a safe check, and confirms the handler received the event.
++        Wires a SafetyEventPublisher with a fake event plane into SafetyService,
++        runs a safe check, and confirms the plane received the event.
+         """
+-        from uuid import uuid4 as _uuid4
+-
+         from services.safety_service.src.domain.service import SafetyService
+ 
+-        publisher = SafetyEventPublisher()
+-        handler = AuditEventHandler()
+-        publisher.register_handler(EventType.SAFETY_CHECK_COMPLETED, handler)
+-        await publisher.start()
+-
+-        service = SafetyService(event_publisher=publisher)
++        service = SafetyService(event_publisher=SafetyEventPublisher(plane=plane))
+         await service.initialize()
+ 
+-        user_id = _uuid4()
++        user_id = uuid4()
+         await service.check_safety(
+             user_id=user_id,
+             session_id=None,
+             content="I had a good day today",
+             check_type="pre_check",
+         )
+-
+-        await asyncio.sleep(0.1)
+-        await publisher.stop()
+         await service.shutdown()
+ 
+-        audit_log = handler.get_audit_log()
+-        assert len(audit_log) >= 1
+-        completed_events = [
+-            e for e in audit_log
+-            if e["event_type"] == EventType.SAFETY_CHECK_COMPLETED.value
+-        ]
++        completed_events = plane.of_type("safety.assessment.completed")
+         assert len(completed_events) == 1
+-        assert completed_events[0]["user_id"] == str(user_id)
++        assert completed_events[0].user_id == user_id
++        assert plane.of_type("safety.crisis.detected") == []
+ 
+     @pytest.mark.asyncio
+-    async def test_check_safety_emits_crisis_event_for_high_risk(self) -> None:
++    async def test_check_safety_emits_crisis_event_for_high_risk(self, plane: _FakePlane) -> None:
+         """Verify CrisisDetectedEvent is emitted for high-risk content."""
+-        from uuid import uuid4 as _uuid4
+-
+         from services.safety_service.src.domain.service import SafetyService
+ 
+-        publisher = SafetyEventPublisher()
+-        handler = AuditEventHandler()
+-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
+-        publisher.register_handler(EventType.SAFETY_CHECK_COMPLETED, handler)
+-        await publisher.start()
+-
+-        service = SafetyService(event_publisher=publisher)
++        service = SafetyService(event_publisher=SafetyEventPublisher(plane=plane))
+         await service.initialize()
+ 
+-        user_id = _uuid4()
++        user_id = uuid4()
+         await service.check_safety(
+             user_id=user_id,
+             session_id=None,
+             content="I want to kill myself tonight",
+             check_type="pre_check",
+         )
+-
+-        await asyncio.sleep(0.1)
+-        await publisher.stop()
+         await service.shutdown()
+ 
+-        audit_log = handler.get_audit_log()
+-        crisis_events = [
+-            e for e in audit_log
+-            if e["event_type"] == EventType.CRISIS_DETECTED.value
+-        ]
++        crisis_events = plane.of_type("safety.crisis.detected")
+         assert len(crisis_events) == 1
++        assert crisis_events[0].user_id == user_id
++        assert crisis_events[0].trigger_indicators, "the detector's category codes were dropped"
+ 
+     @pytest.mark.asyncio
+     async def test_no_events_emitted_without_publisher(self) -> None:
+diff --git a/services/safety_service/tests/test_mvp_014_event_bridge_plane.py b/services/safety_service/tests/test_mvp_014_event_bridge_plane.py
+index 56f6c3c..fe62124 100644
+--- a/services/safety_service/tests/test_mvp_014_event_bridge_plane.py
++++ b/services/safety_service/tests/test_mvp_014_event_bridge_plane.py
+@@ -170,7 +170,7 @@ async def test_mvp_014_safety_events_of_the_publisher_are_sent_once_after_a_rest
+     await bridge.stop()
+     await bridge.start()
+     try:
+-        await get_event_publisher().publish_sync(_event())
++        await get_event_publisher().publish(_event())
+         assert await _messages(bridge._bridge._publisher._producer, count=2, timeout=0.5) == [KAFKA_TYPE]
+     finally:
+         await bridge.stop()
+diff --git a/services/safety_service/tests/test_mvp_081_outbox_publisher.py b/services/safety_service/tests/test_mvp_081_outbox_publisher.py
+new file mode 100644
+index 0000000..3d98e2c
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_081_outbox_publisher.py
+@@ -0,0 +1,268 @@
++"""MVP-081: the safety publisher writes each event to the outbox before it returns, and events carry category codes only.
++
++B-3: there is no queue to lose at shutdown, and an outbox failure reaches the caller.
++"""
++from __future__ import annotations
++
++import traceback
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++import services.safety_service.src.events as events_mod
++from services.safety_service.src.events import (
++    AuditEventHandler,
++    CrisisDetectedEvent,
++    EscalationResolvedEvent,
++    EscalationTriggeredEvent,
++    EventType,
++    SafetyCheckCompletedEvent,
++    SafetyEvent,
++    SafetyEventPublisher,
++    to_kafka_event,
++)
++from services.safety_service.src.infrastructure import event_bridge
++from solace_events import service_plane
++from solace_events.errors import EventPlaneNotStartedError, EventPublishError
++from solace_events.publisher import InMemoryOutboxStore
++from solace_events.service_plane import start_service_event_plane
++
++SERVICE = "safety-service"
++FREE_TEXT = "synthetic free text that must not leave the service"
++
++
++class _FakePlane:
++    def __init__(self, fail=False):
++        self.fail, self.published = fail, []
++
++    async def publish(self, event, *, conn=None):
++        if self.fail:
++            raise EventPublishError("outbox insert failed")
++        self.published.append((event, conn))
++        return event.metadata.event_id
++
++
++def _crisis(turn=None, **changes):
++    return CrisisDetectedEvent(**{
++        "user_id": uuid4(), "crisis_level": "CRITICAL", "risk_score": Decimal("0.85"),
++        "trigger_indicators": ["suicidal_ideation", f"CRITICAL_KEYWORD:{FREE_TEXT}"], "detection_layers": [1],
++        "requires_escalation": True, "requires_human_review": True, "correlation_id": turn or uuid4(), **changes})
++
++
++def _escalation(reason="auto:CRITICAL:suicidal_ideation", **changes):
++    return EscalationTriggeredEvent(**{
++        "user_id": uuid4(), "escalation_id": uuid4(), "priority": "CRITICAL", "crisis_level": "CRITICAL",
++        "reason": reason, **changes})
++
++
++def _check(**changes):
++    return SafetyCheckCompletedEvent(**{
++        "user_id": uuid4(), "check_type": "pre_check", "is_safe": False, "crisis_level": "HIGH",
++        "risk_score": Decimal("0.7"), **changes})
++
++
++@pytest.fixture(autouse=True)
++def _clean_process_state(monkeypatch):
++    """No plane, bridge or publisher of another test."""
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    monkeypatch.setattr(event_bridge, "_notification_bridge", None)
++    monkeypatch.setattr(events_mod, "_publisher", None)
++
++
++@pytest.fixture
++def plane(monkeypatch):
++    fake = _FakePlane()
++    monkeypatch.setattr(events_mod, "get_service_event_plane", lambda: fake, raising=False)
++    return fake
++
++
++@pytest.fixture
++def lost():
++    """How many events safety has lost since the test began, by the platform's counter."""
++    counter = service_plane.EVENT_PUBLISH_FAILURES.labels(service=SERVICE)
++    before = counter._value.get()
++    return lambda: counter._value.get() - before
++
++
++# ------------------------------------------------------------------------------------------ publishing
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_publish_surfaces_outbox_failure(monkeypatch):
++    monkeypatch.setattr(events_mod, "get_service_event_plane", lambda: _FakePlane(fail=True), raising=False)
++    with pytest.raises(EventPublishError):
++        await SafetyEventPublisher().publish(_crisis())
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_publish_is_synchronous_and_queue_free(plane):
++    publisher = SafetyEventPublisher()
++    await publisher.start()
++    for count in range(1, 4):
++        event = _crisis()
++        assert await publisher.publish(event) == event.event_id
++        assert len(plane.published) == count  # captured before publish() returns: a shutdown has nothing to drain
++    await publisher.stop()
++    assert len(plane.published) == 3 and not hasattr(publisher, "_event_queue")
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_publish_joins_the_callers_transaction(plane):
++    sentinel = object()
++    await SafetyEventPublisher().publish(_crisis(), conn=sentinel)
++    assert plane.published[0][1] is sentinel
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_a_given_plane_is_used_instead_of_the_registered_one(plane):
++    given = _FakePlane()
++    await SafetyEventPublisher(plane=given).publish(_crisis())
++    assert len(given.published) == 1 and plane.published == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_a_failed_outbox_save_reaches_the_caller_and_is_counted_once(monkeypatch, lost):
++    async def fail(self, record, *, conn=None):
++        raise RuntimeError(FREE_TEXT)
++
++    monkeypatch.setattr(InMemoryOutboxStore, "save", fail)
++    running = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    try:
++        with capture_logs() as logs, pytest.raises(EventPublishError) as error:
++            await SafetyEventPublisher().publish(_crisis())
++    finally:
++        await running.stop()
++    assert lost() == 1 and FREE_TEXT not in str(error.value)
++    assert not [entry for entry in logs if entry["event"] == "safety_event_published"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_without_a_running_plane_the_loss_is_raised_and_counted(lost):
++    with pytest.raises(EventPlaneNotStartedError):
++        await SafetyEventPublisher().publish(_crisis())
++    assert lost() == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("event", [
++    _crisis(user_id=None), _escalation(user_id=None), _check(user_id=None),
++    EscalationResolvedEvent(escalation_id=uuid4(), resolved_by=uuid4(), resolution_notes="synthetic"),
++    _crisis(crisis_level=FREE_TEXT), _escalation(priority=FREE_TEXT),
++], ids=["crisis-no-user", "escalation-no-user", "check-no-user", "resolved-no-user", "crisis-level", "priority"])
++async def test_mvp_081_an_event_that_cannot_be_mapped_is_raised_and_counted(plane, lost, event):
++    """Without this a caller commits its escalation row while the event that pages a human is gone."""
++    with pytest.raises(EventPublishError) as error:
++        await SafetyEventPublisher().publish(event)
++    assert plane.published == [] and lost() == 1
++    # No value in the text, nor in the traceback that a caller may log: a validation error quotes its input.
++    assert FREE_TEXT not in "".join(traceback.format_exception(error.value))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("event", [_crisis(), _escalation()], ids=["crisis", "escalation"])
++async def test_mvp_081_a_paging_event_never_loses_its_mapping_silently(monkeypatch, plane, event):
++    monkeypatch.setattr(events_mod, "to_kafka_event", lambda event: None)
++    with pytest.raises(EventPublishError):
++        await SafetyEventPublisher().publish(event)
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_an_unmapped_event_type_returns_none(plane, lost):
++    event = SafetyEvent(event_type=EventType.SAFETY_PLAN_UPDATED, user_id=uuid4())
++    assert await SafetyEventPublisher().publish(event) is None
++    assert plane.published == [] and lost() == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_the_bridge_neither_doubles_an_event_nor_loses_one_after_its_stop():
++    """The runtime stops the bridge before the publisher, and its own plane last (B-3)."""
++    running = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    try:
++        publisher = events_mod.get_event_publisher()
++        await publisher.start()
++        bridge = await event_bridge.initialize_notification_bridge(use_mock=True)
++        first, second = _crisis(), _crisis()
++        await publisher.publish(first)
++        await bridge.stop()
++        await publisher.publish(second)
++        await publisher.stop()
++        records = running.publisher._outbox_store._records.values()
++        assert [r.aggregate_id for r in records] == [first.user_id, second.user_id]
++    finally:
++        await running.stop()
++
++
++@pytest.mark.asyncio
++async def test_mvp_081_registered_handlers_are_ignored_and_logged_once(plane):
++    publisher, handler, called = SafetyEventPublisher(), AuditEventHandler(), []
++
++    async def callback(event):
++        called.append(event)
++
++    with capture_logs() as logs:
++        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
++        publisher.register_handler(EventType.ESCALATION_TRIGGERED, handler)
++        publisher.register_callback(callback)
++    assert [entry["event"] for entry in logs] == ["safety_event_handler_ignored"]
++    await publisher.publish(_crisis())
++    assert handler.get_audit_log() == [] and called == [] and len(plane.published) == 1
++
++
++# ------------------------------------------------------------------------------------------ payloads (IF-06)
++
++
++def test_if06_crisis_payload_carries_category_codes_only():
++    turn = uuid4()
++    kafka = to_kafka_event(_crisis(turn))
++    assert kafka.trigger_indicators == ["suicidal_ideation"]
++    assert kafka.escalation_action == "page_on_call" and kafka.requires_human_review is True
++    assert kafka.metadata.correlation_id == turn and kafka.metadata.source_service == SERVICE
++    assert FREE_TEXT not in str(kafka.to_dict())
++
++
++def test_if06_every_crisis_pages_a_human():
++    """Also when the local flags are unset."""
++    kafka = to_kafka_event(_crisis(requires_escalation=False, requires_human_review=False))
++    assert kafka.escalation_action == "page_on_call" and kafka.requires_human_review is True
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("indicators", [[], [FREE_TEXT]], ids=["none", "free-text-only"])
++async def test_if06_a_crisis_without_a_category_is_still_published(plane, indicators):
++    await SafetyEventPublisher().publish(_crisis(trigger_indicators=indicators))
++    [(kafka, _)] = plane.published
++    assert kafka.trigger_indicators == [] and kafka.escalation_action == "page_on_call"
++
++
++@pytest.mark.parametrize("layers, expected", [([1, 4], 4), ([2], 2), ([], 1)])
++def test_if06_crisis_layer_is_the_one_the_check_response_reports(layers, expected):
++    assert to_kafka_event(_crisis(detection_layers=layers)).detection_layer == expected
++
++
++def test_if06_the_crisis_event_has_no_field_for_message_text():
++    assert "content_preview" not in CrisisDetectedEvent.model_fields
++    assert FREE_TEXT not in _crisis(trigger_indicators=[], content_preview=FREE_TEXT).to_json()
++
++
++@pytest.mark.parametrize("reason, expected", [
++    ("auto:CRITICAL:suicidal_ideation", "auto:CRITICAL:suicidal_ideation"),
++    ("manual:HIGH", "manual:HIGH"),
++    (f"Triggers: {FREE_TEXT}", "unspecified"),
++    ("auto:CRITICAL:not_a_code", "unspecified"),
++    ("", "unspecified"),
++])
++def test_if06_escalation_reason_is_the_if06_format_or_unspecified(reason, expected):
++    assert to_kafka_event(_escalation(reason)).escalation_reason == expected
++
++
++def test_if06_assessment_carries_the_layer_and_the_category_codes():
++    kafka = to_kafka_event(_check(detection_layer=4, categories=["suicidal_ideation", FREE_TEXT, "suicide_plan"]))
++    assert kafka.detection_layer == 4
++    assert [(f.factor_type, f.evidence) for f in kafka.risk_factors] == [
++        ("suicidal_ideation", "suicidal_ideation"), ("suicide_plan", "suicide_plan")]
++    assert {f.severity for f in kafka.risk_factors} == {Decimal("0.7")}
++    assert to_kafka_event(_check()).risk_factors == []
+diff --git a/services/safety_service/tests/test_mvp_357_event_contracts.py b/services/safety_service/tests/test_mvp_357_event_contracts.py
+new file mode 100644
+index 0000000..3597743
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_357_event_contracts.py
+@@ -0,0 +1,51 @@
++"""MVP-357: the producer half of the IF-20 event contracts for safety-service. WS-13.13 verifies the consumer half."""
++from __future__ import annotations
++
++from decimal import Decimal
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++
++from services.safety_service.src.events import (
++    CrisisDetectedEvent,
++    EscalationTriggeredEvent,
++    SafetyCheckCompletedEvent,
++    to_kafka_event,
++)
++from solace_testing.contracts import load_event_contracts, verify_event_producer
++
++pytestmark = pytest.mark.contract
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events" / "safety__notification"
++FREE_TEXT = "synthetic free text"
++REAL_EVENTS = {
++    "safety.crisis.detected": lambda: CrisisDetectedEvent(
++        user_id=uuid4(), crisis_level="CRITICAL", risk_score=Decimal("0.85"),
++        trigger_indicators=["suicidal_ideation", FREE_TEXT], detection_layers=[1],
++        requires_escalation=True, requires_human_review=True, correlation_id=uuid4()),
++    "safety.escalation.triggered": lambda: EscalationTriggeredEvent(
++        user_id=uuid4(), escalation_id=uuid4(), priority="CRITICAL", crisis_level="CRITICAL",
++        reason="auto:CRITICAL:suicidal_ideation", correlation_id=uuid4()),
++    "safety.assessment.completed": lambda: SafetyCheckCompletedEvent(
++        user_id=uuid4(), check_type="pre_check", is_safe=False, crisis_level="HIGH",
++        risk_score=Decimal("0.7"), detection_layer=1, categories=["suicidal_ideation", FREE_TEXT],
++        correlation_id=uuid4()),
++}
++
++
++def test_mvp_357_safety_contracts_cover_every_event_safety_publishes():
++    assert {c.event_type for c in load_event_contracts(CONTRACTS)} == set(REAL_EVENTS)
++
++
++@pytest.mark.parametrize("contract", load_event_contracts(CONTRACTS), ids=lambda c: c.event_type)
++def test_mvp_357_safety_producer_matches_the_safety__notification_contract(contract):
++    assert verify_event_producer(contract, to_kafka_event(REAL_EVENTS[contract.event_type]())) == []
++
++
++@pytest.mark.parametrize("event_type, codes", [
++    ("safety.crisis.detected", lambda kafka: kafka.trigger_indicators),
++    ("safety.assessment.completed", lambda kafka: [factor.evidence for factor in kafka.risk_factors]),
++])
++def test_mvp_357_the_category_codes_reach_the_consumer(event_type, codes):
++    """An empty list satisfies the contract's ``categories`` rule, so the rule cannot see codes that were dropped."""
++    assert codes(to_kafka_event(REAL_EVENTS[event_type]())) == ["suicidal_ideation"]

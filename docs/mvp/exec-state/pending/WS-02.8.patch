@@ -1,0 +1,158 @@
+diff --git a/docs/mvp/exec-state/reports/WS-02.8-report.md b/docs/mvp/exec-state/reports/WS-02.8-report.md
+new file mode 100644
+index 0000000..757ea1d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-02.8-report.md
+@@ -0,0 +1,42 @@
++# WS-02.8 report: pool defaults that fit a stock Postgres (MVP-140)
++
++Status: DONE. Base tree `69a8f9c1dd21aae80cd26e87274c91df983220b3`; the head tree is in `snapshots/snapshots.log`
++(`WS-02.8:head`). No git writes.
++
++## Files
++- `src/solace_infrastructure/postgres.py`: `min_pool_size` 5 -> 1, `max_pool_size` 20 -> 8 (plus a comment).
++- `tests/solace_infrastructure/test_postgres.py`: default assertions 5/20 -> 1/8.
++- New `tests/solace_infrastructure/test_mvp_140_pool_defaults.py`.
++- New `tests/migrations/test_mvp_140_pool_budget_real_pg.py` (per W2-readiness: also counts the orchestrator's
++  second pool of 4: 72 + 4 + 10 <= 97).
++
++## RED
++- Defaults test: 1 failed (`test_mvp_140_default_pool_sizes`, the old 5/20), 7 parity cases passed (guard, as
++  the brief expects).
++- Budget test: `E assert 45 == 9` (idle count), 1 failed.
++
++## GREEN
++- Defaults file 8 passed; `test_postgres.py` 37 passed; budget test 1 passed (real Postgres).
++
++## Regression
++- `tests/solace_infrastructure`: 956 passed.
++- `services/user-service/tests`: 627 passed.
++- `tests/migrations` with `SOLACE_REQUIRE_REALINFRA=1`: 142 passed.
++
++## Rulings (proposed)
++None needed.
++
++## Hand-offs
++- Whoever wires `services/safety_service/src/db/contraindication_db.py` (own 2/10 pool, not started today): use
++  the default pool, or the connection budget breaks.
++- WS-09.10 / WS-04.10: `PostgresAuditStore` (`src/solace_security/audit.py`) opens a private 2-10 pool, unused
++  today; use the default pool when wiring it.
++- On the merge, re-run the W1 suites (W2-order caution: every service uses this code).
++
++## Concerns
++- Setting only `POSTGRES_MIN_POOL_SIZE` above 8 (without the max) now fails at pool creation (it needed >20
++  before). It fails loudly; compose and the env contract already set 1 and 8.
++
++## Not verified
++- No full stack or load run: throughput with 8 connections per process is untested here (deployed services
++  already use 8 through compose).
+diff --git a/src/solace_infrastructure/postgres.py b/src/solace_infrastructure/postgres.py
+index d07e15f..ea822ef 100644
+--- a/src/solace_infrastructure/postgres.py
++++ b/src/solace_infrastructure/postgres.py
+@@ -288,8 +288,9 @@ class PostgresSettings(BaseSettings):
+     database: str = Field(default="solace")
+     user: str = Field(default="solace")
+     password: SecretStr = Field(description="PostgreSQL password (required via POSTGRES_PASSWORD env var)")
+-    min_pool_size: int = Field(default=5, ge=1, le=100)
+-    max_pool_size: int = Field(default=20, ge=1, le=200)
++    # Per process, so that nine services fit a stock max_connections=100 (MVP-140; IF-02 POSTGRES_*_POOL_SIZE).
++    min_pool_size: int = Field(default=1, ge=1, le=100)
++    max_pool_size: int = Field(default=8, ge=1, le=200)
+     command_timeout: float = Field(default=60.0, gt=0)
+     statement_cache_size: int = Field(default=100, ge=0)
+     max_cached_statement_lifetime: int = Field(default=300, ge=0)
+diff --git a/tests/migrations/test_mvp_140_pool_budget_real_pg.py b/tests/migrations/test_mvp_140_pool_budget_real_pg.py
+new file mode 100644
+index 0000000..5c564e4
+--- /dev/null
++++ b/tests/migrations/test_mvp_140_pool_budget_real_pg.py
+@@ -0,0 +1,45 @@
++"""MVP-140: nine service pools at the defaults fit a stock max_connections with headroom."""
++from __future__ import annotations
++
++import asyncpg
++import pytest
++
++from solace_infrastructure.postgres import PostgresSettings
++
++SERVICE_POOLS = 9
++ORCHESTRATOR_SECOND_POOL = 4  # WS-10.10: the orchestrator's psycopg checkpoint pool (max_pool_size=4)
++OPS_HEADROOM = 10  # the migrate job and ops sessions
++
++
++@pytest.mark.realinfra
++async def test_mvp_140_nine_service_pools_fit_stock_max_connections(
++    pg_server, migrated_database, monkeypatch, tmp_path
++) -> None:
++    monkeypatch.chdir(tmp_path)
++    for key in ("POSTGRES_MIN_POOL_SIZE", "POSTGRES_MAX_POOL_SIZE"):
++        monkeypatch.delenv(key, raising=False)
++    s = PostgresSettings(host=pg_server.host, port=pg_server.port, user="solace_app",
++                         password=pg_server.app_password, database=migrated_database)
++    count_sql = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'solace_app' AND datname = $1"
++    pools, held = [], []
++    su = await asyncpg.connect(pg_server.superuser_dsn(migrated_database))
++    try:
++        for _ in range(SERVICE_POOLS):
++            pools.append(await asyncpg.create_pool(dsn=s.get_dsn(), min_size=s.min_pool_size,
++                                                   max_size=s.max_pool_size))
++        assert await su.fetchval(count_sql, migrated_database) == SERVICE_POOLS
++        for pool in pools:
++            for _ in range(pool.get_max_size()):
++                held.append((pool, await pool.acquire()))
++        busy = await su.fetchval(count_sql, migrated_database)
++        limit = (int(await su.fetchval("SHOW max_connections"))
++                 - int(await su.fetchval("SHOW superuser_reserved_connections")))
++        assert busy == 72 and busy + ORCHESTRATOR_SECOND_POOL + OPS_HEADROOM <= limit
++        extra = await asyncpg.connect(pg_server.migrator_dsn(migrated_database))  # room for migrate and ops
++        await extra.close()
++    finally:
++        for pool, conn in held:
++            await pool.release(conn)
++        for pool in pools:
++            await pool.close()
++        await su.close()
+diff --git a/tests/solace_infrastructure/test_mvp_140_pool_defaults.py b/tests/solace_infrastructure/test_mvp_140_pool_defaults.py
+new file mode 100644
+index 0000000..eb00353
+--- /dev/null
++++ b/tests/solace_infrastructure/test_mvp_140_pool_defaults.py
+@@ -0,0 +1,22 @@
++"""MVP-140: default pool sizes fit a stock Postgres; the pool's strictness rule matches the runtime's."""
++from __future__ import annotations
++
++import pytest
++
++from solace_infrastructure.postgres import PostgresSettings
++
++
++def test_mvp_140_default_pool_sizes(monkeypatch, tmp_path) -> None:
++    monkeypatch.chdir(tmp_path)
++    for key in ("POSTGRES_MIN_POOL_SIZE", "POSTGRES_MAX_POOL_SIZE"):
++        monkeypatch.delenv(key, raising=False)
++    s = PostgresSettings(password="synthetic-pw")
++    assert (s.min_pool_size, s.max_pool_size) == (1, 8)
++
++
++@pytest.mark.parametrize("env", ["development", "test", "staging", "production", "Production", "STAGING", ""])
++def test_mvp_140_pool_strictness_matches_runtime(env: str) -> None:
++    from solace_infrastructure.postgres import _is_strict_environment
++    from solace_infrastructure.runtime import is_strict_environment
++
++    assert _is_strict_environment(env) == is_strict_environment(env)
+diff --git a/tests/solace_infrastructure/test_postgres.py b/tests/solace_infrastructure/test_postgres.py
+index f605ba0..999acdf 100644
+--- a/tests/solace_infrastructure/test_postgres.py
++++ b/tests/solace_infrastructure/test_postgres.py
+@@ -26,8 +26,8 @@ class TestPostgresSettings:
+         assert settings.host == "localhost"
+         assert settings.port == 5432
+         assert settings.database == "solace"
+-        assert settings.min_pool_size == 5
+-        assert settings.max_pool_size == 20
++        assert settings.min_pool_size == 1
++        assert settings.max_pool_size == 8
+ 
+     def test_get_dsn(self):
+         settings = PostgresSettings(host="db.example.com", port=5433, database="testdb", user="admin", password="test_password")

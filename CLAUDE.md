@@ -19,13 +19,14 @@ Shared packages live in `src/`: `solace_clinical` (crisis lexicon and screen; no
 - **Edits:** keep to a task's declared files, and match the surrounding code's style.
 - **Git:**
   - The program's work and this kit live on `main` (PRs #6, #7 and #8 are merged; the old branches `mvp-remediation`, `w0-barrier` and `w1-crisis-path` are gone from origin). Cloud sessions start from `main` and work on the session's branch, or the branch the owner names.
-  - Commit at every task checkpoint, with messages such as `WS-12.1: fix round 2 (...)`, and push so nothing is lost if the cloud VM is reclaimed.
+  - Commit and push at most once an hour (owner rule, 2026-12-23; every two hours is fine too; at once only for something urgent). Put everything that is ready in one commit, with messages such as `WS-12.1: fix round 2 (...)`. Run `docs/mvp/exec-state/tools/cloud/controller/save-state.sh` first: it saves the unfinished work of every lane as a patch in `docs/mvp/exec-state/wip/`, so nothing is lost if the cloud VM is reclaimed.
+  - A small Haiku agent keeps the record while the others work: `docs/mvp/exec-state/HANDOVER.md` (read it first in a new session), "Current state" in `docs/mvp/README.md` and `docs/mvp/LOG.md`. Tell it after every batch what changed.
   - Never force-push, never delete branches, and never push to `main` without the owner.
 - **First step in a cloud session:** if `.venv/bin/python` is missing, run `bash scripts/cloud/setup.sh` (about 3-5 minutes). It builds the Python 3.12 venv from the hash-pinned locks.
 
 ## How to run tests
 
-Run one pytest process at a time; parallel large runs stall.
+Run at most four pytest processes at a time, each service suite in its own process; more than that stalls.
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
@@ -53,8 +54,8 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
   - `snapshots/snapshots.log`: checkpoint tree ids.
   - `plan/` holds the schedule DAG.
-- **State (2026-12-23, branch `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`):** 97 of 334 tasks are done. W0 is 55/55 (barrier tree `fe7022d`). W1 phase A is 22/34 and phase B 9/35. The tracker, `ledger/progress.md` and `ledger/handoffs.md` have the live state.
-  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 and 2 are committed. Batch 3, one whole-surface review and the close remain.
+- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
+  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
   - The full stack boots in dev and strict (WS-05.21). The crisis E2E stays XFAIL until the pager is wired (WS-13.8).
   - Before WS-11.2 lands, WS-16.F2 must move the diagnosis service to the shared crisis screen (see the ledger).
   - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. R-2 (no phase-B task before phase A closes) is relaxed in cloud runs: a phase-B task may run in its own git worktree once its real dependencies are done. Those are listed in `briefs/W1-readiness.md`, not in `pick_ready.py`; that file also corrects each brief against the code, so read a task's section before you dispatch it. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.

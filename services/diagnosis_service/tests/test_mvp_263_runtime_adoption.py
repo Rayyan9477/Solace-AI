@@ -9,6 +9,7 @@ import structlog
 from services.diagnosis_service.src.infrastructure.redis_session_repository import (
     DiagnosisSessionRedisSettings, build_session_store,
 )
+from services.diagnosis_service.src.infrastructure.repository import RepositoryFactory
 from services.diagnosis_service.src.main import (
     SPEC, DiagnosisServiceAppSettings, build_diagnosis_components, create_application,
 )
@@ -59,6 +60,22 @@ async def test_mvp_095_dev_without_redis_reports_not_ready() -> None:
     components = await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
     check, critical = runtime.readiness_checks["diagnosis_session_store"]
     assert components.session_store is None and critical is True and (await check())[0] is False
+
+
+@pytest.mark.asyncio
+async def test_ws04_f3_the_repository_check_leaves_the_pool_to_the_runtime(monkeypatch) -> None:
+    """The runtime probes this pool and closes a silent connection; a query here would leave one more behind each time."""
+    class Pool:
+        def __getattr__(self, name):
+            raise AssertionError(f"the check used the pool: {name}")
+
+    monkeypatch.setattr(RepositoryFactory, "get_default", lambda: object())
+    runtime = fake_runtime(redis=_redis(), pg_pool=Pool())
+    await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
+    check, critical = runtime.readiness_checks["diagnosis_repository"]
+    assert critical is True and await check() == (True, "ok")
+    runtime.pg_pool = None
+    assert (await check())[0] is False
 
 
 @pytest.mark.asyncio

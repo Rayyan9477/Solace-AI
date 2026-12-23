@@ -151,8 +151,7 @@ async def build_diagnosis_components(
     async def _repository_ready() -> tuple[bool, str]:
         if repository is None or runtime.pg_pool is None:
             return False, "postgres unavailable"
-        await runtime.pg_pool.fetchval("SELECT 1")
-        return True, "ok"
+        return True, "ok"  # the runtime's own "postgres" check probes this pool
 
     runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
     runtime.register_readiness_check("diagnosis_session_store", _session_store_ready, critical=True)

@@ -6,31 +6,24 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes.*
+*Edit this section by hand when the phase changes. Last updated 2026-12-23 23:00 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** **W1 phase A closed (2026-12-01), no Docker.** Work is on branch `w1-crisis-path` (draft PR; D-17 is superseded). W0 barrier passed 2026-11-24 (tree `fe7022d`).
-- **What passed:**
-  - Clean-export build of all 10 images (27/27 steps), real-Postgres migration chain, live harness self-test.
-  - Live boot smoke in dev, strict production and strict staging; register and login through the edge.
-  - Full unit regression: green except the 12 known kafka `test_topics` cases. Lint, conformance and import-root checks pass.
-  - Real-infra tier and e2e tiers green: dev e2e 38 passed + 8 xfailed, strict e2e 48 passed.
-  - Barrier tree `fe7022d`, zip `D:\tmp\mvp-exec\barriers\W0-fe7022d.zip` (copy it off-machine, X-12).
-  - Fixed on the way: edge `/metrics`, `/ready`, `/health` variants, strict-overlay `ENVIRONMENT`, strict CORS, staging-strict guards, CI e2e real-infra, crisis-consumer lifespan tests, a strict memory boot refusal, a D-16 lock bump, and ci-local images.
-- **Open from W0:** the crisis alert E2E stops at `provision_clinician` (XFAIL, WS-14.9 in W1), so the crisis hops from REST to clinician page have not run live. Residual items are routed to W1 tasks in `exec-state/ledger/handoffs.md`.
-- **W1 phase A:** 12 of 13 dispatched tasks done. WS-12.3 (lexicon v1) is blocked with 5 open findings after 2 fix rounds. 19 real-infra tasks were skipped (no Docker) and 2 more wait on them. Details: [W1-phase-A-report](exec-state/reports/W1-phase-A-report.md).`n- **Next:** a fix round for WS-12.3, then the real-infra tasks (WS-06.4/6.5, WS-03.6, WS-12.4, WS-07.5/7.7, WS-14.4 and their dependents) once Docker is allowed. Briefs are in `exec-state/briefs/`; preflight rulings are in `exec-state/plan/W1-preflight-scan.md`.
-- **Owner actions:**
-  - X-15: name a clinician for lexicon v1 and the phrase set (W1 entry criterion).
-  - X-04: clinical approver and sign-off for D-05, D-06, D-22, D-28, D-29.
-  - X-05: at least two on-call clinicians (before go-live).
-  - X-14: allow `pkg-containers.githubusercontent.com` for cloud egress (cloud sessions only).
-  - X-12: copy the barrier zip off-machine.
-  - Review and merge the W0 PR; edge monitors must poll `/live`, since `/ready` and `/health` are 404 at the edge.
-  - Full list: [OPEN-ITEMS.md](OPEN-ITEMS.md).
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `66c9b49`, 21:57 UTC). `main` is `1a720d3` and is untouched.
+- **Counts (23:00 UTC, from the task rows in TRACKER.md):** 116 of 334 done; 62 built and reviewed and held in `exec-state/pending/`; 13 being built; 143 not started.
+- **Decided today (owner, 2026-12-23):**
+  - The provisional crisis values are accepted for building (gate R-33 open).
+  - Clinician sign-off (X-15, X-04) comes after a controlled launch.
+  - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
+  - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
+- **Being built:** WS-12.3 (part D, then the closing batch in `briefs/WS-12.3-E-brief.md`), WS-12.7 (closing round), WS-12.8, WS-08.4, WS-15.5, WS-16.3, WS-06.11, WS-03.7 with WS-05.13, WS-09.14, WS-10.11, WS-02.9 and WS-17.9. Held and waiting: WS-02.8, WS-11.3 and WS-17.7. Unfinished work is saved as patches in `exec-state/wip/`. WS-04.F3 (`/ready` while Postgres is silent) goes on the branch with the 23:00 commit.
+- **Next:** finish WS-12.3 (part D, then the closing batch), WS-12.7 and WS-12.6; WS-16.F2; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3 together, once WS-04.F3 is on the branch); WS-10.10 starts on the full stack in worktree `orc8`. Then the W1 barrier, run here. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
+- **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
+
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **116 / 334** (active 69, blocked 0, deferred 0).
+- Tasks done: **116 / 334** (active 76, blocked 0, deferred 0).
 - Register entries fixed: **109 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

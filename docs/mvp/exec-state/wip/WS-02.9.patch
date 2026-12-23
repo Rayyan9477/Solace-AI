@@ -1,0 +1,396 @@
+diff --git a/src/solace_infrastructure/database/connection_manager.py b/src/solace_infrastructure/database/connection_manager.py
+index 227dc41..e3bb41e 100644
+--- a/src/solace_infrastructure/database/connection_manager.py
++++ b/src/solace_infrastructure/database/connection_manager.py
+@@ -10,7 +10,7 @@ Key Features:
+ - Automatic pool creation and lifecycle management
+ - Health monitoring and metrics
+ - Connection pool reuse across services
+-- Connection leak detection and warnings
++- Opt-in connection leak detection and warnings
+ - Graceful shutdown handling
+ 
+ Usage:
+@@ -34,10 +34,10 @@ One default pool per service (IF-03, D-02; MVP-033):
+     application role, as itself (:func:`verify_app_role`); a refused pool is closed.
+ 
+ Connection Leak Detection:
+-    The manager tracks connection usage and warns about potential leaks:
+-    - Connections held > 30 seconds trigger warnings
+-    - Pools with consistently low free connections logged
+-    - Automatic metrics for monitoring
++    Off by default: it walks the stack on every acquire. ``ConnectionPoolManager.enable_leak_detection()``
++    (from a running event loop) turns it on and ``disable_leak_detection()`` turns it off. While on:
++    - Connections held > 30 seconds trigger one warning each, with the acquiring stack
++    - ``ConnectionMetrics.leak_warnings`` counts them
+ 
+ Best Practices:
+     ✅ DO: Always use context manager (async with)
+@@ -302,7 +302,7 @@ class ConnectionPoolManager:
+ 
+     Features:
+     - Thread-safe for async operations using asyncio locks
+-    - Connection leak detection (warns if held > 30s)
++    - Opt-in connection leak detection (when enabled, warns if held > 30s)
+     - Comprehensive metrics and monitoring
+     - Automatic health checks
+ 
+@@ -320,8 +320,9 @@ class ConnectionPoolManager:
+     _metrics: ClassVar[dict[str, ConnectionMetrics]] = {}
+     _active_connections: ClassVar[dict[int, ActiveConnection]] = {}  # id(conn) -> info
+     _leak_check_task: ClassVar[asyncio.Task | None] = None
+-    _leak_detection_enabled: ClassVar[bool] = True
++    _leak_detection_enabled: ClassVar[bool] = False  # opt-in: enable_leak_detection()
+     CONNECTION_LEAK_THRESHOLD_SECONDS: ClassVar[float] = 30.0  # Warn after 30s
++    LEAK_CHECK_INTERVAL_SECONDS: ClassVar[float] = 10.0
+ 
+     @classmethod
+     async def _ensure_lock(cls, pool_name: str) -> asyncio.Lock:
+@@ -397,7 +398,8 @@ class ConnectionPoolManager:
+             DatabaseConfigError: Unusable settings (see :meth:`register_pool`), a strict TLS problem, or, in
+                 staging and production, a privileged login role. Raised before any connection, except the role
+                 check, which needs one.
+-            DatabaseError: If pool creation fails
++            DatabaseError: If pool creation fails. The message names the driver error's class only; the error
++                itself stays on ``__cause__`` and is not logged.
+         """
+         name = canonical_pool_name(name)
+         # Fast path: pool already exists
+@@ -465,10 +467,10 @@ class ConnectionPoolManager:
+                 return pool
+ 
+             except (asyncpg.PostgresError, OSError, TimeoutError) as e:
++                # No driver text and no cause=: SolaceError logs both, and the text can quote values.
+                 raise DatabaseError(
+-                    f"Failed to create connection pool '{name}': {e}",
++                    f"Failed to create connection pool '{name}' ({type(e).__name__})",
+                     operation="create_pool",
+-                    cause=e,
+                 ) from e
+ 
+     @classmethod
+@@ -485,10 +487,10 @@ class ConnectionPoolManager:
+     async def acquire(
+         cls, pool_name: str = "default", timeout: float = 10.0
+     ) -> AsyncIterator[asyncpg.Connection]:
+-        """Acquire connection from pool with automatic return and leak detection.
++        """Acquire connection from pool with automatic return.
+ 
+         Context manager ensures connection is properly returned to pool.
+-        Tracks connection usage for leak detection.
++        Tracks connection usage for leak detection when that is enabled.
+ 
+         Args:
+             pool_name: Name of pool to acquire from (defaults to "default")
+@@ -497,6 +499,10 @@ class ConnectionPoolManager:
+         Yields:
+             asyncpg.Connection: Database connection from the pool
+ 
++        Raises:
++            DatabaseError: No connection was obtained within ``timeout``. A ``TimeoutError`` raised after that
++                (by the caller's block, the RLS statements or the release) propagates unchanged.
++
+         Example:
+             async with ConnectionPoolManager.acquire() as conn:
+                 result = await conn.fetchrow("SELECT * FROM users WHERE id = $1", user_id)
+@@ -510,9 +516,11 @@ class ConnectionPoolManager:
+ 
+         metrics = cls._metrics[pool_name]
+         acquire_start = time.time()
++        acquired = False
+ 
+         try:
+             async with pool.acquire(timeout=timeout) as conn:
++                acquired = True
+                 # Record acquisition
+                 acquire_time = (time.time() - acquire_start) * 1000
+                 metrics.acquisition_count += 1
+@@ -555,6 +563,8 @@ class ConnectionPoolManager:
+                             del cls._active_connections[conn_id]
+ 
+         except asyncio.TimeoutError as e:
++            if acquired:
++                raise  # a query or release timeout, not pool exhaustion (MVP-274)
+             metrics.connection_timeouts += 1
+             logger.error(
+                 "connection_acquisition_timeout",
+@@ -729,13 +739,14 @@ class ConnectionPoolManager:
+ 
+     @classmethod
+     async def _check_for_connection_leaks(cls) -> None:
+-        """Periodic task to check for connection leaks.
++        """Periodic task to check for connection leaks, started by :meth:`enable_leak_detection`.
+ 
+-        Runs every 10 seconds and warns about connections held > 30s.
++        Runs every ``LEAK_CHECK_INTERVAL_SECONDS`` and warns about connections held longer than
++        ``CONNECTION_LEAK_THRESHOLD_SECONDS``.
+         """
+         while True:
+             try:
+-                await asyncio.sleep(10)  # Check every 10 seconds
++                await asyncio.sleep(cls.LEAK_CHECK_INTERVAL_SECONDS)
+ 
+                 current_time = time.time()
+                 for conn_id, info in list(cls._active_connections.items()):
+@@ -768,21 +779,21 @@ class ConnectionPoolManager:
+ 
+     @classmethod
+     def enable_leak_detection(cls) -> None:
+-        """Enable connection leak detection.
++        """Enable connection leak detection and start the checker task on the running event loop.
+ 
+-        Starts background task to monitor connection usage.
+-        """
+-        if cls._leak_detection_enabled:
+-            return
++        Idempotent. A checker that has ended, or belongs to another loop, is replaced.
+ 
++        Raises:
++            RuntimeError: No event loop is running; detection stays as it was.
++        """
++        loop = asyncio.get_running_loop()
++        task = cls._leak_check_task
++        if task is None or task.done() or task.get_loop() is not loop:
++            cls._cancel_leak_checker()
++            cls._leak_check_task = loop.create_task(cls._check_for_connection_leaks())
++            logger.info("connection_leak_detection_enabled")
+         cls._leak_detection_enabled = True
+ 
+-        # Start background leak checker if not already running
+-        if cls._leak_check_task is None or cls._leak_check_task.done():
+-            cls._leak_check_task = asyncio.create_task(cls._check_for_connection_leaks())
+-
+-        logger.info("connection_leak_detection_enabled")
+-
+     @classmethod
+     def disable_leak_detection(cls) -> None:
+         """Disable connection leak detection.
+@@ -790,13 +801,16 @@ class ConnectionPoolManager:
+         Stops background monitoring task.
+         """
+         cls._leak_detection_enabled = False
+-
+-        if cls._leak_check_task and not cls._leak_check_task.done():
+-            cls._leak_check_task.cancel()
+-            cls._leak_check_task = None
+-
++        cls._cancel_leak_checker()
+         logger.info("connection_leak_detection_disabled")
+ 
++    @classmethod
++    def _cancel_leak_checker(cls) -> None:
++        """Forget the checker task, cancelling it if its event loop can still run it."""
++        task, cls._leak_check_task = cls._leak_check_task, None
++        if task is not None and not task.done() and not task.get_loop().is_closed():
++            task.cancel()
++
+     @classmethod
+     def get_metrics(cls, pool_name: str) -> ConnectionMetrics | None:
+         """Get connection metrics for a specific pool.
+diff --git a/tests/solace_infrastructure/test_mvp_272_leak_detection.py b/tests/solace_infrastructure/test_mvp_272_leak_detection.py
+new file mode 100644
+index 0000000..648c0c2
+--- /dev/null
++++ b/tests/solace_infrastructure/test_mvp_272_leak_detection.py
+@@ -0,0 +1,110 @@
++"""MVP-272: no stack walk per acquire when leak detection is off; when on, the checker runs and warns."""
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
++
++
++class _Conn:
++    async def execute(self, *a):
++        return "OK"
++
++
++class _CM:
++    async def __aenter__(self):
++        return _Conn()
++
++    async def __aexit__(self, *exc):
++        return False
++
++
++class _Pool:
++    def acquire(self, timeout=None):
++        return _CM()
++
++    def get_size(self):
++        return 1
++
++    def get_idle_size(self):
++        return 0
++
++
++@pytest.fixture
++def fake_pool(monkeypatch):
++    async def _get_pool(name="default"):
++        return _Pool()
++
++    monkeypatch.setattr(CPM, "get_pool", _get_pool)
++    yield
++    CPM.disable_leak_detection()
++
++
++@pytest.fixture
++def stale_checker():
++    """A checker left sleeping on an event loop that has since been closed."""
++    loop = asyncio.new_event_loop()
++    task = loop.create_task(asyncio.sleep(3600))
++    loop.run_until_complete(asyncio.sleep(0))
++    loop.close()
++    task._log_destroy_pending = False  # it can never finish; keep the interpreter quiet about it
++    CPM._leak_check_task = task
++    yield task
++    CPM._leak_check_task = None
++    CPM._leak_detection_enabled = False
++
++
++async def test_mvp_272_acquire_skips_stack_capture_when_detection_is_off(fake_pool, monkeypatch) -> None:
++    def _boom():
++        raise AssertionError("stack captured on the hot path")
++
++    monkeypatch.setattr(CPM, "_get_stack_trace", classmethod(lambda cls: _boom()))
++    async with CPM.acquire():
++        pass
++
++
++async def test_mvp_272_enabled_checker_warns_about_a_held_connection(fake_pool, monkeypatch) -> None:
++    monkeypatch.setattr(CPM, "CONNECTION_LEAK_THRESHOLD_SECONDS", 0.05)
++    monkeypatch.setattr(CPM, "LEAK_CHECK_INTERVAL_SECONDS", 0.02, raising=False)
++    CPM.enable_leak_detection()
++    assert CPM._leak_check_task is not None and not CPM._leak_check_task.done()
++    with capture_logs() as logs:
++        async with CPM.acquire():
++            await asyncio.sleep(0.3)
++    assert any(e["event"] == "potential_connection_leak" for e in logs)
++
++
++async def test_mvp_272_disable_stops_the_checker(fake_pool) -> None:
++    CPM.enable_leak_detection()
++    task = CPM._leak_check_task
++    CPM.disable_leak_detection()
++    assert task is not None
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert CPM._leak_check_task is None and CPM._leak_detection_enabled is False
++
++
++def test_mvp_272_enable_without_a_running_loop_leaves_detection_off() -> None:
++    CPM.disable_leak_detection()
++    with pytest.raises(RuntimeError):
++        CPM.enable_leak_detection()
++    assert CPM._leak_detection_enabled is False and CPM._leak_check_task is None
++
++
++def test_mvp_272_enable_replaces_a_checker_left_on_another_loop(stale_checker) -> None:
++    async def _run() -> None:
++        CPM.enable_leak_detection()
++        task = CPM._leak_check_task
++        assert task is not None and task is not stale_checker
++        assert task.get_loop() is asyncio.get_running_loop() and not task.done()
++        CPM.disable_leak_detection()
++
++    asyncio.run(_run())
++
++
++def test_mvp_272_disable_tolerates_a_checker_on_a_closed_loop(stale_checker) -> None:
++    CPM.disable_leak_detection()
++    assert CPM._leak_check_task is None and CPM._leak_detection_enabled is False
+diff --git a/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py b/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py
+new file mode 100644
+index 0000000..9a54fdb
+--- /dev/null
++++ b/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py
+@@ -0,0 +1,85 @@
++"""MVP-274: a timeout inside the caller's block is not reported as pool exhaustion."""
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_common.exceptions import DatabaseError
++from solace_infrastructure.database import connection_manager as cm
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
++from solace_infrastructure.postgres import PostgresSettings
++
++
++class _Conn:
++    async def execute(self, *a):
++        return "OK"
++
++
++class _CM:
++    def __init__(self, fail: bool) -> None:
++        self._fail = fail
++
++    async def __aenter__(self):
++        if self._fail:
++            raise asyncio.TimeoutError()
++        return _Conn()
++
++    async def __aexit__(self, *exc):
++        return False
++
++
++class _Pool:
++    def __init__(self, fail_acquire: bool) -> None:
++        self._fail = fail_acquire
++
++    def acquire(self, timeout=None):
++        return _CM(self._fail)
++
++    def get_size(self):
++        return 1
++
++    def get_idle_size(self):
++        return 0
++
++
++def _use(monkeypatch, pool) -> None:
++    async def _get_pool(name="default"):
++        return pool
++
++    monkeypatch.setattr(CPM, "get_pool", _get_pool)
++    CPM.reset_metrics("mvp274")
++
++
++async def test_mvp_274_query_timeout_inside_the_block_propagates_unchanged(monkeypatch) -> None:
++    _use(monkeypatch, _Pool(fail_acquire=False))
++    with pytest.raises(asyncio.TimeoutError):
++        async with CPM.acquire("mvp274"):
++            raise asyncio.TimeoutError()  # e.g. asyncpg command_timeout
++    assert CPM.get_metrics("mvp274").connection_timeouts == 0
++
++
++async def test_mvp_274_pool_acquire_timeout_still_maps_to_database_error(monkeypatch) -> None:
++    _use(monkeypatch, _Pool(fail_acquire=True))
++    with pytest.raises(DatabaseError, match="Timeout acquiring connection"):
++        async with CPM.acquire("mvp274"):
++            pass
++    assert CPM.get_metrics("mvp274").connection_timeouts == 1
++
++
++async def test_mvp_274_failed_pool_creation_does_not_echo_the_driver_text(monkeypatch) -> None:
++    async def _create_pool(**kwargs):
++        raise OSError("driver text quoting synthetic-value-q9")
++
++    monkeypatch.setattr(cm.asyncpg, "create_pool", _create_pool)
++    await CPM.register_pool("mvp274_create", PostgresSettings(password="synthetic-pw-274", host="db.internal"))
++    try:
++        with capture_logs() as logs, pytest.raises(DatabaseError) as exc:
++            await CPM.get_pool("mvp274_create")
++    finally:
++        CPM._pool_configs.pop("mvp274_create", None)
++        CPM._locks.pop("mvp274_create", None)
++    assert "Failed to create connection pool 'mvp274_create' (OSError)" in str(exc.value)
++    assert any(e.get("error_code") == "DATABASE_ERROR" for e in logs)
++    assert "synthetic-value-q9" not in repr(logs) + repr(exc.value.to_internal_dict())

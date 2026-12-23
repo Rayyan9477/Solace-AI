@@ -19,6 +19,7 @@ Fixtures:
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 import shutil
@@ -148,6 +149,15 @@ def fakes(monkeypatch, calls):
     monkeypatch.setattr(ds.ConnectionPoolManager, "get_pool", get_pool)
     monkeypatch.setattr(ds.ConnectionPoolManager, "close_all_pools", close_all)
     monkeypatch.setattr(ds, "_schema_head_check", head)
+    class Connection:
+        async def fetchval(self, sql):
+            return await pool.fetchval(sql)  # a test that probes Postgres sets one on the returned pool
+        def terminate(self):
+            calls.append("pg.terminate")
+    async def release(conn, *, timeout=None):
+        assert timeout is not None, "a silent reset query would hold the connection for a minute"
+        calls.append("pg.release")
+    pool.acquire, pool.release = (lambda: asyncio.sleep(0, result=Connection())), release
     monkeypatch.setattr(ds.redis_asyncio, "from_url", lambda url, **kw: Redis())
     monkeypatch.setenv("REDIS_URL", "redis://:p4ss@redis:6379/0")
     monkeypatch.setenv("AUTH_SECRET_KEY", secrets.token_urlsafe(48))

@@ -1,0 +1,455 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.14-report.md b/docs/mvp/exec-state/reports/WS-09.14-report.md
+new file mode 100644
+index 0000000..fbf47ce
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.14-report.md
+@@ -0,0 +1,47 @@
++# WS-09.14 report: UUIDs survive the sanitizer (MVP-189)
++
++Status: DONE_WITH_CONCERNS. Base tree `2eef6446ce7cf1e7cda0153195912cbfbfd07847`.
++
++## What changed
++
++- `phi_protection.py`: `blank_uuids(text)` replaces each stand-alone UUID by 36 NULs; `PHIDetector.detect` searches that text and cuts matches from the original. A string that is exactly one UUID is returned by `LogEventSanitizer` before any pattern runs (keys that are always redacted stay redacted). Licence and health-plan patterns stay case-insensitive (readiness correction).
++- `runtime/logging.py` (`_safe_key`) and `runtime/http.py` (`_looks_like_phi`) search the blanked text. The per-name key counters are unchanged.
++- New: `tests/solace_security/test_mvp_189_uuid_masking.py`.
++- Pinned tests named by the readiness section: re-entrancy file (`expected = ids`); F2 and F3 files (for the kind `uuid` the result must equal the value).
++- `test_mvp_297_rest_chat_contract.py` (set-up only, not declared): the stand-in for "looks like PHI" now replaces `_looks_like_phi`, not `_PHI_PATTERNS`. The assertion is unchanged.
++
++## Evidence
++
++- RED, first version of the new file, before any source change: `72 failed, 13 passed`.
++- A second RED for UUIDs after an escape (`\n`, `%20`): `21 failed, 104 passed`. It was found because `test_an_operational_value_stays_readable_when_it_is_escaped_or_encoded[uuid]` failed after the first implementation.
++- The "glued to its neighbours" and "blanked in place" tests were written after the first implementation. The mutations prove them.
++- Mutations on a copy: 8 of 8 caught.
++
++| Suite | Result |
++|---|---|
++| tests/solace_security | 4355 passed |
++| tests/bootstrap | 413 passed, 23 skipped (real infrastructure) |
++| services/orchestrator_service/tests | 2066 passed, 1 xfailed, 1 failed (the set-up change above); that file and the new one then: 282 passed |
++
++ruff: the new test is clean; the findings in the three source files are of the kinds `HEAD` already has.
++
++## Proposed rulings (what - why - cost if wrong)
++
++1. No case change for licence and health-plan numbers (readiness ruling) - privacy before readability - a few short ids such as `a1234567` stay masked.
++2. The last letter or digit of an escape is no neighbour of a UUID - repr, JSON and URL text would otherwise mask ids, and the module already reads escapes so - a UUID glued to such an escape stays readable.
++3. A UUID followed by `.`, `+` or `%` and then an address (`<uuid>.jane@host`) is masked - it is part of an e-mail address - that id is lost from the line.
++
++## Concerns
++
++- A UUID glued to `_`, `-`, `.`, a letter or a digit (`user_<uuid>`, `session-<uuid>`) is masked as before, about 1.6 % of them. This follows the readiness rule; the brief's "UUIDs inside text are never altered" holds only for stand-alone ones.
++- `PHISanitizer.sanitize_dict` under a sensitive key, and a contact key whose text holds more than a UUID, still show only the first and last character.
++
++## Hand-offs
++
++- Tick the two `(from WS-09.13) WS-09.14` lines in `handoffs.md`.
++- Nothing new.
++
++## Not verified
++
++- No real infrastructure and no running stack. mypy was not run.
++- The unit tier of the other services, `tests/integration` and `tests/build` were not run again.
+diff --git a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+index 846c26e..b9027c0 100644
+--- a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+@@ -236,7 +236,8 @@ def test_mvp_297_a_request_id_is_made_without_the_runtime():
+ def test_mvp_297_the_turn_id_is_one_that_the_next_hop_accepts(monkeypatch):
+     """The runtime of the next service replaces an id that looks like PHI, so such an id is not minted."""
+     phi_like = re.compile("^[0-7]")                             # half of all UUIDs
+-    monkeypatch.setattr(runtime_http, "_PHI_PATTERNS", (phi_like,))
++    # The check itself is replaced: it searches no UUID's own digits any more (WS-09.14).
++    monkeypatch.setattr(runtime_http, "_looks_like_phi", lambda value: bool(phi_like.search(value)))
+     b = FakeBuilder()
+     client = _client(b)
+     for _ in range(24):
+diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
+index c12487b..964b3b6 100644
+--- a/src/solace_infrastructure/runtime/http.py
++++ b/src/solace_infrastructure/runtime/http.py
+@@ -64,6 +64,7 @@ from solace_infrastructure.runtime.logging import _is_strict as spec_is_strict
+ # log lines (the logging module owns it, so the logging chain applies the same rule).
+ from solace_infrastructure.runtime.logging import (
+     _find_validation_error,
++    _load_uuid_blanker,
+     _masked_field_path,
+     _raise_site,
+     _validation_error_fields,
+@@ -195,14 +196,17 @@ def _load_phi_patterns() -> tuple[re.Pattern[str], ...]:
+ # sanitizer untouched: a masked id no longer correlates, and with the current sanitizer a
+ # flagged context value makes every log call of the request recurse until RecursionError.
+ _PHI_PATTERNS = _load_phi_patterns()
++# The sanitizer leaves a UUID alone, so its digits are no reason to replace an id (WS-09.14).
++_blank_uuids = _load_uuid_blanker()
+ 
+ 
+ def _looks_like_phi(value: str) -> bool:
+-    return any(pattern.search(value) for pattern in _PHI_PATTERNS)
++    searched = _blank_uuids(value)
++    return any(pattern.search(searched) for pattern in _PHI_PATTERNS)
+ 
+ 
+ def mint_id() -> str:
+-    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is).
++    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (it flags no UUID by itself).
+ 
+     An id that is sent in one of the three id headers must come from here: the runtime of the
+     next service replaces a flagged id, and the two services then log different ids.
+diff --git a/src/solace_infrastructure/runtime/logging.py b/src/solace_infrastructure/runtime/logging.py
+index 6e2da20..25c85bb 100644
+--- a/src/solace_infrastructure/runtime/logging.py
++++ b/src/solace_infrastructure/runtime/logging.py
+@@ -44,6 +44,7 @@ import logging
+ import re
+ import sys
+ import traceback
++from collections.abc import Callable
+ from datetime import date, time
+ from decimal import Decimal
+ from enum import Enum
+@@ -149,6 +150,8 @@ _MAX_VALIDATION_ERRORS = 50
+ # with this. The patterns are set by configure_service_logging; without a sanitizer, none.
+ _MASKED_KEY = "[key]"
+ _phi_key_patterns: tuple[re.Pattern[str], ...] = ()
++# The sanitizer's blank_uuids, so that a UUID key is not read as PHI (WS-09.14).
++_blank_uuids: Callable[[str], str] = str
+ # Values JSONRenderer serialises itself; anything else it would print with repr().
+ _JSON_NATIVE = (str, int, float, dict, list, tuple, set, frozenset)
+ # Containers nested deeper than this are not rendered, so a value that holds itself cannot make a
+@@ -539,7 +542,7 @@ def configure_service_logging(spec: ServiceRuntimeSpec) -> None:
+             any environment, when the sanitizer is importable but its ``PHI_*`` settings are
+             invalid (for example ``PHI_PARTIAL_MASK_VISIBLE=5``).
+     """
+-    global _phi_key_patterns
++    global _phi_key_patterns, _blank_uuids
+     strict = _is_strict(spec)
+     sanitizer, sanitizer_error = _load_phi_sanitizer(strict)
+     level, level_known = _resolve_level(spec.log_level)
+@@ -548,6 +551,7 @@ def configure_service_logging(spec: ServiceRuntimeSpec) -> None:
+         scrubbers.append(sanitizer)
+     # Dict keys are checked against the sanitizer's own patterns (none without a sanitizer).
+     _phi_key_patterns = _load_phi_key_patterns() if sanitizer is not None else ()
++    _blank_uuids = _load_uuid_blanker() if sanitizer is not None else str
+ 
+     renderer: Processor
+     if spec.debug and not strict:
+@@ -695,7 +699,8 @@ def _safe_key(key: Any) -> str:
+         rendered = _renderable(key)
+         text = rendered if isinstance(rendered, str) else repr(rendered)
+     text = _redact(text)
+-    if any(pattern.search(text) for pattern in _phi_key_patterns):
++    searched = _blank_uuids(text)
++    if any(pattern.search(searched) for pattern in _phi_key_patterns):
+         return _MASKED_KEY
+     return text
+ 
+@@ -733,6 +738,15 @@ def _load_phi_key_patterns() -> tuple[re.Pattern[str], ...]:
+     return tuple(re.compile(p.pattern, re.IGNORECASE) for p in DEFAULT_PATTERNS)
+ 
+ 
++def _load_uuid_blanker() -> Callable[[str], str]:
++    """The PHI log sanitizer's ``blank_uuids``; without the sanitizer, the text as it is."""
++    try:
++        from solace_security.phi_protection import blank_uuids
++    except ImportError:
++        return str
++    return blank_uuids
++
++
+ def _is_strict(spec: ServiceRuntimeSpec) -> bool:
+     """Strict when the service's own environment or the deployment's ENVIRONMENT is strict."""
+     return is_strict_environment(spec.environment) or is_strict_environment()
+diff --git a/src/solace_security/phi_protection.py b/src/solace_security/phi_protection.py
+index 0b542c0..c3bb33b 100644
+--- a/src/solace_security/phi_protection.py
++++ b/src/solace_security/phi_protection.py
+@@ -445,6 +445,28 @@ _CARD = rf"(?:\d{{4}}(?:[-\s]|{_ESCAPED_BLANK}|{_escaped('u002d', '2d')}|{_MARKS
+ _IP = r"(?:\d{1,3}\.){3}\d{1,3}\b"
+ _MRN_SEP = rf"(?:[:\s#+]|{_ESCAPED_BLANK}|{_escaped('[nr]', '0[ad]|23|3a')})*+"
+ 
++# --- UUIDs are identifiers, never PHI (WS-09.14: MVP-189) ---
++_UUID = rf"{_HEX}{{8}}-(?:{_HEX}{{4}}-){{3}}{_HEX}{{12}}"
++_WHOLE_UUID = re.compile(_UUID, re.IGNORECASE)
++# A UUID that stands on its own; the letter or digit that ends an escape ("\n", "%20") is no
++# neighbour. Glued to what precedes or follows it, or inside an address ("<uuid>@host",
++# "<uuid>.jane@host"), it is searched like any other text. The first lookahead keeps the scan fast.
++_UUID_IN_TEXT = re.compile(
++    rf"(?={_HEX}{{8}}-)(?:(?<![\w%.+\-])|{_AFTER_ESCAPE}){_UUID}"
++    rf"(?![\w\-]|{_EMAIL_AT}|[.+%](?:{_EMAIL_CHAR}|%){{0,64}}{_EMAIL_AT})",
++    re.IGNORECASE,
++)
++
++
++def blank_uuids(text: str) -> str:
++    """``text`` with each UUID replaced by as many NULs, so that no PHI pattern reads into one.
++
++    Only for searching: positions stay the same, so a match found here is cut from ``text``. A
++    number after a UUID is still found, which dropping the matches that overlap one would not do.
++    """
++    return _UUID_IN_TEXT.sub(lambda match: "\0" * len(match.group()), text)
++
++
+ DEFAULT_PATTERNS: list[PHIPattern] = [
+     # High-confidence patterns (0.90+) - reliable detection
+     PHIPattern(
+@@ -638,8 +660,9 @@ class PHIDetector:
+                 contains_phi=False, original_text=text, masked_text=text
+             )
+         matches: list[PHIMatch] = []
++        searched = blank_uuids(text)
+         for pattern, regex in self._compiled:
+-            for match in regex.finditer(text):
++            for match in regex.finditer(searched):
+                 value = match.group()
+                 masked = self._masker.mask(value, pattern.phi_type)
+                 phi_match = PHIMatch(
+@@ -1206,6 +1229,8 @@ class LogEventSanitizer:
+         return value
+ 
+     def _string(self, text: str, rule: _Rule) -> str:
++        if _WHOLE_UUID.fullmatch(text):
++            return text
+         if rule is _Rule.TRACEBACK:
+             if text.startswith("[REDACTED") and _PLACEHOLDER.fullmatch(text):
+                 return text
+diff --git a/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py b/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
+index 05a78b8..2285aef 100644
+--- a/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
++++ b/tests/solace_security/test_mvp_180_sanitizer_reentrancy.py
+@@ -142,9 +142,7 @@ def test_bound_phi_looking_context_is_logged_once_masked_and_never_recurses(caps
+ 
+ def test_two_hundred_uuid4_request_ids_all_log(capsys):
+     ids = _uuid4_ids(200, seed=0)
+-    quiet = PHIDetector(PHISettings(log_detections=False))
+-    expected = [quiet.detect(request_id).masked_text for request_id in ids]
+-    assert any(m != r for m, r in zip(expected, ids, strict=True)), "the seed must give a flagged uuid4"
++    expected = ids  # a UUID is an identifier: none of them is masked (WS-09.14)
+     configure_service_logging(_spec())
+     capsys.readouterr()
+     log = structlog.get_logger("t")
+diff --git a/tests/solace_security/test_mvp_189_uuid_masking.py b/tests/solace_security/test_mvp_189_uuid_masking.py
+new file mode 100644
+index 0000000..ce9a313
+--- /dev/null
++++ b/tests/solace_security/test_mvp_189_uuid_masking.py
+@@ -0,0 +1,175 @@
++"""MVP-189 (absorbs MVP-313): UUIDs are never partially masked by the PHI patterns."""
++from __future__ import annotations
++
++import json
++import logging
++import random
++import uuid
++
++import pytest
++import structlog
++
++from solace_infrastructure.runtime import ServiceRuntimeSpec, http
++from solace_infrastructure.runtime import logging as runtime_logging
++from solace_security.phi_protection import blank_uuids, mask_phi, phi_sanitizer_processor
++
++_REGISTER = "b1504008-d310-4e84-bacb-e41e216706e9"
++# Synthetic ids whose groups look like a licence, a card and a health plan number.
++_FLAGGED = (
++    _REGISTER,
++    "07296153-9086-4418-a5c3-1f2e3d4c5b6a",
++    "12345678-1234-4123-8123-123456789012",
++)
++
++
++def _uuids(n):
++    rng = random.Random(189)  # noqa: S311 - reproducible test ids, not a secret
++    return [str(uuid.UUID(int=rng.getrandbits(128), version=4)) for _ in range(n)]
++
++
++def _log(**fields):
++    return phi_sanitizer_processor(None, "info", {"event": "e", **fields})
++
++
++def test_mvp_189_20000_uuids_survive_the_log_processor():
++    altered = [u for u in _uuids(20000) if _log(user_id=u)["user_id"] != u]
++    assert altered == []
++
++
++def test_mvp_189_uuids_inside_text_survive_mask_phi():
++    assert [u for u in _uuids(5000) if u not in mask_phi(f"escalation {u} created")] == []
++
++
++def test_mvp_189_register_examples():
++    for value in (_REGISTER, "07296153-9086-4418-a5c3-1f2e3d4c5b6a"):
++        assert _log(escalation_id=value)["escalation_id"] == value
++
++
++def test_mvp_189_real_licence_and_plan_numbers_still_masked():
++    assert "D1234567" not in mask_phi("licence D1234567 on file")
++    assert "ABC123456789" not in mask_phi("plan ABC123456789")
++
++
++def test_mvp_189_lower_case_licence_numbers_stay_masked():
++    assert "d1234567" not in mask_phi("licence d1234567 on file")
++
++
++@pytest.mark.parametrize("value", [u.upper() for u in _FLAGGED] + list(_FLAGGED))
++@pytest.mark.parametrize(
++    "key", ["user_id", "request_id", "error", "reason", "note", "exception", "email"]
++)
++def test_mvp_189_a_value_that_is_one_uuid_is_returned_unchanged(key, value):
++    assert _log(**{key: value})[key] == value
++
++
++@pytest.mark.parametrize("key", ["token", "password", "name"])
++def test_mvp_189_a_uuid_under_a_secret_key_is_still_redacted(key):
++    assert _log(**{key: _REGISTER})[key] == "[REDACTED]"
++
++
++@pytest.mark.parametrize("uid", _FLAGGED)
++@pytest.mark.parametrize(
++    ("after", "masked"),
++    [
++        (" 555-867-5309", " ******5309"),
++        (" +44 20 7946 0123", " ********0123"),
++        ("+15558675309", "*******5309"),
++        (" 4111 1111 1111 1111", " ************1111"),
++        (" 123-45-6789", " ***-**-6789"),
++    ],
++)
++def test_mvp_189_a_number_after_a_uuid_is_still_masked(uid, after, masked):
++    assert mask_phi(f"id {uid}{after}") == f"id {uid}{masked}"
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        f"{_REGISTER}@example.com",
++        f"{_REGISTER}%40example.com",
++        f"{_REGISTER}\\u0040example.com",
++        f"{_REGISTER}.jane@example.com",
++        f"jane.{_REGISTER}@example.com",
++    ],
++)
++def test_mvp_189_a_uuid_in_an_email_address_is_masked(text):
++    assert _REGISTER not in mask_phi(text)
++
++
++@pytest.mark.parametrize(
++    "text",
++    [f"{before}{_REGISTER}" for before in ("a", "7", "_", "%", ".", "+", "-")]
++    + [f"{_REGISTER}{after}" for after in ("a", "7", "_", "-", "@host", "%40host")],
++)
++def test_mvp_189_a_uuid_glued_to_its_neighbours_is_searched_like_any_text(text):
++    assert blank_uuids(text) == text
++
++
++@pytest.mark.parametrize(
++    "text",
++    [_REGISTER, f"id={_REGISTER}.", f"/users/{_REGISTER}/x", f"session:{_REGISTER}, then"],
++)
++def test_mvp_189_a_uuid_on_its_own_is_blanked_in_place(text):
++    assert blank_uuids(text) == text.replace(_REGISTER, "\0" * len(_REGISTER))
++
++
++@pytest.mark.parametrize("uid", _FLAGGED)
++def test_mvp_189_a_uuid_as_a_dict_key_stays(uid):
++    assert _log(by_id={uid: 1})["by_id"] == {uid: 1}
++
++
++@pytest.fixture
++def restored_logging():
++    """Put structlog and stdlib logging back after a test that configures the service chain."""
++    saved = structlog.get_config()
++    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "aiokafka", "asyncpg", "httpx",
++             "httpcore", "solace_security.phi_protection")  # fmt: skip
++    loggers = {
++        name: (list(lg.handlers), lg.level, lg.propagate)
++        for name in names
++        for lg in [logging.getLogger(name)]
++    }
++    yield
++    structlog.configure(**saved)
++    for name, (handlers, level, propagate) in loggers.items():
++        lg = logging.getLogger(name)
++        lg.handlers[:] = handlers
++        lg.setLevel(level)
++        lg.propagate = propagate
++
++
++@pytest.mark.parametrize("uid", _FLAGGED)
++def test_mvp_189_a_uuid_key_and_value_pass_the_whole_log_chain(capsys, restored_logging, uid):
++    runtime_logging.configure_service_logging(
++        ServiceRuntimeSpec(service_name="safety-service", environment="production")
++    )
++    capsys.readouterr()
++    structlog.get_logger("t").info("e", by_id={uid: uuid.UUID(uid)}, note=f"case {uid}")
++    line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
++    assert line["by_id"] == {uid: uid}
++    assert line["note"] == f"case {uid}"
++
++
++@pytest.mark.parametrize("uid", [_REGISTER, _REGISTER.upper(), _FLAGGED[2]])
++def test_mvp_189_an_inbound_uuid_turn_id_is_kept(uid):
++    assert http._accept_or_mint(uid.encode()) == (uid, False)
++
++
++def test_mvp_189_an_inbound_phi_like_id_is_still_replaced():
++    value, replaced = http._accept_or_mint(b"555-867-5309")
++    assert replaced and value != "555-867-5309"
++
++
++# repr(), json.dumps and URLs end an escape in a letter or a digit that is no part of the text.
++_ESCAPES = ("\\n", "\\xa0", "\\u2066", "\\\\n", "%20", "%2520", "%3D")
++
++
++@pytest.mark.parametrize("escape", _ESCAPES)
++@pytest.mark.parametrize("uid", _FLAGGED)
++def test_mvp_189_a_uuid_after_an_escape_stays(uid, escape):
++    assert mask_phi(f"case {escape}{uid} open") == f"case {escape}{uid} open"
++
++
++@pytest.mark.parametrize("escape", _ESCAPES)
++def test_mvp_189_an_email_address_after_an_escape_is_still_masked(escape):
++    assert _REGISTER not in mask_phi(f"{escape}{_REGISTER}@example.com")
+diff --git a/tests/solace_security/test_ws09_f2_phone_masking.py b/tests/solace_security/test_ws09_f2_phone_masking.py
+index 7149c4d..92d9857 100644
+--- a/tests/solace_security/test_ws09_f2_phone_masking.py
++++ b/tests/solace_security/test_ws09_f2_phone_masking.py
+@@ -653,7 +653,9 @@ def test_operational_values_read_exactly_as_before(kind):
+     changed = [
+         (value, masked)
+         for value in (_log_value(rng, kind) for _ in range(1500))
+-        if (masked := detector.detect(value).masked_text) != _old_mask(value)
++        # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
++        if (masked := detector.detect(value).masked_text)
++        != (value if kind == "uuid" else _old_mask(value))
+     ]
+     assert changed[:5] == []
+ 
+diff --git a/tests/solace_security/test_ws09_f3_escaped_phi.py b/tests/solace_security/test_ws09_f3_escaped_phi.py
+index 0844caf..801331c 100644
+--- a/tests/solace_security/test_ws09_f3_escaped_phi.py
++++ b/tests/solace_security/test_ws09_f3_escaped_phi.py
+@@ -565,7 +565,10 @@ def test_generated_values_with_leading_zeros_read_as_before(kind):
+     """14 kinds of 1,500 values: 21,000 in all."""
+     rng = random.Random(f"ws-09.f3-00-{kind}")  # noqa: S311
+     values = [_zero_value(rng, kind) for _ in range(1500)]
+-    changed = [(v, m) for v in values if (m := _mask(v)) != _old_mask(v)]
++    # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
++    changed = [
++        (v, m) for v in values if (m := _mask(v)) != (v if kind == "uuid" else _old_mask(v))
++    ]
+     assert changed[:5] == []
+ 
+ 
+@@ -577,7 +580,10 @@ def test_operational_values_read_exactly_as_before(kind):
+     """The 30 kinds of WS-09.F2, 1,000 values each with another seed: 30,000 in all."""
+     rng = random.Random(f"ws-09.f3-{kind}")  # noqa: S311
+     values = [_log_value(rng, kind) for _ in range(1000)]
+-    changed = [(v, m) for v in values if (m := _mask(v)) != _old_mask(v)]
++    # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
++    changed = [
++        (v, m) for v in values if (m := _mask(v)) != (v if kind == "uuid" else _old_mask(v))
++    ]
+     assert changed[:5] == []
+ 
+ 

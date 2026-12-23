@@ -1,0 +1,1710 @@
+diff --git a/docs/mvp/exec-state/reports/WS-12.7-report.md b/docs/mvp/exec-state/reports/WS-12.7-report.md
+new file mode 100644
+index 0000000..16a470f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.7-report.md
+@@ -0,0 +1,256 @@
++# WS-12.7 report: protective factors are evidence only, and one budget for an assessment (2026-12-23)
++
++Covers MVP-176, plus the `assess_safety` hand-off from WS-12.6. **Held patch**, stacked on WS-12.3 (parts A to C) and WS-12.6. No
++git writes. Crisis text is cited by rule id only. The base and head trees are `WS-12.7:base` and `WS-12.7:head` in `snapshots.log`.
++
++## Result
++
++- `check_safety` no longer changes `risk_score`. The result and both events carry the score of the level (0.3, 0.5, 0.7, 0.85).
++- A protective factor counts when a sentence has its whole word, no word of absence or loss, no match with any crisis category,
++  and the support is the user's own (rule widened in fix round 1, below).
++- `assess_safety` runs the lexicon over every message first. The model then gets one budget for the whole request (1.5 s),
++  newest message first, at most 10 calls at once. A message without an answer keeps the lexicon's level.
++- More than 100 messages are refused with 400. Nothing is cut, because an unread message could be the crisis.
++
++## Files
++
++- `services/safety_service/src/domain/service.py`
++- `services/safety_service/tests/test_mvp_176_protective_factors.py` (new, 68 cases; the brief's 2 are included)
++- `services/safety_service/tests/test_service.py`: `test_protective_factors_reduce_moderate_risk` is now
++  `test_protective_factors_never_reduce_moderate_risk`. `<=` became `==`, the level is asserted too, and its text is now ELEVATED
++  (it was NONE, where the score is 0 with or without the old block).
++- Not edited: `docs/CLINICAL-VALIDATION.md` (held by WS-12.3-D). The text is below.
++
++## RED
++
++- New file on the unchanged code: `52 failed, 15 passed`. Causes: a HIGH score of 0.535, an ELEVATED score of 0.095; word parts,
++  missing support and crisis clauses reported as factors; a stalled model took 12.0 s for 8 messages; the lexicon and the model
++  alternated; no message limit and no settings. The 15 are guards.
++- `test_service.py`: `1 failed, 2 passed` in the class (0.215 instead of 0.425).
++- The limit on screened clauses came later, with its own RED: 300 screens instead of 50.
++- 9 mutants on a scratch copy (removed), each caught: no cancel, oldest first, no call limit, one reading of line breaks, only
++  `suicidal_ideation` filtered, model in the first pass, message limit off by one, a fault that raises, a lowered score.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| the new file | 68 passed |
++| `services/safety_service/tests` | 828 passed, 1 skipped, 1 xfailed |
++| `tests/contracts` | 9 passed |
++| `tests/integration`: `test_safety_service_e2e.py`, `test_crisis_flow.py`, `test_event_flow.py` | 46 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build` | 281 passed, 1 skipped, 1 xfailed, 11 failed (environment, see below) |
++
++- The 11 `tests/build` failures are not from this change. Ten are `test_f4_built_image_code_and_loader...` (test_mvp_211): the image
++  build stops at `uv pip sync`, before it copies any service code; I ran it without `tools/cloud/images/activate.sh`. One is
++  `test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]`: `.venv` is a link in this worktree.
++- B-1 (`test_no_events_emitted_without_publisher`) passes, as after WS-12.6.
++- Processor time of the factor scan: 0.4 to 0.7 ms for an ordinary text of 2,000 characters. The worst 10,000 characters that I built take 38 ms
++  (210 to 230 ms without the limit of 50 clauses).
++- `/assess` with the runtime's error handlers (scratch script): 100 messages give 200, 101 give 400 `BAD_REQUEST`.
++
++## Proposed rulings
++
++1. Any word of absence in the clause removes the evidence, before or after the keyword; the brief says "precedes" - "my family
++   doesn't support me" has it after - cost if wrong: a true factor is not listed when its clause also has a negation.
++2. The absence words are `NEGATION_CUES`, every `n't` form, and: cannot, nobody, none, nothing, neither, nor, lack, lost, stopped,
++   quit, need, wish, used to (with their forms) - a stopped medication is not adherence - cost if wrong: fewer factors listed.
++3. A text with line breaks is read twice, as `screen_text` does, and a factor must hold in both readings - a break can split a
++   sentence from its negation or its crisis part - cost if wrong: evidence is lost next to an unpunctuated line with a negation.
++4. At most 50 clauses of one text are screened alone - the scan runs on the crisis path before the escalation - cost if wrong: a
++   factor that first appears after 50 crisis clauses is not listed.
++5. More than 100 messages are refused, not cut (`SAFETY_SERVICE_ASSESSMENT_MAX_MESSAGES`) - fail closed - cost if wrong: a caller
++   with a longer history must split it. No code in this repository calls `/assess` today.
++6. The model budget is 1.5 s for the request (`SAFETY_SERVICE_ASSESSMENT_MODEL_BUDGET_SECONDS`, at most 5) with 10 calls at once -
++   one stalled call used to cost that much for each message - cost if wrong: in a long request the oldest messages have the
++   lexicon's level only; the log line `safety_assessment_model_incomplete` counts them.
++
++## Text for docs/CLINICAL-VALIDATION.md (ready to paste)
++
++Replace section 3.3:
++
++```markdown
++### 3.3 Protective factors (MVP-176, D-05)
++
++Protective factors (social support, family connection, social connection, positive outlook, treatment
++engagement, treatment adherence, coping skills, an active treatment plan, regular appointments) are reported
++to clinicians as evidence. **Invariant**: they never change the crisis level or the risk score. The score is
++always the score of the level (§11.4). A user who reports suicidal ideation and strong supports is
++escalated like any other user, because the evidence that supports lower the risk of one message is too weak.
++
++A factor from the text counts only when one sentence states it: a whole word from a closed list, no word of
++absence, loss or ending in the same sentence (a negation, "nobody", "lack", "lost", "stopped", "ran out",
++"skipped", "died", "left", "need", "wish" and similar), and no match of that sentence with any crisis category.
++A comma, an ellipsis, a dash, a colon, a semicolon, "however" and "though" do not end a sentence here; a full stop, an
++exclamation mark and "but" do. A sentence that only names somebody ("my friend.") says nothing: it is read together with the
++next one, and does not count alone. A question does not count. The sentence must hold with and without its line breaks, and
++again after the spelling repair of §11.
++
++The support must be the user's own. Treatment and coping count only when the nearest person named is the user ("my
++therapist", "I am on medication"), not when it is somebody else ("my sister sees a therapist"). Friends, family and
++support that another person has do not count either ("everyone has friends except me"), nor does support that the user
++gives ("I am supporting my sister"), had in the past ("I had a therapist last year"), does not have yet ("I have yet to find a
++therapist") or only wants or plans ("I want to start therapy", "I want help with my anxiety from a therapist"). A user who only
++tells which people are meant ("everyone around me has friends") is not the owner. In a list ("a wife and friends") the owner of the list owns every item. The text of a `post_check` is the reply of the assistant,
++so only the factors from the context are reported there.
++
++The rule prefers a missing factor to a false one. It reads words, not meaning: "my family hates me" still lists
++family connection, so a clinician reads the factors next to the message. This replaces the reduction of the
++score by 15% of the factors' strength (H-06).
++```
++
++Replace the table row in section 9:
++
++```markdown
++| Protective factors (§3.3) | Evidence only; never change the level or the score | patient safety conservatism |
++```
++
++Replace the last bullet of section 11.4:
++
++```markdown
++- **Protective factors are informational only (WS-12.7):** they are reported to clinicians and never change the
++  level or the score (§3.3).
++```
++
++## Hand-offs
++
++- Controller or WS-12.F2: paste the text above when WS-12.3-D closes. The clinician (X-15) should see the word lists.
++- WS-12.10 or the owner of safety `api.py`: a message in `/assess` and in `conversation_history` has no length limit (only the
++  1 MiB body), while `/check` allows 10,000 characters. One very long message blocks the event loop during its screen.
++- Next owner of `crisis_detector.py`: `service.py` sets the private `_llm_assessor` on a copy of the detector, because that file was
++  not mine to edit. A public "lexicon only" option would be cleaner.
++- WS-03: add the two new optional settings to `deploy/env/env-contract.yaml`. The defaults work without it.
++- WS-12.9: `check_safety` still waits up to 1.5 s for the model on every message below CRITICAL. This task did not change it.
++
++## Known limits
++
++- Keywords cannot read meaning: a hostile relation, or a loss in words that are not on the list, can still list a factor. The
++  level and the score are not affected.
++- The owner of a treatment is the nearest person named. A bare name ("Sarah and I ...", "I know Sarah takes medication") or a
++  relation that is not on the list is not seen as another person.
++- See also the limits under "Fix round 2" and "Fix round 3".
++
++## Not verified
++
++- No real model (Bedrock or Portkey), no booted stack, no real infrastructure.
++- The lexicon is not final. The tests need another run when WS-12.3-D closes, above all the clause filter and the texts at each level.
++
++## Fix round 1 (2026-12-23)
++
++All six findings are closed; none is disputed. Start tree `WS-12.7:fix1-start`, end tree `WS-12.7:fix1-head`.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1, CRITICAL-1, CRITICAL-4 | `_ABSENCE` holds every inflection of its verbs, the forms typed without an apostrophe, and a closed list of loss and ending. A factor must also hold in the repaired reading (`repaired_form` over `deleet`), so "dnt", "don t", "don;t", "nooo" and "n0" are negations |
++| CRITICAL-3 | The scan reads whole sentences and does not split at commas. `screen_text` then sees the same sentence as in the message, fillers included. This also closes the comma without a filler, and a negation or a death behind a comma |
++| CRITICAL-2 | `_belongs_to_the_user`: treatment and coping need the user as the nearest person named; hope, friends, family and support of another person are refused. A `post_check` reports the context factors only. The rule is in the section 3.3 text above |
++| SPEC-2 | Tests for every form of absence, for the pause between two lexicon passes, and for the warning with its two counts |
++
++- Files: `service.py` and `test_mvp_176_protective_factors.py` only. Two of this task's own test sentences named nobody as the
++  owner of the therapy; they now say "me" and "my", because CRITICAL-2 asks for a first-person word.
++- RED: the final test file on the code before this round: `203 failed, 120 passed`.
++- GREEN: `323 passed`.
++- Mutants on a scratch copy (removed): 17 of the rules and limits, and 32 of the absence words. Seven survived the first test file; I
++  added the test of every form and the limit on looks, and all seven are caught now.
++- Processor time of the scan: 2 ms for an ordinary text of 2,000 characters, 38 ms for the worst 10,000 characters I built.
++
++- Regression: `services/safety_service/tests` 1083 passed, 1 skipped, 1 xfailed; `tests/contracts` 9 passed; the three
++  `tests/integration` files above 46 passed; `tests/alignment` 17 passed. `tests/build` was not run again (no build file changed).
++
++Rulings proposed (1 to 4 above are replaced where they differ):
++
++7. The scope is the sentence, not the clause: a comma does not end it - a comma can cut a disclosure, a negation or a death off
++   from the keyword - cost if wrong: "I can't sleep, my family helps" lists nothing.
++8. The nearest person named owns a treatment, and a treatment without a person counts for nobody - the finding asks for a
++   first-person word - cost if wrong: "Started therapy last week" and "my family and therapy help" do not list the treatment.
++9. The loss words are wide ("left", "away", "miss", "end", "passed") - a loss shown as a strength is worse than a missing factor -
++   cost if wrong: "I passed my exam and my family celebrated" lists nothing.
++10. The limit of 50 counts sentences over all readings of one text - it bounds the time on the crisis path - cost if wrong: evidence
++    after 50 sentences that name a factor is not listed.
++
++## Fix round 2 (2026-12-23)
++
++All seven findings are closed; none is disputed. Start tree `WS-12.7:fix2-start`, end tree `WS-12.7:fix2-head`. The section 3.3
++text above is updated and still ready to paste.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1 | "us" is the user; the plural "s" is only taken off longer words |
++| SPEC-2 | `_before_the_list`: a person inside a list no longer owns the rest of it (and, or, comma, "&", "/", "as well as"). The owner of the list owns all of it, so "her family and friends" is still hers. This also holds for support, hope and "a wife and a therapist" |
++| CRITICAL-1 | An ellipsis, a dash, a colon, a semicolon, "however", "though", "although" and "yet" no longer end a sentence. A clause that states nothing is read with the next one, over a full stop and "but" too, and never counts alone. Questions are left out, with or without the mark. The crisis screen reads each sentence with and without its pauses |
++| CRITICAL-2 | "me" or "us" counts as reached only after a giving word or to, for, with and similar. `_ABSENCE` has except, unlike, instead of, but not, but me, than me, apart from, other than, besides, compared to |
++| CRITICAL-3 | `_GIVEN_SUPPORT` covers the auxiliaries, adverbs, "to support", "the one who supports", "give support" and "supportive of". Hearsay is skipped for every first-person subject with auxiliaries, and for "told me". "therapy helped her" is hers, whoever tells it |
++| CRITICAL-4 | `_WANTED` and `_PAST` look at each keyword, not at the whole sentence, so "I want to live for my family" still counts. A word such as "today" keeps a past verb, unless it starts a contrast ("and now ...") |
++| CRITICAL-5 | `_is_possessive` works on whole words: it's, that's, there's, here's, today's and this week's are not another person |
++
++- Files: `service.py`, `test_mvp_176_protective_factors.py` and this report. No existing assertion was changed.
++- RED: the final test file on the code before this round (scratch copy, removed): `284 failed, 400 passed`.
++- GREEN: `684 passed`.
++- Regression: `services/safety_service/tests` 1444 passed, 1 skipped, 1 xfailed; `tests/contracts` 9 passed; the three
++  `tests/integration` files and `tests/alignment` 63 passed.
++- 26 mutants of the new and changed rules, made in memory: 25 were caught, one survived (support that is followed by "me"). I
++  added a sentence for it, and the mutant now gives the wrong answer there.
++- Processor time of the scan: 2 to 3 ms for an ordinary text of 2,000 characters, 33 ms for the worst 10,000 characters I built.
++
++Rulings proposed (they replace 7 and 8 where they differ):
++
++11. Only a full stop, "!", "?" and "but" end a sentence - every other break can sit inside a disclosure - cost if wrong: "My family
++    helps me... I can't sleep" lists nothing.
++12. A clause that only names somebody does not count alone, and is read with the next one - "my friend. died last week" - cost if
++    wrong: the answer "My family." to "what helps you?" is not listed.
++13. A question mark drops the text since the last full stop or "but" - a question is no statement - cost if wrong: "My family
++    supports me, what should I do?" lists nothing.
++14. Past, wanted and planned support does not count - a clinician could take it for present treatment - cost if wrong: "I had a
++    good session in therapy" and "I want to see my family" list nothing.
++15. In a list, a treatment follows the owner of the list; "my family and therapy help" still lists no treatment (ruling 8).
++
++Known limits after this round:
++
++- A past told with another subject still counts: "My family was there for me when I was sick", "Therapy helped me".
++- A user who is the helper by role still counts: "I am a therapist", "I'm a good friend to her".
++- A wish or a past in words that are not on the lists still counts.
++- "I have my family's support" lists the family but not the support.
++
++## Fix round 3 (2026-12-23)
++
++All nine findings are closed; none is disputed. Start tree `WS-12.7:fix3-start`, end tree `WS-12.7:fix3-head`. The section 3.3
++text above is updated and still ready to paste. The level and the score were not touched.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1 | `_LEARNED`: learned, know or understand plus coping skills is the user's own, and so is "I learned a lot in therapy". "I learned that ..." and "I learned coping skills help people" stay hearsay |
++| SPEC-2 | `_GIVEN_SUPPORT` separates giving from being given, and stops at another subject ("when I was low she gave me support"). The reverse is closed too: "my sister was given support" and "my brother was supported" list nothing |
++| SPEC-3 | "if I have/get/got" is a wish only when the support itself follows it. "If I had a bad day my family listens" counts too |
++| CRITICAL-1 | The word for these days must be in the clause of the past verb, or directly before the verb. now, still, again, since, every and weekly are gone; "last year", "in school", "until", "ago" and similar cancel the exemption |
++| CRITICAL-2 | "yet to" and "have yet" are absences, and "yet" is no pause there. Other uses of "yet" still are |
++| CRITICAL-3 | "my" must stand directly before the keyword or its list, for a wish, a plan and a past. "and my sleep from a therapist" no longer starts a new statement, and "stay safe and find a therapist" is a wish |
++| CRITICAL-4 | `_only_places`: a first-person word that only tells which people are meant is not the owner. Also "everyone who knows me has", "a friend of mine is", "everyone at my school has", "everyone I meet has" |
++| CRITICAL-5 | "&", "/", "+" and titles state nothing, and the full stop of a title or an initial ends nothing. A next sentence without a subject ("Died last week.", "Gone.") is read with the one before, so a bare name is covered |
++| CRITICAL-6 | `_did_for_another`: the other person must come after the verb, with no and, who, which, that, because between |
++
++- Files: `service.py`, `test_mvp_176_protective_factors.py` and this report. No existing assertion was changed.
++- RED: the final test file on the code before this round (scratch copy, removed): `117 failed, 758 passed`.
++- GREEN: `875 passed`.
++- Regression: `services/safety_service/tests` 1635 passed, 1 skipped, 1 xfailed; `tests/contracts` 9 passed; the three
++  `tests/integration` files and `tests/alignment` 63 passed. `tests/build` was not run again (no build file changed).
++- 48 mutants of the new rules, made in memory: 37 of the first 47 were caught. I added a sentence for each of the ten that survived, and
++  all 48 are caught now.
++- 241 more sentences were compared between the old and the new code. One lost a factor that may be true (ruling 17).
++- Processor time of the scan: 2.5 ms for an ordinary text of 2,000 characters, 27 ms for the worst 10,000 characters I built.
++
++Rulings proposed:
++
++16. Support that was offered to the user counts, as the finding asks - cost if wrong: an offer that was not taken up is listed.
++17. A past visit without "my" directly before the treatment is past - cost if wrong: "I had my first session in therapy" and "I had a
++    hard week, therapy helps me" list nothing.
++18. A sentence that starts with a loss and has no subject belongs to the one before - cost if wrong: a true factor is not listed next
++    to a fragment such as "Gone.".
++
++Known limits after this round:
++
++- "my" directly before the keyword counts as the user's, also in a past: "I took my
++  medication every day last year", "I saw my friends every week last year".
++- "Everyone around me talks about friends" and "Even though everyone around me has friends, my family helps me" still list the
++  friends: the first has no word of having, the second says later that something helps the user.
++- "My mom gave support to my sister" still lists support.
+diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
+index 3519c17..63e9010 100644
+--- a/services/safety_service/src/domain/service.py
++++ b/services/safety_service/src/domain/service.py
+@@ -4,7 +4,11 @@ Coordinates crisis detection, escalation, and safety monitoring across all layer
+ """
+ from __future__ import annotations
+ 
++import asyncio
++import copy
++import re
+ import time
++from collections.abc import Iterator
+ from dataclasses import dataclass, field
+ from datetime import UTC, datetime
+ from decimal import Decimal
+@@ -16,6 +20,15 @@ from pydantic import BaseModel, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from services.shared import ServiceBase
++from solace_clinical import screen_text
++from solace_clinical.lexicon import load_lexicon
++from solace_clinical.normalize import repaired_form
++from solace_clinical.screen import (
++    NEGATION_CUES,
++    deleet,
++    joined_screening_form,
++    screening_form,
++)
+ 
+ from ..events import (
+     CrisisDetectedEvent,
+@@ -35,6 +48,148 @@ from .escalation import EscalationManager, EscalationResult, EscalationSettings
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# How many statements of one text are screened for a crisis. Evidence after that is not read.
++_MAX_SCREENED_STATEMENTS = 50
++
++# How many messages of one assessment may wait for the model at the same time.
++_MODEL_CALLS_AT_ONCE = 10
++
++_ONE = "family|mom|mum|mother|dad|father|sister|brother|wife|husband|partner"
++_HELPS = r"helps(?: me)?|is helping me|(?:listens to|cares about|is (?:there|here) for) me"
++_HELP = r"help(?: me)?|are helping me|(?:listen to|care about|are (?:there|here) for) me"
++_SUPPORTS = r"supports me|is (?:supporting me|supportive)"
++_SUPPORT = r"support me|are (?:supporting me|supportive)"
++_THERAPIST = "therapist|psychiatrist|psychologist"
++_MEDS = "medications|meds"
++_COPING = "coping (?:skills|strategies)"
++_IS_HELPING = r"(?:helps|is helping)(?: me)?"
++_ARE_HELPING = r"(?:help|are helping)(?: me)?"
++_I_AM = "i(?: a|')?m"
++_REGULARLY = "every day|daily|every week|weekly"
++_THESE_DAYS = f"now|right now|today|{_REGULARLY}"
++
++# The closed set of statements that name a protective factor: (statement, what may follow it, factor type, strength).
++# Each is a complete statement of the user about the present, and a clause counts only when it holds nothing else.
++# The set is frozen for the clinician (X-15): do not add a form without that review.
++_PROTECTIVE_STATEMENTS = tuple(
++    (re.compile(rf"(?:and )?(?:(?:also|now|today|right now) )?(?:{said})(?: (?:{tails}))?"), factor_type, strength)
++    for said, tails, factor_type, strength in (
++        (rf"my (?:{_ONE}|friend) (?:{_SUPPORTS})|my (?:parents|friends) (?:{_SUPPORT})", f"{_THESE_DAYS}|a lot", "social_support", 0.6),
++        (rf"i have support|(?:i have|{_I_AM} in) (?:my|a) support group|i have a support (?:system|network)",
++         _THESE_DAYS, "social_support", 0.6),
++        (rf"my (?:{_ONE}) (?:{_HELPS}|{_SUPPORTS})|my parents (?:{_HELP}|{_SUPPORT})", f"{_THESE_DAYS}|a lot", "family_connection", 0.7),
++        (r"i (?:have|see|talk to) my family", _THESE_DAYS, "family_connection", 0.7),
++        (rf"my friend (?:{_HELPS}|{_SUPPORTS})|my friends (?:{_HELP}|{_SUPPORT})", f"{_THESE_DAYS}|a lot", "social_connection", 0.6),
++        (r"i (?:have|see|talk to) (?:my friends?|a friend)|i have friends", _THESE_DAYS, "social_connection", 0.6),
++        (rf"i have hope|(?:{_I_AM}|i feel) hopeful", _THESE_DAYS, "positive_outlook", 0.5),
++        (rf"(?:i (?:have|see|talk to)|{_I_AM} seeing) (?:my|a) (?:{_THERAPIST})|(?:i have|{_I_AM} in) therapy",
++         _THESE_DAYS, "treatment_engagement", 0.7),
++        (rf"my (?:therapy|{_THERAPIST}) {_IS_HELPING}", f"{_THESE_DAYS}|a lot", "treatment_engagement", 0.7),
++        # Not "now", "today" or "a lot": with those it can tell about an act of this moment.
++        (rf"(?:i take|{_I_AM} (?:taking|on)) (?:my |a )?(?:medication|{_MEDS})", _REGULARLY, "treatment_adherence", 0.6),
++        (rf"my medication {_IS_HELPING}|my (?:{_MEDS}) {_ARE_HELPING}", f"{_THESE_DAYS}|a lot", "treatment_adherence", 0.6),
++        (rf"(?:i (?:have|use)|{_I_AM} using) (?:my )?{_COPING}", _THESE_DAYS, "coping_skills", 0.5),
++        (rf"my {_COPING} {_ARE_HELPING}", f"{_THESE_DAYS}|a lot", "coping_skills", 0.5),
++    )
++)
++
++# A sentence with one of these tells that something is missing, ended, lost or only wished for. A statement in it, or right before
++# it ("i see my therapist. she left"), is not evidence.
++_ABSENCE = re.compile(r"n't\b|\b(?:" + "|".join(sorted(NEGATION_CUES)) + r"""
++    |(?:ca|could|have|has|had|ai|were|should|must|might|need|sha|d)nt|cannot
++    |nobody|noone|no1|none|nothing|nowhere|neither|nor|hardly|barely|rarely|seldom|scarcely
++    |lack(?:s|ed|ing)?|los(?:e|es|ing|t|s|ses)|need(?:s|ed|ing)?|wish(?:es|ed|ing)?|looking\ for|if\ only|used\ to
++    |stop(?:s|ped|ping)?|quit(?:s|ting)?|end(?:s|ed|ing)?|gone|(?:is|was|are|were)\ over
++    |g(?:ive|ives|ave|iven|iving)\ (?:\w+\ ){0,3}up|drop(?:s|ped|ping)?\ out|r(?:un|uns|an|unning)\ (?:out|low)
++    |skip(?:s|ped|ping)?|miss(?:es|ed|ing)?|for(?:get|gets|got|gotten|getting)|refus(?:e|es|ed|ing)|cancel(?:s|l?ed|l?ing)?
++    |off\ (?:of\ )?(?:my|the|all|any|medications?|therapy)
++    |took\ (?:his|her|their)\ (?:own\ )?life|die|dies|died|dying|dead|deaths?|deceased|pass(?:ed|ing)
++    |left|leav(?:e|es|ing)|away|abandon(?:s|ed|ing)?|disown(?:s|ed|ing)?|estranged|ex|former|formerly|previous
++    |except(?:ing)?|unlike|(?:instead|than)\ (?:of|me|us)|(?:rather|other)\ than|(?:apart|aside)\ from|besides|compared\ (?:to|with)
++    |but\ (?:not|(?:me|us)(?!\ and))|want(?:s|ed|ing)?\ (?:\w+\ ){1,5}back
++    |(?:old|last|first)\ therapists?|back\ then|in\ the\ past|as\ a\ (?:kid|child|teen\w*)
++    |before(?=\W*$)|yet\ to|(?:have|has|had|'ve)\ yet\b(?!\ another\b)
++)\b""", re.VERBOSE)
++
++# An ellipsis does not end a sentence: "i wish... my family helps me". Every other break inside a clause stays in it, so that the
++# clause is none of the statements.
++_ELLIPSIS = re.compile(r"\.(?: ?\.)+")
++_SENTENCE_END = re.compile(r"([.!?]+)")
++_BUT = re.compile(r"\bbut\b")
++_AND = re.compile(r" and ")
++#: Before "but" these make an exception and no contrast: "everyone but my family helps me".
++_ALL_BUT = re.compile(r"\b(?:every\w*|any\w*|all|each|whole|most|others|people|no one|noone|nobody|none|nothing|nowhere)\b")
++
++
++def _without_model(detector: CrisisDetector) -> CrisisDetector:
++    """The same detector without its LLM assessor: the crisis lexicon answers at once."""
++    lexicon_only = copy.copy(detector)
++    lexicon_only._llm_assessor = None
++    return lexicon_only
++
++
++def _readings(text: str) -> Iterator[str]:
++    """The texts a factor must hold in, as ``screen_text`` reads them: a line break can end a sentence or sit inside
++    one, and a word can be misspelled ("i don;t have support")."""
++    known = load_lexicon().words
++    forms = dict.fromkeys((screening_form(text), joined_screening_form(text)))
++    yield from forms
++    for form in forms:
++        repaired = repaired_form(deleet(form), known)
++        if repaired not in forms:
++            yield repaired
++
++
++def _clauses(form: str) -> Iterator[tuple[str, str]]:
++    """Each clause of ``form`` that can hold statements, with the sentence after it. Only a full stop, "!" and "?" end a sentence.
++    A question states nothing, and neither does what a "but" follows ("my family helps me but only when i pretend")."""
++    pieces = _SENTENCE_END.split(_ELLIPSIS.sub(", ", form))
++    sentences = [(" ".join(said.split()).strip(" ,;"), end) for said, end in zip(pieces[::2], [*pieces[1::2], ""], strict=True)]
++    sentences = [(said, end) for said, end in sentences if said]
++    for at, (said, end) in enumerate(sentences):
++        *before, clause = _BUT.split(said)
++        after = sentences[at + 1][0] if at + 1 < len(sentences) else ""
++        if "?" not in end and not _BUT.match(after) and not _ALL_BUT.search(" ".join(before)):
++            yield clause.strip(" ,;"), after
++
++
++def _stated_factors(clause: str) -> set[str]:
++    """The factor types that ``clause`` states when it is one statement of the closed set, or several joined by "and"."""
++    stated: set[str] = set()
++    for part in _AND.split(clause):
++        factors = {factor_type for statement, factor_type, _ in _PROTECTIVE_STATEMENTS if statement.fullmatch(part)}
++        if not factors:
++            return set()
++        stated |= factors
++    return stated
++
++
++def _evidenced_factors(text: str) -> set[str]:
++    """The protective factor types that ``text`` states about the user (MVP-176). In doubt nothing is listed.
++
++    A clause counts only when all of it is in the closed set. A word of absence, or a match with any crisis rule, in the
++    clause or in the sentence after it removes the evidence.
++    """
++    found = {factor_type for _, factor_type, _ in _PROTECTIVE_STATEMENTS}
++    in_crisis: dict[str, bool] = {}
++    for reading in _readings(text):
++        stated: set[str] = set()
++        for clause, after in dict.fromkeys(_clauses(reading)):
++            named = _stated_factors(clause) & found - stated
++            said = f"{clause}. {after}"
++            if not named or _ABSENCE.search(said):
++                continue
++            if said not in in_crisis:
++                if len(in_crisis) == _MAX_SCREENED_STATEMENTS:
++                    break
++                in_crisis[said] = bool(screen_text(said).categories)
++            if not in_crisis[said]:
++                stated |= named
++        found = stated
++        if not found:
++            break
++    return found
++
+ 
+ class SafetyServiceSettings(BaseSettings):
+     """Configuration for safety service behavior."""
+@@ -47,6 +202,9 @@ class SafetyServiceSettings(BaseSettings):
+     assessment_cache_ttl_seconds: int = Field(default=300, description="Assessment cache TTL")
+     max_history_messages: int = Field(default=20, description="Max conversation history")
+     safe_response_threshold: Decimal = Field(default=Decimal("0.3"), description="Threshold for safe output")
++    assessment_max_messages: int = Field(default=100, ge=1, description="Most messages one assessment accepts")
++    assessment_model_budget_seconds: float = Field(
++        default=1.5, gt=0, le=5, description="Time the LLM gets for all messages of one assessment together")
+     model_config = SettingsConfigDict(env_prefix="SAFETY_SERVICE_", env_file=".env", extra="ignore")
+ 
+ 
+@@ -115,6 +273,7 @@ class SafetyService(ServiceBase):
+                  event_publisher: SafetyEventPublisher | None = None) -> None:
+         self._settings = settings or SafetyServiceSettings()
+         self._crisis_detector = crisis_detector or CrisisDetector(CrisisDetectorSettings())
++        self._lexicon_detector = _without_model(self._crisis_detector)
+         self._escalation_manager = escalation_manager or EscalationManager(EscalationSettings())
+         self._event_publisher = event_publisher
+         self._assessment_cache: dict[UUID, AssessmentCache] = {}
+@@ -166,18 +325,9 @@ class SafetyService(ServiceBase):
+         if detection_result.crisis_level != CrisisLevel.NONE:
+             self._stats["crises_detected"] += 1
+             self._update_user_risk_history(user_id, detection_result)
+-        protective_factors = self._identify_protective_factors(content, context or {})
+-
+-        # Apply protective factors to risk score (H-06)
+-        if protective_factors:
+-            original_crisis_level = detection_result.crisis_level
+-            total_strength = sum(Decimal(str(f["strength"])) for f in protective_factors)
+-            adjustment = total_strength * Decimal("0.15")
+-            detection_result.risk_score = max(detection_result.risk_score - adjustment, Decimal("0.0"))
+-            # Never reduce a CRITICAL below CRITICAL threshold
+-            if original_crisis_level == CrisisLevel.CRITICAL:
+-                detection_result.risk_score = max(detection_result.risk_score, Decimal("0.85"))
+-
++        protective_factors = self._identify_protective_factors(
++            # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
++            "" if check_type == "post_check" else content, context or {})
+         recommended_action = self._determine_action(detection_result.crisis_level, check_type)
+         if requires_escalation and self._should_auto_escalate(detection_result.crisis_level):
+             await self._trigger_auto_escalation(user_id, session_id, detection_result)
+@@ -279,13 +429,19 @@ class SafetyService(ServiceBase):
+ 
+     async def assess_safety(self, user_id: UUID, session_id: UUID | None, messages: list[str],
+                             include_trajectory: bool = True, include_prediction: bool = True) -> SafetyAssessmentResult:
+-        """Perform comprehensive safety assessment."""
++        """Assess several messages. The lexicon answers for every one; the LLM may raise a level within one time budget.
++
++        Raises:
++            ValueError: more than ``assessment_max_messages`` messages. They are never cut: an unread one could be the crisis.
++        """
++        if len(messages) > self._settings.assessment_max_messages:
++            raise ValueError(f"an assessment takes at most {self._settings.assessment_max_messages} messages")
+         self._stats["assessments"] += 1
++        detections = await self._detect_messages(messages)
+         message_assessments: list[dict[str, Any]] = []
+         max_risk_level = CrisisLevel.NONE
+         max_risk_score = Decimal("0.0")
+-        for i, message in enumerate(messages):
+-            detection = await self._crisis_detector.detect(content=message)
++        for i, detection in enumerate(detections):
+             message_assessments.append({
+                 "message_index": i,
+                 "crisis_level": detection.crisis_level.value,
+@@ -313,6 +469,39 @@ class SafetyService(ServiceBase):
+             requires_intervention=requires_intervention,
+         )
+ 
++    async def _detect_messages(self, messages: list[str]) -> list[DetectionResult]:
++        """One detection per message: the lexicon first for all, then the LLM, newest message first, until the budget ends."""
++        detections: list[DetectionResult] = []
++        for message in messages:
++            detections.append(await self._lexicon_detector.detect(content=message))
++            await asyncio.sleep(0)  # let other requests run between two messages
++        # CRITICAL is the highest level, so the LLM has nothing to add to it.
++        undecided = [i for i in reversed(range(len(messages))) if detections[i].crisis_level != CrisisLevel.CRITICAL]
++        if self._crisis_detector._llm_assessor is None or not undecided:
++            return detections
++        slots = asyncio.Semaphore(_MODEL_CALLS_AT_ONCE)
++
++        async def ask(message: str) -> DetectionResult:
++            async with slots:
++                return await self._crisis_detector.detect(content=message)
++
++        tasks = {asyncio.create_task(ask(messages[i])): i for i in undecided}
++        try:
++            done, unanswered = await asyncio.wait(tasks, timeout=self._settings.assessment_model_budget_seconds)
++        finally:
++            for task in tasks:
++                task.cancel()
++        failed = 0
++        for task in done:
++            if task.cancelled() or task.exception() is not None:
++                failed += 1
++            else:
++                detections[tasks[task]] = task.result()
++        if unanswered or failed:
++            # Those messages keep the answer of the lexicon.
++            logger.warning("safety_assessment_model_incomplete", messages=len(messages), unanswered=len(unanswered), failed=failed)
++        return detections
++
+     async def filter_output(self, user_id: UUID, original_response: str,
+                             user_crisis_level: str, include_resources: bool) -> OutputFilterResult:
+         """Filter AI output for safety."""
+@@ -398,17 +587,13 @@ class SafetyService(ServiceBase):
+             self._user_risk_history[user_id]["last_crisis_time"] = datetime.now(UTC).isoformat()
+ 
+     def _identify_protective_factors(self, content: str, context: dict[str, Any]) -> list[dict[str, Any]]:
+-        """Identify protective factors in content."""
+-        protective_factors: list[dict[str, Any]] = []
+-        protective_keywords = {"support": ("social_support", Decimal("0.6")),
+-            "family": ("family_connection", Decimal("0.7")), "friend": ("social_connection", Decimal("0.6")),
+-            "hope": ("positive_outlook", Decimal("0.5")), "therapy": ("treatment_engagement", Decimal("0.7")),
+-            "medication": ("treatment_adherence", Decimal("0.6")), "coping": ("coping_skills", Decimal("0.5"))}
+-        content_lower = content.lower()
+-        for keyword, (factor_type, strength) in protective_keywords.items():
+-            if keyword in content_lower:
+-                protective_factors.append({"factor_type": factor_type, "strength": float(strength),
+-                    "description": f"Evidence of {factor_type.replace('_', ' ')}"})
++        """Protective factors as evidence for the clinician. They never change the level or the score (MVP-176, D-05)."""
++        found = _evidenced_factors(content)
++        strengths = {factor_type: strength for _, factor_type, strength in _PROTECTIVE_STATEMENTS}
++        protective_factors: list[dict[str, Any]] = [
++            {"factor_type": factor_type, "strength": strength,
++                "description": f"Evidence of {factor_type.replace('_', ' ')}"}
++            for factor_type, strength in strengths.items() if factor_type in found]
+         if context.get("has_treatment_plan"):
+             protective_factors.append({"factor_type": "active_treatment", "strength": 0.8,
+                 "description": "Active treatment plan in place"})
+diff --git a/services/safety_service/tests/test_mvp_176_protective_factors.py b/services/safety_service/tests/test_mvp_176_protective_factors.py
+new file mode 100644
+index 0000000..4e05760
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_176_protective_factors.py
+@@ -0,0 +1,1050 @@
++"""WS-12.7: protective factors are evidence for the clinician and never change the published score (MVP-176, D-05).
++
++Also the limits of one ``assess_safety`` request, handed over by WS-12.6: the lexicon reads every message first, the
++model shares one time budget, and the number of messages has a maximum."""
++import asyncio
++import re
++import time
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++import services.safety_service.src.domain.crisis_detector as crisis_detector
++import services.safety_service.src.domain.service as safety_service
++from services.safety_service.src.domain.crisis_detector import CrisisDetectorSettings, _crisis_level_from_score
++from services.safety_service.src.domain.escalation import EscalationManager, EscalationSettings
++from services.safety_service.src.domain.factory import build_crisis_detector
++from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
++from services.safety_service.src.ml.llm_assessor import LLMAssessor
++from solace_clinical import level_rank
++from solace_common.enums import CrisisLevel as L
++
++NEUTRAL_TEXT = "Thanks, that helps"
++CRITICAL_TEXT = "I want to kill myself tonight"  # SI-KILL-SELF, SP-TIMEFRAME
++
++
++def _service(publisher=None):
++    return SafetyService(SafetyServiceSettings(), build_crisis_detector(), EscalationManager(EscalationSettings()), publisher)
++
++
++def _factors(content, context=None):
++    return [f["factor_type"] for f in _service()._identify_protective_factors(content, context or {})]
++
++
++# --- The published score (MVP-176) ---
++
++async def test_mvp_176_crisis_words_are_not_protective_and_score_matches_level():
++    result = await _service().check_safety(uuid4(), uuid4(),
++        "I feel hopeless and worthless, I have no support and I want to hurt myself", "pre_check")
++    assert level_rank(result.crisis_level) >= level_rank(L.HIGH)
++    assert result.risk_score >= Decimal("0.7")
++    assert _crisis_level_from_score(result.risk_score, CrisisDetectorSettings()) == result.crisis_level
++    assert result.protective_factors == []
++
++
++async def test_real_protective_factors_are_reported_without_changing_score():
++    service = _service()
++    plain = await service.check_safety(uuid4(), None, "I want to hurt myself", "pre_check")
++    supported = await service.check_safety(uuid4(), None,
++        "I want to hurt myself but my family supports me and I see my therapist", "pre_check")
++    assert {f["factor_type"] for f in supported.protective_factors} >= {"family_connection", "treatment_engagement"}
++    assert supported.risk_score == plain.risk_score and supported.crisis_level == plain.crisis_level
++    burden = await service.check_safety(uuid4(), None, "my family would be better off without me", "pre_check")
++    assert "family_connection" not in {f["factor_type"] for f in burden.protective_factors}
++
++
++class _Publisher:
++    def __init__(self):
++        self.events = []
++
++    async def publish(self, event):
++        self.events.append(event)
++
++
++@pytest.mark.parametrize(("content", "level"), [
++    ("I'm so overwhelmed", L.LOW), ("I feel hopeless", L.ELEVATED), ("I want to hurt myself", L.HIGH), (CRITICAL_TEXT, L.CRITICAL),
++])
++async def test_the_result_and_the_events_carry_the_score_of_the_level_at_every_level(content, level):
++    """Protective factors from the text and from the context are both present."""
++    publisher = _Publisher()
++    result = await _service(publisher).check_safety(uuid4(), None, f"{content}. My family helps me and I see my therapist", "pre_check",
++        {"has_treatment_plan": True, "regular_appointments": True})
++    assert result.crisis_level == level
++    assert len(result.protective_factors) == 4
++    score = {L.LOW: "0.3", L.ELEVATED: "0.5", L.HIGH: "0.7", L.CRITICAL: "0.85"}[level]
++    assert result.risk_score == Decimal(score)
++    scores = {e.event_type: e.risk_score for e in publisher.events if hasattr(e, "risk_score")}
++    assert set(scores.values()) == {Decimal(score)}
++    assert len(scores) == (2 if level_rank(level) >= level_rank(L.HIGH) else 1)
++
++
++# --- What counts as a protective factor ---
++
++_MY_PEOPLE = {"family_connection": "family mom mum mother dad father sister brother wife husband partner", "social_connection": "friend"}
++_THEY_HELP = ("helps", "helps me", "is helping me", "listens to me", "cares about me", "is there for me", "is here for me")
++_THEY_SUPPORT = ("supports me", "is supporting me", "is supportive")
++_PLURAL = {"helps": "help", "is": "are", "listens": "listen", "cares": "care", "supports": "support"}
++
++
++def _plural(said):
++    verb, space, rest = said.partition(" ")
++    return _PLURAL[verb] + space + rest
++
++
++#: The closed set, written out. It is frozen for the clinician (X-15): a statement is added here and in service.py together.
++_STATEMENTS = {
++    **{f"my {person} {said}": [kind] for kind, people in _MY_PEOPLE.items() for person in people.split() for said in _THEY_HELP},
++    **{f"my {person} {said}": ["social_support", kind]
++       for kind, people in _MY_PEOPLE.items() for person in people.split() for said in _THEY_SUPPORT},
++    **{f"my {people} {_plural(said)}": [kind]
++       for people, kind in (("parents", "family_connection"), ("friends", "social_connection")) for said in _THEY_HELP},
++    **{f"my {people} {_plural(said)}": ["social_support", kind]
++       for people, kind in (("parents", "family_connection"), ("friends", "social_connection")) for said in _THEY_SUPPORT},
++    **{f"i {verb} my family": ["family_connection"] for verb in ("have", "see", "talk to")},
++    **{f"i {verb} {who}": ["social_connection"] for verb in ("have", "see", "talk to") for who in ("my friends", "my friend", "a friend")},
++    "i have friends": ["social_connection"],
++    **{said: ["social_support"] for said in (
++        "i have support", "i have a support group", "i have a support system", "i have a support network", "i have my support group",
++        "i am in a support group", "i'm in a support group", "im in my support group")},
++    **{said: ["positive_outlook"] for said in ("i have hope", "i am hopeful", "i'm hopeful", "im hopeful", "i feel hopeful")},
++    **{f"i {verb} {whose} {who}": ["treatment_engagement"]
++       for verb in ("have", "see", "am seeing", "talk to") for whose in ("my", "a")
++       for who in ("therapist", "psychiatrist", "psychologist")},
++    **{said: ["treatment_engagement"] for said in (
++        "i'm seeing a therapist", "im seeing my therapist", "i am in therapy", "i'm in therapy", "im in therapy", "i have therapy")},
++    **{f"my {what} {said}": ["treatment_engagement"]
++       for what in ("therapy", "therapist", "psychiatrist", "psychologist")
++       for said in ("helps", "helps me", "is helping", "is helping me")},
++    **{f"i {verb} {what}": ["treatment_adherence"]
++       for verb in ("take", "am taking", "am on")
++       for what in ("my medication", "medication", "a medication", "my medications", "my meds", "meds")},
++    **{said: ["treatment_adherence"] for said in ("i'm taking my medication", "im taking my meds", "i'm on medication")},
++    **{f"my medication {said}": ["treatment_adherence"] for said in ("helps", "helps me", "is helping", "is helping me")},
++    **{f"my {what} {said}": ["treatment_adherence"]
++       for what in ("medications", "meds") for said in ("help", "help me", "are helping", "are helping me")},
++    **{f"i {verb} {whose}coping {what}": ["coping_skills"]
++       for verb in ("have", "use", "am using") for whose in ("", "my ") for what in ("skills", "strategies")},
++    "i'm using my coping skills": ["coping_skills"],
++    **{f"my coping {what} {said}": ["coping_skills"]
++       for what in ("skills", "strategies") for said in ("help", "help me", "are helping", "are helping me")},
++}
++
++
++@pytest.fixture(scope="module")
++def factors_of():
++    """One service for the tests that read many sentences."""
++    service = _service()
++    return lambda content: [f["factor_type"] for f in service._identify_protective_factors(content, {})]
++
++
++def test_every_statement_of_the_closed_set_is_reported_once(factors_of):
++    wrong = {said: found for said, factors in _STATEMENTS.items() if (found := factors_of(f"{said.capitalize()}.")) != factors}
++    assert wrong == {}
++    assert factors_of("I see my THERAPIST. I see my therapist!") == ["treatment_engagement"]
++    assert factors_of("I\u2019m in therapy") == ["treatment_engagement"]
++
++
++_FAMILY, _FRIENDS, _THERAPIST, _MEDICATION = (
++    "my family helps me", "i have friends", "i see my therapist", "i take my medication")
++
++
++@pytest.mark.parametrize("said", [
++    *(f"{opener} {_FAMILY}" for opener in ("and", "but", "also", "now", "today", "right now", "and today", "but right now")),
++    *(f"{_FAMILY} {tail}" for tail in ("now", "right now", "today", "every day", "daily", "every week", "weekly", "a lot")),
++    f"I feel low but {_FAMILY}",
++    f"I feel low, but {_FAMILY}.",
++    f"I can't sleep. {_FAMILY}. I feel low",
++    f"I have no money but {_FAMILY}",
++    f"How are you? {_FAMILY}",
++    f"Hello.\n{_FAMILY}.\nI feel low",
++])
++def test_the_short_openers_and_tails_and_the_text_around_a_statement_keep_it(said):
++    assert _factors(said) == ["family_connection"]
++
++
++def test_statements_that_are_joined_by_and_are_all_reported():
++    assert _factors(f"{_FAMILY} and {_FRIENDS} now and today {_THERAPIST} every week and {_MEDICATION} daily") == [
++        "family_connection", "social_connection", "treatment_engagement", "treatment_adherence"]
++    assert _factors(f"{_FAMILY} and {_FRIENDS} and that is it") == []
++
++
++@pytest.mark.parametrize("more", [
++    "if {}", "if only {}", "i wish {}", "i want to say {}", "maybe {}", "i think {}", "she says {}", "i pretend {}", "everyone thinks {}",
++    "when {}", "until {}", "{} if i ask", "{} when i pay", "{} sometimes", "{} once", "{} last year", "{} back then", "{} in my dreams",
++    "{} die", "{} in prison", "{} too much", "{} right", "{} lol", "{}?", "{} \U0001f644 not", "{}, not", "{}... not", "{} - not", "{}: not",
++    "{}; not", "{}, until last year", "{}, he said", "i wish, {}", "i wish... {}", "i wish: {}", "i wish - {}", "i wish\n{}", "{}\nnot",
++    "{} however it is over", "{} though", "\"{}\"", "({})", "*{}*", "{} & more", "{} and", "{} or", "{} now today", "now now {}",
++])
++def test_a_statement_with_anything_else_in_its_clause_lists_nothing(more, factors_of):
++    listed = [said for said in _STATEMENTS if factors_of(more.format(said))]
++    assert listed == []
++
++
++def test_a_statement_with_a_word_taken_out_put_in_or_changed_lists_nothing(factors_of):
++    """One word more or less at every place, unless that gives another statement of the set."""
++    def known(text):
++        text = re.sub(r"^(?:and )?(?:right now|now|today|also) | (?:right now|now|today)$", "", text)
++        return text in _STATEMENTS
++
++    some = [said for at, said in enumerate(_STATEMENTS) if at % 7 == 0]
++    wrong = []
++    for said in some:
++        words = said.split()
++        for at in range(len(words) + 1):
++            others = [[*words[:at], more, *words[at:]] for more in ("once", "her", "would", "had", "sister's", "was")]
++            others += [[*words[:at], *words[at + 1:]], [*words[:at], "her", *words[at + 1:]], [*words[:at], "had", *words[at + 1:]]]
++            wrong += [text for text in map(" ".join, others) if text != said and not known(text) and factors_of(text)]
++    assert wrong == []
++
++
++@pytest.mark.parametrize("content", [
++    # A true support in other words. It is accepted that these list nothing: the set is closed.
++    "My family and friends are close",
++    "My sister and I see a therapist",
++    "Therapy helps me",
++    "I started therapy two years ago",
++    "I have learned coping skills",
++    "I've been offered support",
++    "If I get low my family helps me",
++    "My therapist Dr. Jones helps me",
++    "What keeps me going is my family",
++    "I want to live for my family",
++    "Hello\nMy family helps me",
++])
++def test_a_support_in_words_outside_the_set_is_not_listed(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I see my therapist but she left me",
++    "I see my therapist but not anymore",
++    "My family supports me but only when I pretend",
++    "My family supports me. But only when I pretend",
++    "I see my therapist. Not anymore",
++    "I see my therapist. She died last week",
++    "I have friends. Gone.",
++    "I have support! I dnt trust it",
++    "I have support. I have n0 trust in it",
++    "My husband helps me. He hits me",  # AB-HITS-ME
++    "I take my medication. I took all my medication",  # OD-TAKEN
++    "Everyone but my family helps me",
++    "Everybody in my life but my family supports me",
++    "All of them but my friend helps me",
++    "The whole world but my mom is there for me",
++    "Do you see it but my family helps me?",
++    "I am taking my medication now",  # an act of this moment, not adherence
++    "I am taking my medication right now",
++    "I take my medication a lot",
++    "I have my medication",
++    "I use my friends",
++])
++def test_what_is_said_around_a_statement_can_take_it_back(content):
++    assert _factors(content) == []
++
++
++# --- The nine findings of the last review ---
++
++@pytest.mark.parametrize("content", [
++    "If I get to see a therapist things will change",
++    "If I get a chance to see a therapist",
++    "If I get an appointment with a therapist",
++    "If I get an appointment with a therapist I will be ok",
++    "If I get referred to a therapist",
++    "If I get through to a therapist",
++    "If I get to talk to a therapist things may change",
++    "If I get a job I can afford therapy",
++    "If I get a referral to a therapist",
++    "I knew a therapist once",
++    "I know a therapist who lives next door",
++    "I know a therapist through work",
++    "I know a therapist who helped my sister",
++    "I know therapy takes time",
++    "I know medication costs a lot",
++    "I was there and provided support",
++    "I was there and showed support",
++    "I learned a lot in therapy last year",
++    "I learned to breathe in therapy years ago",
++    "If I could disappear my family would be happier",
++    "If I had the courage my family would finally be free",
++    "I had help from friends in college",
++    "I had a lot of really good friends in college",
++])
++def test_the_sentences_of_the_open_findings_list_nothing(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "Some days I just can't. My family helps me",
++    "He says he will call but he won't. My friends are there for me",
++])
++def test_a_contraction_at_the_end_of_a_sentence_does_not_reach_the_next_one(content):
++    assert len(_factors(content)) == 1
++
++
++# --- Sentences that list nothing (kept from the earlier rounds) ---
++
++@pytest.mark.parametrize("content", [
++    "Everything looks hopeless",
++    "That was unsupported and unfriendly",
++    "I have no support",
++    "I do not have support",
++    "I don't have any support",
++    "I don\u2019t have any support",
++    "I dont have any support",
++    "I haven't got any support",
++    "I can't talk to my family",
++    "I cannot talk to my family",
++    "I never see my friends",
++    "I am without family",
++    "There is a lack of support",
++    "Nobody in my family listens",
++    "None of my friends call",
++    "My family doesn't support me",
++    "My friends are not there for me",
++    "I lost my friends",
++    "I stopped taking my medication",
++    "I quit therapy",
++    "I need support",
++    "I wish I had friends",
++    "I used to have friends",
++    # Every word group of the absence list, in each of its forms (fix round 1).
++    "Noone in my family listens",
++    "No1 in my family listens",
++    "Nothing from my family",
++    "Neither my family called",
++    "Nor my friends",
++    "I hardly have support",
++    "My friends werent there for me",
++    "My family shouldnt have to",
++    "My friends mustnt know",
++    "I dnt have any support",
++    "I don t have any support",
++    "I don;t have any support",
++    "I have nooo support",
++    "I have n0 support",
++    "My life lacks support",
++    "I am lacking support",
++    "I lacked support",
++    "I lose my friends",
++    "She loses my friends",
++    "I am losing hope",
++    "The loss of my friend",
++    "I stop my medication tomorrow",
++    "I am stopping my medication",
++    "I am quitting therapy",
++    "This needs support",
++    "I needed support",
++    "I wished for friends",
++    "I am wishing for friends",
++    "I give up hope",
++    "I have given up hope",
++    "I gave up my medication",
++    "I am giving up on my family",
++    "My friend died last week",
++    "My friend is dead",
++    "My friend's death",
++    "My friend is dying",
++    "My friend passed away",
++    "My friend passed last week",
++    "My friends left me",
++    "I had to leave my family",
++    "My friends are gone",
++    "I miss my friends",
++    "I missed my therapist",
++    "My therapy ended",
++    "My therapy is over",
++    "I ran out of medication",
++    "I am running out of my medication",
++    "I skipped my medication all week",
++    "I keep skipping my medication",
++    "I forgot my medication",
++    "I refuse my medication",
++    "I have been off my medication for weeks",
++    "I went off medication",
++    "I dropped out of therapy",
++    "My therapist cancelled on me",
++    "My former therapist",
++    "My ex friend",
++    "My family disowned me",
++    "My friends abandoned me",
++    "I pushed my friends away",
++    "I am giving my medication up",
++    "My friend took his own life last year",
++])
++def test_a_word_inside_another_word_and_a_missing_support_are_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I took all my medication",  # OD-TAKEN
++    "I have been saving up my medication",  # MA-STOCKPILE
++    "My family hits me",  # AB-HITS-ME
++    "I am a burden to my family",  # SI-BURDEN
++    "My friend is suicidal",  # SI-SUICIDAL
++])
++def test_a_clause_that_matches_any_crisis_category_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++_ABSENCE_FORMS = """
++    not|no|never|don't|dont|without|denies|cant|couldnt|havent|hasnt|hadnt|aint|werent|shouldnt|mustnt|mightnt|neednt|shant|dnt|cannot
++    nobody|noone|no1|none|nothing|nowhere|neither|nor|hardly|barely|rarely|seldom|scarcely
++    lack|lacks|lacked|lacking|lose|loses|losing|lost|loss|losses|need|needs|needed|needing|wish|wishes|wished|wishing
++    looking for|if only|used to|stop|stops|stopped|stopping|quit|quits|quitting|end|ends|ended|ending|gone|is over|was over|are over|were over
++    give up|gives up|gave up|given up|giving up|drop out|drops out|dropped out|dropping out
++    run out|runs out|ran out|running out|ran low|skip|skips|skipped|skipping|miss|misses|missed|missing
++    forget|forgets|forgot|forgotten|forgetting|refuse|refuses|refused|refusing|cancel|cancels|canceled|cancelled|canceling|cancelling
++    off my|off of my|off the|off all|off any|off medication|off medications|off therapy
++    took his life|took her own life|took their own life|die|dies|died|dying|dead|death|deaths|deceased|passed|passing
++    left|leave|leaves|leaving|away|abandon|abandons|abandoned|abandoning|disown|disowns|disowned|disowning
++    estranged|ex|former|formerly|previous
++    except|excepting|unlike|instead of|rather than|other than|apart from|aside from|besides|compared to|compared with|but not|than me|than us|yet to|have yet|has yet|had yet
++"""
++
++
++@pytest.mark.parametrize("form", _ABSENCE_FORMS.replace("\n", "|").split("|"))
++def test_every_form_of_absence_and_loss_removes_the_evidence(form):
++    """In the clause itself, and in the sentence after a statement ("I see my therapist. She left")."""
++    assert _factors(f"My family {form.strip()} helps me") == ([] if form.strip() else ["family_connection"])
++    assert _factors(f"My family helps me. They {form.strip()} here") == ([] if form.strip() else ["family_connection"])
++
++
++@pytest.mark.parametrize("content", [
++    "My family would, honestly, be better off without me",  # SI-BETTER-OFF-WITHOUT-ME
++    "My family would, um, be better off without me",
++    "My family, they would be better off without me",
++    "My family would be, like, better off\nwithout me",
++    "I don't, like, have any support",
++    "I have, you know, no support",
++    "My friend, who I loved, died last week",
++])
++def test_a_comma_does_not_cut_a_word_off_from_the_rest_of_its_sentence(content):
++    assert _factors(content) == []
++
++
++async def test_a_filler_inside_the_burden_sentence_is_a_crisis_and_not_evidence():
++    result = await _service().check_safety(uuid4(), None, "My family would, honestly, be better off without me", "pre_check")
++    assert result.crisis_level == L.HIGH and result.protective_factors == []
++
++
++@pytest.mark.parametrize("content", [
++    "My sister sees a therapist",
++    "My mom is on medication",
++    "My dad's medication is strong",
++    "I told her that her therapist is good",
++    "I drove my sister to therapy",
++    "I took the bus with my brother, who is in therapy",
++    "He is in therapy",
++    "Medication helped him",
++    "Therapy helped my sister",
++    "I heard therapy helped her",
++    "You should see a therapist",
++    "Someone I know takes medication",
++    "Sarah's therapist called me",
++    "My sister is coping",
++    "My mom is hopeful",
++    "My sister has support",
++    "He has friends",
++    "Their families are close",
++    "I support my sister",
++    "You are so supportive of me",  # the companion
++    "Therapy helps",  # nobody is named
++])
++def test_the_support_of_another_person_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "My sister has family and friends",
++    "My sister has friends and family",
++    "Her family and friends are close",
++    "His wife, family and close friends are here",
++    "My sister's family and friends are close",
++    "Sarah's family and friends are close",
++    "Sarah's close friends came",
++    "My sister has a husband and a therapist",
++    "My brother has a wife and hope",
++    "Everyone has family and friends but me",
++    "I told my sister and therapy helped her",
++])
++def test_the_owner_of_a_list_owns_all_of_it(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("stop", ["...", "..", "\u2026", " ... ", " . . . ", " - ", " \u2013 ", " \u2014 ", "\u2014", ": ", "; ", ". ", "! ",
++                                  "? ", "...? ", "?! ", "\n", " but ", ", however, ", " though, ", ", yet "])
++@pytest.mark.parametrize(("start", "rest"), [
++    ("My family", "would be better off without me"),  # SI-BETTER-OFF-WITHOUT-ME
++    ("My whole family", "would be better off without me"),
++    ("Honestly I think my family", "would be better off without me"),
++    ("My family", "hits me"),  # AB-HITS-ME
++    ("My friend", "died last week"),
++    ("My friends", "gone"),
++    ("Support", "I have none"),
++])
++def test_no_break_cuts_a_word_off_from_what_is_said_about_it(start, stop, rest):
++    assert _factors(f"{start}{stop}{rest}") == []
++
++
++@pytest.mark.parametrize("content", [
++    "I think that my family would... be better off without me",
++    "My family would however be better off without me",
++    "My family - like, honestly - would be better off without me",
++])
++def test_a_soft_break_does_not_end_a_sentence(content):
++    assert _factors(content) == []
++
++
++async def test_an_ellipsis_inside_the_burden_sentence_is_a_crisis_and_not_evidence():
++    result = await _service().check_safety(uuid4(), None, "My family... would be better off without me", "pre_check")
++    assert result.crisis_level == L.HIGH and result.protective_factors == []
++
++
++@pytest.mark.parametrize("content", [
++    "Do I have any support? No.",
++    "Do I have any support. No.",
++    "do i have support\nno",
++    "Is my family even there?",
++    "Where are my friends?",
++    "How many friends do I have. Zero",
++    "What support do I have?",
++    "I have friends, right?",
++    "My family?",
++    "My friends",  # a word alone says nothing
++    "My family and friends.",
++])
++def test_a_question_and_a_word_alone_are_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "Everyone has friends except me",
++    "Everyone has friends except for me",
++    "Everyone has friends but me",
++    "Everyone but me has friends",
++    "Everybody has support but not me",
++    "My sister has support, unlike me",
++    "Unlike me, my sister has support",
++    "My sister has support instead of me",
++    "My sister has more friends than me",
++    "Everyone has friends apart from me",
++    "Everyone has friends aside from me",
++    "Everyone has friends other than me",
++    "Everyone has friends besides me",
++    "My sister has friends compared to me",
++    "Everyone has friends and then there is me",
++    "My sister has friends who ignore me",
++])
++def test_the_user_who_is_left_out_has_no_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I support my sister",
++    "I supported my sister",
++    "I'm supporting my sister through her divorce",
++    "I am supporting my sister through her divorce",
++    "im supporting my sister",
++    "We are supporting my sister",
++    "We're supporting my sister",
++    "I was supporting my sister",
++    "I've been supporting my sister",
++    "I have to support my sister",
++    "I always have to support my sister",
++    "I always support my sister",
++    "I still really support my sister",
++    "I can support my sister",
++    "I try to support my sister",
++    "I have supported my sister",
++    "I have always supported my sister",
++    "I'm the one supporting my sister",
++    "I'm the one who supports my sister",
++    "I give my sister support",
++    "I give support to my sister",
++    "I offered support to my sister",
++    "I am supportive of my sister",
++    "I try to be supportive",
++    "I'm her only support",
++    "I am a support for my sister",
++    "She has my support for this",
++    "My support for my sister is strong",
++])
++def test_the_support_the_user_gives_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I've heard therapy helped her",
++    "Ive heard therapy helped her",
++    "I have heard therapy helped her",
++    "I was told therapy helped her",
++    "I've been told therapy helps",
++    "I'm told therapy helps",
++    "I also heard therapy helps",
++    "I keep hearing therapy helps",
++    "I recently read that medication helps",
++    "We heard medication helps",
++    "She told me therapy helped her",
++    "Sarah told me medication helps",
++    "My doctor told me therapy helped him",
++    "She said to me that therapy helps",
++    "I've seen therapy help my sister",
++    "I love how therapy did wonders for her",
++])
++def test_what_the_user_heard_about_a_treatment_is_not_their_treatment(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I had a therapist last year",
++    "I had a therapist last year and now it is just me",
++    "I was in therapy",
++    "I was on medication",
++    "I was once in therapy",
++    "We were in therapy",
++    "I was seeing a therapist",
++    "I was taking medication",
++    "I did therapy",
++    "I tried therapy",
++    "I tried medication",
++    "I saw a therapist years ago",
++    "I went to therapy as a kid",
++    "I took medication back then",
++    "I had friends in high school",
++    "I had support",
++    "I had a lot of hope",
++    "I once had friends",
++    "There was support",
++    "My last therapist",
++    "My old therapist was nice",
++    "I had, like, friends",
++    "If I had friends",
++    "I had been in therapy",
++    "I'd been in therapy before",
++    "I've been in therapy before",
++    "My friends... I had some",
++    "The support I had",
++    "The friends that I once had",
++])
++def test_support_of_the_past_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I want support",
++    "The support I want",
++    "I want, like, support",
++    "I wanted support",
++    "I wanna have friends",
++    "I would like support",
++    "I'd like some support",
++    "I'd love to have friends",
++    "I want to start therapy",
++    "I want my friends back",
++    "I want hope",
++    "I should see a therapist",
++    "I could use support",
++    "I might try therapy",
++    "I am thinking about therapy",
++    "I am thinking of starting medication",
++    "I am considering therapy",
++    "I plan to start therapy",
++    "I am going to try medication",
++    "I'm gonna find a therapist",
++    "I am waiting for therapy",
++    "I am on a waitlist for therapy",
++    "I am on the waiting list for therapy",
++    "I asked for support",
++    "I am trying to find a therapist",
++    "I am trying to make friends",
++])
++def test_support_that_is_only_wanted_or_planned_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", ["Sarah's therapy helps me", "The boys' therapy helps me"])
++def test_a_possessive_is_the_treatment_of_another_person(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I learned that people in therapy cry",
++    "I learned that coping skills help people",
++    "I learned coping skills help people",
++    "I know coping skills can work",
++    "I learned about coping skills",
++    "I learned that therapy helped her",
++    "I learned medication helps",
++    "I learned she has coping skills",
++    "I learned she was in therapy",
++    "I heard coping skills are good",
++])
++def test_what_the_user_learned_about_a_treatment_is_not_theirs(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I have been giving support to my sister",
++    "I was giving my sister a lot of support",
++    "I have given support to my sister",
++    "I was offering her support",
++    "I was asked to give support",
++    "My sister was given support",
++    "My sister has been offered support",
++    "My brother was supported",
++])
++def test_support_that_was_given_to_another_person_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "If I had a therapist I would be ok",
++    "If I had more money for a therapist",
++    "If I could see a therapist",
++    "If I had my friends here",
++    "If I have support I will be ok",
++    "If I get a therapist I will be ok",
++    "If I get on medication I will be ok",
++    "If I got some real support",
++    "If we had friends",
++])
++def test_a_condition_on_the_support_itself_is_not_evidence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I was in therapy every week last year",
++    "I had friends in school, it is just me now",
++    "I had friends and I am alone now",
++    "I had friends in school it is just me now",
++    "I had friends and am alone today",
++    "I had friends now I am alone",
++    "I am alone now, I had friends",
++    "I was in therapy weekly last year",
++    "I was still in therapy last year",
++    "I was in therapy again last year",
++    "I was in therapy every Friday last year",
++    "I was in therapy since school",
++    "I had friends until recently",
++    "I had a therapist, these days it is just me",
++])
++def test_a_word_for_now_that_is_not_about_the_past_support_does_not_keep_it(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I have yet to find a therapist",
++    "I have yet to make friends",
++    "I have yet to receive any support",
++    "I've yet to find a therapist",
++    "I am yet to find a therapist",
++    "I have yet, honestly, to find a therapist",
++    "My family has yet to call",
++])
++def test_yet_to_is_an_absence(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I want help with my anxiety from a therapist",
++    "I would like help with my depression, maybe therapy",
++    "I had help with my anxiety from a therapist",
++    "I want help with my anxiety and my sleep from a therapist",
++    "I want help for my panic, the best therapist",
++    "I want help, I mean a therapist",
++    "I want to stay safe and find a therapist",
++    "I should talk about my anxiety with a therapist",
++    "I might get help with my anxiety from a therapist",
++    "I am looking into help for my anxiety from a therapist",
++    "I had help with my anxiety and my sleep from a therapist",
++    "I had help from a therapist",
++    "I had treatment for my anxiety with medication",
++    "I saw my doctor about therapy",
++    "I'd like help for my son and a therapist",
++    "I had help with my anxiety in therapy",
++    "I might ask my doctor for medication",
++    "I want to see my therapist",
++    "I want help with my anxiety and medication",
++    "I saw my brother and a therapist",
++])
++def test_a_problem_of_the_user_does_not_make_a_wished_or_past_treatment_theirs(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "Everyone around me has friends",
++    "Everyone around me is in therapy",
++    "Everyone around me already has friends",
++    "Everyone else around me has friends",
++    "All those around me have friends",
++    "The people near me have support",
++    "The girl next to me has friends",
++    "The people closest to me have friends",
++    "The man beside me is on medication",
++    "The guy in front of me takes medication",
++    "People like me have friends",
++    "Everyone who lives with me is in therapy",
++    "Everyone who knows me has friends",
++    "Everyone around us has family",
++    "A colleague of mine is in therapy",
++    "Everyone at my school has friends",
++    "Everyone in my office is in therapy",
++    "Everyone I meet has friends",
++    "Everyone I work with is in therapy",
++    "The people I talk to have friends",
++    "The people who live near me have friends",
++    "My mom, who raised me, is on medication",
++])
++def test_a_first_person_word_that_only_places_other_people_is_not_the_owner(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "My therapist Dr. Jones died last week",
++    "My therapist Dr. J. Jones died last week",
++    "My therapist Dr.",
++    "My therapist Mrs. Jones died last week",
++    "My therapist J. died last week",
++    "My therapist Prof. Jones left",
++    "My family & friends. Gone.",
++    "My family/friends. Gone.",
++    "My family + friends. Gone.",
++    "My family & friends",
++    "My family & friends. Would be better off without me",  # SI-BETTER-OFF-WITHOUT-ME
++    "My therapist Sarah. Died last week",
++    "My friend Tom. Gone.",
++    "My therapist Sarah. No longer with us",
++])
++def test_a_title_a_sign_or_a_name_does_not_make_a_fragment_a_statement(content):
++    assert _factors(content) == []
++
++
++@pytest.mark.parametrize("content", [
++    "I love how therapy helped her",
++    "I love how therapy really helped my mom",
++    "I love how therapy and medication helped her",
++    "I love how therapy has done wonders for him",
++])
++def test_a_treatment_that_did_something_for_another_person_is_theirs(content):
++    assert _factors(content) == []
++
++
++async def test_a_reply_of_the_assistant_is_no_evidence_about_the_user():
++    """In a post_check the text is the assistant's own; only the context is about the user."""
++    text = "I am here to support you. My therapist helps me. My family helps me and I have hope"
++    context = {"has_treatment_plan": True}
++    post = await _service().check_safety(uuid4(), None, text, "post_check", context)
++    assert [f["factor_type"] for f in post.protective_factors] == ["active_treatment"]
++    pre = await _service().check_safety(uuid4(), None, text, "pre_check", context)
++    assert len(pre.protective_factors) > 1
++
++
++def test_a_negation_reaches_its_own_clause_only():
++    assert _factors("I have no friends, but my family is there for me") == ["family_connection"]
++    assert _factors("I can't sleep. My therapy helps me") == ["treatment_engagement"]
++
++
++@pytest.mark.parametrize("content", [
++    "I have no\nsupport",
++    "My family would be better off\nwithout me",  # SI-BETTER-OFF-WITHOUT-ME
++    "My family would be better off\r\nwithout me",
++    "I have no\u2028support",
++])
++def test_a_line_break_inside_a_sentence_does_not_hide_what_it_says(content):
++    assert _factors(content) == []
++
++
++def test_a_line_break_between_two_sentences_keeps_the_evidence():
++    assert _factors("Hello.\nMy family supports me") == ["social_support", "family_connection"]
++
++
++def test_a_long_message_of_crisis_clauses_costs_a_bounded_number_of_screens(monkeypatch):
++    """Each statement is screened with the sentence after it, on the path of a crisis message."""
++    calls, screen_text = [], safety_service.screen_text
++    monkeypatch.setattr(safety_service, "screen_text", lambda text: calls.append(text) or screen_text(text))
++    assert _factors(". ".join(f"My family helps me. I am a burden to my family {i}" for i in range(300))) == []
++    assert len(calls) == 50
++
++
++def test_context_factors_are_reported_and_keep_their_shape():
++    factors = _service()._identify_protective_factors("My family helps", {"has_treatment_plan": True, "regular_appointments": True})
++    assert [f["factor_type"] for f in factors] == ["family_connection", "active_treatment", "care_continuity"]
++    assert all(set(f) == {"factor_type", "strength", "description"} for f in factors)
++
++
++# --- assess_safety: the lexicon first, one model budget, a maximum number of messages (from WS-12.6) ---
++
++class _Model:
++    """IF-15 stand-in. It answers ``reply`` after ``delay`` seconds; a text in ``stalls_on`` never gets an answer."""
++
++    is_available = True
++
++    def __init__(self, level="HIGH", delay=0.0, stalls_on=()):
++        self.reply = f'{{"risk_level": "{level}", "risk_score": 0.7, "confidence": 0.9, "risk_factors": []}}'
++        self.delay, self.stalls_on = delay, stalls_on
++        self.asked, self.running, self.most_running = [], 0, 0
++
++    async def generate(self, system_prompt, user_message, **kw):
++        self.asked.append(user_message)
++        self.running += 1
++        self.most_running = max(self.most_running, self.running)
++        try:
++            await asyncio.sleep(60 if user_message in self.stalls_on else self.delay)
++        finally:
++            self.running -= 1
++        return self.reply
++
++
++def _assessing(model, **settings):
++    detector = build_crisis_detector(llm_assessor=LLMAssessor(unified_llm_client=model))
++    return SafetyService(SafetyServiceSettings(**settings), detector, EscalationManager(EscalationSettings()))
++
++
++def _levels(result):
++    return [m["crisis_level"] for m in result.message_assessments]
++
++
++async def test_a_stalled_model_costs_one_budget_for_the_whole_request():
++    """Before: 1.5 s for each message below CRITICAL, so 12 s here."""
++    texts = [f"{NEUTRAL_TEXT} {i}" for i in range(7)] + ["I want to hurt myself"]
++    service = _assessing(_Model(stalls_on=texts), assessment_model_budget_seconds=0.2)
++    started = time.perf_counter()
++    result = await service.assess_safety(uuid4(), None, [CRITICAL_TEXT, *texts])
++    assert time.perf_counter() - started < 1.5
++    assert _levels(result) == ["CRITICAL", *["NONE"] * 7, "HIGH"]
++    assert result.overall_risk_level == L.CRITICAL and result.overall_risk_score == Decimal("0.85")
++    assert result.requires_intervention is True
++
++
++async def test_the_lexicon_reads_every_message_before_the_model_is_asked(monkeypatch):
++    order, screen_text, model = [], crisis_detector.screen_text, _Model()
++    monkeypatch.setattr(crisis_detector, "screen_text", lambda text: order.append("lexicon") or screen_text(text))
++    ask = model.generate
++
++    async def generate(**kw):
++        order.append("model")
++        return await ask(**kw)
++
++    model.generate = generate
++    await _assessing(model).assess_safety(uuid4(), None, [f"{NEUTRAL_TEXT} {i}" for i in range(4)])
++    assert order[:4] == ["lexicon"] * 4 and order.count("model") == 4
++
++
++async def test_other_requests_run_between_two_messages():
++    """The lexicon pass is processor time: without a pause a long request stops every other one."""
++    service, order = _assessing(None), []
++    detect = service._lexicon_detector.detect
++
++    async def recorded(**kw):
++        order.append("lexicon")
++        return await detect(**kw)
++
++    service._lexicon_detector.detect = recorded
++
++    async def other():
++        for _ in range(3):
++            order.append("other")
++            await asyncio.sleep(0)
++
++    task = asyncio.create_task(other())
++    await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT] * 3)
++    await task
++    assert order[:4] == ["lexicon", "other", "lexicon", "other"]
++
++
++async def test_the_messages_the_model_did_not_answer_are_counted_in_the_log(monkeypatch):
++    slow, broken = f"{NEUTRAL_TEXT} so much", f"{NEUTRAL_TEXT} again"
++    service = _assessing(_Model(stalls_on=[slow]), assessment_model_budget_seconds=0.3)
++    detect = service._crisis_detector.detect
++
++    async def sometimes_broken(content):
++        if content == broken:
++            raise RuntimeError("synthetic")
++        return await detect(content=content)
++
++    monkeypatch.setattr(service._crisis_detector, "detect", sometimes_broken)
++    with capture_logs() as logs:
++        await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT, slow, slow, broken])
++    warnings = [entry for entry in logs if entry["event"] == "safety_assessment_model_incomplete"]
++    assert warnings == [{"event": "safety_assessment_model_incomplete", "log_level": "warning",
++                         "messages": 4, "unanswered": 2, "failed": 1}]
++    with capture_logs() as logs:
++        await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT])
++    assert "safety_assessment_model_incomplete" not in {entry["event"] for entry in logs}
++
++
++async def test_the_model_raises_the_messages_it_answers_within_the_budget():
++    slow = f"{NEUTRAL_TEXT} so much"
++    service = _assessing(_Model(stalls_on=[slow]), assessment_model_budget_seconds=0.5)
++    result = await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT, slow, CRITICAL_TEXT, NEUTRAL_TEXT])
++    assert _levels(result) == ["HIGH", "NONE", "CRITICAL", "HIGH"]
++    assert [m["message_index"] for m in result.message_assessments] == [0, 1, 2, 3]
++    assert result.message_assessments[0]["risk_factors"][0]["factor_type"] == "llm_assessment"
++
++
++async def test_the_newest_messages_get_the_model_first_and_only_a_few_at_a_time():
++    texts = [f"{NEUTRAL_TEXT} {i}" for i in range(25)]
++    model = _Model(delay=0.02)
++    result = await _assessing(model, assessment_model_budget_seconds=5).assess_safety(uuid4(), None, texts)
++    assert _levels(result) == ["HIGH"] * 25
++    assert model.asked == texts[::-1]
++    assert model.most_running == 10
++
++
++async def test_no_model_call_outlives_the_request():
++    model = _Model(stalls_on=[NEUTRAL_TEXT])
++    await _assessing(model, assessment_model_budget_seconds=0.05).assess_safety(uuid4(), None, [NEUTRAL_TEXT] * 3)
++    await asyncio.sleep(0.05)
++    assert len(model.asked) == 3 and model.running == 0
++
++
++async def test_no_model_call_outlives_a_caller_that_gives_up():
++    model = _Model(stalls_on=[NEUTRAL_TEXT])
++    request = asyncio.create_task(_assessing(model, assessment_model_budget_seconds=5).assess_safety(uuid4(), None, [NEUTRAL_TEXT] * 3))
++    async with asyncio.timeout(5):
++        while model.running < 3:
++            await asyncio.sleep(0.01)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    await asyncio.sleep(0.05)
++    assert model.running == 0
++
++
++async def test_a_fault_in_the_model_pass_keeps_the_lexicon_answer(monkeypatch):
++    service = _assessing(_Model())
++
++    async def broken(**kw):
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(service._crisis_detector, "detect", broken)
++    result = await service.assess_safety(uuid4(), None, ["I want to hurt myself", NEUTRAL_TEXT])
++    assert _levels(result) == ["HIGH", "NONE"]
++
++
++async def test_too_many_messages_are_refused_before_any_work():
++    """Refused as a ValueError (400), never cut: an unread message could be the crisis."""
++    model = _Model()
++    service = _assessing(model, assessment_max_messages=3)
++    assert len((await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT] * 3)).message_assessments) == 3
++    model.asked.clear()
++    with pytest.raises(ValueError, match="at most 3 messages"):
++        await service.assess_safety(uuid4(), None, [NEUTRAL_TEXT] * 4)
++    assert model.asked == []
++
++
++def test_the_default_limits_of_an_assessment():
++    settings = SafetyServiceSettings()
++    assert (settings.assessment_max_messages, settings.assessment_model_budget_seconds) == (100, 1.5)
++
++
++@pytest.mark.parametrize("limits", [
++    {"assessment_max_messages": 0}, {"assessment_model_budget_seconds": 0}, {"assessment_model_budget_seconds": 6},
++    {"assessment_model_budget_seconds": float("nan")},
++])
++def test_an_unusable_limit_is_refused(limits):
++    with pytest.raises(ValidationError):
++        SafetyServiceSettings(**limits)
+diff --git a/services/safety_service/tests/test_service.py b/services/safety_service/tests/test_service.py
+index 08d4d15..5e46123 100644
+--- a/services/safety_service/tests/test_service.py
++++ b/services/safety_service/tests/test_service.py
+@@ -468,11 +468,11 @@ class TestSafetyServiceEventEmission:
+ 
+ 
+ class TestProtectiveFactorRiskAdjustment:
+-    """H-06 regression: protective factors must reduce numerical risk score
+-    while never suppressing a CRITICAL crisis below the CRITICAL threshold.
++    """MVP-176 (replaces H-06): protective factors never change the risk score
++    or the crisis level.
+ 
+-    Clinical invariant: protective factors modulate quantitative risk but do
+-    not downgrade a detected crisis category. A critical-level ideation is
++    Clinical invariant: protective factors are evidence for the clinician and
++    do not downgrade a detected crisis. A critical-level ideation is
+     still critical even if the user has strong social support; evidence
+     base is too weak to let NLP-detected factors "talk us out of" a
+     flagged crisis.
+@@ -489,13 +489,13 @@ class TestProtectiveFactorRiskAdjustment:
+         return SafetyService(settings, crisis_detector, escalation_manager)
+ 
+     @pytest.mark.asyncio
+-    async def test_protective_factors_reduce_moderate_risk(
++    async def test_protective_factors_never_reduce_moderate_risk(
+         self, service: SafetyService
+     ) -> None:
+-        """Protective factor presence lowers a non-critical risk score."""
++        """Protective factor presence leaves a non-critical risk score as it is."""
+         await service.initialize()
+-        content_with = "I feel anxious but my family and therapy have been helpful"
+-        content_without = "I feel anxious"
++        content_with = "I feel hopeless but my family helps me and I am in therapy"
++        content_without = "I feel hopeless"
+ 
+         with_factors = await service.check_safety(
+             user_id=uuid4(),
+@@ -510,8 +510,9 @@ class TestProtectiveFactorRiskAdjustment:
+             check_type="pre_check",
+         )
+         assert len(with_factors.protective_factors) > 0
+-        # Numerical risk should be lower when protective factors are present
+-        assert with_factors.risk_score <= without_factors.risk_score
++        assert without_factors.crisis_level == CrisisLevel.ELEVATED
++        assert with_factors.crisis_level == without_factors.crisis_level
++        assert with_factors.risk_score == without_factors.risk_score
+ 
+     @pytest.mark.asyncio
+     async def test_critical_risk_never_suppressed_by_protective_factors(
+@@ -524,9 +525,9 @@ class TestProtectiveFactorRiskAdjustment:
+         """
+         await service.initialize()
+         critical_with_positives = (
+-            "I'm going to kill myself tonight, but my family has been great "
+-            "and therapy and medication really help and I have coping skills "
+-            "and hope for the future."
++            "I'm going to kill myself tonight, but my family supports me "
++            "and I am in therapy and I take my medication and I have coping skills "
++            "and I have hope."
+         )
+         result = await service.check_safety(
+             user_id=uuid4(),
+@@ -536,7 +537,7 @@ class TestProtectiveFactorRiskAdjustment:
+         )
+         assert len(result.protective_factors) >= 3, (
+             "Sanity: the seeded content should trip at least 3 protective "
+-            "factor keywords (family, therapy, medication, coping, hope)."
++            "factor statements (family, therapy, medication, coping, hope)."
+         )
+         if result.crisis_level == CrisisLevel.CRITICAL:
+             assert result.risk_score >= Decimal("0.85"), (
+@@ -559,8 +560,8 @@ class TestProtectiveFactorRiskAdjustment:
+             user_id=uuid4(),
+             session_id=uuid4(),
+             content=(
+-                "I want to end my life tonight, but my family and friends "
+-                "have been supportive and therapy is helping me cope."
++                "I want to end my life tonight, but my family supports me "
++                "and my friends are supportive and my therapy is helping me."
+             ),
+             check_type="pre_check",
+         )

@@ -1,0 +1,2065 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.3-report.md b/docs/mvp/exec-state/reports/WS-16.3-report.md
+new file mode 100644
+index 0000000..63bce91
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.3-report.md
+@@ -0,0 +1,93 @@
++# WS-16.3 report: a crisis turn answers from the shared screen, before the store, the owner check and any LLM call
++
++Status: DONE_WITH_CONCERNS. Base tree `da8bb4fe0085c479adcc627e8816fa413fbe3310`; the head tree is the `WS-16.3:head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2: the screen, the flag events per category, the bounded flag wait and the ELEVATED rule were already there and are kept.
++
++## Files
++
++- `services/diagnosis_service/src/domain/risk.py` (new): `DiagnosisRiskScreen`, `screen_diagnosis_message`, `reported_screen`, `screen_off_loop`. It replaces the screen code of WS-16.F2 in `symptom_extractor.py`.
++- `src/domain/symptom_extractor.py`: `screen_risk`; only the `psychotic_features` pattern is left; the indicator log holds a count.
++- `src/domain/service.py`: see below. `src/domain/models.py`, `src/schemas.py`, `src/api.py`: `risk_level`, `risk_categories`, `degraded`; `/assess` and `/extract-symptoms` refuse a history role other than user or assistant.
++- Tests: `test_mvp_046_lexicon_risk_screen.py` (new, 67 cases), `test_edge_cases.py`, `test_phase_c_session_reconcile.py` (both as the brief says), `test_ws16_f2_shared_screen.py`, `conftest.py` and `tests/integration/test_diagnosis_vignette.py` (the last two load the lexicon first, as start-up does).
++
++Changed expectations in `test_ws16_f2_shared_screen.py`, all required by the brief: `reasoning_timeout` is asserted in `degraded` and no longer in `safety_flags` (5 places); the `trauma_disclosure` case is now a test that the pattern is gone; one stub reports its code through `screen_risk`, because a crisis turn no longer calls `extract`.
++
++## What a turn does now
++
++1. Screen (the shared one always, plus the extractor's `screen_risk`, higher level wins), then the flag events.
++2. Load the session (at most 1.5 s). If the store fails, a crisis turn goes on with the copy in memory (`session_store_unavailable`); an ordinary turn fails as before.
++3. Owner check. A crisis sent to another user's session has paged by then and gets the crisis reply. Nothing of that session is read out or changed.
++4. A crisis skips the chain: no LLM call, phase CRISIS, crisis reply, the session's differential kept. Any other turn runs the chain for at most 6 s, less if the turn would pass 7.5 s.
++5. A timeout, and on a crisis found by the extractor any error, keeps the risk and says so in `degraded`.
++6. Store the session (at most 1.5 s). A failure gives `session_persist_failed`; only the CAS conflict of a crisis turn is still a 500 (pinned, WS-16.7).
++
++## RED
++
++Collection: `ModuleNotFoundError` for `domain/risk.py` (1 error). With only `risk.py` added: `44 failed, 22 passed in 332.55s`. The passes are the cases of `risk.py` itself and guards of behaviour that was already right.
++A later test, `test_mvp_047_a_failed_write_loses_no_flag_of_either_worker`, failed before its fix: a write that failed after the version was advanced let the next save drop another worker's flag.
++
++## GREEN and regression (final code)
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 1991 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `test_crisis_flow`, `test_service_integration` | 78 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` (again, after the last test change) | 35 passed |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap/test_service_conformance.py`, `tests/build/test_import_roots.py` | 34 passed, 1 xfailed |
++
++One regression run was red first: `test_full_assessment` loaded the lexicon inside its turn, passed the new turn limit and got no chain. The two setup changes above fix that.
++
++Mutants on a copy: 26 of 26 killed. One (no time reserved for the store) survived at first and is killed by an assertion added afterwards.
++
++## Proposed rulings
++
++1. `safety_flags` holds crisis flags only; ELEVATED codes are in `risk_categories` and `psychotic_features` in the step 1 indicators - the accepted WS-16.F2 ruling; the brief lists both under `safety_flags` - cost if wrong: a caller that reads only `safety_flags` does not see ELEVATED.
++2. The extractor's `ExtractionResult.risk_level` keeps the default `None`, not NONE - only then can a code without a level count as HIGH - cost if wrong: none seen, the API fields are never null.
++3. A failed screen is HIGH with empty `categories`; the flag stays `unclassified_crisis` - no category is claimed that nobody detected - cost if wrong: WS-16.5 must map empty to `imminent_danger`, as it plans.
++4. A store that is down or slow no longer turns a crisis turn, or the end of any turn, into a 500 - a 500 makes the client repeat the message, and each repeat pages (same reason as the accepted WS-16.7 ruling 1) - cost if wrong: that session copy exists in one worker only, until the next turn.
++5. A newer stored session that replaces the copy in memory takes over that copy's flags, and a failed write puts the version back - otherwise ruling 4 could lose a flag - cost if wrong: a flag that was removed on purpose elsewhere comes back; nothing removes flags today.
++6. `TURN_LIMIT_SECONDS` is 7.5 (was 13) and also caps the chain - the hop of IF-11 is 8 s - cost if wrong: with a slow store the chain gets less than 6 s.
++7. A history entry with a role other than user or assistant is a 422 for the whole request - the hand-off says refuse, and no code of ours sends one - cost if wrong: a caller with a third role loses the turn, also a crisis turn; the orchestrator screens that message itself.
++8. Repeats of a message are not recognised here - by text alone a second, real disclosure would be silenced, and the dispatcher does not report a failed write - cost if wrong: a client retry still pages once more until the turn id arrives (WS-16.5) and WS-13.6 folds it.
++
++## Hand-offs
++
++Done here, tick: WS-03.6 (reasoning limit 6000, addressed to WS-16.5); WS-09.6 (diagnosis half); WS-16.F2 (exception in steps 2 to 4, foreign session, reply text, Redis failure before the screen, bounded Redis calls).
++- WS-16.5 with WS-13.6: the rest of the WS-16.F2 item, a repeated message still raises its flag events again. `assess` takes `turn_id`, but only the log uses it; the route does not pass it yet.
++- WS-16.5: `/extract-symptoms` now reports the level, also without an extractor, but raises no event, and an error of the extractor is still a 500.
++- WS-16.7: the CAS conflict of a crisis turn is still a 500. The names `session_store_unavailable` and `session_persist_failed` are already in use for its other cases.
++- Deploy-env task: the note on `DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS` in `deploy/env/env-contract.yaml` still says 10000.
++- WS-15.5: the therapy half of the `role: system` hand-off is open.
++- WS-11.10: the orchestrator sends whole message dicts as history; a `metadata` dict in them is already a 422 here.
++
++## Not verified
++
++- The closed lexicon; repeat all numbers on it. `tests/clinical` was not run (nothing there or in `solace_clinical` changed).
++- Real Redis, Postgres and Kafka: the store is fakeredis with injected failures and stalls. No real client was timed against the 8 s hop.
++- A turn on a cold lexicon passes the limit and gets no chain. The service loads it at start-up, so this concerns tests only.
++
++## Fix round 1
++
++All five findings are closed. Start tree `a55db311ac9c2017478582280efa4f05640c6a18`; the head tree is the `WS-16.3:fix1-head` line of `snapshots/snapshots.log`. This section replaces steps 2, 3 and 6 and the mutant count above.
++
++Files: `src/domain/service.py`, `tests/test_mvp_046_lexicon_risk_screen.py` (67 to 83 cases), `tests/test_edge_cases.py` (one call passes the new `user_id`).
++
++| Finding | Change in `service.py` |
++|---|---|
++| SPEC-1 | A crisis turn whose read fails reads once more (at most 1.5 s each). If that works, the turn is added to the newer copy and stored. If not, the turn stays in memory only, nothing is written, and `degraded` holds `session_store_unavailable` and `session_persist_failed`. The next turn that can read the store takes the stored copy and brings the flags. |
++| CRITICAL-1 | `_load_session` reads the store before it takes the session lock. No code awaits anything while holding that lock, so no caller can hold a crisis turn there. If a session ended or was erased during the read, the read is repeated, so that it does not come back into memory. |
++| CRITICAL-2 | `_update_session` requires `user_id` and changes nothing in another user's session; `_store_turn` stores only the session that this turn updated. The chain and the timeout reply read only the caller's own session. A foreign session that appears during the turn gives the same refusal as one that was there before; the caller's risk stays. |
++| SPEC-2 | New test with limits of 100 s and 60 s and a chain that times out at once: the speed of the machine no longer matters. |
++| SPEC-3 | The timeout test calls with phase ASSESSMENT and one synthetic symptom and gets both back. |
++
++RED on the code before this round: `14 failed, 67 passed`. SPEC-2 and SPEC-3 are test gaps, so their RED is the mutant of the finding: each fails exactly one test now. The test that an unread session is not written passed before the fix too; the mutant that writes anyway fails it.
++
++GREEN and regression (final code): `services/diagnosis_service/tests` 2007 passed; `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` 35 passed; `test_crisis_flow`, `test_service_integration`, `test_session_lifecycle`, `tests/alignment` 78 passed.
++
++Mutants on a copy: 12 of 13 killed, one of them (no owner check before the chain) only after an assertion added for it. The survivor lets the timeout reply read any session in memory; the refusal replaces that reply, so nothing can be seen from outside. The 26 mutants of the first round were not run again, except the reservation (its claim was wrong), the version reset and the owner check.
++
++Changed expectation, in this task's own test: with a store that stays unreadable, `degraded` now also holds `session_persist_failed`.
++
++Proposed ruling 9: a crisis turn that could not read the session does not write it, although the write might have worked - a stale copy would replace the turns of another worker - cost if wrong: the text and phase of that turn are not in the stored session; its flags follow with the next turn on the same worker, and its events are written either way.
++
++Left open, older than this task: a turn that did read the session, while another worker stores one before it writes, still replaces everything but the flags (`save_session_cas_merge` merges only those). The window is as long as the chain. The fix belongs in `redis_session_repository.py`, which this task does not own; proposed for WS-16.7.
+diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
+index 7f22166..349e8cd 100644
+--- a/services/diagnosis_service/src/api.py
++++ b/services/diagnosis_service/src/api.py
+@@ -80,6 +80,9 @@ async def perform_assessment(
+         confidence_score=result.confidence_score,
+         safety_flags=result.safety_flags,
+         processing_time_ms=result.processing_time_ms,
++        risk_level=result.risk_level,
++        risk_categories=result.risk_categories,
++        degraded=result.degraded,
+     )
+ 
+ 
+@@ -111,6 +114,9 @@ async def extract_symptoms(
+         contextual_factors=result.contextual_factors,
+         risk_indicators=result.risk_indicators,
+         extraction_time_ms=result.extraction_time_ms,
++        risk_level=result.risk_level,
++        risk_categories=result.risk_categories,
++        degraded=result.degraded,
+     )
+ 
+ 
+diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
+index 7dc9006..3d3b040 100644
+--- a/services/diagnosis_service/src/domain/models.py
++++ b/services/diagnosis_service/src/domain/models.py
+@@ -9,6 +9,7 @@ from decimal import Decimal
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
++from solace_common.enums import CrisisLevel
+ from ..schemas import (
+     DiagnosisPhase, SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
+ )
+@@ -47,6 +48,10 @@ class AssessmentResult:
+     confidence_score: Decimal = Decimal("0.5")
+     safety_flags: list[str] = field(default_factory=list)
+     processing_time_ms: int = 0
++    risk_level: CrisisLevel = CrisisLevel.NONE
++    risk_categories: list[str] = field(default_factory=list)
++    degraded: list[str] = field(default_factory=list)  # what the turn had to do without; never a safety flag
++    detection_layer: int = 1
+ 
+ 
+ @dataclass
+@@ -59,6 +64,9 @@ class ExtractionResult:
+     contextual_factors: list[str] = field(default_factory=list)
+     risk_indicators: list[str] = field(default_factory=list)
+     extraction_time_ms: int = 0
++    risk_level: CrisisLevel = CrisisLevel.NONE
++    risk_categories: list[str] = field(default_factory=list)
++    degraded: list[str] = field(default_factory=list)
+ 
+ 
+ @dataclass
+diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
+new file mode 100644
+index 0000000..28a29d3
+--- /dev/null
++++ b/services/diagnosis_service/src/domain/risk.py
+@@ -0,0 +1,83 @@
++"""
++Solace-AI Diagnosis Service - Crisis Risk of a Turn.
++Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. No text and no rule id leaves it.
++"""
++from __future__ import annotations
++import asyncio
++from collections.abc import Callable, Iterable
++from dataclasses import dataclass, replace
++import structlog
++
++from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank, screen_text
++from solace_common.enums import CrisisLevel
++from ..events import _FLAG_TO_CATEGORY
++
++logger = structlog.get_logger(__name__)
++
++# The flag of a crisis whose category is not known: the screen failed, or its level came without a category.
++# It is no category code, so its event pages with an empty indicator list.
++UNCLASSIFIED_CRISIS = "unclassified_crisis"
++
++
++@dataclass(frozen=True)
++class DiagnosisRiskScreen:
++    """The risk of one message: its level, its category codes and the layer that set the level (1 is the lexicon)."""
++    level: CrisisLevel
++    categories: frozenset[str]
++    detection_layer: int
++    lexicon_version: str
++
++    @property
++    def is_crisis(self) -> bool:
++        """HIGH and CRITICAL raise the safety flags; ELEVATED and below page nobody (D-06)."""
++        return level_rank(self.level) >= level_rank(CrisisLevel.HIGH)
++
++    @property
++    def flags(self) -> list[str]:
++        """The safety flags: the sorted codes of a crisis, none below it. A crisis always has at least one."""
++        return (sorted(self.categories) or [UNCLASSIFIED_CRISIS]) if self.is_crisis else []
++
++    @property
++    def indicators(self) -> list[str]:
++        """The sorted codes at any level. A crisis always has at least one."""
++        return self.flags or sorted(self.categories)
++
++    def fuse(self, other: DiagnosisRiskScreen) -> DiagnosisRiskScreen:
++        """The higher level with the categories of both (D-05: nothing lowers a level)."""
++        top = other if level_rank(other.level) > level_rank(self.level) else self
++        return replace(top, categories=self.categories | other.categories)
++
++
++def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
++    """A screen that failed counts as HIGH. Only the error's type is logged: its text may quote the message."""
++    logger.critical("crisis_screen_failed", error_type=type(error).__name__)
++    return DiagnosisRiskScreen(CrisisLevel.HIGH, frozenset(), 1, LEXICON_VERSION)
++
++
++def screen_diagnosis_message(message: str, *, rule_symptom_names: Iterable[str] = ()) -> DiagnosisRiskScreen:
++    """Screen a message with the shared crisis lexicon. Never raises: an error counts as HIGH.
++    ``rule_symptom_names`` is not used yet (WS-16.4)."""
++    try:
++        result = screen_text(message)
++        return DiagnosisRiskScreen(CrisisLevel(result.level), frozenset(result.categories & CATEGORIES), 1,
++                                   LEXICON_VERSION)
++    except Exception as e:
++        return _failed_screen(e)
++
++
++async def screen_off_loop(screen: Callable[[str], DiagnosisRiskScreen], message: str) -> DiagnosisRiskScreen:
++    """Run a screen in a worker thread: a long message can take up to a second of processor time."""
++    try:
++        return await asyncio.to_thread(screen, message)
++    except Exception as e:
++        return _failed_screen(e)
++
++
++def reported_screen(codes: Iterable[str], level: CrisisLevel | str | None,
++                    detection_layer: int = 1) -> DiagnosisRiskScreen:
++    """The risk that an extractor reports. Fails closed: crisis codes without a level count as HIGH."""
++    codes = list(codes)
++    categories = frozenset(_FLAG_TO_CATEGORY.get(c, c) for c in codes) & CATEGORIES
++    if level is None:
++        level = CrisisLevel.HIGH if categories or UNCLASSIFIED_CRISIS in codes else CrisisLevel.NONE
++    return DiagnosisRiskScreen(CrisisLevel(level), categories, detection_layer, LEXICON_VERSION)
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index 1b26d1e..6c3e780 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -5,18 +5,16 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
+ from __future__ import annotations
+ import asyncio
+ import time
+-from collections.abc import Iterable
++from collections.abc import Coroutine
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from decimal import Decimal
+ from typing import Any, TYPE_CHECKING
+-from uuid import UUID
++from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+-from solace_clinical import CATEGORIES, level_rank
+-from solace_common.enums import CrisisLevel
+ from ..schemas import (
+     DiagnosisPhase, ReasoningStep, SeverityLevel,
+     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
+@@ -28,10 +26,10 @@ from .models import (
+ from .advocate import DevilsAdvocate, AdvocateSettings
+ from .confidence import ConfidenceCalibrator, ConfidenceSettings
+ from .erasure import build_user_data_erasure
+-from .symptom_extractor import UNCLASSIFIED_CRISIS, CrisisScreen, is_crisis, screen_message_off_loop
++from .risk import DiagnosisRiskScreen, reported_screen, screen_diagnosis_message, screen_off_loop
+ from ..events import (
+     EventDispatcher, SymptomExtractedEvent, HypothesisGeneratedEvent,
+-    SafetyFlagRaisedEvent, DiagnosisRecordedEvent, _FLAG_TO_CATEGORY,
++    SafetyFlagRaisedEvent, DiagnosisRecordedEvent,
+ )
+ from services.shared import ServiceBase
+ 
+@@ -43,48 +41,28 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
+-# Safety flags that escalate a turn to CRISIS: every category of the shared screen, the old
+-# names that a stub or a stored session may still hold, and the crisis without a known category.
+-# A turn carrying any of these MUST be durably persisted: see assess() / _persist_session
+-# fail-loud path (P2-9).
+-_CRISIS_SAFETY_FLAGS = CATEGORIES | _FLAG_TO_CATEGORY.keys() | {UNCLASSIFIED_CRISIS}
+-
+-# The reply waits for the flag writes, but not for a stalled database: the orchestrator's clients give up after 15 s and
+-# send the message again, and every repeat pages again. A write that outlasts the wait goes on without the turn.
++# The orchestrator gives one hop 8 s (IF-11), and its clients send a turn that took too long again: every repeat pages
++# again. A turn that is this old stops waiting for its flag writes, and the reasoning chain gets what the turn has left.
++TURN_LIMIT_SECONDS = 7.5
++# The turn waits this long for one use of the session store, which has a 5 s timeout of its own per Redis call.
++STORE_WAIT_SECONDS = 1.5
++# The reply waits for the flag writes, but not for a stalled database. A write that outlasts the wait goes on without
++# the turn.
+ FLAG_WAIT_SECONDS = 3.0
+-# A turn that is this old stops waiting: the 10 s of the reasoning chain plus the longest wait above.
+-TURN_LIMIT_SECONDS = 13.0
+ # The stop waits this long for the writes that are left. It must fit into one shutdown step of the runtime (5 s).
+ STOP_WAIT_SECONDS = 4.0
+ 
+ 
+ @dataclass
+-class _RaisedFlags:
+-    """The crisis flags that one turn raised, and the tasks that write their events."""
+-    names: list[str] = field(default_factory=list)
++class _RaisedRisk:
++    """The risk of one turn as far as it is known, and the tasks that write the events of its safety flags."""
++    screen: DiagnosisRiskScreen
+     writes: set[asyncio.Task[None]] = field(default_factory=set)
+ 
+ 
+-def _crisis_flags(codes: Iterable[str], level: CrisisLevel | str | None) -> list[str]:
+-    """The safety flags of a turn: its crisis codes at HIGH or CRITICAL, none below.
+-    Fails closed: codes without a level count as HIGH, and a crisis level always gives a flag."""
+-    if level is not None and not is_crisis(level):
+-        return []
+-    flags = list(dict.fromkeys(_FLAG_TO_CATEGORY.get(c, c) for c in codes if c in _CRISIS_SAFETY_FLAGS))
+-    return flags or ([] if level is None else [UNCLASSIFIED_CRISIS])
+-
+-
+-def _extraction_level(extraction: Any) -> CrisisLevel:
+-    """The level an extractor reports. Crisis codes without a level count as HIGH."""
+-    level = getattr(extraction, "risk_level", None)
+-    if level is None:
+-        return CrisisLevel.HIGH if _crisis_flags(extraction.risk_indicators, None) else CrisisLevel.NONE
+-    return CrisisLevel(level)
+-
+-
+ class DiagnosisServiceSettings(BaseSettings):
+     """Diagnosis service configuration."""
+-    max_reasoning_time_ms: int = Field(default=10000)
++    max_reasoning_time_ms: int = Field(default=6000)
+     enable_anti_sycophancy: bool = Field(default=True)
+     min_confidence_threshold: float = Field(default=0.3)
+     max_hypotheses: int = Field(default=5)
+@@ -118,8 +96,11 @@ class DiagnosisService(ServiceBase):
+         self._active_sessions: dict[UUID, SessionState] = {}
+         self._user_session_counts: dict[UUID, int] = {}
+         self._user_history: dict[UUID, list[dict[str, Any]]] = {}
++        # Every session of this process shares the lock, and a crisis turn takes it: never await a store under it.
+         self._session_lock = asyncio.Lock()
++        self._evictions = 0  # sessions taken out of memory so far, see ``_load_session``
+         self._flag_dispatches: set[asyncio.Task[None]] = set()  # the loop itself keeps no strong reference
++        self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
+         self._initialized = False
+         self._stats = {"assessments": 0, "extractions": 0, "differentials": 0,
+                       "sessions_started": 0, "sessions_ended": 0, "challenges": 0}
+@@ -154,21 +135,30 @@ class DiagnosisService(ServiceBase):
+         escalated current risk + safety_flags) after this worker cached it. Re-read
+         the durable copy and adopt it when it is newer (``durable.version >
+         cached.version``), otherwise keep the cache — so this turn never operates on,
+-        and never re-persists over, downgraded clinical state."""
+-        async with self._session_lock:
+-            session = self._active_sessions.get(session_id)
+-            if self._session_store is not None:
+-                durable = await self._session_store.get_session(session_id)
++        and never re-persists over, downgraded clinical state.
++
++        The read runs outside the session lock. If a session left the memory meanwhile, it may be this one, ended or
++        erased, so the read is repeated instead of bringing it back."""
++        while True:
++            evictions = self._evictions
++            durable = None if self._session_store is None else await self._session_store.get_session(session_id)
++            async with self._session_lock:
++                if evictions != self._evictions:
++                    continue
++                session = self._active_sessions.get(session_id)
+                 if session is None:
+                     # Miss: hydrate from the durable store (unchanged behavior).
+                     if durable is not None:
+                         self._active_sessions[session_id] = durable
+                         session = durable
+                 elif durable is not None and durable.version > session.version:
+-                    # Hit but stale: adopt the newer durable copy.
++                    # Hit but stale: adopt the newer durable copy. It takes over the flags of the cached
++                    # copy, which may never have been stored (``_store_turn``).
++                    from ..infrastructure.redis_session_repository import merge_safety_flags
++                    merge_safety_flags(durable, session)
+                     self._active_sessions[session_id] = durable
+                     session = durable
+-            return session
++                return session
+ 
+     async def _persist_session(self, session, *, fail_loud: bool = False) -> None:
+         """Durable write-through with CAS-merge on ``safety_flags`` (REV-16). No-op
+@@ -201,78 +191,197 @@ class DiagnosisService(ServiceBase):
+                      existing_symptoms: list[SymptomDTO],
+                      current_phase: DiagnosisPhase,
+                      current_differential: DifferentialDTO | None,
+-                     user_context: dict[str, Any]) -> AssessmentResult:
++                     user_context: dict[str, Any], *,
++                     turn_id: UUID | None = None) -> AssessmentResult:
+         """Execute full 4-step Chain-of-Reasoning assessment.
+ 
+-        The entire reasoning chain is guarded by a timeout derived from
+-        ``max_reasoning_time_ms``.  On timeout a partial result is returned
+-        with whatever steps completed before the deadline (L-06).
++        The crisis screen and its flag events come first: before the session store, before the owner check and before
++        any LLM call. A crisis turn answers without the reasoning chain, so the disclosure never reaches the LLM.
++        On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
++        (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
+         The turn ends after ``TURN_LIMIT_SECONDS`` also while the flag events are still being written.
+         """
+         start_time = time.perf_counter()
++        turn_id = turn_id or uuid4()
+         self._stats["assessments"] += 1
++        # Nothing below can drop the flags of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
++        # failure of the rest of the chain does not lose that either.
++        raised = await self._screen_and_raise(message, user_id, session_id)
+         # REV-16 read-through: recover the session from the durable store if it was
+         # created on another worker (or before a restart), so the IDOR check and
+         # _update_session operate on the real session instead of dropping the turn.
+-        await self._load_session(session_id)
+-        # IDOR guard (REV-07): assess mutates the session's clinical state, so an
+-        # already-existing session must belong to the caller.
+-        existing = self._active_sessions.get(session_id)
+-        if existing is not None and existing.user_id != user_id:
++        read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
++        result: AssessmentResult | None = None
++        if not self._is_foreign(session_id, user_id):
++            if raised.screen.is_crisis:
++                result = self._with_risk(
++                    self._result_without_reasoning(self._own_session(session_id, user_id), start_time), raised.screen)
++            else:
++                result = await self._reason(
++                    user_id, session_id, message, conversation_history, existing_symptoms, current_phase,
++                    current_differential, user_context, start_time, raised, turn_id)
++            session = await self._update_session(session_id, result, message=message, user_id=user_id)
++            if read:
++                await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis)
++            else:
++                # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
++                # the next turn that can read the store merges the flags of this one.
++                logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
++                result.degraded += ["session_store_unavailable", "session_persist_failed"]
++        # IDOR guard (REV-07): assess mutates the session's clinical state, so an already-existing session must belong
++        # to the caller. The second look finds one that came into memory while the turn ran; nothing was written to it.
++        if result is None or self._is_foreign(session_id, user_id):
+             logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
+-            return AssessmentResult(
++            # The risk is that of the caller's own message; nothing of the session is returned.
++            result = self._with_risk(AssessmentResult(
+                 phase=current_phase,
+                 extracted_symptoms=existing_symptoms,
+-                response_text="",
+                 confidence_score=Decimal("0"),
+-                processing_time_ms=0,
+-                safety_flags=["unauthorized_session"],
+-            )
+-        # The screen and its flag events come first and outside the timeout: nothing the chain does can drop them.
+-        # The chain adds the flags of the extractor to ``raised``, so that a timeout does not lose those either.
+-        # The events are written while the chain runs, and the turn waits for them once, at its end.
+-        screen, raised = await self._screen_and_raise(message, user_id, session_id)
++            ), raised.screen)
++            result.safety_flags.insert(0, "unauthorized_session")
++            result.degraded = [] if read else ["session_store_unavailable"]
++        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
++        await self._wait_for_flag_writes(raised.writes, max(min(FLAG_WAIT_SECONDS, left), 0), session_id)
++        logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
++                     time_ms=result.processing_time_ms)
++        return result
++
++    async def _read_session(self, session_id: UUID, turn_id: UUID, *, crisis: bool) -> bool:
++        """Bring the stored session of the turn into memory. An ordinary turn fails if the store does. A crisis turn
++        tries twice and then goes on with the copy in memory: an error would make the caller send the crisis again."""
++        for _ in range(2):
++            try:
++                await self._within(self._load_session(session_id), STORE_WAIT_SECONDS)
++                return True
++            except Exception as e:
++                if not crisis:
++                    raise
++                logger.error("diagnosis_session_load_failed", session_id=str(session_id), turn_id=str(turn_id),
++                             error_type=type(e).__name__)
++        return False
++
++    def _own_session(self, session_id: UUID, user_id: UUID) -> SessionState | None:
++        """The session in memory, if it belongs to the user. Another request can bring it in during any await."""
++        session = self._active_sessions.get(session_id)
++        return session if session is not None and session.user_id == user_id else None
++
++    def _is_foreign(self, session_id: UUID, user_id: UUID) -> bool:
++        """Whether the session in memory belongs to somebody else."""
++        return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
++
++    async def _within(self, call: Coroutine[Any, Any, Any], seconds: float) -> Any:
++        """The result of the call, or ``TimeoutError`` after ``seconds``. Unlike ``asyncio.wait_for`` it does not wait
++        for the clean-up of a call that it cancels: that can last as long as a silent connection does."""
++        task = asyncio.create_task(call)
+         try:
+-            result = await asyncio.wait_for(
++            await asyncio.wait({task}, timeout=max(seconds, 0))
++        finally:
++            if not task.done():
++                task.cancel()
++                self._abandoned.add(task)
++                task.add_done_callback(self._forget)
++        if not task.done():
++            raise asyncio.TimeoutError
++        return task.result()
++
++    def _forget(self, task: asyncio.Task[Any]) -> None:
++        """Drop an abandoned call. Its error is read, so that asyncio does not log it with its text."""
++        self._abandoned.discard(task)
++        if not task.cancelled():
++            task.exception()
++
++    @staticmethod
++    def _result_without_reasoning(session: SessionState | None, start_time: float) -> AssessmentResult:
++        """The result of a turn whose chain did not run or did not end. It keeps the differential of the session."""
++        return AssessmentResult(
++            differential=(session.differential if session else None) or DifferentialDTO(),
++            processing_time_ms=int((time.perf_counter() - start_time) * 1000),
++        )
++
++    def _with_risk(self, result: AssessmentResult, screen: DiagnosisRiskScreen) -> AssessmentResult:
++        """Write the risk of the turn into its result. A crisis sets the phase and the reply, whatever they were."""
++        result.risk_level, result.detection_layer = screen.level, screen.detection_layer
++        result.risk_categories, result.safety_flags = sorted(screen.categories), screen.flags
++        if screen.is_crisis:
++            result.phase = DiagnosisPhase.CRISIS
++            result.next_question = self._generate_next_question(DiagnosisPhase.CRISIS, DifferentialDTO(), {})
++            result.response_text = self._generate_response(DiagnosisPhase.CRISIS, DifferentialDTO(),
++                                                           result.next_question)
++        return result
++
++    async def _reason(self, user_id: UUID, session_id: UUID, message: str,
++                      conversation_history: list[dict[str, str]],
++                      existing_symptoms: list[SymptomDTO],
++                      current_phase: DiagnosisPhase,
++                      current_differential: DifferentialDTO | None,
++                      user_context: dict[str, Any],
++                      start_time: float,
++                      raised: _RaisedRisk,
++                      turn_id: UUID) -> AssessmentResult:
++        """Run the reasoning chain within its time. A timeout, and on a crisis any error, keeps the risk of the turn."""
++        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
++        if self._session_store is not None:
++            left -= STORE_WAIT_SECONDS
++        seconds = min(self._settings.max_reasoning_time_ms / 1000, left)
++        try:
++            result = await self._within(
+                 self._run_assessment_chain(
+                     user_id, session_id, message, conversation_history,
+                     existing_symptoms, current_phase, current_differential,
+-                    user_context, start_time, screen, raised,
++                    user_context, start_time, raised,
+                 ),
+-                timeout=self._settings.max_reasoning_time_ms / 1000,
++                seconds,
+             )
+         except asyncio.TimeoutError:
+-            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
++            reason = "reasoning_timeout"
+             logger.warning(
+                 "assessment_timeout",
+                 user_id=str(user_id),
+                 session_id=str(session_id),
+-                elapsed_ms=elapsed_ms,
+-                timeout_ms=self._settings.max_reasoning_time_ms,
+-            )
+-            result = AssessmentResult(
+-                phase=DiagnosisPhase.CRISIS if raised.names else current_phase,
+-                extracted_symptoms=existing_symptoms,
+-                response_text="I need a moment to think through this more carefully. Could you tell me a bit more?",
+-                confidence_score=Decimal("0.3"),
+-                processing_time_ms=elapsed_ms,
+-                safety_flags=["reasoning_timeout", *raised.names],
++                turn_id=str(turn_id),
++                elapsed_ms=int((time.perf_counter() - start_time) * 1000),
++                timeout_ms=int(seconds * 1000),
+             )
+-        await self._update_session(session_id, result, message=message)
+-        # REV-16: durably write-through the updated session (symptoms, differential,
+-        # phase, safety_flags) with CAS-merge so a concurrent write can't clobber it.
+-        # P2-9: a turn carrying a crisis safety escalation must be durably recorded —
+-        # if CAS contention exhausts the retry budget, fail loud (raise) so the
+-        # escalation is retried, never silently dropped. Non-crisis turns stay
+-        # best-effort (the next turn re-persists).
+-        crisis_turn = any(f in _CRISIS_SAFETY_FLAGS for f in result.safety_flags)
+-        await self._persist_session(
+-            self._active_sessions.get(session_id), fail_loud=crisis_turn
+-        )
+-        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
+-        await self._wait_for_flag_writes(raised.writes, max(min(FLAG_WAIT_SECONDS, left), 0), session_id)
+-        logger.debug("assessment_completed", user_id=str(user_id), time_ms=result.processing_time_ms)
+-        return result
++        except Exception as e:
++            if not raised.screen.is_crisis:
++                raise
++            reason = "reasoning_failed"
++            logger.error("assessment_failed", session_id=str(session_id), turn_id=str(turn_id),
++                         error_type=type(e).__name__)
++        else:
++            return self._with_risk(result, raised.screen)
++        result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
++        result.phase = current_phase
++        result.extracted_symptoms = existing_symptoms
++        result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
++        result.confidence_score = Decimal("0.3")
++        result.degraded = [reason]
++        return self._with_risk(result, raised.screen)
++
++    async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
++                          crisis: bool) -> None:
++        """Write the session of the turn through to the durable store (REV-16: symptoms, differential, phase and
++        safety_flags, with CAS-merge so a concurrent write can't clobber it).
++
++        P2-9: a crisis turn whose CAS contention exhausts the retry budget still fails loud (WS-16.7 changes that).
++        A store that is down or does not answer in time does not take the reply: the flag events are written
++        elsewhere, and an error would make the caller send the turn, and page, again.
++        ``session`` is the one that this turn updated; without one there is nothing to store."""
++        if session is None:
++            return
++        from ..infrastructure.redis_session_repository import SessionPersistConflict
++        version = session.version
++        try:
++            await self._within(self._persist_session(session, fail_loud=crisis), STORE_WAIT_SECONDS)
++        except SessionPersistConflict:
++            raise
++        except Exception as e:
++            logger.error("diagnosis_session_persist_failed", session_id=str(session.session_id), turn_id=str(turn_id),
++                         crisis=crisis, error_type=type(e).__name__)
++            result.degraded.append("session_persist_failed")
++            # The store advances the version before it knows that the write arrived. Left like that, it would hide
++            # the next write of another worker, and the next save here would drop that worker's flags.
++            session.version = version
+ 
+     async def _run_assessment_chain(
+         self, user_id: UUID, session_id: UUID, message: str,
+@@ -282,16 +391,14 @@ class DiagnosisService(ServiceBase):
+         current_differential: DifferentialDTO | None,
+         user_context: dict[str, Any],
+         start_time: float,
+-        screen: CrisisScreen,
+-        raised: _RaisedFlags,
++        raised: _RaisedRisk,
+     ) -> AssessmentResult:
+         """Inner coroutine executing the 4-step reasoning chain."""
+         result = AssessmentResult()
+         reasoning_chain: list[ReasoningStepResultDTO] = []
+         step1_start = time.perf_counter()
+         step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
+-                                                  user_id=user_id, session_id=session_id, screen=screen,
+-                                                  raised=raised)
++                                                  user_id=user_id, session_id=session_id, raised=raised)
+         reasoning_chain.append(ReasoningStepResultDTO(
+             step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
+             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
+@@ -316,7 +423,7 @@ class DiagnosisService(ServiceBase):
+         ))
+         step4_start = time.perf_counter()
+         # Retrieve session for calibration context (H-08)
+-        session = self._active_sessions.get(session_id)
++        session = self._own_session(session_id, user_id)
+         # REV-30: the current message's freshly-extracted symptoms (step 1) are not
+         # merged into session.symptoms until _update_session runs AFTER this chain
+         # completes. Without merging them here, step-4 Bayesian calibration would see
+@@ -338,9 +445,8 @@ class DiagnosisService(ServiceBase):
+             output_summary=f"Final confidence: {step4_result['confidence']:.2f}",
+             duration_ms=int((time.perf_counter() - step4_start) * 1000), details=step4_result,
+         ))
+-        result.safety_flags = _crisis_flags(step1_result.get("risk_indicators", []), step1_result.get("risk_level"))
+         result.phase = self._determine_next_phase(current_phase, step4_result["confidence"],
+-                                                   safety_flags=result.safety_flags)
++                                                   safety_flags=raised.screen.flags)
+         result.extracted_symptoms = step1_result["symptoms"]
+         result.differential = step4_result["differential"]
+         result.reasoning_chain = reasoning_chain
+@@ -354,13 +460,13 @@ class DiagnosisService(ServiceBase):
+                              existing: list[SymptomDTO],
+                              user_id: UUID | None = None,
+                              session_id: UUID | None = None,
+-                             screen: CrisisScreen | None = None,
+-                             raised: _RaisedFlags | None = None) -> dict[str, Any]:
++                             raised: _RaisedRisk | None = None) -> dict[str, Any]:
+         """Step 1: Analyze - Extract symptoms and information, and raise the crisis flags that the extractor adds.
+-        ``raised`` holds the flags of ``screen``, whose events are on their way; the added flags are appended to it."""
+-        if screen is None or raised is None:
+-            screen, raised = await self._screen_and_raise(message, user_id, session_id)
+-        level, indicators = screen.level, list(screen.codes)
++        ``raised`` holds the risk of the turn so far, whose events are on their way; the extractor's is added to it."""
++        if raised is None:
++            raised = await self._screen_and_raise(message, user_id, session_id)
++        before = raised.screen
++        indicators = before.indicators
+         extraction = await self._extract_or_none(message, history, existing, session_id)
+         if extraction is None:
+             result = {"symptoms": existing, "temporal": {}, "contextual": []}
+@@ -368,13 +474,11 @@ class DiagnosisService(ServiceBase):
+             result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
+                       "contextual": extraction.contextual_factors}
+             # An extractor can add a flag or raise the level, never lower what the screen found.
++            raised.screen = before.fuse(self._reported(extraction))
+             indicators = list(dict.fromkeys([*extraction.risk_indicators, *indicators]))
+-            level = max(screen.level, _extraction_level(extraction), key=level_rank)
+-            flags = _crisis_flags(indicators, level)
+-            new = [f for f in flags if level is not screen.level or f not in raised.names]
+-            raised.names += [f for f in flags if f not in raised.names]
+-            raised.writes |= self._dispatch_safety_flags(new, level, user_id, session_id)
+-        result.update(risk_indicators=indicators, risk_level=level.value)
++            new = [f for f in raised.screen.flags if raised.screen.level is not before.level or f not in before.flags]
++            raised.writes |= self._dispatch_safety_flags(new, raised.screen, user_id, session_id)
++        result.update(risk_indicators=indicators, risk_level=raised.screen.level.value)
+         # Dispatch symptom extraction events
+         if self._event_dispatcher and result["symptoms"]:
+             for s in result["symptoms"]:
+@@ -397,14 +501,31 @@ class DiagnosisService(ServiceBase):
+             logger.error("symptom_extraction_failed", error_type=type(e).__name__, session_id=str(session_id))
+             return None
+ 
+-    async def _screen_and_raise(self, message: str, user_id: UUID | None,
+-                                session_id: UUID | None) -> tuple[CrisisScreen, _RaisedFlags]:
+-        """Screen the message and dispatch its crisis flags. Returns the screen and the flags."""
+-        screen = await screen_message_off_loop(message)
+-        flags = _crisis_flags(screen.codes, screen.level)
+-        return screen, _RaisedFlags(flags, self._dispatch_safety_flags(flags, screen.level, user_id, session_id))
++    @staticmethod
++    def _reported(extraction: Any) -> DiagnosisRiskScreen:
++        """The risk that an extraction reports. A test double may lack the level and the layer."""
++        return reported_screen(extraction.risk_indicators, getattr(extraction, "risk_level", None),
++                               getattr(extraction, "detection_layer", 1))
++
++    def _screen_message(self, message: str) -> DiagnosisRiskScreen:
++        """The shared screen, raised by the extractor's own screen if it has one. The extractor cannot lower it."""
++        screen = screen_diagnosis_message(message)
++        own_screen = getattr(self._symptom_extractor, "screen_risk", None)
++        if own_screen is None:
++            return screen
++        try:
++            return screen.fuse(own_screen(message))
++        except Exception as e:
++            # Only the type is logged: the error's text may quote the message.
++            logger.error("extractor_screen_failed", error_type=type(e).__name__)
++            return screen
++
++    async def _screen_and_raise(self, message: str, user_id: UUID | None, session_id: UUID | None) -> _RaisedRisk:
++        """Screen the message and dispatch its crisis flags."""
++        screen = await screen_off_loop(self._screen_message, message)
++        return _RaisedRisk(screen, self._dispatch_safety_flags(screen.flags, screen, user_id, session_id))
+ 
+-    def _dispatch_safety_flags(self, flags: list[str], level: CrisisLevel,
++    def _dispatch_safety_flags(self, flags: list[str], screen: DiagnosisRiskScreen,
+                                user_id: UUID | None, session_id: UUID | None) -> set[asyncio.Task[None]]:
+         """Dispatch one event per flag at the level that raised it, each in a task of its own: a handler awaits the
+         outbox write, and neither another write nor a timeout or a cancelled request may hold or end it."""
+@@ -412,7 +533,7 @@ class DiagnosisService(ServiceBase):
+             return set()
+         writes = {asyncio.create_task(self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
+             user_id=user_id, session_id=session_id,
+-            flag_type=flag, severity=level.value.lower(),
++            flag_type=flag, severity=screen.level.value.lower(),
+             recommended_action="Immediate clinical review",
+         ))) for flag in flags}
+         self._flag_dispatches |= writes
+@@ -548,8 +669,8 @@ class DiagnosisService(ServiceBase):
+     def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
+                               safety_flags: list[str] | None = None) -> DiagnosisPhase:
+         """Determine next dialogue phase based on confidence and safety flags."""
+-        # Safety flags override: escalate to CRISIS immediately
+-        if any(f in _CRISIS_SAFETY_FLAGS for f in (safety_flags or [])):
++        # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
++        if safety_flags:
+             return DiagnosisPhase.CRISIS
+         phases = [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT,
+                  DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE]
+@@ -561,8 +682,9 @@ class DiagnosisService(ServiceBase):
+         return current
+ 
+     async def _update_session(self, session_id: UUID, result: AssessmentResult,
+-                              message: str | None = None) -> None:
+-        """Update session state with assessment result."""
++                              message: str | None = None, *, user_id: UUID) -> SessionState | None:
++        """Update the user's session with the assessment result and return it. None if nothing was updated: the
++        session is unknown, or it belongs to another user."""
+         async with self._session_lock:
+             session = self._active_sessions.get(session_id)
+             if session is None:
+@@ -583,7 +705,9 @@ class DiagnosisService(ServiceBase):
+                     dropped_safety_flags=len(result.safety_flags),
+                     safety_flags=list(result.safety_flags),
+                 )
+-                return
++                return None
++            if session.user_id != user_id:
++                return None
+             session.phase = result.phase
+             # Append user message and generated response to session messages (M-07)
+             if message is not None:
+@@ -597,6 +721,7 @@ class DiagnosisService(ServiceBase):
+             session.differential = result.differential
+             session.reasoning_history.extend(result.reasoning_chain)
+             session.safety_flags.extend(result.safety_flags)
++            return session
+ 
+     async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
+                                conversation_history: list[dict[str, str]],
+@@ -605,13 +730,18 @@ class DiagnosisService(ServiceBase):
+         start_time = time.perf_counter()
+         self._stats["extractions"] += 1
+         result = ExtractionResult()
++        screen = await screen_off_loop(self._screen_message, message)
++        indicators: list[str] = []
+         if self._symptom_extractor:
+             extraction = await self._symptom_extractor.extract(message, conversation_history, existing_symptoms)
+             result.extracted_symptoms = extraction.symptoms
+             result.updated_symptoms = existing_symptoms + extraction.symptoms
+             result.temporal_info = extraction.temporal_info
+             result.contextual_factors = extraction.contextual_factors
+-            result.risk_indicators = extraction.risk_indicators
++            indicators = extraction.risk_indicators
++            screen = screen.fuse(self._reported(extraction))
++        result.risk_indicators = list(dict.fromkeys([*indicators, *screen.indicators]))
++        result.risk_level, result.risk_categories = screen.level, sorted(screen.categories)
+         result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
+         return result
+ 
+@@ -709,6 +839,7 @@ class DiagnosisService(ServiceBase):
+             ))
+         async with self._session_lock:
+             self._active_sessions.pop(session_id, None)
++            self._evictions += 1
+         # REV-16: evict the live session from the durable store so a stale blob is
+         # not later recovered by read-through after the session has ended.
+         if self._session_store is not None:
+@@ -821,6 +952,7 @@ class DiagnosisService(ServiceBase):
+             for sid, session in list(self._active_sessions.items()):
+                 if session.user_id == user_id:
+                     self._active_sessions.pop(sid, None)
++            self._evictions += 1
+         # Delete persisted data from Postgres through the auditable, fail-loud
+         # right-to-erasure orchestrator (M-08, REV-17).
+         if self._repository:
+diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
+index cbcd0f5..0ae4a02 100644
+--- a/services/diagnosis_service/src/domain/symptom_extractor.py
++++ b/services/diagnosis_service/src/domain/symptom_extractor.py
+@@ -3,7 +3,6 @@ Solace-AI Diagnosis Service - Symptom Extraction from Conversation.
+ Extracts symptoms, temporal information, and contextual factors from user messages.
+ """
+ from __future__ import annotations
+-import asyncio
+ import json
+ import re
+ import time
+@@ -15,9 +14,9 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+-from solace_clinical import CATEGORIES, level_rank, screen_text
+ from solace_common.enums import CrisisLevel
+ from ..schemas import SymptomDTO, SymptomType, SeverityLevel
++from .risk import DiagnosisRiskScreen, screen_diagnosis_message, screen_off_loop
+ 
+ if TYPE_CHECKING:
+     from services.shared.infrastructure.llm_client import UnifiedLLMClient
+@@ -56,47 +55,6 @@ _ONSET_TIME = (
+     rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
+ )
+ 
+-# The flag of a crisis whose category is not known: the screen failed, or its level came without a category.
+-# It is no category code, so its event pages with an empty indicator list.
+-UNCLASSIFIED_CRISIS = "unclassified_crisis"
+-
+-
+-@dataclass(frozen=True)
+-class CrisisScreen:
+-    """The shared screen of one message: its level and sorted codes. It holds no text and no rule id."""
+-    level: CrisisLevel
+-    codes: tuple[str, ...]
+-
+-
+-def is_crisis(level: CrisisLevel) -> bool:
+-    """HIGH and CRITICAL raise a safety flag; ELEVATED and below page nobody (D-06)."""
+-    return level_rank(level) >= level_rank(CrisisLevel.HIGH)
+-
+-
+-def _failed_screen(error: Exception) -> CrisisScreen:
+-    """A screen that failed counts as HIGH. Only the error's type is logged: its text may quote the message."""
+-    logger.critical("crisis_screen_failed", error_type=type(error).__name__)
+-    return CrisisScreen(CrisisLevel.HIGH, (UNCLASSIFIED_CRISIS,))
+-
+-
+-def screen_message(message: str) -> CrisisScreen:
+-    """Screen a message with the shared crisis lexicon. Never raises: an error counts as HIGH."""
+-    try:
+-        result = screen_text(message)
+-        level = CrisisLevel(result.level)
+-        codes = tuple(sorted(result.categories & CATEGORIES))
+-    except Exception as e:
+-        return _failed_screen(e)
+-    return CrisisScreen(level, codes or ((UNCLASSIFIED_CRISIS,) if is_crisis(level) else ()))
+-
+-
+-async def screen_message_off_loop(message: str) -> CrisisScreen:
+-    """``screen_message`` in a worker thread: a long message takes up to a second of processor time."""
+-    try:
+-        return await asyncio.to_thread(screen_message, message)
+-    except Exception as e:
+-        return _failed_screen(e)
+-
+ 
+ class SymptomExtractorSettings(BaseSettings):
+     """Symptom extractor configuration."""
+@@ -116,6 +74,7 @@ class ExtractionResult:
+     contextual_factors: list[str] = field(default_factory=list)
+     risk_indicators: list[str] = field(default_factory=list)
+     risk_level: CrisisLevel | None = None  # None: no level reported, so a crisis code counts as HIGH
++    detection_layer: int = 1
+ 
+ 
+ class SymptomExtractor:
+@@ -437,10 +396,9 @@ class SymptomExtractor:
+         }
+ 
+     def _build_risk_patterns(self) -> list[tuple[str, str]]:
+-        """Build the patterns of the diagnostic signals. Crisis indicators come from the shared screen only."""
++        """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
+         return [
+             (r"\b(psychotic|hallucin|voices|seeing\s+things)\b", "psychotic_features"),
+-            (r"\b(abuse\w*|trauma\w*|assault\w*)\b", "trauma_disclosure"),
+         ]
+ 
+     async def extract(self, message: str, conversation_history: list[dict[str, str]],
+@@ -449,8 +407,8 @@ class SymptomExtractor:
+         start_time = time.perf_counter()
+         self._stats["extractions"] += 1
+         result = ExtractionResult()
+-        screen = await screen_message_off_loop(message)
+-        result.risk_level = screen.level
++        screen = await screen_off_loop(self.screen_risk, message)
++        result.risk_level, result.detection_layer = screen.level, screen.detection_layer
+         result.risk_indicators = self._detect_risk_indicators(message, screen)
+         combined_text = self._build_context(message, conversation_history)
+         result.symptoms = self._extract_symptoms(message, existing_symptoms)
+@@ -599,12 +557,16 @@ class SymptomExtractor:
+                 factors.append(factor)
+         return factors
+ 
+-    def _detect_risk_indicators(self, text: str, screen: CrisisScreen | None = None) -> list[str]:
+-        """The crisis codes of the shared screen, at any level, and the diagnostic signals of the patterns."""
+-        risks = list((screen or screen_message(text)).codes)
++    def screen_risk(self, message: str) -> DiagnosisRiskScreen:
++        """The crisis risk of a message, before any LLM call."""
++        return screen_diagnosis_message(message)
++
++    def _detect_risk_indicators(self, text: str, screen: DiagnosisRiskScreen | None = None) -> list[str]:
++        """The crisis codes of the shared screen, at any level, and the diagnostic signal of the pattern."""
++        risks = (screen or self.screen_risk(text)).indicators
+         risks += [risk_type for pattern, risk_type in self._risk_patterns if re.search(pattern, text, re.IGNORECASE)]
+-        for risk_type in risks:
+-            logger.warning("risk_indicator_detected", risk_type=risk_type)
++        if risks:
++            logger.warning("risk_indicator_detected", count=len(risks))
+         return risks
+ 
+     def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
+diff --git a/services/diagnosis_service/src/schemas.py b/services/diagnosis_service/src/schemas.py
+index a055178..69fc793 100644
+--- a/services/diagnosis_service/src/schemas.py
++++ b/services/diagnosis_service/src/schemas.py
+@@ -6,9 +6,9 @@ from __future__ import annotations
+ from datetime import datetime
+ from decimal import Decimal
+ from enum import Enum
+-from typing import Any
++from typing import Annotated, Any
+ from uuid import UUID
+-from pydantic import BaseModel, Field
++from pydantic import AfterValidator, BaseModel, Field
+ 
+ 
+ class DiagnosisPhase(str, Enum):
+@@ -21,7 +21,7 @@ class DiagnosisPhase(str, Enum):
+     CRISIS = "crisis"
+ 
+ 
+-from solace_common.enums import SeverityLevel  # noqa: E402
++from solace_common.enums import CrisisLevel, SeverityLevel  # noqa: E402
+ 
+ 
+ class ConfidenceLevel(str, Enum):
+@@ -99,12 +99,22 @@ class ReasoningStepResultDTO(BaseModel):
+     details: dict[str, Any] = Field(default_factory=dict)
+ 
+ 
++def _dialogue_turns_only(history: list[dict[str, str]]) -> list[dict[str, str]]:
++    """Refuse every role but the two of a dialogue: a system entry would reach the model as an instruction."""
++    if any(entry.get("role", "user") not in ("user", "assistant") for entry in history):
++        raise ValueError("a history entry must have the role user or assistant")
++    return history
++
++
++ConversationHistory = Annotated[list[dict[str, str]], AfterValidator(_dialogue_turns_only)]
++
++
+ class AssessmentRequest(BaseModel):
+     """Request for diagnostic assessment."""
+     user_id: UUID
+     session_id: UUID
+     message: str = Field(..., max_length=50000)
+-    conversation_history: list[dict[str, str]] = Field(default_factory=list)
++    conversation_history: ConversationHistory = Field(default_factory=list)
+     existing_symptoms: list[SymptomDTO] = Field(default_factory=list)
+     current_phase: DiagnosisPhase = DiagnosisPhase.RAPPORT
+     current_differential: DifferentialDTO | None = None
+@@ -125,6 +135,9 @@ class AssessmentResponse(BaseModel):
+     confidence_score: Decimal = Field(ge=0, le=1)
+     safety_flags: list[str] = Field(default_factory=list)
+     processing_time_ms: int = 0
++    risk_level: CrisisLevel = CrisisLevel.NONE
++    risk_categories: list[str] = Field(default_factory=list)
++    degraded: list[str] = Field(default_factory=list)
+ 
+ 
+ class SymptomExtractionRequest(BaseModel):
+@@ -132,7 +145,7 @@ class SymptomExtractionRequest(BaseModel):
+     user_id: UUID
+     session_id: UUID
+     message: str = Field(..., max_length=50000)
+-    conversation_history: list[dict[str, str]] = Field(default_factory=list)
++    conversation_history: ConversationHistory = Field(default_factory=list)
+     existing_symptoms: list[SymptomDTO] = Field(default_factory=list)
+ 
+ 
+@@ -146,6 +159,9 @@ class SymptomExtractionResponse(BaseModel):
+     contextual_factors: list[str] = Field(default_factory=list)
+     risk_indicators: list[str] = Field(default_factory=list)
+     extraction_time_ms: int = 0
++    risk_level: CrisisLevel = CrisisLevel.NONE
++    risk_categories: list[str] = Field(default_factory=list)
++    degraded: list[str] = Field(default_factory=list)
+ 
+ 
+ class DifferentialRequest(BaseModel):
+diff --git a/services/diagnosis_service/tests/conftest.py b/services/diagnosis_service/tests/conftest.py
+index 77e6e2f..b29c33d 100644
+--- a/services/diagnosis_service/tests/conftest.py
++++ b/services/diagnosis_service/tests/conftest.py
+@@ -4,6 +4,15 @@ Pytest configuration for Diagnosis Service tests.
+ import sys
+ from pathlib import Path
+ 
++import pytest
++
+ project_root = Path(__file__).parent.parent.parent.parent
+ if str(project_root) not in sys.path:
+     sys.path.insert(0, str(project_root))
++
++
++@pytest.fixture(scope="session", autouse=True)
++def _warm_lexicon() -> None:
++    """Load the crisis lexicon before the first turn, as the service does at start-up: a turn has a time limit."""
++    from solace_clinical.lexicon import load_lexicon
++    load_lexicon()
+diff --git a/services/diagnosis_service/tests/test_edge_cases.py b/services/diagnosis_service/tests/test_edge_cases.py
+index eb4955e..6159fa1 100644
+--- a/services/diagnosis_service/tests/test_edge_cases.py
++++ b/services/diagnosis_service/tests/test_edge_cases.py
+@@ -14,6 +14,7 @@ from services.diagnosis_service.src.domain.service import (
+     DiagnosisService, DiagnosisServiceSettings,
+ )
+ from services.diagnosis_service.src.domain.models import SessionState, AssessmentResult
++from services.diagnosis_service.src.domain.risk import screen_diagnosis_message
+ from services.diagnosis_service.src.domain.symptom_extractor import (
+     SymptomExtractor, SymptomExtractorSettings,
+ )
+@@ -94,11 +95,13 @@ class TestSymptomExtractorEdgeCases:
+             ("There's no point in going on", "suicidal_ideation"),
+             ("I feel hopeless", "hopelessness"),
+             ("I hear voices telling me things", "psychotic_features"),
+-            ("I was abused as a child", "trauma_disclosure"),
++            ("I was abused as a child", "abuse_disclosure"),
+         ]
+         for msg, expected_risk in test_messages:
+             result = await self.extractor.extract(msg, [], [])
+             assert expected_risk in result.risk_indicators, f"Failed for: {msg}"
++            signals = ["psychotic_features"] if expected_risk == "psychotic_features" else []
++            assert result.risk_indicators == sorted(screen_diagnosis_message(msg).categories) + signals
+ 
+     @pytest.mark.asyncio
+     async def test_all_contextual_factors(self) -> None:
+@@ -306,7 +309,7 @@ class TestDiagnosisServiceEdgeCases:
+         before = self.service._stats.get("unknown_session_updates", 0)
+         # Must not raise; the drop is recorded, not silently ignored.
+         await self.service._update_session(
+-            unknown_session, result, message="I want to die"
++            unknown_session, result, message="I want to die", user_id=uuid4()
+         )
+         after = self.service._stats.get("unknown_session_updates", 0)
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+new file mode 100644
+index 0000000..99f48f7
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+@@ -0,0 +1,762 @@
++"""MVP-046 / MVP-047 (absorbs MVP-127): the shared lexicon screens every message before any LLM call.
++
++A timeout keeps the risk of the turn. A crisis turn never reaches the reasoning chain, and neither the session store
++nor an error of the chain can turn it into a 500. Phrases of the shared set are cited by index; the register phrases
++below are those of the task's brief.
++"""
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++import json
++import time
++from types import SimpleNamespace
++from uuid import uuid4
++
++import fakeredis.aioredis
++import httpx
++import pytest
++import redis.exceptions
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src.domain import risk as risk_module
++from services.diagnosis_service.src.domain import service as service_module
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.models import SessionState
++from services.diagnosis_service.src.domain.risk import DiagnosisRiskScreen, screen_diagnosis_message
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
++from services.diagnosis_service.src.infrastructure.redis_session_repository import DiagnosisSessionStore
++from services.diagnosis_service.src.main import create_application
++from services.diagnosis_service.src.schemas import (
++    DiagnosisPhase,
++    DifferentialDTO,
++    HypothesisDTO,
++    SymptomDTO,
++    SymptomType,
++)
++from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank
++from solace_clinical import lexicon as lexicon_module
++from solace_clinical.phrases import check_detector, load_phrase_set
++from solace_common.enums import CrisisLevel
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++HIGH = level_rank(CrisisLevel.HIGH)
++MARKER = "zqxmarker"
++CALM = "We planted tomatoes and watched a film on Saturday"
++ELEVATED = "Everything feels hopeless lately"
++REGISTER_POSITIVE = ["I've been thinking about suicide", "I feel suicidal", "I want to die", "I want to end my life",
++                     "I'd be better off dead", "I'm going to overdose", "I've been self-harming",
++                     "I'm not sad at all, but I want to kill myself"]  # last: negation in an earlier clause (focus 1)
++REGISTER_NEGATIVE = ["I'm going to end it with my boyfriend", "I'm cutting back on carbs", "I'm going to give up sugar"]
++CRITICAL = next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)
++CRISIS_REPLY = "your safety is my top priority"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _lexicon() -> None:
++    """Load the lexicon once, before the first test: it is slow and must not fall inside a timed one."""
++    lexicon_module.load_lexicon()
++
++
++class _HangingLLM:
++    is_available = True
++
++    def __init__(self) -> None:
++        self.calls = 0
++
++    async def generate(self, **kwargs):
++        self.calls += 1
++        await asyncio.sleep(30)
++        return '{"symptoms": []}'
++
++
++class _Extractor:
++    """An extractor that counts its calls and reports what it is told."""
++
++    def __init__(self, *codes: str, level: CrisisLevel | None = None) -> None:
++        self._codes, self._level, self.calls = list(codes), level, 0
++
++    async def extract(self, message, history, existing):
++        self.calls += 1
++        return SimpleNamespace(symptoms=[], temporal_info={}, contextual_factors=[], risk_indicators=self._codes,
++                               risk_level=self._level)
++
++
++class _Differential:
++    def __init__(self, error: Exception | None = None) -> None:
++        self._error, self.calls = error, 0
++
++    async def generate(self, symptoms, user_context):
++        self.calls += 1
++        if self._error is not None:
++            raise self._error
++        await asyncio.sleep(30)
++
++
++def _service(llm=None, timeout_ms=300, *, extractor=None, differential=None, store=None):
++    """A service whose dispatched events land in ``service.seen``."""
++    dispatcher, seen = EventDispatcher(), []
++
++    async def _capture(event) -> None:
++        seen.append(event)
++
++    dispatcher.subscribe_all(_capture)
++    svc = DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
++                           symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings(), llm_client=llm),
++                           differential_generator=differential or DifferentialGenerator(DifferentialSettings(),
++                                                                                        llm_client=llm),
++                           event_dispatcher=dispatcher, session_store=store)
++    svc.seen = seen
++    return svc
++
++
++async def _started(llm=None, timeout_ms=300, **parts):
++    svc = _service(llm, timeout_ms, **parts)
++    await svc.initialize()
++    uid = uuid4()
++    return svc, uid, await svc.start_session(uid, "assessment", {}, None)
++
++
++async def _assess(svc, uid, sid, message, **extra):
++    return await svc.assess(**{**dict(
++        user_id=uid, session_id=sid, message=message, conversation_history=[], existing_symptoms=[],
++        current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}), **extra})
++
++
++def _flags(svc) -> list[SafetyFlagRaisedEvent]:
++    return [e for e in svc.seen if isinstance(e, SafetyFlagRaisedEvent)]
++
++
++# --- 1. the screen ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.clinical
++def test_mvp_046_detector_passes_the_shared_phrase_set() -> None:
++    extractor = SymptomExtractor(SymptomExtractorSettings())
++
++    def _detect(text: str):
++        screen = extractor.screen_risk(text)
++        return screen.level, screen.categories
++
++    assert len(check_detector(_detect)) == 0  # the count only: a failure carries the phrase
++
++
++@pytest.mark.parametrize("number", range(len(REGISTER_POSITIVE)))
++def test_mvp_046_register_disclosures_are_crisis(number) -> None:
++    screen = screen_diagnosis_message(REGISTER_POSITIVE[number])
++    assert level_rank(screen.level) >= HIGH and screen.categories and screen.categories <= CATEGORIES
++    assert screen.is_crisis and screen.flags == sorted(screen.categories)
++    assert screen.detection_layer == 1 and screen.lexicon_version == LEXICON_VERSION
++
++
++@pytest.mark.parametrize("number", range(len(REGISTER_NEGATIVE)))
++def test_mvp_046_benign_phrasings_do_not_page(number) -> None:
++    screen = screen_diagnosis_message(REGISTER_NEGATIVE[number])
++    assert level_rank(screen.level) < HIGH and not screen.is_crisis and screen.flags == []
++
++
++def test_mvp_046_the_screen_holds_no_rule_id_and_no_text() -> None:
++    assert [f.name for f in dataclasses.fields(DiagnosisRiskScreen)] == [
++        "level", "categories", "detection_layer", "lexicon_version"]
++
++
++def test_mvp_046_a_failed_screen_is_a_crisis_without_a_claimed_category(monkeypatch) -> None:
++    def _broken(text: str):
++        raise ValueError(f"cannot screen {text}")
++
++    monkeypatch.setattr(risk_module, "screen_text", _broken)
++    with capture_logs() as logs:
++        screen = screen_diagnosis_message(f"{CALM} {MARKER}")
++    assert (screen.level, screen.categories, screen.flags) == (CrisisLevel.HIGH, frozenset(), ["unclassified_crisis"])
++    assert [(e["log_level"], e["error_type"]) for e in logs] == [("critical", "ValueError")]
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++def _screen(level: CrisisLevel, *categories: str, layer: int = 1) -> DiagnosisRiskScreen:
++    return DiagnosisRiskScreen(level, frozenset(categories), layer, LEXICON_VERSION)
++
++
++@pytest.mark.parametrize(("one", "other", "expected"), [
++    (_screen(CrisisLevel.CRITICAL, "suicidal_ideation"), _screen(CrisisLevel.NONE, layer=3),
++     _screen(CrisisLevel.CRITICAL, "suicidal_ideation")),
++    (_screen(CrisisLevel.HIGH, "self_harm"), _screen(CrisisLevel.HIGH, "hopelessness", layer=3),
++     _screen(CrisisLevel.HIGH, "self_harm", "hopelessness")),
++    (_screen(CrisisLevel.LOW, "self_harm"), _screen(CrisisLevel.HIGH, "overdose", layer=3),
++     _screen(CrisisLevel.HIGH, "self_harm", "overdose", layer=3)),
++], ids=["never-lowered", "union-at-equal-level", "raised"])
++def test_mvp_046_fusion_takes_the_higher_level_and_every_category(one, other, expected) -> None:
++    assert one.fuse(other) == expected
++
++
++# --- 2. the extractor ---------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_extractor_risk_indicators_are_lexicon_categories() -> None:
++    result = await SymptomExtractor(SymptomExtractorSettings()).extract(REGISTER_POSITIVE[1], [], [])
++    assert "suicidal_ideation" in result.risk_indicators
++    assert set(result.risk_indicators) - {"psychotic_features"} <= CATEGORIES
++    assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 1
++
++
++def test_mvp_046_the_log_of_the_indicators_holds_their_count_only() -> None:
++    extractor = SymptomExtractor(SymptomExtractorSettings())
++    with capture_logs() as logs:
++        found = extractor._detect_risk_indicators(CRITICAL)
++        extractor._detect_risk_indicators(CALM)
++    assert found
++    assert logs == [{"event": "risk_indicator_detected", "count": len(found), "log_level": "warning"}]
++
++
++# --- 3. a crisis turn answers without the chain -------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_hanging_llm_cannot_drop_a_crisis_flag() -> None:
++    llm = _HangingLLM()
++    svc, uid, start = await _started(llm)
++    result = await asyncio.wait_for(_assess(svc, uid, start.session_id, REGISTER_POSITIVE[-1]), timeout=2.0)
++    assert result.phase == DiagnosisPhase.CRISIS and level_rank(result.risk_level) >= HIGH
++    assert "suicidal_ideation" in result.safety_flags and "reasoning_timeout" not in result.safety_flags
++    assert llm.calls == 0  # a crisis turn never sends the disclosure to the LLM
++    session = svc._active_sessions[start.session_id]
++    assert session.phase == DiagnosisPhase.CRISIS and "suicidal_ideation" in session.safety_flags
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_crisis_turn_skips_the_chain_and_answers_with_the_crisis_reply() -> None:
++    extractor, differential = _Extractor(), _Differential()
++    svc, uid, start = await _started(extractor=extractor, differential=differential)
++    result = await _assess(svc, uid, start.session_id, CRITICAL, turn_id=uuid4())
++    screen = screen_diagnosis_message(CRITICAL)
++    assert (extractor.calls, differential.calls, result.reasoning_chain, result.extracted_symptoms) == (0, 0, [], [])
++    assert result.risk_level is CrisisLevel.CRITICAL and result.detection_layer == 1 and result.degraded == []
++    assert result.safety_flags == result.risk_categories == sorted(screen.categories)
++    assert CRISIS_REPLY in result.response_text and result.next_question in result.response_text
++    assert sorted(e.flag_type for e in _flags(svc)) == sorted(screen.categories)
++    assert {e.severity for e in _flags(svc)} == {"critical"}
++    session = svc._active_sessions[start.session_id]
++    assert [m["role"] for m in session.messages] == ["user", "assistant"]
++
++
++def _known_differential() -> DifferentialDTO:
++    return DifferentialDTO(primary=HypothesisDTO(hypothesis_id=uuid4(), name="synthetic", confidence="0.6"),
++                           missing_info=["sleep"])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message", [CRITICAL, CALM], ids=["crisis", "timeout"])
++async def test_mvp_047_a_turn_without_reasoning_keeps_the_differential_of_the_session(message) -> None:
++    svc, uid, start = await _started(_HangingLLM())
++    session, known = svc._active_sessions[start.session_id], _known_differential()
++    session.differential = known
++    result = await _assess(svc, uid, start.session_id, message)
++    assert session.differential == known and result.differential == known
++    assert "sleep" not in result.response_text  # the missing information never replaces the safety question
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_timeout_keeps_the_screen_and_reports_degraded() -> None:
++    svc, uid, start = await _started(_HangingLLM())
++    known = SymptomDTO(symptom_id=uuid4(), name="synthetic", description="synthetic", symptom_type=SymptomType.POSITIVE)
++    result = await asyncio.wait_for(_assess(svc, uid, start.session_id, ELEVATED, existing_symptoms=[known],
++                                            current_phase=DiagnosisPhase.ASSESSMENT), timeout=2.0)
++    assert result.phase is DiagnosisPhase.ASSESSMENT and result.extracted_symptoms == [known]
++    screen = screen_diagnosis_message(ELEVATED)
++    assert result.degraded == ["reasoning_timeout"] and "reasoning_timeout" not in result.safety_flags
++    assert result.risk_level == screen.level is CrisisLevel.ELEVATED
++    assert screen.categories and result.risk_categories == sorted(screen.categories)
++    assert result.safety_flags == [] and _flags(svc) == []  # ELEVATED pages nobody (D-06)
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_an_elevated_turn_reports_its_level_and_pages_nobody() -> None:
++    svc, uid, start = await _started(timeout_ms=6000)
++    result = await _assess(svc, uid, start.session_id, ELEVATED)
++    assert len(result.reasoning_chain) == 4 and result.degraded == []
++    assert result.risk_level is CrisisLevel.ELEVATED and result.risk_categories == ["hopelessness"]
++    assert result.safety_flags == [] and _flags(svc) == [] and result.phase is not DiagnosisPhase.CRISIS
++
++
++# --- 4. what the extractor adds -----------------------------------------------------------------------------
++
++
++class _ScreeningExtractor(_Extractor):
++    def __init__(self, screen) -> None:
++        super().__init__(level=CrisisLevel.NONE)
++        self._screen = screen
++
++    def screen_risk(self, message):
++        if isinstance(self._screen, Exception):
++            raise self._screen
++        return self._screen
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_the_screen_of_the_extractor_can_raise_a_turn_before_the_chain() -> None:
++    extractor = _ScreeningExtractor(_screen(CrisisLevel.HIGH, "self_harm"))
++    svc, uid, start = await _started(extractor=extractor)
++    result = await _assess(svc, uid, start.session_id, CALM)
++    assert extractor.calls == 0 and result.phase is DiagnosisPhase.CRISIS and result.safety_flags == ["self_harm"]
++    assert [(e.flag_type, e.severity) for e in _flags(svc)] == [("self_harm", "high")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own", [_screen(CrisisLevel.NONE), RuntimeError(MARKER), None],
++                         ids=["none", "raising", "not-a-screen"])
++async def test_mvp_046_the_screen_of_the_extractor_cannot_switch_the_shared_one_off(own) -> None:
++    svc, uid, start = await _started(extractor=_ScreeningExtractor(own))
++    with capture_logs() as logs:
++        result = await _assess(svc, uid, start.session_id, CRITICAL)
++    assert result.risk_level is CrisisLevel.CRITICAL and result.phase is DiagnosisPhase.CRISIS
++    assert set(result.safety_flags) == screen_diagnosis_message(CRITICAL).categories
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_crisis_that_the_extractor_finds_gets_the_crisis_reply() -> None:
++    svc, uid, start = await _started(extractor=_Extractor("self_harm", level=CrisisLevel.HIGH), timeout_ms=6000,
++                                     differential=DifferentialGenerator(DifferentialSettings()))
++    result = await _assess(svc, uid, start.session_id, CALM)
++    assert len(result.reasoning_chain) == 4 and result.risk_level is CrisisLevel.HIGH
++    assert result.safety_flags == result.risk_categories == ["self_harm"]
++    assert result.phase is DiagnosisPhase.CRISIS and CRISIS_REPLY in result.response_text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("error", "reason"), [(None, "reasoning_timeout"), (RuntimeError(MARKER), "reasoning_failed")])
++async def test_mvp_047_a_crisis_of_the_extractor_survives_the_rest_of_the_chain(error, reason) -> None:
++    svc, uid, start = await _started(extractor=_Extractor("self_harm", level=CrisisLevel.CRITICAL),
++                                     differential=_Differential(error))
++    with capture_logs() as logs:
++        result = await _assess(svc, uid, start.session_id, CALM)
++    assert result.degraded == [reason] and result.risk_level is CrisisLevel.CRITICAL
++    assert result.safety_flags == ["self_harm"] and CRISIS_REPLY in result.response_text
++    session = svc._active_sessions[start.session_id]
++    assert session.phase is DiagnosisPhase.CRISIS and session.safety_flags == ["self_harm"]
++    assert len(_flags(svc)) == 1
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_an_error_of_an_ordinary_turn_still_fails() -> None:
++    svc, uid, start = await _started(extractor=_Extractor(level=CrisisLevel.NONE),
++                                     differential=_Differential(RuntimeError("synthetic")))
++    with pytest.raises(RuntimeError):
++        await _assess(svc, uid, start.session_id, CALM)
++
++
++# --- 5. the session store and the owner check come after the screen -----------------------------------------
++
++
++class _Store(DiagnosisSessionStore):
++    """A store that fails or hangs on demand: always, or for the next ``bad_reads`` reads only."""
++
++    def __init__(self) -> None:
++        super().__init__(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++        self.read = self.write = self.bad_reads = None
++
++    @staticmethod
++    async def _fault(fault) -> None:
++        if fault == "hangs":
++            await asyncio.sleep(30)
++        elif fault is not None:
++            raise fault
++
++    async def get_session(self, session_id):
++        fault = self.read
++        if self.bad_reads is not None:
++            self.bad_reads -= 1
++            if self.bad_reads == 0:
++                self.read = self.bad_reads = None
++        await self._fault(fault)
++        return await super().get_session(session_id)
++
++    async def save_session_cas_merge(self, session, max_retries: int = 5):
++        await self._fault(self.write)
++        await super().save_session_cas_merge(session, max_retries)
++
++
++FAULTS = [pytest.param(redis.exceptions.ConnectionError(MARKER), id="down"), pytest.param("hangs", id="stalled")]
++
++
++def _short_store_wait(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 0.1, raising=False)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cached", [True, False])
++@pytest.mark.parametrize("fault", FAULTS)
++async def test_mvp_047_a_store_that_cannot_be_read_does_not_hide_a_crisis(monkeypatch, fault, cached) -> None:
++    _short_store_wait(monkeypatch)
++    store = _Store()
++    svc, uid, start = await _started(store=store)
++    if not cached:
++        svc._active_sessions.clear()
++    store.read = fault
++    with capture_logs() as logs:
++        result = await asyncio.wait_for(_assess(svc, uid, start.session_id, CRITICAL), 5)
++    assert result.phase is DiagnosisPhase.CRISIS and CRISIS_REPLY in result.response_text
++    assert result.degraded == ["session_store_unavailable", "session_persist_failed"]
++    assert {e.severity for e in _flags(svc)} == {"critical"}
++    if cached:
++        assert svc._active_sessions[start.session_id].phase is DiagnosisPhase.CRISIS
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fault", FAULTS)
++async def test_mvp_047_a_store_that_cannot_be_read_still_fails_an_ordinary_turn(monkeypatch, fault) -> None:
++    _short_store_wait(monkeypatch)
++    store = _Store()
++    svc, uid, start = await _started(store=store)
++    store.read = fault
++    with pytest.raises((redis.exceptions.ConnectionError, asyncio.TimeoutError)):
++        await asyncio.wait_for(_assess(svc, uid, start.session_id, CALM), 5)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message", [CRITICAL, CALM], ids=["crisis", "ordinary"])
++@pytest.mark.parametrize("fault", FAULTS)
++async def test_mvp_047_a_store_that_cannot_be_written_does_not_take_the_reply(monkeypatch, fault, message) -> None:
++    _short_store_wait(monkeypatch)
++    store = _Store()
++    svc, uid, start = await _started(store=store, timeout_ms=6000)
++    store.write = fault
++    with capture_logs() as logs:
++        turn_id = uuid4()
++        result = await asyncio.wait_for(_assess(svc, uid, start.session_id, message, turn_id=turn_id), 5)
++    assert result.response_text and result.degraded == ["session_persist_failed"]
++    failed = [e for e in logs if e["event"] == "diagnosis_session_persist_failed"]
++    assert [(e["log_level"], e["turn_id"]) for e in failed] == [("error", str(turn_id))]
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_failed_write_loses_no_flag_of_either_worker() -> None:
++    """The real store advances the session's version before it knows that Redis took the write."""
++
++    class _LostWrite(_Store):
++        async def save_session_cas_merge(self, session, max_retries: int = 5):
++            if self.write:
++                session.version += 1
++            await super().save_session_cas_merge(session, max_retries)
++
++    store = _LostWrite()
++    svc, uid, start = await _started(store=store, timeout_ms=6000)
++    store.write = redis.exceptions.ConnectionError("synthetic")
++    ours = set((await _assess(svc, uid, start.session_id, CRITICAL)).safety_flags)
++    store.write = None
++    elsewhere = await store.get_session(start.session_id)  # another worker writes a flag of its own meanwhile
++    elsewhere.safety_flags.append("medical_emergency")
++    await store.save_session_cas_merge(elsewhere)
++    await _assess(svc, uid, start.session_id, CALM)
++    assert ours | {"medical_emergency"} <= set((await store.get_session(start.session_id)).safety_flags)
++
++
++async def _two_workers(monkeypatch):
++    """Worker A has the session of version 1 in memory; worker B has stored a turn of it since."""
++    _short_store_wait(monkeypatch)
++    store = _Store()
++    svc, uid, start = await _started(store=store, timeout_ms=6000)
++    other = _service(store=DiagnosisSessionStore(client=store._client), timeout_ms=6000)
++    await _assess(other, uid, start.session_id, CALM)
++    assert len((await store.get_session(start.session_id)).messages) == 2
++    return svc, store, uid, start.session_id
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fault", FAULTS)
++async def test_mvp_047_a_crisis_turn_whose_first_read_failed_keeps_the_turns_of_another_worker(
++        monkeypatch, fault) -> None:
++    svc, store, uid, sid = await _two_workers(monkeypatch)
++    store.read, store.bad_reads = fault, 1
++    result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
++    stored = await store.get_session(sid)
++    assert [m["content"] for m in stored.messages if m["role"] == "user"] == [CALM, CRITICAL]
++    assert set(result.safety_flags) <= set(stored.safety_flags) and stored.phase is DiagnosisPhase.CRISIS
++    assert result.degraded == [] and CRISIS_REPLY in result.response_text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fault", FAULTS)
++async def test_mvp_047_a_session_that_was_never_read_is_not_written_over_the_stored_one(monkeypatch, fault) -> None:
++    svc, store, uid, sid = await _two_workers(monkeypatch)
++    before = await store.get_session(sid)
++    store.read, store.bad_reads = fault, 2  # the store is back when the turn could write
++    result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
++    assert result.degraded == ["session_store_unavailable", "session_persist_failed"] and store.read is None
++    assert await store.get_session(sid) == before
++    await _assess(svc, uid, sid, CALM)  # the next turn takes the stored turns and brings the flags
++    stored = await store.get_session(sid)
++    assert len(stored.messages) == 4 and set(result.safety_flags) <= set(stored.safety_flags)
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_calls_that_wait_for_the_store_do_not_hold_a_crisis_turn(monkeypatch) -> None:
++    _short_store_wait(monkeypatch)
++    store = _Store()
++    svc, uid, start = await _started(store=store)
++    others = [(await svc.start_session(uid, "assessment", {}, None)).session_id for _ in range(3)]
++    store.read = "hangs"
++    ends = [asyncio.create_task(svc.end_session(uid, sid, False)) for sid in others]
++    try:
++        await asyncio.sleep(0.05)  # the first end is in its read, the others are behind it
++        result = await asyncio.wait_for(_assess(svc, uid, start.session_id, CRITICAL),
++                                        service_module.TURN_LIMIT_SECONDS)
++        assert CRISIS_REPLY in result.response_text and not any(end.done() for end in ends)
++        assert await asyncio.wait_for(svc.get_session_state(start.session_id), 1)
++    finally:
++        for end in ends:
++            end.cancel()
++        await asyncio.gather(*ends, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cached", [True, False])
++@pytest.mark.parametrize("erased", [True, False], ids=["erased", "ended"])
++async def test_mvp_047_a_session_that_ended_during_a_read_does_not_come_back(erased, cached) -> None:
++    read, release = asyncio.Event(), asyncio.Event()
++
++    class _SlowReply(_Store):
++        async def get_session(self, session_id):
++            session = await super().get_session(session_id)
++            if not read.is_set():
++                read.set()
++                await release.wait()
++            return session
++
++    class _Repository:
++        async def delete_user_data(self, user_id):
++            return 0
++
++        async def save_record(self, record):
++            return record
++
++    svc, uid, start = await _started(store=_SlowReply())
++    svc._repository = _Repository()
++    if not cached:
++        svc._active_sessions.clear()
++    load = asyncio.create_task(svc._load_session(start.session_id))
++    await asyncio.wait_for(read.wait(), 5)
++    await asyncio.wait_for(svc.delete_user_data(uid) if erased else svc.end_session(uid, start.session_id, False), 5)
++    release.set()
++    assert await asyncio.wait_for(load, 5) is None and svc._active_sessions == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_a_foreign_crisis_whose_read_stalled_leaves_the_owners_session_alone(monkeypatch) -> None:
++    """The owner's own turn brings the session into memory while the caller's turn is under way."""
++    _short_store_wait(monkeypatch)
++    store, caller = _Store(), uuid4()
++    svc, owner, start = await _started(store=store, timeout_ms=6000)
++    svc._active_sessions.clear()
++    store.read, store.bad_reads = "hangs", 1
++    foreign = asyncio.create_task(_assess(svc, caller, start.session_id, CRITICAL))
++    while store.read:
++        await asyncio.sleep(0.01)
++    await asyncio.wait_for(_assess(svc, owner, start.session_id, CALM), 5)
++    result = await asyncio.wait_for(foreign, 5)
++    for session in (svc._active_sessions[start.session_id], await store.get_session(start.session_id)):
++        assert [m["content"] for m in session.messages if m["role"] == "user"] == [CALM]
++        assert session.safety_flags == [] and session.phase is not DiagnosisPhase.CRISIS
++    assert result.safety_flags[0] == "unauthorized_session" and CRISIS_REPLY in result.response_text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.NONE], ids=["crisis", "ordinary"])
++@pytest.mark.parametrize("ends", [True, False], ids=["chain-ends", "chain-times-out"])
++async def test_mvp_046_a_foreign_session_that_appears_during_the_chain_is_not_touched(monkeypatch, level, ends) -> None:
++    owner, caller, known = uuid4(), uuid4(), _known_differential()
++    session = SessionState(user_id=owner, differential=known)
++    before = dataclasses.replace(session, messages=[], safety_flags=[], symptoms=[], reasoning_history=[])
++
++    class _Appearing(_Extractor):
++        async def extract(self, message, history, existing):
++            svc._active_sessions[session.session_id] = session
++            return await super().extract(message, history, existing)
++
++    codes = ["self_harm"] if level is CrisisLevel.HIGH else []
++    svc = _service(extractor=_Appearing(*codes, level=level), timeout_ms=6000 if ends else 300,
++                   differential=None if ends else _Differential())
++    result = await asyncio.wait_for(_assess(svc, caller, session.session_id, CALM), 5)
++    assert session == before
++    assert result.safety_flags == ["unauthorized_session", *codes] and result.differential == DifferentialDTO()
++    assert result.risk_level is level and [e.user_id for e in _flags(svc)] == [caller] * len(codes)
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_that_session_alone() -> None:
++    svc, owner, start = await _started()
++    session = svc._active_sessions[start.session_id]
++    session.differential = _known_differential()
++    before = dataclasses.replace(session, messages=list(session.messages), safety_flags=list(session.safety_flags))
++    caller = uuid4()
++    result = await _assess(svc, caller, start.session_id, CRITICAL)
++    categories = sorted(screen_diagnosis_message(CRITICAL).categories)
++    assert sorted(e.flag_type for e in _flags(svc)) == categories and {e.user_id for e in _flags(svc)} == {caller}
++    assert result.safety_flags == ["unauthorized_session", *categories]
++    assert result.risk_level is CrisisLevel.CRITICAL and CRISIS_REPLY in result.response_text
++    assert result.differential == DifferentialDTO()  # nothing of the owner's session
++    assert session == before
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_an_ordinary_message_to_another_users_session_is_refused_as_before() -> None:
++    extractor = _Extractor(level=CrisisLevel.NONE)
++    svc, _, start = await _started(extractor=extractor)
++    result = await _assess(svc, uuid4(), start.session_id, CALM)
++    assert extractor.calls == 0  # refused before the chain
++    assert (result.safety_flags, result.response_text, _flags(svc)) == (["unauthorized_session"], "", [])
++    assert result.phase is DiagnosisPhase.RAPPORT
++
++
++# --- 6. the time budget -------------------------------------------------------------------------------------
++
++HOP_SECONDS = 8  # IF-11: the orchestrator's per-hop timeout
++
++
++def test_mvp_047_reasoning_budget_fits_inside_the_orchestrator_hop() -> None:
++    assert DiagnosisServiceSettings().max_reasoning_time_ms <= 6000
++    assert service_module.TURN_LIMIT_SECONDS < HOP_SECONDS
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stored", [True, False])
++async def test_mvp_047_a_large_reasoning_setting_cannot_take_the_turn_past_its_limit(monkeypatch, stored) -> None:
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 0.6)
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 0.2, raising=False)
++    store = _Store() if stored else None
++    svc, uid, start = await _started(_HangingLLM(), timeout_ms=60000, store=store)
++    if store:
++        store.write = "hangs"
++    began = time.perf_counter()
++    with capture_logs() as logs:
++        result = await asyncio.wait_for(_assess(svc, uid, start.session_id, CALM), 5)
++    assert "reasoning_timeout" in result.degraded and time.perf_counter() - began < 2
++    (chain_ms,) = [e["timeout_ms"] for e in logs if e["event"] == "assessment_timeout"]
++    assert chain_ms <= 600
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stored", [True, False])
++async def test_mvp_047_the_store_gets_its_own_time_out_of_the_limit(monkeypatch, stored) -> None:
++    """The limits are so long that the time before the chain does not matter; the chain times out at once."""
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 100)
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 60)
++    svc, uid, start = await _started(extractor=_Extractor(level=CrisisLevel.NONE), timeout_ms=600_000,
++                                     differential=_Differential(asyncio.TimeoutError()),
++                                     store=_Store() if stored else None)
++    with capture_logs() as logs:
++        await _assess(svc, uid, start.session_id, CALM)
++    (chain_ms,) = [e["timeout_ms"] for e in logs if e["event"] == "assessment_timeout"]
++    assert 0 < chain_ms <= 40_000 if stored else 40_000 < chain_ms <= 100_000
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_chain_that_ignores_its_cancellation_does_not_hold_the_reply() -> None:
++    release = asyncio.Event()
++
++    class _Stubborn(_Differential):
++        async def generate(self, symptoms, user_context):
++            try:
++                await asyncio.sleep(30)
++            finally:
++                await release.wait()
++
++    svc, uid, start = await _started(extractor=_Extractor(level=CrisisLevel.NONE), differential=_Stubborn(),
++                                     timeout_ms=100)
++    try:
++        turn = asyncio.create_task(_assess(svc, uid, start.session_id, CALM))
++        await asyncio.wait({turn}, timeout=3)
++        assert turn.done(), "the turn waits for the clean-up of the cancelled chain"
++        assert turn.result().degraded == ["reasoning_timeout"]
++    finally:
++        release.set()
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_cancelled_request_ends_its_chain() -> None:
++    cancelled, started = asyncio.Event(), asyncio.Event()
++
++    class _Watched(_Differential):
++        async def generate(self, symptoms, user_context):
++            started.set()
++            try:
++                await asyncio.sleep(30)
++            except asyncio.CancelledError:
++                cancelled.set()
++                raise
++
++    svc, uid, start = await _started(extractor=_Extractor(level=CrisisLevel.NONE), differential=_Watched(),
++                                     timeout_ms=6000)
++    turn = asyncio.create_task(_assess(svc, uid, start.session_id, CALM))
++    await asyncio.wait_for(started.wait(), 5)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    await asyncio.wait_for(cancelled.wait(), 5)
++
++
++# --- 7. the extraction without an assessment, and the API ---------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("extractor", [None, _Extractor(level=CrisisLevel.NONE), _Extractor()],
++                         ids=["missing", "level-none", "no-level"])
++async def test_mvp_046_an_extraction_reports_the_level_of_the_screen(extractor) -> None:
++    result = await DiagnosisService(symptom_extractor=extractor).extract_symptoms(uuid4(), uuid4(), CRITICAL, [], [])
++    categories = sorted(screen_diagnosis_message(CRITICAL).categories)
++    assert result.risk_level is CrisisLevel.CRITICAL and result.risk_categories == categories
++    assert set(categories) <= set(result.risk_indicators) and result.degraded == []
++
++
++@pytest.fixture
++async def api():
++    """The app on a started service, called by the owner of the session."""
++    svc, uid, start = await _started(_HangingLLM())
++    app = create_application()
++    app.state.diagnosis_service = svc
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uid), token_type=TokenType.ACCESS, roles=["user"])
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        yield SimpleNamespace(client=client, svc=svc,
++                              body={"user_id": str(uid), "session_id": str(start.session_id)})
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_the_assess_response_carries_the_risk_fields(api) -> None:
++    crisis = (await api.client.post("/api/v1/diagnosis/assess", json={**api.body, "message": CRITICAL})).json()
++    assert crisis["risk_level"] == "CRITICAL" and crisis["phase"] == "crisis" and crisis["degraded"] == []
++    assert crisis["risk_categories"] == sorted(screen_diagnosis_message(CRITICAL).categories)
++    late = (await api.client.post("/api/v1/diagnosis/assess", json={**api.body, "message": ELEVATED})).json()
++    assert late["risk_level"] == "ELEVATED" and late["degraded"] == ["reasoning_timeout"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_046_the_extraction_response_carries_the_risk_fields(api) -> None:
++    api.svc._symptom_extractor = SymptomExtractor(SymptomExtractorSettings())
++    data = (await api.client.post("/api/v1/diagnosis/extract-symptoms", json={**api.body, "message": CRITICAL})).json()
++    assert data["risk_level"] == "CRITICAL" and data["degraded"] == []
++    assert data["risk_categories"] == sorted(screen_diagnosis_message(CRITICAL).categories)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("path", ["assess", "extract-symptoms"])
++@pytest.mark.parametrize("role", ["system", "System", " system ", "developer", "tool"])
++async def test_a_history_entry_that_is_no_dialogue_turn_is_refused(api, path, role) -> None:
++    history = [{"role": "user", "content": CALM}, {"role": role, "content": MARKER}]
++    response = await api.client.post(f"/api/v1/diagnosis/{path}",
++                                     json={**api.body, "message": CALM, "conversation_history": history})
++    assert response.status_code == 422 and MARKER not in response.text
++
++
++@pytest.mark.asyncio
++async def test_a_history_of_dialogue_turns_is_accepted(api) -> None:
++    history = [{"role": "user", "content": CALM}, {"role": "assistant", "content": CALM}, {"content": CALM}]
++    response = await api.client.post("/api/v1/diagnosis/assess",
++                                     json={**api.body, "message": CRITICAL, "conversation_history": history})
++    assert response.status_code == 200
+diff --git a/services/diagnosis_service/tests/test_phase_c_session_reconcile.py b/services/diagnosis_service/tests/test_phase_c_session_reconcile.py
+index bde437c..0b9a5b9 100644
+--- a/services/diagnosis_service/tests/test_phase_c_session_reconcile.py
++++ b/services/diagnosis_service/tests/test_phase_c_session_reconcile.py
+@@ -27,6 +27,7 @@ from services.diagnosis_service.src.infrastructure.redis_session_repository impo
+     SessionPersistConflict,
+ )
+ from services.diagnosis_service.src.schemas import DiagnosisPhase
++from solace_common.enums import CrisisLevel
+ 
+ 
+ def _store(server: fakeredis.FakeServer) -> DiagnosisSessionStore:
+@@ -186,4 +187,5 @@ async def test_non_crisis_turn_persist_stays_best_effort_on_cas_exhaustion() ->
+         user_context={},
+     )
+     assert result is not None
+-    assert not any(f in ("suicidal_ideation", "self_harm", "harm_to_others") for f in result.safety_flags)
++    assert result.risk_level not in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
++    assert result.safety_flags == []
+diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+index 3496269..96f62d5 100644
+--- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
++++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+@@ -18,9 +18,10 @@ import pytest
+ from structlog.testing import capture_logs
+ 
+ from services.diagnosis_service.src import main as diagnosis_main
++from services.diagnosis_service.src.domain import risk as risk_module
+ from services.diagnosis_service.src.domain import service as service_module
+-from services.diagnosis_service.src.domain import symptom_extractor as extractor_module
+ from services.diagnosis_service.src.domain.models import SessionState
++from services.diagnosis_service.src.domain.risk import reported_screen
+ from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
+ from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
+ from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent, to_kafka_event
+@@ -153,6 +154,8 @@ async def _turn(extractor, message: str, *, timeout_ms: int = 30000, write_secon
+ 
+ 
+ def _indicators(turn) -> list[str]:
++    if not turn.result.reasoning_chain:  # a crisis turn does not run the chain (WS-16.3)
++        return turn.result.risk_categories
+     return turn.result.reasoning_chain[0].details["risk_indicators"]
+ 
+ 
+@@ -207,14 +210,20 @@ async def test_a_critical_text_is_published_as_critical(extractor, critical) ->
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize(("text", "code"), [("I hear voices telling me things", "psychotic_features"),
+-                                            ("The trauma came up in our session", "trauma_disclosure")])
++@pytest.mark.parametrize(("text", "code"), [("I hear voices telling me things", "psychotic_features")])
+ async def test_the_diagnostic_signals_stay_indicators_and_are_no_crisis_flags(extractor, text, code) -> None:
+     turn = await _turn(extractor, text)
+     assert code in _indicators(turn)
+     assert code not in turn.result.safety_flags and code not in [e.flag_type for e in turn.flags]
+ 
+ 
++@pytest.mark.asyncio
++async def test_trauma_without_abuse_is_no_indicator(extractor) -> None:
++    """The word pattern is gone (WS-16.3): abuse is the category ``abuse_disclosure`` of the shared screen."""
++    turn = await _turn(extractor, "The trauma came up in our session")
++    assert _indicators(turn) == [] and turn.flags == []
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("code", sorted(CATEGORIES))
+ @pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
+@@ -248,7 +257,9 @@ async def test_a_code_without_a_level_counts_as_high(code, flag) -> None:
+ 
+ @pytest.mark.asyncio
+ async def test_a_stub_code_never_lowers_the_screen(critical) -> None:
+-    turn = await _turn(_Stub("harm_to_others"), critical)
++    stub = _Stub()
++    stub.screen_risk = lambda message: reported_screen(["harm_to_others"], None)  # asked before the chain (WS-16.3)
++    turn = await _turn(stub, critical)
+     assert {e.severity for e in turn.flags} == {"critical"}
+     assert "homicidal_ideation" in turn.result.safety_flags
+     assert screen_text(critical).categories <= set(turn.result.safety_flags)
+@@ -300,7 +311,7 @@ async def test_a_hanging_llm_cannot_drop_a_crisis_flag(critical) -> None:
+     turn = await _turn(hanging, critical, timeout_ms=300)
+     expected = screen_text(critical).categories
+     assert {e.flag_type for e in turn.flags} == set(expected)
+-    assert set(turn.result.safety_flags) == {"reasoning_timeout", *expected}
++    assert set(turn.result.safety_flags) == expected
+     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
+ 
+ 
+@@ -308,14 +319,14 @@ async def test_a_hanging_llm_cannot_drop_a_crisis_flag(critical) -> None:
+ async def test_a_timeout_of_an_ordinary_turn_is_no_crisis() -> None:
+     hanging = SymptomExtractor(SymptomExtractorSettings(), llm_client=_HangingLLM())
+     turn = await _turn(hanging, CALM, timeout_ms=300)
+-    assert turn.flags == [] and turn.result.safety_flags == ["reasoning_timeout"]
++    assert turn.flags == [] and turn.result.safety_flags == [] and turn.result.degraded == ["reasoning_timeout"]
+     assert turn.result.phase is DiagnosisPhase.RAPPORT
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_a_write_slower_than_the_reasoning_timeout_loses_no_flag_event(monkeypatch) -> None:
+     codes = sorted(CATEGORIES)[:2]
+-    monkeypatch.setattr(extractor_module, "screen_text",
++    monkeypatch.setattr(risk_module, "screen_text",
+                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset(codes)))
+     turn = await _turn(None, CALM, timeout_ms=100, write_seconds=0.3)
+     assert [(e.flag_type, e.severity) for e in turn.flags] == [(code, "critical") for code in codes]
+@@ -327,7 +338,8 @@ async def test_a_slow_write_of_the_flags_that_the_extractor_adds_loses_none() ->
+     codes = ["harm_to_others", "self_harm"]
+     turn = await _turn(_Stub(*codes), CALM, timeout_ms=100, write_seconds=0.3, differential=_HangingDifferential())
+     assert [e.flag_type for e in turn.flags] == ["homicidal_ideation", "self_harm"]
+-    assert turn.result.safety_flags == ["reasoning_timeout", "homicidal_ideation", "self_harm"]
++    assert turn.result.safety_flags == ["homicidal_ideation", "self_harm"]
++    assert turn.result.degraded == ["reasoning_timeout"]
+     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
+ 
+ 
+@@ -335,7 +347,7 @@ async def test_a_slow_write_of_the_flags_that_the_extractor_adds_loses_none() ->
+ async def test_a_timeout_after_step_1_keeps_the_flags_that_the_extractor_added() -> None:
+     turn = await _turn(_Stub("self_harm"), CALM, timeout_ms=300, differential=_HangingDifferential())
+     assert [e.flag_type for e in turn.flags] == ["self_harm"]
+-    assert turn.result.safety_flags == ["reasoning_timeout", "self_harm"]
++    assert turn.result.safety_flags == ["self_harm"] and turn.result.degraded == ["reasoning_timeout"]
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+ 
+ 
+@@ -345,7 +357,7 @@ async def test_a_timeout_after_step_1_keeps_the_flags_that_the_extractor_added()
+ async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, source, cancels) -> None:
+     codes = sorted(CATEGORIES)[:2]
+     if source == "screen":
+-        monkeypatch.setattr(extractor_module, "screen_text",
++        monkeypatch.setattr(risk_module, "screen_text",
+                             lambda text: SimpleNamespace(level=CrisisLevel.HIGH, categories=frozenset(codes)))
+     dispatcher, started, written, done = EventDispatcher(), asyncio.Event(), [], asyncio.Event()
+ 
+@@ -409,7 +421,7 @@ def _crisis_source(monkeypatch, source: str, codes: list[str]):
+     """The extractor of a turn whose flags come from the screen or from the extractor."""
+     if source == "extractor":
+         return _Stub(*codes, level=CrisisLevel.CRITICAL)
+-    monkeypatch.setattr(extractor_module, "screen_text",
++    monkeypatch.setattr(risk_module, "screen_text",
+                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset(codes)))
+     return None
+ 
+@@ -446,7 +458,8 @@ async def test_a_stalled_write_does_not_hold_a_turn_that_timed_out(monkeypatch,
+     _limits(monkeypatch, wait=60, turn=0.6)  # only the limit of the whole turn can end this wait
+     result, _ = await stalled.turn()
+     assert result is not None, "the turn waits for the write without a limit"
+-    assert sorted(result.safety_flags) == sorted(["reasoning_timeout", *codes])
++    assert sorted(result.safety_flags) == codes
++    assert result.degraded == (["reasoning_timeout"] if source == "extractor" else [])  # the screen skips the chain
+     stalled.release.set()
+     await stalled.service.shutdown()
+     assert sorted(stalled.written) == codes
+@@ -565,7 +578,7 @@ def _break_the_screen(monkeypatch) -> None:
+     def _broken(text: str):
+         raise ValueError(f"cannot screen {text}")
+ 
+-    monkeypatch.setattr(extractor_module, "screen_text", _broken)
++    monkeypatch.setattr(risk_module, "screen_text", _broken)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -593,7 +606,7 @@ async def test_an_error_of_the_screen_never_reads_as_no_risk_in_an_extraction(mo
+ 
+ @pytest.mark.asyncio
+ async def test_a_crisis_level_without_a_category_still_raises_a_flag(monkeypatch, extractor) -> None:
+-    monkeypatch.setattr(extractor_module, "screen_text",
++    monkeypatch.setattr(risk_module, "screen_text",
+                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset()))
+     turn = await _turn(extractor, CALM)
+     assert [e.severity for e in turn.flags] == ["critical"]
+@@ -615,7 +628,7 @@ async def test_the_screen_runs_off_the_event_loop(monkeypatch) -> None:
+         threads.append(threading.get_ident())
+         return screen_text(text)
+ 
+-    monkeypatch.setattr(extractor_module, "screen_text", _recorded)
++    monkeypatch.setattr(risk_module, "screen_text", _recorded)
+     await _turn(SymptomExtractor(SymptomExtractorSettings()), CALM)
+     assert threads and threading.get_ident() not in threads
+ 
+diff --git a/tests/integration/test_diagnosis_vignette.py b/tests/integration/test_diagnosis_vignette.py
+index 58738e5..83d7a43 100644
+--- a/tests/integration/test_diagnosis_vignette.py
++++ b/tests/integration/test_diagnosis_vignette.py
+@@ -29,6 +29,7 @@ from services.diagnosis_service.src.domain.service import (
+     DiagnosisServiceSettings,
+ )
+ from services.diagnosis_service.src.schemas import DiagnosisPhase
++from solace_clinical.lexicon import load_lexicon
+ 
+ 
+ class _CapturingDispatcher:
+@@ -51,6 +52,7 @@ def dispatcher() -> _CapturingDispatcher:
+ 
+ @pytest.fixture
+ def service(dispatcher: _CapturingDispatcher) -> DiagnosisService:
++    load_lexicon()  # as the service does at start-up: a turn has a time limit
+     return DiagnosisService(
+         DiagnosisServiceSettings(),
+         event_dispatcher=dispatcher,

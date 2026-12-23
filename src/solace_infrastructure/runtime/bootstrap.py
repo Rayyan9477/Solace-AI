@@ -317,10 +317,20 @@ class ServiceRuntime:
 
     @staticmethod
     async def _run_check(entry: _RegisteredCheck) -> CheckResult:
+        """Run one check. One that is late is cancelled but not waited for: a cancelled database
+        call can take many minutes to end while the server is silent."""
         try:
-            ok, detail = await asyncio.wait_for(
-                entry.check(), timeout=READINESS_CHECK_TIMEOUT_SECONDS
-            )
+            check = asyncio.ensure_future(entry.check())
+            check.add_done_callback(_consume_outcome)
+            try:
+                done, _ = await asyncio.wait({check}, timeout=READINESS_CHECK_TIMEOUT_SECONDS)
+            finally:
+                check.cancel()  # does nothing to a check that is done
+            if not done:
+                return CheckResult(ok=False, critical=entry.critical, detail=TimeoutError.__name__)
+            if check.cancelled():  # by itself; raised here, it would end the caller
+                return CheckResult(ok=False, critical=entry.critical, detail=asyncio.CancelledError.__name__)
+            ok, detail = check.result()
         except Exception as exc:  # the class name only: the text may hold a DSN or secret
             return CheckResult(ok=False, critical=entry.critical, detail=type(exc).__name__)
         return CheckResult(ok=bool(ok), critical=entry.critical, detail=_safe_detail(detail))

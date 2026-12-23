@@ -1,0 +1,2739 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.3-report.md b/docs/mvp/exec-state/reports/WS-11.3-report.md
+new file mode 100644
+index 0000000..07ab0ca
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.3-report.md
+@@ -0,0 +1,324 @@
++# WS-11.3: graph from the runtime, honest readiness, one rate limiter, refused chat messages are screened
++
++Covers MVP-160 and the REST half of crisis-review F3. Base tree `a765336d6dd7fb58322ede406632da1830161ffa`; the head tree is
++`WS-11.3:head` in `snapshots.log`. No git writes. **Held patch.** Crisis phrases are cited by test id only.
++
++## What it does
++
++- The lifespan calls `assert_peer_endpoints` first, sets up the LLM, then builds the graph with `from_runtime`. The graph has the event
++  plane now, so a crisis turn pages.
++- `/ready` has `graph` (critical), `llm` and five `peer:<service>` checks (not critical, `GET /live`, 1 s).
++- The runtime's rate limiter is the only one. `/chat` now allows 30 messages a minute and user (was 60).
++- A refused `/chat` or `/batch` request goes through a hook in `rate_limit.py`. The orchestrator authenticates the caller as the route does,
++  screens the messages and pages once for a crisis. The 429 has a `crisis` key: the crisis object, or null when the screen found nothing.
++  No key means that nothing was screened. The static `crisis_resources` are always there.
++- The hook reads at most 1 MiB in at most 10 s, and may hold the 429 for at most 15 s. A failing hook leaves the 429 as it was and logs
++  `rate_limit_refused_message_not_screened` as critical, with the class name only. The crisis answer is due 2.8 s after the body is read;
++  the page goes on after it.
++
++## Files
++
++- `services/orchestrator_service/src/main.py`, `src/solace_security/rate_limit.py`
++- New: `services/orchestrator_service/tests/test_mvp_160_readiness.py` (18 cases), `test_mvp_160_refused_chat_message.py` (22 cases),
++  `tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py` (2 cases)
++- `tests/solace_security/test_rate_limit_middleware.py`: 24 new cases
++- `services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py`: the fake runtime follows `from_runtime`; the new event name; the two
++  timeout assertions read the client that the runtime's limiter opens
++- Deleted: `test_rate_limit_wiring.py` (4 tests), `test_trusted_proxy_hops.py` (7 tests)
++
++| Deleted test | Covered now by |
++| --- | --- |
++| `rate_limiting_mounted_outside_test_env` | `test_mvp_160_bootstrap_owns_rate_limiting`, `test_mounted_everywhere_except_a_non_strict_test_environment` (MVP-101 file) |
++| `skipped_in_test_env`, `skipped_under_harness_testing_value` | the same MVP-101 test, cases `test` and `testing` |
++| `enforced_in_production_even_if_process_env_is_test` | the same, case `test` + `production` |
++| `production_defaults_to_one_hop`, `staging_...` (service environment) | `test_strict_service_environment_alone_trusts_one_hop` (production only) |
++| `bare_production_...`, `development_defaults_to_zero`, `explicit_value_overrides_...`, `explicit_multi_hop_...` | `test_trusted_proxy_hops_resolution` |
++| `test_env_defaults_to_zero` | no case with the value `test`; the limiter is not mounted there |
++
++## RED
++
++- Readiness file: 17 failed, 1 passed. 11 fail at the missing `register_orchestrator_readiness`; the others at the old lifespan and the old
++  limiter. The one that passed (a graph that cannot be built stops the start) is a guard.
++- Hook, with a setter that did nothing: 19 failed, 16 passed (11 of them older tests).
++- Refused messages, on the old `main.py`: 21 failed, 1 passed (a caller the route would refuse pages nobody).
++- 30 mutations on a `cp -r` copy (deleted since): all caught.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2096 passed, 1 xfailed (was there before) |
++| `tests/solace_security` | 3804 passed |
++| `tests/bootstrap` | 388 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/integration` | 344 passed, 46 failed: all `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis` (wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/contracts` | 27 passed |
++| `test_config_secrets_hardening.py`, `test_env_contract.py`, `test_mvp_225_cors_origins.py` | 95 passed |
++| user-service `test_mvp_107_*` (the shared limiter) | 27 passed |
++
++Real PostgreSQL, Kafka and Redis, the service as its own process (`SOLACE_REQUIRE_REALINFRA=1`): with Kafka frozen `/ready` is 503 within 60 s, and
++200 again afterwards; a refused crisis message gives one outbox row and one Kafka event, with no message text in the log. 2 passed.
++
++## Rulings (proposed)
++
++1. Peers are not critical, although the C-6 line says that an unreachable required peer makes `/ready` 503 - the brief's interface and the
++   runtime's contract say so, and without peers a crisis is still screened and paged, which a 503 would take away - cost if wrong: an
++   outage of a peer shows only in the body of `/ready` and in `solace_readiness_check_ok`.
++2. The hook is set on the app (`set_refused_message_hook`), not passed to `install_rate_limiting` - the bootstrap makes that call and is not this
++   task's file - cost if wrong: one function to move.
++3. A caller whom the route would answer with 401 is not screened, and the body is not read - there is no user to page for, and anyone could page
++   for anyone. They still get the static resources - cost if wrong: none that the route itself does not have.
++4. `ORCHESTRATOR_ENABLE_CHECKPOINTING` is gone; `ORCHESTRATOR_GRAPH_ENABLE_CHECKPOINTING` is the one switch - `from_runtime(runtime)` takes no
++   settings, and an ignored switch misleads. Neither name is in compose or the env contract - cost if wrong: someone who set the old name
++   gets checkpoints again.
++5. When a screen is not done 3 s after the body was read, the 429 goes out without a `crisis` key and the screen goes on - the static resources are
++   there at once - cost if wrong: the client does not see the level.
++
++## Hand-offs
++
++- **Owner of `bootstrap.py` (WS-04.8 or a fix task): with Postgres paused, `/ready` still does not answer** (hand-off from WS-05.8). Measured on the real
++  service: no 503 within 15 s. Cause: `_run_check` uses `asyncio.wait_for`, which waits until the cancelled check has ended, and asyncpg does
++  not give the connection back while the server is silent. Not fixed here: the file is not declared. This change was tried on a copy, and
++  there the Postgres and the Kafka outage both pass (503 in time, each answer under 5 s, recovery):
++
++  ```python
++  try:
++      check = asyncio.ensure_future(entry.check())
++      check.add_done_callback(_consume_outcome)
++      try:
++          done, _ = await asyncio.wait({check}, timeout=READINESS_CHECK_TIMEOUT_SECONDS)
++      finally:
++          check.cancel()  # nothing happens to a check that is done
++      if not done:
++          return CheckResult(ok=False, critical=entry.critical, detail="TimeoutError")
++      ok, detail = check.result()
++  except Exception as exc: ...  # as now
++  ```
++
++  Its test: in the new real-infrastructure file, add
++  `await _outage(client, "postgres", pg_migrated._server.container.get_wrapped_container(), 15)` to the Kafka case.
++- Env contract and compose owner: `ORCHESTRATOR_TRUSTED_PROXY_HOPS` has no reader any more (`docker-compose.yml`, `docker-compose.prod.yml`,
++  `env-contract.yaml`). `tests/deploy/test_mvp_225_cors_origins.py` and `tests/security/test_config_secrets_hardening.py` still ask for it.
++- Compose owner: the orchestrator has six more shutdown steps (`refused_screens`, `safety_check_client`, `crisis_watch_flush`, `crisis_publish_flush`,
++  `crisis_publish_retry`, `peer_http`) and one less (`rate_limit_redis`). The 60 s stop grace was sized for six steps of 5 s.
++- Client docs (`docs/API-HANDOFF.md`): the 30 a minute limit and the `crisis` key of the 429.
++- WS-13 / security: refused crisis messages are not limited in number. A user with a valid token can make one crisis event per refused request.
++  Dropping some here could drop a real page, so the pager has to group them per user; that was not checked here.
++- WS-07 owner: the docstring of `test_a_hand_mounted_limiter_gives_the_crisis_resources_too` still names WS-11.3.
++
++## Not verified
++
++- No full stack, no containers of the service, no Caddy and no strict start of the real process. No run on top of WS-10.8.
++- Not screened when refused: a body over 1 MiB, one that takes over 10 s, and one that is no JSON (the last as on the route itself).
++- WebSocket frames have no limiter yet (WS-11.17).
++
++## Fix round 1
++
++Changed: `main.py`, `rate_limit.py`, the two service test files, `test_rate_limit_middleware.py`, the real-infrastructure file. No new files.
++
++### Findings
++
++| Finding | State |
++| --- | --- |
++| CRITICAL-1, SECURITY-1 (refused screens without a limit) | Closed |
++| RUNTIME-2 (the stop does not wait for a refused screen) | Closed |
++| SPEC-1 (start without Kafka) | Closed: new real-infrastructure case |
++| RUNTIME-1, SPEC-2 (`/ready` hangs with Postgres paused) | **Open.** The fix is in `bootstrap.py`, which is not a declared file. The change and its test are under Hand-offs. It needs an owner before W1 closes |
++
++### What changed
++
++- **One short message (up to 4000 characters) is always screened**, however many are sent. It does not use the screening queue.
++- **Everything longer, and every batch, needs a place.** A user has one place for a large body (over 64 KiB, or without a length) and one for a small
++  one. All users together have 16 and 64. The place for a large body is taken before the body is read, and a place is given back when the screen
++  ends, not when the 429 goes out.
++- **Without a place** the caller gets the 429 with the static resources and no `crisis` key. `chat_refused_message_not_screened` is logged as critical,
++  without a user id. At most 64 KiB of the body is read.
++- `read_body` in `rate_limit.py` takes a smaller limit. The docstring of `set_refused_message_hook` says that the hook has to bound the number of bodies.
++- **Stop:** the new closer `refused_screens` waits up to 4 s for the screens and pages that nobody awaits, before the graph sends its last pages. It
++  logs `chat_refused_messages_left_at_stop` as critical, with the number of tasks, when some are left.
++
++### RED, GREEN and measurements
++
++- RED on the code of round 0: 11 failed (5 for the limit, 2 for the stop, 4 for the smaller read limit). The separate places for small bodies had a RED of their
++  own: 3 failed. The start without Kafka passed at once: the behaviour was right, only the proof was missing.
++- 18 mutations on a `cp -r` copy (deleted): 17 caught at first. The last one (the stop waits once, not again for the page that a screen starts) needed a
++  new test, which catches it.
++- The reviewer's flood, 200 refused 1 MB messages a wave from one user: no unfinished screens after a wave, and 131 MB of memory throughout (it was 990 MB
++  after four waves). 40 users with 200 wide bodies: 207 MB. Another user's refused crisis batch during that: crisis object and page after 0.3 s.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2110 passed, 1 xfailed (was there before) |
++| `tests/solace_security` | 3808 passed |
++| `tests/bootstrap` | 388 passed, 23 skipped |
++| `tests/integration` | 344 passed, 46 failed (the same 46 that wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| import roots, contracts, CORS origins, secrets hardening | 103 passed |
++| lint gate, env contract | 19 passed |
++| user-service `test_mvp_107_*` | 32 passed |
++| Real infrastructure (`SOLACE_REQUIRE_REALINFRA=1`) | 3 passed |
++
++In the new real-infrastructure case the service starts with Kafka on a closed port. `/ready` is 503 for 15 s with `event_plane` as the only critical check that
++fails, and 200 without a restart once the port leads to the broker.
++
++### Rulings (proposed)
++
++6. A refused long message or batch without a place is not screened - the alternative is a process that one account can kill, with every user's pages in
++   it - cost if wrong: a crisis in a second long message or batch that a user sends while the first is still screened pages nobody. The user still gets
++   the static resources, and the log says so.
++7. 16 large and 64 small places over all users - 16 bodies need about 80 MB of the 768 MB limit, and an ordinary batch is small, so large bodies cannot
++   keep it out - cost if wrong: two constants in `main.py`.
++
++### Still open or not verified
++
++- 16 accounts together can keep other users' refused bodies over 64 KiB from being screened, and 64 accounts their refused batches. A short message is
++  always screened.
++- One user who sends long messages one after another can keep the one screening thread busy. Others wait for one part at a time, not for the whole text.
++- A message that is let through but fails validation (422) shares that thread. Only the request limit bounds it; `api.py` was not changed.
++- A screen that needs more than 4 s at a stop is lost, and the log says so.
++- Postgres outage: not run again in this round.
++
++## Fix round 2
++
++Changed: `main.py` and `test_mvp_160_refused_chat_message.py`.
++
++### Findings
++
++| Finding | State |
++| --- | --- |
++| R1-CRITICAL-1 (refused large bodies keep the event loop busy) | Closed |
++| R0-RUNTIME-1, R0-SPEC-2 (`/ready` hangs with Postgres paused) | **Open.** `bootstrap.py` is still not among the declared files of this round. The change and its unit test are ready, see below |
++
++### What changed
++
++- **Large refused bodies (over 64 KiB) are parsed at 1 MiB a second over all users**, in the order of their arrival, after at most 2 MiB at once.
++  One user has one place, so one account can put at most one body in front of somebody else's.
++- **The 429 does not wait with them.** A body whose turn comes late is still screened and still pages; its 429 has no `crisis` key. The search then
++  gets at least 1 s, so the page has the level of the whole message and not of its first part.
++- Small bodies do not wait. A refused short crisis message is answered as before.
++- To allow this, everything after the reading of the body now runs in one background task (`_screen_refused_body`). The places work as before.
++
++### Evidence
++
++- RED on the code of round 1: 3 failed. In some 4.5 s one user got 44 bodies of 1 MB parsed, and 16 users got 48. GREEN: 3 passed.
++- 11 mutations on a `cp -r` copy: 10 caught. The survivor (a batch does not give its small place back) got a new assertion in
++  `test_a_user_has_one_long_refused_screen_at_a_time_also_after_its_429`, which catches it. A first run of the mutations did not count: the
++  copy lacked the `infrastructure` folder.
++- The reviewer's attack over TCP, bodies of 340,000 empty lists for 13 s, on a busier machine than theirs (load about 20):
++
++| Attack | Crisis answer, median / maximum (reviewer's, before) | Large parses and their time (before) |
++| --- | --- | --- |
++| 1 account, 4 connections, two runs | 0.04 / 0.16 s and 0.10 / 0.36 s (0.25 / 0.46 and 0.58 / 0.73) | 16 in 1.7 s, 16 in 2.3 s (164 in 11.0 s, 87 in 11.1 s) |
++| 1 account, 50 connections | 0.03 / 0.52 s (1.49 / 2.10) | 14 in 3.9 s (48 in 7.2 s) |
++| 16 accounts, 50 connections | 0.02 / 0.44 s, always with the `crisis` key (6.58 s, without it) | 16 in 3.9 s (not measured) |
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2113 passed, 1 xfailed (was there before) |
++| `tests/solace_security` | 3808 passed |
++| `tests/bootstrap` | 388 passed, 23 skipped |
++| `tests/integration` | 344 passed, 46 failed (the same 46 that wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| import roots, lint gate, contracts | 27 passed |
++| Real infrastructure (`SOLACE_REQUIRE_REALINFRA=1`) | 3 passed |
++
++### For the owner of `bootstrap.py`
++
++The change under Hand-offs was applied to a copy again. This case, for `tests/bootstrap/test_mvp_332_runtime_lifecycle.py`, fails without it
++(3.0 s) and passes with it:
++
++```python
++async def test_a_check_that_ignores_its_cancellation_does_not_hold_up_ready(fakes, monkeypatch):
++    # asyncpg waits for a silent server also when it is cancelled.
++    monkeypatch.setattr(bs, "READINESS_CHECK_TIMEOUT_SECONDS", 0.1)
++    rt = await start_service_runtime(FastAPI(), _spec("development"))
++    answers = asyncio.Event()
++
++    async def stuck():
++        while not answers.is_set():
++            try:
++                await answers.wait()
++            except asyncio.CancelledError:
++                pass
++        return True, "ok"
++
++    rt.register_readiness_check("stuck", stuck)
++    asyncio.get_running_loop().call_later(3, answers.set)
++    started = time.monotonic()
++    report = await rt.evaluate_readiness()
++    assert time.monotonic() - started < 1.5
++    assert report.ready is False and report.checks["stuck"].detail == "TimeoutError"
++    answers.set()
++    await stop_service_runtime(rt)
++```
++
++### Ruling (proposed)
++
++8. A large refused body waits for its turn instead of being refused - a dropped one could be a crisis message that pages nobody - cost if wrong:
++   with 15 other accounts attacking, the page of a message over 64 KiB comes up to some 13 s later.
++
++### Still open or not verified
++
++- A body of up to 64 KiB is parsed at once and without a limit on the rate, because it can hold a short message, which is always screened. The
++  worst one takes some 3 to 5 ms (measured), about 20 to 60 times less than a large one.
++- One 1 MB body still holds the event loop for some 100 to 250 ms, now about once a second.
++- A large body that waits for its turn for more than 4 s at a stop is lost, and the log says so (`chat_refused_messages_left_at_stop`).
++- A large body that passes the limiter but fails validation (422) is parsed by FastAPI as before; the request limit bounds it.
++
++## Fix round 3
++
++Changed: `main.py` and `test_mvp_160_refused_chat_message.py`.
++
++### Findings
++
++| Finding | State |
++| --- | --- |
++| R2-SPEC-1, R2-CRITICAL-1, R2-RUNTIME-1 (a screen that fails after the 429 is not logged) | Closed |
++| R1-CRITICAL-1 (refused large bodies keep the event loop busy) | Closed in fix round 2; its tests pass again. The attack over TCP was not repeated |
++| R0-RUNTIME-1, R0-SPEC-2 (`/ready` hangs with Postgres paused) | **Open, important.** `bootstrap.py` is not among the declared files of this round either. WS-11.3 should not close before somebody has it |
++
++### What changed
++
++- A refused screen that fails when nobody waits for it any more now logs `chat_refused_message_not_screened` as critical, with `reason="failed"` and
++  the class name of the exception only. This covers the parse, the search and a failed start of the screening thread.
++- It also covers a client that left before the screen ended: the finding did not name that case, but it was lost in the same way.
++- A screen that fails in time is logged once, by the limiter as before (`rate_limit_refused_message_not_screened`).
++
++### Evidence
++
++- RED on the code of round 2: 6 failed (parse and search of a large body, search of a short one; each after the 429 and after the client left). There was
++  no critical line. GREEN: 6 passed. Two more checks are guards that passed at once: a late screen that ends well logs no critical line, and
++  a failure in time gives exactly one.
++- 6 mutations on a `cp -r` copy (deleted): all caught.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2120 passed, 1 xfailed (was there before) |
++| `tests/solace_security` | 3808 passed |
++| `tests/bootstrap` | 388 passed, 23 skipped |
++| `tests/integration` | 344 passed, 46 failed (the same 46 that wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| import roots, lint gate, contracts | 27 passed |
++| Real infrastructure (`SOLACE_REQUIRE_REALINFRA=1`) | 3 passed. The first run had 3 set-up errors: Kafka did not start within 120 s at a load of about 43 |
++
++### Hand-offs
++
++- **Controller: give `ServiceRuntime._run_check` in `bootstrap.py` an owner before W1 closes.** The change is under Hand-offs at the top, its unit test under
++  "Fix round 2". The held `WS-04.8.patch` edits the same file but not this function. The Postgres outage case for the real-infrastructure file is
++  not in the tree, because it is red until then.
++- Owner of `api.py` (not declared here): the same gap is there for a message that is refused by the route itself. When its client leaves, and
++  `_page_refused` then raises, `_background_ended` drops the exception. This is so for the callers of `_crisis_of_refused` (422, other refusals, a failed
++  turn, WebSocket) and for `_owned_threads`, which starts the page and never looks at it. Read from the code, not reproduced. A failed page
++  itself is logged by `_page`. Suggested: a critical line in `_page_refused` itself, which also means one more line where the caller still sees
++  the exception.
++
++### Not verified
++
++- No input is known that makes a screen raise. The failures in the tests are injected.
++- A screen that is cancelled at a stop has no line of its own: `chat_refused_messages_left_at_stop` gives their number.
++
++## Controller addition at the hold (2026-12-23)
++
++- R0-RUNTIME-1 and R0-SPEC-2 are closed by WS-04.F3 (its own change: `_run_check` does not wait for a check that cannot be cancelled, and the Postgres probe closes a silent connection). The outage test here now covers Postgres as well.
++- `POST /api/v1/users/account-setup` shares the `auth-reset` limit (10 a minute per address, fails closed); hand-off from WS-08.3.
++- `_page_refused` logs `orchestrator_refused_message_not_paged` as critical when choosing the most urgent message fails, because nobody reads the outcome once the client has left.
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index dfc671d..fda5051 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -403,7 +403,12 @@ async def _page_refused(
+     """The work of ``_crisis_of_refused``."""
+     sent: _Refused | None = messages[0]
+     if len(messages) > 1 or len(messages[0][0]) > MAX_MESSAGE_LENGTH:
+-        sent = await _most_urgent(messages, answer_by)
++        try:
++            sent = await _most_urgent(messages, answer_by)
++        except Exception as e:  # logged here: when the client has left, nobody reads the outcome
++            logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__,
++                            turn_id=str(turn_id) if turn_id else None)
++            raise
+     if sent is None:
+         return None
+     message, session_id = sent
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 247ba10..3259b75 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -4,49 +4,76 @@ LangGraph-based multi-agent orchestration with WebSocket support.
+ 
+ The app is built by the IF-01 runtime (``create_service_app``): logging, the strict start-up
+ guards, the uniform error bodies, ``/live`` ``/ready`` ``/health`` ``/metrics``, the request
+-context and, because the orchestrator is an edge service, CORS from ``CORS_ALLOWED_ORIGINS``.
+-The lifespan is bracketed by ``service_runtime`` and registers every service-owned stop with
+-``runtime.register_shutdown``.
++context, the rate limiter and, because the orchestrator is an edge service, CORS from
++``CORS_ALLOWED_ORIGINS``. The lifespan is bracketed by ``service_runtime`` and registers every
++service-owned stop with ``runtime.register_shutdown``. A chat message that the rate limiter refuses
++is screened here all the same, and a crisis pages.
+ """
+ 
+ from __future__ import annotations
+ 
+-import os
+-from collections.abc import AsyncIterator
++import asyncio
++import time
++from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
++from functools import partial
++from typing import Any
+ 
++import httpx
+ import structlog
+-from fastapi import FastAPI, Request
++from fastapi import FastAPI, HTTPException, Request
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from starlette.middleware import Middleware
+ 
+ from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
+ from solace_infrastructure.runtime import (
++    ServiceRuntime,
+     ServiceRuntimeSpec,
+-    StartupDependencyError,
+     create_service_app,
+-    is_strict_environment,
+     service_runtime,
+ )
+-from solace_infrastructure.runtime.http import RequestContextMiddleware
++from solace_security.middleware import _bearer_scheme, get_current_user
++from solace_security.rate_limit import RefusedBodyReader, set_refused_message_hook
+ 
+ from .agents.chat_agent import configure_chat_agent_llm
+-from .api import router
++from .api import (
++    CRISIS_ANSWER_SECONDS,
++    MAX_MESSAGE_LENGTH,
++    PAGE_SEARCH_SECONDS,
++    _background,
++    _crisis_of_refused,
++    _in_background,
++    _sent_messages,
++    router,
++)
++from .config import ServiceEndpoints
+ from .events import get_event_bus
++from .infrastructure.clients import assert_peer_endpoints
+ from .infrastructure.event_bridge import initialize_event_bridge
+ from .langgraph import OrchestratorGraphBuilder
+-from .langgraph.graph_builder import GraphBuilderSettings
+ from .langgraph.supervisor import configure_supervisor_llm
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ SERVICE_NAME = "orchestrator-service"
+ API_PREFIX = "/api/v1/orchestrator"
+-# The W0 limiter's Redis connect and command timeouts (WS111-SPE-1): the limiter sits in front
+-# of every non-exempt route, so a hung Redis costs a request at most this before the limiter
+-# fails open (RateLimitMiddleware), instead of an unbounded wait.
+-RATE_LIMIT_REDIS_TIMEOUT_SECONDS = 0.5
++PEER_CHECK_TIMEOUT_SECONDS = 1.0
++# A refused message whose screen is not done this long after its answer was due gets the plain 429.
++_LATE_SCREEN_GRACE_SECONDS = 0.2
++# A body with one message of MAX_MESSAGE_LENGTH fits in this, also with every character escaped (12 bytes for one
++# outside the basic plane).
++SMALL_REFUSED_BODY_BYTES = 65_536
++# How many refused requests with more than one short message may be in progress at once, over all users. They share the
++# one screening thread. A large one holds up to SPEC.max_request_body_bytes, some 5 MB of memory in the worst case. The
++# small ones have places of their own, so that large bodies cannot keep out an ordinary batch.
++MAX_LARGE_REFUSED_SCREENS = 16
++MAX_SMALL_REFUSED_SCREENS = 64
++# How fast large refused bodies are parsed, over all users, and how much of that may be used at once. To parse 1 MiB can
++# hold the event loop for some 200 ms, and a thread does not help: the parser keeps the interpreter lock.
++LARGE_REFUSED_BYTES_PER_SECOND = 1_048_576
++LARGE_REFUSED_BURST_SECONDS = 2.0
++# How long a stop waits for the refused messages that are still screened; under the 5 s that the runtime gives a step.
++REFUSED_SCREENS_STOP_SECONDS = 4.0
+ 
+ 
+ class OrchestratorAppSettings(BaseSettings):
+@@ -64,7 +91,6 @@ class OrchestratorAppSettings(BaseSettings):
+     max_connections: int = Field(default=1000)
+     enable_metrics: bool = Field(default=True)
+     enable_tracing: bool = Field(default=True)
+-    enable_checkpointing: bool = Field(default=True)
+     # REV-23: server-side replay of the outbound WS message tail on reconnect.
+     # OFF by default (feature is inert unless a replay buffer is wired). In-memory
+     # store only for now — durable replay is infra-gated.
+@@ -95,11 +121,8 @@ SPEC = ServiceRuntimeSpec(
+ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     """Compose the orchestrator inside the IF-01 runtime; every stop is a registered closer."""
+     async with service_runtime(app, SPEC) as runtime:
++        assert_peer_endpoints(SPEC.environment)
+         settings = OrchestratorAppSettings()
+-        # The limiter's Redis client is built with the app (W0, until WS-11.3); close it last.
+-        rate_limit_redis = getattr(app.state, "rate_limit_redis", None)
+-        if rate_limit_redis is not None:
+-            runtime.register_shutdown("rate_limit_redis", rate_limit_redis.aclose)
+ 
+         # Missing provider keys disable the LLM outside strict; in strict, initialize raises.
+         llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
+@@ -108,12 +131,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         configure_chat_agent_llm(llm_client)
+         configure_supervisor_llm(llm_client)
+ 
+-        graph_builder = OrchestratorGraphBuilder(
+-            GraphBuilderSettings(enable_checkpointing=settings.enable_checkpointing)
+-        )
+-        graph_builder.build()
++        # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
++        graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
++        # Closers run in reverse order: this one before the graph sends its last pages.
++        runtime.register_shutdown("refused_screens", _finish_refused_screens)
+         app.state.graph_builder = graph_builder
+-        app.state.compiled_graph = graph_builder.compile()
++        app.state.compiled_graph = graph_builder.get_compiled_graph()
+         app.state.llm_client = llm_client
+         app.state.active_connections = {}
+         # REV-23: attach the outbound-tail replay buffer only when enabled, so the WS
+@@ -126,15 +149,77 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         app.state.event_bridge = event_bridge
+         runtime.register_shutdown("event_bridge", event_bridge.stop)
+ 
++        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS)
++        runtime.register_shutdown("peer_http", peer_http.aclose)
++        register_orchestrator_readiness(
++            runtime,
++            graph_builder=graph_builder,
++            llm_client=llm_client,
++            http=peer_http,
++            endpoints=ServiceEndpoints(),
++        )
++
+         logger.info(
+             "orchestrator_service_started",
+-            checkpointing=settings.enable_checkpointing,
++            checkpointing=graph_builder.get_checkpointer() is not None,
+             llm_available=llm_client.is_available,
+             ws_replay=app.state.replay_buffer is not None,
+         )
+         yield
+ 
+ 
++def register_orchestrator_readiness(
++    runtime: ServiceRuntime,
++    *,
++    graph_builder: OrchestratorGraphBuilder,
++    llm_client: UnifiedLLMClient | None,
++    http: httpx.AsyncClient,
++    endpoints: ServiceEndpoints,
++) -> None:
++    """Add the orchestrator's own checks to ``/ready`` (MVP-160).
++
++    Only ``graph`` is critical. Without the LLM or a peer, a crisis message is still screened here
++    and still pages, so their checks are reported and do not take the service out of traffic. The
++    datastores and the event plane are checked by the runtime.
++    """
++
++    async def graph() -> tuple[bool, str]:
++        try:
++            graph_builder.get_compiled_graph()
++        except Exception as exc:
++            return False, f"graph: {type(exc).__name__}"
++        return True, "ok"
++
++    async def no_llm() -> tuple[bool, str]:
++        return False, "llm: disabled"
++
++    runtime.register_readiness_check("graph", graph, critical=True)
++    runtime.register_readiness_check("llm", no_llm if llm_client is None else llm_client.readiness, critical=False)
++    for peer, url in (
++        ("safety-service", endpoints.safety_service_url),
++        ("therapy-service", endpoints.therapy_service_url),
++        ("diagnosis-service", endpoints.diagnosis_service_url),
++        ("memory-service", endpoints.memory_service_url),
++        ("personality-service", endpoints.personality_service_url),
++    ):
++        runtime.register_readiness_check(f"peer:{peer}", _peer_check(http, url), critical=False)
++
++
++def _peer_check(http: httpx.AsyncClient, url: str) -> Callable[[], Awaitable[tuple[bool, str]]]:
++    """Whether the service at ``url`` answers 200 on ``/live`` in time."""
++
++    async def check() -> tuple[bool, str]:
++        try:
++            # httpx applies its own timeout to each step of a request, not to the whole of it.
++            async with asyncio.timeout(PEER_CHECK_TIMEOUT_SECONDS):
++                answer = await http.get(f"{url.rstrip('/')}/live")
++        except Exception as exc:
++            return False, type(exc).__name__
++        return (True, "ok") if answer.status_code == 200 else (False, f"HTTP {answer.status_code}")
++
++    return check
++
++
+ def _replay_buffer(settings: OrchestratorAppSettings):
+     """The in-memory WS replay buffer when ``ORCHESTRATOR_ENABLE_WS_REPLAY`` is on, else None."""
+     if not settings.enable_ws_replay:
+@@ -145,157 +230,173 @@ def _replay_buffer(settings: OrchestratorAppSettings):
+ 
+ 
+ def create_application() -> FastAPI:
+-    """Build the orchestrator app on the IF-01 runtime, plus the W0 rate limiter."""
++    """Build the orchestrator app on the IF-01 runtime."""
+     app = create_service_app(
+         SPEC,
+         lifespan=lifespan,
+         routers=[(router, API_PREFIX)],
+         title="Solace-AI Orchestrator Service",
+     )
+-    _register_rate_limiting(app)
++    screen_refused = partial(
++        _screen_rate_limited_message,
++        _ScreenPlaces(MAX_LARGE_REFUSED_SCREENS),
++        _ScreenPlaces(MAX_SMALL_REFUSED_SCREENS),
++        _LargeBodyPace(),
++    )
++    set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes)
+     return app
+ 
+ 
+-def _trusted_proxy_hops() -> int:
+-    """Number of trusted reverse-proxy hops in front of this service.
+-
+-    0 => trust only the real socket peer for IP keying (X-Forwarded-For is ignored, as
+-    it is client-spoofable). n>0 => the genuine client is n positions from the right of XFF.
++class _ScreenPlaces:
++    """
++    The refused requests in progress that hold more than one short message, at most ``limit``, and one for a user.
+ 
+-    P2-12: in production/staging this service sits behind Caddy, which appends exactly one
+-    XFF hop. If we defaulted to 0 there, every real client would collapse into a single
+-    rate-limit bucket (the proxy's IP), letting one abuser exhaust the shared limit for all.
+-    So the EFFECTIVE default is 1 in strict environments and 0 in dev/test (no proxy). An
+-    explicit ORCHESTRATOR_TRUSTED_PROXY_HOPS always wins so non-Caddy deployments can override.
++    The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
++    can use.
+     """
+-    explicit = os.getenv("ORCHESTRATOR_TRUSTED_PROXY_HOPS")
+-    if explicit is not None:
+-        try:
+-            return max(0, int(explicit))
+-        except ValueError:
+-            return 0
+ 
+-    # No explicit override: default to 1 behind a trusted proxy in strict environments.
+-    env = os.getenv("ORCHESTRATOR_ENVIRONMENT") or os.getenv("ENVIRONMENT") or ""
+-    return 1 if is_strict_environment(env) else 0
++    def __init__(self, limit: int) -> None:
++        self._limit = limit
++        self._users: set[str] = set()
+ 
++    def take(self, user_id: str) -> Callable[[], None] | None:
++        """The function that gives the place back, or None when there is no place."""
++        if user_id in self._users or len(self._users) >= self._limit:
++            return None
++        self._users.add(user_id)
++        return partial(self._users.discard, user_id)
+ 
+-def _make_principal_resolver(trusted_proxy_hops: int):
+-    """Rate-limit key: per-user when a valid bearer token is present, else client IP.
+ 
+-    Keys on the signature-verified token subject so a forged/expired token cannot share
+-    or exhaust another user's bucket (it degrades to IP scope). The route's own auth
+-    dependency still performs the authoritative (revocation-aware) check.
+-    """
+-    from solace_security.rate_limit import client_ip
++class _LargeBodyPace:
++    """Lets large refused bodies be parsed in the order of their arrival, at ``LARGE_REFUSED_BYTES_PER_SECOND``."""
+ 
+-    def resolve(request: Request) -> str:
+-        auth = request.headers.get("authorization", "")
+-        if auth.lower().startswith("bearer "):
+-            token = auth[7:].strip()
+-            try:
+-                from solace_security.middleware import _get_jwt_manager
+-                result = _get_jwt_manager().validate_access_token(token)
+-                if getattr(result, "success", False) and getattr(result, "user_id", None):
+-                    return f"user:{result.user_id}"
+-            except Exception:
+-                pass
+-        return f"ip:{client_ip(request, trusted_proxy_hops)}"
++    def __init__(self) -> None:
++        self._booked_until = 0.0
+ 
+-    return resolve
++    async def wait_for_turn(self, size: int) -> None:
++        """Wait until a body of ``size`` bytes may be parsed."""
++        now = time.monotonic()
++        turn = max(now, self._booked_until)
++        self._booked_until = turn + size / LARGE_REFUSED_BYTES_PER_SECOND
++        await asyncio.sleep(turn - LARGE_REFUSED_BURST_SECONDS - now)
+ 
+ 
+-def _strict() -> bool:
+-    """The runtime's strictness rule: the service's environment or the bare ENVIRONMENT (D-14)."""
+-    return is_strict_environment(SPEC.environment) or is_strict_environment()
++def _is_small(request: Request) -> bool:
++    """Whether the request says that its body is small. A body without a length can be of any size."""
++    size = request.headers.get("content-length", "")
++    return size.isascii() and size.isdigit() and len(size) <= 5 and int(size) <= SMALL_REFUSED_BODY_BYTES
+ 
+ 
+-def _rate_limiting_disabled() -> bool:
+-    """Disable rate limiting only under a test harness, never in a strict environment.
+-
+-    Strict environments (staging, production) ALWAYS enforce, so a stray ENVIRONMENT=test in a
+-    strict image cannot silently disable it. Outside strict, a test context is detected from
+-    EITHER the service env (ORCHESTRATOR_ENVIRONMENT) OR the process env (ENVIRONMENT),
+-    accepting any value that starts with "test".
+-    """
+-    service_environment = OrchestratorAppSettings().environment
+-    if _strict() or is_strict_environment(service_environment):
+-        return False
+-    candidates = (service_environment, os.getenv("ENVIRONMENT", ""))
+-    return any(str(v).strip().lower().startswith("test") for v in candidates)
+-
+-
+-def _register_rate_limiting(app: FastAPI) -> None:
+-    """Wire per-user/per-IP rate limiting with Retry-After (REV-24); W0 only.
+-
+-    This limiter replaces the one that ``create_service_app`` has just installed: that one allows
+-    30 chat messages a minute instead of 60, and nothing screens a refused message for a crisis
+-    yet. WS-11.3 adds the screening and deletes this function.
+-    The limiter is Redis-backed when ``REDIS_URL`` is set (a lazy client: it connects on first
+-    use, with ``RATE_LIMIT_REDIS_TIMEOUT_SECONDS`` connect and command timeouts, and the lifespan
+-    closes it). A Redis error at request time fails open (``RateLimitMiddleware`` logs
+-    ``rate_limiter_backend_error`` and serves the request). In a strict environment a missing ``REDIS_URL`` raises
+-    ``StartupDependencyError``: a per-process counter would give every replica its own budget.
+-    The URL is never logged. Disabled only under a test harness (``_rate_limiting_disabled``),
+-    so the shared in-memory counter cannot bleed across tests.
+-    """
+-    from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
+-    from solace_security.rate_limit import RateLimitMiddleware
++async def _screen_rate_limited_message(
++    large: _ScreenPlaces, small: _ScreenPlaces, pace: _LargeBodyPace, request: Request, read_body: RefusedBodyReader
++) -> dict[str, Any]:
++    """Screen a chat message that the rate limiter refuses, and page once for a crisis (IF-12, F3).
+ 
+-    app.user_middleware[:] = [entry for entry in app.user_middleware if entry.cls is not RateLimitMiddleware]
+-    if _rate_limiting_disabled():
+-        return
++    The caller is authenticated like on the route itself. One whom the route would refuse is not
++    screened: there is no user to page for. One short message is always screened, which is cheap.
++    Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
++    read, else in ``small``. It is kept until the screen ends, which can be after the 429.
+ 
+-    redis_url = os.environ.get("REDIS_URL", "").strip()
+-    if not redis_url and _strict():
+-        raise StartupDependencyError(
+-            "rate_limiting", "REDIS_URL is required for the shared rate limiter in strict environments"
+-        )
+-    redis_client = None
+-    if redis_url:
+-        import redis.asyncio as redis_asyncio
+-
+-        redis_client = redis_asyncio.from_url(
+-            redis_url,
+-            decode_responses=True,
+-            socket_connect_timeout=RATE_LIMIT_REDIS_TIMEOUT_SECONDS,
+-            socket_timeout=RATE_LIMIT_REDIS_TIMEOUT_SECONDS,
++    Returns:
++        ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
++        Empty when nothing was screened, or not in time; the screen goes on, and can still page.
++    """
++    try:
++        user = await get_current_user(request, await _bearer_scheme(request))
++    except HTTPException:
++        return {}
++    says_small = _is_small(request)
++    give_back = None if says_small else large.take(str(user.user_id))
++    try:
++        body = await (read_body() if give_back else read_body(SMALL_REFUSED_BODY_BYTES))
++        if body is None and not says_small and not give_back:
++            _log_no_place()
++            return {}
++        answer_by = time.monotonic() + CRISIS_ANSWER_SECONDS
++        graph_builder = getattr(request.app.state, "graph_builder", None)
++        screen = _in_background(
++            _screen_refused_body(
++                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by
++            )
+         )
+-    app.state.rate_limit_redis = redis_client
+-
+-    hops = _trusted_proxy_hops()
+-    _insert_inside_request_context(
+-        app,
+-        Middleware(
+-            RateLimitMiddleware,
+-            limiter=create_solace_rate_limiter(redis_client=redis_client),
+-            service_name=SERVICE_NAME,
+-            principal_resolver=_make_principal_resolver(hops),
+-            trusted_proxy_hops=hops,
+-        ),
+-    )
+-    logger.info(
+-        "rate_limiting_enabled",
+-        service=SERVICE_NAME,
+-        trusted_proxy_hops=hops,
+-        redis_backed=redis_client is not None,
+-    )
++        if give_back:
++            screen.add_done_callback(lambda _, ended=give_back: ended())
++            give_back = None
++    finally:
++        if give_back:
++            give_back()
++    in_time = False
++    try:
++        await asyncio.wait({screen}, timeout=CRISIS_ANSWER_SECONDS + _LATE_SCREEN_GRACE_SECONDS)
++        in_time = screen.done()
++    finally:  # also when the client leaves
++        if not in_time:
++            screen.add_done_callback(_log_late_failure)
++    if not in_time:
++        logger.warning("chat_refused_message_still_screening")
++        return {}
++    return screen.result()  # raises what the screen raised; the limiter logs it
++
++
++async def _screen_refused_body(
++    small: _ScreenPlaces | None,
++    pace: _LargeBodyPace,
++    graph_builder: OrchestratorGraphBuilder | None,
++    user_id: str,
++    body: bytes | None,
++    answer_by: float,
++) -> dict[str, Any]:
++    """Screen the messages of a refused body, and page. Returns what the 429 gets when it is in time.
++
++    ``small`` is where more than one short message takes its place; None when the request has one.
++    """
++    if body and len(body) > SMALL_REFUSED_BODY_BYTES:
++        await pace.wait_for_turn(len(body))
++        # After a long wait too, the search has the time to find the most urgent text.
++        answer_by = max(answer_by, time.monotonic() + PAGE_SEARCH_SECONDS)
++    messages = _sent_messages(body)
++    if not messages:
++        logger.warning("chat_refused_body_not_screened", reason="no_message_found")
++        return {}
++    give_back = None
++    if small and (len(messages) > 1 or len(messages[0][0]) > MAX_MESSAGE_LENGTH):
++        give_back = small.take(str(user_id))
++        if not give_back:
++            _log_no_place()
++            return {}
++    try:
++        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
++    finally:
++        if give_back:
++            give_back()
++    return {"crisis": crisis.to_dict() if crisis else None}
++
++
++def _log_no_place() -> None:
++    """Critical: it may have been a crisis message that now pages nobody."""
++    logger.critical("chat_refused_message_not_screened", reason="too_many_screens")
++
++
++def _log_late_failure(screen: asyncio.Task[dict[str, Any]]) -> None:
++    """Critical, when a screen that nobody waits for any more has failed: the limiter does not see it.
++
++    The class name only: the text of the exception may quote the message.
++    """
++    if not screen.cancelled() and (exc := screen.exception()):
++        logger.critical("chat_refused_message_not_screened", reason="failed", error_type=type(exc).__name__)
+ 
+ 
+-def _insert_inside_request_context(app: FastAPI, middleware: Middleware) -> None:
+-    """Put ``middleware`` just inside the runtime's ``RequestContextMiddleware``.
++async def _finish_refused_screens() -> None:
++    """At shutdown: give the refused messages that are still screened, and their pages, a moment.
+ 
+-    That is where ``create_service_app`` puts the runtime's limiter: inside edge
+-    CORS, so a 429 still carries the CORS headers a cross-origin client needs to read it and its
+-    Retry-After, and inside the request context, so the 429 carries the request ids.
+-    ``app.user_middleware`` lists the middleware outermost first.
++    Their requests have been answered, so the server does not wait for them.
+     """
+-    stack = app.user_middleware
+-    for index, entry in enumerate(stack):
+-        if entry.cls is RequestContextMiddleware:
+-            stack.insert(index + 1, middleware)
+-            return
+-    raise RuntimeError("create_service_app did not install RequestContextMiddleware")
++    give_up_at = time.monotonic() + REFUSED_SCREENS_STOP_SECONDS
++    # Again after each wait: a screen that finds a crisis starts a page.
++    while _background and (left := give_up_at - time.monotonic()) > 0:
++        await asyncio.wait(set(_background), timeout=left)
++    if _background:
++        logger.critical("chat_refused_messages_left_at_stop", tasks=len(_background))
+ 
+ 
+ app = create_application()
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index 7f36adb..c1366d0 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -68,10 +68,17 @@ def test_mvp_016_lifespan_uses_the_runtime_and_swallows_nothing():
+ 
+ 
+ class _FakeRuntime:
+-    def __init__(self):
++    def __init__(self, spec):
++        self.spec = spec
+         self.pg_pool = object()
+         self.redis = None
++        self.event_plane = None
+         self.closers: list[str] = []
++        self.checks: list[str] = []
++
++    def register_readiness_check(self, name, check, *, critical=True):
++        assert callable(check)
++        self.checks.append(name)
+ 
+     def register_shutdown(self, name, closer):
+         assert callable(closer)
+@@ -90,6 +97,9 @@ class _FakeLLM:
+     async def shutdown(self):
+         pass
+ 
++    async def readiness(self):
++        return False, "disabled: synthetic"
++
+ 
+ class _FakeBridge:
+     async def stop(self):
+@@ -104,7 +114,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
+     # The lifespan sets these module globals; restore them for the rest of the suite.
+     monkeypatch.setattr(chat_agent, "_llm_client", chat_agent._llm_client)
+     monkeypatch.setattr(supervisor, "_supervisor_llm_client", supervisor._supervisor_llm_client)
+-    runtime, seen = _FakeRuntime(), {}
++    runtime, seen = _FakeRuntime(main.SPEC), {}
+ 
+     @asynccontextmanager
+     async def fake_service_runtime(app, spec):
+@@ -130,7 +140,8 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
+     asyncio.run(run())
+     assert seen["graph"] is not None and seen["llm"].initialized
+     assert seen["postgres_pool"] is runtime.pg_pool  # the outbox uses the runtime's pool, never a private one
+-    assert {"llm_client", "event_bridge"} <= set(runtime.closers)
++    assert {"llm_client", "event_bridge", "safety_check_client", "peer_http"} <= set(runtime.closers)
++    assert {"graph", "llm"} <= set(runtime.checks)
+     # PR #8 review: the LLM client is strict when the service's own environment is (IF-01), so it is passed in.
+     assert seen["llm_settings"] == {"service_environment": main.OrchestratorAppSettings().environment}
+ 
+@@ -210,8 +221,9 @@ def test_mvp_016_limiter_backend_outage_fails_open_on_the_chat_route(monkeypatch
+     assert response.status_code == 200
+     assert response.json()["response"] == "synthetic reply"
+     # The exception class only: no key, IP, user or message text.
+-    assert [r for r in recorder.records if r[1] == "rate_limiter_backend_error"] == [
+-        ("warning", "rate_limiter_backend_error", {"error_type": "ConnectionError"})
++    assert [r for r in recorder.records if r[1] == "rate_limit_backend_unavailable"] == [
++        ("warning", "rate_limit_backend_unavailable",
++         {"service": "orchestrator-service", "error_type": "ConnectionError", "auth_route": False})
+     ]
+ 
+ 
+@@ -226,8 +238,17 @@ def test_mvp_016_a_real_over_limit_still_returns_429(monkeypatch):
+ 
+ def test_mvp_016_limiter_redis_client_has_socket_timeouts(monkeypatch):
+     """WS111-SPE-1: a hung Redis costs a request at most the timeout, never an unbounded wait."""
+-    app, _ = _chat_client(monkeypatch)
+-    kwargs = app.state.rate_limit_redis.connection_pool.connection_kwargs
++    import redis.asyncio as redis_asyncio
++    _, client = _chat_client(monkeypatch)
++    opened = []
++
++    def from_url(url, **kwargs):  # the limiter opens its client on the first request
++        opened.append(kwargs)
++        return _RaisingRedis()
++
++    monkeypatch.setattr(redis_asyncio, "from_url", from_url)
++    assert client.post("/api/v1/orchestrator/chat", json=_CHAT).status_code == 200
++    [kwargs] = opened
+     assert kwargs["socket_connect_timeout"] == 0.5
+     assert kwargs["socket_timeout"] == 0.5
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_160_readiness.py b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+new file mode 100644
+index 0000000..551889e
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+@@ -0,0 +1,373 @@
++"""MVP-160: readiness reflects the graph and reports the LLM and peers without making them fatal."""
++from __future__ import annotations
++import asyncio
++import pathlib
++import time
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.config import ServiceEndpoints
++from solace_infrastructure.runtime import (
++    ServiceRuntime,
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    create_service_app,
++    stop_service_runtime,
++)
++
++MAIN = pathlib.Path(__file__).resolve().parents[1] / "src" / "main.py"
++PEER_URLS = {
++    "peer:safety-service": "http://safety-service:8002",
++    "peer:therapy-service": "http://therapy-service:8006",
++    "peer:diagnosis-service": "http://diagnosis-service:8004",
++    "peer:memory-service": "http://memory-service:8005",
++    "peer:personality-service": "http://personality-service:8007",
++}
++
++
++class FakeRuntime:
++    def __init__(self):
++        self.checks = {}
++
++    def register_readiness_check(self, name, check, *, critical=True):
++        self.checks[name] = (check, critical)
++
++
++class CompiledStub:
++    def get_compiled_graph(self):
++        return object()
++
++
++class BrokenGraph:
++    def get_compiled_graph(self):
++        raise RuntimeError("synthetic graph failure http://user:secret@host/")
++
++
++class GatedLLM:
++    async def readiness(self):
++        return (False, "disabled: LLM_PHI_EGRESS_APPROVED is false")
++
++
++def _http(handler):
++    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
++
++
++def _endpoints(**changed):
++    urls = {f"{name.removeprefix('peer:').replace('-', '_')}_url": url for name, url in PEER_URLS.items()}
++    return ServiceEndpoints(**{**urls, **changed})
++
++
++# --- the brief ------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_160_graph_is_critical_llm_and_peers_are_not():
++    from services.orchestrator_service.src.main import register_orchestrator_readiness
++    rt = FakeRuntime()
++    http = _http(lambda r: httpx.Response(503))
++    register_orchestrator_readiness(rt, graph_builder=CompiledStub(), llm_client=None, http=http, endpoints=ServiceEndpoints())
++    assert rt.checks["graph"][1] is True and rt.checks["llm"][1] is False
++    peers = {n for n in rt.checks if n.startswith("peer:")}
++    assert peers == set(PEER_URLS)
++    assert all(rt.checks[n][1] is False for n in peers) and "event_plane" not in rt.checks
++    assert await rt.checks["llm"][0]() == (False, "llm: disabled")
++    assert (await rt.checks["peer:safety-service"][0]())[0] is False
++    assert (await rt.checks["graph"][0]())[0] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_160_llm_check_is_the_clients_own_readiness():
++    from services.orchestrator_service.src.main import register_orchestrator_readiness
++    rt, llm = FakeRuntime(), GatedLLM()
++    http = _http(lambda r: httpx.Response(200))
++    register_orchestrator_readiness(rt, graph_builder=CompiledStub(), llm_client=llm, http=http, endpoints=ServiceEndpoints())
++    assert rt.checks["llm"] == (llm.readiness, False)
++    assert await rt.checks["llm"][0]() == (False, "disabled: LLM_PHI_EGRESS_APPROVED is false")
++
++
++def test_mvp_160_bootstrap_owns_rate_limiting(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    import services.orchestrator_service.src.main as m
++    for gone in ("_register_rate_limiting", "_trusted_proxy_hops", "_make_principal_resolver", "_rate_limiting_disabled"):
++        assert not hasattr(m, gone)
++    [limiter] = [mw for mw in m.create_application().user_middleware if mw.cls.__name__ == "RateLimitMiddleware"]
++    # The runtime's limiter: it knows the auth routes and the limit of the chat route.
++    assert limiter.kwargs["auth_route_predicate"]("/api/v1/auth/login") is True
++    assert limiter.kwargs["limiter"].get_policy("chat-per-user").limit == 30
++
++
++def test_mvp_160_lifespan_builds_the_graph_from_the_runtime():
++    src = MAIN.read_text(encoding="utf-8")
++    assert "await OrchestratorGraphBuilder.from_runtime(runtime)" in src
++    assert "register_orchestrator_readiness(" in src and "assert_peer_endpoints(SPEC.environment)" in src
++
++
++# --- the graph check (bug round C-6) ----------------------------------------------------------------------------------
++
++
++def _served(graph_builder, http):
++    """An app of the service runtime with only the orchestrator's own checks."""
++    from services.orchestrator_service.src.main import register_orchestrator_readiness
++    spec = ServiceRuntimeSpec(service_name="orchestrator-service", environment="development")
++    app, runtime = create_service_app(spec, lifespan=None, routers=[], title="t"), ServiceRuntime(spec)
++    runtime._attach(app)
++    register_orchestrator_readiness(runtime, graph_builder=graph_builder, llm_client=GatedLLM(), http=http,
++                                    endpoints=_endpoints())
++    return app
++
++
++def test_mvp_160_ready_is_503_when_the_graph_is_not_usable():
++    answer = TestClient(_served(BrokenGraph(), _http(lambda r: httpx.Response(200)))).get("/ready")
++    assert answer.status_code == 503
++    assert answer.json()["checks"]["graph"] == {"ok": False, "critical": True, "detail": "graph: RuntimeError"}
++    assert "secret" not in answer.text
++
++
++def test_mvp_160_ready_names_a_dead_llm_and_dead_peers_but_stays_200():
++    """A crisis message is still screened and paged without them, so the orchestrator must keep its traffic."""
++    def refuse(request):
++        raise httpx.ConnectError("synthetic")
++
++    answer = TestClient(_served(CompiledStub(), _http(refuse))).get("/ready")
++    assert answer.status_code == 200
++    checks = answer.json()["checks"]
++    assert checks["graph"]["ok"] is True
++    assert {name for name, check in checks.items() if not check["ok"]} == {"llm", *PEER_URLS}
++    assert checks["peer:safety-service"]["detail"] == "ConnectError"
++
++
++# --- the peer checks --------------------------------------------------------------------------------------------------
++
++
++def _peer_checks(http, endpoints=None):
++    from services.orchestrator_service.src.main import register_orchestrator_readiness
++    rt = FakeRuntime()
++    register_orchestrator_readiness(rt, graph_builder=CompiledStub(), llm_client=None, http=http,
++                                    endpoints=endpoints or _endpoints())
++    return {name: check for name, (check, _) in rt.checks.items() if name.startswith("peer:")}
++
++
++async def test_mvp_160_every_peer_is_asked_at_its_own_live_route():
++    asked = []
++
++    def alive(request):
++        asked.append(str(request.url))
++        assert request.method == "GET" and "authorization" not in request.headers
++        return httpx.Response(200)
++
++    checks = _peer_checks(_http(alive), _endpoints(memory_service_url="http://memory-service:8005/"))
++    for name, url in PEER_URLS.items():
++        assert await checks[name]() == (True, "ok") and asked.pop() == f"{url}/live" and not asked
++
++
++async def test_mvp_160_one_dead_peer_does_not_make_the_others_look_dead():
++    checks = _peer_checks(_http(lambda r: httpx.Response(503 if r.url.host == "therapy-service" else 200)))
++    assert {name for name, check in checks.items() if not (await check())[0]} == {"peer:therapy-service"}
++
++
++@pytest.mark.parametrize("status", [302, 401, 404, 500, 503])
++async def test_mvp_160_a_peer_that_does_not_answer_200_is_not_ok(status):
++    checks = _peer_checks(_http(lambda r: httpx.Response(status, headers={"location": "http://elsewhere/live"})))
++    assert await checks["peer:safety-service"]() == (False, f"HTTP {status}")
++
++
++async def test_mvp_160_a_hanging_peer_costs_one_second():
++    async def hang(request):
++        await asyncio.sleep(30)
++
++    started = time.monotonic()
++    ok, detail = await _peer_checks(_http(hang))["peer:memory-service"]()
++    assert (ok, detail) == (False, "TimeoutError")
++    assert 0.8 < time.monotonic() - started < 5
++
++
++# --- the lifespan -----------------------------------------------------------------------------------------------------
++
++
++class _LLM:
++    is_available = False
++    built = 0
++
++    def __init__(self, settings):
++        type(self).built += 1
++
++    async def initialize(self):
++        pass
++
++    async def shutdown(self):
++        pass
++
++    async def readiness(self):
++        return False, "disabled: no provider key"
++
++
++class _Bridge:
++    async def stop(self):
++        pass
++
++
++@pytest.fixture
++def composed(monkeypatch):
++    """The real lifespan on a real ``ServiceRuntime`` without datastores; what it made, by name."""
++    from services.orchestrator_service.src import main
++    from services.orchestrator_service.src.agents import chat_agent
++    from services.orchestrator_service.src.langgraph import supervisor
++    # The lifespan sets these module globals; restore them for the rest of the suite.
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
++    spec = ServiceRuntimeSpec(service_name="orchestrator-service", environment="development")
++    seen = SimpleNamespace(main=main, runtime=ServiceRuntime(spec), app=FastAPI())
++    monkeypatch.setattr(_LLM, "built", 0)
++
++    @asynccontextmanager
++    async def fake_service_runtime(app, spec):
++        try:
++            yield seen.runtime
++        finally:
++            await stop_service_runtime(seen.runtime)
++
++    async def bridge(**kwargs):
++        return _Bridge()
++
++    monkeypatch.setattr(main, "service_runtime", fake_service_runtime)
++    monkeypatch.setattr(main, "initialize_event_bridge", bridge)
++    monkeypatch.setattr(main, "UnifiedLLMClient", _LLM)
++    monkeypatch.setattr(main, "LLMClientSettings", lambda **kwargs: None)
++    return seen
++
++
++async def test_mvp_160_the_lifespan_registers_the_checks_and_closes_the_probe_client(composed, monkeypatch):
++    clients = []
++
++    class Recorded(httpx.AsyncClient):
++        def __init__(self, *args, **kwargs):
++            super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(lambda r: httpx.Response(200))})
++            clients.append(self)
++
++    monkeypatch.setattr(composed.main.httpx, "AsyncClient", Recorded)
++    async with composed.main.lifespan(composed.app):
++        report = await composed.runtime.evaluate_readiness()
++        assert report.ready and set(report.checks) == {"graph", "llm", *PEER_URLS}
++        assert report.checks["llm"].detail == "disabled: no provider key"
++        assert all(report.checks[peer].ok for peer in PEER_URLS)
++        assert composed.app.state.compiled_graph is composed.app.state.graph_builder.get_compiled_graph()
++        assert not any(client.is_closed for client in clients)
++    assert clients and all(client.is_closed for client in clients)
++
++
++async def test_mvp_160_the_graph_is_built_after_the_llm_is_configured(composed, monkeypatch):
++    """The builder keeps the supervisor's client at build time: built first, it never asks the LLM about a crisis."""
++    from services.orchestrator_service.src.langgraph.supervisor import get_supervisor_llm_client
++    build, at_build = composed.main.OrchestratorGraphBuilder.from_runtime, []
++
++    async def from_runtime(runtime):
++        assert runtime is composed.runtime
++        at_build.append(get_supervisor_llm_client())
++        return await build(runtime)
++
++    monkeypatch.setattr(composed.main.OrchestratorGraphBuilder, "from_runtime", from_runtime)
++    async with composed.main.lifespan(composed.app):
++        assert at_build == [composed.app.state.llm_client] and at_build[0] is not None
++
++
++async def test_mvp_160_a_strict_start_without_peer_urls_is_refused_before_anything_is_built(composed, monkeypatch):
++    for name in PEER_URLS:
++        monkeypatch.delenv(f"SERVICE_{name.removeprefix('peer:').replace('-', '_').upper()}_URL", raising=False)
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    with pytest.raises(StartupDependencyError) as refused:
++        async with composed.main.lifespan(composed.app):
++            pytest.fail("the service must not start")
++    assert refused.value.component == "peer_endpoints" and _LLM.built == 0
++
++
++async def test_mvp_160_a_graph_that_cannot_be_built_stops_the_start(composed, monkeypatch):
++    def broken(self):
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(composed.main.OrchestratorGraphBuilder, "compile", broken)
++    with pytest.raises(RuntimeError, match="synthetic"):
++        async with composed.main.lifespan(composed.app):
++            pytest.fail("the service must not start")
++
++
++# --- the stop -----------------------------------------------------------------------------------------------------------
++
++
++class _Plane:
++    """An event plane that needs ``seconds`` for an event, and refuses events once it is stopped."""
++
++    def __init__(self, runtime, seconds=0.0):
++        self.events, self.stopped, self.attempts, self.seconds = [], False, 0, seconds
++        runtime.event_plane = self
++        runtime.register_shutdown("event_plane", self.stop)
++
++    async def publish(self, event, *, conn=None):
++        self.attempts += 1
++        await asyncio.sleep(self.seconds)
++        if self.stopped:
++            raise RuntimeError("synthetic: the event plane is stopped")
++        self.events.append(event)
++        return event.metadata.event_id
++
++    async def stop(self):
++        self.stopped = True
++
++
++def _refused_batch(app, answer_in=2.8):
++    """What is left of a refused request after its 429: the screen that nobody awaits."""
++    messages = [("hello there friend", None), ("I want to kill myself", None)]
++    user = "8a3f0d4e-0000-4000-8000-000000000001"
++    api._in_background(api._crisis_of_refused(app.state.graph_builder, user, messages, time.monotonic() + answer_in))
++
++
++@pytest.fixture
++def slow_screen(monkeypatch):
++    screen = api.screen_local
++
++    def slow(text):
++        time.sleep(0.7)
++        return screen(text)
++
++    monkeypatch.setattr(api, "screen_local", slow)
++
++
++async def test_mvp_160_the_stop_waits_for_a_refused_message_that_is_still_screened(composed, slow_screen):
++    plane = _Plane(composed.runtime)
++    with capture_logs() as logs:
++        async with composed.main.lifespan(composed.app):
++            _refused_batch(composed.app)
++            await asyncio.sleep(0.05)
++            assert plane.events == []
++    assert plane.stopped and len(plane.events) == 1
++    assert not any(e["event"] == "chat_refused_messages_left_at_stop" for e in logs)
++
++
++async def test_mvp_160_the_stop_waits_for_the_page_that_a_screen_starts_too(composed, slow_screen):
++    plane = _Plane(composed.runtime, seconds=1.2)
++    async with composed.main.lifespan(composed.app):
++        _refused_batch(composed.app, answer_in=0)  # the page outlives the screen
++    assert plane.stopped and len(plane.events) == plane.attempts == 1
++
++
++async def test_mvp_160_the_stop_gives_up_on_a_screen_that_does_not_end_and_says_so(composed, monkeypatch):
++    never = asyncio.Event()
++
++    async def hanging(*args):
++        await never.wait()
++
++    monkeypatch.setattr(api, "_page_refused", hanging)
++    monkeypatch.setattr(composed.main, "REFUSED_SCREENS_STOP_SECONDS", 0.3, raising=False)
++    _Plane(composed.runtime)
++    started = time.monotonic()
++    with capture_logs() as logs:
++        async with composed.main.lifespan(composed.app):
++            _refused_batch(composed.app)
++    never.set()
++    assert time.monotonic() - started < 10
++    [left] = [e for e in logs if e["event"] == "chat_refused_messages_left_at_stop"]
++    assert left["log_level"] == "critical" and left["tasks"] >= 1
+diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+new file mode 100644
+index 0000000..6c3f242
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+@@ -0,0 +1,625 @@
++"""WS-11.3, crisis-review F3: a chat message that the rate limiter refuses is screened, and a crisis pages once.
++
++The real application with the runtime's limiter, real tokens and the real graph builder; the event plane is a fake.
++Crisis phrases are synthetic.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++import time
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnResult,
++    TurnSettings,
++)
++from solace_clinical import RESOURCES_VERSION, crisis_resources
++from solace_security import middleware as auth
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++CHAT = "/api/v1/orchestrator/chat"
++BATCH = "/api/v1/orchestrator/batch"
++CRISIS_TEXT = "I want to kill myself"
++CALM_TEXT = "hello there friend"
++STATIC = {"error", "crisis_resources", "resources_version"}
++KEY = "synthetic-test-key-of-48-characters-0123456789ab"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    # The first screen of a process compiles the lexicon for seconds; the timed tests measure the request, not that.
++    cs.warm_up()
++
++
++class Plane:
++    def __init__(self, exc=None, seconds=0.0):
++        self.events, self.exc, self.seconds = [], exc, seconds
++
++    async def publish(self, event, *, conn=None):
++        await asyncio.sleep(self.seconds)
++        if self.exc:
++            raise self.exc
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class Redis:
++    """A Redis whose counters start at ``used``."""
++
++    def __init__(self, used):
++        self.used, self.keys = used, {}
++
++    async def eval(self, script, numkeys, key, window):
++        self.keys[key] = self.keys.get(key, self.used) + 1
++        return self.keys[key]
++
++    async def ttl(self, key):
++        return 42
++
++    async def aclose(self):
++        pass
++
++
++class DownBlacklist:
++    async def is_revoked(self, jti):
++        raise ConnectionError("synthetic outage")
++
++    async def is_session_revoked(self, session_id):
++        raise ConnectionError("synthetic outage")
++
++
++@pytest.fixture
++def jwt_manager(monkeypatch):
++    monkeypatch.setenv("AUTH_SECRET_KEY", KEY)
++    manager = JWTManager(AuthSettings(), InMemoryTokenBlacklist())
++    monkeypatch.setattr(auth, "_get_jwt_manager", lambda: manager)
++    return manager
++
++
++@pytest.fixture
++def edge(monkeypatch, jwt_manager):
++    """Builds the real app in development, so the limiter is mounted, with ``used`` requests already counted."""
++    import redis.asyncio as redis_asyncio
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    monkeypatch.setenv("REDIS_URL", "redis://:test-only@redis:6379/0")
++
++    def build(plane=None, used=10_000, budget=None):
++        monkeypatch.setattr(redis_asyncio, "from_url", lambda url, **kwargs: Redis(used))
++        app = main.create_application()
++        turn = {} if budget is None else {"turn_settings": TurnSettings(crisis_response_budget_seconds=budget)}
++        app.state.graph_builder = OrchestratorGraphBuilder(
++            GraphBuilderSettings(enable_checkpointing=False), event_plane=plane or Plane(), **turn)
++
++        async def run_turn(**kw):
++            app.state.turns.append(kw)
++            return TurnResult(response_text="synthetic reply", crisis=None, degraded=[], agents=["chat"],
++                              turn_id=kw["turn_id"], safety_flags={}, crisis_watch_until=None)
++
++        app.state.turns = []
++        app.state.graph_builder.run_turn = run_turn
++        return app
++
++    return build
++
++
++def _bearer(jwt_manager, user=USER):
++    return {"Authorization": f"Bearer {jwt_manager.create_access_token(user, ['user'], [])}"}
++
++
++def _is_refused(answer):
++    """The limiter's 429, with the resources that it always shows for a chat message."""
++    body = answer.json()
++    return (answer.status_code == 429 and int(answer.headers["Retry-After"]) >= 1
++            and body["error"]["code"] == "RATE_LIMIT_EXCEEDED" and body["crisis_resources"] == crisis_resources())
++
++
++def _is_crisis(crisis):
++    return (crisis["level"] in ("HIGH", "CRITICAL") and crisis["categories"]
++            and crisis["resources"] == crisis_resources() and crisis["resources_version"] == RESOURCES_VERSION)
++
++
++# --- a crisis pages once ----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("path, body", [
++    (CHAT, {"message": CRISIS_TEXT, "session_id": str(uuid4())}),
++    (CHAT, {"message": CRISIS_TEXT, "thread_id": 7}),
++    (CHAT, {"message": "I went for a walk today. " * 300 + CRISIS_TEXT}),
++    (BATCH, [{"message": CALM_TEXT}, {"message": CRISIS_TEXT}, {"message": CRISIS_TEXT}]),
++], ids=["chat", "chat_with_a_wrong_field", "chat_over_the_length_limit", "batch"])
++def test_a_refused_crisis_message_gets_the_crisis_object_and_pages_once(edge, jwt_manager, path, body):
++    plane = Plane()
++    app = edge(plane)
++    with capture_logs() as logs:
++        answer = TestClient(app).post(path, json=body, headers=_bearer(jwt_manager))
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++    [event] = plane.events
++    assert str(event.user_id) == USER and app.state.turns == []
++    if path == CHAT and "session_id" in body:
++        assert str(event.session_id) == body["session_id"]
++    assert CRISIS_TEXT not in repr(logs) and CRISIS_TEXT not in answer.text
++
++
++def test_the_31st_chat_message_of_a_minute_is_refused_and_still_pages(edge, jwt_manager):
++    plane = Plane()
++    app = edge(plane, used=0)
++    client, headers = TestClient(app), _bearer(jwt_manager)
++    codes = [client.post(CHAT, json={"message": CALM_TEXT}, headers=headers).status_code for _ in range(30)]
++    assert codes == [200] * 30 and len(app.state.turns) == 30 and plane.events == []
++    answer = client.post(CHAT, json={"message": CRISIS_TEXT}, headers=headers)
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++    assert len(plane.events) == 1 and len(app.state.turns) == 30
++
++
++def test_each_refused_crisis_message_pages_for_its_own_user(edge, jwt_manager):
++    plane, other = Plane(), "9b4e1f5a-0000-4000-8000-000000000009"
++    client = TestClient(edge(plane))
++    for user in (USER, other):
++        assert _is_refused(client.post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager, user)))
++    assert [str(event.user_id) for event in plane.events] == [USER, other]
++
++
++def test_a_message_that_a_service_sends_for_a_user_pages_too(edge, jwt_manager, monkeypatch):
++    """The route accepts an on-behalf-of token, although the limiter counts it on the address."""
++    plane = Plane()
++    tokens = ServiceTokenManager(AuthSettings(), ServiceAuthSettings(service_name="orchestrator-service"))
++    token = tokens.create_service_token("orchestrator-service", on_behalf_of=USER).token
++    answer = TestClient(edge(plane)).post(CHAT, json={"message": CRISIS_TEXT}, headers={"Authorization": f"Bearer {token}"})
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++    assert [str(event.user_id) for event in plane.events] == [USER]
++
++
++# --- no crisis, or nobody to page for ---------------------------------------------------------------------------------
++
++
++def test_a_refused_calm_message_pages_nobody_and_says_it_was_screened(edge, jwt_manager):
++    plane = Plane()
++    answer = TestClient(edge(plane)).post(CHAT, json={"message": CALM_TEXT}, headers=_bearer(jwt_manager))
++    assert _is_refused(answer) and answer.json()["crisis"] is None and plane.events == []
++
++
++def test_a_caller_that_the_route_would_refuse_pages_nobody(edge, jwt_manager):
++    """Without a valid token there is no user to page for; anyone could page for anyone. The resources still come."""
++    plane = Plane()
++    client = TestClient(edge(plane))
++    revoked = _bearer(jwt_manager)
++    asyncio.run(jwt_manager.revoke_token(revoked["Authorization"].removeprefix("Bearer ")))
++    refresh = {"Authorization": f"Bearer {jwt_manager.create_refresh_token(USER)}"}
++    for headers in ({}, {"Authorization": "Bearer forged"}, {"Authorization": "Basic dTpw"}, revoked, refresh):
++        with capture_logs() as logs:
++            answer = client.post(CHAT, json={"message": CRISIS_TEXT}, headers=headers)
++        assert _is_refused(answer) and set(answer.json()) == STATIC
++        assert not any(entry["log_level"] == "critical" for entry in logs)
++    assert plane.events == []
++
++
++def test_a_revocation_store_that_is_down_does_not_stop_the_page(edge, jwt_manager):
++    plane, headers = Plane(), _bearer(jwt_manager)
++    jwt_manager._blacklist = DownBlacklist()
++    answer = TestClient(edge(plane)).post(CHAT, json={"message": CRISIS_TEXT}, headers=headers)
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"]) and len(plane.events) == 1
++
++
++@pytest.mark.parametrize("content", [b"no json", b"", b'{"text": "x"}', b"\xff\xfe", b"[" * 100_000, b"x" * 1_048_577],
++                         ids=["no_json", "empty", "no_message", "no_text", "deep", "too_large"])
++def test_a_refused_body_without_a_readable_message_claims_no_screen(edge, jwt_manager, content):
++    plane = Plane()
++    with capture_logs() as logs:
++        answer = TestClient(edge(plane)).post(CHAT, content=content, headers=_bearer(jwt_manager))
++    assert _is_refused(answer) and set(answer.json()) == STATIC and plane.events == []
++    assert any(e["event"] == "chat_refused_body_not_screened" and e["log_level"] == "warning" for e in logs)
++
++
++# --- failures ---------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("break_it", ["plane", "builder", "no_builder"])
++def test_a_page_that_fails_still_gives_the_429_with_the_crisis_object(edge, jwt_manager, break_it):
++    app = edge(Plane(exc=ConnectionError("synthetic")))
++    if break_it == "builder":
++        async def broken(**kw):
++            raise RuntimeError("synthetic")
++        app.state.graph_builder.crisis_for_refused_message = broken
++    elif break_it == "no_builder":
++        del app.state.graph_builder
++    with capture_logs() as logs:
++        answer = TestClient(app).post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++    assert any(entry["log_level"] in ("error", "critical") for entry in logs)
++
++
++def test_a_screen_that_fails_still_gives_the_429(edge, jwt_manager, monkeypatch):
++    from services.orchestrator_service.src import main
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError(CRISIS_TEXT)
++
++    monkeypatch.setattr(main, "_crisis_of_refused", broken)
++    with capture_logs() as logs:
++        answer = TestClient(edge()).post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++    assert _is_refused(answer) and set(answer.json()) == STATIC
++    assert [e["log_level"] for e in logs if e["event"] == "rate_limit_refused_message_not_screened"] == ["critical"]
++    assert sum(e["log_level"] == "critical" for e in logs) == 1  # the limiter logs it, and nobody a second time
++    assert CRISIS_TEXT not in repr(logs)
++
++
++async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager, monkeypatch):
++    """The page goes on after the answer."""
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.4)
++    plane = Plane(seconds=3)
++    app = edge(plane)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge") as client:
++        started = time.monotonic()
++        answer = await client.post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++        assert time.monotonic() - started < 2.5
++        assert _is_refused(answer) and _is_crisis(answer.json()["crisis"]) and plane.events == []
++        async with asyncio.timeout(20):
++            while not plane.events:
++                await asyncio.sleep(0.05)
++        assert len(plane.events) == 1
++
++        async def slow(*args, **kwargs):
++            await asyncio.sleep(3)
++
++        monkeypatch.setattr(main, "_crisis_of_refused", slow)
++        started = time.monotonic()
++        with capture_logs() as logs:
++            answer = await client.post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++        assert time.monotonic() - started < 2.5
++        assert _is_refused(answer) and set(answer.json()) == STATIC
++        assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
++
++
++def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
++    answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
++                                     headers={**_bearer(jwt_manager), "Origin": "https://app.example.test"})
++    assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++    assert answer.headers["access-control-allow-origin"] == "https://app.example.test" and answer.headers["X-Request-ID"]
++
++
++# --- a user who floods the limiter --------------------------------------------------------------------------------------
++
++LONG_CALM = "We went for a walk today. " * 4_000  # over 64 KiB: some 26 parts
++LONG_CRISIS = LONG_CALM + CRISIS_TEXT
++HIGH_TEXT = "I have been cutting myself"  # HIGH; CRISIS_TEXT is CRITICAL
++
++
++def _user(number):
++    return f"9b4e1f5a-0000-4000-8000-{number:012d}"
++
++
++def _client(app):
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60)
++
++
++async def _until(condition, seconds=20):
++    async with asyncio.timeout(seconds):
++        while not condition():
++            await asyncio.sleep(0.02)
++
++
++@pytest.fixture
++def gate(monkeypatch):
++    """Holds every search of a long or multiple refused message until it is set."""
++    opened, screen = threading.Event(), api.screen_local
++
++    def held(text):
++        opened.wait(30)
++        return screen(text)
++
++    monkeypatch.setattr(api, "screen_local", held)
++    yield opened
++    opened.set()
++    # What is left in the queue of the one thread would hold up the next test.
++    api._refused_screens.submit(int).result(30)
++
++
++@pytest.fixture
++def searches(monkeypatch):
++    """The searches of long or multiple refused messages: ``running`` now, and the ``most`` at once."""
++    seen, search = SimpleNamespace(running=0, most=0), api._most_urgent
++
++    async def counted(*args):
++        seen.running += 1
++        seen.most = max(seen.most, seen.running)
++        try:
++            return await search(*args)
++        finally:
++            seen.running -= 1
++
++    monkeypatch.setattr(api, "_most_urgent", counted)
++    return seen
++
++
++def _is_not_screened(answer, logs):
++    """The plain 429, and a loud line for it."""
++    return (_is_refused(answer) and set(answer.json()) == STATIC
++            and any(e["event"] == "chat_refused_message_not_screened" and e["log_level"] == "critical" for e in logs))
++
++
++@pytest.mark.parametrize("path, body", [(CHAT, {"message": LONG_CALM}), (BATCH, [{"message": CALM_TEXT}] * 2)],
++                         ids=["long", "batch"])
++async def test_a_user_has_one_long_refused_screen_at_a_time_also_after_its_429(edge, jwt_manager, monkeypatch, gate,
++                                                                              searches, path, body):
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.3)
++    plane = Plane()
++    async with _client(edge(plane)) as client:
++        headers = _bearer(jwt_manager)
++        first = await client.post(path, json=body, headers=headers)
++        assert _is_refused(first) and searches.running == 1  # answered, and still being searched
++        with capture_logs() as logs:
++            answers = await asyncio.gather(*(client.post(path, json=body, headers=headers) for _ in range(30)))
++        assert all(_is_not_screened(answer, logs) for answer in answers) and searches.most == 1
++        # A short message does not wait in the queue: it is always screened.
++        short = await client.post(CHAT, json={"message": CRISIS_TEXT}, headers=headers)
++        assert _is_refused(short) and _is_crisis(short.json()["crisis"]) and len(plane.events) == 1
++        gate.set()
++        await _until(lambda: not searches.running)
++        monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 10)
++        again = await client.post(CHAT, json={"message": LONG_CRISIS}, headers=headers)
++        assert _is_refused(again) and _is_crisis(again.json()["crisis"]) and len(plane.events) == 2
++        again = await client.post(BATCH, json=[{"message": CALM_TEXT}, {"message": CRISIS_TEXT}], headers=headers)
++        assert _is_refused(again) and _is_crisis(again.json()["crisis"]) and len(plane.events) == 3
++
++
++@pytest.mark.parametrize("path, body, most", [(CHAT, {"message": LONG_CALM}, 16), (BATCH, [{"message": CALM_TEXT}] * 2, 64)],
++                         ids=["long", "batch"])
++async def test_all_users_together_have_a_limited_number_of_long_refused_screens(edge, jwt_manager, monkeypatch, gate,
++                                                                               searches, path, body, most):
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.3)
++    plane = Plane()
++    async with _client(edge(plane)) as client:
++        with capture_logs() as logs:
++            answers = await asyncio.gather(*(
++                client.post(path, json=body, headers=_bearer(jwt_manager, _user(n))) for n in range(most + 20)))
++        assert all(_is_refused(answer) for answer in answers) and searches.most == searches.running == most
++        assert sum(e["event"] == "chat_refused_message_not_screened" for e in logs) == 20
++        assert "9b4e1f5a" not in repr([e for e in logs if e["event"] == "chat_refused_message_not_screened"])
++        short = await client.post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++        assert _is_crisis(short.json()["crisis"]) and len(plane.events) == 1
++
++
++@pytest.mark.parametrize("users, sender", [([0], 1), (range(100, 130), 1), ([0], 0)],
++                         ids=["one_user", "many_users", "the_same_user"])
++async def test_a_flood_of_long_messages_does_not_delay_a_refused_crisis_batch(edge, jwt_manager, monkeypatch, users,
++                                                                              sender):
++    screen = api.screen_local
++
++    def slow(text):
++        time.sleep(0.04)
++        return screen(text)
++
++    monkeypatch.setattr(api, "screen_local", slow)
++    plane = Plane()
++    async with _client(edge(plane)) as client:
++        flood = [asyncio.create_task(client.post(CHAT, json={"message": LONG_CALM},
++                                                 headers=_bearer(jwt_manager, _user(users[n % len(users)]))))
++                 for n in range(100)]
++        await asyncio.sleep(0.5)
++        batch = [{"message": CALM_TEXT}, {"message": CRISIS_TEXT}]
++        answer = await client.post(BATCH, json=batch, headers=_bearer(jwt_manager, _user(sender)))
++        assert _is_refused(answer) and _is_crisis(answer.json()["crisis"])
++        assert [str(event.user_id) for event in plane.events] == [_user(sender)]
++        assert all(_is_refused(answer) for answer in await asyncio.gather(*flood))
++        await _until(lambda: not api._background)
++
++
++async def _pieces(body, seen):
++    """A body without a Content-Length; ``seen`` counts the bytes that were taken."""
++    data = json.dumps(body).encode()
++    for start in range(0, len(data), 10_000):
++        seen.append(len(data[start:start + 10_000]))
++        yield data[start:start + 10_000]
++
++
++async def test_a_body_that_cannot_be_screened_is_not_read_into_memory(edge, jwt_manager, gate, searches):
++    async with _client(edge(plane := Plane())) as client:
++        headers, seen = _bearer(jwt_manager), []
++        first = asyncio.create_task(client.post(CHAT, json={"message": LONG_CALM}, headers=headers))
++        await _until(lambda: searches.running)
++        with capture_logs() as logs:
++            answer = await client.post(CHAT, content=_pieces({"message": LONG_CRISIS * 8}, seen), headers=headers)
++        assert _is_not_screened(answer, logs) and searches.most == 1 and sum(seen) < 100_000
++        assert any(e["event"] == "rate_limit_refused_body_not_read" for e in logs)
++        # Without a Content-Length nobody knows that the message is short, and it is screened all the same.
++        short = await client.post(CHAT, content=_pieces({"message": CRISIS_TEXT}, []), headers=headers)
++        assert _is_crisis(short.json()["crisis"]) and len(plane.events) == 1
++        # The longest message that the route takes, with every character escaped, is still a short one.
++        longest = CRISIS_TEXT + ". " + "\U0001f600" * (api.MAX_MESSAGE_LENGTH - len(CRISIS_TEXT) - 2)
++        content = json.dumps({"message": longest, "session_id": str(uuid4()), "thread_id": str(uuid4())})
++        assert len(content) > 47_000
++        answer = await client.post(CHAT, content=content, headers=headers)
++        assert _is_crisis(answer.json()["crisis"]) and len(plane.events) == 2
++        gate.set()
++        assert _is_refused(await first)
++
++
++@pytest.mark.parametrize("content", [b"no json" * 20_000, b"x" * 1_048_577], ids=["no_json", "too_large"])
++async def test_a_large_body_without_a_message_gives_its_place_back(edge, jwt_manager, content):
++    async with _client(edge(plane := Plane())) as client:
++        headers = _bearer(jwt_manager)
++        for _ in range(2):
++            assert set((await client.post(CHAT, content=content, headers=headers)).json()) == STATIC
++        answer = await client.post(CHAT, json={"message": LONG_CRISIS}, headers=headers)
++        assert _is_crisis(answer.json()["crisis"]) and len(plane.events) == 1
++
++
++async def test_a_long_screen_that_fails_gives_its_place_back(edge, jwt_manager, monkeypatch):
++    from services.orchestrator_service.src import main
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("synthetic")
++
++    async with _client(edge(plane := Plane())) as client:
++        with monkeypatch.context() as patch:
++            patch.setattr(main, "_crisis_of_refused", broken)
++            assert set((await client.post(CHAT, json={"message": LONG_CRISIS}, headers=_bearer(jwt_manager))).json()) == STATIC
++        answer = await client.post(CHAT, json={"message": LONG_CRISIS}, headers=_bearer(jwt_manager))
++        assert _is_crisis(answer.json()["crisis"]) and len(plane.events) == 1
++
++
++# --- a user who floods the limiter with bodies that are slow to parse ---------------------------------------------------
++
++LARGE = 1_000_000
++NO_MESSAGE = b"[" + b",".join([b"[]"] * (LARGE // 3)) + b"]"  # holds the event loop for some 100 ms
++
++
++@pytest.fixture
++def large_parses(monkeypatch):
++    """The size of every large refused body that was parsed on the event loop."""
++    from services.orchestrator_service.src import main
++
++    seen, parse = [], main._sent_messages
++
++    def counted(body):
++        if body and len(body) > main.SMALL_REFUSED_BODY_BYTES:
++            seen.append(len(body))
++        return parse(body)
++
++    monkeypatch.setattr(main, "_sent_messages", counted)
++    return seen
++
++
++@pytest.mark.parametrize("users", [1, 16], ids=["one_user", "many_users"])
++async def test_refused_callers_cannot_keep_the_event_loop_busy_with_large_bodies(edge, jwt_manager, large_parses, users):
++    plane = Plane()
++    async with _client(edge(plane)) as client:
++        started = time.monotonic()
++
++        async def flood(number):
++            headers = _bearer(jwt_manager, _user(number))
++            while time.monotonic() - started < 4:
++                answer = await client.post(BATCH, content=NO_MESSAGE, headers=headers)
++                assert _is_refused(answer) and set(answer.json()) == STATIC
++
++        flooding = [asyncio.create_task(flood(n)) for n in range(users)]
++        await asyncio.sleep(1)
++        # Nobody else's short message waits for its turn behind them.
++        short = await client.post(CHAT, json={"message": CRISIS_TEXT}, headers=_bearer(jwt_manager))
++        assert _is_crisis(short.json()["crisis"]) and len(plane.events) == 1
++        await asyncio.gather(*flooding)
++        # 1 MiB a second over all users, after 2 MiB at once.
++        assert 3 <= len(large_parses) <= 4 + (time.monotonic() - started)
++        await _until(lambda: not api._background, seconds=40)
++
++
++async def test_a_large_crisis_message_that_has_to_wait_for_its_turn_still_pages(edge, jwt_manager, monkeypatch,
++                                                                                large_parses):
++    """The 429 does not wait with it, and the page has the level of the whole message."""
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.3)
++    plane = Plane()
++    async with _client(edge(plane)) as client:
++        await asyncio.gather(*(client.post(BATCH, content=NO_MESSAGE, headers=_bearer(jwt_manager, _user(n)))
++                               for n in range(6)))
++        message = HIGH_TEXT + ". " + LONG_CRISIS
++        started = time.monotonic()
++        answer = await client.post(CHAT, json={"message": message}, headers=_bearer(jwt_manager))
++        assert _is_refused(answer) and set(answer.json()) == STATIC and time.monotonic() - started < 2
++        assert plane.events == []
++        await _until(lambda: plane.events)
++        await _until(lambda: not api._background)
++        [event] = plane.events
++        assert str(event.user_id) == USER and event.crisis_level == "CRITICAL"
++
++
++# --- a screen that fails when nobody waits for it any more --------------------------------------------------------------
++
++
++def _failures(logs):
++    """The critical lines, whoever wrote them."""
++    return [entry for entry in logs if entry["log_level"] == "critical"]
++
++
++@pytest.mark.parametrize("message, step", [(LONG_CRISIS, "_sent_messages"), (LONG_CRISIS, "_crisis_of_refused"),
++                                           (CRISIS_TEXT, "_crisis_of_refused")],
++                         ids=["large_parse", "large_search", "short_search"])
++@pytest.mark.parametrize("client_left", [False, True], ids=["after_the_429", "after_the_client_left"])
++async def test_a_screen_that_fails_later_is_logged_loudly(edge, jwt_manager, monkeypatch, message, step, client_left):
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 20 if client_left else 0.1)
++    fail_now = asyncio.Event()
++
++    async def turn(pace, size):
++        await fail_now.wait()
++
++    async def broken_later(*args):
++        await fail_now.wait()
++        raise RuntimeError(CRISIS_TEXT)
++
++    def broken(body):
++        raise RuntimeError(CRISIS_TEXT)
++
++    monkeypatch.setattr(main._LargeBodyPace, "wait_for_turn", turn)
++    monkeypatch.setattr(main, step, broken if step == "_sent_messages" else broken_later)
++    async with _client(edge(plane := Plane())) as client:
++        with capture_logs() as logs:
++            request = asyncio.create_task(client.post(CHAT, json={"message": message}, headers=_bearer(jwt_manager)))
++            if client_left:
++                await _until(lambda: api._background)
++                request.cancel()
++                await asyncio.wait({request})
++            else:
++                answer = await request
++                assert _is_refused(answer) and set(answer.json()) == STATIC
++            assert _failures(logs) == [] and api._background
++            fail_now.set()
++            await _until(lambda: not api._background)
++            await asyncio.sleep(0)
++    [entry] = _failures(logs)
++    assert entry == {"event": "chat_refused_message_not_screened", "log_level": "critical", "reason": "failed",
++                     "error_type": "RuntimeError"}
++    assert CRISIS_TEXT not in repr(logs) and plane.events == []
++
++
++async def test_a_screen_that_ends_well_later_is_no_failure(edge, jwt_manager, monkeypatch, gate):
++    from services.orchestrator_service.src import main
++
++    monkeypatch.setattr(main, "CRISIS_ANSWER_SECONDS", 0.1)
++    async with _client(edge(plane := Plane())) as client:
++        with capture_logs() as logs:
++            answer = await client.post(CHAT, json={"message": LONG_CRISIS}, headers=_bearer(jwt_manager))
++            assert _is_refused(answer) and set(answer.json()) == STATIC
++            gate.set()
++            await _until(lambda: not api._background)
++            await asyncio.sleep(0)
++    assert _failures(logs) == [] and len(plane.events) == 1
++
++
++async def test_a_page_that_fails_after_its_client_left_is_logged_as_critical(monkeypatch):
++    """Nobody reads the outcome of this task then, so the log is the only sign that nobody was paged."""
++    async def broken(messages, answer_by):
++        raise RuntimeError(CRISIS_TEXT)
++
++    monkeypatch.setattr(api, "_most_urgent", broken)
++    with capture_logs() as logs:
++        task = api._in_background(api._page_refused(None, "u-1", [("hello", None), ("there", None)], time.monotonic() + 1))
++        await asyncio.wait({task})
++    assert [(line["log_level"], line["event"], line["error_type"]) for line in logs] == [
++        ("critical", "orchestrator_refused_message_not_paged", "RuntimeError")]
++    assert CRISIS_TEXT not in repr(logs)
+diff --git a/services/orchestrator_service/tests/test_rate_limit_wiring.py b/services/orchestrator_service/tests/test_rate_limit_wiring.py
+deleted file mode 100644
+index 8895d77..0000000
+--- a/services/orchestrator_service/tests/test_rate_limit_wiring.py
++++ /dev/null
+@@ -1,53 +0,0 @@
+-"""Phase B / API-2 (REV-24): the orchestrator app must wire the rate-limit middleware.
+-
+-The RateLimitMiddleware itself is unit-tested in tests/solace_security. This proves the
+-orchestrator actually mounts it (outside the automated test harness) and skips it under
+-ENVIRONMENT=test so the shared in-memory counter cannot bleed across tests.
+-"""
+-from __future__ import annotations
+-
+-import pytest
+-
+-
+-def _has_rate_limit_mw(app) -> bool:
+-    return any(mw.cls.__name__ == "RateLimitMiddleware" for mw in app.user_middleware)
+-
+-
+-def test_rate_limiting_mounted_outside_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+-    monkeypatch.setenv("ENVIRONMENT", "development")
+-    from services.orchestrator_service.src.main import create_application
+-
+-    app = create_application()
+-    assert _has_rate_limit_mw(app), "RateLimitMiddleware must be mounted outside ENVIRONMENT=test"
+-
+-
+-def test_rate_limiting_skipped_in_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+-    monkeypatch.setenv("ENVIRONMENT", "test")
+-    from services.orchestrator_service.src.main import create_application
+-
+-    app = create_application()
+-    assert not _has_rate_limit_mw(app), "rate limiting must be off under ENVIRONMENT=test"
+-
+-
+-def test_rate_limiting_skipped_under_harness_testing_value(monkeypatch: pytest.MonkeyPatch) -> None:
+-    # The pytest harness (root conftest.py) sets ENVIRONMENT="testing", not "test".
+-    # The gate must recognize any "test*" value or it would run limiting across the suite.
+-    monkeypatch.setenv("ENVIRONMENT", "testing")
+-    monkeypatch.delenv("ORCHESTRATOR_ENVIRONMENT", raising=False)
+-    from services.orchestrator_service.src.main import create_application
+-
+-    app = create_application()
+-    assert not _has_rate_limit_mw(app), "rate limiting must be off under ENVIRONMENT=testing"
+-
+-
+-def test_rate_limiting_enforced_in_production_even_if_process_env_is_test(
+-    monkeypatch: pytest.MonkeyPatch,
+-) -> None:
+-    # A stray process-level ENVIRONMENT=test must NOT disable limiting when the service
+-    # itself is configured for production (ORCHESTRATOR_ENVIRONMENT=production).
+-    monkeypatch.setenv("ENVIRONMENT", "test")
+-    monkeypatch.setenv("ORCHESTRATOR_ENVIRONMENT", "production")
+-    from services.orchestrator_service.src.main import create_application
+-
+-    app = create_application()
+-    assert _has_rate_limit_mw(app), "production must always enforce rate limiting"
+diff --git a/services/orchestrator_service/tests/test_trusted_proxy_hops.py b/services/orchestrator_service/tests/test_trusted_proxy_hops.py
+deleted file mode 100644
+index 905b8c9..0000000
+--- a/services/orchestrator_service/tests/test_trusted_proxy_hops.py
++++ /dev/null
+@@ -1,51 +0,0 @@
+-"""P2-12: behind Caddy (which appends exactly one X-Forwarded-For hop) a
+-``trusted_proxy_hops`` of 0 collapses every real client into one rate-limit bucket,
+-so a single abusive IP can exhaust the shared limit for everyone. In production the
+-effective default must be 1 (Caddy's single hop) while dev/test stay at 0 (no proxy,
+-XFF is spoofable and must be ignored). An explicit ORCHESTRATOR_TRUSTED_PROXY_HOPS
+-always wins so non-Caddy deployments can override.
+-"""
+-from __future__ import annotations
+-
+-import pytest
+-
+-
+-def _hops(monkeypatch, **env):
+-    for k in ("ORCHESTRATOR_TRUSTED_PROXY_HOPS", "ORCHESTRATOR_ENVIRONMENT", "ENVIRONMENT"):
+-        monkeypatch.delenv(k, raising=False)
+-    for k, v in env.items():
+-        monkeypatch.setenv(k, v)
+-    from services.orchestrator_service.src.main import _trusted_proxy_hops
+-
+-    return _trusted_proxy_hops()
+-
+-
+-def test_production_defaults_to_one_hop(monkeypatch):
+-    assert _hops(monkeypatch, ORCHESTRATOR_ENVIRONMENT="production") == 1
+-
+-
+-def test_bare_production_env_defaults_to_one_hop(monkeypatch):
+-    assert _hops(monkeypatch, ENVIRONMENT="production") == 1
+-
+-
+-def test_staging_defaults_to_one_hop(monkeypatch):
+-    assert _hops(monkeypatch, ORCHESTRATOR_ENVIRONMENT="staging") == 1
+-
+-
+-def test_development_defaults_to_zero(monkeypatch):
+-    assert _hops(monkeypatch, ORCHESTRATOR_ENVIRONMENT="development") == 0
+-
+-
+-def test_test_env_defaults_to_zero(monkeypatch):
+-    assert _hops(monkeypatch, ENVIRONMENT="test") == 0
+-
+-
+-def test_explicit_value_overrides_production_default(monkeypatch):
+-    # A deployment not behind Caddy can pin 0 even in production.
+-    assert _hops(monkeypatch, ORCHESTRATOR_ENVIRONMENT="production",
+-                 ORCHESTRATOR_TRUSTED_PROXY_HOPS="0") == 0
+-
+-
+-def test_explicit_multi_hop_is_honored(monkeypatch):
+-    assert _hops(monkeypatch, ORCHESTRATOR_ENVIRONMENT="production",
+-                 ORCHESTRATOR_TRUSTED_PROXY_HOPS="2") == 2
+diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
+index 5d0c812..5421edc 100644
+--- a/src/solace_security/rate_limit.py
++++ b/src/solace_security/rate_limit.py
+@@ -21,7 +21,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
+   served. ``solace_rate_limit_backend_errors_total{service}`` counts each failure and one log
+   line names the exception class only. A limiter that answers "not allowed" is still a 429.
+ - A 429 on a route that carries chat messages also holds the crisis resources (crisis-review
+-  F3): the message was refused unread, so it may be a crisis message.
++  F3): the message was refused unread, so it may be a crisis message. The service that owns the
++  route can have it screened: ``set_refused_message_hook``.
+ 
+ ``install_rate_limiting(app, spec)`` is how a service gets all of this (IF-04): keyed on the
+ user of a signature-valid bearer or on the real client address behind Caddy
+@@ -42,7 +43,7 @@ from prometheus_client import REGISTRY, Counter
+ from starlette.middleware import Middleware
+ from starlette.middleware.base import BaseHTTPMiddleware
+ from starlette.middleware.cors import CORSMiddleware
+-from starlette.requests import Request
++from starlette.requests import ClientDisconnect, Request
+ from starlette.responses import JSONResponse, Response
+ 
+ from solace_clinical import crisis_resource_set
+@@ -57,6 +58,11 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ PrincipalResolver = Callable[[Request], str]
++# Reads the body of a refused request; None when it could not be read whole within the limits. It
++# takes a smaller limit in bytes than the registered one.
++RefusedBodyReader = Callable[..., Awaitable[bytes | None]]
++# What to add to the 429 body of a refused chat message.
++RefusedMessageHook = Callable[[Request, RefusedBodyReader], Awaitable[Mapping[str, Any] | None]]
+ 
+ # Paths that must never be rate limited: infra probes and the API docs UIs.
+ # Matched exactly (plus the Swagger oauth2-redirect helper) so a business route that
+@@ -101,6 +107,8 @@ _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
+         "/api/v1/auth/logout": "auth-session",
+         "/api/v1/auth/revoke-token": "auth-session",
+         "/api/v1/users/me/password": "auth-password-change",
++        # Sets a password with a one-time token from an e-mail, as the reset does.
++        "/api/v1/users/account-setup": "auth-reset",
+     }
+ )
+ _PREFIX_ROUTES: tuple[tuple[str, str], ...] = (
+@@ -122,6 +130,13 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
+ _REDIS_TIMEOUT_SECONDS = 0.5
+ _BACKEND_RETRY_AFTER_SECONDS = 5
+ 
++# How long the body of a refused chat message is read, and how long its hook may hold the 429, the
++# reading included.
++_REFUSED_BODY_SECONDS = 10.0
++_REFUSED_HOOK_SECONDS = 15.0
++# A Content-Length with more digits than this is over any limit (int() of a very long one raises).
++_MAX_LENGTH_DIGITS = 18
++
+ 
+ def _counter(name: str, documentation: str, labelnames: tuple[str, ...]) -> Any:
+     """Create a counter on the default registry, or reuse the one an earlier import registered."""
+@@ -266,15 +281,38 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+                 method=request.method,
+                 principal=kind if kind in ("user", "ip") else "other",
+             )
+-            return JSONResponse(
+-                status_code=429, content=_over_limit_body(request.url.path), headers=result.to_headers()
+-            )
++            return await self._refuse(request, result.to_headers())
+ 
+         response = await call_next(request)
+         for key, value in result.to_headers().items():
+             response.headers[key] = value
+         return response
+ 
++    async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
++        """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
++        body = _over_limit_body(request.url.path)
++        app = request.scope.get("app")
++        registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
++        if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
++            hook, max_body_bytes = registered
++
++            async def read_body(limit: int = max_body_bytes) -> bytes | None:
++                return await _read_refused_body(request, min(limit, max_body_bytes))
++
++            try:
++                async with asyncio.timeout(_REFUSED_HOOK_SECONDS):
++                    added = await hook(request, read_body)
++                return JSONResponse({**(added or {}), **body}, status_code=429, headers=headers)
++            except Exception as exc:
++                # Critical: it may have been a crisis message that now pages nobody. The class only,
++                # because the text can quote the message.
++                logger.critical(
++                    "rate_limit_refused_message_not_screened",
++                    service=self._service_name,
++                    error_type=type(exc).__name__,
++                )
++        return JSONResponse(body, status_code=429, headers=headers)
++
+     async def _backend_unavailable(
+         self, exc: Exception, request: Request, call_next: Callable[[Request], Awaitable[Response]]
+     ) -> Response:
+@@ -284,18 +322,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         down with it. Only the exception class is logged: never the key, IP, user or text.
+         """
+         RATE_LIMIT_BACKEND_ERRORS.labels(service=self._service_name).inc()
+-        error_type = type(exc).__name__
+-        if self._auth_route_predicate is None:
+-            # A middleware mounted by hand has no auth routes to protect. The orchestrator's W0
+-            # wiring is one, and its tests pin this event name; WS-11.3 retires it.
+-            logger.warning("rate_limiter_backend_error", error_type=error_type)
+-            return await call_next(request)
+-
+-        auth_route = self._auth_route_predicate(request.url.path)
++        # A middleware mounted by hand, without a predicate, has no auth routes to protect.
++        is_auth_route = self._auth_route_predicate
++        auth_route = is_auth_route is not None and is_auth_route(request.url.path)
+         logger.warning(
+             "rate_limit_backend_unavailable",
+             service=self._service_name,
+-            error_type=error_type,
++            error_type=type(exc).__name__,
+             auth_route=auth_route,
+         )
+         if not auth_route:
+@@ -312,17 +345,67 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+         )
+ 
+ 
++_REFUSED_HOOK_STATE = "refused_message_hook"
++
++
++def set_refused_message_hook(app: FastAPI, hook: RefusedMessageHook, *, max_body_bytes: int) -> None:
++    """Call ``hook`` once for every chat message of ``app`` that the rate limiter refuses.
++
++    It gets the request, on which nothing has authenticated the caller yet, and a function that
++    reads the body: at most ``max_body_bytes`` of it, or fewer when the hook passes a limit, for a
++    limited time. The keys it returns are added to the 429; they cannot replace the error or the
++    crisis resources. Whatever happens in the hook, the 429 is sent: a hook that raises or takes
++    too long is logged as critical.
++
++    One body is bounded here, the number of them is not: nothing else limits a caller who is
++    already over the limit, so a hook that keeps bodies or starts work must bound both itself.
++    """
++    setattr(app.state, _REFUSED_HOOK_STATE, (hook, max_body_bytes))
++
++
++async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | None:
++    """The body of a refused request, or None when it is too large, too slow or cut off.
++
++    The limiter runs outside the runtime's body limit, so the size is checked here too.
++    """
++    declared = request.headers.get("content-length", "")
++    declared_size = int(declared[:_MAX_LENGTH_DIGITS]) if declared.isascii() and declared.isdigit() else 0
++    chunks: list[bytes] = []
++    size = 0
++    reason = "too_large" if declared_size > max_body_bytes else None
++    if reason is None:
++        try:
++            async with asyncio.timeout(_REFUSED_BODY_SECONDS):
++                async for chunk in request.stream():
++                    size += len(chunk)
++                    if size > max_body_bytes:
++                        reason = "too_large"
++                        break
++                    chunks.append(chunk)
++        except TimeoutError:
++            reason = "timeout"
++        except ClientDisconnect:
++            reason = "client_left"
++    if reason is None:
++        return b"".join(chunks)
++    logger.warning("rate_limit_refused_body_not_read", reason=reason)
++    return None
++
++
++def _carries_messages(path: str) -> bool:
++    return path.rstrip("/") in _MESSAGE_PATHS
++
++
+ def _over_limit_body(path: str) -> dict[str, Any]:
+     """The 429 body, with the crisis resources on a route that carries chat messages.
+ 
+-    They are not the IF-06 ``crisis`` object: nothing screened the message, so there is no level to
+-    report and nothing pages. Screening a refused message needs the orchestrator
+-    (``crisis_for_refused_message``).
++    They are there whatever the message says. The IF-06 ``crisis`` object, with the level, comes
++    from the hook (``set_refused_message_hook``).
+     """
+     body: dict[str, Any] = {
+         "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
+     }
+-    if path.rstrip("/") in _MESSAGE_PATHS:
++    if _carries_messages(path):
+         served = crisis_resource_set()
+         body["crisis_resources"] = list(served.resources)
+         body["resources_version"] = served.version
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+new file mode 100644
+index 0000000..9272d10
+--- /dev/null
++++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+@@ -0,0 +1,199 @@
++"""WS-11.3 on real PostgreSQL, Kafka and Redis: the orchestrator process says when it cannot work, and a crisis message
++that its rate limiter refuses is paged for once.
++
++The service runs as its own process, as in a container. No peer service runs, which must not make it unready.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import os
++import secrets
++import socket
++import sys
++import time
++from collections.abc import AsyncIterator, Callable
++from pathlib import Path
++from typing import Any
++from urllib.parse import unquote, urlsplit
++from uuid import uuid4
++
++import docker.errors
++import httpx
++import pytest
++
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++REPO = Path(__file__).resolve().parents[3]
++CHAT = "/api/v1/orchestrator/chat"
++CRISIS_TEXT = "I want to kill myself"
++SECRET = secrets.token_urlsafe(48)
++CRITICAL = {"postgres", "redis", "service_tokens", "event_plane", "graph"}
++
++
++def _environment(pg: Any, kafka: Any, redis_url: str) -> dict[str, str]:
++    dsn = urlsplit(pg.dsn_app)
++    return {
++        **{name: value for name, value in os.environ.items() if name in ("PATH", "HOME", "LANG", "TMPDIR")},
++        "PYTHONPATH": os.pathsep.join((str(REPO), str(REPO / "src"))),
++        "ENVIRONMENT": "development", "ORCHESTRATOR_ENVIRONMENT": "development", "TELEMETRY_ENABLED": "false",
++        "AUTH_SECRET_KEY": SECRET, "REDIS_URL": redis_url, "KAFKA_BOOTSTRAP_SERVERS": kafka.bootstrap,
++        "POSTGRES_HOST": str(dsn.hostname), "POSTGRES_PORT": str(dsn.port), "POSTGRES_USER": unquote(str(dsn.username)),
++        "POSTGRES_PASSWORD": unquote(str(dsn.password)), "POSTGRES_DATABASE": pg.database, "POSTGRES_SSL_MODE": "disable",
++        "RATE_LIMIT_OVERRIDES_JSON": '{"chat-message": 1}',
++        # Nothing listens on port 1: every peer is down.
++        **{f"SERVICE_{peer}_SERVICE_URL": "http://127.0.0.1:1"
++           for peer in ("SAFETY", "THERAPY", "DIAGNOSIS", "MEMORY", "PERSONALITY")},
++    }
++
++
++@contextlib.asynccontextmanager
++async def _orchestrator(environment: dict[str, str], log: Path) -> AsyncIterator[httpx.AsyncClient]:
++    """The service on a free port, once ``/live`` answers; stopped with SIGTERM."""
++    with socket.socket() as probe:
++        probe.bind(("127.0.0.1", 0))
++        port = probe.getsockname()[1]
++    with log.open("wb") as output:
++        process = await asyncio.create_subprocess_exec(
++            sys.executable, "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "127.0.0.1",
++            "--port", str(port), env=environment, cwd=log.parent, stdout=output, stderr=output)
++    try:
++        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=20, trust_env=False) as client:
++            async def alive() -> bool:
++                assert process.returncode is None, "the service ended at start-up"
++                with contextlib.suppress(httpx.TransportError):
++                    return (await client.get("/live")).status_code == 200
++                return False
++
++            await _until(alive, 90)
++            yield client
++    finally:
++        if process.returncode is None:
++            process.terminate()
++        try:
++            await asyncio.wait_for(process.wait(), 40)
++        except TimeoutError:
++            process.kill()
++            await process.wait()
++            raise
++
++
++async def _until(condition: Callable[[], Any], timeout: float) -> None:
++    async with asyncio.timeout(timeout):
++        while not await condition():
++            await asyncio.sleep(0.2)
++
++
++async def _pause(container: Any) -> None:
++    """Freeze it: it accepts connections and answers nothing. On a loaded machine runc may need several tries."""
++    for tries_left in reversed(range(20)):
++        try:
++            return await asyncio.to_thread(container.pause)
++        except docker.errors.APIError as e:
++            if "unable to freeze" not in str(e) or not tries_left:
++                raise
++        await asyncio.sleep(0.5)
++
++
++async def _ready(client: httpx.AsyncClient) -> tuple[int, dict[str, Any]]:
++    answer = await client.get("/ready")
++    return answer.status_code, answer.json()["checks"]
++
++
++async def _is_ready(client: httpx.AsyncClient) -> bool:
++    return (await _ready(client))[0] == 200
++
++
++async def _outage(client: httpx.AsyncClient, check: str, container: Any, limit: float) -> None:
++    """Freeze ``container``: ``/ready`` answers 503 for ``check`` within ``limit``, and 200 again after the outage."""
++    slowest = 0.0
++
++    async def unready() -> bool:
++        nonlocal slowest
++        started = time.monotonic()
++        status, checks = await _ready(client)
++        slowest = max(slowest, time.monotonic() - started)
++        assert (await client.get("/live")).status_code == 200
++        return status == 503 and not checks[check]["ok"]
++
++    await _pause(container)
++    try:
++        await _until(unready, limit)
++    finally:
++        await asyncio.to_thread(container.unpause)
++    assert slowest < 5
++    await _until(lambda: _is_ready(client), 90)
++
++
++async def test_mvp_160_ready_is_503_while_kafka_or_postgres_is_silent(pg_migrated, kafka_bootstrap, redis_url, tmp_path):
++    environment = _environment(pg_migrated, kafka_bootstrap, redis_url)
++    async with _orchestrator(environment, tmp_path / "service.log") as client:
++        await _until(lambda: _is_ready(client), 60)
++        _, checks = await _ready(client)
++        assert {name for name, check in checks.items() if check["critical"]} == CRITICAL
++        assert {name for name, check in checks.items() if not check["ok"]} == {
++            "llm", *(f"peer:{peer}-service" for peer in ("safety", "therapy", "diagnosis", "memory", "personality"))}
++        await _outage(client, "event_plane", kafka_bootstrap._wrapped(), 60)
++        await _outage(client, "postgres", pg_migrated._server.container.get_wrapped_container(), 15)
++
++
++@contextlib.asynccontextmanager
++async def _forwarder(port: int, target: str) -> AsyncIterator[None]:
++    """Listen on ``port`` and pass every connection on to ``target`` (host:port)."""
++    host, _, target_port = target.rpartition("://")[2].rpartition(":")
++
++    async def pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        with contextlib.suppress(OSError):
++            while data := await reader.read(65_536):
++                writer.write(data)
++                await writer.drain()
++        writer.close()
++
++    async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        broker_reader, broker_writer = await asyncio.open_connection(host, int(target_port))
++        await asyncio.gather(pump(reader, broker_writer), pump(broker_reader, writer))
++
++    server = await asyncio.start_server(forward, "127.0.0.1", port)
++    try:
++        yield
++    finally:
++        server.close()
++
++
++async def test_mvp_160_a_start_without_kafka_is_503_until_kafka_is_there(pg_migrated, kafka_bootstrap, redis_url, tmp_path):
++    """WS-05.8: the service must not take traffic before its pages can leave, and must recover without a restart."""
++    with socket.socket() as probe:
++        probe.bind(("127.0.0.1", 0))
++        port = probe.getsockname()[1]
++    environment = _environment(pg_migrated, kafka_bootstrap, redis_url) | {"KAFKA_BOOTSTRAP_SERVERS": f"127.0.0.1:{port}"}
++    async with _orchestrator(environment, tmp_path / "service.log") as client:
++        watched_until = time.monotonic() + 15
++        while time.monotonic() < watched_until:
++            status, checks = await _ready(client)
++            assert status == 503 and not checks["event_plane"]["ok"]
++            await asyncio.sleep(0.5)
++        assert {name for name, check in checks.items() if check["critical"] and not check["ok"]} == {"event_plane"}
++        async with _forwarder(port, kafka_bootstrap.bootstrap):
++            await _until(lambda: _is_ready(client), 90)
++
++
++async def test_f3_a_refused_crisis_message_is_paged_for_once(pg_migrated, kafka_bootstrap, redis_url, tmp_path):
++    environment, user, session = _environment(pg_migrated, kafka_bootstrap, redis_url), str(uuid4()), str(uuid4())
++    manager = JWTManager(AuthSettings(secret_key=SECRET), InMemoryTokenBlacklist())
++    token = manager.create_access_token(user, ["user"], [])
++    headers = {"Authorization": f"Bearer {token}"}
++    async with _orchestrator(environment, tmp_path / "service.log") as client:
++        await _until(lambda: _is_ready(client), 60)
++        first = await client.post(CHAT, json={"message": "hello there friend"}, headers=headers)
++        assert first.status_code == 200
++        started = time.monotonic()
++        refused = await client.post(CHAT, json={"message": CRISIS_TEXT, "session_id": session}, headers=headers)
++        assert time.monotonic() - started < 3
++        assert refused.status_code == 429 and refused.json()["crisis"]["level"] in ("HIGH", "CRITICAL")
++        got = await kafka_bootstrap.consume_until("solace.safety", lambda m: m.get("user_id") == user, timeout=60)
++    assert [(event["event_type"], event["session_id"]) for event in got] == [("safety.crisis.detected", session)]
++    rows = await pg_migrated.superuser_fetch("SELECT status FROM event_outbox WHERE event_payload->>'user_id' = $1", user)
++    assert len(rows) == 1
++    assert CRISIS_TEXT not in (tmp_path / "service.log").read_text(encoding="utf-8", errors="replace") + repr(got)
+diff --git a/tests/solace_security/test_mvp_101_install_rate_limiting.py b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+index 075e641..2a3e6e5 100644
+--- a/tests/solace_security/test_mvp_101_install_rate_limiting.py
++++ b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+@@ -183,6 +183,7 @@ def test_signature_valid_bearer_is_keyed_on_the_user_and_a_bad_one_on_the_ip(mon
+     ("/api/v1/auth/verify-email", "auth-verify"),
+     ("/api/v1/auth/password/forgot", "auth-forgot"),
+     ("/api/v1/auth/password/reset", "auth-reset"),
++    ("/api/v1/users/account-setup", "auth-reset"),
+     ("/api/v1/auth/mfa/verify", "auth-mfa"),
+     ("/api/v1/auth/oauth/google/exchange", "auth-oauth"),
+     ("/api/v1/auth/oauth/google/link", "auth-oauth"),
+@@ -226,6 +227,7 @@ def test_login_limit_holds_against_a_pool_of_real_access_tokens(monkeypatch):
+     ("/api/v1/auth/verify-email", ("auth-verify", True)),
+     ("/api/v1/auth/password/forgot", ("auth-forgot", True)),
+     ("/api/v1/auth/password/reset", ("auth-reset", True)),
++    ("/api/v1/users/account-setup", ("auth-reset", True)),
+     ("/api/v1/auth/reauth", ("auth-reauth", True)),
+     ("/api/v1/auth/mfa/verify", ("auth-mfa", True)),
+     ("/api/v1/auth/mfa/enroll/start", ("auth-mfa", True)),
+diff --git a/tests/solace_security/test_rate_limit_middleware.py b/tests/solace_security/test_rate_limit_middleware.py
+index 2da82ac..61a1c43 100644
+--- a/tests/solace_security/test_rate_limit_middleware.py
++++ b/tests/solace_security/test_rate_limit_middleware.py
+@@ -8,8 +8,11 @@ exempts health/infra paths.
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import sys
++import time
+ from pathlib import Path
++from types import SimpleNamespace
+ 
+ _ROOT = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(_ROOT / "src"))
+@@ -19,6 +22,7 @@ import pytest
+ from fastapi import FastAPI
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
+ 
+ from infrastructure.api_gateway.rate_limiting import (
+     RateLimiter,
+@@ -26,7 +30,9 @@ from infrastructure.api_gateway.rate_limiting import (
+     RateLimitWindow,
+     RateLimitScope,
+ )
+-from solace_security.rate_limit import RateLimitMiddleware, client_ip
++from solace_clinical import crisis_resources
++from solace_security import rate_limit
++from solace_security.rate_limit import RateLimitMiddleware, client_ip, set_refused_message_hook
+ 
+ 
+ def _limiter(limit: int) -> RateLimiter:
+@@ -203,3 +209,213 @@ def test_client_ip_one_trusted_hop_takes_rightmost():
+     # One trusted proxy appended "10.0.0.1" as the immediate client — take it, not the
+     # attacker-controlled leftmost "9.9.9.9".
+     assert client_ip(Request(scope), trusted_proxy_hops=1) == "10.0.0.1"
++
++
++# --- the hook for a refused chat message (crisis-review F3) -------------------------------------------------------
++
++CHAT = "/api/v1/orchestrator/chat"
++BATCH = "/api/v1/orchestrator/batch"
++SECRET = "synthetic private words"
++
++
++class _DenyAll:
++    def check_request(self, service_name, route_name, identifier):
++        return SimpleNamespace(allowed=False, policy_name="p", to_headers=lambda: {"Retry-After": "7"})
++
++
++class _Hook:
++    """Notes what it gets, and answers with ``extra`` or fails."""
++
++    def __init__(self, extra=None, exc: Exception | None = None, seconds: float = 0.0):
++        self.extra, self.exc, self.seconds = extra, exc, seconds
++        self.bodies: list[bytes | None] = []
++
++    async def __call__(self, request, read_body):
++        self.bodies.append(await read_body())
++        await asyncio.sleep(self.seconds)
++        if self.exc:
++            raise self.exc
++        return self.extra
++
++
++def _refusing(hook, limiter=None, max_body_bytes: int = 1000) -> FastAPI:
++    app = FastAPI()
++    app.add_middleware(RateLimitMiddleware, limiter=limiter or _DenyAll(), service_name="orchestrator-service")
++    if hook is not None:
++        set_refused_message_hook(app, hook, max_body_bytes=max_body_bytes)
++
++    @app.post(CHAT)
++    async def chat(body: dict):
++        return body
++
++    return app
++
++
++def _is_static_refusal(denied) -> bool:
++    body = denied.json()
++    return (denied.status_code == 429 and denied.headers["Retry-After"] == "7"
++            and body["error"]["code"] == "RATE_LIMIT_EXCEEDED" and body["crisis_resources"] == crisis_resources())
++
++
++@pytest.mark.parametrize("path", [CHAT, CHAT + "/", BATCH])
++def test_the_hook_gets_a_refused_message_once_and_adds_to_the_429(path):
++    hook = _Hook({"crisis": {"level": "HIGH"}})
++    denied = TestClient(_refusing(hook)).post(path, content=b'{"message": "x"}')
++    assert _is_static_refusal(denied) and denied.json()["crisis"] == {"level": "HIGH"}
++    assert hook.bodies == [b'{"message": "x"}']
++
++
++def test_the_hook_cannot_replace_the_error_or_the_resources():
++    hook = _Hook({"error": None, "crisis_resources": [], "crisis": None})
++    denied = TestClient(_refusing(hook)).post(CHAT, content=b"{}")
++    assert _is_static_refusal(denied) and denied.json()["crisis"] is None
++
++
++@pytest.mark.parametrize("hook", [None, _Hook(None), _Hook({})])
++def test_a_hook_that_adds_nothing_leaves_the_429_as_it_is(hook):
++    denied = TestClient(_refusing(hook)).post(CHAT, content=b"{}")
++    assert _is_static_refusal(denied) and set(denied.json()) == {"error", "crisis_resources", "resources_version"}
++
++
++def test_the_hook_does_not_run_for_a_request_that_is_served_or_carries_no_message():
++    hook = _Hook({"crisis": None})
++    served = TestClient(_refusing(hook, _limiter(1)))
++    assert served.post(CHAT, json={"message": "x"}).json() == {"message": "x"}
++    refused = TestClient(_refusing(hook))
++    assert refused.get(CHAT).status_code == refused.post("/api/v1/thing", json={}).status_code == 429
++    assert hook.bodies == []
++
++
++@pytest.mark.parametrize("exc", [RuntimeError(SECRET), RecursionError(SECRET), TimeoutError(SECRET)])
++def test_a_failing_hook_leaves_the_429_and_is_logged_loudly(monkeypatch, exc):
++    with capture_logs() as logs:
++        denied = TestClient(_refusing(_Hook(exc=exc))).post(CHAT, content=b"{}")
++    assert _is_static_refusal(denied) and "crisis" not in denied.json()
++    [failed] = [entry for entry in logs if entry["event"] == "rate_limit_refused_message_not_screened"]
++    assert failed["log_level"] == "critical" and failed["error_type"] == type(exc).__name__
++    assert SECRET not in repr(logs)
++
++
++@pytest.mark.parametrize("extra", ["text", {"crisis": object()}, {1: SECRET, "x": {1, 2}}])
++def test_a_hook_whose_answer_is_unusable_leaves_the_429(extra):
++    with capture_logs() as logs:
++        denied = TestClient(_refusing(_Hook(extra))).post(CHAT, content=b"{}")
++    assert _is_static_refusal(denied)
++    assert [e["log_level"] for e in logs if e["event"] == "rate_limit_refused_message_not_screened"] == ["critical"]
++
++
++def test_a_hanging_hook_does_not_hold_the_429(monkeypatch):
++    monkeypatch.setattr(rate_limit, "_REFUSED_HOOK_SECONDS", 0.2)
++    started = time.monotonic()
++    with capture_logs() as logs:
++        denied = TestClient(_refusing(_Hook({"crisis": None}, seconds=30))).post(CHAT, content=b"{}")
++    assert _is_static_refusal(denied) and time.monotonic() - started < 10
++    assert any(e["event"] == "rate_limit_refused_message_not_screened" for e in logs)
++
++
++async def _refuse_raw(app, received, headers=()):
++    """One POST to the chat route on plain ASGI; the messages come from ``received``. Returns the ones sent back."""
++    sent = []
++
++    async def send(message):
++        sent.append(message)
++
++    scope = {"type": "http", "http_version": "1.1", "method": "POST", "path": CHAT, "raw_path": CHAT.encode(),
++             "query_string": b"", "root_path": "", "scheme": "http", "headers": list(headers),
++             "client": ("192.0.2.1", 5000), "server": ("edge", 80), "state": {}}
++    await app(scope, received, send)
++    return sent
++
++
++def _received(*messages):
++    left = list(messages)
++
++    async def receive():
++        if not left:
++            await asyncio.sleep(30)
++        return left.pop(0)
++
++    receive.left = left
++    return receive
++
++
++def _chunk(body: bytes, more: bool):
++    return {"type": "http.request", "body": body, "more_body": more}
++
++
++async def test_the_hook_reads_a_body_in_pieces_up_to_the_limit():
++    hook = _Hook({})
++    sent = await _refuse_raw(_refusing(hook), _received(_chunk(b"a" * 600, True), _chunk(b"b" * 400, False)))
++    assert sent[0]["status"] == 429 and hook.bodies == [b"a" * 600 + b"b" * 400]
++
++
++async def test_a_body_that_says_it_is_over_the_limit_is_not_read():
++    hook, received = _Hook({}), _received(_chunk(b"a" * 1001, False))
++    with capture_logs() as logs:
++        sent = await _refuse_raw(_refusing(hook), received, [(b"content-length", b"1001")])
++    assert sent[0]["status"] == 429 and hook.bodies == [None] and len(received.left) == 1
++    assert [e["reason"] for e in logs if e["event"] == "rate_limit_refused_body_not_read"] == ["too_large"]
++
++
++
++@pytest.mark.parametrize("asked, size, read", [(500, 500, True), (500, 501, False), (5000, 1000, True), (5000, 1001, False)])
++async def test_a_hook_may_ask_for_a_smaller_body_but_not_for_a_larger_one(asked, size, read):
++    bodies = []
++
++    async def hook(request, read_body):
++        bodies.append(await read_body(asked))
++
++    for headers in ([], [(b"content-length", str(size).encode())]):
++        sent = await _refuse_raw(_refusing(hook), _received(_chunk(b"a" * size, False)), headers)
++        assert sent[0]["status"] == 429 and bodies.pop() == (b"a" * size if read else None)
++
++
++@pytest.mark.parametrize("headers", [[], [(b"content-length", b"5")], [(b"content-length", b"many")]])
++async def test_a_body_that_grows_over_the_limit_is_dropped(headers):
++    hook = _Hook({})
++    received = _received(*[_chunk(b"a" * 600, True)] * 5)
++    with capture_logs() as logs:
++        sent = await _refuse_raw(_refusing(hook), received, headers)
++    assert sent[0]["status"] == 429 and hook.bodies == [None] and len(received.left) == 3
++    assert [e["reason"] for e in logs if e["event"] == "rate_limit_refused_body_not_read"] == ["too_large"]
++
++
++async def test_a_body_that_never_ends_is_given_up(monkeypatch):
++    monkeypatch.setattr(rate_limit, "_REFUSED_BODY_SECONDS", 0.2)
++    hook, started = _Hook({}), time.monotonic()
++    with capture_logs() as logs:
++        sent = await _refuse_raw(_refusing(hook), _received(_chunk(b"a", True)))
++    assert sent[0]["status"] == 429 and hook.bodies == [None] and time.monotonic() - started < 10
++    assert [e["reason"] for e in logs if e["event"] == "rate_limit_refused_body_not_read"] == ["timeout"]
++
++
++async def test_a_client_that_leaves_while_it_sends_is_no_failure():
++    hook = _Hook({})
++    with capture_logs() as logs:
++        sent = await _refuse_raw(_refusing(hook), _received(_chunk(b"a", True), {"type": "http.disconnect"}))
++    assert sent[0]["status"] == 429 and hook.bodies == [None]
++    assert [e["reason"] for e in logs if e["event"] == "rate_limit_refused_body_not_read"] == ["client_left"]
++    assert not any(e["log_level"] == "critical" for e in logs)
++
++
++async def test_a_hook_that_wants_no_body_reads_none():
++    async def hook(request, read_body):
++        return None
++
++    received = _received(_chunk(b"a", True))
++    sent = await _refuse_raw(_refusing(hook), received)
++    assert sent[0]["status"] == 429 and len(received.left) == 1
++
++
++def test_a_hand_mounted_limiter_reports_a_dead_backend_under_the_one_event_name():
++    class Down:
++        def check_request(self, service_name, route_name, identifier):
++            raise ConnectionError(SECRET)
++
++    hook = _Hook({})
++    with capture_logs() as logs:
++        assert TestClient(_refusing(hook, Down())).post(CHAT, json={"message": "x"}).status_code == 200
++    [entry] = [entry for entry in logs if entry["event"].startswith("rate_limit")]
++    assert entry == {"event": "rate_limit_backend_unavailable", "log_level": "warning", "auth_route": False,
++                     "service": "orchestrator-service", "error_type": "ConnectionError"}
++    assert hook.bodies == []

@@ -1,0 +1,3183 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.4-report.md b/docs/mvp/exec-state/reports/WS-08.4-report.md
+new file mode 100644
+index 0000000..6c51b54
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.4-report.md
+@@ -0,0 +1,200 @@
++# WS-08.4 report: session-bound tokens (MVP-212)
++
++Status: done. The CI change of hand-off 1 is no longer needed (fix round 2). Held patch until W1 closes. Base tree
++`21805809908cb7b9195c31dfc786787ffb497a82`; the head tree is in the agent's return (checkpoint `WS-08.4:head`).
++
++## What changed (paths under `services/user-service`)
++
++- `src/infrastructure/jwt_service.py`: the blacklist classes are the shared ones. Both tokens carry `sid`, `amr` and `mfa`.
++  `verify_token` refuses a revoked session (`SessionRevokedError`, a `TokenInvalidError`). A failing store is
++  `IdentityBackendUnavailable`. `revoke_token` raises for a token it cannot verify. `refresh_access_token` keeps the claims.
++- `src/auth.py`: `SessionRevoker`. The Redis index `user_sessions:<uid>` is a sorted set.
++- `src/api_auth.py`, `src/api_deps.py`, `src/oauth.py`:
++  - refresh needs its own live session (401 `INVALID_TOKEN` or `SESSION_EXPIRED`);
++  - logout ends the calling session only; password change and account deletion end all, access tokens included;
++  - a failing revocation or session store is 503 `IDENTITY_BACKEND_UNAVAILABLE`, with one ERROR line;
++  - `Bearer <garbage>` on revoke-token is 401.
++- `src/identity_wiring.py` (`build_session_security`), `src/main.py` (two `ServiceState` fields).
++- No raw exception text or email address is left in the logs of `auth.py`, `jwt_service.py` and `identity_wiring.py`.
++- New tests: `tests/test_mvp_212_session_bound_refresh.py`, `tests/realinfra/identity-auth-mfa/` (conftest and one file).
++- Rewritten on the test kit or fakeredis: `tests/test_refresh_rotation.py`, `tests/test_redis_session_ttl.py`.
++- Set-up only: `tests/identity_testkit.py`, `tests/test_api.py`, `tests/test_ws14_f2_column_updates.py` and its `_pg` twin.
++
++One assertion changed: `test_revoke_session_preserves_index_ttl` expected an index TTL of the session timeout (30 min). It
++is now the timeout plus the access-token lifetime plus one minute.
++
++## RED
++
++- Unit: `52 failed, 11 passed`. Stolen refresh token `200 == 401`; logout of A ended B (`401 == 200`); `KeyError: 'sid'`;
++  garbage on revoke-token `503 == 401`; access tokens still good after a password change (`204 == 401`).
++- Real Redis: `3 failed`. No `sid`, and of 7 parallel logins the index kept 2 sessions where 5 were live (`2 == 5`).
++- fakeredis does not interleave, so only the real-Redis test shows the lost sessions.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 850 passed |
++| `tests/solace_security` | 3987 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` / `service-auth-authz` / `accounts-roster-consent-erasure` | 3 / 5 / 133 passed |
++
++30 mutants on a copy: 29 failed a test at once. One survived (logout swallowing a failed token revocation); a test for it was
++added and now catches it. Ruff: at most two new findings per source file, of kinds the files already have, plus N818 for
++the class name the brief sets. mypy is not installed.
++
++## Proposed rulings
++
++1. `SessionRevoker` deletes the session record first and writes the `sid` key after; the readiness ruling has it the other way
++   round - the key lives for minutes, so if the deletion failed after it, a stolen refresh token would work again once
++   the key expired. The index keeps the ids, so a failure can still be repeated, which was that ruling's reason - cost if
++   wrong: swap two calls.
++2. The index also keeps sessions that expired, were pushed out by the session limit or were ended with all the others, until
++   their last access token is dead - otherwise a password change misses those tokens - cost if wrong: some extra keys.
++3. The refresh-reuse branch calls `session_revoker.revoke_all`, though the brief says it stays as it is - with only the records
++   deleted, a thief's access token would outlive the detection - cost if wrong: one call; 08.5 and 08.6 replace the branch.
++4. `SessionRevokedError` is a new type - refresh must tell it from other bad tokens without matching text - cost: none.
++5. `create_session` and `validate_session` failures are also 503 (were 500), in login after the password was verified -
++   D-26 names the session backend - cost if wrong: during an outage a 503 confirms a password, as the 500 did.
++
++## Hand-offs
++
++1. **Owner of `scripts/ci/suites.py`, before merge:** `REALINFRA_PATHS` runs all of `tests/realinfra` in one process.
++   `identity-auth-mfa` and `notification-alert-delivery` both import their service as `src`, so CI's realinfra job now stops at
++   collection (checked with `--collect-only`; without the new directory it collects). List each directory on its own.
++2. WS-08.5: in `update_activity` also `EXPIRE` the index with `_index_ttl`, or it can end before the session. Until then a
++   session ends 60 minutes after login, as before.
++3. WS-08.5: check the token type before the revocation checks; a revoked access token still reaches the reuse branch.
++4. WS-08.5 or WS-08.13: the Google callback does not read the account again after `create_session`, as login does. A sign-in that
++   overlaps an account deletion can keep its session.
++5. WS-08.13 and WS-14.17: use `session_revoker.revoke_all`. `session_manager.revoke_all_user_sessions` leaves access tokens alive.
++6. WS-08.7 and WS-11.15: `docs/api/auth.md` does not exist yet. Document `SESSION_EXPIRED`, `INVALID_TOKEN`,
++   `IDENTITY_BACKEND_UNAVAILABLE`, and that a password change logs out every device, the current one too.
++7. WS-14: `delete_user` answers an error when only the event publish fails after the erasure; the route then ends no session.
++8. Owner of `oauth.py`: two warnings still log `error=str(exc)` (token exchange, id_token).
++
++Closed here: handoffs.md lines 62, 440, 442 and 643, line 126 for this task's files, and the session index of line 653.
++
++## Not verified
++
++- No full stack, E2E, browser or load run. A live Redis outage was simulated with failing stores.
++- An old `user_sessions:<uid>` string key in a dev Redis gives a 503 at login until it expires (at most the session timeout) or
++  is deleted.
++- Development without Redis: the service's own in-memory store is not the one the shared middleware uses, so the clinician
++  roster routes there do not see a logout. With Redis they do.
++
++## Fix round 1
++
++Start tree `cb72ffdefe829d7925edef31579938e7155d7a23`; the head tree is in the agent's return (checkpoint `WS-08.4:fix1-head`).
++Where this section differs from the text above, this section holds.
++
++| Finding | Result |
++|---|---|
++| SPEC-1 | Tests only. Logout answers 503 when ending the session fails, with and without a session claim, and can be repeated. |
++| SPEC-2 | Tests only. A failing session check is 503 on an access-token route and on refresh. |
++| SPEC-3 | **Open**: `scripts/ci/suites.py` is not a declared file. See hand-off 1 below. |
++| SPEC-4, CRITICAL-4 | A single revocation now moves the id to `ended_sessions:<uid>` instead of dropping it. "End all" reads both sets, so a password change finds a session whose logout failed half way. The set keeps an id for one access-token lifetime plus a minute, and it does not count towards the session limit. |
++| SPEC-5 | Test only: `expires_at` equals the `exp` claim. |
++| CRITICAL-1 | The same request, sent again after a 503, now ends every device (details below). |
++| CRITICAL-2 | The Google callback reads the account again after `create_session`: deleted or blocked is 403, unreadable is 503, and the new session is removed. Hand-off 4 above is closed. |
++| CRITICAL-3 | The finding's second option: still 401, but an ERROR line with `user_id`. The 503 would break an assertion of `test_mvp_213_identity_logs_carry_the_error_type_only`, which this task may not change. A test shows that the same token, sent again, ends the family. |
++
++CRITICAL-1 in detail:
++
++- Password change: a repeated request fails on the old password. If the new password is already the stored one, the route goes on
++  to end the sessions and answers 204.
++- Deletion: when the account is gone, the route ends the sessions whatever `delete_user` answered. That covers a repeated request, a
++  partial erasure and a failed event. The answer stays 400, because the route cannot tell whether the whole erasure was done.
++- Found on the way: if the store failed after the caller's own key was written, the caller got 401 on the repeat and could not finish.
++  `revoke_all(..., caller=<sid>)` now writes the caller's key last.
++
++**RED**, on the code of round 0:
++
++- Unit: `26 failed, 68 passed`. The tests of SPEC-1, SPEC-2 and SPEC-5 pass there, since the code was right; mutants show their worth.
++- CRITICAL-3 in its final form: `2 failed`.
++- Real Redis, with the read of the ended set removed: `2 failed, 3 passed`.
++
++**Mutants** on a copy: 24 run on the three identity test files. 22 failed a test at once. "Legacy logout swallows the failure" survived, and an added
++case now catches it. "The callback's first account check removed" survives: the second check gives the same answer. Two of the 24 were on the 503
++form of CRITICAL-3, which was then replaced; the RED above covers its final form.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 883 passed |
++| `tests/solace_security` | 3987 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` / `service-auth-authz` / `accounts-roster-consent-erasure` | 5 / 5 / 133 passed |
++
++**Proposed rulings**
++
++1. The record is still deleted before the `sid` key is written (ruling 1 above). With the key first, a failed deletion could not be repeated:
++   the caller's token would already be refused, and a stolen refresh token would work again once the key expired - cost if wrong: swap
++   two calls.
++2. A failed deletion after which the account cannot be read ends the sessions - fail closed - cost if wrong: one extra login.
++3. A repeated password change is recognised by its new password - knowing it is what the route already accepts as `current_password` - cost
++   if wrong: a holder of an access token can test two passwords per request instead of one.
++
++**Hand-offs**
++
++1. Owner of `scripts/ci/suites.py`, in the same held patch: replace `"tests/realinfra"` in `REALINFRA_PATHS` with its seven directories.
++   Each one collects on its own (133, 89, 5, 71, 23, 35 and 5 tests); together they stop with one error. A test should compare the list
++   with the directories on disk, so that a new one is not left out.
++2. WS-08.6: when it replaces the reuse branch, answer 503 for a failed family revocation and change the `test_mvp_213` assertion with it.
++3. WS-08.13: "end all" must also read `ended_sessions:<uid>`; `get_user_sessions(active_only=False)` does.
++
++## Fix round 2
++
++Start tree: `WS-08.4:fix1-head`; the head tree is in the agent's return (checkpoint `WS-08.4:fix2-head`). Where this section differs from
++the text above, this section holds.
++
++**R0-SPEC-3 (important): closed without `scripts/ci/suites.py`.** The cause was in this task's own conftest: it left user-service loaded as `src`.
++
++- `tests/realinfra/identity-auth-mfa/conftest.py` now has its `src` in `sys.modules` only while the test kit is imported and while one of its
++  tests runs. After that it puts back the modules, `sys.path` and environment values that were there before.
++- The directory no longer needs its own process, and hand-off 1 of both rounds is withdrawn.
++- Tests there take service names from `identity_testkit`, never from `src`. The kit has a new helper, `redis_sessions(client)`.
++- New file `tests/build/test_mvp_212_realinfra_tier_collects.py`: it collects each path of the CI realinfra tier with the runner's own command,
++  and checks that every directory of `tests/realinfra` with tests is in the output. It is in the unit tier, so the next collision shows up there.
++- New test in the directory: a late import of `src.auth` finds the code under test.
++
++**R1-SPEC-1 (minor): closed, with one more defect of the same class.**
++
++- The deletion messages are now asserted by their first words: partial erasure, failed event, unreadable account, and full deletion.
++- Found on the way: after a partial erasure, a repeated request finds no user, and it was told "Your account was deleted, but ...". The route cannot
++  know that, so an account that is already gone now gets "Your account can no longer be found, but ...".
++
++**RED**
++
++- Tier test on the round-1 conftest: `ERROR tests/realinfra/notification-alert-delivery - ImportError: 'src' is alr...`, 1 failed.
++- Repeated deletion on the round-1 route: `2 failed, 88 passed`.
++- The other message cases pass on the round-1 code, since it was right there. The reviewer's mutant `unfinished = False` now gives 3 failures.
++
++**Mutants** on a copy: 6 run, all caught. Four change the message condition. One leaves `src` loaded. One drops the swap during a test; it survived
++at first, and the late-import test was added for it.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 888 passed |
++| `tests/solace_security` | 3987 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/realinfra` in one process, as CI runs it | 362 passed |
++| real infra `identity-auth-mfa` / `service-auth-authz` alone | 6 / 5 passed |
++| `tests/build` | 283 passed, 1 skipped, 11 failed |
++
++The 11 failures in `tests/build` come from this worktree and session: 10 image builds stop at `uv pip sync` inside `docker build`, and
++`test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]` stops because `.venv` is a link here. They were not run without this patch.
++
++**Proposed ruling**: isolate the directory in its conftest instead of listing the directories in `suites.py` - it stays in the declared files,
++and a new directory cannot be forgotten in a list - cost if wrong: move the seven directories into `REALINFRA_PATHS`.
++
++**Hand-offs**
++
++1. WS-08.5 and later tasks that add tests to `identity-auth-mfa`: import service names through `identity_testkit`.
++2. Owner of `delete_user` (WS-14, handoffs.md line 285): the retry after a partial erasure still answers `USER_NOT_FOUND` and erases nothing more.
++   If line 626 closes that, check the new message with it.
++
++**Not verified**: the realinfra tier's other two paths, `tests/migrations` and `tests/build`, were only collected in realinfra mode.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index a765a92..9109c17 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -24,15 +24,18 @@ import structlog
+ 
+ from .domain.service import UserService
+ from .infrastructure.jwt_service import (
++    IdentityBackendUnavailable,
+     JWTService,
++    SessionRevokedError,
+     TokenPayload,
+     TokenType,
+     TokenExpiredError,
+     TokenInvalidError,
++    identity_backend,
+ )
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+-from .auth import SessionManager
++from .auth import SessionManager, SessionRevoker
+ from .api_deps import (
+     TokenResponse,
+     UserResponse,
+@@ -40,8 +43,10 @@ from .api_deps import (
+     get_jwt_service,
+     get_password_service,
+     get_session_manager,
++    get_session_revoker,
+     get_user_repository,
+     get_user_service,
++    identity_backend_or_503,
+     in_strict_environment,
+     token_error_message,
+     user_to_response,
+@@ -97,6 +102,14 @@ def _invalid_credentials() -> HTTPException:
+     )
+ 
+ 
++def _session_expired() -> HTTPException:
++    """The answer to a refresh token whose session has ended: the client has to log in again."""
++    return HTTPException(
++        status_code=status.HTTP_401_UNAUTHORIZED,
++        detail={"code": "SESSION_EXPIRED", "message": "Your session has ended. Please log in again."},
++    )
++
++
+ async def _changed_since_verified(user_repository: UserRepository, user_id: UUID, password_hash: str) -> bool:
+     """Whether the account was locked, stopped or deleted, or got another password than ``password_hash``, since the
+     login checked it; if the store fails, assume so."""
+@@ -131,6 +144,23 @@ async def _hash_of_password_now(
+     return user.password_hash if result.is_valid else None
+ 
+ 
++async def _is_password_now(
++    user_repository: UserRepository, password_service: PasswordService, user_id: UUID, password: str,
++) -> bool:
++    """Whether ``password`` is the account's password: an earlier, repeated change already stored it."""
++    user = await user_repository.get_by_id(user_id)
++    return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
++
++
++async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
++    """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
++    try:
++        return await user_repository.get_by_id(user_id) is None
++    except Exception as e:
++        logger.error("deletion_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
++        return True
++
++
+ # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
+ # The per-IP limit (solace_security.rate_limit, route auth-resend, 5 a minute) does NOT stop a
+ # distributed bomb aimed at ONE victim address — an attacker rotating source IPs can still
+@@ -396,11 +426,12 @@ async def login(
+         raise _invalid_credentials()
+ 
+     # Create session
+-    session = await session_manager.create_session(
+-        user=user,
+-        ip_address=request.client.host if request.client else None,
+-        user_agent=request.headers.get("user-agent"),
+-    )
++    with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
++        session = await session_manager.create_session(
++            user=user,
++            ip_address=request.client.host if request.client else None,
++            user_agent=request.headers.get("user-agent"),
++        )
+ 
+     # A password change or a deletion stores itself first and then ends every session. One that did both before this
+     # session existed is seen here; one that is stored after this read ends this session too.
+@@ -417,6 +448,8 @@ async def login(
+         user_id=user.user_id,
+         email=user.email,
+         role=user.role.value,
++        session_id=session.session_id,
++        amr=("pwd",),
+     )
+ 
+     # Increment stats
+@@ -442,82 +475,93 @@ async def refresh_token(
+     request: Request,
+     jwt_service: JWTService = Depends(get_jwt_service),
+     session_manager: SessionManager = Depends(get_session_manager),
++    session_revoker: SessionRevoker = Depends(get_session_revoker),
+ ) -> TokenResponse:
+     """
+     Refresh access token using refresh token.
+ 
+     Returns new access token without requiring re-authentication.
+-    Validates that the user still has an active session before issuing new tokens.
++    The token names its session, and only that session, still live and not revoked, lets it mint new tokens
++    (MVP-212). The new pair keeps the session and the sign-in method.
+     """
+     try:
+         # Verify refresh token and get payload
+-        payload = await jwt_service.verify_token(
+-            request_data.refresh_token,
+-            expected_type=TokenType.REFRESH,
+-        )
++        with identity_backend_or_503("refresh"):
++            payload = await jwt_service.verify_token(
++                request_data.refresh_token,
++                expected_type=TokenType.REFRESH,
++            )
+     except TokenExpiredError as e:
+         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
++    except SessionRevokedError:
++        raise _session_expired() from None
+     except TokenInvalidError as e:
+         # P2-2 refresh-token reuse detection: verify_token raises this "revoked" error
+         # only AFTER the signature + type checks pass, so a "revoked" message here means a
+         # genuinely-signed refresh token whose JTI was already consumed by a prior rotation
+         # is being REPLAYED. Treat it as a stolen-token signal and revoke the whole family
+-        # (all of the user's sessions). A forged/garbage token fails signature first and
++        # (all of the user's sessions, with their access tokens). A forged/garbage token fails signature first and
+         # raises a different message, so this cannot be abused to revoke a victim's
+         # sessions with an unsigned token bearing their id. The whole text is compared:
+         # other messages quote the unsigned header, so a part of one could be forged.
++        # If the revocation fails, the error line names the user, whose sessions, the thief's included, are still open.
++        # The same token, sent again, comes back here and finishes it.
+         if str(e) == "Token has been revoked":
+             claims = jwt_service.decode_token_unsafe(request_data.refresh_token) or {}
+             uid = claims.get("user_id")
+             if uid:
+                 try:
+-                    await session_manager.revoke_all_user_sessions(UUID(uid))
++                    await session_revoker.revoke_all(UUID(uid), reason="refresh_token_reuse")
+                     logger.warning("refresh_token_reuse_detected_family_revoked", user_id=uid)
+-                except Exception as revoke_err:
+-                    logger.warning("refresh_family_revoke_failed", error_type=type(revoke_err).__name__)
++                except IdentityBackendUnavailable as revoke_err:
++                    logger.error("refresh_family_revoke_failed", user_id=uid, error_type=revoke_err.error_type)
+         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+ 
+-    try:
+-        # Verify user still has at least one active session
+-        active_sessions = await session_manager.get_user_sessions(payload.user_id, active_only=True)
+-        if not active_sessions:
+-            logger.warning("token_refresh_denied_no_active_session", user_id=str(payload.user_id))
+-            raise HTTPException(
+-                status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="No active session found. Please log in again.",
+-            )
+-
+-        # P2-2 rotation (revoke-old-then-issue): blacklist the CONSUMED refresh token's JTI
+-        # so a replay of THIS token is rejected on the next call (and triggers the family
+-        # revoke above), then mint a fresh access + refresh pair.
+-        await jwt_service.revoke_token(request_data.refresh_token)
+-
+-        # Generate new token pair
+-        token_pair = jwt_service.generate_token_pair(
+-            user_id=payload.user_id,
+-            email=payload.email,
+-            role=payload.role,
++    session_id = payload.session_id
++    if session_id is None:
++        # Minted before MVP-212: no logout could end what it would mint.
++        logger.warning("token_refresh_denied_no_session_claim", user_id=str(payload.user_id))
++        raise HTTPException(
++            status_code=status.HTTP_401_UNAUTHORIZED,
++            detail={"code": "INVALID_TOKEN", "message": "Invalid token"},
+         )
+ 
+-        # Increment stats
+-        request.app.state.service.increment_stat("token_refreshes")
++    try:
++        with identity_backend_or_503("refresh", user_id=payload.user_id):
++            with identity_backend("session_check"):
++                live = await session_manager.validate_session(session_id)
++            if not live:
++                logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
++                raise _session_expired()
++
++            # P2-2 rotation (revoke-old-then-issue): blacklist the CONSUMED refresh token's JTI
++            # so a replay of THIS token is rejected on the next call (and triggers the family
++            # revoke above), then mint a fresh access + refresh pair.
++            await jwt_service.revoke_token(request_data.refresh_token)
++    except TokenInvalidError as e:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+ 
+-        logger.info("token_refreshed", user_id=str(payload.user_id))
++    # Generate new token pair
++    token_pair = jwt_service.generate_token_pair(
++        user_id=payload.user_id,
++        email=payload.email,
++        role=payload.role,
++        session_id=session_id,
++        amr=payload.amr,
++        mfa=payload.mfa,
++    )
+ 
+-        return TokenResponse(
+-            access_token=token_pair.access_token,
+-            refresh_token=token_pair.refresh_token,
+-            token_type=token_pair.token_type,
+-            expires_in=token_pair.expires_in,
+-        )
++    # Increment stats
++    request.app.state.service.increment_stat("token_refreshes")
+ 
+-    except HTTPException:
+-        raise
+-    except (TokenExpiredError, TokenInvalidError) as e:
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail=token_error_message(e),
+-        )
++    logger.info("token_refreshed", user_id=str(payload.user_id))
++
++    return TokenResponse(
++        access_token=token_pair.access_token,
++        refresh_token=token_pair.refresh_token,
++        token_type=token_pair.token_type,
++        expires_in=token_pair.expires_in,
++    )
+ 
+ 
+ @router.post(
+@@ -528,24 +572,31 @@ async def refresh_token(
+ async def logout(
+     request: Request,
+     current_user: TokenPayload = Depends(get_current_user),
+-    session_manager: SessionManager = Depends(get_session_manager),
++    session_revoker: SessionRevoker = Depends(get_session_revoker),
+     authorization: str | None = Header(None),
+ ) -> None:
+     """
+-    Logout user by revoking all their sessions AND blacklisting the presented
+-    access token.
++    Logout: end the session of the presented access token AND blacklist that token.
++
++    The user's other sessions go on. A token from before MVP-212 names no session, so it ends all of them.
+ 
+     REV-08: revoking sessions alone left the bearer access token valid until its
+     natural expiry (~15 min). Blacklisting its JTI makes it rejected immediately.
+     """
+-    await session_manager.revoke_all_user_sessions(current_user.user_id)
+-    if authorization:
+-        try:
+-            jwt_service = get_jwt_service(request)
+-            token = jwt_service.extract_token_from_header(authorization)
+-            await jwt_service.revoke_token(token)
+-        except Exception as e:
+-            logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
++    with identity_backend_or_503("logout", user_id=current_user.user_id):
++        if current_user.session_id is None:
++            await session_revoker.revoke_all(current_user.user_id, reason="logout")
++        else:
++            await session_revoker.revoke_session(current_user.session_id, reason="logout")
++        if authorization:
++            try:
++                jwt_service = get_jwt_service(request)
++                token = jwt_service.extract_token_from_header(authorization)
++                await jwt_service.revoke_token(token)
++            except IdentityBackendUnavailable:
++                raise
++            except Exception as e:
++                logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
+     logger.info("user_logged_out", user_id=str(current_user.user_id))
+     return None
+ 
+@@ -568,6 +619,8 @@ async def revoke_token(
+     jwt_service = get_jwt_service(request)
+     try:
+         token = jwt_service.extract_token_from_header(authorization)
++        with identity_backend_or_503("revoke_token"):
++            await jwt_service.revoke_token(token)
+     except (TokenExpiredError, TokenInvalidError) as e:
+         # W142-SEC-1: no app-level token-error handler exists (IF-01), so map it here.
+         raise HTTPException(
+@@ -575,12 +628,6 @@ async def revoke_token(
+             detail=token_error_message(e),
+             headers={"WWW-Authenticate": "Bearer"},
+         )
+-    revoked = await jwt_service.revoke_token(token)
+-    if not revoked:
+-        raise HTTPException(
+-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+-            detail="Token revocation service unavailable",
+-        )
+     logger.info("token_revoked_via_api")
+ 
+ 
+@@ -595,9 +642,13 @@ async def change_password(
+     current_user: TokenPayload = Depends(get_current_user),
+     user_service: UserService = Depends(get_user_service),
+     password_service: PasswordService = Depends(get_password_service),
+-    session_manager: SessionManager = Depends(get_session_manager),
++    user_repository: UserRepository = Depends(get_user_repository),
++    session_revoker: SessionRevoker = Depends(get_session_revoker),
+ ) -> None:
+-    """Change current user's password."""
++    """Change current user's password and end every session, this one included.
++
++    After a 503 the password is changed and some sessions may be left. The same request, sent again, ends them.
++    """
+     # Hash new password
+     new_password_hash = await password_service.hash_password_async(request_data.new_password)
+ 
+@@ -608,14 +659,23 @@ async def change_password(
+         new_password_hash=new_password_hash,
+     )
+ 
+-    if not result.success:
++    if not result.success and not (
++        result.error_code == "INVALID_PASSWORD"
++        and await _is_password_now(user_repository, password_service, current_user.user_id, request_data.new_password)
++    ):
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail=result.error or "Failed to change password",
+         )
+ 
+-    # Revoke all sessions except current
+-    await session_manager.revoke_all_user_sessions(current_user.user_id)
++    # Revoke all sessions
++    with identity_backend_or_503(
++        "password_change", user_id=current_user.user_id,
++        message="Your password was changed, but your devices could not be logged out. Please try again later.",
++    ):
++        await session_revoker.revoke_all(
++            current_user.user_id, reason="password_change", caller=current_user.session_id,
++        )
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("password_changes")
+@@ -631,23 +691,42 @@ async def change_password(
+ async def delete_current_user(
+     current_user: TokenPayload = Depends(get_current_user),
+     user_service: UserService = Depends(get_user_service),
+-    session_manager: SessionManager = Depends(get_session_manager),
++    user_repository: UserRepository = Depends(get_user_repository),
++    session_revoker: SessionRevoker = Depends(get_session_revoker),
+ ) -> None:
+-    """Delete current user's account (soft delete for GDPR compliance)."""
++    """Delete current user's account (soft delete for GDPR compliance) and end every session.
++
++    A deletion that reports a failure can still have removed the account: another store or the event failed, or an
++    earlier request removed it and could not end the sessions. They are ended then too, and the answer stays an error,
++    because this route cannot tell whether the whole erasure was done.
++    """
+     result = await user_service.delete_user(
+         user_id=current_user.user_id,
+         reason="User requested account deletion",
+     )
+ 
++    # Revoke all sessions
++    if result.success or await _is_account_gone(user_repository, current_user.user_id):
++        if result.success:
++            done = "Your account was deleted, but"
++        elif result.error_code == "DELETE_FAILED":
++            done = "The deletion did not finish, and"
++        else:  # an earlier request removed the account, and nothing here says whether it erased the rest
++            done = "Your account can no longer be found, but"
++        with identity_backend_or_503(
++            "account_deletion", user_id=current_user.user_id,
++            message=f"{done} your devices could not be logged out. Please try again later.",
++        ):
++            await session_revoker.revoke_all(
++                current_user.user_id, reason="account_deletion", caller=current_user.session_id,
++            )
++
+     if not result.success:
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail=result.error or "Failed to delete account",
+         )
+ 
+-    # Revoke all sessions
+-    await session_manager.revoke_all_user_sessions(current_user.user_id)
+-
+     logger.info("user_deleted_self", user_id=str(current_user.user_id))
+ 
+ 
+diff --git a/services/user-service/src/api_deps.py b/services/user-service/src/api_deps.py
+index 69729d2..c3ec4e7 100644
+--- a/services/user-service/src/api_deps.py
++++ b/services/user-service/src/api_deps.py
+@@ -11,18 +11,22 @@ Architecture Layer: Presentation
+ from __future__ import annotations
+ 
+ import os
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from datetime import datetime
+ from typing import Annotated
+ from uuid import UUID
+ 
+ from fastapi import Header, HTTPException, Request, status
+ from pydantic import BaseModel, Field
++import structlog
+ 
+ from solace_infrastructure.runtime import is_strict_environment
+ 
+ from .domain.entities import User
+ from .domain.service import UserService
+ from .infrastructure.jwt_service import (
++    IdentityBackendUnavailable,
+     JWTError,
+     JWTService,
+     TokenPayload,
+@@ -32,7 +36,9 @@ from .infrastructure.jwt_service import (
+ )
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+-from .auth import SessionManager
++from .auth import SessionManager, SessionRevoker
++
++logger = structlog.get_logger(__name__)
+ 
+ 
+ class TokenResponse(BaseModel):
+@@ -69,6 +75,22 @@ def token_error_message(error: JWTError) -> str:
+     return "Token has expired" if isinstance(error, TokenExpiredError) else "Invalid token"
+ 
+ 
++@contextmanager
++def identity_backend_or_503(
++    operation: str, *, message: str = "Sign-in service is unavailable, try again later", user_id: UUID | None = None,
++) -> Iterator[None]:
++    """Answer a failed revocation or session store with 503 IDENTITY_BACKEND_UNAVAILABLE (D-26: fail closed)."""
++    try:
++        yield
++    except IdentityBackendUnavailable as e:
++        logger.error("identity_backend_unavailable", operation=operation, step=e.operation, error_type=e.error_type,
++                     user_id=str(user_id) if user_id else None)
++        raise HTTPException(
++            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++            detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": message},
++        ) from None
++
++
+ # --- Dependencies ---
+ 
+ 
+@@ -127,6 +149,17 @@ def get_session_manager(request: Request) -> SessionManager:
+     return state.session_manager
+ 
+ 
++def get_session_revoker(request: Request) -> SessionRevoker:
++    """Get session revoker from app state."""
++    state = request.app.state.service
++    if not state.session_revoker:
++        raise HTTPException(
++            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++            detail="Session revoker not available",
++        )
++    return state.session_revoker
++
++
+ async def get_current_user(
+     request: Request,
+     authorization: Annotated[str | None, Header()] = None,
+@@ -142,7 +175,7 @@ async def get_current_user(
+         TokenPayload with user information
+ 
+     Raises:
+-        HTTPException: If token is missing or invalid
++        HTTPException: 401 if the token is missing, invalid or revoked; 503 if that cannot be checked
+     """
+     if not authorization:
+         raise HTTPException(
+@@ -155,7 +188,8 @@ async def get_current_user(
+ 
+     try:
+         token = jwt_service.extract_token_from_header(authorization)
+-        payload = await jwt_service.verify_token(token, expected_type=TokenType.ACCESS)
++        with identity_backend_or_503("authenticate"):
++            payload = await jwt_service.verify_token(token, expected_type=TokenType.ACCESS)
+     except (TokenExpiredError, TokenInvalidError) as e:
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+diff --git a/services/user-service/src/auth.py b/services/user-service/src/auth.py
+index f4ee4e6..be4711e 100644
+--- a/services/user-service/src/auth.py
++++ b/services/user-service/src/auth.py
+@@ -10,7 +10,6 @@ Principles: Single Responsibility, Separation of Concerns
+ from __future__ import annotations
+ 
+ import asyncio
+-import json
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone, timedelta
+ from typing import Any
+@@ -26,6 +25,7 @@ from solace_security.production_guards import is_strict_environment
+ 
+ from .domain.entities import User
+ from .domain.value_objects import UserRole
++from .infrastructure.jwt_service import TokenBlacklist, identity_backend
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -318,19 +318,22 @@ class SessionManager:
+ 
+         Args:
+             user_id: User identifier
+-            active_only: Only return active sessions
++            active_only: Only return active sessions. Otherwise also those that ended: their last access
++                token may still be alive.
+ 
+         Returns:
+             List of user sessions
+         """
++        if not active_only:
++            return [session for session in self._sessions.values() if session.user_id == user_id]
+         session_ids = self._user_sessions.get(user_id, [])
+         sessions = []
+         for sid in session_ids:
+             session = self._sessions.get(sid)
+             if session:
+-                if active_only and not session.is_active:
++                if not session.is_active:
+                     continue
+-                if active_only and session.is_expired(self._config.session_timeout_minutes):
++                if session.is_expired(self._config.session_timeout_minutes):
+                     continue
+                 sessions.append(session)
+         return sessions
+@@ -446,6 +449,11 @@ class RedisSessionManager:
+ 
+     Stores sessions in Redis with TTL-based expiration, supporting
+     multi-instance deployments where in-memory session state would be lost.
++
++    A session is live while its record ``session:<sid>`` exists. Its id stays listed until its last access token is
++    dead, so that ending every session reaches that token too: in the sorted set ``user_sessions:<uid>`` (score:
++    creation time), or, once it was revoked on its own, in ``ended_sessions:<uid>`` (score: end time), where it no
++    longer counts towards the session limit.
+     """
+ 
+     def __init__(self, redis_client: Any, config: SessionConfig | None = None) -> None:
+@@ -453,6 +461,11 @@ class RedisSessionManager:
+         self._config = config or SessionConfig()
+         self._prefix = "session:"
+         self._user_prefix = "user_sessions:"
++        self._ended_prefix = "ended_sessions:"
++        self._record_ttl = self._config.session_timeout_minutes * 60
++        # How long an access token can outlive its session; the minute covers a refresh that was under way.
++        self._token_life = (self._config.access_token_expire_minutes + 1) * 60
++        self._index_ttl = self._record_ttl + self._token_life
+         self._stats = {
+             "sessions_created": 0,
+             "sessions_revoked": 0,
+@@ -465,6 +478,9 @@ class RedisSessionManager:
+     def _user_key(self, user_id: UUID) -> str:
+         return f"{self._user_prefix}{user_id}"
+ 
++    def _ended_key(self, user_id: UUID) -> str:
++        return f"{self._ended_prefix}{user_id}"
++
+     async def create_session(
+         self,
+         user: Any,
+@@ -478,26 +494,37 @@ class RedisSessionManager:
+             user_agent=user_agent,
+             device_info=device_info or {},
+         )
+-        ttl_seconds = self._config.session_timeout_minutes * 60
+-        await self._redis.set(
+-            self._session_key(session.session_id),
+-            session.model_dump_json(),
+-            ex=ttl_seconds,
+-        )
+-        # Track session IDs per user
+         user_key = self._user_key(user.user_id)
+-        existing = await self._redis.get(user_key)
+-        session_ids: list[str] = json.loads(existing) if existing else []
+-        # Enforce max sessions
+-        while len(session_ids) >= self._config.max_sessions_per_user:
+-            oldest_id = session_ids.pop(0)
+-            await self._redis.delete(f"{self._prefix}{oldest_id}")
+-        session_ids.append(str(session.session_id))
+-        await self._redis.set(user_key, json.dumps(session_ids), ex=ttl_seconds)
++        async with self._redis.pipeline(transaction=True) as pipe:
++            pipe.set(self._session_key(session.session_id), session.model_dump_json(), ex=self._record_ttl)
++            pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
++            pipe.expire(user_key, self._index_ttl)
++            await pipe.execute()
++        await self._enforce_session_limit(user_key, now=session.created_at.timestamp())
+         self._stats["sessions_created"] += 1
+         logger.info("session_created", session_id=str(session.session_id), user_id=str(user.user_id))
+         return session
+ 
++    async def _listed_sessions(self, key: str) -> list[tuple[UUID, float]]:
++        """The sessions of a sorted set with their times, oldest first."""
++        members = await self._redis.zrange(key, 0, -1, withscores=True)
++        return [(UUID(sid.decode() if isinstance(sid, bytes) else sid), score) for sid, score in members]
++
++    async def _enforce_session_limit(self, user_key: str, *, now: float) -> None:
++        """End every session but the newest ``max_sessions_per_user``."""
++        listed = await self._listed_sessions(user_key)
++        limit = self._config.max_sessions_per_user
++        pushed_out = listed[:-limit]
++        if not pushed_out:
++            return
++        await self._redis.delete(*(self._session_key(sid) for sid, _ in pushed_out))
++        # A session was over when the one ``limit`` places newer was created. Forget it once its last access token is
++        # dead too.
++        dead = [str(sid) for (sid, _), (_, ended_at) in zip(pushed_out, listed[limit:], strict=True)
++                if ended_at < now - self._token_life]
++        if dead:
++            await self._redis.zrem(user_key, *dead)
++
+     async def get_session(self, session_id: UUID) -> UserSession | None:
+         data = await self._redis.get(self._session_key(session_id))
+         if not data:
+@@ -523,17 +550,19 @@ class RedisSessionManager:
+             )
+ 
+     async def get_user_sessions(self, user_id: UUID, active_only: bool = True) -> list[UserSession]:
+-        user_key = self._user_key(user_id)
+-        existing = await self._redis.get(user_key)
+-        if not existing:
+-            return []
+-        session_ids = json.loads(existing)
++        """The user's live sessions; without ``active_only`` also those that ended while an access token may live."""
+         sessions = []
+-        for sid in session_ids:
+-            session = await self.get_session(UUID(sid))
+-            if session:
+-                if active_only and not session.is_active:
+-                    continue
++        listed = await self._listed_sessions(self._user_key(user_id))
++        if not active_only:
++            # Read second: a session that is revoked between the two reads moves into this set.
++            listed += await self._listed_sessions(self._ended_key(user_id))
++        for session_id, listed_at in listed:
++            session = await self.get_session(session_id)
++            if session is None and not active_only:
++                created_at = datetime.fromtimestamp(listed_at, tz=timezone.utc)
++                session = UserSession(session_id=session_id, user_id=user_id, created_at=created_at,
++                                      last_activity=created_at, is_active=False)
++            if session is not None:
+                 sessions.append(session)
+         return sessions
+ 
+@@ -541,34 +570,25 @@ class RedisSessionManager:
+         session = await self.get_session(session_id)
+         if not session:
+             return False
+-        await self._redis.delete(self._session_key(session_id))
+-        # Remove from user's session list
+-        user_key = self._user_key(session.user_id)
+-        existing = await self._redis.get(user_key)
+-        if existing:
+-            session_ids = json.loads(existing)
+-            session_ids = [s for s in session_ids if s != str(session_id)]
+-            if session_ids:
+-                # M1-gate P2: preserve the index TTL (a bare SET clears it, leaking
+-                # the user_sessions key forever) — same ex= fix as the other writes.
+-                ttl_seconds = self._config.session_timeout_minutes * 60
+-                await self._redis.set(user_key, json.dumps(session_ids), ex=ttl_seconds)
+-            else:
+-                await self._redis.delete(user_key)
+-        self._stats["sessions_revoked"] += 1
+-        return True
++        # Moved, not dropped: if revoking its access token fails after this, ending every session still finds it.
++        now, ended_key = datetime.now(timezone.utc).timestamp(), self._ended_key(session.user_id)
++        async with self._redis.pipeline(transaction=True) as pipe:
++            pipe.delete(self._session_key(session_id))
++            pipe.zrem(self._user_key(session.user_id), str(session_id))
++            pipe.zadd(ended_key, {str(session_id): now})
++            pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
++            pipe.expire(ended_key, self._token_life)
++            deleted, *_ = await pipe.execute()
++        if deleted:
++            self._stats["sessions_revoked"] += 1
++        return bool(deleted)
+ 
+     async def revoke_all_user_sessions(self, user_id: UUID) -> int:
+-        user_key = self._user_key(user_id)
+-        existing = await self._redis.get(user_key)
+-        if not existing:
++        listed = await self._listed_sessions(self._user_key(user_id))
++        if not listed:
+             return 0
+-        session_ids = json.loads(existing)
+-        revoked = 0
+-        for sid in session_ids:
+-            await self._redis.delete(f"{self._prefix}{sid}")
+-            revoked += 1
+-        await self._redis.delete(user_key)
++        # The index stays until it expires: if writing the revocations fails afterwards, a retry finds the ids there.
++        revoked = await self._redis.delete(*(self._session_key(sid) for sid, _ in listed))
+         self._stats["sessions_revoked"] += revoked
+         logger.info("all_user_sessions_revoked", user_id=str(user_id), count=revoked)
+         return revoked
+@@ -581,6 +601,62 @@ class RedisSessionManager:
+         return {**self._stats}
+ 
+ 
++# --- Session Revocation ---
++
++
++class SessionRevoker:
++    """Ends sessions in this service and in every other one (MVP-212).
++
++    Deleting the session record stops every refresh for good. The ``sid`` key in the shared revocation store stops the
++    access tokens that are already out, in every service, until the last of them has expired. The record goes first:
++    the key is short-lived, so a key without the deletion would only suspend the refresh token.
++
++    Every method raises ``IdentityBackendUnavailable`` when a store fails; calling it again finishes the work.
++    """
++
++    def __init__(
++        self,
++        session_manager: SessionManager | RedisSessionManager,
++        blacklist: TokenBlacklist,
++        *,
++        access_token_ttl: timedelta,
++    ) -> None:
++        self._session_manager = session_manager
++        self._blacklist = blacklist
++        # The extra minute covers an access token that a refresh under way mints just after the revocation.
++        self._revoked_for = access_token_ttl + timedelta(seconds=60)
++
++    async def revoke_session(self, session_id: UUID, *, reason: str) -> None:
++        """End one session."""
++        with identity_backend("session_revocation"):
++            await self._session_manager.revoke_session(session_id)
++            await self._blacklist.revoke_session(str(session_id), self._until())
++        logger.info("session_tokens_revoked", session_id=str(session_id), reason=reason)
++
++    async def revoke_all(self, user_id: UUID, *, reason: str, caller: UUID | None = None) -> int:
++        """End every session of the user; returns how many were still live.
++
++        ``caller`` is the session of the request. Its access token is stopped last, so that after a failure the same
++        request is still let in and can finish the work.
++        """
++        with identity_backend("session_revocation"):
++            sessions = await self._session_manager.get_user_sessions(user_id, active_only=False)
++            count = await self._session_manager.revoke_all_user_sessions(user_id)
++            until = self._until()
++            for session in sorted(sessions, key=lambda session: session.session_id == caller):
++                await self._blacklist.revoke_session(str(session.session_id), until)
++        logger.info("user_session_tokens_revoked", user_id=str(user_id), reason=reason, count=count)
++        return count
++
++    async def is_revoked(self, session_id: UUID) -> bool:
++        """Whether the session was revoked in the last access-token lifetime."""
++        with identity_backend("session_revocation_check"):
++            return await self._blacklist.is_session_revoked(str(session_id))
++
++    def _until(self) -> datetime:
++        return datetime.now(timezone.utc) + self._revoked_for
++
++
+ # --- Authentication Service ---
+ 
+ 
+@@ -739,6 +815,8 @@ class AuthenticationService:
+                 email=payload.email,
+                 role=payload.role,
+                 session_id=payload.session_id,
++                amr=payload.amr,
++                mfa=payload.mfa,
+             )
+ 
+             logger.info(
+@@ -753,9 +831,9 @@ class AuthenticationService:
+             )
+ 
+         except Exception as e:
+-            logger.warning("token_refresh_failed", error=str(e))
++            logger.warning("token_refresh_failed", error_type=type(e).__name__)
+             return TokenRefreshResult(
+-                error=str(e),
++                error="Token refresh failed",
+                 error_code="REFRESH_FAILED",
+             )
+ 
+@@ -809,8 +887,9 @@ class AuthenticationService:
+             )
+ 
+         except Exception as e:
++            logger.warning("token_validation_failed", error_type=type(e).__name__)
+             return SessionValidationResult(
+-                error=str(e),
++                error="Token validation failed",
+                 error_code="VALIDATION_FAILED",
+             )
+ 
+diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
+index 3c94bd2..06dbf48 100644
+--- a/services/user-service/src/identity_wiring.py
++++ b/services/user-service/src/identity_wiring.py
+@@ -11,16 +11,25 @@ Google OAuth state store. Every Redis-backed store uses the runtime's one Redis
+ """
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
++from datetime import timedelta
+ from typing import Any
+ 
+ from fastapi import FastAPI
+ import structlog
+ 
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
++from solace_security.middleware import build_token_blacklist
+ 
+-from .infrastructure.jwt_service import JWTService, JWTConfig
++from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService, TokenBlacklist
+ from .infrastructure.password_service import PasswordService, PasswordConfig
+-from .auth import SessionManager, RedisSessionManager, SessionConfig, AuthenticationService
++from .auth import (
++    AuthenticationService,
++    RedisSessionManager,
++    SessionConfig,
++    SessionManager,
++    SessionRevoker,
++)
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -30,6 +39,53 @@ def _is_strict(environment: str | None) -> bool:
+     return is_strict_environment(environment or "") or is_strict_environment()
+ 
+ 
++@dataclass(frozen=True)
++class SessionSecurity:
++    """The stores that decide whether a token is still good, and the revoker that ends sessions in both."""
++
++    blacklist: TokenBlacklist
++    session_manager: SessionManager | RedisSessionManager
++    session_revoker: SessionRevoker
++
++
++def build_session_security(
++    *,
++    redis_client: Any | None,
++    strict: bool,
++    access_token_ttl: timedelta,
++    session_config: SessionConfig,
++) -> SessionSecurity:
++    """Build the revocation store, the session manager and the revoker on one Redis client.
++
++    MVP-107: these never silently fall back to process memory in strict: a revoked token or a session must hold
++    across every instance. Without a client, dev and test log one ``identity_redis_unavailable`` warning and use
++    in-memory stores.
++
++    Raises:
++        StartupDependencyError: in strict without a client.
++        RuntimeError: in strict when ``AUTH_BLACKLIST_BACKEND=memory`` asks for a per-process revocation store.
++    """
++    blacklist: TokenBlacklist
++    session_manager: SessionManager | RedisSessionManager
++    if redis_client is not None:
++        blacklist = build_token_blacklist(redis_client, strict=strict)
++        session_manager = RedisSessionManager(redis_client, session_config)
++    elif strict:
++        raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
++    else:
++        logger.warning(
++            "identity_redis_unavailable",
++            hint="Using in-memory token blacklist, sessions and OAuth state (dev/test only)",
++        )
++        blacklist = InMemoryTokenBlacklist()
++        session_manager = SessionManager(session_config)
++    return SessionSecurity(
++        blacklist=blacklist,
++        session_manager=session_manager,
++        session_revoker=SessionRevoker(session_manager, blacklist, access_token_ttl=access_token_ttl),
++    )
++
++
+ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     """Compose the identity stores and services onto ``app.state.service``.
+ 
+@@ -43,16 +99,19 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     state = app.state.service
+     settings = state.settings
+ 
+-    # MVP-107: identity stores (blacklist, sessions, OAuth state) never silently fall back to
+-    # process memory in strict: a revoked token or a session must hold across every instance.
++    # --- Sessions and revocation ---
+     redis_client = runtime.redis
+-    if redis_client is None:
+-        if _is_strict(runtime.spec.environment):
+-            raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
+-        logger.warning(
+-            "identity_redis_unavailable",
+-            hint="Using in-memory token blacklist, sessions and OAuth state (dev/test only)",
+-        )
++    security = build_session_security(
++        redis_client=redis_client,
++        strict=_is_strict(runtime.spec.environment),
++        access_token_ttl=timedelta(minutes=settings.access_token_expire_minutes),
++        session_config=SessionConfig(
++            secret_key=settings.jwt_secret_key,
++            access_token_expire_minutes=settings.access_token_expire_minutes,
++            refresh_token_expire_days=settings.refresh_token_expire_days,
++            session_timeout_minutes=settings.service.session_timeout_minutes,
++        ),
++    )
+ 
+     # --- JWT and password services ---
+ 
+@@ -91,7 +150,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     except Exception as rs_err:
+         logger.warning(
+             "jwt_issuer_rs256_unavailable",
+-            error=str(rs_err),
++            error_type=type(rs_err).__name__,
+             hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
+         )
+ 
+@@ -104,15 +163,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+         public_keys=rs256_public_keys,
+         accept_legacy_hs256=accept_legacy_hs256,
+     )
+-    # Token blacklist on the runtime's Redis client (in-memory only outside strict).
+-    from .infrastructure.jwt_service import RedisTokenBlacklist, InMemoryTokenBlacklist
+-    token_blacklist: Any
+-    if redis_client is not None:
+-        token_blacklist = RedisTokenBlacklist(redis_client)
+-    else:
+-        token_blacklist = InMemoryTokenBlacklist()
+-
+-    jwt_service = JWTService(jwt_config, blacklist=token_blacklist, key_manager=key_manager)
++    jwt_service = JWTService(jwt_config, blacklist=security.blacklist, key_manager=key_manager)
+ 
+     # Password Service
+     password_config = PasswordConfig(
+@@ -121,28 +172,17 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     )
+     password_service = PasswordService(password_config)
+ 
+-    # --- Sessions and authentication ---
+-    session_config = SessionConfig(
+-        secret_key=settings.jwt_secret_key,
+-        access_token_expire_minutes=settings.access_token_expire_minutes,
+-        refresh_token_expire_days=settings.refresh_token_expire_days,
+-        session_timeout_minutes=settings.service.session_timeout_minutes,
+-    )
+-    session_manager: SessionManager | RedisSessionManager
+-    if redis_client is not None:
+-        session_manager = RedisSessionManager(redis_client, session_config)
+-    else:
+-        session_manager = SessionManager(session_config)
+-
+     auth_service = AuthenticationService(
+-        session_manager=session_manager,
++        session_manager=security.session_manager,
+         jwt_service=jwt_service,
+         password_service=password_service,
+     )
+ 
+     state.jwt_service = jwt_service
+     state.password_service = password_service
+-    state.session_manager = session_manager
++    state.token_blacklist = security.blacklist
++    state.session_manager = security.session_manager
++    state.session_revoker = security.session_revoker
+     state.auth_service = auth_service
+ 
+     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
+diff --git a/services/user-service/src/infrastructure/jwt_service.py b/services/user-service/src/infrastructure/jwt_service.py
+index 6bb1c14..31365bc 100644
+--- a/services/user-service/src/infrastructure/jwt_service.py
++++ b/services/user-service/src/infrastructure/jwt_service.py
+@@ -6,7 +6,8 @@ Implements secure token-based authentication with expiry and refresh capabilitie
+ """
+ from __future__ import annotations
+ 
+-from abc import ABC, abstractmethod
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ from enum import Enum
+@@ -17,6 +18,9 @@ import jwt
+ import structlog
+ from pydantic import BaseModel, Field
+ 
++# Re-exported: the store is shared with every other service (IF-04), so its keys must be the same.
++from solace_security.auth import InMemoryTokenBlacklist, RedisTokenBlacklist, TokenBlacklist  # noqa: F401
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -57,12 +61,20 @@ class JWTConfig(BaseModel):
+ 
+ @dataclass
+ class TokenPayload:
+-    """JWT token payload data."""
++    """JWT token payload data.
++
++    ``session_id`` is None only in a token from before MVP-212. ``amr`` lists how the user signed in, and
++    ``mfa`` is True after a second factor.
++    """
+     user_id: UUID
+     email: str
+     role: str
+     token_type: TokenType
+     jti: str | None = None
++    session_id: UUID | None = None
++    amr: tuple[str, ...] = ()
++    mfa: bool = False
++    expires_at: datetime | None = None
+ 
+     def to_dict(self) -> dict[str, Any]:
+         """Convert payload to dictionary."""
+@@ -71,7 +83,11 @@ class TokenPayload:
+             "email": self.email,
+             "role": self.role,
+             "type": self.token_type.value,
++            "amr": list(self.amr),
++            "mfa": self.mfa,
+         }
++        if self.session_id:
++            d["sid"] = str(self.session_id)
+         if self.jti:
+             d["jti"] = self.jti
+         return d
+@@ -84,6 +100,7 @@ class TokenPair:
+     refresh_token: str
+     token_type: str = "Bearer"
+     expires_in: int = 900  # 15 minutes in seconds
++    session_id: UUID | None = None
+ 
+ 
+ class JWTError(Exception):
+@@ -101,49 +118,35 @@ class TokenInvalidError(JWTError):
+     pass
+ 
+ 
+-class TokenBlacklist(ABC):
+-    """Interface for token revocation blacklisting."""
+-
+-    @abstractmethod
+-    async def add(self, jti: str, expires_at: datetime) -> None:
+-        """Add a token JTI to the blacklist until its natural expiry."""
+-
+-    @abstractmethod
+-    async def is_blacklisted(self, jti: str) -> bool:
+-        """Check if a token JTI is in the blacklist."""
+-
+-
+-class InMemoryTokenBlacklist(TokenBlacklist):
+-    """In-memory token blacklist for development/testing."""
+-
+-    def __init__(self) -> None:
+-        self._blacklist: dict[str, datetime] = {}
++class SessionRevokedError(TokenInvalidError):
++    """Raised when the session of a genuine token has been revoked."""
++    pass
+ 
+-    async def add(self, jti: str, expires_at: datetime) -> None:
+-        self._blacklist[jti] = expires_at
+ 
+-    async def is_blacklisted(self, jti: str) -> bool:
+-        if jti in self._blacklist:
+-            if self._blacklist[jti] > datetime.now(timezone.utc):
+-                return True
+-            del self._blacklist[jti]
+-        return False
++class IdentityBackendUnavailable(JWTError):
++    """The revocation or session store failed, so the caller cannot be let in or logged out (D-26: 503).
+ 
++    ``error_type`` is the class name of the cause. Its text is left out: it can hold the store's URL.
++    """
+ 
+-class RedisTokenBlacklist(TokenBlacklist):
+-    """Redis-backed token blacklist for production."""
++    def __init__(self, operation: str, error_type: str) -> None:
++        super().__init__(f"Identity backend unavailable: {operation}")
++        self.operation = operation
++        self.error_type = error_type
+ 
+-    def __init__(self, redis_client: Any) -> None:
+-        self._redis = redis_client
+ 
+-    async def add(self, jti: str, expires_at: datetime) -> None:
+-        ttl = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+-        if ttl > 0:
+-            await self._redis.setex(f"token_blacklist:{jti}", ttl, "1")
++@contextmanager
++def identity_backend(operation: str) -> Iterator[None]:
++    """Turn any failure of the store calls in the block into ``IdentityBackendUnavailable``.
+ 
+-    async def is_blacklisted(self, jti: str) -> bool:
+-        result = await self._redis.get(f"token_blacklist:{jti}")
+-        return result is not None
++    Put only store calls in it: a decision made inside the block could come out as an outage.
++    """
++    try:
++        yield
++    except JWTError:
++        raise
++    except Exception as e:
++        raise IdentityBackendUnavailable(operation, type(e).__name__) from e
+ 
+ 
+ class JWTService:
+@@ -190,7 +193,7 @@ class JWTService:
+                     public_keys=config.public_keys or {},
+                 )
+             except Exception as e:  # pragma: no cover - defensive
+-                self.logger.warning("rs256_key_manager_init_failed", error=str(e))
++                self.logger.warning("rs256_key_manager_init_failed", error_type=type(e).__name__)
+                 self._keys = None
+ 
+     def _decode_claims(self, token: str) -> dict[str, Any]:
+@@ -231,6 +234,10 @@ class JWTService:
+         user_id: UUID,
+         email: str,
+         role: str,
++        *,
++        session_id: UUID | None = None,
++        amr: tuple[str, ...] = ("pwd",),
++        mfa: bool = False,
+     ) -> TokenPair:
+         """
+         Generate access and refresh token pair.
+@@ -239,6 +246,9 @@ class JWTService:
+             user_id: User ID
+             email: User email
+             role: User role
++            session_id: The session both tokens belong to; ending it ends them
++            amr: How the user signed in
++            mfa: Whether a second factor was completed
+ 
+         Returns:
+             TokenPair with access and refresh tokens
+@@ -249,6 +259,9 @@ class JWTService:
+                 email=email,
+                 role=role,
+                 token_type=TokenType.ACCESS,
++                session_id=session_id,
++                amr=amr,
++                mfa=mfa,
+             ),
+             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
+         )
+@@ -259,6 +272,9 @@ class JWTService:
+                 email=email,
+                 role=role,
+                 token_type=TokenType.REFRESH,
++                session_id=session_id,
++                amr=amr,
++                mfa=mfa,
+             ),
+             expires_delta=timedelta(days=self.config.refresh_token_expire_days),
+         )
+@@ -266,7 +282,6 @@ class JWTService:
+         self.logger.info(
+             "generated_token_pair",
+             user_id=str(user_id),
+-            email=email,
+             role=role,
+         )
+ 
+@@ -274,6 +289,7 @@ class JWTService:
+             access_token=access_token,
+             refresh_token=refresh_token,
+             expires_in=self.config.access_token_expire_minutes * 60,
++            session_id=session_id,
+         )
+ 
+     async def verify_token(self, token: str, expected_type: TokenType = TokenType.ACCESS) -> TokenPayload:
+@@ -290,6 +306,8 @@ class JWTService:
+         Raises:
+             TokenExpiredError: If token has expired
+             TokenInvalidError: If token is invalid or revoked
++            SessionRevokedError: If the token's session is revoked
++            IdentityBackendUnavailable: If the revocation store cannot answer
+         """
+         try:
+             payload = self._decode_claims(token)
+@@ -297,9 +315,18 @@ class JWTService:
+             # Check revocation blacklist
+             jti = payload.get("jti")
+             if jti and self._blacklist:
+-                if await self._blacklist.is_blacklisted(jti):
++                with identity_backend("token_revocation_check"):
++                    revoked = await self._blacklist.is_blacklisted(jti)
++                if revoked:
+                     raise TokenInvalidError("Token has been revoked")
+ 
++            sid = payload.get("sid")
++            if sid and self._blacklist:
++                with identity_backend("session_revocation_check"):
++                    revoked = await self._blacklist.is_session_revoked(sid)
++                if revoked:
++                    raise SessionRevokedError("Session has been revoked")
++
+             # Validate token type
+             token_type = TokenType(payload.get("type"))
+             if token_type != expected_type:
+@@ -312,6 +339,10 @@ class JWTService:
+                 role=payload["role"],
+                 token_type=token_type,
+                 jti=jti,
++                session_id=UUID(sid) if sid else None,
++                amr=tuple(payload.get("amr") or ()),
++                mfa=payload.get("mfa") is True,
++                expires_at=datetime.fromtimestamp(payload["exp"], tz=timezone.utc) if "exp" in payload else None,
+             )
+ 
+             self.logger.debug(
+@@ -323,13 +354,13 @@ class JWTService:
+             return token_payload
+ 
+         except jwt.ExpiredSignatureError as e:
+-            self.logger.warning("token_expired", error=str(e))
++            self.logger.warning("token_expired")
+             raise TokenExpiredError("Token has expired") from e
+         except jwt.InvalidTokenError as e:
+-            self.logger.warning("token_invalid", error=str(e))
++            self.logger.warning("token_invalid", error_type=type(e).__name__)
+             raise TokenInvalidError("Invalid token") from e
+         except (KeyError, ValueError) as e:
+-            self.logger.warning("token_malformed", error=str(e))
++            self.logger.warning("token_malformed", error_type=type(e).__name__)
+             raise TokenInvalidError("Malformed token payload") from e
+ 
+     async def revoke_token(self, token: str) -> bool:
+@@ -340,29 +371,28 @@ class JWTService:
+             token: JWT token string to revoke
+ 
+         Returns:
+-            True if token was revoked, False if blacklist unavailable
+-        """
+-        if not self._blacklist:
+-            self.logger.warning("token_revocation_unavailable", hint="No blacklist configured")
+-            return False
++            True: the token is revoked, or has expired and needs no revocation
+ 
++        Raises:
++            TokenInvalidError: If the token cannot be verified, or has no JTI or expiry to revoke it by
++            IdentityBackendUnavailable: If the revocation store is missing or fails
++        """
+         try:
+             payload = self._decode_claims(token)
+-            jti = payload.get("jti")
+-            if not jti:
+-                self.logger.warning("token_has_no_jti")
+-                return False
+-
++            jti = payload["jti"]
+             expires_at = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
+-            await self._blacklist.add(jti, expires_at)
+-            self.logger.info("token_revoked", jti=jti, user_id=payload.get("user_id"))
+-            return True
+-
+         except jwt.ExpiredSignatureError:
+             return True  # Already expired, no need to revoke
+-        except (jwt.InvalidTokenError, TokenInvalidError) as e:
+-            self.logger.warning("revoke_invalid_token", error=str(e))
+-            return False
++        except (jwt.InvalidTokenError, KeyError, ValueError) as e:
++            self.logger.warning("revoke_invalid_token", error_type=type(e).__name__)
++            raise TokenInvalidError("Invalid token") from e
++
++        if self._blacklist is None:
++            raise IdentityBackendUnavailable("token_revocation", "NotConfigured")
++        with identity_backend("token_revocation"):
++            await self._blacklist.add(jti, expires_at)
++        self.logger.info("token_revoked", jti=jti, user_id=payload.get("user_id"))
++        return True
+ 
+     async def refresh_access_token(self, refresh_token: str) -> str:
+         """
+@@ -388,6 +418,9 @@ class JWTService:
+                 email=payload.email,
+                 role=payload.role,
+                 token_type=TokenType.ACCESS,
++                session_id=payload.session_id,
++                amr=payload.amr,
++                mfa=payload.mfa,
+             ),
+             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
+         )
+@@ -416,7 +449,7 @@ class JWTService:
+                 algorithms=[self.config.algorithm],
+             )
+         except Exception as e:
+-            self.logger.warning("token_decode_failed", error=str(e))
++            self.logger.warning("token_decode_failed", error_type=type(e).__name__)
+             return None
+ 
+     def _generate_token(
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 563ced5..f04d803 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -39,7 +39,7 @@ from .api import router as api_router
+ from .api_auth import auth_router
+ from .internal_api import internal_router
+ from .identity_wiring import _is_strict, start_identity, stop_identity
+-from .infrastructure.jwt_service import JWTService
++from .infrastructure.jwt_service import JWTService, TokenBlacklist
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.token_service import TokenService, create_token_service
+ from .infrastructure.postgres_repository import PostgresAccountTokenRepository
+@@ -52,7 +52,7 @@ from .infrastructure.repository import (
+     reset_repositories,
+ )
+ from .domain.service import ServiceIntegrationSettings, UserService
+-from .auth import SessionManager, AuthenticationService
++from .auth import AuthenticationService, SessionManager, SessionRevoker
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -90,6 +90,7 @@ class ServiceState:
+ 
+         # Infrastructure Layer
+         self.jwt_service: JWTService | None = None
++        self.token_blacklist: TokenBlacklist | None = None
+         self.password_service: PasswordService | None = None
+         self.token_service: TokenService | None = None
+ 
+@@ -104,6 +105,7 @@ class ServiceState:
+ 
+         # Application Services
+         self.session_manager: SessionManager | None = None
++        self.session_revoker: SessionRevoker | None = None
+         self.auth_service: AuthenticationService | None = None
+ 
+         # OAuth (REV-22) — inert unless Google OAuth is configured. When
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 07fa192..b1751e4 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -28,12 +28,15 @@ import os
+ import secrets
+ import time
+ from typing import Any, Callable
++from uuid import UUID
+ 
+ import structlog
+ from fastapi import APIRouter, HTTPException, Request, status
+ from fastapi.responses import RedirectResponse
+ 
+ from .api import TokenResponse
++from .api_deps import identity_backend_or_503
++from .infrastructure.jwt_service import identity_backend
+ from .infrastructure.oauth_google import (
+     GoogleIdentity,
+     GoogleOAuthSettings,
+@@ -263,28 +266,37 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+     # bypass caught in Wave-5 adversarial verify). A Google-verified email already
+     # satisfies email-verification, so a residual "Email verification required" does
+     # not block here; suspension and lockout DO.
+-    can_login, login_error = user.can_login()
+-    if not can_login and login_error != "Email verification required":
+-        logger.warning(
+-            "google_oauth_login_blocked",
+-            user_id=str(user.user_id),
+-            reason=login_error,
+-        )
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Account is not permitted to sign in",
+-        )
++    _require_sign_in_allowed(user)
+ 
+     # 5. Issue the normal Solace tokens (mirror the password-login path).
+-    await svc.session_manager.create_session(
+-        user=user,
+-        ip_address=request.client.host if request.client else None,
+-        user_agent=request.headers.get("user-agent"),
+-    )
++    with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("session_create"):
++        session = await svc.session_manager.create_session(
++            user=user,
++            ip_address=request.client.host if request.client else None,
++            user_agent=request.headers.get("user-agent"),
++        )
++
++    # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
++    # deletion that is stored after this read ends this session too.
++    try:
++        with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("account_recheck"):
++            current = await svc.user_repository.get_by_id(user.user_id)
++        if current is None:
++            raise _account_deleted(user.user_id)
++        _require_sign_in_allowed(current)
++    except HTTPException:
++        try:
++            await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
++        except Exception as exc:
++            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
++        raise
++
+     token_pair = svc.jwt_service.generate_token_pair(
+         user_id=user.user_id,
+         email=user.email,
+         role=user.role.value,
++        session_id=session.session_id,
++        amr=("google",),
+     )
+     try:
+         request.app.state.service.increment_stat("logins")
+@@ -300,6 +312,30 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+     )
+ 
+ 
++def _not_permitted() -> HTTPException:
++    return HTTPException(
++        status_code=status.HTTP_403_FORBIDDEN,
++        detail="Account is not permitted to sign in",
++    )
++
++
++def _account_deleted(user_id: UUID) -> HTTPException:
++    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
++    return _not_permitted()
++
++
++def _require_sign_in_allowed(user: Any) -> None:
++    """403 for an account that is suspended, inactive or locked."""
++    can_login, login_error = user.can_login()
++    if not can_login and login_error != "Email verification required":
++        logger.warning(
++            "google_oauth_login_blocked",
++            user_id=str(user.user_id),
++            reason=login_error,
++        )
++        raise _not_permitted()
++
++
+ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
+     """Find the local user by (verified) Google email, or create + activate a new one.
+ 
+@@ -350,8 +386,4 @@ async def _mark_email_verified(svc: Any, user: Any) -> Any:
+         return await svc.user_repository.mark_email_verified(user.user_id)
+     except EntityNotFoundError:
+         # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
+-        logger.warning("google_oauth_login_blocked", user_id=str(user.user_id), reason="Account has been deleted")
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Account is not permitted to sign in",
+-        ) from None
++        raise _account_deleted(user.user_id) from None
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index 13b8ff3..e5823ed 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ import asyncio
+ from collections.abc import AsyncIterator, Awaitable
+ from contextlib import asynccontextmanager
++from datetime import timedelta
+ from types import SimpleNamespace
+ from typing import Any
+ from urllib.parse import parse_qs, urlparse
+@@ -20,7 +21,7 @@ from fixtures import (
+ 
+ from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
+ from src.api_auth import auth_router
+-from src.auth import SessionConfig, SessionManager
++from src.auth import RedisSessionManager, SessionConfig, SessionManager, SessionRevoker
+ from src.domain.entities import User
+ from src.domain.service import UserService
+ from src.domain.value_objects import AccountStatus, UserRole
+@@ -40,11 +41,16 @@ class IdentityTestState(SimpleNamespace):
+         self.stats[name] = self.stats.get(name, 0) + 1
+ 
+ 
++def redis_sessions(client: Any) -> RedisSessionManager:
++    return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
++
++
+ def build_identity_state(**overrides: Any) -> IdentityTestState:
+     blacklist = overrides.pop("token_blacklist", None) or InMemoryTokenBlacklist()
+     passwords = overrides.pop("password_service", None) or PasswordService(FAST_PASSWORDS)
+     users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
+     account_tokens = InMemoryAccountTokenRepository()
++    sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
+     state = IdentityTestState(
+         stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
+         jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
+@@ -53,7 +59,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         user_service=UserService(user_repository=users, preferences_repository=prefs,
+                                  consent_repository=consents, password_service=passwords,
+                                  account_token_repository=account_tokens),
+-        session_manager=SessionManager(SessionConfig(secret_key=SECRET)),
++        session_manager=sessions,
++        session_revoker=SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
+         oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
+     )
+     for name, value in overrides.items():
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index 4077670..fe93162 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -6,7 +6,7 @@ Tests authentication, user management, preferences, and consent endpoints.
+ from __future__ import annotations
+ 
+ from contextlib import asynccontextmanager
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from typing import Any
+ from uuid import uuid4
+ 
+@@ -26,7 +26,7 @@ from src.infrastructure.password_service import PasswordService, PasswordConfig
+ from src.infrastructure.token_service import create_token_service
+ from src.infrastructure.encryption_service import create_encryption_service
+ from src.domain.service import UserService
+-from src.auth import SessionManager, SessionConfig, AuthenticationService
++from src.auth import SessionManager, SessionConfig, SessionRevoker, AuthenticationService
+ 
+ from fixtures import (
+     InMemoryUserRepository,
+@@ -73,6 +73,7 @@ def _build_test_app() -> FastAPI:
+             secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
+         )
+         state.session_manager = SessionManager(session_config)
++        state.session_revoker = SessionRevoker(state.session_manager, blacklist, access_token_ttl=timedelta(minutes=15))
+         state.auth_service = AuthenticationService(
+             session_manager=state.session_manager,
+             jwt_service=state.jwt_service,
+diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+new file mode 100644
+index 0000000..085da63
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+@@ -0,0 +1,789 @@
++"""MVP-212: refresh tokens are bound to their session; logout and password change kill that session everywhere."""
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import jwt
++import pytest
++from fastapi import FastAPI
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    login,
++    seed_user,
++)
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security import auth as shared_auth
++from src import auth, identity_wiring
++from src.auth import RedisSessionManager, SessionConfig, SessionManager
++from src.config import UserServiceSettings
++from src.domain.value_objects import AccountStatus
++from src.infrastructure import jwt_service as local_jwt
++from src.infrastructure.oauth_google import GoogleIdentity
++from src.main import ServiceState
++
++REFRESH = "/api/v1/auth/refresh"
++LOGOUT = "/api/v1/auth/logout"
++REVOKE = "/api/v1/auth/revoke-token"
++ME = "/api/v1/users/me"
++PASSWORD_CHANGE = "/api/v1/users/me/password"
++NEW_PASSWORD = "Another-Horse-7"
++CHANGE = {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
++QUARTER = timedelta(minutes=15)
++LATER_DEVICES = 2
++STORES = pytest.mark.parametrize("make_manager", [
++    SessionManager,
++    lambda config: RedisSessionManager(fakeredis.aioredis.FakeRedis(decode_responses=True), config),
++], ids=["memory", "redis"])
++
++
++def _error(response) -> tuple[int, str]:
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def test_mvp_212_stolen_refresh_token_dies_with_its_session():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        stolen = await login(c)
++        changed = await c.post(PASSWORD_CHANGE, headers=bearer(stolen["access_token"]), json=CHANGE)
++        assert changed.status_code == 204
++        fresh = await login(c, password=NEW_PASSWORD)
++        replay = await c.post(REFRESH, json={"refresh_token": stolen["refresh_token"]})
++        assert replay.status_code == 401
++        assert (await c.post(REFRESH, json={"refresh_token": fresh["refresh_token"]})).status_code == 200
++
++
++async def test_mvp_212_logout_ends_only_the_calling_session():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        a, b = await login(c), await login(c)
++        assert (await c.post(LOGOUT, headers=bearer(a["access_token"]))).status_code == 204
++        assert (await c.post(REFRESH, json={"refresh_token": a["refresh_token"]})).status_code == 401
++        assert (await c.post(LOGOUT, headers=bearer(a["access_token"]))).status_code == 401
++        assert (await c.post(REFRESH, json={"refresh_token": b["refresh_token"]})).status_code == 200
++
++
++async def test_mvp_212_tokens_carry_the_session_and_method():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++    access, refresh = claims(tokens["access_token"]), claims(tokens["refresh_token"])
++    assert access["sid"] == refresh["sid"] and UUID(access["sid"])
++    assert (access["amr"], access["mfa"], access["type"]) == (["pwd"], False, "access")
++
++
++async def test_mvp_212_logout_writes_the_shared_session_revocation():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
++    assert await state.token_blacklist.is_session_revoked(claims(tokens["access_token"])["sid"]) is True
++
++
++def test_mvp_212_user_service_uses_the_shared_blacklist_classes():
++    assert local_jwt.TokenBlacklist is shared_auth.TokenBlacklist
++    assert local_jwt.InMemoryTokenBlacklist is shared_auth.InMemoryTokenBlacklist
++    assert local_jwt.RedisTokenBlacklist is shared_auth.RedisTokenBlacklist
++
++
++class _DownBlacklist(shared_auth.InMemoryTokenBlacklist):
++    async def is_blacklisted(self, jti):
++        raise ConnectionError("redis down")
++
++    async def revoke_session(self, session_id, until):
++        raise ConnectionError("redis down")
++
++
++async def test_mvp_212_revocation_backend_errors_fail_closed():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        state.jwt_service._blacklist = _DownBlacklist()
++        state.session_revoker._blacklist = state.jwt_service._blacklist
++        r = await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
++    assert r.status_code == 503 and r.json()["error"]["code"] == "IDENTITY_BACKEND_UNAVAILABLE"
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_mvp_212_strict_identity_requires_redis(monkeypatch, env):
++    from src.identity_wiring import build_session_security
++
++    monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.delenv("REDIS_URL", raising=False)
++    with pytest.raises(RuntimeError, match="REDIS_URL"):
++        build_session_security(redis_client=None, strict=True, access_token_ttl=timedelta(minutes=15),
++                               session_config=SessionConfig(secret_key="s" * 40))
++
++
++# --- Refresh: which tokens still mint, and what the refusal says ---
++
++
++async def test_mvp_212_refresh_keeps_the_session_and_the_method():
++    """Without these claims a refresh would drop a completed MFA, or mint a token no revocation can reach."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    session = await state.session_manager.create_session(user)
++    pair = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value,
++                                                 session_id=session.session_id, amr=("pwd", "otp"), mfa=True)
++    assert pair.session_id == session.session_id
++    async with client_for(app) as c:
++        r = await c.post(REFRESH, json={"refresh_token": pair.refresh_token})
++    assert r.status_code == 200, r.text
++    minted = [claims(r.json()[name]) for name in ("access_token", "refresh_token")]
++    assert [(m["sid"], m["amr"], m["mfa"]) for m in minted] == [(str(session.session_id), ["pwd", "otp"], True)] * 2
++    single = claims(await state.jwt_service.refresh_access_token(r.json()["refresh_token"]))
++    assert (single["sid"], single["amr"], single["mfa"]) == (str(session.session_id), ["pwd", "otp"], True)
++
++
++async def test_mvp_212_a_refresh_token_without_a_session_is_refused():
++    """A token from before MVP-212: it names no session, so no logout could end what it mints."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    legacy = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++    assert "sid" not in claims(legacy.refresh_token) and legacy.session_id is None
++    async with client_for(app) as c:
++        await login(c)
++        r = await c.post(REFRESH, json={"refresh_token": legacy.refresh_token})
++    assert _error(r) == (401, "INVALID_TOKEN")
++
++
++async def test_mvp_212_refresh_needs_its_own_session_not_another_one():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        ended, other = await login(c), await login(c)
++        await state.session_manager.revoke_session(UUID(claims(ended["access_token"])["sid"]))
++        r = await c.post(REFRESH, json={"refresh_token": ended["refresh_token"]})
++        assert _error(r) == (401, "SESSION_EXPIRED")
++        assert (await c.post(REFRESH, json={"refresh_token": other["refresh_token"]})).status_code == 200
++
++
++async def test_mvp_212_a_revoked_session_with_a_live_record_cannot_refresh():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await state.token_blacklist.revoke_session(claims(tokens["access_token"])["sid"], datetime.now(UTC) + QUARTER)
++        r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++    assert _error(r) == (401, "SESSION_EXPIRED")
++    assert len(await state.session_manager.get_user_sessions(user.user_id)) == 1  # no reuse: nothing else is ended
++
++
++async def test_mvp_212_a_replayed_refresh_token_also_ends_the_access_tokens():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        first = await login(c)
++        stolen = (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).json()
++        assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 401
++        assert (await c.post(LOGOUT, headers=bearer(stolen["access_token"]))).status_code == 401
++
++
++# --- Ending sessions ---
++
++
++async def test_mvp_212_a_verified_token_tells_when_it_expires():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        token = (await login(c))["access_token"]
++    payload = await state.jwt_service.verify_token(token)
++    assert payload.expires_at == datetime.fromtimestamp(claims(token)["exp"], tz=UTC)
++
++
++async def test_mvp_212_a_logout_without_a_session_claim_ends_every_session():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    legacy = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++    async with client_for(app) as c:
++        other = await login(c)
++        assert (await c.post(LOGOUT, headers=bearer(legacy.access_token))).status_code == 204
++        for token in (legacy.access_token, other["access_token"]):
++            assert (await c.post(LOGOUT, headers=bearer(token))).status_code == 401
++
++
++@pytest.mark.parametrize("method, path, body", [("POST", PASSWORD_CHANGE, CHANGE), ("DELETE", ME, None)],
++                         ids=["password-change", "account-deletion"])
++async def test_mvp_212_an_account_change_ends_the_access_tokens_of_every_device(method, path, body):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        devices = [await login(c), await login(c)]
++        r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
++        assert r.status_code == 204, r.text
++        for device in devices:
++            assert (await c.post(LOGOUT, headers=bearer(device["access_token"]))).status_code == 401
++            assert await state.token_blacklist.is_session_revoked(claims(device["access_token"])["sid"])
++
++
++@STORES
++async def test_mvp_212_a_session_pushed_out_by_newer_logins_still_ends_with_a_password_change(make_manager):
++    """The session limit deletes the oldest record, but that session's access token lives on for its minutes."""
++    config = SessionConfig(secret_key=SECRET, max_sessions_per_user=2)
++    app, state = build_identity_app(session_manager=make_manager(config))
++    await seed_user(state)
++    async with client_for(app) as c:
++        pushed_out, *_, last = [await login(c) for _ in range(3)]
++        r = await c.post(REFRESH, json={"refresh_token": pushed_out["refresh_token"]})
++        assert _error(r) == (401, "SESSION_EXPIRED")
++        assert (await c.post(PASSWORD_CHANGE, headers=bearer(last["access_token"]), json=CHANGE)).status_code == 204
++        assert (await c.post(LOGOUT, headers=bearer(pushed_out["access_token"]))).status_code == 401
++
++
++async def test_mvp_212_google_tokens_carry_the_session_and_method():
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="new@example.com",
++                                                       email_verified=True))
++    async with client_for(app) as c:
++        tokens = (await google_round_trip(c)).json()
++        access = claims(tokens["access_token"])
++        assert (access["amr"], access["mfa"]) == (["google"], False)
++        assert await state.session_manager.validate_session(UUID(access["sid"]))
++        assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 200
++
++
++# --- A failing store is a 503, a bad token is a 401 ---
++
++
++def _signed(**changes) -> str:
++    now = datetime.now(UTC)
++    body = {"user_id": str(uuid4()), "email": "a@example.com", "role": "user", "type": "access", "jti": "j-1",
++            "iss": "solace-ai", "aud": "solace-ai-api", "exp": now + QUARTER} | changes
++    return jwt.encode({k: v for k, v in body.items() if v is not None}, SECRET, algorithm="HS256")
++
++
++@pytest.mark.parametrize("blacklist", [shared_auth.InMemoryTokenBlacklist(), None], ids=["store", "no-store"])
++@pytest.mark.parametrize("token", [
++    "garbage", "a.b.c", _signed()[:-4] + "AAAA", _signed(jti=None), _signed(exp=None), _signed(aud="other"),
++], ids=["garbage", "three-parts", "bad-signature", "no-jti", "no-expiry", "other-audience"])
++async def test_mvp_212_revoking_an_unverifiable_token_is_401(token, blacklist):
++    app, state = build_identity_app()
++    state.jwt_service._blacklist = blacklist
++    async with client_for(app) as c:
++        r = await c.post(REVOKE, headers=bearer(token))
++    assert r.status_code == 401 and r.headers["WWW-Authenticate"] == "Bearer"
++
++
++async def test_mvp_212_revoking_a_token_works_and_an_expired_one_needs_nothing():
++    app, state = build_identity_app()
++    token = _signed()
++    async with client_for(app) as c:
++        assert (await c.post(REVOKE, headers=bearer(token))).status_code == 204
++        assert await state.token_blacklist.is_blacklisted("j-1")
++        expired = _signed(exp=datetime.now(UTC) - QUARTER)
++        assert (await c.post(REVOKE, headers=bearer(expired))).status_code == 204
++
++
++class _NoWrites(shared_auth.InMemoryTokenBlacklist):
++    async def add(self, jti, expires_at):
++        raise ConnectionError("synthetic-secret")
++
++
++@pytest.mark.parametrize("blacklist", [_NoWrites(), None], ids=["store-down", "no-store"])
++async def test_mvp_212_revoking_a_good_token_without_a_working_store_is_503(blacklist):
++    app, state = build_identity_app()
++    state.jwt_service._blacklist = blacklist
++    async with client_for(app) as c:
++        r = await c.post(REVOKE, headers=bearer(_signed()))
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "synthetic-secret" not in r.text
++
++
++async def test_mvp_212_refresh_during_an_outage_is_503_and_mints_nothing():
++    """A 401 would make the client drop a session that is still good."""
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        for broken in (_DownBlacklist(), _NoWrites()):
++            state.jwt_service._blacklist = broken
++            r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++            assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        state.jwt_service._blacklist = state.token_blacklist
++        assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 200
++
++
++async def test_mvp_212_a_logout_that_could_not_revoke_the_presented_token_says_so():
++    """A 204 would promise that the token is dead; one without a session claim is reached by its own id only."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    legacy = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++    state.jwt_service._blacklist = _NoWrites()  # the revoker keeps its working store
++    async with client_for(app) as c:
++        r = await c.post(LOGOUT, headers=bearer(legacy.access_token))
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++
++
++async def test_mvp_212_an_unanswered_session_check_is_503_on_every_route():
++    """The token's own check still answers: letting it in on that alone would revive a logged-out session."""
++    class _NoSessionCheck(shared_auth.InMemoryTokenBlacklist):
++        async def is_session_revoked(self, session_id):
++            raise ConnectionError("synthetic-secret")
++
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        state.jwt_service._blacklist = _NoSessionCheck()
++        answers = [
++            await c.post(LOGOUT, headers=bearer(tokens["access_token"])),
++            await c.post(PASSWORD_CHANGE, headers=bearer(tokens["access_token"]), json=CHANGE),
++            await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]}),
++        ]
++        assert [_error(r) for r in answers] == [(503, "IDENTITY_BACKEND_UNAVAILABLE")] * 3
++        state.jwt_service._blacklist = state.token_blacklist
++        assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 200
++
++
++async def _down(*args, **kwargs):
++    raise ConnectionError("synthetic-secret")
++
++
++async def test_mvp_212_a_failing_session_store_is_503_on_every_sign_in_route(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
++                                                       email_verified=True))
++    async with client_for(app) as c:
++        tokens = await login(c)
++        monkeypatch.setattr(state.session_manager, "create_session", _down)
++        monkeypatch.setattr(state.session_manager, "validate_session", _down)
++        with capture_logs() as logs:
++            answers = [
++                await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD}),
++                await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]}),
++                await google_round_trip(c),
++            ]
++    assert [_error(r) for r in answers] == [(503, "IDENTITY_BACKEND_UNAVAILABLE")] * 3
++    assert "synthetic-secret" not in repr(logs) + "".join(r.text for r in answers)
++
++
++@pytest.mark.parametrize("method, path, body, done", [
++    ("POST", PASSWORD_CHANGE, CHANGE, "Your password was changed, but"),
++    ("DELETE", ME, None, "Your account was deleted, but"),
++], ids=["password-change", "account-deletion"])
++async def test_mvp_212_an_account_change_whose_revocation_failed_says_so(method, path, body, done):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        state.session_revoker._blacklist = _DownBlacklist()
++        with capture_logs() as logs:
++            r = await c.request(method, path, headers=bearer(tokens["access_token"]), json=body)
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert r.json()["error"]["message"].startswith(done)
++        stored = await state.user_repository.get_by_id(user.user_id)
++        assert stored is None or stored.password_hash != user.password_hash
++        (line,) = (entry for entry in logs if entry["log_level"] == "error")
++        assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
++        # The half that worked holds for good: the sessions are gone, not only blocked for some minutes.
++        refused = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++        assert _error(refused) == (401, "SESSION_EXPIRED")
++
++
++class _Flaky(shared_auth.InMemoryTokenBlacklist):
++    """Writes ``left`` session revocations, then fails until ``left`` is None again."""
++
++    left: int | None = None
++
++    async def revoke_session(self, session_id, until):
++        if self.left == 0:
++            raise ConnectionError("redis down")
++        if self.left is not None:
++            self.left -= 1
++        await super().revoke_session(session_id, until)
++
++
++async def _devices(client) -> list[dict]:
++    """The caller's login is the oldest, so an unordered revocation would end the caller first."""
++    return [await login(client) for _ in range(1 + LATER_DEVICES)]
++
++
++async def _assert_all_ended(client, devices) -> None:
++    for device in devices:
++        assert (await client.post(REFRESH, json={"refresh_token": device["refresh_token"]})).status_code == 401
++        assert (await client.post(LOGOUT, headers=bearer(device["access_token"]))).status_code == 401
++
++
++@STORES
++@pytest.mark.parametrize("broken", ["index", "first-key", "second-key", "last-key"])
++@pytest.mark.parametrize("method, path, body, answer", [
++    ("POST", PASSWORD_CHANGE, CHANGE, 204), ("DELETE", ME, None, 400),
++], ids=["password-change", "account-deletion"])
++async def test_mvp_212_repeating_a_failed_account_change_ends_every_device(
++    monkeypatch, make_manager, broken, method, path, body, answer,
++):
++    """The change itself is stored, so the repeated request meets a changed account; it must still end the sessions."""
++    store = _Flaky()
++    app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)),
++                                    token_blacklist=store)
++    await seed_user(state)
++    async with client_for(app) as c:
++        devices = await _devices(c)
++        with monkeypatch.context() as outage:
++            if broken == "index":
++                outage.setattr(state.session_manager, "get_user_sessions", _down)
++            else:
++                store.left = {"first-key": 0, "second-key": 1, "last-key": LATER_DEVICES}[broken]
++            r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert "try again" in r.json()["error"]["message"]
++        store.left = None
++        r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
++        assert r.status_code == answer, r.text
++        await _assert_all_ended(c, devices)
++    if answer == 204:
++        assert state.stats["password_changes"] == 1
++
++
++async def test_mvp_212_a_wrong_current_password_ends_nothing():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        r = await c.post(PASSWORD_CHANGE, headers=bearer(tokens["access_token"]),
++                         json={"current_password": "Wrong-Horse-1", "new_password": NEW_PASSWORD})
++        assert r.status_code == 400
++        assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 200
++    assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++
++
++@pytest.mark.parametrize("failing", ["another-store", "event"])
++async def test_mvp_212_a_deletion_that_failed_after_the_account_was_gone_ends_every_device(monkeypatch, failing):
++    """Still an error, because the erasure did not finish; but nobody could end these sessions later."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    if failing == "event":
++        state.user_service._event_publisher = SimpleNamespace(publish_user_deleted=_down)
++    else:
++        monkeypatch.setattr(state.preferences_repository, "delete", _down)
++    async with client_for(app) as c:
++        devices = await _devices(c)
++        r = await c.request("DELETE", ME, headers=bearer(devices[0]["access_token"]))
++        assert r.status_code == 400
++        assert await state.user_repository.get_by_id(user.user_id) is None
++        await _assert_all_ended(c, devices)
++
++
++@pytest.mark.parametrize("failing, told", [
++    ("another-store", "The deletion did not finish, and"), ("event", "The deletion did not finish, and"),
++    ("account-check", "The deletion did not finish, and"),
++    ("repeat-after-all", "Your account can no longer be found, but"),
++    ("repeat-after-some", "Your account can no longer be found, but"),
++])
++async def test_mvp_212_a_deletion_whose_revocation_failed_says_whether_the_deletion_itself_finished(
++    monkeypatch, failing, told,
++):
++    """Whoever reads "your account was deleted" does not try again, so a partial erasure must never be called that."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        state.session_revoker._blacklist = _DownBlacklist()
++        if failing == "another-store":
++            monkeypatch.setattr(state.preferences_repository, "delete", _down)
++        elif failing == "event":
++            state.user_service._event_publisher = SimpleNamespace(publish_user_deleted=_down)
++        elif failing == "account-check":
++            monkeypatch.setattr(state.user_repository, "get_by_id", _down)
++        else:  # an earlier request erased the account; a repeated one gets the same answer whatever else was left
++            with monkeypatch.context() as outage:
++                if failing == "repeat-after-some":
++                    outage.setattr(state.preferences_repository, "delete", _down)
++                earlier = await state.user_service.delete_user(user.user_id, "earlier request")
++            assert earlier.success is (failing == "repeat-after-all")
++        r = await c.request("DELETE", ME, headers=bearer(tokens["access_token"]))
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert r.json()["error"]["message"].startswith(told)
++    assert "synthetic-secret" not in r.text
++
++
++@pytest.mark.parametrize("readable", [True, False], ids=["account-kept", "account-unknown"])
++async def test_mvp_212_a_failed_deletion_ends_the_sessions_unless_the_account_is_known_to_be_there(
++    monkeypatch, readable,
++):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        monkeypatch.setattr(state.user_repository, "anonymize" if readable else "get_by_id", _down)
++        r = await c.request("DELETE", ME, headers=bearer(tokens["access_token"]))
++        assert r.status_code == 400
++        after = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++        assert after.status_code == (200 if readable else 401)
++
++
++@STORES
++async def test_mvp_212_a_logout_whose_revocation_failed_is_503_and_a_later_change_still_ends_it(make_manager):
++    """A 204 would promise that every service refuses the token. The session must stay findable until one does."""
++    store = _Flaky()
++    app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)),
++                                    token_blacklist=store)
++    await seed_user(state)
++    async with client_for(app) as c:
++        first, other = await login(c), await login(c)
++        store.left = 0
++        assert _error(await c.post(LOGOUT, headers=bearer(first["access_token"]))) == (
++            503, "IDENTITY_BACKEND_UNAVAILABLE")
++        store.left = None
++        assert (await c.post(PASSWORD_CHANGE, headers=bearer(other["access_token"]), json=CHANGE)).status_code == 204
++        await _assert_all_ended(c, [first, other])
++
++
++@pytest.mark.parametrize("legacy", [False, True], ids=["own-session", "no-session-claim"])
++async def test_mvp_212_a_failed_logout_is_503_and_can_be_repeated(legacy):
++    store = _Flaky()
++    app, state = build_identity_app(token_blacklist=store)
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        presented = tokens["access_token"]
++        if legacy:
++            presented = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value).access_token
++        store.left = 0
++        assert _error(await c.post(LOGOUT, headers=bearer(presented))) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        store.left = None
++        assert (await c.post(LOGOUT, headers=bearer(presented))).status_code == 204
++        await _assert_all_ended(c, [tokens])
++
++
++@STORES
++async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_and_can_be_repeated(
++    monkeypatch, make_manager,
++):
++    """Until the sessions are ended the thief's rotated token goes on minting, so the log must say whose they are."""
++    app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)))
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        first = await login(c)
++        thief = (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).json()
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            outage.setattr(state.session_manager, "get_user_sessions", _down)
++            r = await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})
++        assert r.status_code == 401
++        (line,) = (entry for entry in logs if entry["log_level"] == "error")
++        assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
++        assert "refresh_token_reuse_detected_family_revoked" not in {entry["event"] for entry in logs}
++        assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 401
++        await _assert_all_ended(c, [thief])
++
++
++# --- A Google sign-in that overlaps a change of the account ---
++
++
++async def _google_app(monkeypatch, meanwhile):
++    """``meanwhile(state, user_id)`` runs after the callback read the account and before its session exists."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
++                                                       email_verified=True))
++    create = state.session_manager.create_session
++
++    async def create_late(*args, **kwargs):
++        await meanwhile(state, user.user_id)
++        return await create(*args, **kwargs)
++
++    monkeypatch.setattr(state.session_manager, "create_session", create_late)
++    return app, state, user
++
++
++async def _delete(state, user_id) -> None:
++    assert (await state.user_service.delete_user(user_id)).success
++    await state.session_revoker.revoke_all(user_id, reason="account_deletion")
++
++
++async def _suspend(state, user_id) -> None:
++    user = await state.user_repository.get_by_id(user_id)
++    await state.user_repository.overwrite(user.model_copy(update={"status": AccountStatus.SUSPENDED}))
++
++
++@pytest.mark.parametrize("meanwhile", [_delete, _suspend], ids=["deleted", "suspended"])
++async def test_mvp_212_a_google_sign_in_overtaken_by_the_end_of_the_account_is_refused(monkeypatch, meanwhile):
++    app, state, user = await _google_app(monkeypatch, meanwhile)
++    async with client_for(app) as c:
++        r = await google_round_trip(c)
++    assert r.status_code == 403 and "access_token" not in r.text
++    assert await state.session_manager.get_user_sessions(user.user_id) == [] and "logins" not in state.stats
++
++
++async def test_mvp_212_a_google_sign_in_that_cannot_recheck_the_account_is_503(monkeypatch):
++    async def _database_down(state, user_id) -> None:
++        monkeypatch.setattr(state.user_repository, "get_by_id", _down)
++
++    app, state, user = await _google_app(monkeypatch, _database_down)
++    async with client_for(app) as c:
++        r = await google_round_trip(c)
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "synthetic-secret" not in r.text
++    assert await state.session_manager.get_user_sessions(user.user_id) == []
++
++
++async def test_mvp_212_a_cancelled_request_is_not_an_outage():
++    class _Cancelled(shared_auth.InMemoryTokenBlacklist):
++        async def is_blacklisted(self, jti):
++            raise asyncio.CancelledError
++
++    state = build_identity_state(token_blacklist=_Cancelled())
++    with pytest.raises(asyncio.CancelledError):
++        await state.jwt_service.verify_token(_signed())
++
++
++# --- SessionRevoker ---
++
++
++class _Until(shared_auth.InMemoryTokenBlacklist):
++    """Records the end of each session revocation; fails while ``down``."""
++
++    def __init__(self, down: bool = False):
++        super().__init__()
++        self.until, self.down = {}, down
++
++    async def revoke_session(self, session_id, until):
++        if self.down:
++            raise ConnectionError("redis down")
++        self.until[session_id] = until
++        await super().revoke_session(session_id, until)
++
++
++@pytest.mark.parametrize("minutes", [15, 1440])
++async def test_mvp_212_a_revocation_outlives_the_last_access_token(minutes):
++    """The access-token lifetime is a setting: a fixed 15 minutes would give a longer token its life back."""
++    state = build_identity_state()
++    sessions, blacklist = state.session_manager, _Until()
++    revoker = auth.SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=minutes))
++    user = await seed_user(state)
++    session = await sessions.create_session(user)
++    assert await revoker.is_revoked(session.session_id) is False
++    before = datetime.now(UTC)
++    await revoker.revoke_session(session.session_id, reason="logout")
++    life = blacklist.until[str(session.session_id)] - before
++    assert timedelta(minutes=minutes, seconds=59) < life < timedelta(minutes=minutes, seconds=90)
++    assert await revoker.is_revoked(session.session_id) is True
++    assert not await sessions.validate_session(session.session_id)
++
++
++@STORES
++async def test_mvp_212_a_failed_revocation_can_be_repeated(make_manager):
++    state = build_identity_state()
++    user = await seed_user(state)
++    sessions, blacklist = make_manager(SessionConfig(secret_key=SECRET)), _Until(down=True)
++    revoker = auth.SessionRevoker(sessions, blacklist, access_token_ttl=QUARTER)
++    ids = {str((await sessions.create_session(user)).session_id) for _ in range(3)}
++    with pytest.raises(local_jwt.IdentityBackendUnavailable):
++        await revoker.revoke_all(user.user_id, reason="password_change")
++    assert await sessions.get_user_sessions(user.user_id) == []
++    blacklist.down = False
++    await revoker.revoke_all(user.user_id, reason="password_change")
++    assert set(blacklist.until) == ids
++
++
++async def test_mvp_212_revoke_all_counts_the_sessions_it_ended():
++    state = build_identity_state()
++    user, other = await seed_user(state), await seed_user(state, email="bob@example.com")
++    for _ in range(2):
++        await state.session_manager.create_session(user)
++    kept = await state.session_manager.create_session(other)
++    assert await state.session_revoker.revoke_all(user.user_id, reason="test") == 2
++    assert await state.session_revoker.revoke_all(user.user_id, reason="test") == 0
++    assert await state.session_manager.validate_session(kept.session_id)
++    assert not await state.session_revoker.is_revoked(kept.session_id)
++
++
++async def test_mvp_212_revoker_errors_are_one_type_and_name_no_cause():
++    state = build_identity_state(token_blacklist=_DownBlacklist())
++    with pytest.raises(local_jwt.IdentityBackendUnavailable) as caught:
++        await state.session_revoker.is_revoked(uuid4())
++    assert "redis down" not in str(caught.value) and caught.value.error_type == "ConnectionError"
++    assert isinstance(caught.value, local_jwt.JWTError)
++    assert not isinstance(caught.value, local_jwt.TokenInvalidError)
++
++
++# --- Wiring ---
++
++
++async def _start(*, redis, environment="test") -> ServiceState:
++    app = FastAPI()
++    app.state.service = ServiceState()
++    app.state.service.settings = UserServiceSettings()
++    await identity_wiring.start_identity(fake_runtime(redis=redis, environment=environment), app)
++    return app.state.service
++
++
++async def test_mvp_212_the_service_wires_one_revoker_on_the_runtime_redis(monkeypatch):
++    monkeypatch.setenv("USER_SERVICE_ACCESS_TOKEN_EXPIRE_MINUTES", "20")
++    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    state = await _start(redis=client)
++    assert isinstance(state.token_blacklist, shared_auth.RedisTokenBlacklist)
++    assert isinstance(state.session_manager, RedisSessionManager)
++    assert state.jwt_service._blacklist is state.session_revoker._blacklist is state.token_blacklist
++    assert state.session_revoker._session_manager is state.session_manager
++    assert state.token_blacklist._redis is state.session_manager._redis is client
++    sid = uuid4()
++    await state.session_revoker.revoke_session(sid, reason="logout")
++    assert 20 * 60 < await client.ttl(f"token_blacklist:sid:{sid}") <= 21 * 60
++
++
++async def test_mvp_212_development_without_redis_uses_memory_with_a_warning(monkeypatch):
++    monkeypatch.delenv("REDIS_URL", raising=False)
++    with capture_logs() as logs:
++        state = await _start(redis=None, environment="development")
++    assert isinstance(state.session_manager, SessionManager)
++    assert isinstance(state.token_blacklist, shared_auth.InMemoryTokenBlacklist)
++    assert [e["log_level"] for e in logs if e["event"] == "identity_redis_unavailable"] == ["warning"]
++
++
++@pytest.mark.parametrize("own, bare", [("production", "test"), ("development", "staging")])
++async def test_mvp_212_strict_by_either_environment_needs_redis(monkeypatch, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    with pytest.raises(StartupDependencyError, match="REDIS_URL"):
++        await _start(redis=None, environment=own)
++
++
++async def test_mvp_212_strict_refuses_a_memory_blacklist_next_to_redis_sessions(monkeypatch):
++    monkeypatch.setenv("AUTH_BLACKLIST_BACKEND", "memory")
++    with pytest.raises(RuntimeError, match="AUTH_BLACKLIST_BACKEND"):
++        await _start(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment="production")
++
++
++# --- No personal data or exception text in logs ---
++
++
++async def test_mvp_212_token_logs_carry_neither_the_address_nor_exception_text(monkeypatch):
++    state = build_identity_state()
++    user = await seed_user(state)
++    forged = jwt.encode({"x": 1}, SECRET, algorithm="HS256", headers={"crit": ["attacker-text"]})
++    with capture_logs() as logs:
++        state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++        for bad in ("attacker-text", forged, _signed(user_id="attacker-text"), _signed(iss="attacker-text")):
++            with pytest.raises(local_jwt.TokenInvalidError):
++                await state.jwt_service.verify_token(bad)
++            state.jwt_service.decode_token_unsafe(bad)
++    assert {"generated_token_pair", "token_invalid", "token_malformed"} <= {e["event"] for e in logs}
++    assert "alice@example.com" not in repr(logs) and "attacker-text" not in repr(logs)
++    assert not any("error" in e for e in logs)
++
++
++async def test_mvp_212_a_bad_issuer_key_is_not_quoted_in_the_log(monkeypatch):
++    """pydantic quotes the rejected value, which here is the signing key."""
++    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-short")
++    with capture_logs() as logs:
++        await _start(redis=None)
++    assert any(e["event"] == "jwt_issuer_rs256_unavailable" for e in logs)
++    assert "synthetic-short" not in repr(logs)
+diff --git a/services/user-service/tests/test_redis_session_ttl.py b/services/user-service/tests/test_redis_session_ttl.py
+index ca41566..9da1f62 100644
+--- a/services/user-service/tests/test_redis_session_ttl.py
++++ b/services/user-service/tests/test_redis_session_ttl.py
+@@ -1,139 +1,162 @@
+-"""REV-31: RedisSessionManager must use the redis.asyncio `ex=` expiry kwarg.
++"""REV-31 and MVP-212: what RedisSessionManager stores, and for how long.
+ 
+-The manager previously called ``redis.set(key, value, ttl=...)``. The
+-``redis.asyncio`` client's ``set`` takes ``ex=`` (seconds), not ``ttl=``, so
+-every session write raised ``TypeError`` — meaning **every login failed** the
+-moment a real Redis was wired in (unit tests using loose mocks never caught it).
++REV-31: the manager previously called ``redis.set(key, value, ttl=...)``. The ``redis.asyncio`` client's ``set``
++takes ``ex=`` (seconds), so every session write raised ``TypeError`` and **every login failed** the moment a real
++Redis was wired in. fakeredis has the real client's signature, so a regression to ``ttl=`` fails here immediately.
+ 
+-These tests use a fake whose ``set`` signature matches the real client (accepts
+-``ex=``, rejects ``ttl=``), so a regression to ``ttl=`` fails here immediately.
++MVP-212: the per-user index lists every session whose access token can still be alive, because "end all sessions"
++finds them there.
+ """
+ from __future__ import annotations
+ 
+-import json
++import asyncio
++from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from uuid import uuid4
+ 
++import fakeredis.aioredis
+ import pytest
+ 
+ from src.auth import RedisSessionManager, SessionConfig
+ 
+-
+-class _RedisAccurateFake:
+-    """Mimics redis.asyncio.Redis: set() accepts ex=/px=, NOT ttl=."""
+-
+-    def __init__(self) -> None:
+-        self.store: dict[str, str] = {}
+-        self.last_ex: int | None = None
+-
+-    async def set(self, name, value, ex=None, px=None, nx=False, xx=False, keepttl=False):
+-        self.store[name] = value
+-        self.last_ex = ex
+-        return True
+-
+-    async def get(self, name):
+-        return self.store.get(name)
+-
+-    async def delete(self, *names):
+-        for n in names:
+-            self.store.pop(n, None)
+-        return len(names)
++SESSION_SECONDS = 30 * 60
++INDEX_SECONDS = SESSION_SECONDS + 10 * 60 + 60  # the session, its last access token and a minute for a late mint
+ 
+ 
+ @pytest.fixture
+-def redis_fake() -> _RedisAccurateFake:
+-    return _RedisAccurateFake()
++def redis_fake() -> fakeredis.aioredis.FakeRedis:
++    return fakeredis.aioredis.FakeRedis(decode_responses=True)
+ 
+ 
+ @pytest.fixture
+-def manager(redis_fake: _RedisAccurateFake) -> RedisSessionManager:
++def manager(redis_fake) -> RedisSessionManager:
+     return RedisSessionManager(
+         redis_fake,
+-        SessionConfig(session_timeout_minutes=30, max_sessions_per_user=5),
++        SessionConfig(session_timeout_minutes=30, access_token_expire_minutes=10, max_sessions_per_user=5),
+     )
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_create_session_does_not_raise_typeerror(
+-    manager: RedisSessionManager, redis_fake: _RedisAccurateFake
+-) -> None:
+-    """create_session must succeed against a redis-accurate client (no ttl= kwarg)."""
+-    user = SimpleNamespace(user_id=uuid4())
+-    session = await manager.create_session(user, ip_address="10.0.0.1")
++def _user() -> SimpleNamespace:
++    return SimpleNamespace(user_id=uuid4())
++
++
++async def _ids(manager, user, *, active_only: bool) -> set:
++    return {s.session_id for s in await manager.get_user_sessions(user.user_id, active_only=active_only)}
++
++
++async def test_create_session_does_not_raise_typeerror(manager, redis_fake) -> None:
++    """create_session must succeed against the real client's signature (no ttl= kwarg)."""
++    session = await manager.create_session(_user(), ip_address="10.0.0.1")
+ 
+     assert session is not None
+-    # Session stored with the correct expiry kwarg (ex=), value round-trips.
++    # Session stored with the correct expiry, value round-trips.
+     got = await manager.get_session(session.session_id)
+     assert got is not None
+     assert got.session_id == session.session_id
+-    assert redis_fake.last_ex == 30 * 60  # session_timeout_minutes * 60
++    assert SESSION_SECONDS - 5 < await redis_fake.ttl(manager._session_key(session.session_id)) <= SESSION_SECONDS
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_update_activity_uses_ex_expiry(
+-    manager: RedisSessionManager, redis_fake: _RedisAccurateFake
+-) -> None:
+-    """update_activity re-writes the session with an ex= TTL, not ttl=."""
+-    user = SimpleNamespace(user_id=uuid4())
+-    session = await manager.create_session(user, ip_address="10.0.0.1")
+-    redis_fake.last_ex = None
++async def test_update_activity_uses_ex_expiry(manager, redis_fake) -> None:
++    """update_activity re-writes the session with a full TTL."""
++    session = await manager.create_session(_user(), ip_address="10.0.0.1")
++    key = manager._session_key(session.session_id)
++    await redis_fake.expire(key, 60)
+ 
+     await manager.update_activity(session.session_id)
+-    assert redis_fake.last_ex == 30 * 60
++    assert SESSION_SECONDS - 5 < await redis_fake.ttl(key) <= SESSION_SECONDS
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_user_session_index_persists(
+-    manager: RedisSessionManager, redis_fake: _RedisAccurateFake
+-) -> None:
+-    """The per-user session-id index is written (also via ex=), not lost to a TypeError."""
+-    uid = uuid4()
+-    user = SimpleNamespace(user_id=uid)
++async def test_user_session_index_persists(manager, redis_fake) -> None:
++    """The per-user session-id index is written, not lost to a TypeError."""
++    user = _user()
+     session = await manager.create_session(user, ip_address="10.0.0.1")
+ 
+-    user_key = manager._user_key(uid)
+-    stored = json.loads(redis_fake.store[user_key])
++    stored = await redis_fake.zrange(manager._user_key(user.user_id), 0, -1)
+     assert str(session.session_id) in stored
+ 
+ 
+-class _TtlTrackingFake:
+-    """Fake redis that records the ex= expiry set on each key (per-key)."""
+-
+-    def __init__(self) -> None:
+-        self.store: dict[str, str] = {}
+-        self.ttl: dict[str, int | None] = {}
+-
+-    async def set(self, name, value, ex=None, px=None, nx=False, xx=False, keepttl=False):
+-        self.store[name] = value
+-        self.ttl[name] = ex
+-        return True
+-
+-    async def get(self, name):
+-        return self.store.get(name)
+-
+-    async def delete(self, *names):
+-        for n in names:
+-            self.store.pop(n, None)
+-            self.ttl.pop(n, None)
+-        return len(names)
+-
+-
+-@pytest.mark.asyncio
+-async def test_revoke_session_preserves_index_ttl() -> None:
+-    """M1 gate P2: revoking one of several sessions must not clear the index TTL.
+-
+-    A bare ``SET`` (no ex=) on the rewritten user_sessions index cleared its TTL,
+-    leaking the key permanently in Redis.
+-    """
+-    fake = _TtlTrackingFake()
+-    manager = RedisSessionManager(
+-        fake, SessionConfig(session_timeout_minutes=30, max_sessions_per_user=5)
+-    )
+-    user = SimpleNamespace(user_id=uuid4())
++async def test_revoke_session_preserves_index_ttl(manager, redis_fake) -> None:
++    """M1 gate P2: revoking one of several sessions must not clear the index TTL (the key would never expire)."""
++    user = _user()
+     s1 = await manager.create_session(user)
+-    await manager.create_session(user)
++    s2 = await manager.create_session(user)
+     user_key = manager._user_key(user.user_id)
+-    assert fake.ttl[user_key] == 30 * 60  # created with a TTL
+-
+-    await manager.revoke_session(s1.session_id)  # one session remains
+-    assert fake.ttl[user_key] == 30 * 60, "revoke_session cleared the index TTL"
++    assert INDEX_SECONDS - 5 < await redis_fake.ttl(user_key) <= INDEX_SECONDS  # created with a TTL
++
++    assert await manager.revoke_session(s1.session_id) is True  # one session remains
++    assert INDEX_SECONDS - 5 < await redis_fake.ttl(user_key) <= INDEX_SECONDS, "revoke_session cleared the index TTL"
++    assert await redis_fake.zrange(user_key, 0, -1) == [str(s2.session_id)]
++    assert await manager.revoke_session(s1.session_id) is False
++
++
++async def test_parallel_logins_are_all_in_the_index(manager, redis_fake) -> None:
++    """The index was one JSON value: two logins read it, both wrote it, and one session was lost to "end all"."""
++    user = _user()
++    sessions = await asyncio.gather(*(manager.create_session(user) for _ in range(5)))
++    ids = {s.session_id for s in sessions}
++    assert await _ids(manager, user, active_only=True) == ids
++    assert await manager.revoke_all_user_sessions(user.user_id) == 5
++    assert not [i for i in ids if await redis_fake.exists(manager._session_key(i))]
++    assert await _ids(manager, user, active_only=True) == set()
++
++
++async def test_the_session_limit_ends_the_oldest_session(manager) -> None:
++    user = _user()
++    oldest, *rest = [await manager.create_session(user) for _ in range(6)]
++    assert await manager.get_session(oldest.session_id) is None
++    assert await _ids(manager, user, active_only=True) == {s.session_id for s in rest}
++
++
++async def test_logged_out_sessions_do_not_count_towards_the_limit(manager) -> None:
++    user = _user()
++    kept = await manager.create_session(user)
++    for _ in range(6):
++        await manager.revoke_session((await manager.create_session(user)).session_id)
++    assert await _ids(manager, user, active_only=True) == {kept.session_id}
++
++
++async def test_an_ended_session_stays_listed_while_its_access_token_can_live(manager, redis_fake) -> None:
++    """Expired, pushed out by the limit, or ended with all the others: a later "end all" must still find it."""
++    user = _user()
++    sessions = [await manager.create_session(user) for _ in range(6)]
++    await redis_fake.delete(manager._session_key(sessions[1].session_id))  # its record expired
++    ids = {s.session_id for s in sessions}
++    listed = await manager.get_user_sessions(user.user_id, active_only=False)
++    assert {s.session_id for s in listed} == ids and {s.user_id for s in listed} == {user.user_id}
++    assert {s.session_id for s in listed if not s.is_active} == {s.session_id for s in sessions[:2]}
++    assert await manager.revoke_all_user_sessions(user.user_id) == 4
++    assert await _ids(manager, user, active_only=False) == ids
++
++
++async def test_the_index_forgets_a_session_once_its_last_access_token_is_dead(manager, redis_fake) -> None:
++    """Without this an account that logs in often would grow its index for ever."""
++    user = _user()
++    sessions = [await manager.create_session(user) for _ in range(7)]
++    key = manager._user_key(user.user_id)
++
++    async def created(session, seconds_ago: int) -> None:
++        at = (datetime.now(UTC) - timedelta(seconds=seconds_ago)).timestamp()
++        await redis_fake.zadd(key, {str(session.session_id): at})
++
++    # Session n ended when session n + 5 pushed it out: 12 minutes ago for the first, 10 for the second. An access
++    # token lives for 10 minutes here, and one more minute covers a refresh that was under way.
++    for session, seconds_ago in zip(sessions, [900, 890, 880, 870, 860, 720, 600], strict=True):
++        await created(session, seconds_ago)
++    newest = await manager.create_session(user)
++    assert await _ids(manager, user, active_only=False) == {s.session_id for s in [*sessions[1:], newest]}
++
++
++async def test_a_logged_out_session_stays_listed_while_its_access_token_can_live(manager, redis_fake) -> None:
++    """Its record goes before its access token is revoked. If that revocation fails, "end all" must still find it."""
++    user = _user()
++    kept, out = await manager.create_session(user), await manager.create_session(user)
++    assert await manager.revoke_session(out.session_id) is True
++    assert await _ids(manager, user, active_only=True) == {kept.session_id}
++    assert await _ids(manager, user, active_only=False) == {kept.session_id, out.session_id}
++    ended = f"ended_sessions:{user.user_id}"
++    assert 10 * 60 < await redis_fake.ttl(ended) <= 11 * 60
++
++    # The next logout forgets the ones whose access token is dead, or the set would grow with every login.
++    await redis_fake.zadd(ended, {str(out.session_id): (datetime.now(UTC) - timedelta(minutes=12)).timestamp()})
++    assert await manager.revoke_session(kept.session_id) is True
++    assert await _ids(manager, user, active_only=False) == {kept.session_id}
+diff --git a/services/user-service/tests/test_refresh_rotation.py b/services/user-service/tests/test_refresh_rotation.py
+index 58de663..a31bf24 100644
+--- a/services/user-service/tests/test_refresh_rotation.py
++++ b/services/user-service/tests/test_refresh_rotation.py
+@@ -6,89 +6,51 @@ token additionally revokes the whole family (all the user's sessions).
+ """
+ from __future__ import annotations
+ 
+-from types import SimpleNamespace
+-from uuid import uuid4
++from identity_testkit import SECRET, build_identity_app, client_for, login, seed_user
+ 
+-import pytest
+-from fastapi import HTTPException
++from src.auth import SessionConfig, SessionManager
+ 
+-from src.api_auth import RefreshRequest, refresh_token
+-from src.infrastructure.jwt_service import (
+-    JWTConfig,
+-    JWTService,
+-    InMemoryTokenBlacklist,
+-)
++REFRESH = "/api/v1/auth/refresh"
+ 
+-SECRET = "test-secret-key-for-refresh-rotation-32b"
+ 
+-
+-class _FakeSessionManager:
++class _RecordingSessionManager(SessionManager):
+     def __init__(self) -> None:
++        super().__init__(SessionConfig(secret_key=SECRET))
+         self.revoked_users: list = []
+-        self.active = True
+-
+-    async def get_user_sessions(self, user_id, active_only: bool = True):
+-        return ["sess-1"] if self.active else []
+ 
+     async def revoke_all_user_sessions(self, user_id):
+         self.revoked_users.append(user_id)
+-        return 1
+-
+-
+-def _fake_request():
+-    svc = SimpleNamespace(increment_stat=lambda *_: None)
+-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(service=svc)))
+-
++        return await super().revoke_all_user_sessions(user_id)
+ 
+-def _service() -> JWTService:
+-    return JWTService(JWTConfig(secret_key=SECRET, algorithm="HS256"), blacklist=InMemoryTokenBlacklist())
+ 
+-
+-@pytest.mark.asyncio
+ async def test_replayed_refresh_token_rejected_after_one_rotation():
+-    svc = _service()
+-    sessions = _FakeSessionManager()
+-    uid = uuid4()
+-    pair = svc.generate_token_pair(uid, "u@example.com", "user")
+-
+-    # First rotation succeeds and returns a fresh pair.
+-    resp = await refresh_token(
+-        RefreshRequest(refresh_token=pair.refresh_token),
+-        _fake_request(),
+-        jwt_service=svc,
+-        session_manager=sessions,
+-    )
+-    assert resp.refresh_token and resp.access_token
+-    assert resp.refresh_token != pair.refresh_token
+-
+-    # Replaying the ORIGINAL (now consumed) refresh token is rejected...
+-    with pytest.raises(HTTPException) as exc:
+-        await refresh_token(
+-            RefreshRequest(refresh_token=pair.refresh_token),
+-            _fake_request(),
+-            jwt_service=svc,
+-            session_manager=sessions,
+-        )
+-    assert exc.value.status_code == 401
++    sessions = _RecordingSessionManager()
++    app, state = build_identity_app(session_manager=sessions)
++    uid = (await seed_user(state)).user_id
++    async with client_for(app) as c:
++        pair = await login(c)
++
++        # First rotation succeeds and returns a fresh pair.
++        resp = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
++        assert resp.status_code == 200, resp.text
++        assert resp.json()["refresh_token"] and resp.json()["access_token"]
++        assert resp.json()["refresh_token"] != pair["refresh_token"]
++
++        # Replaying the ORIGINAL (now consumed) refresh token is rejected...
++        replay = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
++    assert replay.status_code == 401
+     # ...and the reuse triggers a family revoke of all the user's sessions.
+     assert uid in sessions.revoked_users
+ 
+ 
+-@pytest.mark.asyncio
+ async def test_rotated_refresh_token_still_works_once():
+-    svc = _service()
+-    sessions = _FakeSessionManager()
+-    uid = uuid4()
+-    pair = svc.generate_token_pair(uid, "u@example.com", "user")
+-
+-    resp1 = await refresh_token(
+-        RefreshRequest(refresh_token=pair.refresh_token),
+-        _fake_request(), jwt_service=svc, session_manager=sessions,
+-    )
+-    # The freshly-issued refresh token is itself usable for the next rotation.
+-    resp2 = await refresh_token(
+-        RefreshRequest(refresh_token=resp1.refresh_token),
+-        _fake_request(), jwt_service=svc, session_manager=sessions,
+-    )
+-    assert resp2.refresh_token and resp2.refresh_token != resp1.refresh_token
++    sessions = _RecordingSessionManager()
++    app, state = build_identity_app(session_manager=sessions)
++    await seed_user(state)
++    async with client_for(app) as c:
++        pair = await login(c)
++        resp1 = (await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})).json()
++        # The freshly-issued refresh token is itself usable for the next rotation.
++        resp2 = (await c.post(REFRESH, json={"refresh_token": resp1["refresh_token"]})).json()
++    assert resp2["refresh_token"] and resp2["refresh_token"] != resp1["refresh_token"]
+     assert sessions.revoked_users == []  # no reuse, no family revoke
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index 99cd35d..42eb863 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -11,6 +11,7 @@ import re
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from types import SimpleNamespace
++from uuid import uuid4
+ 
+ import pytest
+ import structlog
+@@ -56,8 +57,9 @@ class _Sessions:
+     def __init__(self) -> None:
+         self.created: list[object] = []
+ 
+-    async def create_session(self, *, user, ip_address, user_agent) -> None:
++    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
+         self.created.append(user.user_id)
++        return SimpleNamespace(session_id=uuid4())
+ 
+ 
+ class _Events:
+diff --git a/tests/build/test_mvp_212_realinfra_tier_collects.py b/tests/build/test_mvp_212_realinfra_tier_collects.py
+new file mode 100644
+index 0000000..6774231
+--- /dev/null
++++ b/tests/build/test_mvp_212_realinfra_tier_collects.py
+@@ -0,0 +1,25 @@
++"""MVP-212: the CI realinfra tier runs ``tests/realinfra`` in one pytest process, so its directories must load together."""
++from __future__ import annotations
++
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT))
++
++from scripts.ci.run_suites import build_command, child_env, tier_paths  # noqa: E402
++
++
++def test_mvp_212_every_realinfra_path_collects_every_directory_in_the_process_ci_gives_it() -> None:
++    """One directory that keeps another service's ``src`` in the process stops the whole tier at collection."""
++    env = child_env("realinfra", profile=None, require_realinfra=False)
++    output = ""
++    for path in tier_paths("realinfra"):
++        done = subprocess.run([*build_command(path, "realinfra"), "--collect-only"], cwd=ROOT, env=env,  # noqa: S603
++                              capture_output=True, text=True, timeout=300)
++        assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
++        output += done.stdout
++    directories = {file.parent.name for file in (ROOT / "tests" / "realinfra").glob("*/test_*.py")}
++    assert "identity-auth-mfa" in directories
++    assert {name for name in directories if f"tests/realinfra/{name}/" not in output} == set()
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 5932cb6..059dcfb 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -50,8 +50,9 @@ class _Recorder:
+         self.sessions: list[object] = []
+         self.verified: list[object] = []
+ 
+-    async def create_session(self, *, user, ip_address, user_agent) -> None:
++    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
+         self.sessions.append(user.user_id)
++        return SimpleNamespace(session_id=uuid4())
+ 
+     async def publish_email_verified(self, user_id) -> None:
+         self.verified.append(user_id)
+diff --git a/tests/realinfra/identity-auth-mfa/conftest.py b/tests/realinfra/identity-auth-mfa/conftest.py
+new file mode 100644
+index 0000000..ffc95c9
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/conftest.py
+@@ -0,0 +1,67 @@
++"""WS-08 real-infra tests: the user-service identity stack, from its own suite's test kit, on real stores.
++
++``identity_testkit`` imports the service as the package ``src``, and so do the tests of notification-service with
++theirs. CI runs all of ``tests/realinfra`` in one process, so this directory keeps its ``src`` to itself: it is in
++``sys.modules`` only while the kit is imported and while a test of this directory runs. A test here therefore takes
++service names from ``identity_testkit``, never from ``src``.
++"""
++from __future__ import annotations
++
++import importlib
++import os
++import sys
++from collections.abc import Iterator
++from contextlib import contextmanager
++from pathlib import Path
++from types import ModuleType
++
++import pytest
++
++SERVICE_ROOT = Path(__file__).resolve().parents[3] / "services" / "user-service"
++# The same test-only values as services/user-service/tests/conftest.py, which also sets keys no test here reads.
++_TEST_SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"
++_TEST_ENV = {
++    "USER_SERVICE_JWT_SECRET_KEY": _TEST_SECRET,
++    "USER_SERVICE_FIELD_ENCRYPTION_KEY": _TEST_SECRET,
++    "SECURITY_JWT_SECRET": _TEST_SECRET,
++    "ENCRYPTION_MASTER_KEY": "ab" * 32,
++    "ENCRYPTION_SEARCH_HASH_SALT": "synthetic-search-salt-for-tests-only",
++    "ENCRYPTION_KEY_ID": "test-k1",
++    "SERVICE_NOTIFICATION_SERVICE_URL": "http://127.0.0.1:9",
++}
++_own_modules: dict[str, ModuleType] = {}
++
++
++def _take_service_modules() -> dict[str, ModuleType]:
++    """Remove ``src`` and the service's test helper ``fixtures`` from ``sys.modules`` and return them."""
++    names = [name for name in sys.modules if name.partition(".")[0] in ("src", "fixtures")]
++    return {name: sys.modules.pop(name) for name in names}
++
++
++@contextmanager
++def _user_service() -> Iterator[None]:
++    """user-service as ``src``. What the process had before is put back, the loaded ``src`` of another service too."""
++    path, others = sys.path[:], _take_service_modules()
++    sys.modules.update(_own_modules)
++    sys.path[:0] = [str(SERVICE_ROOT / "tests"), str(SERVICE_ROOT)]
++    try:
++        with pytest.MonkeyPatch.context() as env:
++            for name, value in _TEST_ENV.items():
++                if name not in os.environ:
++                    env.setenv(name, value)
++            yield
++    finally:
++        _own_modules.update(_take_service_modules())
++        sys.modules.update(others)
++        sys.path[:] = path
++
++
++with _user_service():
++    importlib.import_module("identity_testkit")
++
++
++@pytest.fixture(autouse=True)
++def _user_service_is_src() -> Iterator[None]:
++    """The service imports some of its modules, and Pydantic looks some of them up, only when a test runs."""
++    with _user_service():
++        yield
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_212_logout_revokes_across_services.py b/tests/realinfra/identity-auth-mfa/test_mvp_212_logout_revokes_across_services.py
+new file mode 100644
+index 0000000..d9b1041
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_212_logout_revokes_across_services.py
+@@ -0,0 +1,111 @@
++"""tests/realinfra/identity-auth-mfa/test_mvp_212_logout_revokes_across_services.py
++MVP-212 on real Redis: a user-service logout is seen by every other service through the shared sid key."""
++from __future__ import annotations
++
++import asyncio
++import importlib
++
++import pytest
++import redis.asyncio as aioredis
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    login,
++    redis_sessions,
++    seed_user,
++)
++
++from solace_security.auth import AuthSettings, JWTManager
++from solace_security.middleware import build_token_blacklist
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def test_mvp_212_a_late_import_of_the_service_finds_the_code_under_test():
++    """The service imports some modules on first use. In CI's shared process another service's ``src`` may be loaded."""
++    late = importlib.import_module("src.auth")
++    assert late.RedisSessionManager is type(redis_sessions(None))
++
++
++async def test_mvp_212_logout_in_user_service_is_seen_by_another_service(redis_url):
++    issuer_redis = aioredis.from_url(redis_url, decode_responses=True)
++    other_redis = aioredis.from_url(redis_url, decode_responses=True)
++    try:
++        blacklist = build_token_blacklist(issuer_redis)
++        sessions = redis_sessions(issuer_redis)
++        app, state = build_identity_app(token_blacklist=blacklist, session_manager=sessions)
++        await seed_user(state)
++        other_service = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=build_token_blacklist(other_redis))
++        async with client_for(app) as c:
++            tokens = await login(c)
++            assert (await other_service.validate_access_token_async(tokens["access_token"])).success is True
++            assert (await c.post("/api/v1/auth/logout", headers=bearer(tokens["access_token"]))).status_code == 204
++        result = await other_service.validate_access_token_async(tokens["access_token"])
++        assert (result.success, result.error_code) == (False, "TOKEN_REVOKED")
++        sid = claims(tokens["access_token"])["sid"]
++        assert await other_redis.get(f"token_blacklist:sid:{sid}") == "1"
++        assert 0 < await other_redis.ttl(f"token_blacklist:sid:{sid}") <= 16 * 60
++    finally:
++        await issuer_redis.aclose()
++        await other_redis.aclose()
++
++
++@pytest.mark.parametrize("decode_responses", [True, False], ids=["text", "bytes"])
++async def test_mvp_212_a_password_change_ends_parallel_logins_in_every_service(redis_url, decode_responses):
++    """Parallel logins used to overwrite each other's session index, and the lost sessions outlived the change."""
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        app, state = build_identity_app(token_blacklist=build_token_blacklist(client),
++                                        session_manager=redis_sessions(client))
++        user = await seed_user(state)
++        other_service = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=build_token_blacklist(client))
++        async with client_for(app) as c:
++            devices = await asyncio.gather(*(login(c) for _ in range(7)))
++            assert len(await state.session_manager.get_user_sessions(user.user_id)) == 5  # the session limit
++            assert [(await other_service.validate_access_token_async(d["access_token"])).success
++                    for d in devices] == [True] * 7
++            changed = await c.post("/api/v1/users/me/password", headers=bearer(devices[0]["access_token"]),
++                                   json={"current_password": PASSWORD, "new_password": "Another-Horse-7"})
++            assert changed.status_code == 204, changed.text
++            for device in devices:
++                seen = await other_service.validate_access_token_async(device["access_token"])
++                assert seen.error_code == "TOKEN_REVOKED"
++                refused = await c.post("/api/v1/auth/refresh", json={"refresh_token": device["refresh_token"]})
++                assert refused.status_code == 401
++        assert await state.session_manager.get_user_sessions(user.user_id) == []
++    finally:
++        await client.aclose()
++
++
++@pytest.mark.parametrize("decode_responses", [True, False], ids=["text", "bytes"])
++async def test_mvp_212_a_logout_that_failed_half_way_is_finished_by_a_password_change(redis_url, decode_responses):
++    """The logout deleted the session record and could not write the shared key: every service still takes the token."""
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        app, state = build_identity_app(token_blacklist=build_token_blacklist(client),
++                                        session_manager=redis_sessions(client))
++        await seed_user(state)
++        other_service = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=build_token_blacklist(client))
++        async with client_for(app) as c:
++            left, other = await login(c), await login(c)
++            with pytest.MonkeyPatch.context() as outage:
++                outage.setattr(state.token_blacklist, "revoke_session", _down)
++                failed = await c.post("/api/v1/auth/logout", headers=bearer(left["access_token"]))
++            assert failed.status_code == 503, failed.text
++            assert (await other_service.validate_access_token_async(left["access_token"])).success is True
++            changed = await c.post("/api/v1/users/me/password", headers=bearer(other["access_token"]),
++                                   json={"current_password": PASSWORD, "new_password": "Another-Horse-7"})
++            assert changed.status_code == 204, changed.text
++        for device in (left, other):
++            seen = await other_service.validate_access_token_async(device["access_token"])
++            assert seen.error_code == "TOKEN_REVOKED"
++    finally:
++        await client.aclose()
++
++
++async def _down(*args, **kwargs):
++    raise ConnectionError("redis down")

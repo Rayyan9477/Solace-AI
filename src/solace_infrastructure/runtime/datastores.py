@@ -53,6 +53,9 @@ POSTGRES_POOL_NAME = "default"
 # traffic cannot probe a datastore more often than this.
 DATASTORE_PROBE_INTERVAL_SECONDS = 5.0
 
+# How long the pool may take to reset the probe's connection before it closes it.
+PROBE_RELEASE_TIMEOUT_SECONDS = 2.0
+
 # Redis client socket timeouts, and the bound on the start-up PING.
 REDIS_SOCKET_TIMEOUT_SECONDS = 5.0
 REDIS_STARTUP_TIMEOUT_SECONDS = 10.0
@@ -192,6 +195,19 @@ def _forget_postgres_pools() -> None:
     manager._locks.clear()
 
 
+async def _select_one(pool: asyncpg.Pool) -> None:
+    """One ``SELECT 1``. When it is cut off, its connection is closed, so the pool opens another one in
+    its place: silent connections would otherwise fill the pool during an outage."""
+    conn = await pool.acquire()
+    try:
+        await conn.fetchval("SELECT 1")
+    except asyncio.CancelledError:
+        conn.terminate()
+        raise
+    finally:
+        await pool.release(conn, timeout=PROBE_RELEASE_TIMEOUT_SECONDS)
+
+
 async def start_postgres(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> asyncpg.Pool | None:
     """Open the shared ``default`` pool; in strict, also check the schema head.
 
@@ -212,10 +228,9 @@ async def start_postgres(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> a
         failure: Exception = exc
     else:
 
-        async def _probe() -> None:
-            await pool.fetchval("SELECT 1")
-
-        runtime.register_readiness_check(POSTGRES_COMPONENT, _DatastoreCheck(_probe), critical=True)
+        runtime.register_readiness_check(
+            POSTGRES_COMPONENT, _DatastoreCheck(lambda: _select_one(pool)), critical=True
+        )
         return pool
     # Outside the except block, so the StartupDependencyError raised in strict has no context.
     component_start_failed(runtime, POSTGRES_COMPONENT, failure)
