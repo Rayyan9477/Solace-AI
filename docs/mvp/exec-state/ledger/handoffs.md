@@ -375,3 +375,5 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.8) WS-13.17: restore SMS for CRITICAL pages; the old SMS and push fan-out is gone.
 - [ ] (from WS-13.8) WS-03.15: retire KAFKA_ENABLED, KAFKA_USE_MOCK, KAFKA_CONSUMER_GROUP_ID and NOTIFICATION_USER_SERVICE_URL for notification.
 - [ ] (from WS-13.8) WS-05: once the chat accepts the IF-12 body, expect the hops clinician_page and fallback_page to pass.
+- [ ] Owner question for the W2 entry: accept the provisional crisis values as built so that the 23 gated W2 tasks can start (plan/W2-order.md section 6, question 1).
+- [ ] Unowned before WS-15.5 and WS-16.5: move CrisisPublishRetrier from the orchestrator (WS-10.3) to src/solace_events so that therapy and diagnosis retry a failed crisis publish. Needs a small WS-06 task.
