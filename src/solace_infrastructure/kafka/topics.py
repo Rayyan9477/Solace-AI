@@ -315,32 +315,16 @@ class TopicManager:
         logger.debug("topic_registered", topic=definition.name)
 
     def register_solace_topics(self) -> None:
-        """Register all standard Solace-AI topics."""
-        topics = [
-            TopicDefinition(name="solace.sessions", partitions=4, priority=TopicPriority.HIGH),
-            TopicDefinition(name="solace.assessments", partitions=4, priority=TopicPriority.HIGH),
-            TopicDefinition(name="solace.therapy", partitions=2, priority=TopicPriority.NORMAL),
-            TopicDefinition(name="solace.safety", partitions=4, priority=TopicPriority.CRITICAL,
-                          retention_ms=31536000000),  # 1 year for safety events
-            TopicDefinition(name="solace.memory", partitions=4, priority=TopicPriority.NORMAL),
-            TopicDefinition(name="solace.analytics", partitions=2, priority=TopicPriority.LOW),
-            TopicDefinition(name="solace.personality", partitions=2, priority=TopicPriority.NORMAL),
-            TopicDefinition(name="solace.notifications", partitions=2, priority=TopicPriority.NORMAL),
-            TopicDefinition(name="solace.users", partitions=2, priority=TopicPriority.HIGH),
-            TopicDefinition(name="solace.system", partitions=2, priority=TopicPriority.NORMAL),
-            TopicDefinition(name="solace.messages", partitions=4, priority=TopicPriority.HIGH),
-        ]
-        # Audit topic has special retention (10 years) and no DLQ
-        audit_topic = TopicDefinition(
-            name="solace.audit", partitions=4, priority=TopicPriority.CRITICAL,
-            retention_ms=315360000000, cleanup_policy=CleanupPolicy.COMPACT,
-        )
-        self.register_topic(audit_topic)
-        for topic in topics:
-            self.register_topic(topic)
+        """Register the topics of ``solace_events.config.TOPIC_CONFIGS``, the one registry.
+
+        There are no dead letter topics: dead letters live in Postgres (IF-05).
+        """
+        from solace_events.config import TOPIC_CONFIGS
+        for config in TOPIC_CONFIGS.values():
             self.register_topic(TopicDefinition(
-                name=f"{topic.name}.dlq", partitions=1, priority=TopicPriority.NORMAL,
-                retention_ms=604800000, tags={"type": "dlq", "parent": topic.name}
+                name=config.name, partitions=config.partitions, replication_factor=config.replication_factor,
+                retention_ms=config.retention_ms, cleanup_policy=CleanupPolicy(config.cleanup_policy),
+                min_insync_replicas=config.min_insync_replicas,
             ))
 
     async def create_topic(self, definition: TopicDefinition) -> TopicOperationResult:

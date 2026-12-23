@@ -53,6 +53,7 @@ from .publisher import (
 )
 from .reaper import OUTBOX_GROUP_PREFIX, DLQReaper, outbox_requeuer
 from .schemas import EVENT_REGISTRY, BaseEvent
+from .topics import ensure_topics
 
 if TYPE_CHECKING:
     import asyncpg
@@ -63,11 +64,15 @@ EVENTS_ENABLED_ENV = "EVENTS_ENABLED"
 BOOTSTRAP_ENV = "KAFKA_BOOTSTRAP_SERVERS"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
-# A consumer's connection to the broker: the wait between attempts doubles up to the cap, forever.
+# A connection to the broker, of a consumer or to create the topics: the wait between attempts doubles up to the cap,
+# forever.
 CONNECT_BACKOFF_BASE_SECONDS = 1.0
 CONNECT_BACKOFF_MAX_SECONDS = 60.0
 CONNECT_ATTEMPT_TIMEOUT_SECONDS = 60.0
 RESUBSCRIBE_RETRY_SECONDS = 1.0
+# ``start()`` waits this long for the first attempt to create the topics, and then lets it go on in the background. With
+# the wait for the producer (``CONNECT_INLINE_SECONDS``), a silent broker holds up the boot for less than 10 s.
+TOPICS_INLINE_SECONDS = 4.0
 # Readiness: a consumer polls about every second, whatever its handlers do.
 CONSUMER_POLL_MAX_AGE_SECONDS = 30.0
 # Readiness: every client asks for metadata at least every 10 s, whether or not there are events. An answer of any
@@ -277,8 +282,9 @@ class ServiceEventPlane:
     """What a service needs to publish and consume events, started and stopped as one.
 
     It owns the outbox publisher with its connector and poller, one consumer per subscribed group, and the DLQ reaper
-    for those groups and the service's own outbox. ``start()`` fails only on a database without the event tables; a
-    broker that is down is retried in the background, and ``readiness()`` says so.
+    for those groups and the service's own outbox. It creates the topics that the broker does not have. ``start()``
+    fails only on a database without the event tables; a broker that is down is retried in the background, and
+    ``readiness()`` says so.
 
     Outside staging and production two reduced planes exist. ``EVENTS_ENABLED=false`` gives a disabled one, which
     keeps published events in memory and sends and consumes nothing. Without a pool, the outbox, the dead letters and
@@ -353,6 +359,9 @@ class ServiceEventPlane:
             interval_seconds=reaper_interval_seconds,
         )
         self._poller: OutboxPoller | None = None
+        self._topics_task: asyncio.Task[None] | None = None
+        self._topics_ensured = False
+        self._topics_backoff_base = CONNECT_BACKOFF_BASE_SECONDS
         self.publish_failures = 0
         self._started = False
         self._lifecycle = asyncio.Lock()
@@ -379,6 +388,8 @@ class ServiceEventPlane:
             try:
                 if self._enabled and hasattr(self._idempotency_store, "ensure_table"):
                     await self._idempotency_store.ensure_table()
+                if self._has_broker:
+                    await self._start_topics()  # first: whoever uses a missing topic can make it with one partition
                 await self._publisher.start()
                 if self._enabled:
                     self._poller = OutboxPoller(self._publisher, stop_timeout_seconds=_POLLER_STOP_TIMEOUT_SECONDS)
@@ -405,21 +416,65 @@ class ServiceEventPlane:
         logger.info("event_plane_stopped", service=self.service_name)
 
     async def _stop_parts(self) -> None:
-        """Consumers, reaper and sampler, then poller, then connector and producer: each step feeds the next."""
+        """Consumers, reaper, sampler and topics, then poller, then connector and producer: each step feeds the next."""
         began = time.monotonic()
         poller = self._poller
         try:
             handlers = [(f"consumer:{name}", group.stop) for name, group in self._groups.items()]
             await _finish_by(began + _STOP_HANDLERS_BY_SECONDS, [
-                *handlers, ("dlq_reaper", self._reaper.stop), ("metrics_sampler", self._stop_sampler)])
+                *handlers, ("dlq_reaper", self._reaper.stop), ("metrics_sampler", self._stop_sampler),
+                ("topics", self._stop_topics)])
             if poller is not None:
                 await _finish_by(began + _STOP_POLLER_BY_SECONDS, [("outbox_poller", poller.stop)])
         finally:
             self._started = False
             self._poller = None
+            self._topics_task, self._topics_ensured = None, False
             if _planes.get(self.service_name) is self:
                 del _planes[self.service_name]
             await _finish_by(began + _STOP_PUBLISHER_BY_SECONDS, [("publisher", self._publisher.stop)])
+
+    # ----------------------------------------------------------------- topics (MVP-269)
+
+    @property
+    def _has_broker(self) -> bool:
+        return self._enabled and not self._use_mock
+
+    async def _start_topics(self) -> None:
+        """Start to create the missing topics, and wait a moment for the first attempt."""
+        first_attempt_ended = asyncio.Event()
+        self._topics_task = asyncio.create_task(self._ensure_topics(first_attempt_ended))
+        try:
+            await asyncio.wait_for(first_attempt_ended.wait(), timeout=TOPICS_INLINE_SECONDS)
+        except TimeoutError:
+            logger.warning("kafka_topics_pending", service=self.service_name, waited_seconds=TOPICS_INLINE_SECONDS)
+
+    async def _ensure_topics(self, first_attempt_ended: asyncio.Event) -> None:
+        """Create the missing topics, with backoff and without giving up; ends once every topic exists."""
+        failures = 0
+        while True:
+            try:
+                async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
+                    await ensure_topics(self._kafka_settings or KafkaSettings())
+            except (Exception, asyncio.CancelledError) as e:
+                if _cancel_requested():  # stop(), and not a client that raised it by itself
+                    raise asyncio.CancelledError from e
+                failures += 1
+                delay = compute_backoff_seconds(failures, self._topics_backoff_base, CONNECT_BACKOFF_MAX_SECONDS)
+                # Type only: the message quotes the broker address.
+                logger.warning("kafka_topics_not_ensured", service=self.service_name, error_type=type(e).__name__,
+                               attempt=failures, retry_in_seconds=delay)
+                first_attempt_ended.set()
+                await asyncio.sleep(delay)
+            else:
+                self._topics_ensured = True
+                first_attempt_ended.set()
+                return
+
+    async def _stop_topics(self) -> None:
+        if self._topics_task is not None:
+            self._topics_task.cancel()
+            await asyncio.wait({self._topics_task})
 
     # ----------------------------------------------------------------- publishing
 
@@ -619,8 +674,9 @@ class ServiceEventPlane:
 
     def background_tasks(self) -> dict[str, asyncio.Task[Any]]:
         """``long_running_tasks()`` and the tasks that end once their work is done, while they run."""
-        connector = self._publisher.connector
-        return {**self.long_running_tasks(), **({"producer_connector": connector} if connector is not None else {})}
+        ending = {"producer_connector": self._publisher.connector, "topics": self._topics_task}
+        return {**self.long_running_tasks(),
+                **{name: task for name, task in ending.items() if task is not None and not task.done()}}
 
     def readiness(self) -> tuple[bool, str]:
         """``(True, "ok")`` while events flow, else ``(False, <the first part that does not work>)``.
@@ -652,6 +708,8 @@ class ServiceEventPlane:
                 return False, f"consumer {name} {problem}"
         if tasks["dlq_reaper"].done():
             return False, "dlq reaper not running"
+        if self._has_broker and not self._topics_ensured:
+            return False, "kafka topics: not ensured"
         return True, "ok"
 
 

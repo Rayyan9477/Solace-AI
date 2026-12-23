@@ -140,6 +140,7 @@ from .service_plane import (
     shutdown_service_event_plane,
     start_service_event_plane,
 )
+from .topics import TopicSpec, ensure_topics, plan_topics
 
 __all__ = [
     # Config
@@ -156,6 +157,10 @@ __all__ = [
     "get_all_topics",
     "get_dlq_topics",
     "get_topic_config",
+    # Topic creation
+    "TopicSpec",
+    "ensure_topics",
+    "plan_topics",
     # Publisher
     "AIOKafkaProducerAdapter",
     "EventPublisher",

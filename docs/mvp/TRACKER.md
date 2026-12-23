@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 219 | 3 | 3 | 1 | 108 | 0 | 0 | 334 |
+| Tasks | 218 | 3 | 3 | 1 | 109 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 30 / 34 | 11 / 35 | 7 | 0 |
+| W1 | 31 / 34 | 11 / 35 | 7 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -31,7 +31,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-03 | 8 / 21 |
 | WS-04 | 10 / 17 |
 | WS-05 | 12 / 23 |
-| WS-06 | 10 / 14 |
+| WS-06 | 11 / 14 |
 | WS-07 | 6 / 12 |
 | WS-08 | 0 / 21 |
 | WS-09 | 7 / 19 |
@@ -179,7 +179,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-05.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0522-deployed-configuration-phrase-set-recall-e2e-written-red) | Deployed-configuration phrase-set recall E2E written red | high | safety-critical | Opus | yes | WS-05.21, WS-05.8, WS-12.3 | MVP-039 | `todo` |  |
 | [WS-05.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-057-contract-test-framework-and-crisis-chain-event-contracts-if-20) | Contract-test framework and crisis-chain event contracts (IF-20) | medium | safety-critical | Opus | no | WS-12.2 | MVP-357 | `done` | 6e5f68b; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.7-report.md; review PASS/APPROVED, PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-059-crisis-path-alerting-e2e-alertmanager-to-mailpit-written-red) | Crisis-path alerting E2E, Alertmanager to mailpit, written red | high | safety-critical | Opus | yes | WS-05.8 | MVP-039 | `done` | tree 63c4550; 1 fix round(s); solace_testing 413, scripts 285, deploy 229 passed; E2E dev and strict: a real ServiceNotReady mail arrives, five alerting cases red as pinned (lane run) |
-| [WS-06.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0614-one-topic-registry-with-d-24-retention-created-if-missing-when-the-event-plane-starts) | One topic registry with D-24 retention, created if missing when the event plane starts | low | safety-critical | Opus | yes | WS-06.10 | MVP-269 | `in-progress` | cloud lane 2026-12-23 (worktree) |
+| [WS-06.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0614-one-topic-registry-with-d-24-retention-created-if-missing-when-the-event-plane-starts) | One topic registry with D-24 retention, created if missing when the event plane starts | low | safety-critical | Opus | yes | WS-06.10 | MVP-269 | `done` | tree 507a491; 1 fix round(s); solace_events 697, solace_infrastructure/kafka 191 (the 12 baseline reds are green), bootstrap 383, realinfra event-plane 67, notification 559 passed |
 | [WS-07.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-074-get_current_user-accepts-orchestrator-obo-tokens-receivers-resolve-service-permissions) | get_current_user accepts orchestrator obo tokens; receivers resolve service permissions | blocker | security-critical | Opus | no | WS-07.2, WS-07.3 | MVP-021, MVP-314 | `done` | fd8776c; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-07.4-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-07.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-075-one-shared-revocation-store-redis-in-strict-environments-url-never-logged-no-500-on-a-redis-error-session-revocation) | One shared revocation store: Redis in strict environments, URL never logged, no 500 on a Redis error, session revocation | medium | security-critical | Opus | yes | WS-07.2 | MVP-186, MVP-188 | `todo` |  |
 | [WS-07.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-077-install_rate_limiting-real-client-keying-behind-caddy-auth-route-policies-redis-backend-and-the-d-26-failure-policy) | install_rate_limiting: real-client keying behind Caddy, auth-route policies, Redis backend and the D-26 failure policy | high | security-critical | Opus | yes | WS-07.6 | MVP-101, MVP-185 | `done` | tree d0ea766; 1 fix round(s); solace_security 506, api_gateway 68, user 378, orchestrator 320, realinfra service-auth 2 passed |
@@ -201,7 +201,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-10.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-102-shared-lexicon-screen-in-the-precheck-and-the-supervisor) | Shared-lexicon screen in the precheck and the supervisor | blocker | safety-critical | Opus | no | WS-10.1 | MVP-025, MVP-026 | `review` | built and reviewed (tree 4a30a65, pending/WS-10.2.patch); lands after WS-12.3-B |
 | [WS-10.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-103-crisis-event-content-and-a-publisher-that-reports-its-outcome-and-retries-a-failed-publish) | Crisis event content and a publisher that reports its outcome and retries a failed publish | medium | safety-critical | Opus | no | - | MVP-167 | `review` | built and reviewed (tree 31d2053, pending/WS-10.3.patch on WS-10.2.patch); lands after WS-10.2 |
 | [WS-12.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-126-crisisdetector-on-the-shared-lexicon-with-max-only-fusion-one-085-config-and-raise-only-history) | CrisisDetector on the shared lexicon with max-only fusion, one 0.85 config and raise-only history | blocker | safety-critical | Opus | no | WS-12.5 | MVP-030, MVP-083, MVP-084, MVP-086, MVP-090, MVP-178, MVP-182 | `review` | built and reviewed (tree 6fd4401, pending/WS-12.6.patch); lands after WS-12.3 batch 4 |
-| [WS-13.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-138-consumer-on-the-event-plane-crisis-first-durable-monitoring-windows-visible-risk_alert-failures-the-pending-page-sweep) | Consumer on the event plane: crisis first, durable monitoring windows, visible RISK_ALERT failures, the pending-page sweep | high | safety-critical | Opus | yes | WS-13.13 | MVP-063, MVP-151, MVP-154, MVP-156 | `todo` |  |
+| [WS-13.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-138-consumer-on-the-event-plane-crisis-first-durable-monitoring-windows-visible-risk_alert-failures-the-pending-page-sweep) | Consumer on the event plane: crisis first, durable monitoring windows, visible RISK_ALERT failures, the pending-page sweep | high | safety-critical | Opus | yes | WS-13.13 | MVP-063, MVP-151, MVP-154, MVP-156 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-10.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-104-safety-service-check-client-max-only-fusion-and-the-safety-agent) | Safety-service check client, max-only fusion and the safety agent | medium | safety-critical | Opus | no | WS-10.2, WS-10.3 | MVP-166 | `in-progress` | cloud lane 2026-12-23, stacked on the held WS-10.2 and WS-10.3 |
 | [WS-12.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-127-protective-factors-are-evidence-only-and-never-lower-the-published-score) | Protective factors are evidence only and never lower the published score | medium | safety-critical | Opus | no | WS-12.6 | MVP-176 | `todo` |  |
 | [WS-12.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-128-synchronous-outbox-publisher-and-category-only-safety-event-payloads) | Synchronous outbox publisher and category-only safety event payloads | high | safety-critical | Opus | no | WS-12.6 | MVP-081 | `todo` |  |

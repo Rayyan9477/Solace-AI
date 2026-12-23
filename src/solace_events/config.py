@@ -86,11 +86,13 @@ class SolaceTopic(str, Enum):
         raise ValueError(f"Unknown topic: {value}")
 
 
+# The one registry of topics: ``ensure_topics`` creates what is missing, and never alters a topic that exists.
+# D-24: the crisis and user topics keep 7 days (604800000 ms).
 TOPIC_CONFIGS: dict[SolaceTopic, TopicConfig] = {
     SolaceTopic.SESSIONS: TopicConfig(name="solace.sessions", partitions=4),
     SolaceTopic.ASSESSMENTS: TopicConfig(name="solace.assessments", partitions=4),
     SolaceTopic.THERAPY: TopicConfig(name="solace.therapy", partitions=2),
-    SolaceTopic.SAFETY: TopicConfig(name="solace.safety", partitions=4),
+    SolaceTopic.SAFETY: TopicConfig(name="solace.safety", partitions=4, retention_ms=604800000),
     SolaceTopic.MEMORY: TopicConfig(name="solace.memory", partitions=4),
     SolaceTopic.ANALYTICS: TopicConfig(name="solace.analytics", partitions=2),
     SolaceTopic.PERSONALITY: TopicConfig(name="solace.personality", partitions=2),
@@ -100,7 +102,7 @@ TOPIC_CONFIGS: dict[SolaceTopic, TopicConfig] = {
     SolaceTopic.AUDIT: TopicConfig(
         name="solace.audit", partitions=4, retention_ms=-1, cleanup_policy="compact",
     ),
-    SolaceTopic.USERS: TopicConfig(name="solace.users", partitions=2),
+    SolaceTopic.USERS: TopicConfig(name="solace.users", partitions=2, retention_ms=604800000),
 }
 
 

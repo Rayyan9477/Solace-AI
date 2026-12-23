@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "src"))
 
+from solace_events.config import TOPIC_CONFIGS
 from solace_infrastructure.kafka.topics import (
     CleanupPolicy,
     CompressionCodec,
@@ -21,6 +22,12 @@ from solace_infrastructure.kafka.topics import (
     TopicManager,
     create_topic_manager,
 )
+
+
+@pytest.fixture
+def mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without aiokafka the adapter runs in its mock mode; with it, ``connect`` needs a broker."""
+    monkeypatch.setitem(sys.modules, "aiokafka.admin", None)
 
 
 class TestTopicDefinition:
@@ -153,6 +160,7 @@ class TestTopicValidator:
         assert any("partition count" in w.lower() for w in warnings)
 
 
+@pytest.mark.usefixtures("mock_mode")
 class TestKafkaAdminAdapter:
     """Tests for KafkaAdminAdapter."""
 
@@ -205,6 +213,7 @@ class TestKafkaAdminAdapter:
         await adapter.close()
 
 
+@pytest.mark.usefixtures("mock_mode")
 class TestTopicManager:
     """Tests for TopicManager."""
 
@@ -226,9 +235,8 @@ class TestTopicManager:
     def test_register_solace_topics(self, manager: TopicManager) -> None:
         manager.register_solace_topics()
         registered = manager.get_registered_topics()
-        assert "solace.sessions" in registered
-        assert "solace.safety" in registered
-        assert "solace.sessions.dlq" in registered
+        assert {config.name for config in TOPIC_CONFIGS.values()} <= set(registered)
+        assert not [name for name in registered if name.endswith(".dlq")]
 
     @pytest.mark.asyncio
     async def test_create_topic(self, manager: TopicManager) -> None:
@@ -317,6 +325,7 @@ class TestEnums:
         assert TopicPriority.NORMAL.value == "normal"
 
 
+@pytest.mark.usefixtures("mock_mode")
 class TestFactoryFunction:
     """Tests for factory functions."""
 

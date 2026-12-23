@@ -237,7 +237,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.21) WS-14.7 and WS-04.6: the auth rate-limit overrides start to work only when user-service drops its private limiter for the shared one.
 - [ ] (from WS-05.21) WS-13.12: POST /api/v1/notifications/email must accept the user-service token. Verification mail does not arrive on a live stack, so keep the verify_email_via_sql shortcut until it does.
 - [x] (from WS-05.21) WS-05.9 (edits the generator): stale text in scripts/test/gen_e2e_env.py (it says the overlay pins LLM_ANTHROPIC_API_KEY empty, and it still generates an unused LLM_PORTKEY_API_KEY), in the env-contract.yaml note on LLM_PORTKEY_GATEWAY_URL, and in the header of scripts/test/e2e_stack.ps1.
-- [ ] (from WS-05.21) WS-06.14: notification and analytics log Kafka errors at start-up (group coordinator not available; in one run solace.safety was missing from the cluster metadata). The services were ready and the smoke passed.
+- [x] (from WS-05.21) WS-06.14: notification and analytics log Kafka errors at start-up (group coordinator not available; in one run solace.safety was missing from the cluster metadata). The services were ready and the smoke passed.
 - [ ] (from WS-13.6) WS-13.8: run pager.retry_pending_pages with run_periodic every CRISIS_PAGE_RETRY_SWEEP_SECONDS and keep the consumer's handler_timeout_seconds at 30 s or more. The pager's worst case is about 20 s without database time.
 - [ ] (from WS-13.6) WS-13.10: reserve (alert_id, page_seq) in CrisisPager._in_flight before claim_repage makes the page visible, or the 15 s sweep can send it to the primary tier. _content() sets page_note to an empty string, so override it for a re-page.
 - [ ] (from WS-13.6) WS-13.10 / D-06: decide whether backups are paged at once when nobody else is on call.
@@ -315,7 +315,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-06.8) WS-04.6: dispatch it soon, because without it a broker outage at boot is no longer visible on /ready.
 - [ ] (from WS-06.8) WS-06.9: get_or_create_service_event_plane ignores its other arguments when a plane is already registered. A failed plane.start() cleans up and unregisters by itself, plane.stop() works in any state, and a stopped plane can start again. Count failures only through plane.publish_failures.
 - [ ] (from WS-06.8) WS-06.10: metrics_interval_seconds is stored as _metrics_interval_seconds. Add the sampler to long_running_tasks(). The lag sampler should show an outage that no event runs into. Also available: publisher.topics_not_accepting_sends() and poller.consecutive_failures.
-- [ ] (from WS-06.8) WS-06.14: create the topics before self._publisher.start() in ServiceEventPlane.start(), and list the task in background_tasks() only.
+- [x] (from WS-06.8) WS-06.14: create the topics before self._publisher.start() in ServiceEventPlane.start(), and list the task in background_tasks() only.
 - [ ] (from WS-06.8) WS-13.8: tasks of subscriptions made after start must be registered with the runtime after subscribe(), and plane.stop registered again after them. Handlers get 3 s to finish on stop. Handlers must drop duplicates by event_id.
 - [ ] (from WS-06.8) WS-12 and WS-14: on a plane without a Postgres outbox (development and test only), publish(conn=) ignores conn with one WARNING; with a pool, conn still needs an open transaction.
 - [ ] (from WS-06.8) WS-18.9: analytics in strict without a pool now gets EventPlaneConfigError from create_dead_letter_handler and only warns.
@@ -351,7 +351,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.10) WS-13.8: move notification-service to the group solace-group-notifications. Do not change CRISIS_LAG_WATCH or the alert rules to silence the alerts before that.
 - [ ] (from WS-06.10) WS-06.9: gauges appear only for a started plane, and its service name must be the scrape name (safety-service). Do not count publish failures in a bridge.
 - [ ] (from WS-06.10) WS-12.9 and WS-10.3: call record_publish_failure(service_name) only for a transaction that fails around publish, or for a publish call you gave up. An error raised by publish has already counted itself.
-- [ ] (from WS-06.10) WS-06.14: the sampler never creates a topic; a missing solace.safety gives a WARNING and no lag value.
+- [x] (from WS-06.10) WS-06.14: the sampler never creates a topic; a missing solace.safety gives a WARNING and no lag value.
 - [ ] (from WS-06.10) Owner of any Kafka ACLs: every service needs Describe on the group solace-group-notifications and on the topic solace.safety.
 - [ ] (from WS-06.10) Dev databases already past slot 010 must be recreated to get the new ix_event_outbox_claimable.
 - [ ] (from WS-06.10) Owner of the outbox stores: bound the release (not the acquire) of a pool connection in the remaining PostgresOutboxStore, PostgresDLQStore and PostgresIdempotencyStore methods, so that a silent connection cannot hang the poller, the reaper or a publish for about 15 minutes.
@@ -362,3 +362,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-04.6) WS-03.15: retire SAFETY_KAFKA_BOOTSTRAP_SERVERS, SAFETY_KAFKA_USE_MOCK and THERAPY_KAFKA_USE_MOCK, and KAFKA_USE_MOCK for publishing (notification's own consumer still reads it until WS-13.8). Then delete _warn_about_kafka_settings from bootstrap.py.
 - [ ] (from WS-04.6) WS-06.10: keep _events_enabled in src/solace_events/service_plane.py, or make it public and change the import in bootstrap.py in the same step.
 - [ ] (from WS-04.6) WS-13.8: when notification's crisis consumer moves to the event plane, update or remove both entries and the matching kafka_hops check in test_mvp_039_manifest_plugin.py.
+- [x] (from WS-06.14, now WS-03.F3) WS-03 (R-01.1): the strict overlay can now set KAFKA_AUTO_CREATE_TOPICS_ENABLE=false. Do it soon, and consider it for the base compose too, because it should close the 1-partition race on solace.safety.
+- [x] (from WS-06.14) WS-04.6: register plane.long_running_tasks() only, never 'topics'. Allow about 9 s for plane.start() with a silent broker. New readiness detail, last in the order: 'kafka topics: not ensured'.
+- [ ] (from WS-06.14) WS-04.10: solace.audit is now created compacted with unlimited retention. Compaction keeps only the last record per key, so it is no audit trail for records that share a key. I found nothing that publishes to it today.
+- [x] (from WS-06.14) WS-01.12: request R-01.4(b) is met. Topics are created at plane start and TOPIC_CONFIGS is the single registry.
+- [x] (from WS-06.14) Bookkeeper: the 12 tests/solace_infrastructure/kafka/test_topics.py cases can leave the known-red list in CLAUDE.md.
