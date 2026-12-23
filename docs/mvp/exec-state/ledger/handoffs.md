@@ -491,3 +491,14 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.5) WS-18.12: besides the tombstone check in save_profile, add a version check to the upsert (WHERE personality_profiles.version = EXCLUDED.version - 1) and read and apply again when no row changes. purge_user_state runs only in the process that receives the event, so the cache also needs an expiry or a version check.
 - [ ] (from WS-18.5) WS-18.6: the detectors in trait_detector.py still log error=str(e).
 - [ ] (from WS-18.5) Orchestrator (IF-11 consumers): /style and /adapt can now answer 503 where they gave a default style before; treat it as personality_unavailable.
+- [ ] (from WS-17.6) W172-REP-1 (handoffs.md line 83): the WS-17.6 part is done; WS-17.11 remains, so do not tick the whole line.
+- [ ] (from WS-17.6) WS-17.5 and WS-17.6 land together. This closes the WS-17.5 concern that reads return envelopes.
+- [ ] (from WS-17.6) WS-17.9 and WS-17.15: get_session_records includes archived rows, get_user_records does not. Wrap every new repository read in _durable_read(<source>).
+- [ ] (from WS-17.6) WS-17.10: the shared HybridSearchEngine now also holds text loaded from the store; replace it before real users.
+- [ ] (from WS-17.6) Owner of api.py and schemas.py (WS-17.12 touches them): bound session_limit (a negative one is now a 503) and time_range_hours (a huge one is a 500, an OverflowError).
+- [ ] (from WS-17.6) No owner: after a restart /profile counts at most session_limit sessions, and its first session date is that of the oldest one read.
+- [ ] (from WS-17.6) WS-17.10: the new engine must hold no text after each call, or be erased per user. Also change weaviate_search_failed to log error_type.
+- [ ] (from WS-17.6) WS-17.12 (api.py): session_limit on GET /profile is still unbounded; a negative one is a 503. The time_range_hours part of the earlier hand-off is closed in service.py; an upper bound in schemas.py is now optional.
+- [ ] (from WS-18.11) WS-18.18 (retention): choose a retention window that covers realistic replay age, because older events are now dropped from the store.
+- [ ] (from WS-18.11) WS-18.19: event_totals on the dashboard still counts by arrival time, not event time.
+- [ ] (from WS-18.11) WS-18.18 (retention), corrects the round 0 text: events older than the 1000 kept minute windows of a metric are lost. If newer events came first, the late record is refused (records_dropped, logged by metric name). In an oldest-first replay, the Kafka order, newer windows evict the older ones (records_evicted, not logged). total_records minus records_evicted is what the store holds. This includes crisis counts on the staff dashboard.

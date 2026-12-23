@@ -1,0 +1,1312 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.6-report.md b/docs/mvp/exec-state/reports/WS-17.6-report.md
+new file mode 100644
+index 0000000..2b41d89
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.6-report.md
+@@ -0,0 +1,82 @@
++# WS-17.6 report: memory reads decode the migrated schema, filter before LIMIT and never fall back
++
++Status: DONE. Base tree `0f552a17f3b7bec625fbaa04ba89c22f303c7b55`; the head tree is in `snapshots/snapshots.log` (label `WS-17.6:head`). Early W2 lane, held until W1 closes; it lands together with WS-17.5 and closes that report's first concern (reads returned envelopes).
++
++## Files
++- `services/memory_service/src/infrastructure/postgres_repo.py`: every read of `memory_records` and `session_summaries` returns rows by column name, decrypted with `MEMORY_PHI_FIELDS` for the row's owner, `record_metadata` as a dict.
++  - `get_user_records(user_id, *, tier, session_id, since, min_importance, limit, offset)`: all filters in SQL, order `created_at DESC, id DESC`.
++  - `get_user_summaries(user_id, *, limit, exclude_session_id, session_id, since)`, `get_session_records(session_id, limit=500)`.
++  - `get_user_facts(user_id, *, limit=20)` reads the tier 5 `fact` rows, not the missing `user_facts` table.
++  - A row that cannot be read (bad ciphertext, other owner, no text, metadata that is not a JSON object) logs `memory_row_unreadable` (table, row id, `error_type`) and raises. No error in the chain holds the text.
++- `services/memory_service/src/domain/service.py`: with a repository, `/retrieve` (tiers 3 to 5), `/session/start` and `/profile` use the store alone. A failure logs `memory_read_failed` (`source`, `error_type`) and raises `MemoryPersistenceError`, which the routes already answer with 503. Tier 4 is the stored records plus the summaries. `start_session` reads before it changes anything.
++- New tests: `services/memory_service/tests/test_mvp_061_read_path.py` (43 cases), `tests/realinfra/memory-service/test_mvp_061_memory_read_path.py` (12 cases). No existing test was changed.
++
++## RED (before any source change)
++- Unit file: **39 failed, 4 passed**. `KeyError: 'record_id'`; `KeyError: 'session_id'` and `'since'` in the recorded call; `[5, 5] == [100, 100, 100]` candidates; no summaries in tier 4; `DID NOT RAISE` for every failing read; `'cached' is None`; 200 or 201 instead of 503; envelopes instead of text. The 4 that passed guard behaviour that was already right.
++- Real Postgres file: **12 failed**. `[] == ['synthetic note about my sister']`, `[] == ['synthetic recap']`, unexpected keyword `session_id`, `DID NOT RAISE`.
++- After GREEN, three assertions of the unit file were made stricter (damaged `content`, error type, date of a summary).
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_061_read_path.py` | 43 passed |
++| `services/memory_service/tests` (includes it) | 815 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 35 passed (12 new) |
++| `test_session_lifecycle.py`; `test_phi_encryption_activation.py`; `test_service_conformance.py` | 9; 8; 21 passed |
++| `tests/contracts`; `test_mvp_038_lint_gate.py`; `test_import_roots.py` | 9; 4; 13 passed, 1 xfailed |
++
++- Mutations on a copy (deleted), unit file only: 40 of 40 killed, after the stricter assertions closed three survivors.
++- Ruff: the new test files are clean. The two sources have 15 findings of kinds they already had.
++
++## Proposed rulings
++1. Tier 4 is `memory_records` plus `session_summaries` (readiness file) - `/store` writes tier 4 records that nothing else could read - cost if wrong: one extra query.
++2. `get_user_summaries` also takes `session_id` and `since` - otherwise the filters would run after LIMIT - cost if wrong: two optional keywords.
++3. A summary counts as importance 0.8 and `long_term`, the values `consolidate` caches - its table has neither column - cost if wrong: two constants.
++4. An empty answer from the store is final; the process cache is not asked - every write goes to the store first - cost if wrong: none seen. Staff reads of another user stay empty until WS-17.12: RLS keeps running as the caller (the readiness ruling, against the WS-17.3 hand-off).
++5. One unreadable row fails the whole request with 503 (readiness file) - a missing record could be the one about safety - cost if wrong: one damaged row blocks that user's `/retrieve` and `/session/start` until it is repaired; the log names its id.
++6. Facts come most important first, then newest - the old order; the brief names none, and a limit must not drop the important ones - cost if wrong: one ORDER BY.
++7. `knowledge_graph.nodes` is now the number of facts returned, 20 at most - the brief gives `get_user_facts` that limit - cost if wrong: one count query. `profile_facts` stays empty as before; nothing fills it.
++8. `get_memory_record` decrypts too, although the brief does not name it - it would hand out envelopes - cost if wrong: one line; it has no caller.
++
++## Concerns
++- With a `session_id`, `/retrieve` returns no consolidated facts, as before: a fact's session is only in its encrypted metadata.
++- `HybridSearchEngine` is shared by all users and now also indexes rows loaded from the store, so more clear text stays in the process, also after an erasure, and each query rebuilds a larger index. A ranked hit always fails there (`'SearchResult' object has no attribute 'score'`, seen in a run) and falls back to the substring match. WS-17.10 replaces it (MVP-278 to 282).
++
++## Hand-offs
++- W172-REP-1 (handoffs.md line 83): the WS-17.6 part is done; WS-17.11 remains.
++- WS-17.9 and WS-17.15: `get_session_records` includes archived rows, `get_user_records` does not. Wrap every new read in `_durable_read(<source>)`.
++- WS-17.10: see the second concern; do it before real users.
++- Owner of `api.py` and `schemas.py` (WS-17.12 touches them): bound `session_limit` (a negative one is now a 503) and `time_range_hours` (a huge one is a 500, an OverflowError).
++- No owner: after a restart `/profile` counts at most `session_limit` sessions, and its first session date is that of the oldest one read.
++
++## Not verified
++- The live stack, a real obo call over HTTP on real Postgres, `mypy`, and reads with Weaviate or Redis on.
++- `tests/build` as a whole: I stopped it after 4 minutes and ran the two source gates above.
++
++## Fix round 1
++Both findings are closed. Source change: `domain/service.py` only. This section replaces the second concern above and the `time_range_hours` part of the `api.py`/`schemas.py` hand-off. The head tree is in `snapshots/snapshots.log` (label `WS-17.6:fix1-head`).
++
++- **SPEC-1 (range overflow).** `_time_range_start(hours)` gives the cutoff, or `None` when no date is that old. `None` means nothing is too old, so such a request returns everything instead of a 500. The store query and the process-cache filter (`_within_time_range`) both use it.
++- **CRITICAL-1 (clear text in the shared index).** `_semantic_filter` clears the engine in a `finally` around indexing and searching. The index therefore holds text only during the search, for stored and cached rows, also when indexing or searching fails, and when a read finishes after the user's erasure. There is no await between indexing and clearing, so calls cannot mix.
++  - The index no longer grows, and one user's query no longer ranks another user's text.
++  - The fallback warning now logs `error_type`, not the exception text, which could hold a word of a record.
++
++**RED** (current code, new tests): unit file 14 failed, 44 passed (7 `OverflowError`, one through the route as a 500 path; 7 with text left in the index). Real Postgres file 2 failed, 12 passed. One new unit test passed at once: it guards the process-cache time filter, which was already right.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `test_mvp_061_read_path.py` | 58 passed (15 new) |
++| `services/memory_service/tests` | 830 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 37 passed (2 new) |
++| `test_session_lifecycle.py`; `test_phi_encryption_activation.py`; `test_service_conformance.py` | 9; 8; 21 passed |
++
++Mutations on a copy (deleted), unit file only: 8 of 8 killed. A first run did not count: the copy had no `pytest.ini`, so the async tests were skipped.
++
++**Proposed ruling:** a time range too long for a date means "no limit" and is not refused - the caller asked for everything - cost if wrong: one upper bound in `schemas.py`.
++
++**Still open**
++- A ranked hit still fails on `r.score` and falls back to the substring match, and a query with no ranked hit returns nothing. WS-17.10 replaces the engine; it must keep the index empty after each call, or erase it per user.
++- `weaviate_search_failed` in the same method still logs `str(e)`, as before this task (Weaviate is off by default). WS-17.10 should change it.
++- `session_limit` on `/profile` is still unbounded in `api.py` (WS-17.12): a negative one is a 503.
+diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
+index 736744a..6346a58 100644
+--- a/services/memory_service/src/domain/service.py
++++ b/services/memory_service/src/domain/service.py
+@@ -37,6 +37,11 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ 
++# A session summary as a memory record: its table has no importance or retention column
++_SUMMARY_IMPORTANCE = Decimal("0.8")
++_SUMMARY_RETENTION = "long_term"
++
++
+ @contextmanager
+ def _durable_write(tier: str) -> Iterator[None]:
+     """Turn any failure of a repository write into ``MemoryPersistenceError``.
+@@ -50,6 +55,16 @@ def _durable_write(tier: str) -> Iterator[None]:
+         raise MemoryPersistenceError from exc
+ 
+ 
++@contextmanager
++def _durable_read(source: str) -> Iterator[None]:
++    """The same for a repository read, which is never answered from the process instead."""
++    try:
++        yield
++    except Exception as exc:
++        logger.error("memory_read_failed", source=source, error_type=type(exc).__name__)
++        raise MemoryPersistenceError from exc
++
++
+ class _UserGate:
+     """Keeps the writes and the erasure of one user apart: one at a time, in the order they came."""
+ 
+@@ -243,12 +258,19 @@ class MemoryService(ServiceBase):
+                                 tiers: list[str] | None, query: str | None,
+                                 limit: int, min_importance: Decimal,
+                                 time_range_hours: int | None) -> RetrieveMemoryResult:
+-        """Retrieve memories based on query and filters."""
++        """Retrieve memories based on query and filters.
++
++        With a durable store, tiers 3-5 come from it alone and ``MemoryPersistenceError`` is raised
++        when it cannot be read.
++        """
+         start_time = time.perf_counter()
+         self._stats["total_retrieves"] += 1
+         search_tiers = tiers or ["tier_2_working", "tier_3_session", "tier_4_episodic", "tier_5_semantic"]
+         all_records: list[MemoryRecord] = []
+         persistent_tiers = {"tier_3_session", "tier_4_episodic", "tier_5_semantic"}
++        since = None if time_range_hours is None else self._time_range_start(time_range_hours)
++        # The query is matched here and not in the store, so it needs more rows than it returns
++        candidates = max(limit * 5, 100) if query else limit
+ 
+         for tier in search_tiers:
+             # Try Redis first for T2 working memory
+@@ -273,23 +295,18 @@ class MemoryService(ServiceBase):
+ 
+             if self._postgres_repo and tier in persistent_tiers:
+                 # Query persistent storage for tiers 3-5
+-                try:
+-                    rows = await self._postgres_repo.get_user_records(user_id, tier=tier, limit=limit)
+-                    for row in rows:
+-                        record = self._row_to_memory_record(row)
+-                        if record.importance_score >= min_importance:
+-                            if session_id is None or record.session_id == session_id:
+-                                if time_range_hours is None or self._within_time_range(record, time_range_hours):
+-                                    all_records.append(record)
+-                except Exception:
+-                    logger.exception("postgres_retrieve_failed", tier=tier)
+-                    # Fall back to in-memory cache
+-                    tier_records = self._get_tier_records(user_id, tier)
+-                    for record in tier_records:
+-                        if record.importance_score >= min_importance:
+-                            if session_id is None or record.session_id == session_id:
+-                                if time_range_hours is None or self._within_time_range(record, time_range_hours):
+-                                    all_records.append(record)
++                with _durable_read(tier):
++                    rows = await self._postgres_repo.get_user_records(
++                        user_id, tier=tier, session_id=session_id, since=since,
++                        min_importance=min_importance, limit=candidates,
++                    )
++                    all_records.extend(self._row_to_memory_record(row) for row in rows)
++                    # Consolidation keeps its summaries in their own table
++                    if tier == "tier_4_episodic" and min_importance <= _SUMMARY_IMPORTANCE:
++                        summaries = await self._postgres_repo.get_user_summaries(
++                            user_id, limit=candidates, session_id=session_id, since=since,
++                        )
++                        all_records.extend(self._summary_to_memory_record(row) for row in summaries)
+             else:
+                 # In-memory tiers (1-2) or no postgres available
+                 tier_records = self._get_tier_records(user_id, tier)
+@@ -347,17 +364,18 @@ class MemoryService(ServiceBase):
+ 
+         When the user was erased before it could begin, the session opens without the caller's type
+         and context: both were sent before the erasure.
++        Raises ``MemoryPersistenceError``, with no session opened, when the durable store cannot be read.
+         """
+         self._stats["sessions_started"] += 1
+         async with self._writing(user_id) as current:
++            # Both reads of the store come before the first change, so a failed start leaves nothing
++            previous_summary = await self._get_previous_session_summary(user_id)
+             async with self._tier_lock:
+                 # Recover session count from Postgres on first session for this user
+                 if user_id not in self._user_session_counts and self._postgres_repo:
+-                    try:
++                    with _durable_read("session_number"):
+                         max_num = await self._postgres_repo.get_max_session_number(user_id)
+-                        self._user_session_counts[user_id] = max_num or 0
+-                    except Exception:
+-                        logger.exception("postgres_session_count_recovery_failed", user_id=str(user_id))
++                    self._user_session_counts[user_id] = max_num or 0
+                 session_number = self._user_session_counts.get(user_id, 0) + 1
+                 self._user_session_counts[user_id] = session_number
+                 session = SessionState(user_id=user_id, session_number=session_number)
+@@ -366,7 +384,6 @@ class MemoryService(ServiceBase):
+                 self._active_sessions[session.session_id] = session
+                 self._tier_2_working[user_id] = []
+                 self._tier_3_session.setdefault(user_id, [])
+-            previous_summary = await self._get_previous_session_summary(user_id)
+             self._load_user_profile(user_id)
+         logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id),
+                     session_number=session_number)
+@@ -531,7 +548,7 @@ class MemoryService(ServiceBase):
+             summary_record = MemoryRecord(
+                 user_id=user_id, session_id=session_id, tier="tier_4_episodic",
+                 content=result.summary_generated, content_type="session_summary",
+-                retention_category="long_term", importance_score=Decimal("0.8"),
++                retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
+             )
+             # Persist summary to postgres
+             if self._postgres_repo:
+@@ -583,7 +600,10 @@ class MemoryService(ServiceBase):
+ 
+     async def get_user_profile(self, user_id: UUID, include_knowledge_graph: bool,
+                                include_session_history: bool, session_limit: int) -> UserProfileResult:
+-        """Get user profile from memory."""
++        """Get user profile from memory.
++
++        Raises ``MemoryPersistenceError`` when the durable store cannot be read.
++        """
+         profile = self._user_profiles.get(user_id, {})
+         total_sessions = self._user_session_counts.get(user_id, 0)
+         first_date = None
+@@ -592,7 +612,7 @@ class MemoryService(ServiceBase):
+         knowledge_graph = None
+ 
+         if self._postgres_repo:
+-            try:
++            with _durable_read("user_profile"):
+                 summaries = await self._postgres_repo.get_user_summaries(user_id, limit=session_limit)
+                 if summaries:
+                     total_sessions = max(total_sessions, len(summaries))
+@@ -608,9 +628,7 @@ class MemoryService(ServiceBase):
+                         })
+                 if include_knowledge_graph:
+                     facts = await self._postgres_repo.get_user_facts(user_id)
+-                    knowledge_graph = {"nodes": len(facts), "facts": [f["content"] for f in facts[:20]]}
+-            except Exception:
+-                logger.exception("postgres_get_profile_failed", user_id=str(user_id))
++                    knowledge_graph = {"nodes": len(facts), "facts": [f["content"] for f in facts]}
+         else:
+             # Fallback to in-memory
+             sessions = self._tier_4_episodic.get(user_id, [])
+@@ -741,27 +759,51 @@ class MemoryService(ServiceBase):
+ 
+     @staticmethod
+     def _row_to_memory_record(row: dict[str, Any]) -> MemoryRecord:
+-        """Convert a postgres row dict back to a MemoryRecord."""
++        """Convert a ``memory_records`` row of the repository back to a MemoryRecord.
++
++        A missing column raises: a default could make a safety-critical record look ordinary.
++        """
++        valence = row["emotional_valence"]
+         return MemoryRecord(
+-            record_id=row["record_id"],
++            record_id=row["id"],
+             user_id=row["user_id"],
+-            session_id=row.get("session_id"),
+-            tier=row.get("tier", "tier_3_session"),
+-            content=row.get("content", ""),
+-            content_type=row.get("content_type", "message"),
+-            retention_category=row.get("retention_category", "medium_term"),
+-            importance_score=Decimal(str(row.get("importance_score", "0.5"))),
+-            emotional_valence=Decimal(str(row["emotional_valence"])) if row.get("emotional_valence") is not None else None,
+-            metadata=row.get("metadata", {}),
+-            created_at=row.get("created_at", datetime.now(timezone.utc)),
+-            accessed_at=row.get("accessed_at", datetime.now(timezone.utc)),
+-            retention_strength=Decimal(str(row.get("retention_strength", "1.0"))),
++            session_id=row["session_id"],
++            tier=row["tier"],
++            content=row["content"],
++            content_type=row["content_type"],
++            retention_category=row["retention_category"],
++            importance_score=Decimal(str(row["importance_score"])),
++            emotional_valence=None if valence is None else Decimal(str(valence)),
++            metadata=row["record_metadata"],
++            created_at=row["created_at"],
++            accessed_at=row["accessed_at"],
++            retention_strength=Decimal(str(row["retention_strength"])),
++            is_safety_critical=row["is_safety_critical"],
++        )
++
++    @staticmethod
++    def _summary_to_memory_record(row: dict[str, Any]) -> MemoryRecord:
++        """Convert a ``session_summaries`` row of the repository to the tier 4 record it stands for."""
++        return MemoryRecord(
++            record_id=row["id"], user_id=row["user_id"], session_id=row["session_id"],
++            tier="tier_4_episodic", content=row["summary_text"], content_type="session_summary",
++            retention_category=_SUMMARY_RETENTION, importance_score=_SUMMARY_IMPORTANCE,
++            created_at=row["session_date"], accessed_at=row["session_date"],
++            retention_strength=Decimal(str(row["retention_strength"])),
+         )
+ 
+     def _within_time_range(self, record: MemoryRecord, hours: int) -> bool:
+         """Check if record is within time range."""
+-        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+-        return record.created_at >= cutoff
++        cutoff = self._time_range_start(hours)
++        return cutoff is None or record.created_at >= cutoff
++
++    @staticmethod
++    def _time_range_start(hours: int) -> datetime | None:
++        """The start of the last ``hours``; None when no date is that old, so nothing is too old."""
++        try:
++            return datetime.now(timezone.utc) - timedelta(hours=hours)
++        except OverflowError:
++            return None
+ 
+     async def _semantic_filter(self, records: list[MemoryRecord], query: str,
+                                 user_id: UUID | None = None) -> list[MemoryRecord]:
+@@ -783,27 +825,28 @@ class MemoryService(ServiceBase):
+         # Tier 2: In-memory hybrid search engine
+         if self._search_engine is not None:
+             try:
+-                for record in records:
+-                    self._search_engine.index_document(record.record_id, record.content)
+-                results = self._search_engine.search(query, limit=len(records))
++                # All users share the engine and no erasure reaches it, so it holds the text only for
++                # this search. Do not await before the clear: another call would see or lose text.
++                try:
++                    for record in records:
++                        self._search_engine.index_document(record.record_id, record.content)
++                    results = self._search_engine.search(query, limit=len(records))
++                finally:
++                    self._search_engine.clear()
+                 ranked_ids = {r.doc_id for r in results if r.score > 0}
+                 return [r for r in records if r.record_id in ranked_ids]
+             except Exception as e:
+-                logger.warning("hybrid_search_failed_using_fallback", error=str(e))
++                logger.warning("hybrid_search_failed_using_fallback", error_type=type(e).__name__)
+ 
+         # Tier 3: Substring fallback
+         return [r for r in records if query.lower() in r.content.lower()]
+ 
+     async def _get_previous_session_summary(self, user_id: UUID) -> str | None:
+-        """Get summary from previous session."""
++        """Get summary from previous session: from the durable store alone when there is one."""
+         if self._postgres_repo:
+-            try:
++            with _durable_read("previous_summary"):
+                 summaries = await self._postgres_repo.get_user_summaries(user_id, limit=1)
+-                if summaries:
+-                    return summaries[0].get("summary_text")
+-            except Exception:
+-                logger.exception("postgres_get_summary_failed", user_id=str(user_id))
+-        # Fallback to in-memory
++                return summaries[0]["summary_text"] if summaries else None
+         episodic = self._tier_4_episodic.get(user_id, [])
+         summaries = [r for r in episodic if r.content_type == "session_summary"]
+         if summaries:
+diff --git a/services/memory_service/src/infrastructure/postgres_repo.py b/services/memory_service/src/infrastructure/postgres_repo.py
+index a048607..454e0cc 100644
+--- a/services/memory_service/src/infrastructure/postgres_repo.py
++++ b/services/memory_service/src/infrastructure/postgres_repo.py
+@@ -4,7 +4,9 @@ Async repository for structured memory storage: SQLAlchemy Core statements run o
+ service's shared ConnectionPoolManager pool (IF-03).
+ 
+ The columns in ``MEMORY_PHI_FIELDS`` are encrypted by the injected PHI codec (IF-13) before a
+-value reaches a statement, each bound to its ``table.column`` and to the row's ``user_id``.
++value reaches a statement, each bound to its ``table.column`` and to the row's ``user_id``. The
++reads of those two tables return rows by column name with these columns decrypted; a row that cannot
++be read raises and is never left out.
+ """
+ from __future__ import annotations
+ 
+@@ -49,7 +51,7 @@ from sqlalchemy.sql.dml import Insert
+ from sqlalchemy.sql.selectable import Select
+ 
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+-from solace_security.phi_codec import PHICodec
++from solace_security.phi_codec import PHICodec, PHIDecryptError
+ 
+ from ..domain.decay_manager import (
+     NEVER_DECAY_CATEGORIES,
+@@ -155,6 +157,20 @@ MEMORY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
+ _DIALECT = PGDialect_asyncpg()
+ 
+ 
++def _metadata_from(text: str | None) -> dict[str, Any]:
++    """The metadata object in its stored JSON text.
++
++    The refusal is raised outside the ``except`` block: ``JSONDecodeError`` keeps the whole text.
++    """
++    try:
++        value = json.loads(text or "")
++    except (ValueError, RecursionError):
++        value = None
++    if not isinstance(value, dict):
++        raise PHIDecryptError("field memory_records.record_metadata does not hold a JSON object")
++    return value
++
++
+ class _CoreRow:
+     """One result row: ``_mapping`` by column name, plus positional access."""
+ 
+@@ -323,6 +339,26 @@ class PostgresRepository:
+         }
+         return {**row, **sealed, "encryption_key_id": self._codec.active_key_id}
+ 
++    def _opened(self, table: Table, row: _CoreRow) -> dict[str, Any]:
++        """``row`` by column name with the PHI columns of ``table`` decrypted for its owner.
++
++        Raises when one of them cannot be read, also when it holds no text (a server default).
++        """
++        opened = dict(row._mapping)
++        try:
++            for column in MEMORY_PHI_FIELDS[table.name]:
++                field = f"{table.name}.{column}"
++                if not isinstance(opened[column], str):
++                    raise PHIDecryptError(f"field {field} does not hold text")
++                opened[column] = self._codec.decrypt(opened[column], field=field, owner_id=opened["user_id"])
++            if "record_metadata" in opened:
++                opened["record_metadata"] = _metadata_from(opened["record_metadata"])
++        except Exception as exc:
++            logger.error("memory_row_unreadable", table=table.name, row_id=str(opened["id"]),
++                         error_type=type(exc).__name__)
++            raise
++        return opened
++
+     async def store_memory_record(self, record: MemoryRecordProtocol) -> UUID:
+         """Store a memory record."""
+         start = time.perf_counter()
+@@ -355,11 +391,12 @@ class PostgresRepository:
+             result = await session.execute(stmt)
+             row = result.fetchone()
+             if row:
++                record = self._opened(memory_records, row)
+                 # Tracked background task for access time update
+                 task = asyncio.create_task(self._update_access_time(record_id))
+                 self._background_tasks.add(task)
+                 task.add_done_callback(self._background_tasks.discard)
+-                return dict(row._mapping)
++                return record
+         return None
+ 
+     async def _update_access_time(self, record_id: UUID) -> None:
+@@ -373,28 +410,38 @@ class PostgresRepository:
+         except Exception:
+             logger.debug("access_time_update_failed", record_id=str(record_id))
+ 
+-    async def get_user_records(self, user_id: UUID, tier: str | None = None,
+-                                limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+-        """Get memory records for a user with optional tier filter."""
++    async def _read(self, table: Table, stmt: Select) -> list[dict[str, Any]]:
++        """The rows of ``stmt`` on ``table``, decrypted once the connection is back in the pool."""
+         self._stats["queries"] += 1
+         async with self.session() as session:
+-            stmt = select(memory_records).where(
+-                and_(memory_records.c.user_id == user_id, memory_records.c.is_archived == False)
+-            )
+-            if tier:
+-                stmt = stmt.where(memory_records.c.tier == tier)
+-            stmt = stmt.order_by(memory_records.c.created_at.desc()).limit(limit).offset(offset)
+-            result = await session.execute(stmt)
+-            return [dict(row._mapping) for row in result.fetchall()]
++            rows = (await session.execute(stmt)).fetchall()
++        return [self._opened(table, row) for row in rows]
++
++    async def get_user_records(self, user_id: UUID, *, tier: str | None = None,
++                                session_id: UUID | None = None, since: datetime | None = None,
++                                min_importance: Decimal | None = None,
++                                limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
++        """The user's records that are not archived and pass every given filter, newest first."""
++        stmt = select(memory_records).where(
++            and_(memory_records.c.user_id == user_id, memory_records.c.is_archived == False)
++        )
++        if tier:
++            stmt = stmt.where(memory_records.c.tier == tier)
++        if session_id is not None:
++            stmt = stmt.where(memory_records.c.session_id == session_id)
++        if since is not None:
++            stmt = stmt.where(memory_records.c.created_at >= since)
++        if min_importance is not None:
++            stmt = stmt.where(memory_records.c.importance_score >= float(min_importance))
++        return await self._read(memory_records, stmt.order_by(
++            memory_records.c.created_at.desc(), memory_records.c.id.desc()).limit(limit).offset(offset))
+ 
+     async def get_session_records(self, session_id: UUID, limit: int = 500) -> list[dict[str, Any]]:
+-        """Get all records for a session."""
+-        self._stats["queries"] += 1
+-        async with self.session() as session:
+-            stmt = select(memory_records).where(memory_records.c.session_id == session_id) \
+-                .order_by(memory_records.c.created_at.asc()).limit(limit)
+-            result = await session.execute(stmt)
+-            return [dict(row._mapping) for row in result.fetchall()]
++        """The first ``limit`` records of a session, oldest first, the archived ones included."""
++        return await self._read(memory_records, select(memory_records)
++                                .where(memory_records.c.session_id == session_id)
++                                .order_by(memory_records.c.created_at.asc(), memory_records.c.id.asc())
++                                .limit(limit))
+ 
+     async def update_retention_strength(self, record_id: UUID, new_strength: Decimal) -> bool:
+         """Update retention strength for decay model."""
+@@ -453,14 +500,20 @@ class PostgresRepository:
+         logger.debug("session_summary_stored", summary_id=str(summary_id))
+         return summary_id
+ 
+-    async def get_user_summaries(self, user_id: UUID, limit: int = 10) -> list[dict[str, Any]]:
+-        """Get session summaries for a user."""
+-        self._stats["queries"] += 1
+-        async with self.session() as session:
+-            stmt = select(session_summaries).where(session_summaries.c.user_id == user_id) \
+-                .order_by(session_summaries.c.session_date.desc()).limit(limit)
+-            result = await session.execute(stmt)
+-            return [dict(row._mapping) for row in result.fetchall()]
++    async def get_user_summaries(self, user_id: UUID, *, limit: int = 10,
++                                  exclude_session_id: UUID | None = None,
++                                  session_id: UUID | None = None,
++                                  since: datetime | None = None) -> list[dict[str, Any]]:
++        """The user's session summaries that pass every given filter, latest session first."""
++        stmt = select(session_summaries).where(session_summaries.c.user_id == user_id)
++        if exclude_session_id is not None:
++            stmt = stmt.where(session_summaries.c.session_id != exclude_session_id)
++        if session_id is not None:
++            stmt = stmt.where(session_summaries.c.session_id == session_id)
++        if since is not None:
++            stmt = stmt.where(session_summaries.c.session_date >= since)
++        return await self._read(session_summaries, stmt.order_by(
++            session_summaries.c.session_date.desc(), session_summaries.c.id.desc()).limit(limit))
+ 
+     async def store_user_fact(self, fact_data: dict[str, Any]) -> UUID:
+         """Store a user fact as a semantic ``memory_records`` row (D-01: there is no facts table).
+@@ -482,19 +535,16 @@ class PostgresRepository:
+         logger.debug("user_fact_stored", fact_id=str(fact_id))
+         return fact_id
+ 
+-    async def get_user_facts(self, user_id: UUID, category: str | None = None,
+-                              active_only: bool = True) -> list[dict[str, Any]]:
+-        """Get facts for a user."""
+-        self._stats["queries"] += 1
+-        async with self.session() as session:
+-            stmt = select(user_facts).where(user_facts.c.user_id == user_id)
+-            if category:
+-                stmt = stmt.where(user_facts.c.category == category)
+-            if active_only:
+-                stmt = stmt.where(user_facts.c.status == "active")
+-            stmt = stmt.order_by(user_facts.c.importance.desc())
+-            result = await session.execute(stmt)
+-            return [dict(row._mapping) for row in result.fetchall()]
++    async def get_user_facts(self, user_id: UUID, *, limit: int = 20) -> list[dict[str, Any]]:
++        """The user's facts, written by ``store_user_fact``: the most important first, then the newest.
++
++        The category and the source session of a fact are in its ``record_metadata``.
++        """
++        return await self._read(memory_records, select(memory_records).where(and_(
++            memory_records.c.user_id == user_id, memory_records.c.tier == "tier_5_semantic",
++            memory_records.c.content_type == "fact", memory_records.c.is_archived == False,
++        )).order_by(memory_records.c.importance_score.desc(), memory_records.c.created_at.desc(),
++                    memory_records.c.id.desc()).limit(limit))
+ 
+     async def store_therapeutic_event(self, event_data: dict[str, Any]) -> UUID:
+         """Refused: it has no caller and would store the title and description in clear text."""
+diff --git a/services/memory_service/tests/test_mvp_061_read_path.py b/services/memory_service/tests/test_mvp_061_read_path.py
+new file mode 100644
+index 0000000..6f5f4dc
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_061_read_path.py
+@@ -0,0 +1,500 @@
++"""MVP-061/MVP-283: durable reads decode the schema and filter before LIMIT (WS-17.6)."""
++from __future__ import annotations
++
++import asyncio
++import json
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.memory_service.src.domain.models import MemoryRecord, MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.infrastructure.hybrid_search import HybridSearchEngine
++from services.memory_service.src.infrastructure.postgres_repo import PostgresRepository
++
++SETTINGS = MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False)
++MARKER = "SYNTHETIC-PHI-MARKER"
++NOW = datetime(2026, 10, 2, tzinfo=UTC)
++
++
++def _row(**overrides) -> dict:
++    """A ``memory_records`` row as the repository returns it."""
++    return {"id": uuid4(), "user_id": uuid4(), "session_id": None, "tier": "tier_3_session",
++            "content": "synthetic", "content_type": "message", "retention_category": "medium_term",
++            "importance_score": 0.5, "emotional_valence": None, "record_metadata": {"role": "user"},
++            "retention_strength": 1.0, "is_safety_critical": False, "created_at": NOW, "accessed_at": NOW,
++            **overrides}
++
++
++def _summary(**overrides) -> dict:
++    """A ``session_summaries`` row as the repository returns it."""
++    return {"id": uuid4(), "user_id": uuid4(), "session_id": uuid4(), "session_number": 1,
++            "summary_text": "synthetic recap", "key_topics": [], "message_count": 4, "duration_minutes": 10,
++            "session_date": NOW, "retention_strength": 1.0, "created_at": NOW, "updated_at": NOW, **overrides}
++
++
++class _RecordingRepo:
++    """Answers reads from fixed rows and records them; the read named by ``fail_on`` raises instead."""
++
++    def __init__(self, records=(), summaries=(), facts=(), max_session_number=None) -> None:
++        self.records, self.summaries, self.facts = list(records), list(summaries), list(facts)
++        self.max_session_number = max_session_number
++        self.fail_on: str | None = None
++        self.calls: list[dict] = []
++        self.summary_calls: list[dict] = []
++
++    def _read(self, name: str, rows):
++        if name == self.fail_on:
++            raise RuntimeError(f"read failed: {MARKER}")
++        return rows
++
++    async def get_user_records(self, user_id, **kwargs):
++        self.calls.append(kwargs)
++        return self._read("get_user_records", self.records)
++
++    async def get_user_summaries(self, user_id, **kwargs):
++        self.summary_calls.append(kwargs)
++        return self._read("get_user_summaries", self.summaries)
++
++    async def get_user_facts(self, user_id, **kwargs):
++        return self._read("get_user_facts", self.facts)
++
++    async def get_max_session_number(self, user_id):
++        return self._read("get_max_session_number", self.max_session_number)
++
++
++def _retrieve(user_id=None, **overrides) -> dict:
++    return {"user_id": user_id or uuid4(), "session_id": None, "tiers": ["tier_3_session"], "query": None,
++            "limit": 20, "min_importance": Decimal("0"), "time_range_hours": None, **overrides}
++
++
++# --- the service: rows, filters and candidates -------------------------------------------------
++
++
++def test_mvp_061_row_converter_reads_schema_keys() -> None:
++    row = _row()
++    record = MemoryService._row_to_memory_record(row)
++    assert record.record_id == row["id"]
++    assert record.metadata == {"role": "user"}
++
++
++def test_mvp_061_row_converter_keeps_every_attribute() -> None:
++    record = MemoryRecord(
++        user_id=uuid4(), session_id=uuid4(), tier="tier_5_semantic", content="synthetic", content_type="fact",
++        retention_category="permanent", importance_score=Decimal("0.9"), emotional_valence=Decimal("-0.25"),
++        metadata={"seen": 2}, created_at=NOW, accessed_at=NOW + timedelta(hours=1),
++        retention_strength=Decimal("0.75"), is_safety_critical=True)
++    row = _row(
++        id=record.record_id, user_id=record.user_id, session_id=record.session_id, tier=record.tier,
++        content_type="fact", retention_category="permanent", importance_score=0.9, emotional_valence=-0.25,
++        record_metadata={"seen": 2}, accessed_at=record.accessed_at, retention_strength=0.75,
++        is_safety_critical=True)
++    assert MemoryService._row_to_memory_record(row) == record
++
++
++async def test_mvp_283_filters_reach_the_query_instead_of_running_after_limit() -> None:
++    repo = _RecordingRepo()
++    service = MemoryService(settings=SETTINGS, postgres_repo=repo)
++    session_id = uuid4()
++    before = datetime.now(UTC)
++    await service.retrieve_memories(**_retrieve(
++        session_id=session_id, min_importance=Decimal("0.2"), time_range_hours=48))
++    [call] = repo.calls
++    assert call["session_id"] == session_id
++    assert before <= call["since"] + timedelta(hours=48) <= datetime.now(UTC)
++    assert call["min_importance"] == Decimal("0.2")
++    assert (call["tier"], call["limit"]) == ("tier_3_session", 20)
++
++
++async def test_mvp_283_without_a_time_range_nothing_is_too_old() -> None:
++    repo = _RecordingRepo()
++    await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(**_retrieve())
++    assert repo.calls[0]["since"] is None
++
++
++# Too long for a date, for a timedelta and for a float
++@pytest.mark.parametrize("hours", [10**9, 10**12, 10**400], ids=["date", "timedelta", "float"])
++@pytest.mark.parametrize("durable", [True, False], ids=["store", "process"])
++async def test_mvp_283_a_range_longer_than_any_date_leaves_nothing_out(durable, hours) -> None:
++    user_id = uuid4()
++    repo = _RecordingRepo(records=[_row(content="cached")]) if durable else None
++    result = await _cached_service(repo, user_id).retrieve_memories(**_retrieve(user_id, time_range_hours=hours))
++    assert [r.content for r in result.records] == ["cached"]
++    assert repo is None or repo.calls[0]["since"] is None
++
++
++async def test_mvp_283_the_time_range_also_filters_the_process_cache() -> None:
++    user_id = uuid4()
++    service = MemoryService(settings=SETTINGS)
++    for hours in (1, 3):
++        service._store_to_tier(MemoryRecord(user_id=user_id, tier="tier_3_session", content=f"{hours} hours old",
++                                            created_at=datetime.now(UTC) - timedelta(hours=hours)), "tier_3_session")
++    result = await service.retrieve_memories(**_retrieve(user_id, time_range_hours=2))
++    assert [r.content for r in result.records] == ["1 hours old"]
++
++
++def test_mvp_283_the_route_accepts_a_very_long_time_range(memory_api, memory_service_inmem) -> None:
++    memory_service_inmem._postgres_repo = _RecordingRepo(records=[_row()])
++    user_id = str(uuid4())
++    response = memory_api(user_id).post("/api/v1/memory/retrieve", json={
++        "user_id": user_id, "tiers": ["tier_3_session"], "time_range_hours": 10**9})
++    assert (response.status_code, len(response.json()["records"])) == (200, 1)
++
++
++@pytest.mark.parametrize(("query", "limit", "candidates"), [
++    (None, 5, 5), ("sister", 5, 100), ("sister", 40, 200)])
++async def test_mvp_283_a_query_ranks_more_candidates_than_it_returns(query, limit, candidates) -> None:
++    repo = _RecordingRepo(records=[_row(content=f"my sister {i}") for i in range(60)])
++    result = await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(
++        **_retrieve(tiers=["tier_3_session", "tier_4_episodic"], query=query, limit=limit))
++    assert [call["limit"] for call in repo.calls + repo.summary_calls] == [candidates] * 3
++    assert len(result.records) == limit
++
++
++# --- the service: the search index, shared by all users, holds text only while it is searched -----
++
++
++def _index_text(engine: HybridSearchEngine) -> list:
++    """Everything the engine still knows of the texts it was given."""
++    return [*engine._bm25._documents.values(), *engine._semantic._documents.values(),
++            *([] if engine._bm25._retriever is None else [engine._bm25._retriever.vocab_dict])]
++
++
++def _searching_service(repo=None) -> tuple[MemoryService, HybridSearchEngine]:
++    engine = HybridSearchEngine()
++    return MemoryService(settings=SETTINGS, postgres_repo=repo, search_engine=engine), engine
++
++
++# "sister" is ranked, "absent" matches nothing
++@pytest.mark.parametrize(("query", "found"), [("sister", 20), ("absent", 0)])
++@pytest.mark.parametrize("durable", [True, False], ids=["store", "process"])
++async def test_mvp_061_no_text_stays_in_the_search_index(durable, query, found) -> None:
++    user_id = uuid4()
++    texts = [f"synthetic note {i} about my sister" for i in range(30)]
++    service, engine = _searching_service(_RecordingRepo(records=[_row(content=t) for t in texts]) if durable else None)
++    for text in () if durable else texts:
++        service._store_to_tier(MemoryRecord(user_id=user_id, tier="tier_3_session", content=text), "tier_3_session")
++    result = await service.retrieve_memories(**_retrieve(user_id, query=query))
++    assert len(result.records) == found
++    assert engine.get_statistics()["searches"] == 1  # the index was used
++    assert _index_text(engine) == []
++
++
++@pytest.mark.parametrize("broken", ["index_document", "search"])
++async def test_mvp_061_no_text_stays_when_the_search_fails(monkeypatch, broken) -> None:
++    service, engine = _searching_service(_RecordingRepo(records=[_row(content=f"sister {MARKER}")] * 2))
++    real_index, indexed = engine.index_document, []
++
++    def _index(doc_id, content):
++        if broken == "index_document" and indexed:
++            raise RuntimeError(f"index failed: {MARKER}")
++        indexed.append(doc_id)
++        real_index(doc_id, content)
++
++    def _search(query, limit):
++        raise RuntimeError(f"search failed: {MARKER}")
++
++    monkeypatch.setattr(engine, "index_document", _index)
++    monkeypatch.setattr(engine, "search", _search)
++    with capture_logs() as logs:
++        result = await service.retrieve_memories(**_retrieve(query="sister"))
++    assert len(result.records) == 2 and indexed  # the substring match answers
++    assert _index_text(engine) == []
++    assert MARKER not in repr(logs)
++    assert [e["error_type"] for e in logs if e["event"] == "hybrid_search_failed_using_fallback"] == ["RuntimeError"]
++
++
++async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure() -> None:
++    reading, erased = asyncio.Event(), asyncio.Event()
++
++    class _SlowRepo(_RecordingRepo):
++        async def get_user_records(self, user_id, **kwargs):
++            reading.set()
++            await erased.wait()
++            return await super().get_user_records(user_id, **kwargs)
++
++        async def delete_user_data(self, user_id):
++            return {}
++
++    user_id = uuid4()
++    service, engine = _searching_service(_SlowRepo(records=[_row(content="my sister")]))
++    read = asyncio.create_task(service.retrieve_memories(**_retrieve(user_id, query="sister")))
++    await reading.wait()
++    await service.delete_user_data(user_id)
++    erased.set()
++    await read
++    assert engine.get_statistics()["searches"] == 1
++    assert _index_text(engine) == []
++
++
++# --- the service: tier 4 is the stored records and the session summaries ------------------------
++
++
++async def test_mvp_149_tier_4_is_read_from_records_and_summaries() -> None:
++    old, new = NOW - timedelta(days=2), NOW + timedelta(days=1)
++    row = _row(tier="tier_4_episodic", content="synthetic episode", importance_score=0.8, created_at=NOW)
++    summaries = [_summary(summary_text="synthetic newest", session_date=new, retention_strength=0.5),
++                 _summary(summary_text="synthetic oldest", session_date=old)]
++    repo = _RecordingRepo(records=[row], summaries=summaries)
++    result = await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(
++        **_retrieve(tiers=["tier_4_episodic"]))
++    assert [r.content for r in result.records] == ["synthetic newest", "synthetic episode", "synthetic oldest"]
++    first = result.records[0]
++    assert (first.record_id, first.user_id, first.session_id) == tuple(
++        summaries[0][name] for name in ("id", "user_id", "session_id"))
++    assert (first.tier, first.content_type) == ("tier_4_episodic", "session_summary")
++    assert (first.created_at, first.accessed_at) == (new, new)  # the date of the session, not of the row
++    assert (first.importance_score, first.retention_category, first.retention_strength) == (
++        Decimal("0.8"), "long_term", Decimal("0.5"))
++
++
++async def test_mvp_149_the_filters_apply_to_summaries_too() -> None:
++    repo = _RecordingRepo()
++    session_id = uuid4()
++    await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(**_retrieve(
++        tiers=["tier_4_episodic"], session_id=session_id, min_importance=Decimal("0.8"), time_range_hours=48))
++    [call], [records_call] = repo.summary_calls, repo.calls
++    assert call["session_id"] == session_id
++    assert call["since"] == records_call["since"] is not None
++
++
++async def test_mvp_149_a_summary_is_left_out_above_its_importance() -> None:
++    repo = _RecordingRepo(records=[_row(tier="tier_4_episodic", importance_score=0.9)], summaries=[_summary()])
++    result = await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(**_retrieve(
++        tiers=["tier_4_episodic"], min_importance=Decimal("0.81")))
++    assert [r.content_type for r in result.records] == ["message"]
++
++
++@pytest.mark.parametrize("tier", ["tier_3_session", "tier_5_semantic"])
++async def test_mvp_149_other_tiers_hold_no_summaries(tier) -> None:
++    repo = _RecordingRepo(summaries=[_summary()])
++    result = await MemoryService(settings=SETTINGS, postgres_repo=repo).retrieve_memories(**_retrieve(tiers=[tier]))
++    assert result.records == [] and repo.summary_calls == []
++
++
++# --- the service: a failed or empty durable read is never answered from the process -------------
++
++
++async def test_mvp_061_read_failure_is_not_masked_by_the_process_cache() -> None:
++    class _BrokenRepo:
++        async def get_user_records(self, user_id, **kwargs):
++            raise RuntimeError("read failed")
++
++    service = MemoryService(settings=SETTINGS, postgres_repo=_BrokenRepo())
++    with pytest.raises(Exception) as exc_info:
++        await service.retrieve_memories(user_id=uuid4(), session_id=None, tiers=["tier_3_session"], query=None,
++                                        limit=5, min_importance=Decimal("0"), time_range_hours=None)
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++
++
++def _cached_service(repo, user_id) -> MemoryService:
++    """A service whose process caches hold what a read could be answered from by mistake."""
++    service = MemoryService(settings=SETTINGS, postgres_repo=repo)
++    for tier, content_type in (("tier_3_session", "message"), ("tier_4_episodic", "session_summary"),
++                               ("tier_5_semantic", "fact")):
++        service._store_to_tier(MemoryRecord(user_id=user_id, tier=tier, content="cached",
++                                            content_type=content_type), tier)
++    return service
++
++
++async def _start(service, user_id):
++    return await service.start_session(user_id, "therapeutic", {})
++
++
++async def _profile(service, user_id):
++    return await service.get_user_profile(user_id, include_knowledge_graph=True, include_session_history=True,
++                                          session_limit=10)
++
++
++async def _retrieve_all(service, user_id):
++    return await service.retrieve_memories(**_retrieve(user_id, tiers=None))
++
++
++READS = [(_retrieve_all, "get_user_records"), (_retrieve_all, "get_user_summaries"),
++         (_start, "get_max_session_number"), (_start, "get_user_summaries"),
++         (_profile, "get_user_summaries"), (_profile, "get_user_facts")]
++
++
++@pytest.mark.parametrize(("read", "failing"), READS, ids=[f"{r.__name__[1:]}-{f}" for r, f in READS])
++async def test_mvp_061_every_failed_read_is_raised_without_its_text(read, failing) -> None:
++    repo, user_id = _RecordingRepo(), uuid4()
++    repo.fail_on = failing
++    service = _cached_service(repo, user_id)
++    with capture_logs() as logs, pytest.raises(RuntimeError) as exc_info:
++        await read(service, user_id)
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert MARKER not in str(exc_info.value) + repr(logs)
++    [error] = [entry for entry in logs if entry["log_level"] == "error"]
++    assert (error["event"], error["error_type"]) == ("memory_read_failed", "RuntimeError")
++
++
++async def test_mvp_061_a_row_that_cannot_be_converted_is_a_failed_read() -> None:
++    row = _row()
++    del row["is_safety_critical"]
++    with pytest.raises(Exception) as exc_info:
++        await MemoryService(settings=SETTINGS, postgres_repo=_RecordingRepo(records=[row])).retrieve_memories(
++            **_retrieve())
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++
++
++async def test_mvp_061_an_empty_store_is_answered_as_empty() -> None:
++    user_id = uuid4()
++    service = _cached_service(_RecordingRepo(), user_id)
++    assert (await _retrieve_all(service, user_id)).records == []
++    assert (await _start(service, user_id)).previous_session_summary is None
++    profile = await _profile(service, user_id)
++    assert (profile.recent_sessions, profile.knowledge_graph) == ([], {"nodes": 0, "facts": []})
++
++
++@pytest.mark.parametrize("failing", ["get_max_session_number", "get_user_summaries"])
++async def test_mvp_061_a_failed_start_changes_nothing_and_can_be_repeated(failing) -> None:
++    repo, user_id = _RecordingRepo(summaries=[_summary()], max_session_number=7), uuid4()
++    service = MemoryService(settings=SETTINGS, postgres_repo=repo)
++    service._tier_2_working[user_id] = kept = [MemoryRecord(user_id=user_id, tier="tier_2_working")]
++    repo.fail_on = failing
++    with pytest.raises(Exception) as exc_info:
++        await _start(service, user_id)
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert service._active_sessions == {} and service._user_session_counts == {}
++    assert service._tier_2_working[user_id] is kept
++
++    repo.fail_on = None
++    started = await _start(service, user_id)
++    assert (started.session_number, started.previous_session_summary) == (8, "synthetic recap")
++    assert list(service._active_sessions) == [started.session_id]
++
++
++async def test_mvp_061_the_profile_takes_its_facts_from_the_records() -> None:
++    summaries = [_summary(session_date=NOW), _summary(session_date=NOW - timedelta(days=3))]
++    repo = _RecordingRepo(summaries=summaries, facts=[_row(content="synthetic fact", content_type="fact")])
++    profile = await _profile(MemoryService(settings=SETTINGS, postgres_repo=repo), uuid4())
++    assert profile.knowledge_graph == {"nodes": 1, "facts": ["synthetic fact"]}
++    assert (profile.first_session_date, profile.last_session_date) == (NOW - timedelta(days=3), NOW)
++    assert [s["summary"] for s in profile.recent_sessions] == ["synthetic recap"] * 2
++
++
++@pytest.mark.parametrize(("failing", "verb", "path", "body"), [
++    ("get_user_records", "POST", "/retrieve", {}), ("get_user_summaries", "POST", "/retrieve", {}),
++    ("get_max_session_number", "POST", "/session/start", {}), ("get_user_summaries", "POST", "/session/start", {}),
++    ("get_user_summaries", "GET", "/profile/{user_id}", None),
++    ("get_user_facts", "GET", "/profile/{user_id}?include_knowledge_graph=true", None)])
++def test_mvp_061_every_reading_route_answers_503_when_the_repository_fails(
++        memory_api, memory_service_inmem, failing, verb, path, body) -> None:
++    memory_service_inmem._postgres_repo = repo = _RecordingRepo()
++    repo.fail_on = failing
++    user_id = str(uuid4())
++    response = memory_api(user_id).request(
++        verb, "/api/v1/memory" + path.format(user_id=user_id),
++        json=None if body is None else {"user_id": user_id, **body})
++    assert (response.status_code, response.json()) == (503, {"detail": "Memory store unavailable"})
++
++
++# --- the repository: filters in SQL, PHI columns opened with the codec ---------------------------
++
++
++def _sealed_record(codec, meta_text: str | None = None, **overrides) -> dict:
++    """A ``memory_records`` row as Postgres returns it."""
++    row = _row(**overrides)
++    meta_text = json.dumps(row["record_metadata"]) if meta_text is None else meta_text
++    row["content"] = codec.encrypt(row["content"], field="memory_records.content", owner_id=row["user_id"])
++    row["record_metadata"] = codec.encrypt(meta_text, field="memory_records.record_metadata",
++                                           owner_id=row["user_id"])
++    return row
++
++
++def _sealed_summary(codec, **overrides) -> dict:
++    row = _summary(**overrides)
++    row["summary_text"] = codec.encrypt(row["summary_text"], field="session_summaries.summary_text",
++                                        owner_id=row["user_id"])
++    return row
++
++
++RECORD_READS = [("get_user_records", "user_id"), ("get_session_records", "session_id"),
++                ("get_user_facts", "user_id")]
++
++
++@pytest.mark.parametrize(("method", "key"), RECORD_READS)
++async def test_mvp_061_every_record_read_returns_clear_rows(recording_cpm, fake_codec, method, key) -> None:
++    row = _sealed_record(fake_codec, content="synthetic note", session_id=uuid4(),
++                         record_metadata={"role": "user", "seen": 2})
++    recording_cpm.connection.rows = [row]
++    [read] = await getattr(PostgresRepository(codec=fake_codec), method)(row[key])
++    assert read == {**row, "content": "synthetic note", "record_metadata": {"role": "user", "seen": 2}}
++
++
++async def test_mvp_061_a_single_record_is_read_clear(recording_cpm, fake_codec) -> None:
++    row = _sealed_record(fake_codec, content="synthetic note")
++    recording_cpm.connection.rows = [row]
++    read = await PostgresRepository(codec=fake_codec).get_memory_record(row["id"])
++    assert (read["content"], read["record_metadata"]) == ("synthetic note", {"role": "user"})
++
++
++async def test_mvp_061_a_summary_is_read_clear(recording_cpm, fake_codec) -> None:
++    row = _sealed_summary(fake_codec)
++    recording_cpm.connection.rows = [row]
++    [read] = await PostgresRepository(codec=fake_codec).get_user_summaries(row["user_id"])
++    assert read == {**row, "summary_text": "synthetic recap"}
++
++
++@pytest.mark.parametrize("damage", [
++    "another user's envelope", "server default", "no value", "metadata is not JSON", "metadata is not an object"])
++async def test_mvp_061_a_row_that_cannot_be_read_raises_and_names_only_its_id(
++        recording_cpm, fake_codec, damage) -> None:
++    good, bad = _sealed_record(fake_codec), _sealed_record(fake_codec)
++    if damage == "another user's envelope":
++        bad["content"] = good["content"]
++    elif damage == "server default":
++        bad["record_metadata"] = {}
++    elif damage == "no value":
++        bad["content"] = None
++    else:
++        text = MARKER if damage == "metadata is not JSON" else json.dumps([MARKER])
++        bad = _sealed_record(fake_codec, text)
++    recording_cpm.connection.rows = [good, bad]
++    with capture_logs() as logs, pytest.raises(Exception) as exc_info:
++        await PostgresRepository(codec=fake_codec).get_user_records(good["user_id"])
++    error = exc_info.value
++    # The stand-in codec refuses another owner with a ValueError
++    assert type(error).__name__ == ("ValueError" if damage == "another user's envelope" else "PHIDecryptError")
++    assert logs == [{"event": "memory_row_unreadable", "log_level": "error", "table": "memory_records",
++                     "row_id": str(bad["id"]), "error_type": type(error).__name__}]
++    # A JSONDecodeError keeps the whole document, so it must not be in the chain either.
++    chain = [error, error.__cause__, error.__context__]
++    assert not any(MARKER in repr(e) + repr(vars(e)) for e in chain if e is not None)
++
++
++async def test_mvp_283_every_filter_of_the_records_is_in_the_query(recording_cpm, fake_codec) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await PostgresRepository(codec=fake_codec).get_user_records(
++        user_id, tier="tier_3_session", session_id=session_id, since=NOW, min_importance=Decimal("0.2"),
++        limit=7, offset=3)
++    [(sql, args)] = recording_cpm.connection.fetched
++    where = sql.split("WHERE", 1)[1]
++    for condition in ("user_id = $", "is_archived = false", "tier = $", "session_id = $", "created_at >= $",
++                      "importance_score >= $"):
++        assert f"memory_records.{condition}" in where
++    assert "ORDER BY memory_records.created_at DESC, memory_records.id DESC" in where
++    assert args == (user_id, "tier_3_session", session_id, NOW, 0.2, 7, 3)
++
++
++async def test_mvp_283_a_filter_that_is_not_given_is_not_in_the_query(recording_cpm, fake_codec) -> None:
++    user_id = uuid4()
++    await PostgresRepository(codec=fake_codec).get_user_records(user_id)
++    [(sql, args)] = recording_cpm.connection.fetched
++    assert args == (user_id, 50, 0)
++    assert ">=" not in sql
++
++
++async def test_mvp_149_every_filter_of_the_summaries_is_in_the_query(recording_cpm, fake_codec) -> None:
++    user_id, session_id, excluded = uuid4(), uuid4(), uuid4()
++    await PostgresRepository(codec=fake_codec).get_user_summaries(
++        user_id, limit=7, exclude_session_id=excluded, session_id=session_id, since=NOW)
++    [(sql, args)] = recording_cpm.connection.fetched
++    where = sql.split("WHERE", 1)[1]
++    for condition in ("user_id = $", "session_id != $", "session_id = $", "session_date >= $"):
++        assert f"session_summaries.{condition}" in where
++    assert "ORDER BY session_summaries.session_date DESC, session_summaries.id DESC" in where
++    assert sorted(map(str, args)) == sorted(map(str, (user_id, excluded, session_id, NOW, 7)))
+diff --git a/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+new file mode 100644
+index 0000000..a66862f
+--- /dev/null
++++ b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+@@ -0,0 +1,241 @@
++"""MVP-061/MVP-283/MVP-149 against the migrated schema (WS-17.6)."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++
++from services.memory_service.src import main as memory_main
++from services.memory_service.src.domain.models import MemoryRecord
++from solace_common.request_context import acting_as_user
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++NOW = datetime(2026, 10, 2, tzinfo=UTC)
++
++
++def _service(phi_codec):
++    runtime = SimpleNamespace(pg_pool=object(), redis=None, phi_codec=phi_codec, event_plane=None)
++    return memory_main.build_memory_service(runtime, memory_main.SETTINGS)
++
++
++async def _store(service, user_id, session_id, text, tier="tier_3_session"):
++    return await service.store_memory(user_id=user_id, session_id=session_id, content=text, content_type="message",
++                                      tier=tier, retention_category="medium_term",
++                                      importance_score=Decimal("0.5"), metadata={"role": "user"})
++
++
++async def _retrieve(service, user_id, **overrides):
++    result = await service.retrieve_memories(**{
++        "user_id": user_id, "session_id": None, "tiers": ["tier_3_session"], "query": None, "limit": 20,
++        "min_importance": Decimal("0"), "time_range_hours": None, **overrides})
++    return result.records
++
++
++async def test_mvp_283_older_session_is_found_after_a_restart(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    old_session, new_session = uuid4(), uuid4()
++    with acting_as_user(str(user_id)):
++        writer = _service(phi_codec)
++        await _store(writer, user_id, old_session, "synthetic note about my sister")
++        for i in range(25):
++            await _store(writer, user_id, new_session, f"synthetic filler {i}")
++        fresh = _service(phi_codec)  # empty process cache, as after a restart
++        result = await fresh.retrieve_memories(user_id=user_id, session_id=old_session, tiers=["tier_3_session"],
++                                               query=None, limit=20, min_importance=Decimal("0"),
++                                               time_range_hours=None)
++        by_query = await _retrieve(_service(phi_codec), user_id, query="sister", limit=5)
++    assert [r.content for r in result.records] == ["synthetic note about my sister"]
++    assert [r.content for r in by_query] == ["synthetic note about my sister"]
++
++
++async def test_mvp_061_a_record_is_read_back_as_it_was_stored(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    record = MemoryRecord(
++        user_id=user_id, session_id=uuid4(), tier="tier_5_semantic", content="synthetic", content_type="note",
++        retention_category="permanent", importance_score=Decimal("0.9"), emotional_valence=Decimal("-0.25"),
++        metadata={"role": "user", "nested": {"seen": [1, 2]}}, created_at=NOW, accessed_at=NOW,
++        retention_strength=Decimal("0.75"), is_safety_critical=True)
++    with acting_as_user(user_id):
++        await _service(phi_codec)._postgres_repo.store_memory_record(record)
++        assert await _retrieve(_service(phi_codec), user_id, tiers=["tier_5_semantic"]) == [record]
++        row = await _service(phi_codec)._postgres_repo.get_memory_record(record.record_id)
++    assert (row["content"], row["record_metadata"]) == (record.content, record.metadata)
++
++
++async def test_mvp_283_each_filter_runs_before_the_limit(cpm_default, seed_users, phi_codec) -> None:
++    """Every filter must find the one oldest row behind three newer rows, with a limit of one."""
++    (user_id,) = await seed_users(1)
++    repo = _service(phi_codec)._postgres_repo
++    wanted = MemoryRecord(user_id=user_id, session_id=uuid4(), tier="tier_5_semantic", content="synthetic wanted",
++                          importance_score=Decimal("0.7"), created_at=NOW)
++    newer = [MemoryRecord(user_id=user_id, session_id=uuid4(), content="synthetic other",
++                          created_at=NOW + timedelta(hours=i)) for i in range(1, 4)]
++    with acting_as_user(user_id):
++        for record in (wanted, *newer):
++            await repo.store_memory_record(record)
++        for filters in ({"tier": wanted.tier}, {"session_id": wanted.session_id},
++                        {"min_importance": Decimal("0.7")}):
++            assert [r["id"] for r in await repo.get_user_records(user_id, **filters, limit=1)] == [
++                wanted.record_id], filters
++        since = await repo.get_user_records(user_id, since=NOW + timedelta(hours=2))
++        assert [r["id"] for r in since] == [newer[2].record_id, newer[1].record_id]
++        assert len(await repo.get_user_records(user_id, since=NOW)) == 4  # the bound is included
++        await repo.archive_record(newer[2].record_id)
++        assert newer[2].record_id not in {r["id"] for r in await repo.get_user_records(user_id)}
++
++
++async def test_mvp_283_the_longest_time_ranges_reach_the_store(cpm_default, seed_users, phi_codec) -> None:
++    """One range that starts in the year 1, and one that no date can express."""
++    (user_id,) = await seed_users(1)
++    year_one = (datetime.now(UTC) - datetime(1, 1, 2, tzinfo=UTC)) // timedelta(hours=1)
++    with acting_as_user(user_id):
++        await _store(_service(phi_codec), user_id, uuid4(), "synthetic note")
++        for hours in (year_one, 10**9):
++            [record] = await _retrieve(_service(phi_codec), user_id, time_range_hours=hours)
++            assert record.content == "synthetic note"
++
++
++async def test_mvp_061_a_query_leaves_no_text_in_the_process(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    with acting_as_user(user_id):
++        await _store(_service(phi_codec), user_id, uuid4(), "synthetic note about my sister")
++        fresh = _service(phi_codec)  # the composed service, with its real search engine
++        assert len(await _retrieve(fresh, user_id, query="sister")) == 1
++        assert fresh._search_engine.get_statistics()["searches"] == 1
++        assert fresh._search_engine._bm25._documents == {}
++        await fresh.delete_user_data(user_id)
++        assert fresh._search_engine._bm25._documents == {}
++        assert await _retrieve(fresh, user_id, query="sister") == []
++
++
++async def test_mvp_283_pages_are_stable_when_rows_share_a_time(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    repo = _service(phi_codec)._postgres_repo
++    ids = [uuid4() for _ in range(9)]
++    with acting_as_user(user_id):
++        for record_id in ids:
++            await repo.store_memory_record(MemoryRecord(record_id=record_id, user_id=user_id, created_at=NOW))
++        pages = [await repo.get_user_records(user_id, limit=2, offset=offset) for offset in range(0, 10, 2)]
++    assert [r["id"] for page in pages for r in page] == sorted(ids, reverse=True)
++
++
++async def test_mvp_149_summary_is_returned_as_tier_4(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    service = _service(phi_codec)
++    with acting_as_user(str(user_id)):
++        await service._postgres_repo.store_session_summary({"session_id": uuid4(), "user_id": user_id,
++                                                            "session_number": 1, "summary_text": "synthetic recap"})
++        result = await _service(phi_codec).retrieve_memories(user_id=user_id, session_id=None,
++                                                             tiers=["tier_4_episodic"], query=None, limit=5,
++                                                             min_importance=Decimal("0"), time_range_hours=None)
++    assert [r.content for r in result.records] == ["synthetic recap"]
++
++
++async def test_mvp_149_a_stored_tier_4_record_is_returned_with_the_summaries(
++        cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    writer, session_ids, now = _service(phi_codec), [uuid4() for _ in range(3)], datetime.now(UTC)
++    with acting_as_user(user_id):
++        await _store(writer, user_id, session_ids[0], "synthetic episode", tier="tier_4_episodic")
++        for number, session_id in enumerate(session_ids, 1):
++            await writer._postgres_repo.store_session_summary({
++                "session_id": session_id, "user_id": user_id, "session_number": number,
++                "summary_text": f"synthetic recap {number}", "session_date": now - timedelta(days=3 - number)})
++        service = _service(phi_codec)
++
++        async def _tier_4(**filters) -> list[str]:
++            return [r.content for r in await _retrieve(service, user_id, tiers=["tier_4_episodic"], **filters)]
++
++        assert await _tier_4() == [
++            "synthetic recap 3", "synthetic recap 2", "synthetic recap 1", "synthetic episode"]
++        assert await _tier_4(session_id=session_ids[0], limit=2) == ["synthetic recap 1", "synthetic episode"]
++        assert await _tier_4(time_range_hours=30) == ["synthetic recap 3", "synthetic recap 2", "synthetic episode"]
++        assert await _tier_4(min_importance=Decimal("0.9")) == []
++        repo = service._postgres_repo
++        assert [s["summary_text"] for s in await repo.get_user_summaries(
++            user_id, limit=1, exclude_session_id=session_ids[2])] == ["synthetic recap 2"]
++
++
++async def test_mvp_149_another_users_rows_are_invisible(cpm_default, seed_users, phi_codec) -> None:
++    owner, other = await seed_users(2)
++    service, session_id = _service(phi_codec), uuid4()
++    with acting_as_user(str(owner)):
++        await _store(service, owner, session_id, "synthetic private note")
++        await service._postgres_repo.store_user_fact({"user_id": owner, "content": "synthetic private fact"})
++        await service._postgres_repo.store_session_summary({
++            "session_id": session_id, "user_id": owner, "session_number": 1, "summary_text": "synthetic"})
++    with acting_as_user(str(other)):
++        assert await service._postgres_repo.get_user_records(owner) == []
++        assert await service._postgres_repo.get_session_records(session_id) == []
++        assert await service._postgres_repo.get_user_facts(owner) == []
++        assert await service._postgres_repo.get_user_summaries(owner) == []
++        assert await _retrieve(service, owner) == []  # not from the owner's process cache either
++
++
++async def test_mvp_061_a_new_session_and_the_profile_survive_a_restart(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    writer = _service(phi_codec)
++    with acting_as_user(user_id):
++        session_id = (await writer.start_session(user_id, "therapeutic", {})).session_id
++        for text in ("i work as a synthetic gardener", "synthetic two", "synthetic three", "synthetic four"):
++            await writer.add_message(user_id=user_id, session_id=session_id, role="user", content=text,
++                                     emotion_detected=None, importance_override=None, metadata={})
++        await writer.end_session(user_id, session_id, trigger_consolidation=True, include_summary=False)
++        fresh = _service(phi_codec)
++        started = await fresh.start_session(user_id, "therapeutic", {})
++        profile = await fresh.get_user_profile(user_id, include_knowledge_graph=True, include_session_history=True,
++                                               session_limit=10)
++        records = await fresh._postgres_repo.get_session_records(session_id)
++        first = await fresh._postgres_repo.get_session_records(session_id, limit=1)
++    assert started.session_number == 2
++    assert started.previous_session_summary.startswith("Session with 4 exchanges.")
++    [recent] = profile.recent_sessions
++    assert UUID(recent["session_id"]) == session_id
++    assert started.previous_session_summary.startswith(recent["summary"])
++    facts = [r.content for r in writer._tier_5_semantic[user_id]]
++    assert sorted(profile.knowledge_graph["facts"]) == sorted(facts)
++    assert profile.knowledge_graph["nodes"] == len(facts)
++    assert [r["content"] for r in records] == [
++        "i work as a synthetic gardener", "synthetic two", "synthetic three", "synthetic four"]
++    assert [r["content"] for r in first] == ["i work as a synthetic gardener"]
++
++
++async def test_mvp_061_facts_are_the_most_important_first(cpm_default, seed_users, phi_codec) -> None:
++    (user_id,) = await seed_users(1)
++    service, session_id = _service(phi_codec), uuid4()
++    repo = service._postgres_repo
++    with acting_as_user(user_id):
++        await _store(service, user_id, None, "synthetic semantic note", tier="tier_5_semantic")
++        archived = await repo.store_user_fact({"user_id": user_id, "content": "synthetic archived"})
++        await repo.archive_record(archived)
++        for text, importance in (("low", "0.3"), ("high", "0.9"), ("middle", "0.6"), ("middle, newer", "0.6")):
++            await repo.store_user_fact({"user_id": user_id, "content": text, "importance": Decimal(importance),
++                                        "category": "occupation", "source_session_id": session_id})
++        facts = await repo.get_user_facts(user_id)
++        assert [f["content"] for f in facts] == ["high", "middle, newer", "middle", "low"]
++        assert facts[0]["record_metadata"] == {"category": "occupation", "source_session_id": str(session_id)}
++        assert [f["content"] for f in await repo.get_user_facts(user_id, limit=1)] == ["high"]
++
++
++@pytest.mark.parametrize("damage", ["content = 'enc:v1:test-k1:AAAA'", "record_metadata = '{}'::jsonb",
++                                    "user_id = $2"])
++async def test_mvp_061_an_unreadable_row_fails_the_read(
++        cpm_default, seed_users, phi_codec, superuser_conn, damage) -> None:
++    """Damaged, never written by the codec, or moved to another user: no row is left out silently."""
++    user_id, other = await seed_users(2)
++    service = _service(phi_codec)
++    with acting_as_user(user_id):
++        stored = await _store(service, user_id, uuid4(), "synthetic")
++        await _store(service, user_id, uuid4(), "synthetic good")
++    moved = (other,) if "$2" in damage else ()
++    await superuser_conn.execute(
++        f"UPDATE memory_records SET {damage} WHERE id = $1", stored.record_id, *moved)  # noqa: S608
++    reader = moved[0] if moved else user_id
++    with acting_as_user(reader), pytest.raises(Exception) as exc_info:
++        await _retrieve(service, reader)
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert type(exc_info.value.__cause__).__name__ == "PHIDecryptError"

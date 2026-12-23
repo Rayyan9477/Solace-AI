@@ -1,0 +1,699 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.11-report.md b/docs/mvp/exec-state/reports/WS-18.11-report.md
+new file mode 100644
+index 0000000..89316f7
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.11-report.md
+@@ -0,0 +1,60 @@
++# WS-18.11: event-time bucketing and UTC query times (MVP-237, MVP-241)
++
++Base tree `998e61cb2ee183de9f27e816f195642ed89af1e6`, head tree `c7585916702cdbff0d954f8a40c20f3832c38ca2`.
++
++## Files (under services/analytics-service)
++
++- `src/aggregations.py`: `as_utc`; `record` converts to UTC, reads future times as now, drops and counts a record
++  whose bucket is pruned at once (no `KeyError`); `records_dropped` / `records_clamped`; `timestamp=` on every
++  `record_*` and `track_*`; `get_aggregated` normalises its bounds.
++- `src/consumer.py`: `from_raw` normalises the timestamp; every `_handle_*` passes it on.
++- `src/api.py`: `_as_utc` on `MetricQueryRequest`, `TimeRangeRequest` and the `/reports/generate` times.
++- `src/reports.py`: `ReportTimeRange.custom` normalises.
++- `tests/test_mvp_237_event_time.py` (new, 23 cases). No existing test was edited.
++
++## Evidence
++
++- RED (base code): `19 failed, 4 passed`; includes `KeyError: 'm:minute:...'` for the back-dated record.
++- GREEN: `23 passed`.
++- Regression: `services/analytics-service/tests` 395 passed; `tests/bootstrap/test_service_conformance.py` 21 passed.
++- Ruff: the source files already had 53 findings at base and have 56 now; the 3 new ones are UP017
++  (`timezone.utc`), the style the file already uses.
++
++## Rulings (proposed)
++
++- An event time more than 5 minutes ahead is read as now and counted in `records_clamped` - a far-future window
++  would push real windows out of the store - cost if wrong: one statistic.
++- A time up to 5 minutes ahead is also bucketed at now, without being counted - queries that end now would hide a
++  crisis from a producer with a fast clock - cost if wrong: its bucket is up to 5 minutes early.
++- A time that UTC conversion would push off the calendar is held at the first or last instant - `OverflowError`
++  is not caught by `handle_event` and would be retried, or give a 500 on a query - cost if wrong: a nonsense
++  time is read as the nearest real one.
++
++## Hand-offs
++
++None new. For WS-18.18 (retention): events are now bucketed at their own time, so a replayed event older than the
++1000 kept minute windows of its metric is lost, where it used to be counted at arrival time. If newer events came
++first, the late record is refused (`records_dropped`, and logged by metric name). In an oldest-first replay, the
++Kafka order, newer windows evict the older ones (`records_evicted`, not logged). This includes crisis counts on the staff dashboard. `event_totals` still counts by
++arrival (WS-18.19).
++
++## Not verified
++
++- No run against a real broker (brief: no real infra).
++- A record counts once per metric write, so one event can add several to `records_dropped` / `records_clamped`.
++
++## Fix round 1
++
++RED tree `3e3f70a4e9999ab92288f25e2942686bbf8434af` (tests only). The head tree is in the return message.
++
++- **R0-SPEC-1 (closed):** `test_mvp_241_the_store_reads_naive_times_as_utc` passes a naive time to `record` and naive
++  bounds to `get_aggregated`. The code was already right, so the RED is by mutation on a copy: without `as_utc` on
++  `start_time` 1 failed, on `end_time` 2 failed, on `timestamp` 2 failed; unmutated copy 27 passed.
++- **R0-CORRECT-1 (closed):** new store statistic `records_evicted`, the records in every window that pruning removes,
++  shown in `/stats`. `total_records` minus `records_evicted` is what the store holds. Tests: replay beyond the cap in
++  both orders, and a late label set that evicts a window of 10 records. RED `3 failed, 24 passed`; GREEN `27 passed`.
++  Counting 0, or 1 per window, fails the tests. The hand-off to WS-18.18 above is corrected.
++- Regression: `services/analytics-service/tests` 399 passed; `tests/bootstrap/test_service_conformance.py` 21 passed.
++- Files: `src/aggregations.py`, `tests/test_mvp_237_event_time.py` (27 cases now), this report.
++- Ruling (proposed): evictions are counted, not logged - a full store evicts a window in normal running, so a log line
++  would be noise - cost if wrong: one log line to add.
+diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
+index 730eedb..5f0847a 100644
+--- a/services/analytics-service/src/aggregations.py
++++ b/services/analytics-service/src/aggregations.py
+@@ -27,6 +27,21 @@ logger = structlog.get_logger(__name__)
+ 
+ T = TypeVar("T")
+ 
++# A producer clock this far ahead is ordinary skew; further ahead is counted as clamped.
++_MAX_CLOCK_SKEW = timedelta(minutes=5)
++
++
++def as_utc(dt: datetime) -> datetime:
++    """Read a naive datetime as UTC and convert an aware one to UTC."""
++    if dt.utcoffset() is None:
++        return dt.replace(tzinfo=timezone.utc)
++    try:
++        return dt.astimezone(timezone.utc)
++    except OverflowError:
++        # Only the first and last day of the calendar can leave it by conversion.
++        bound = datetime.min if dt.year == 1 else datetime.max
++        return bound.replace(tzinfo=timezone.utc)
++
+ 
+ class AggregationWindow(str, Enum):
+     """Time windows for metric aggregation."""
+@@ -256,7 +271,13 @@ class MetricsStore:
+         self._buckets: dict[str, dict[str, MetricBucket]] = defaultdict(dict)
+         self._max_windows = max_windows_per_metric
+         self._lock = asyncio.Lock()
+-        self._stats = {"total_records": 0, "metrics_tracked": 0}
++        self._stats = {
++            "total_records": 0,
++            "metrics_tracked": 0,
++            "records_dropped": 0,
++            "records_evicted": 0,
++            "records_clamped": 0,
++        }
+         logger.info("metrics_store_initialized", max_windows=max_windows_per_metric)
+ 
+     async def record(
+@@ -267,8 +288,19 @@ class MetricsStore:
+         labels: dict[str, str] | None = None,
+         window_type: AggregationWindow = AggregationWindow.MINUTE,
+     ) -> None:
+-        """Record a metric value."""
+-        ts = timestamp or datetime.now(timezone.utc)
++        """Record a metric value at the time it happened (naive means UTC).
++
++        A time in the future is read as now: its window would be hidden from queries that
++        end now, and would push real windows out of the store. A record older than every
++        kept window of a full metric is dropped and counted.
++        """
++        now = datetime.now(timezone.utc)
++        ts = as_utc(timestamp) if timestamp else now
++        if ts > now:
++            if ts - now > _MAX_CLOCK_SKEW:
++                self._stats["records_clamped"] += 1
++                logger.warning("metric_time_in_future", metric_name=metric_name)
++            ts = now
+         labels = labels or {}
+ 
+         window = self._create_window(ts, window_type)
+@@ -285,25 +317,40 @@ class MetricsStore:
+                 )
+                 await self._prune_old_windows(metric_name)
+ 
+-        bucket = self._buckets[metric_name][bucket_key]
++            bucket = self._buckets[metric_name].get(bucket_key)
++
++        if bucket is None:
++            self._stats["records_dropped"] += 1
++            logger.warning("metric_record_dropped", metric_name=metric_name)
++            return
+         await bucket.add(value)
+         self._stats["total_records"] += 1
+ 
+-    async def record_counter(self, metric_name: str, labels: dict[str, str] | None = None) -> None:
++    async def record_counter(
++        self, metric_name: str, labels: dict[str, str] | None = None, timestamp: datetime | None = None
++    ) -> None:
+         """Increment a counter metric."""
+-        await self.record(metric_name, Decimal("1"), labels=labels)
++        await self.record(metric_name, Decimal("1"), timestamp=timestamp, labels=labels)
+ 
+     async def record_gauge(
+-        self, metric_name: str, value: Decimal, labels: dict[str, str] | None = None
++        self,
++        metric_name: str,
++        value: Decimal,
++        labels: dict[str, str] | None = None,
++        timestamp: datetime | None = None,
+     ) -> None:
+         """Record a gauge metric value."""
+-        await self.record(metric_name, value, labels=labels)
++        await self.record(metric_name, value, timestamp=timestamp, labels=labels)
+ 
+     async def record_timing(
+-        self, metric_name: str, duration_ms: int, labels: dict[str, str] | None = None
++        self,
++        metric_name: str,
++        duration_ms: int,
++        labels: dict[str, str] | None = None,
++        timestamp: datetime | None = None,
+     ) -> None:
+         """Record a timing metric in milliseconds."""
+-        await self.record(metric_name, Decimal(duration_ms), labels=labels)
++        await self.record(metric_name, Decimal(duration_ms), timestamp=timestamp, labels=labels)
+ 
+     async def get_aggregated(
+         self,
+@@ -324,8 +371,8 @@ class MetricsStore:
+         if metric_name not in self._buckets:
+             return []
+ 
+-        end_time = end_time or datetime.now(timezone.utc)
+-        start_time = start_time or (end_time - timedelta(hours=24))
++        end_time = as_utc(end_time) if end_time else datetime.now(timezone.utc)
++        start_time = as_utc(start_time) if start_time else end_time - timedelta(hours=24)
+         requested_rank = _GRANULARITY_RANK[window_type]
+ 
+         rollups: dict[tuple[datetime, str], _RollupAccumulator] = {}
+@@ -388,14 +435,17 @@ class MetricsStore:
+         return all(bucket_labels.get(k) == v for k, v in filter_labels.items())
+ 
+     async def _prune_old_windows(self, metric_name: str) -> None:
+-        """Remove oldest windows if over limit."""
++        """Remove oldest windows if over limit, and count the records that leave with them.
++
++        `total_records` minus `records_evicted` is what the store still holds.
++        """
+         if len(self._buckets[metric_name]) > self._max_windows:
+             sorted_keys = sorted(
+                 self._buckets[metric_name].keys(),
+                 key=lambda k: self._buckets[metric_name][k].window.start,
+             )
+             for key in sorted_keys[: len(sorted_keys) - self._max_windows]:
+-                del self._buckets[metric_name][key]
++                self._stats["records_evicted"] += self._buckets[metric_name].pop(key).count
+ 
+ 
+ class AnalyticsAggregator:
+@@ -413,11 +463,16 @@ class AnalyticsAggregator:
+         return self._store
+ 
+     async def track_session_event(
+-        self, event_type: str, user_id: UUID, session_id: UUID | None, metadata: dict[str, Any]
++        self,
++        event_type: str,
++        user_id: UUID,
++        session_id: UUID | None,
++        metadata: dict[str, Any],
++        timestamp: datetime | None = None,
+     ) -> None:
+         """Track a session-related event."""
+         labels = {"event_type": event_type}
+-        await self._store.record_counter(f"events.{event_type}", labels=labels)
++        await self._store.record_counter(f"events.{event_type}", labels=labels, timestamp=timestamp)
+ 
+         async with self._lock:
+             self._event_counts[event_type] += 1
+@@ -427,6 +482,7 @@ class AnalyticsAggregator:
+                 "session.duration_ms",
+                 int(metadata["duration_seconds"] * 1000),
+                 labels={"event_type": event_type},
++                timestamp=timestamp,
+             )
+ 
+         if "generation_time_ms" in metadata:
+@@ -434,27 +490,34 @@ class AnalyticsAggregator:
+                 "response.generation_time_ms",
+                 metadata["generation_time_ms"],
+                 labels={"model": metadata.get("model_used", "unknown")},
++                timestamp=timestamp,
+             )
+ 
+         logger.debug("session_event_tracked", event_type=event_type, user_id=str(user_id))
+ 
+-    async def track_safety_assessment(self, risk_level: str, detection_layer: int) -> None:
++    async def track_safety_assessment(
++        self, risk_level: str, detection_layer: int, timestamp: datetime | None = None
++    ) -> None:
+         """Count one completed safety assessment (canonical: safety.assessment.completed).
+ 
+         Each metric is counted from its OWN canonical event so a single incident — which
+         emits BOTH an assessment.completed and a crisis.detected — is not double-counted.
+         """
+         labels = {"risk_level": risk_level, "detection_layer": str(detection_layer)}
+-        await self._store.record_counter("safety.assessments", labels=labels)
++        await self._store.record_counter("safety.assessments", labels=labels, timestamp=timestamp)
+         logger.info("safety_assessment_tracked", risk_level=risk_level, detection_layer=detection_layer)
+ 
+-    async def track_crisis_event(self, crisis_level: str, detection_layer: int) -> None:
++    async def track_crisis_event(
++        self, crisis_level: str, detection_layer: int, timestamp: datetime | None = None
++    ) -> None:
+         """Count one detected crisis (canonical: safety.crisis.detected)."""
+         labels = {"risk_level": crisis_level, "detection_layer": str(detection_layer)}
+-        await self._store.record_counter("safety.crisis_events", labels=labels)
++        await self._store.record_counter("safety.crisis_events", labels=labels, timestamp=timestamp)
+         logger.info("crisis_event_tracked", crisis_level=crisis_level, detection_layer=detection_layer)
+ 
+-    async def track_escalation(self, priority: str = "unknown", crisis_level: str = "NONE") -> None:
++    async def track_escalation(
++        self, priority: str = "unknown", crisis_level: str = "NONE", timestamp: datetime | None = None
++    ) -> None:
+         """Count one triggered escalation (canonical: safety.escalation.triggered).
+ 
+         This is the AUTHORITATIVE "an escalation was actually triggered" signal — emitted
+@@ -464,29 +527,40 @@ class AnalyticsAggregator:
+         both under-count direct escalations and over-count when auto-escalation is off).
+         """
+         labels = {"priority": priority, "risk_level": crisis_level}
+-        await self._store.record_counter("safety.escalations", labels=labels)
++        await self._store.record_counter("safety.escalations", labels=labels, timestamp=timestamp)
+         logger.info("escalation_tracked", priority=priority, crisis_level=crisis_level)
+ 
+     async def track_therapy_event(
+-        self, modality: str, technique: str, engagement_score: Decimal | None
++        self,
++        modality: str,
++        technique: str,
++        engagement_score: Decimal | None,
++        timestamp: datetime | None = None,
+     ) -> None:
+         """Track a therapy-related event."""
+         labels = {"modality": modality, "technique": technique}
+-        await self._store.record_counter("therapy.interventions", labels=labels)
++        await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
+ 
+         if engagement_score is not None:
+-            await self._store.record_gauge("therapy.engagement_score", engagement_score, labels=labels)
++            await self._store.record_gauge(
++                "therapy.engagement_score", engagement_score, labels=labels, timestamp=timestamp
++            )
+ 
+     async def track_diagnosis_event(
+-        self, assessment_type: str, severity: str, stepped_care_level: int
++        self,
++        assessment_type: str,
++        severity: str,
++        stepped_care_level: int,
++        timestamp: datetime | None = None,
+     ) -> None:
+         """Track a diagnosis-related event."""
+         labels = {"assessment_type": assessment_type, "severity": severity}
+-        await self._store.record_counter("diagnosis.assessments", labels=labels)
++        await self._store.record_counter("diagnosis.assessments", labels=labels, timestamp=timestamp)
+         await self._store.record_gauge(
+             "diagnosis.stepped_care_level",
+             Decimal(stepped_care_level),
+             labels={"assessment_type": assessment_type},
++            timestamp=timestamp,
+         )
+ 
+     async def get_event_summary(self) -> dict[str, int]:
+diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
+index 3ab8730..03572b4 100644
+--- a/services/analytics-service/src/api.py
++++ b/services/analytics-service/src/api.py
+@@ -29,6 +29,7 @@ try:
+         AggregatedMetric,
+         AnalyticsAggregator,
+         MetricsStore,
++        as_utc,
+     )
+     from .reports import (
+         Report,
+@@ -44,6 +45,7 @@ except ImportError:
+         AggregatedMetric,
+         AnalyticsAggregator,
+         MetricsStore,
++        as_utc,
+     )
+     from reports import (
+         Report,
+@@ -148,6 +150,11 @@ def set_dependencies(
+     _analytics_consumer = consumer
+ 
+ 
++def _as_utc(dt: datetime | None) -> datetime | None:
++    """A caller's time in UTC; naive means UTC."""
++    return None if dt is None else as_utc(dt)
++
++
+ class TimeRangeRequest(BaseModel):
+     """Request model for time range specification."""
+     start_time: datetime | None = Field(
+@@ -163,6 +170,8 @@ class TimeRangeRequest(BaseModel):
+         description="Reporting period.",
+     )
+ 
++    _utc = field_validator("start_time", "end_time")(_as_utc)
++
+     def to_report_time_range(self) -> ReportTimeRange:
+         """Convert to ReportTimeRange."""
+         now = datetime.now(timezone.utc)
+@@ -185,6 +194,8 @@ class MetricQueryRequest(BaseModel):
+     end_time: datetime | None = None
+     labels: dict[str, str] = Field(default_factory=dict)
+ 
++    _utc = field_validator("start_time", "end_time")(_as_utc)
++
+ 
+ class MetricResponse(BaseModel):
+     """Response model for metric data."""
+@@ -481,8 +492,8 @@ async def generate_report(
+ 
+     now = datetime.now(timezone.utc)
+     time_range = ReportTimeRange.custom(
+-        start=start_time or (now - timedelta(days=1)),
+-        end=end_time or now,
++        start=_as_utc(start_time) or (now - timedelta(days=1)),
++        end=_as_utc(end_time) or now,
+     )
+ 
+     report = await report_service.generate_report(rt, time_range, use_cache=use_cache)
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index c9edbbd..52e2b41 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -24,9 +24,9 @@ from solace_events.errors import NonRetryableEventError
+ from solace_events.schemas import BaseEvent
+ 
+ try:
+-    from .aggregations import AnalyticsAggregator
++    from .aggregations import AnalyticsAggregator, as_utc
+ except ImportError:
+-    from aggregations import AnalyticsAggregator
++    from aggregations import AnalyticsAggregator, as_utc
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -86,7 +86,7 @@ class AnalyticsEvent:
+             category=category,
+             user_id=cls._safe_uuid(data.get("user_id"), "user_id"),
+             session_id=session_id,
+-            timestamp=datetime.fromisoformat(metadata.get("timestamp", datetime.now(timezone.utc).isoformat())),
++            timestamp=as_utc(datetime.fromisoformat(metadata.get("timestamp", datetime.now(timezone.utc).isoformat()))),
+             correlation_id=cls._safe_uuid(metadata.get("correlation_id"), "correlation_id"),
+             source_service=metadata.get("source_service", "unknown"),
+             payload=data,
+@@ -267,6 +267,7 @@ class AnalyticsEventProcessor:
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
++            timestamp=event.timestamp,
+         )
+ 
+     async def _handle_safety_event(self, event: AnalyticsEvent) -> None:
+@@ -289,15 +290,16 @@ class AnalyticsEventProcessor:
+ 
+         if event.event_type == "safety.crisis.detected":
+             crisis_level = str(payload.get("crisis_level") or payload.get("risk_level") or "NONE")
+-            await self._aggregator.track_crisis_event(crisis_level, detection_layer)
++            await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
+         elif event.event_type == "safety.escalation.triggered":
+             await self._aggregator.track_escalation(
+                 priority=str(payload.get("priority", "unknown")),
+                 crisis_level=str(payload.get("crisis_level", "NONE")),
++                timestamp=event.timestamp,
+             )
+         elif event.event_type == "safety.assessment.completed":
+             risk_level = str(payload.get("risk_level") or payload.get("crisis_level") or "NONE")
+-            await self._aggregator.track_safety_assessment(risk_level, detection_layer)
++            await self._aggregator.track_safety_assessment(risk_level, detection_layer, timestamp=event.timestamp)
+         else:
+             # Other safety.* events (crisis.resolved, incident.*, plan.*,
+             # risk.level_changed, ...) are not clinical counters here — ignore them so
+@@ -314,6 +316,7 @@ class AnalyticsEventProcessor:
+             modality=str(modality),
+             technique=str(technique),
+             engagement_score=engagement_decimal,
++            timestamp=event.timestamp,
+         )
+ 
+     async def _handle_diagnosis_event(self, event: AnalyticsEvent) -> None:
+@@ -325,6 +328,7 @@ class AnalyticsEventProcessor:
+             assessment_type=event.event_type,
+             severity=str(severity),
+             stepped_care_level=int(stepped_care),
++            timestamp=event.timestamp,
+         )
+ 
+     async def _handle_memory_event(self, event: AnalyticsEvent) -> None:
+@@ -340,6 +344,7 @@ class AnalyticsEventProcessor:
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
++            timestamp=event.timestamp,
+         )
+ 
+     async def _handle_personality_event(self, event: AnalyticsEvent) -> None:
+@@ -355,6 +360,7 @@ class AnalyticsEventProcessor:
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
++            timestamp=event.timestamp,
+         )
+ 
+     async def _handle_system_event(self, event: AnalyticsEvent) -> None:
+diff --git a/services/analytics-service/src/reports.py b/services/analytics-service/src/reports.py
+index 5c34522..513361f 100644
+--- a/services/analytics-service/src/reports.py
++++ b/services/analytics-service/src/reports.py
+@@ -22,9 +22,9 @@ from pydantic import BaseModel, Field, ConfigDict
+ import structlog
+ 
+ try:
+-    from .aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow
++    from .aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow, as_utc
+ except ImportError:
+-    from aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow
++    from aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow, as_utc
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -98,8 +98,8 @@ class ReportTimeRange:
+ 
+     @classmethod
+     def custom(cls, start: datetime, end: datetime) -> ReportTimeRange:
+-        """Create custom time range."""
+-        return cls(start=start, end=end, period=ReportPeriod.CUSTOM)
++        """Create custom time range; naive times mean UTC."""
++        return cls(start=as_utc(start), end=as_utc(end), period=ReportPeriod.CUSTOM)
+ 
+     @property
+     def duration_hours(self) -> float:
+diff --git a/services/analytics-service/tests/test_mvp_237_event_time.py b/services/analytics-service/tests/test_mvp_237_event_time.py
+new file mode 100644
+index 0000000..a8e1cf7
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_237_event_time.py
+@@ -0,0 +1,199 @@
++"""MVP-237 / MVP-241: event-time bucketing and UTC-normalised queries (WS-18.11)."""
++from __future__ import annotations
++
++import asyncio
++import sys
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++from aggregations import AggregationWindow, MetricsStore  # noqa: E402
++from api import MetricQueryRequest, TimeRangeRequest, router, set_dependencies  # noqa: E402
++from consumer import AnalyticsEvent  # noqa: E402
++from reports import ReportTimeRange  # noqa: E402
++from solace_security.auth import TokenType  # noqa: E402
++from solace_security.middleware import AuthenticatedUser, get_current_user  # noqa: E402
++
++IST = timezone(timedelta(hours=5, minutes=30))
++
++
++def _raw(event_type: str, stamp: str, **payload) -> dict:
++    return {"event_type": event_type, "user_id": str(uuid4()), "session_id": str(uuid4()),
++            "metadata": {"event_id": str(uuid4()), "timestamp": stamp, "correlation_id": str(uuid4()),
++                         "source_service": "test-service"},
++            **payload}
++
++
++def _crisis(at: datetime) -> dict:
++    return _raw("safety.crisis.detected", at.isoformat(), crisis_level="HIGH", detection_layer=1)
++
++
++def _client(analytics_aggregator, report_service, analytics_consumer) -> TestClient:
++    app = FastAPI()
++    app.include_router(router)
++    set_dependencies(analytics_aggregator, report_service, analytics_consumer)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"])
++    return TestClient(app, raise_server_exceptions=False)
++
++
++async def _windows(store, name: str, start: datetime, end: datetime) -> list:
++    return await store.get_aggregated(name, window_type=AggregationWindow.MINUTE, start_time=start, end_time=end)
++
++
++async def test_mvp_237_event_lands_in_the_bucket_of_its_own_time(analytics_consumer, analytics_aggregator) -> None:
++    stamped = datetime.now(timezone.utc) - timedelta(days=3)
++    assert await analytics_consumer.process_event(_crisis(stamped)) is True
++    store, now = analytics_aggregator.store, datetime.now(timezone.utc)
++    recent = await store.get_aggregated("safety.crisis_events", window_type=AggregationWindow.HOUR,
++                                        start_time=now - timedelta(hours=1), end_time=now)
++    then = await store.get_aggregated("safety.crisis_events", window_type=AggregationWindow.HOUR,
++                                      start_time=stamped - timedelta(minutes=5), end_time=stamped + timedelta(minutes=5))
++    assert recent == [] and sum(m.count for m in then) == 1
++
++
++@pytest.mark.parametrize(("event_type", "payload", "metrics"), [
++    ("session.ended", {"duration_seconds": 60, "generation_time_ms": 5},
++     ["events.session.ended", "session.duration_ms", "response.generation_time_ms"]),
++    ("safety.assessment.completed", {"risk_level": "LOW"}, ["safety.assessments"]),
++    ("safety.escalation.triggered", {"priority": "high"}, ["safety.escalations"]),
++    ("safety.crisis.detected", {"crisis_level": "HIGH"}, ["safety.crisis_events"]),
++    ("therapy.intervention.delivered", {"modality": "CBT", "user_engagement_score": "0.5"},
++     ["therapy.interventions", "therapy.engagement_score"]),
++    ("diagnosis.completed", {"stepped_care_level": 2},
++     ["diagnosis.assessments", "diagnosis.stepped_care_level"]),
++    ("memory.stored", {}, ["events.memory.stored"]),
++    ("personality.assessed", {}, ["events.personality.assessed"]),
++])
++async def test_mvp_237_every_category_records_at_event_time(
++    analytics_consumer, analytics_aggregator, event_type, payload, metrics
++) -> None:
++    stamped = datetime.now(timezone.utc) - timedelta(days=3)
++    assert await analytics_consumer.process_event(_raw(event_type, stamped.isoformat(), **payload)) is True
++    for name in metrics:
++        found = await _windows(analytics_aggregator.store, name, stamped - timedelta(days=1),
++                               datetime.now(timezone.utc) + timedelta(minutes=1))
++        assert [m.window_start for m in found] == [stamped.replace(second=0, microsecond=0)], name
++
++
++async def test_mvp_237_back_dated_record_beyond_the_cap_is_dropped_not_crashed() -> None:
++    store = MetricsStore(max_windows_per_metric=100)
++    now = datetime.now(timezone.utc)
++    for minute in range(100):
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute))
++    await store.record("m", Decimal(1), timestamp=now - timedelta(days=1))
++    stats = await store.get_statistics()
++    assert stats["records_dropped"] == 1
++    assert stats["total_records"] == 100 and stats["buckets_by_metric"]["m"] == 100
++
++
++@pytest.mark.parametrize(("minutes", "evicted", "dropped"), [
++    (range(8, 0, -1), 5, 0),  # oldest first, as Kafka replays a partition: older windows leave with their records
++    (range(1, 9), 0, 5),  # newest first: the late records themselves are refused
++])
++async def test_mvp_237_every_record_that_leaves_the_store_is_counted(minutes, evicted, dropped) -> None:
++    store = MetricsStore(max_windows_per_metric=3)
++    now = datetime.now(timezone.utc)
++    for minute in minutes:
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute))
++    stats = await store.get_statistics()
++    kept = sum(m.count for m in await _windows(store, "m", now - timedelta(hours=1), now))
++    assert kept == 3
++    assert (stats["records_evicted"], stats["records_dropped"]) == (evicted, dropped)
++    assert stats["total_records"] - stats["records_evicted"] == kept
++
++
++async def test_mvp_237_eviction_counts_the_records_and_not_the_buckets() -> None:
++    store = MetricsStore(max_windows_per_metric=2)
++    assert (await store.get_statistics())["records_evicted"] == 0
++    now = datetime.now(timezone.utc)
++    for _ in range(10):
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "HIGH"})
++    await store.record("m", Decimal(1), timestamp=now)
++    await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "LOW"})
++    stats = await store.get_statistics()
++    assert stats["total_records"] == 12 and stats["records_evicted"] == 10 and stats["records_dropped"] == 0
++
++
++@pytest.mark.parametrize("ahead", [timedelta(minutes=6), timedelta(days=365)])
++async def test_mvp_237_far_future_time_is_read_as_now(ahead) -> None:
++    store = MetricsStore(max_windows_per_metric=1)
++    before = datetime.now(timezone.utc)
++    await store.record("m", Decimal(1), timestamp=before + ahead)
++    after = datetime.now(timezone.utc)
++    found = await _windows(store, "m", before - timedelta(minutes=1), after + timedelta(minutes=1))
++    assert sum(m.count for m in found) == 1
++    assert found[0].window_start <= after
++    assert (await store.get_statistics())["records_clamped"] == 1
++
++
++async def test_mvp_237_small_clock_skew_is_visible_at_once_and_not_counted() -> None:
++    store = MetricsStore()
++    await store.record("m", Decimal(1), timestamp=datetime.now(timezone.utc) + timedelta(minutes=4))
++    now = datetime.now(timezone.utc)
++    assert sum(m.count for m in await _windows(store, "m", now - timedelta(hours=1), now)) == 1
++    assert (await store.get_statistics())["records_clamped"] == 0
++
++
++async def test_mvp_241_other_zones_are_converted_before_bucketing() -> None:
++    store = MetricsStore()
++    at = (datetime.now(timezone.utc) - timedelta(days=2)).replace(hour=10, minute=15)
++    await store.record("m", Decimal(1), timestamp=at.astimezone(IST), window_type=AggregationWindow.HOUR)
++    found = await store.get_aggregated("m", window_type=AggregationWindow.HOUR,
++                                       start_time=(at - timedelta(hours=1)).astimezone(IST),
++                                       end_time=(at + timedelta(hours=1)).replace(tzinfo=None))
++    assert [m.window_start for m in found] == [at.replace(minute=0, second=0, microsecond=0)]
++    assert found[0].window_start.utcoffset() == timedelta(0)
++
++
++async def test_mvp_241_the_store_reads_naive_times_as_utc() -> None:
++    store = MetricsStore()
++    at = (datetime.now(timezone.utc) - timedelta(days=2)).replace(hour=10, minute=15, second=0, microsecond=0)
++    naive = at.replace(tzinfo=None)
++    await store.record("m", Decimal(1), timestamp=naive)
++    found = await _windows(store, "m", naive - timedelta(minutes=1), naive + timedelta(minutes=1))
++    assert [m.window_start for m in found] == [at]
++    assert found[0].window_start.utcoffset() == timedelta(0)
++    assert await _windows(store, "m", naive + timedelta(minutes=1), naive + timedelta(hours=1)) == []
++
++
++@pytest.mark.parametrize("stamp", ["2026-01-02T10:15:00", "2026-01-02T15:45:00+05:30", "2026-01-02T10:15:00Z"])
++def test_mvp_241_event_timestamps_are_read_as_utc(stamp) -> None:
++    event = AnalyticsEvent.from_raw(_raw("session.started", stamp))
++    assert event.timestamp == datetime(2026, 1, 2, 10, 15, tzinfo=timezone.utc)
++    assert event.timestamp.utcoffset() == timedelta(0)
++
++
++@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59.999999-05:00",
++                                   "9999-12-31T23:59:59.999999+00:00"])
++async def test_mvp_241_extreme_event_times_do_not_overflow(analytics_consumer, stamp) -> None:
++    assert await analytics_consumer.process_event(_raw("session.started", stamp)) is True
++
++
++@pytest.mark.parametrize("given", [datetime(2026, 1, 2, 10, 15), datetime(2026, 1, 2, 15, 45, tzinfo=IST)])
++def test_mvp_241_request_and_report_models_hold_utc(given) -> None:
++    expected = datetime(2026, 1, 2, 10, 15, tzinfo=timezone.utc)
++    query = MetricQueryRequest(metric_name="m", start_time=given, end_time=given)
++    ranged = TimeRangeRequest(start_time=given, end_time=given)
++    custom = ReportTimeRange.custom(given, given)
++    for value in (query.start_time, query.end_time, ranged.start_time, ranged.end_time, custom.start, custom.end):
++        assert value == expected and value.utcoffset() == timedelta(0)
++
++
++def test_mvp_241_naive_query_times_are_utc(analytics_aggregator, report_service, analytics_consumer) -> None:
++    client = _client(analytics_aggregator, report_service, analytics_consumer)
++    asyncio.run(analytics_consumer.process_event(_crisis(datetime.now(timezone.utc))))
++    naive_start = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(tzinfo=None).isoformat()
++    query = client.post("/api/v1/analytics/metrics/query",
++                        json={"metric_name": "safety.crisis_events", "window": "hour", "start_time": naive_start})
++    assert query.status_code == 200 and query.json()["total"] == 1
++    report = client.post(f"/api/v1/analytics/reports/generate?report_type=safety_overview&start_time={naive_start}")
++    assert report.status_code == 200
++    assert report.json()["time_range_start"].startswith(naive_start)
++    assert report.json()["time_range_start"].endswith(("Z", "+00:00"))
