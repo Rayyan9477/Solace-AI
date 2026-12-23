@@ -1,0 +1,800 @@
+diff --git a/docs/mvp/exec-state/reports/WS-13.15-report.md b/docs/mvp/exec-state/reports/WS-13.15-report.md
+new file mode 100644
+index 0000000..a3733ff
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.15-report.md
+@@ -0,0 +1,110 @@
++# WS-13.15 report: audit trail for the alert lifecycle
++
++Status: done, held patch (early W3), on top of WS-09.9 to 09.12. Base tree `f1340b044784680e3a62eecba4d20ab86dd147ce`.
++The head tree is in `snapshots.log` under `WS-13.15:head`. No row is written in a running service until WS-04.10 calls
++`configure_service_audit`; until then each call only counts as unconfigured.
++
++## Files (all in `services/notification-service/`)
++
++- `src/domain/crisis_paging.py`: one row per page attempt, in a `finally` of `_send`, after `record_attempt`
++- `src/api.py`: one row per acknowledgement (link or clinician) and per resolve; fallback stubs for the audit names
++- `tests/test_mvp_091_alert_audit.py` (new, 35 cases)
++
++The `_send` diff is large only because its body moved one level to the right.
++
++## RED
++
++1. Tests before any code: 16 failed, 17 errors, 1 passed. `AttributeError: <module 'src.domain.crisis_paging'> has no
++   attribute 'audit'`, and the same for `src.api`. The one pass is the time budget, which is a guard.
++2. With only the imports in place, so that the behaviour itself is tested: 22 failed, 12 passed
++   (`ValueError: not enough values to unpack (expected 1, got 0)`, `assert [] == [(<AuditEvent...`).
++3. The first full suite run found a regression of mine: `test_mvp_157_without_solace_security_the_send_routes_deny` failed,
++   because `api.py` must import without `solace_security`. I added a test for the link route in that state (failed with
++   the same `ModuleNotFoundError`), then moved the import into the existing `try` and added the stubs.
++
++The 12 that passed in step 2 say "no row" or "does not break". They, and the rest, were checked by mutation on a copy
++(since removed): 23 mutants, all fail at least one test. One mutant first made a test wait for ever; that test now has a
++limit.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 843 passed, 1 skipped (`test_api.py:59`, skipped before too) |
++| `tests/realinfra/notification-alert-delivery` (real infrastructure) | 71 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/test_syntax_and_imports.py` | 55 passed |
++| `tests/contracts`; `tests/build/test_import_roots.py` and the lint gate (run before the stub change) | 9 passed; 17 passed, 1 xfailed |
++
++ruff: `api.py` 13 findings and `crisis_paging.py` 1, both as before; the new test file has the same import-order finding
++as its neighbours.
++
++Throwaway check on real PostgreSQL (not kept, the brief asks for none): a refused page, the fallback page, the link and a
++resolve gave 4 rows in `audit_events` through the real `audit()`. They held no address and no token, and
++`verify_chain()` answered ok.
++
++## Differences from the brief
++
++- `await bounded(audit(...))` in place of `await audit(...)` (WS-09.11 hand-off, readiness ruling 1).
++- The brief's second test swallowed every exception; it now asserts event, outcome and role.
++- Only a change that was made gets a row: none for a second click, a refused, unknown or expired link, a 404 or a 409.
++
++## Proposed rulings
++
++1. A page that is cut off (the 30 s limit of the consumer, a shutdown) is audited as `CRISIS_ALERT_FAILED` without waiting
++   for the row - the relay may have the mail, but nobody confirmed it, and the sweep sends it again - cost if wrong: a
++   FAILED row for a mail that arrived.
++2. A hanging audit costs at most 1 s per tier, so the worst case of the handler goes from 20 s to 22 s of 30 - a test
++   holds the budget - cost if wrong: 2 s less for the database. Over a queue of pages see ruling 6 (fix round 1).
++3. The two clinician routes look the patient up for 0.5 s at most, within the second that the answer waits - cost if wrong:
++   a row with the alert id and no patient id, and the warning `crisis_alert_audit_subject_unknown`.
++4. Without `solace_security` the link still acknowledges and logs the error `audit_not_installed` - the crisis comes before
++   the trail; `crisis_paging.py` has no such fallback, so the real service does not start - cost if wrong: none expected.
++5. The action of an acknowledgement is `acknowledge`; the brief names only `page` and `resolve` - cost if wrong: one string.
++
++## Hand-offs
++
++- WS-04.10: `configure_service_audit("notification-service", pool, strict=...)`. This patch lands after it.
++- WS-13.14: `_send` and the acknowledgement take `subject_user_id` from the episode, so after an erasure it is the
++  pseudonym.
++- W3 barrier: one real page in the stack with one `audit_events` row per attempt.
++
++## Not verified
++
++- No run of the whole stack, and no service that writes these rows by itself (WS-04.10).
++- The order with WS-13.14 (erasure during a page).
++- A page still waiting is retried every 15 s, later every 3 min, and each attempt is a row. The volume in a long relay
++  outage was not measured.
++
++## Fix round 1
++
++**Finding (minor): the 1 s waits for the audit add up over a sweep.** Closed for the whole class: the retry sweep, the
++re-page sweep, and a burst of detections, which the consumer handles one after the other. A slow audit that answers within
++the second added up too, so "stop after the first wait that ran out" would not have been enough.
++
++Change in `crisis_paging.py`: all waits of the pager share one budget, `AUDIT_WAIT_SECONDS` (1 s) in every
++`AUDIT_WAIT_WINDOW_SECONDS` (15 s). When it is used up, the row is still written by its own task and nobody waits for it.
++The comment on the constant now says this. The limits per tier and per handler hold as before.
++
++RED: 7 failed, 36 passed. Twenty pages, in seconds:
++
++| Queue | Audit hangs, before | after | Slow audit, before | after |
++|---|---|---|---|---|
++| Pending pages, two tiers | 10.1 | below 2.5 | 4.3 (0.4 s per row) | below 2.5 |
++| Re-pages | 5.1 | below 2.5 | passed at 0.4 s per row | below 2.5 |
++| Detections | 20.2 | below 2.5 | 8.2 (0.4 s per row) | below 2.5 |
++
++The slow case now takes 0.6 s per row, so that the re-pages fail without the budget as well (seen on a copy with the budget
++taken out: 8 failed). The tests also check that every row is written in the end, and that the wait comes back in the next
++window. Six mutants on a copy (since removed): five fail at least one test; the sixth (`>` for `>=` at the exact end of the
++window) changes nothing that matters.
++
++GREEN and regression: the new file 43 passed; `services/notification-service/tests` 851 passed, 1 skipped (as before);
++`tests/realinfra/notification-alert-delivery` with real infrastructure 71 passed; `test_service_conformance.py` 21 passed;
++`tests/test_syntax_and_imports.py` 55 passed. ruff: no new finding.
++
++**Proposed ruling 6.** The waits for the audit share 1 s in every 15 s over all pages of the process - a page comes before
++its row - cost if wrong: with a slow audit and many pages the rows queue up behind the two writes a process may make at
++once, and one that is not written within 4.5 s is lost, with the log line `audit_write_failed` and the counter.
++
++Not verified: the budget with the real `audit()` and a stuck chain lock; the tests use an audit that sleeps.
+diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
+index d54ce93..f02ad3d 100644
+--- a/services/notification-service/src/api.py
++++ b/services/notification-service/src/api.py
+@@ -8,6 +8,7 @@ Principles: REST, Input Validation, Structured Responses
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Any, Literal, Optional
+@@ -20,6 +21,8 @@ from pydantic import BaseModel, Field, EmailStr
+ import structlog
+ 
+ try:
++    from solace_security.audit import AuditEventType, AuditOutcome
++    from solace_security.audit_runtime import audit, bounded
+     from solace_security.middleware import (
+         AuthenticatedUser,
+         AuthenticatedService,
+@@ -82,6 +85,18 @@ except ImportError:
+     def require_service_permission(*perms):
+         return get_current_service  # raises, so every send is refused
+ 
++    class AuditEventType(str, Enum):
++        CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
++
++    class AuditOutcome(str, Enum):
++        SUCCESS = "success"
++
++    async def audit(event_type, **fields):
++        logger.error("audit_not_installed", event_type=event_type.value)
++
++    async def bounded(awaitable, *, seconds=1.0):
++        await awaitable
++
+ from .domain import (
+     NotificationService,
+     NotificationRequest,
+@@ -105,6 +120,8 @@ crisis_router = APIRouter(prefix="/api/v1/notifications/crisis-alerts", tags=["c
+ 
+ # Far above any real number of open crises: the list is newest first, so a low limit would hide the oldest ones.
+ CRISIS_ALERT_LIST_LIMIT = 1000
++# Half of the second a response waits for its audit row, so a slow lookup leaves time for the row.
++AUDIT_LOOKUP_TIMEOUT_SECONDS = 0.5
+ 
+ # Singleton registry to avoid per-request instantiation
+ _template_registry = None
+@@ -517,6 +534,28 @@ def _log_acknowledged(alert_id: UUID, via: Literal["link", "api"]) -> None:
+     logger.info("crisis_alert_acknowledged", alert_ref=str(alert_id)[:8], via=via)
+ 
+ 
++async def _audit_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, actor_id: str,
++                        actor_type: Literal["user", "system"], subject: UUID | None) -> None:
++    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written."""
++    await audit(
++        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, actor_id=actor_id, actor_type=actor_type, action=action,
++        outcome=AuditOutcome.SUCCESS, resource_type="crisis_alert", resource_id=str(alert_id),
++        subject_user_id=None if subject is None else str(subject))
++
++
++async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
++                                  alerts: CrisisAlertRepository) -> None:
++    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
++    subject = None
++    try:
++        async with asyncio.timeout(AUDIT_LOOKUP_TIMEOUT_SECONDS):
++            episode = await alerts.get(alert_id)
++        subject = episode.user_id if episode is not None else None
++    except Exception as exc:
++        logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
++    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
++
++
+ def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
+     return HTMLResponse(page, status_code=status_code, headers=ACK_RESPONSE_HEADERS)
+ 
+@@ -582,6 +621,8 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
+         return _link_unavailable(exc)
+     if result.outcome is AckOutcome.ACKNOWLEDGED:
+         _log_acknowledged(episode.alert_id, "link")
++        await bounded(_audit_change("acknowledge", episode.alert_id, actor_id="ack_link", actor_type="system",
++                                    subject=episode.user_id))
+     return _link_response(render_result_page(result.outcome))
+ 
+ 
+@@ -611,6 +652,7 @@ async def acknowledge_crisis_alert(
+         raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
+     if result.outcome is AckOutcome.ACKNOWLEDGED:
+         _log_acknowledged(alert_id, "api")
++        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
+     return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
+ 
+ 
+@@ -625,4 +667,6 @@ async def resolve_crisis_alert(
+     result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
++    if result.outcome is AckOutcome.RESOLVED:
++        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id, alerts=alerts))
+     return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}
+diff --git a/services/notification-service/src/domain/crisis_paging.py b/services/notification-service/src/domain/crisis_paging.py
+index 69a8d80..86baef5 100644
+--- a/services/notification-service/src/domain/crisis_paging.py
++++ b/services/notification-service/src/domain/crisis_paging.py
+@@ -8,9 +8,11 @@ clinician never holds up the event consumer. An update about an acknowledged epi
+ owed until a clinician has it. A page that nobody acknowledged goes to the backups and the fallback mailbox again
+ (``repage_due``, a few times); a re-page that reached nobody waits for the sweep too, which then sends it to them and
+ to the clinicians of an ordinary page. The worst case of ``handle_detection`` is one roster lookup and two
+-tiers, about 20 s; the consumer cancels a handler after 30 s.
++tiers, about 20 s, or 22 s when the audit trail hangs; the consumer cancels a handler after 30 s.
+ 
+-Logs name the alert reference, the recipient role and error types; never an address, a user id or event text.
++Logs name the alert reference, the recipient role and error types; never an address, a user id or event text. Every
++attempt to deliver a page leaves one audit row (IF-14), which also names the alert and the patient by id. An audit
++that fails or hangs never stops a page, and all the waits for it share one small budget.
+ 
+ Architecture Layer: Domain
+ """
+@@ -18,7 +20,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import time
+-from collections.abc import Callable, Iterable, Mapping
++from collections.abc import Callable, Coroutine, Iterable, Mapping
+ from dataclasses import dataclass, field
+ from datetime import UTC, datetime, timedelta
+ from typing import TYPE_CHECKING, Any, Protocol
+@@ -28,6 +30,8 @@ import structlog
+ 
+ from solace_clinical import CATEGORIES, level_rank, parse_escalation_reason
+ from solace_common.enums import CrisisLevel
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import audit, bounded
+ 
+ from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS, CRISIS_ALERTS_UNACKNOWLEDGED
+ from .alert_settings import AlertSettings
+@@ -57,6 +61,10 @@ FAST_RETRY_PERIOD_SECONDS = 300
+ SLOW_RETRY_INTERVAL_SECONDS = 180
+ MAX_CONCURRENT_RETRIES = 4
+ COUNT_TIMEOUT_SECONDS = 5.0
++# All waits for audit rows together may hold up the pages for one second in every fifteen. A limit for each page alone
++# would add up over a sweep or a burst of detections. After that a row is written by its own task and nobody waits.
++AUDIT_WAIT_SECONDS = 1.0
++AUDIT_WAIT_WINDOW_SECONDS = 15.0
+ _MAX_LISTED = 10_000
+ ACK_TOKEN_TTL_SECONDS = 86_400
+ ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
+@@ -221,6 +229,8 @@ class CrisisPager:
+         self._in_flight: set[tuple[UUID, int]] = set()
+         self._last_tried: dict[tuple[UUID, int], datetime] = {}
+         self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
++        self._audit_window_start = float("-inf")  # monotonic
++        self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
+ 
+     @property
+     def settings(self) -> AlertSettings:
+@@ -580,37 +590,60 @@ class CrisisPager:
+         template = TemplateType.CRISIS_ALERT if is_page else TemplateType.CRISIS_UPDATE
+         if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(recipient.hash)):
+             return True
++        attempted, delivered, may_wait = True, False, True
+         try:
+-            claim = await self._deliveries.claim(
+-                kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
+-                page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
+-                subject_user_id=episode.user_id, now=self._clock())
+-            if claim.already_delivered:
+-                return True
+-            variables = dict(mail.variables)
+-            if is_page:
+-                variables["ack_url"] = await self._ack_url(episode, recipient)
+-                if recipient.role in ("backup", "fallback"):
+-                    variables["page_note"] = mail.page_note
+-            rendered = self._notifier.render(template, variables)
+-            started = time.monotonic()
+-            result = await self._notifier.deliver_one(
+-                _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
+-        except Exception:
+-            _count_failed()
++            try:
++                claim = await self._deliveries.claim(
++                    kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
++                    page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
++                    subject_user_id=episode.user_id, now=self._clock())
++                if claim.already_delivered:
++                    attempted = False
++                    return True
++                variables = dict(mail.variables)
++                if is_page:
++                    variables["ack_url"] = await self._ack_url(episode, recipient)
++                    if recipient.role in ("backup", "fallback"):
++                        variables["page_note"] = mail.page_note
++                rendered = self._notifier.render(template, variables)
++                started = time.monotonic()
++                result = await self._notifier.deliver_one(
++                    _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
++            except Exception:
++                _count_failed()
++                raise
++            delivered = result.success
++            duration_ms = int((time.monotonic() - started) * 1000)
++            reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
++            outcome = reached if delivered else "failed"
++            CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
++            logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
++                        outcome=outcome, error_type=result.error_message)
++            if delivered and not is_page:
++                self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
++            await self._deliveries.record_attempt(
++                claim, delivered=delivered, error_code=result.error_message, duration_ms=duration_ms,
++                now=self._clock(), external_message_id=result.message_id)
++            return delivered
++        except asyncio.CancelledError:
++            may_wait = False  # the consumer or a shutdown is waiting; the row is written by its own task
+             raise
+-        duration_ms = int((time.monotonic() - started) * 1000)
+-        reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
+-        outcome = reached if result.success else "failed"
+-        CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
+-        logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
+-                    outcome=outcome, error_type=result.error_message)
+-        if result.success and not is_page:
+-            self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
+-        await self._deliveries.record_attempt(
+-            claim, delivered=result.success, error_code=result.error_message, duration_ms=duration_ms,
+-            now=self._clock(), external_message_id=result.message_id)
+-        return result.success
++        finally:
++            # After the record, which keeps a retry from sending the page twice.
++            if mail.page_seq is not None and attempted:
++                row = _audit_page(episode, mail.page_seq, recipient, delivered=delivered)
++                await self._write_audit_row(row, may_wait=may_wait)
++
++    async def _write_audit_row(self, row: Coroutine[Any, Any, None], *, may_wait: bool) -> None:
++        """Start ``row`` and wait for it as long as the shared budget of this window allows."""
++        started = time.monotonic()
++        if started - self._audit_window_start >= AUDIT_WAIT_WINDOW_SECONDS:
++            self._audit_window_start, self._audit_waited = started, 0.0
++        left = max(0.0, AUDIT_WAIT_SECONDS - self._audit_waited)
++        try:
++            await bounded(row, seconds=left if may_wait else 0.0)
++        finally:
++            self._audit_waited += time.monotonic() - started
+ 
+     async def _ack_url(self, episode: CrisisEpisode, recipient: AlertRecipient) -> str:
+         token = await self._episodes.issue_ack_token(
+@@ -628,6 +661,16 @@ def _taken_over(episode: CrisisEpisode) -> bool:
+     return episode.status == "acknowledged" and _clinician_had_the_page(episode)
+ 
+ 
++async def _audit_page(episode: CrisisEpisode, page_seq: int, recipient: AlertRecipient, *, delivered: bool) -> None:
++    """One row per attempt, ids and codes only: never the address, its hash or the link."""
++    await audit(
++        AuditEventType.CRISIS_ALERT_SENT if delivered else AuditEventType.CRISIS_ALERT_FAILED,
++        actor_id="notification-service", actor_type="service", action="page",
++        outcome=AuditOutcome.SUCCESS if delivered else AuditOutcome.FAILURE,
++        resource_type="crisis_alert", resource_id=str(episode.alert_id), subject_user_id=str(episode.user_id),
++        details={"channel": _CHANNEL.value, "role": recipient.role, "level": episode.max_level, "attempt": page_seq})
++
++
+ def _count_failed() -> None:
+     CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=_CHANNEL.value).inc()
+ 
+diff --git a/services/notification-service/tests/test_mvp_091_alert_audit.py b/services/notification-service/tests/test_mvp_091_alert_audit.py
+new file mode 100644
+index 0000000..0a05c42
+--- /dev/null
++++ b/services/notification-service/tests/test_mvp_091_alert_audit.py
+@@ -0,0 +1,413 @@
++"""MVP-091 (supporting): every page attempt and acknowledgement leaves an id-only audit row."""
++from __future__ import annotations
++
++import asyncio
++import inspect
++import subprocess
++import sys
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from structlog.testing import capture_logs
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FakeNotifier, FakeRoster, FixedClock, care_team, clinician, crisis_signal, make_pager
++from solace_events.consumer import EventConsumer
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import api
++from src.domain import crisis_paging, recipients
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++C1, C2 = clinician("clin-c1@test.invalid"), clinician("clin-c2@test.invalid")
++C3 = clinician("clin-c3@test.invalid", backup=True)
++FALLBACK = "fallback-oncall@test.invalid"
++CLINICIAN = uuid4()
++ALERTS = "/api/v1/notifications/crisis-alerts"
++SENT, FAILED = AuditEventType.CRISIS_ALERT_SENT, AuditEventType.CRISIS_ALERT_FAILED
++
++
++def _recorder(monkeypatch, module):
++    calls = []
++    async def fake_audit(event_type, **kw):
++        calls.append((event_type, kw))
++    monkeypatch.setattr(module, "audit", fake_audit)
++    return calls
++
++
++def _setup(*, on_call=(C1,), care_teams=None, **notifier):
++    clock, notifier = FixedClock(), FakeNotifier(**notifier)
++    pager, episodes, deliveries = make_pager(roster=FakeRoster(on_call=on_call, care_teams=care_teams), notifier=notifier,
++                                             clock=clock)
++    return SimpleNamespace(pager=pager, episodes=episodes, deliveries=deliveries, notifier=notifier, clock=clock)
++
++
++def _rows(calls) -> list[tuple]:
++    return [(event_type, kw["outcome"], kw["details"]["role"], kw["details"]["attempt"]) for event_type, kw in calls]
++
++
++# --- Pages ----------------------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_091_page_attempts_are_audited_without_addresses(monkeypatch) -> None:
++    calls = _recorder(monkeypatch, crisis_paging)
++    pager, _, _ = make_pager(roster=FakeRoster(on_call=[C1]), notifier=FakeNotifier(), clock=FixedClock())
++    user = uuid4()
++    outcome = await pager.handle_detection(crisis_signal(user))
++    [(event_type, kw)] = calls
++    assert (event_type, kw["outcome"], kw["resource_type"], kw["resource_id"], kw["subject_user_id"]) == (
++        AuditEventType.CRISIS_ALERT_SENT, AuditOutcome.SUCCESS, "crisis_alert", str(outcome.alert_id), str(user))
++    assert (kw["actor_type"], kw["actor_id"], kw["action"]) == ("service", "notification-service", "page")
++    assert kw["details"] == {"channel": "email", "role": "on_call", "level": "CRITICAL", "attempt": 1}
++    assert "test.invalid" not in repr(calls)
++
++
++async def test_the_details_of_a_page_pass_the_allow_list_unchanged(monkeypatch) -> None:
++    calls = _recorder(monkeypatch, crisis_paging)
++    await _setup().pager.handle_detection(crisis_signal(uuid4()))
++    [(_, kw)] = calls
++    with capture_logs() as logs:
++        assert audit_runtime.sanitize_details(kw["details"]) == kw["details"]
++    assert logs == []
++
++
++async def test_a_row_holds_neither_the_recipient_hash_nor_the_link(monkeypatch) -> None:
++    calls, tokens, hashes = _recorder(monkeypatch, crisis_paging), [], []
++    s = _setup()
++    issue = s.episodes.issue_ack_token
++
++    async def remembered(alert_id, *, recipient_hash, **kw):
++        tokens.append(await issue(alert_id, recipient_hash=recipient_hash, **kw))
++        hashes.append(recipient_hash)
++        return tokens[-1]
++
++    monkeypatch.setattr(s.episodes, "issue_ack_token", remembered)
++    await s.pager.handle_detection(crisis_signal(uuid4()))
++    assert len(tokens) == len(calls) == 1
++    assert not [secret for secret in (*tokens, *hashes, str(C1.user_id), C1.display_name) if secret in repr(calls)]
++
++
++async def test_mvp_091_failed_attempts_are_audited_as_failures(monkeypatch) -> None:
++    calls = _recorder(monkeypatch, crisis_paging)
++    await _setup(reject={C1.email}).pager.handle_detection(crisis_signal(uuid4()))
++    assert _rows(calls) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1), (SENT, AuditOutcome.SUCCESS, "fallback", 1)]
++
++
++async def test_every_recipient_of_a_tier_has_a_row(monkeypatch) -> None:
++    calls, user = _recorder(monkeypatch, crisis_paging), uuid4()
++    s = _setup(care_teams={user: care_team(user, C1, C2)}, on_call=(), reject={C2.email})
++    await s.pager.handle_detection(crisis_signal(user, "HIGH"))
++    assert sorted(_rows(calls)) == sorted([(SENT, AuditOutcome.SUCCESS, "care_team", 1),
++                                           (FAILED, AuditOutcome.FAILURE, "care_team", 1)])
++    assert {kw["details"]["level"] for _, kw in calls} == {"HIGH"}
++
++
++async def test_a_repage_is_a_page_with_its_own_number(monkeypatch) -> None:
++    calls, s = _recorder(monkeypatch, crisis_paging), _setup(on_call=(C1, C3))
++    await s.pager.handle_detection(crisis_signal(uuid4()))
++    calls.clear()
++    s.clock.advance(900)
++    assert await s.pager.repage_due() == 1
++    assert sorted(_rows(calls)) == [(SENT, AuditOutcome.SUCCESS, "backup", 2), (SENT, AuditOutcome.SUCCESS, "fallback", 2)]
++    assert {kw["action"] for _, kw in calls} == {"page"}
++    assert {frozenset(kw["details"]) for _, kw in calls} == {frozenset({"channel", "role", "level", "attempt"})}
++
++
++async def test_a_recipient_who_already_has_the_page_gets_no_second_row(monkeypatch) -> None:
++    calls = _recorder(monkeypatch, crisis_paging)
++    s = _setup(reject={C1.email})
++    await s.pager.handle_detection(crisis_signal(uuid4()))       # the fallback mailbox has it
++    calls.clear()
++    s.clock.advance(15)
++    assert await s.pager.retry_pending_pages() == 0
++    assert _rows(calls) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1)]
++
++
++async def test_an_update_is_not_a_page_and_has_no_row(monkeypatch) -> None:
++    calls, s, user = _recorder(monkeypatch, crisis_paging), _setup(), uuid4()
++    outcome = await s.pager.handle_detection(crisis_signal(user))
++    await s.episodes.acknowledge(outcome.alert_id, clinician_id=C1.user_id, now=s.clock())
++    calls.clear()
++    s.clock.advance(1)
++    await s.pager.handle_detection(crisis_signal(user))
++    assert len(s.notifier.to(C1.email)) == 2 and calls == []
++
++
++@pytest.mark.parametrize("broken", ["claim", "issue_ack_token", "render", "deliver_one"])
++async def test_an_attempt_that_breaks_before_an_answer_is_a_failure(monkeypatch, broken: str) -> None:
++    calls, s = _recorder(monkeypatch, crisis_paging), _setup()
++    owner = {"claim": s.deliveries, "issue_ack_token": s.episodes}.get(broken, s.notifier)
++
++    def fails(*args, **kw):
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(owner, broken, fails)
++    with pytest.raises(RuntimeError, match="synthetic"):
++        await s.pager.handle_detection(crisis_signal(uuid4()))
++    assert _rows(calls) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1), (FAILED, AuditOutcome.FAILURE, "fallback", 1)]
++
++
++async def test_a_page_whose_record_failed_is_still_audited_as_sent(monkeypatch) -> None:
++    calls, s = _recorder(monkeypatch, crisis_paging), _setup()
++
++    async def fails(*args, **kw):
++        assert calls == []                                       # the record comes first: it stops a second mail
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(s.deliveries, "record_attempt", fails)
++    with pytest.raises(RuntimeError, match="synthetic"):
++        await s.pager.handle_detection(crisis_signal(uuid4()))
++    assert _rows(calls)[0] == (SENT, AuditOutcome.SUCCESS, "on_call", 1)
++
++
++async def test_a_page_cut_off_by_the_consumer_is_audited_without_a_wait(monkeypatch) -> None:
++    calls, s, hold = _recorder(monkeypatch, crisis_paging), _setup(hang={C1.email}), asyncio.Event()
++    record = crisis_paging.audit
++
++    async def slow(event_type, **kw):
++        await record(event_type, **kw)
++        await asyncio.wait_for(hold.wait(), 3)                   # a caller that waits for this fails, not hangs
++
++    monkeypatch.setattr(crisis_paging, "audit", slow)
++    started = time.monotonic()
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(s.pager.handle_detection(crisis_signal(uuid4())), 0.05)
++    assert time.monotonic() - started < 0.5
++    hold.set()
++    assert _rows(calls) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1)]
++
++
++async def test_an_audit_that_hangs_delays_the_second_tier_by_one_second_at_most_and_still_ends(monkeypatch) -> None:
++    release, written, s = asyncio.Event(), [], _setup(reject={C1.email})
++
++    async def hangs(event_type, **kw):
++        await release.wait()
++        written.append((event_type, kw))
++
++    monkeypatch.setattr(crisis_paging, "audit", hangs)
++    started = time.monotonic()
++    outcome = await asyncio.wait_for(s.pager.handle_detection(crisis_signal(uuid4())), 10)
++    assert outcome.fallback_delivered and time.monotonic() - started < 2.8   # two tiers, one second each
++    release.set()
++    await asyncio.sleep(0.05)
++    assert _rows(written) == [(FAILED, AuditOutcome.FAILURE, "on_call", 1), (SENT, AuditOutcome.SUCCESS, "fallback", 1)]
++
++
++def test_the_worst_case_with_a_hanging_audit_stays_under_the_consumers_handler_timeout() -> None:
++    bound = inspect.signature(EventConsumer.__init__).parameters["handler_timeout_seconds"].default
++    attempt = crisis_paging.CRISIS_DELIVERY_TIMEOUT_SECONDS + 0.5                 # deliver_one's outer bound
++    attempt += crisis_paging.AUDIT_WAIT_SECONDS                                   # and the row after it
++    assert recipients.ROSTER_LOOKUP_TIMEOUT_SECONDS + 2 * attempt <= bound - 5    # five seconds are left for the database
++
++
++async def _twenty_episodes(s) -> None:
++    for _ in range(20):
++        await s.pager.handle_detection(crisis_signal(uuid4()))
++
++
++async def _sweep_pending_pages() -> tuple:
++    s = _setup(reject={C1.email, FALLBACK})
++    await _twenty_episodes(s)
++    s.clock.advance(15)
++    return s.pager.retry_pending_pages, 40                       # two tiers each
++
++
++async def _sweep_repages() -> tuple:
++    s = _setup(on_call=(C1, C3))
++    await _twenty_episodes(s)
++    s.clock.advance(900)
++    return s.pager.repage_due, 40                                # a backup and the fallback mailbox each
++
++
++async def _burst_of_detections() -> tuple:
++    s = _setup()
++    return lambda: _twenty_episodes(s), 20                       # the consumer handles them one after the other
++
++
++@pytest.mark.parametrize("answer_after", [0.6, 4.0], ids=["slow", "hangs"])
++@pytest.mark.parametrize("queue", [_sweep_pending_pages, _sweep_repages, _burst_of_detections])
++async def test_the_waits_for_the_audit_do_not_add_up_over_a_queue_of_pages(monkeypatch, queue, answer_after: float) -> None:
++    _recorder(monkeypatch, crisis_paging)
++    run, rows = await queue()
++    written = []
++
++    async def late(event_type, **kw):
++        await asyncio.sleep(answer_after)
++        written.append(kw["resource_id"])
++
++    monkeypatch.setattr(crisis_paging, "audit", late)
++    started = time.monotonic()
++    await run()
++    assert time.monotonic() - started < 2.5                      # one second for the whole queue, not for each page
++    async with asyncio.timeout(answer_after + 5):
++        while len(written) < rows:                               # and no row is dropped for it
++            await asyncio.sleep(0.05)
++    assert len(written) == rows and len(set(written)) == 20
++
++
++@pytest.mark.parametrize(("takes", "waits"), [(60.0, [1.0, 0.0, 0.0, 0.0]), (0.4, [1.0, 0.6, 0.2, 0.0])])
++async def test_the_wait_for_the_audit_comes_back_after_a_while(monkeypatch, takes: float, waits: list[float]) -> None:
++    s, now, allowed = _setup(), [1000.0], []
++
++    async def waited(row, *, seconds):
++        row.close()
++        allowed.append(round(seconds, 6))
++        now[0] += min(seconds, takes)
++
++    monkeypatch.setattr(crisis_paging, "bounded", waited)
++    monkeypatch.setattr(crisis_paging, "time", SimpleNamespace(monotonic=lambda: now[0]))
++    for _ in range(2):
++        for _ in waits:
++            await s.pager.handle_detection(crisis_signal(uuid4()))
++        now[0] += 15
++    assert allowed == waits * 2
++
++
++async def test_an_audit_that_raises_does_not_fail_the_page(monkeypatch) -> None:
++    async def fails(*args, **kw):
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(crisis_paging, "audit", fails)
++    s = _setup()
++    outcome = await s.pager.handle_detection(crisis_signal(uuid4()))
++    assert (outcome.clinician_deliveries, (await s.episodes.get(outcome.alert_id)).page_count) == (1, 1)
++    assert s.notifier.attempts == [C1.email]
++
++
++# --- Acknowledge and resolve ----------------------------------------------------------------------------------------------
++
++
++@pytest.fixture
++def harness(monkeypatch):
++    clock, repo = FixedClock(), InMemoryCrisisAlertRepository()
++    app = FastAPI()
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = repo, clock
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
++    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
++    return SimpleNamespace(repo=repo, clock=clock, client=client, calls=_recorder(monkeypatch, api))
++
++
++async def _link(h, ep) -> str:
++    token = await h.repo.issue_ack_token(ep.alert_id, recipient_hash="a" * 64, now=h.clock(), ttl_seconds=86_400)
++    return f"{ALERTS}/ack/{token}"
++
++
++async def test_mvp_091_link_acknowledgement_is_audited(harness) -> None:
++    ep = await contract.open_episode(harness.repo, harness.clock)
++    path = await _link(harness, ep)
++    for _ in range(2):                                           # the second click finds it acknowledged
++        assert (await harness.client.post(path)).status_code == 200
++    [(event_type, kw)] = harness.calls
++    assert (event_type, kw["actor_type"], kw["actor_id"], kw["resource_id"]) == (
++        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, "system", "ack_link", str(ep.alert_id))
++    assert (kw["action"], kw["outcome"], kw["resource_type"], kw["subject_user_id"]) == (
++        "acknowledge", AuditOutcome.SUCCESS, "crisis_alert", str(ep.user_id))
++    assert path.rsplit("/", 1)[1] not in repr(harness.calls)
++
++
++async def test_a_refused_unknown_or_expired_link_has_no_row(harness) -> None:
++    ep = await contract.open_episode(harness.repo, harness.clock, level="HIGH")
++    path = await _link(harness, ep)
++    assert (await harness.client.get(path)).status_code == 200                                      # only looked at
++    assert (await harness.client.post(f"{ALERTS}/ack/{'x' * 43}")).status_code == 404
++    await contract.raise_level(harness.repo, harness.clock, ep)
++    assert (await harness.client.post(path, data={"level": "HIGH"})).status_code == 409             # confirmed too low
++    harness.clock.advance(86_401)
++    assert (await harness.client.post(path)).status_code == 404
++    assert harness.calls == []
++
++
++async def test_a_clinician_acknowledges_and_resolves_with_one_row_each(harness) -> None:
++    ep = await contract.open_episode(harness.repo, harness.clock)
++    for step in ("acknowledge", "resolve"):
++        for _ in range(2):                                       # a repeated request changes nothing
++            assert (await harness.client.post(f"{ALERTS}/{ep.alert_id}/{step}")).status_code == 200
++    assert (await harness.client.post(f"{ALERTS}/{ep.alert_id}/acknowledge")).status_code == 409    # resolved
++    assert harness.calls == [(AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, {
++        "actor_id": str(CLINICIAN), "actor_type": "user", "action": action, "outcome": AuditOutcome.SUCCESS,
++        "resource_type": "crisis_alert", "resource_id": str(ep.alert_id), "subject_user_id": str(ep.user_id),
++    }) for action in ("acknowledge", "resolve")]
++
++
++@pytest.mark.parametrize("step", ["acknowledge", "resolve"])
++async def test_an_unknown_alert_has_no_row(harness, step: str) -> None:
++    assert (await harness.client.post(f"{ALERTS}/{uuid4()}/{step}")).status_code == 404
++    assert harness.calls == []
++
++
++@pytest.mark.parametrize("answer", ["fails", "hangs", "is gone"])
++@pytest.mark.parametrize("step", ["acknowledge", "resolve"])
++async def test_a_failed_lookup_of_the_patient_costs_only_the_subject(monkeypatch, harness, step: str, answer: str) -> None:
++    ep = await contract.open_episode(harness.repo, harness.clock)
++
++    async def lookup(alert_id):
++        if answer == "fails":
++            raise RuntimeError("synthetic text")
++        if answer == "hangs":
++            await asyncio.sleep(60)
++
++    monkeypatch.setattr(harness.repo, "get", lookup)
++    started = time.monotonic()
++    with capture_logs() as logs:
++        response = await harness.client.post(f"{ALERTS}/{ep.alert_id}/{step}")
++    assert response.status_code == 200 and time.monotonic() - started < 2
++    await asyncio.sleep(0.1)
++    [(_, kw)] = harness.calls
++    assert (kw["resource_id"], kw["subject_user_id"], kw["action"]) == (str(ep.alert_id), None, step)
++    warned = [line["error_type"] for line in logs if line["event"] == "crisis_alert_audit_subject_unknown"]
++    assert warned == {"fails": ["RuntimeError"], "hangs": ["TimeoutError"], "is gone": []}[answer]
++    assert "synthetic text" not in repr(logs)
++
++
++@pytest.mark.parametrize("answer", ["raises", "hangs"])
++@pytest.mark.parametrize("step", ["ack/{token}", "{alert_id}/acknowledge", "{alert_id}/resolve"])
++async def test_a_broken_audit_never_costs_the_clinician_the_answer(monkeypatch, harness, step: str, answer: str) -> None:
++    async def broken(*args, **kw):
++        if answer == "raises":
++            raise RuntimeError("synthetic")
++        await asyncio.sleep(60)
++
++    monkeypatch.setattr(api, "audit", broken)
++    ep = await contract.open_episode(harness.repo, harness.clock)
++    token = (await _link(harness, ep)).rsplit("/", 1)[1]
++    started = time.monotonic()
++    response = await harness.client.post(f"{ALERTS}/{step.format(token=token, alert_id=ep.alert_id)}")
++    assert response.status_code == 200 and time.monotonic() - started < 2
++    assert (await harness.repo.get(ep.alert_id)).status == ("resolved" if step.endswith("resolve") else "acknowledged")
++
++
++def test_without_solace_security_the_link_still_acknowledges_and_says_that_nothing_was_audited() -> None:
++    """The fallback stubs of ``api.py``: a missing audit trail may not keep a clinician from taking over."""
++    root = Path(__file__).resolve().parents[3]
++    code = (
++        "import sys, warnings; warnings.simplefilter('ignore')\n"
++        f"sys.path[:0] = [{str(root / 'services/notification-service')!r}, {str(root / 'src')!r}]\n"
++        "sys.modules['solace_security'] = None\n"
++        "from datetime import UTC, datetime\n"
++        "from types import SimpleNamespace\n"
++        "from uuid import uuid4\n"
++        "from fastapi import FastAPI\n"
++        "from fastapi.testclient import TestClient\n"
++        "from src import api\n"
++        "from src.domain.episodes import AckOutcome, AckResult\n"
++        "class Store:\n"
++        "    async def peek_ack_token(self, raw, *, now):\n"
++        "        return SimpleNamespace(alert_id=uuid4(), user_id=uuid4(), pages_requested=1, max_level='HIGH')\n"
++        "    async def acknowledge_with_token(self, raw, *, now, shown_level):\n"
++        "        return AckResult(AckOutcome.ACKNOWLEDGED, uuid4(), now)\n"
++        "app = FastAPI(); app.include_router(api.crisis_router); app.state.crisis_alerts = Store()\n"
++        f"print('status', TestClient(app).post('{ALERTS}/ack/token').status_code)\n")
++    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)  # noqa: S603
++    assert done.returncode == 0, done.stderr[-2000:]
++    assert "status 200" in done.stdout and "audit_not_installed" in done.stdout + done.stderr

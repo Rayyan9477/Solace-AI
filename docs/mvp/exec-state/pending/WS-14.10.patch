@@ -1634,3 +1634,52 @@ index f7766d1..acd8dca 100644
      assert await env.users.get_by_email(env.email) is None
  
  
+diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
+index 9f3fe2c..8b8984f 100644
+--- a/scripts/provision_clinician.py
++++ b/scripts/provision_clinician.py
+@@ -30,7 +30,12 @@ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_infrastructure.postgres import DatabaseConfigError
+ from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
+ from solace_infrastructure.runtime.logging import configure_service_logging
+-from solace_security.production_guards import ProductionGuards, ProductionSecurityError
++from solace_security.phi_codec import PHIConfigError, get_phi_codec
++from solace_security.production_guards import (
++    ProductionGuards,
++    ProductionSecurityError,
++    is_strict_environment,
++)
+ from src.config import ServiceConfig
+ from src.domain.entities import EMAIL_REGEX
+ from src.domain.service import PRIVILEGED_ROLES, ProvisioningCancelled, ServiceIntegrationSettings, UserService
+@@ -49,6 +54,8 @@ ServiceFactory = Callable[[], Awaitable[tuple[UserService, Callable[[], Awaitabl
+ 
+ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
+ SERVICE_NAME = "user-service"
++# Every secret this command reads. The guard compares only the names it is given with the public development values.
++_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
+ _E164 = re.compile(r"\+[1-9][0-9]{7,14}")
+ 
+ # What each flag accepts. argparse's own messages quote the rejected value, so they are never printed.
+@@ -63,7 +70,7 @@ _HINTS = {
+ }
+ 
+ # Errors whose text names settings only, never their values.
+-_SAFE_ERRORS = (DatabaseConfigError, ProductionSecurityError, StartupDependencyError)
++_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError, StartupDependencyError)
+ 
+ 
+ class ProvisionCliError(Exception):
+@@ -190,7 +197,11 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable[None]]]:
+     """The user service on the ``POSTGRES_*`` pool, and the closer of every pool."""
+     # As service start-up does: a strict environment refuses unsafe or contradictory settings.
+-    ProductionGuards.assert_startup(ServiceConfig().env, service_name=SERVICE_NAME, required_vars=("POSTGRES_PASSWORD",))
++    environment = ServiceConfig().env
++    ProductionGuards.assert_startup(environment, service_name=SERVICE_NAME, required_vars=_REQUIRED_SECRETS)
++    # The account's PII is encrypted: a bad key stops the run here, before anything is written. The codec reads the
++    # bare ENVIRONMENT itself, so it is strict when either environment is.
++    get_phi_codec(strict=is_strict_environment(environment))
+     await ConnectionPoolManager.get_pool("default")
+     service = UserService(
+         user_repository=PostgresUserRepository(),

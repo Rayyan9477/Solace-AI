@@ -618,3 +618,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.12) Whoever wires ConsentService: add get_by_user, get_by_user_and_type and get_active_consent to the consent repositories.
 - [ ] (from WS-04.9) WS-08: api_auth.py detail=str(e) (about lines 375, 393, 434, 490) still shows exception text, now in error.message.
 - [ ] (from WS-04.9) WS-11.15: document both RATE_LIMITED (a route's own 429) and RATE_LIMIT_EXCEEDED (the limiter), and the top-level crisis key beside error.
+- [ ] (from WS-13.15) WS-04.10: call configure_service_audit('notification-service', pool, strict=...). This patch lands after it; until then each audit call only counts as unconfigured.
+- [ ] (from WS-13.15) WS-13.14: the page rows and the acknowledgement rows take subject_user_id from the episode, so after an erasure they hold the pseudonym.
+- [ ] (from WS-13.15) W3 barrier: one real page in the stack must give one audit_events row per attempt.
+- [ ] (from WS-13.15) The WS-09.11 hand-off line in handoffs.md (use await bounded(audit(...))) is done for WS-13.15; WS-15.15 and WS-16.14 are still open.

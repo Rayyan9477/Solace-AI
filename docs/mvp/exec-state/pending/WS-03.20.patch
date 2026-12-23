@@ -216,6 +216,1071 @@ index 0000000..ab55fa1
 +## Controller addition at the hold (2026-12-23)
 +
 +R3-CRITICAL-1 is closed: DEPLOY.md section 8 starts with switching off leaked access keys, and a test pins the command and its place before the detach (red before).
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index 952d4c8..7b6e7d8 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -2,28 +2,324 @@
+ 
+ The AWS-specific wrapper around `docs/STAGING-BRINGUP.md`. It creates the staging host
+ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral and
+-cost-capped; **synthetic data only** (no live PHI until the HIPAA BAA is signed).
++cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded as passed.
+ 
+ Artifacts in this folder:
+ - `solace-staging.yaml` -- the CloudFormation template (cfn-lint clean).
+-- `solace-staging-deployer-policy.json` -- the least-privilege deployer IAM policy.
+-- `AWS-STAGING-IAM-SETUP.pdf` -- how to grant the deployer permissions (two options).
++- `solace-staging-deployer-policy.json` -- the deployer IAM policy (section 0 attaches it, with the
++  role policy and the permissions boundary that section 0.1 creates).
++- `AWS-STAGING-IAM-SETUP.pdf` -- the older grant guide. Section 0 replaces it: do not attach the
++  AWS-managed policies it lists.
+ 
+ Account `253025918446`, region `us-east-1`. All resources are named/tagged `solace-staging`.
+ 
+ ---
+ 
+-## 0. Prerequisite: the deployer grant
++## 0. Prerequisite: AWS access
+ 
+-Complete `AWS-STAGING-IAM-SETUP.pdf` first (attach the three managed policies + the inline
+-policy to a `solace-staging-deployer` user or to `MedCodex-Local`). Then, using that profile
+-(`solace-staging` for the dedicated user, or `default` / `medcodex-local` for the existing one):
++Nothing below has been run yet: these are owner steps. Until the policies are attached and the check in
++0.2 passes, every real-infra test runs on local Docker.
++
++### 0.1 The deployer grant (owner, admin credentials)
++
++The deployer is the existing IAM user `MedCodex-Local` (CLI profiles `default` and `medcodex-local`).
++It needs two customer managed policies: `solace-staging-deployer-policy.json`, and the role policy below
++(together they exceed the 6,144 characters one policy may hold). They are managed policies because inline
++user policies are capped at 2,048 characters. No AWS-managed policy is needed beside them.
++
++A third policy, `solace-staging-boundary`, is a permissions boundary. It is never attached to a user and
++grants nothing: it is the most that a `solace-staging-*` role may ever hold. Without it the user could
++create a role that trusts the user itself, give it every permission and assume it directly, with no
++instance involved. The user cannot change or remove the boundary, so create and edit it only with admin
++credentials.
++
++Run the steps in this order, from this folder.
++
++**Step 1: look for older roles.** This must print nothing. The grant cannot check `iam:PassRole` for a
++boundary, so a `solace-staging-*` role from before would escape it: delete it first (section 8 has the loop).
++The search is on the ARN, as the grant is: a role with the path `/solace-staging-x/` is covered by the grant
++whatever its name is, so a search by name would miss it.
++
++```bash
++ADMIN=your-admin-profile
++aws iam list-roles --profile "$ADMIN" --output text \
++  --query "Roles[?contains(Arn, ':role/solace-staging-')].RoleName"
++```
++
++**Step 2: create the boundary.** It holds the actions of `AmazonSSMManagedInstanceCore` except reading
++parameters (D-07), Bedrock invoke, and the objects of this account's `solace-staging-*` buckets with their key.
++
++```bash
++cat >/tmp/solace-staging-boundary.json <<'JSON'
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "SsmCore",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:DescribeAssociation",
++        "ssm:GetDeployablePatchSnapshotForInstance",
++        "ssm:GetDocument",
++        "ssm:DescribeDocument",
++        "ssm:GetManifest",
++        "ssm:ListAssociations",
++        "ssm:ListInstanceAssociations",
++        "ssm:PutInventory",
++        "ssm:PutComplianceItems",
++        "ssm:PutConfigurePackageResult",
++        "ssm:UpdateAssociationStatus",
++        "ssm:UpdateInstanceAssociationStatus",
++        "ssm:UpdateInstanceInformation",
++        "ssmmessages:CreateControlChannel",
++        "ssmmessages:CreateDataChannel",
++        "ssmmessages:OpenControlChannel",
++        "ssmmessages:OpenDataChannel",
++        "ec2messages:AcknowledgeMessage",
++        "ec2messages:DeleteMessage",
++        "ec2messages:FailMessage",
++        "ec2messages:GetEndpoint",
++        "ec2messages:GetMessages",
++        "ec2messages:SendReply"
++      ],
++      "Resource": "*"
++    },
++    {
++      "Sid": "BedrockInvoke",
++      "Effect": "Allow",
++      "Action": [
++        "bedrock:InvokeModel",
++        "bedrock:InvokeModelWithResponseStream"
++      ],
++      "Resource": [
++        "arn:aws:bedrock:*::foundation-model/*",
++        "arn:aws:bedrock:*:253025918446:inference-profile/*",
++        "arn:aws:bedrock:*:253025918446:application-inference-profile/*"
++      ]
++    },
++    {
++      "Sid": "ArtifactObjects",
++      "Effect": "Allow",
++      "Action": [
++        "s3:GetObject",
++        "s3:PutObject",
++        "s3:PutObjectAcl"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceAccount": "253025918446"
++        }
++      }
++    },
++    {
++      "Sid": "BucketKeyThroughS3",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Decrypt",
++        "kms:GenerateDataKey"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
++      "Condition": {
++        "StringEquals": {
++          "kms:ViaService": "s3.us-east-1.amazonaws.com"
++        }
++      }
++    }
++  ]
++}
++JSON
++aws iam create-policy \
++  --policy-name solace-staging-boundary \
++  --policy-document file:///tmp/solace-staging-boundary.json --profile "$ADMIN"
++```
++
++**Step 3: create and attach the role policy.** Every action that can give a role permissions requires the
++boundary.
+ 
+ ```bash
+-PROFILE=solace-staging          # or default / medcodex-local
++cat >/tmp/solace-staging-roles.json <<'JSON'
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "SolaceStagingBoundedRoles",
++      "Effect": "Allow",
++      "Action": [
++        "iam:CreateRole",
++        "iam:PutRolePolicy"
++      ],
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
++        }
++      }
++    },
++    {
++      "Sid": "SolaceStagingAttachSsmCoreOnly",
++      "Effect": "Allow",
++      "Action": "iam:AttachRolePolicy",
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
++          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
++        }
++      }
++    },
++    {
++      "Sid": "SolaceStagingInstanceProfile",
++      "Effect": "Allow",
++      "Action": [
++        "iam:DeleteRole",
++        "iam:GetRole",
++        "iam:TagRole",
++        "iam:DeleteRolePolicy",
++        "iam:GetRolePolicy",
++        "iam:ListRolePolicies",
++        "iam:ListAttachedRolePolicies",
++        "iam:CreateInstanceProfile",
++        "iam:DeleteInstanceProfile",
++        "iam:GetInstanceProfile",
++        "iam:AddRoleToInstanceProfile",
++        "iam:RemoveRoleFromInstanceProfile",
++        "iam:DetachRolePolicy",
++        "iam:UntagRole"
++      ],
++      "Resource": [
++        "arn:aws:iam::253025918446:role/solace-staging-*",
++        "arn:aws:iam::253025918446:instance-profile/solace-staging-*"
++      ]
++    },
++    {
++      "Sid": "SolaceStagingPassRoleToEc2",
++      "Effect": "Allow",
++      "Action": "iam:PassRole",
++      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Condition": {
++        "StringEquals": {
++          "iam:PassedToService": "ec2.amazonaws.com"
++        }
++      }
++    }
++  ]
++}
++JSON
++aws iam create-policy \
++  --policy-name SolaceStagingRolesForMedCodexLocal \
++  --policy-document file:///tmp/solace-staging-roles.json --profile "$ADMIN"
++aws iam attach-user-policy --user-name MedCodex-Local \
++  --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingRolesForMedCodexLocal \
++  --profile "$ADMIN"
++```
++
++**Step 4: create and attach the deployer policy.**
++
++```bash
++aws iam create-policy \
++  --policy-name SolaceStagingDeployerForMedCodexLocal \
++  --policy-document file://solace-staging-deployer-policy.json --profile "$ADMIN"
++aws iam attach-user-policy --user-name MedCodex-Local \
++  --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingDeployerForMedCodexLocal \
++  --profile "$ADMIN"
++```
++After a change to any of the three documents, publish it with
++`aws iam create-policy-version --set-as-default`.
++
++What the grant still means: whoever holds the user's access keys controls the staging host and its bucket,
++and can create `solace-staging-*` roles, up to the boundary, that anyone they choose may assume. They can also
++let another account into a `solace-staging-*` bucket through its bucket policy. Such a role or bucket policy
++keeps working after the policies are detached, so revoke with every step of section 8.
++
++### 0.2 Check the grant
++
++The read-only IAM simulation of 2026-10-19 for `MedCodex-Local` allowed only `bedrock:InvokeModel`
++and `bedrock:ListFoundationModels`. It implicitly denied `cloudformation:CreateStack` and
++`DescribeStacks`, `ec2:RunInstances` and `DescribeInstances`, `ssm:StartSession`, `SendCommand` and
++`GetParameter`, `iam:CreateRole` and `PassRole`, `s3:CreateBucket` and `PutObject`, `kms:CreateKey`,
++and `ses:SendEmail` and `VerifyDomainIdentity`.
++
++After attaching, repeat it. The statements are scoped by resource and tag, so a simulation without
++them reports a denial that is not real:
++
++```bash
++PROFILE=medcodex-local
++ACCT=253025918446
+ aws sts get-caller-identity --profile "$PROFILE"
++
++# check ACTIONS RESOURCE_ARN [CONTEXT_KEY CONTEXT_VALUE]
++check() {
++  aws iam simulate-principal-policy --profile "$PROFILE" \
++    --policy-source-arn "arn:aws:iam::$ACCT:user/MedCodex-Local" \
++    --action-names $1 --resource-arns "$2" \
++    ${3:+--context-entries "ContextKeyName=$3,ContextKeyValues=$4,ContextKeyType=string"} \
++    --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output text
++}
++# expected: allowed
++check "cloudformation:CreateStack cloudformation:DescribeStacks" \
++  "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging/check"
++check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:instance/*" aws:RequestTag/Project solace-staging
++check "ssm:StartSession ssm:SendCommand" "arn:aws:ec2:us-east-1:$ACCT:instance/i-check" \
++  ssm:resourceTag/Project solace-staging
++check ec2:RunInstances "arn:aws:ec2:us-east-1::image/ami-check" ec2:Owner amazon
++check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-check" aws:ResourceTag/Project solace-staging
++check "iam:CreateRole iam:PutRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role" \
++  iam:PermissionsBoundary "arn:aws:iam::$ACCT:policy/solace-staging-boundary"
++check iam:PassRole "arn:aws:iam::$ACCT:role/solace-staging-role" iam:PassedToService ec2.amazonaws.com
++check s3:CreateBucket "arn:aws:s3:::solace-staging-check"
++check ses:CreateEmailIdentity "arn:aws:ses:us-east-1:$ACCT:identity/check.example"
++check "ec2:DescribeInstances ssm:DescribeInstanceInformation bedrock:ListInferenceProfiles" "*"
++# expected: implicitDeny
++check "iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role"
++check "iam:PutRolePermissionsBoundary iam:DeleteRolePermissionsBoundary iam:UpdateAssumeRolePolicy" \
++  "arn:aws:iam::$ACCT:role/solace-staging-role"
++check iam:CreatePolicyVersion "arn:aws:iam::$ACCT:policy/solace-staging-boundary"
++check ec2:RunInstances "arn:aws:ec2:us-east-1::image/ami-check" ec2:Owner "$ACCT"
++check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
++check ec2:TerminateInstances "arn:aws:ec2:us-east-1:$ACCT:instance/i-other"
++check ssm:GetParameters "arn:aws:ssm:us-east-1:$ACCT:parameter/check"
+ ```
+ 
++### 0.3 Owner actions before real-user traffic
++
++- [x] The AWS BAA in AWS Artifact: the owner confirmed on 2026-11-02 that it is in place (X-02).
++- [ ] Enable access to the Anthropic models in Amazon Bedrock, us-east-1.
++- [ ] Choose the model with the check in 0.4 (X-08). While `BedrockInvokeResourceArns` is empty the host
++      may invoke no model.
++- [ ] Verify the SES domain identity: publish the DKIM records that `aws sesv2 create-email-identity`
++      returns, then request SES production access (X-03).
++- [ ] Create SES SMTP credentials for an IAM user that may only send mail. Never store its secret
++      access key: derive the SMTP password from it once, then put the SMTP username and password into
++      the environment's SOPS file. The instance role has no SES permission.
++
++### 0.4 The model check
++
++```bash
++aws bedrock list-foundation-models --by-provider anthropic --region us-east-1 --profile "$PROFILE" \
++  --query "modelSummaries[].[modelId,modelArn,modelLifecycle.status]" --output table
++aws bedrock list-inference-profiles --region us-east-1 --profile "$PROFILE" \
++  --query "inferenceProfileSummaries[].[inferenceProfileId,inferenceProfileArn]" --output table
++# for an inference profile: the foundation-model ARN of every Region it routes to
++aws bedrock get-inference-profile --inference-profile-identifier <PROFILE_ID> --region us-east-1 \
++  --profile "$PROFILE" --query "models[].modelArn" --output text
++```
++The result sets two values, never a guess: `BEDROCK_MODEL_ID` (the model id or the inference-profile
++id) and the stack parameter `BedrockInvokeResourceArns` (the foundation-model ARN, or the
++inference-profile ARN plus every ARN of the last command). Wildcards are refused.
++
++### 0.5 The release-gate path (WS-05.19, D-25)
++
++- The preflight only reads: `DescribeStacks`, `DescribeInstanceInformation`, and the
++  `iam:SimulatePrincipalPolicy` call that the user's existing IAM read-only access allows.
++- The checkpoint tree's archive goes to `artifacts/<tree>.zip` in the bucket of the `ArtifactBucketName`
++  output. The host may read `artifacts/` but never write to it.
++- The gate runs through `aws ssm send-command` with the `AWS-RunShellScript` document. Results come
++  back from `gate/<tree>/`: the host writes `gate/<tree>/results/` and `gate/<tree>/ssm-output/`.
++  Everything in the bucket expires after 14 days, so copy what must be kept.
++- If the policies are still not attached at W5 entry, the gate stops for the owner. It never falls back
++  to local Docker.
++
+ ## 1. Pick a public subnet in the default VPC
+ 
+ ```bash
+@@ -36,6 +332,8 @@ Pick any `SubnetId` from the list.
+ 
+ ## 2. Create the stack
+ 
++The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it.
++
+ ```bash
+ aws cloudformation create-stack \
+   --stack-name solace-staging \
+@@ -44,6 +342,7 @@ aws cloudformation create-stack \
+   --parameters \
+       ParameterKey=SubnetId,ParameterValue=<SUBNET_ID> \
+       ParameterKey=InstanceType,ParameterValue=m5.xlarge \
++      ParameterKey=EnvironmentName,ParameterValue=staging \
+   --tags Key=Project,Value=solace-staging \
+   --profile "$PROFILE" --region us-east-1
+ 
+@@ -55,7 +354,11 @@ aws cloudformation describe-stacks --stack-name solace-staging \
+   --query "Stacks[0].Outputs" --output table
+ ```
+ `CAPABILITY_NAMED_IAM` is required because the template creates the named
+-`solace-staging-role` / `solace-staging-instance-profile`.
++`solace-staging-role` / `solace-staging-instance-profile`. Those names are fixed, so the account holds one
++such stack at a time. Keep the stack name and the `Project` tag: the deployer policy matches on both.
++
++Once section 0.4 has settled the model, add its ARNs (a comma inside a value is written `\,`):
++`ParameterKey=BedrockInvokeResourceArns,ParameterValue="<ARN_1>\,<ARN_2>"`.
+ 
+ ## 3. (Optional) cost-guardrail budget
+ 
+@@ -77,7 +380,10 @@ INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
+ aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east-1
+ ```
+ Wait for `/opt/solace-staging-ready` to exist (UserData finished installing Docker):
+-`sudo cloud-init status --wait` then `test -f /opt/solace-staging-ready && echo ready`.
++`sudo cloud-init status --wait` then `test -f /opt/solace-staging-ready && echo ready`. If the file is
++missing, a step failed (for example a tool whose checksum did not match): read
++`/var/log/cloud-init-output.log` and do not use the host. `/run/secrets` is a root-only tmpfs, so it is
++empty after every boot.
+ 
+ ## 5. Get the repo onto the host
+ 
+@@ -118,5 +424,77 @@ aws cloudformation wait stack-delete-complete --stack-name solace-staging --prof
+ aws budgets delete-budget --account-id 253025918446 --budget-name solace-staging-monthly --profile "$PROFILE"
+ ```
+ Deleting the stack terminates the instance and its EBS volume (DeleteOnTermination=true) and
+-removes the `solace-staging-role` / instance profile / security group. To also revoke the
+-deployer grant, follow section 7 of `AWS-STAGING-IAM-SETUP.pdf`.
++removes the `solace-staging-role` / instance profile / security group. The artifact bucket is kept,
++because a bucket that holds objects cannot be deleted. Its objects expire by themselves (14 days, then 14
++more for old versions); when it is empty: `aws s3api delete-bucket --bucket <ArtifactBucketName>`.
++
++To revoke the deployer grant, with admin credentials. If the user's access keys may have leaked, switch them off
++first. That stops everything else that uses these keys, so the owner makes a new key for that work afterwards. Do
++not attach the policies again before this is done:
++```bash
++aws iam list-access-keys --user-name MedCodex-Local --profile "$ADMIN"
++KEY_ID=the-AccessKeyId-that-leaked   # repeat the next command for each leaked key
++aws iam update-access-key --user-name MedCodex-Local --access-key-id "$KEY_ID" --status Inactive --profile "$ADMIN"
++```
++Then detach the policies, before the checks below, so that no new role can appear:
++```bash
++for policy in SolaceStagingDeployerForMedCodexLocal SolaceStagingRolesForMedCodexLocal; do
++  aws iam detach-user-policy --user-name MedCodex-Local \
++    --policy-arn "arn:aws:iam::253025918446:policy/$policy" --profile "$ADMIN"
++done
++# roles outlive the grant, and whoever they trust can still assume them; after the teardown none may be left
++# (by ARN, not by name: a role with a solace-staging-* path can have any name)
++aws iam list-roles --profile "$ADMIN" --output text \
++  --query "Roles[?contains(Arn, ':role/solace-staging-')].RoleName"
++```
++If a role is still listed, delete each one:
++```bash
++ROLE=solace-staging-leftover
++for arn in $(aws iam list-attached-role-policies --role-name "$ROLE" --profile "$ADMIN" \
++    --query "AttachedPolicies[].PolicyArn" --output text); do
++  aws iam detach-role-policy --role-name "$ROLE" --policy-arn "$arn" --profile "$ADMIN"
++done
++for name in $(aws iam list-role-policies --role-name "$ROLE" --profile "$ADMIN" \
++    --query "PolicyNames[]" --output text); do
++  aws iam delete-role-policy --role-name "$ROLE" --policy-name "$name" --profile "$ADMIN"
++done
++for profile in $(aws iam list-instance-profiles-for-role --role-name "$ROLE" --profile "$ADMIN" \
++    --query "InstanceProfiles[].InstanceProfileName" --output text); do
++  aws iam remove-role-from-instance-profile --instance-profile-name "$profile" --role-name "$ROLE" --profile "$ADMIN"
++  aws iam delete-instance-profile --instance-profile-name "$profile" --profile "$ADMIN"
++done
++aws iam delete-role --role-name "$ROLE" --profile "$ADMIN"
++```
++
++Then look for instances. The deployer can start one outside the stack and remove its tag, so this shows every
++instance of the region. After the teardown, only instances that you know from other work may be listed; terminate
++any other one.
++```bash
++aws ec2 describe-instances --profile "$ADMIN" --region us-east-1 --output table \
++  --filters "Name=instance-state-name,Values=pending,running,stopping,stopped" \
++  --query "Reservations[].Instances[].[InstanceId,LaunchTime,IamInstanceProfile.Arn]"
++```
++
++Then check the buckets. The teardown keeps the artifact bucket and its policy, and the deployer could change the
++policy and the default encryption of every `solace-staging-*` bucket:
++```bash
++for bucket in $(aws s3api list-buckets --profile "$ADMIN" --output text \
++    --query "Buckets[?starts_with(Name, 'solace-staging-')].Name"); do
++  echo "== $bucket"
++  aws s3api get-bucket-policy --bucket "$bucket" --profile "$ADMIN" --query Policy --output text
++  aws s3api get-bucket-encryption --bucket "$bucket" --profile "$ADMIN"
++done
++```
++Expected for each bucket: a policy with one statement, `DenyPlainHttp`, whose `Effect` is `Deny`; and the
++encryption `aws:kms` without a `KMSMasterKeyID`. A `NoSuchBucketPolicy` error lets no outsider in, but the
++template's bucket always has a policy, so it means that someone removed it. If anything differs, or if the user's
++access keys leaked, do not use the bucket again: its archives may have been replaced, and the host runs them.
++Delete the stack if it still exists; a new stack gets a new bucket. A policy that differs must go at once,
++because it may let another account in:
++```bash
++BUCKET=solace-staging-unexpected
++aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
++```
++
++Also left can be stacks, security groups, instance profiles, budgets and SES identities. They give nobody
++access.
+diff --git a/infrastructure/aws-staging/solace-staging-deployer-policy.json b/infrastructure/aws-staging/solace-staging-deployer-policy.json
+index 4d1df68..68813e4 100644
+--- a/infrastructure/aws-staging/solace-staging-deployer-policy.json
++++ b/infrastructure/aws-staging/solace-staging-deployer-policy.json
+@@ -2,52 +2,260 @@
+   "Version": "2012-10-17",
+   "Statement": [
+     {
+-      "Sid": "SolaceStagingInstanceProfile",
+-      "Effect": "Allow",
+-      "Action": [
+-        "iam:CreateRole",
+-        "iam:DeleteRole",
+-        "iam:GetRole",
+-        "iam:TagRole",
+-        "iam:PutRolePolicy",
+-        "iam:DeleteRolePolicy",
+-        "iam:GetRolePolicy",
+-        "iam:ListRolePolicies",
+-        "iam:ListAttachedRolePolicies",
+-        "iam:CreateInstanceProfile",
+-        "iam:DeleteInstanceProfile",
+-        "iam:GetInstanceProfile",
+-        "iam:AddRoleToInstanceProfile",
+-        "iam:RemoveRoleFromInstanceProfile",
+-        "iam:DetachRolePolicy"
++      "Sid": "Stacks",
++      "Effect": "Allow",
++      "Action": [
++        "cloudformation:CreateStack",
++        "cloudformation:UpdateStack",
++        "cloudformation:DeleteStack",
++        "cloudformation:ContinueUpdateRollback",
++        "cloudformation:CreateChangeSet",
++        "cloudformation:DescribeChangeSet",
++        "cloudformation:ExecuteChangeSet",
++        "cloudformation:DeleteChangeSet",
++        "cloudformation:DescribeStacks",
++        "cloudformation:DescribeStack*",
++        "cloudformation:ListStackResources",
++        "cloudformation:GetTemplate",
++        "cloudformation:TagResource",
++        "cloudformation:UntagResource"
++      ],
++      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging*/*"
++    },
++    {
++      "Sid": "UnscopedReads",
++      "Effect": "Allow",
++      "Action": [
++        "cloudformation:ValidateTemplate",
++        "cloudformation:GetTemplateSummary",
++        "ec2:DescribeIamInstanceProfileAssociations",
++        "ec2:DescribeImages",
++        "ec2:DescribeInstanceCreditSpecifications",
++        "ec2:DescribeInstanceStatus",
++        "ec2:DescribeInstances",
++        "ec2:DescribeLaunchTemplate*",
++        "ec2:DescribeNetworkInterfaces",
++        "ec2:DescribeSecurityGroup*",
++        "ec2:DescribeSubnets",
++        "ec2:DescribeVolumes",
++        "ec2:DescribeVpcs",
++        "ssm:DescribeInstanceInformation",
++        "ssm:GetCommandInvocation",
++        "ssm:DescribeAssociation",
++        "ssm:ListAssociations",
++        "bedrock:ListFoundationModels",
++        "bedrock:GetFoundationModel",
++        "bedrock:ListInferenceProfiles",
++        "bedrock:GetInferenceProfile",
++        "ses:GetAccount",
++        "ses:ListEmailIdentities"
+       ],
++      "Resource": "*"
++    },
++    {
++      "Sid": "LaunchTagged",
++      "Effect": "Allow",
++      "Action": "ec2:RunInstances",
+       "Resource": [
+-        "arn:aws:iam::253025918446:role/solace-staging-*",
+-        "arn:aws:iam::253025918446:instance-profile/solace-staging-*"
++        "arn:aws:ec2:us-east-1:253025918446:instance/*",
++        "arn:aws:ec2:us-east-1:253025918446:volume/*"
++      ],
++      "Condition": {
++        "StringEquals": {
++          "aws:RequestTag/Project": "solace-staging"
++        }
++      }
++    },
++    {
++      "Sid": "LaunchAmazonImage",
++      "Effect": "Allow",
++      "Action": "ec2:RunInstances",
++      "Resource": "arn:aws:ec2:us-east-1::image/*",
++      "Condition": {
++        "StringEquals": {
++          "ec2:Owner": "amazon"
++        }
++      }
++    },
++    {
++      "Sid": "LaunchWithTaggedSecurityGroup",
++      "Effect": "Allow",
++      "Action": "ec2:RunInstances",
++      "Resource": "arn:aws:ec2:us-east-1:253025918446:security-group/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceTag/Project": "solace-staging"
++        }
++      }
++    },
++    {
++      "Sid": "LaunchInputs",
++      "Effect": "Allow",
++      "Action": "ec2:RunInstances",
++      "Resource": [
++        "arn:aws:ec2:us-east-1:253025918446:subnet/*",
++        "arn:aws:ec2:us-east-1:253025918446:network-interface/*"
+       ]
+     },
+     {
+-      "Sid": "SolaceStagingAttachSsmCoreOnly",
++      "Sid": "CreateTaggedSecurityGroup",
+       "Effect": "Allow",
+-      "Action": "iam:AttachRolePolicy",
+-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Action": "ec2:CreateSecurityGroup",
++      "Resource": "arn:aws:ec2:us-east-1:253025918446:security-group/*",
+       "Condition": {
+         "StringEquals": {
+-          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
++          "aws:RequestTag/Project": "solace-staging"
+         }
+       }
+     },
+     {
+-      "Sid": "SolaceStagingPassRoleToEc2",
++      "Sid": "CreateSecurityGroupInVpc",
++      "Effect": "Allow",
++      "Action": "ec2:CreateSecurityGroup",
++      "Resource": "arn:aws:ec2:us-east-1:253025918446:vpc/*"
++    },
++    {
++      "Sid": "TagOnCreate",
+       "Effect": "Allow",
+-      "Action": "iam:PassRole",
+-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
++      "Action": "ec2:CreateTags",
++      "Resource": "arn:aws:ec2:us-east-1:253025918446:*/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:RequestTag/Project": "solace-staging",
++          "ec2:CreateAction": [
++            "RunInstances",
++            "CreateSecurityGroup"
++          ]
++        }
++      }
++    },
++    {
++      "Sid": "ManageTagged",
++      "Effect": "Allow",
++      "Action": [
++        "ec2:AssociateIamInstanceProfile",
++        "ec2:AuthorizeSecurityGroupEgress",
++        "ec2:CreateTags",
++        "ec2:DeleteSecurityGroup",
++        "ec2:DeleteTags",
++        "ec2:DescribeInstanceAttribute",
++        "ec2:GetConsoleOutput",
++        "ec2:ModifyInstanceAttribute",
++        "ec2:ModifyInstanceMetadataOptions",
++        "ec2:RebootInstances",
++        "ec2:RevokeSecurityGroupEgress",
++        "ec2:StartInstances",
++        "ec2:StopInstances",
++        "ec2:TerminateInstances"
++      ],
++      "Resource": [
++        "arn:aws:ec2:us-east-1:253025918446:instance/*",
++        "arn:aws:ec2:us-east-1:253025918446:security-group/*",
++        "arn:aws:ec2:us-east-1:253025918446:volume/*"
++      ],
+       "Condition": {
+         "StringEquals": {
+-          "iam:PassedToService": "ec2.amazonaws.com"
++          "aws:ResourceTag/Project": "solace-staging"
+         }
+       }
+     },
++    {
++      "Sid": "HostSessions",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:StartSession",
++        "ssm:SendCommand"
++      ],
++      "Resource": "arn:aws:ec2:us-east-1:253025918446:instance/*",
++      "Condition": {
++        "StringEquals": {
++          "ssm:resourceTag/Project": "solace-staging"
++        }
++      }
++    },
++    {
++      "Sid": "SessionDocument",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:StartSession",
++        "ssm:GetDocument"
++      ],
++      "Resource": "arn:aws:ssm:us-east-1:253025918446:document/SSM-SessionManagerRunShell"
++    },
++    {
++      "Sid": "CommandDocument",
++      "Effect": "Allow",
++      "Action": "ssm:SendCommand",
++      "Resource": [
++        "arn:aws:ssm:us-east-1::document/AWS-RunShellScript",
++        "arn:aws:s3:::solace-staging-*"
++      ]
++    },
++    {
++      "Sid": "OwnSessions",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:TerminateSession",
++        "ssm:ResumeSession"
++      ],
++      "Resource": "arn:aws:ssm:us-east-1:253025918446:session/${aws:username}-*"
++    },
++    {
++      "Sid": "PublicAmiParameter",
++      "Effect": "Allow",
++      "Action": "ssm:GetParameters",
++      "Resource": "arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*"
++    },
++    {
++      "Sid": "ArtifactBucket",
++      "Effect": "Allow",
++      "Action": [
++        "s3:CreateBucket",
++        "s3:DeleteBucket",
++        "s3:DeleteBucketPolicy",
++        "s3:Get*Configuration",
++        "s3:GetBucket*",
++        "s3:ListBucket",
++        "s3:ListBucketVersions",
++        "s3:ListTagsForResource",
++        "s3:PutBucketPolicy",
++        "s3:PutBucketPublicAccessBlock",
++        "s3:PutBucketTagging",
++        "s3:PutBucketVersioning",
++        "s3:PutEncryptionConfiguration",
++        "s3:PutLifecycleConfiguration",
++        "s3:TagResource",
++        "s3:UntagResource"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*"
++    },
++    {
++      "Sid": "Artifacts",
++      "Effect": "Allow",
++      "Action": [
++        "s3:AbortMultipartUpload",
++        "s3:DeleteObject",
++        "s3:DeleteObjectVersion",
++        "s3:GetObject",
++        "s3:PutObject"
++      ],
++      "Resource": "arn:aws:s3:::solace-staging-*/*",
++      "Condition": {
++        "StringEquals": {
++          "aws:ResourceAccount": "253025918446"
++        }
++      }
++    },
++    {
++      "Sid": "MailIdentity",
++      "Effect": "Allow",
++      "Action": [
++        "ses:CreateEmailIdentity",
++        "ses:GetEmailIdentity",
++        "ses:DeleteEmailIdentity"
++      ],
++      "Resource": "arn:aws:ses:us-east-1:253025918446:identity/*"
++    },
+     {
+       "Sid": "SolaceStagingBudgets",
+       "Effect": "Allow",
+diff --git a/infrastructure/aws-staging/solace-staging.yaml b/infrastructure/aws-staging/solace-staging.yaml
+index 674e16f..216b9aa 100644
+--- a/infrastructure/aws-staging/solace-staging.yaml
++++ b/infrastructure/aws-staging/solace-staging.yaml
+@@ -11,13 +11,29 @@ Metadata:
+   AWS::CloudFormation::Interface:
+     ParameterGroups:
+       - Label: { default: Compute }
+-        Parameters: [InstanceType, VolumeSizeGb, LatestAmiId, DockerComposeVersion]
++        Parameters: [EnvironmentName, InstanceType, VolumeSizeGb, LatestAmiId]
++      - Label: { default: Host tools (pinned downloads) }
++        Parameters:
++          - DockerComposeVersion
++          - DockerComposeSha256
++          - DockerBuildxVersion
++          - DockerBuildxSha256
++          - UvVersion
++          - UvSha256
++      - Label: { default: LLM access }
++        Parameters: [BedrockInvokeResourceArns]
+       - Label: { default: Network (default VPC) }
+         Parameters: [VpcId, SubnetId]
+     ParameterLabels:
+       SubnetId: { default: A public subnet in the chosen VPC }
+ 
+ Parameters:
++  EnvironmentName:
++    Type: String
++    Default: staging
++    AllowedValues: [staging, production]
++    Description: The strict environment this host runs (tags and the login banner only; resource names do not change).
++
+   InstanceType:
+     Type: String
+     Default: m5.xlarge
+@@ -38,10 +54,55 @@ Parameters:
+     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+     Description: Latest Amazon Linux 2023 x86_64 AMI (resolved from the public SSM parameter).
+ 
++  # Every *Sha256 default is copied from the checksum file published with that release on github.com.
++  # Change a version and its checksum together: UserData stops on any mismatch.
+   DockerComposeVersion:
+     Type: String
+-    Default: v2.29.7
+-    Description: Docker Compose v2 plugin release tag to install.
++    Default: v5.8.1
++    AllowedPattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
++    Description: Docker Compose plugin release tag to install (the version the compose files are tested with).
++
++  DockerComposeSha256:
++    Type: String
++    Default: cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
++    AllowedPattern: "^[0-9a-f]{64}$"
++    Description: SHA-256 of docker-compose-linux-x86_64 of that release.
++
++  DockerBuildxVersion:
++    Type: String
++    Default: v0.39.1
++    AllowedPattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
++    Description: >
++      Docker Buildx plugin release tag to install. The Amazon Linux docker package ships 0.12,
++      and this Compose release refuses to build with anything older than 0.17.
++
++  DockerBuildxSha256:
++    Type: String
++    Default: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
++    AllowedPattern: "^[0-9a-f]{64}$"
++    Description: SHA-256 of buildx-<version>.linux-amd64 of that release.
++
++  UvVersion:
++    Type: String
++    Default: 0.8.2
++    AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
++    Description: uv release to install (builds the release gate's hash-locked venv).
++
++  UvSha256:
++    Type: String
++    Default: 6dcb28a541868a455aefb2e8d4a1283dd6bf888605a2db710f0530cec888b0ad
++    AllowedPattern: "^[0-9a-f]{64}$"
++    Description: SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz of that release.
++
++  BedrockInvokeResourceArns:
++    Type: CommaDelimitedList
++    Default: ""
++    AllowedPattern: "^$|^arn:aws:bedrock:[a-z0-9-]*:[0-9]*:(foundation-model|inference-profile|application-inference-profile)/[A-Za-z0-9._:-]+$"
++    Description: >
++      The only Bedrock models the host may invoke: the chosen foundation-model ARN, or the
++      inference-profile ARN plus the foundation-model ARN of every Region it routes to. Read them
++      from list-foundation-models and list-inference-profiles (DEPLOY.md section 0), never guess
++      them. Empty: the host may invoke no model.
+ 
+   VpcId:
+     Type: AWS::EC2::VPC::Id
+@@ -56,6 +117,9 @@ Parameters:
+       aws ec2 describe-subnets --filters "Name=vpc-id,Values=<VpcId>"
+       "Name=map-public-ip-on-launch,Values=true" --query "Subnets[].SubnetId"
+ 
++Conditions:
++  HasBedrockModels: !Not [!Equals [!Join ["", !Ref BedrockInvokeResourceArns], ""]]
++
+ Resources:
+   InstanceRole:
+     Type: AWS::IAM::Role
+@@ -67,10 +131,115 @@ Resources:
+           - Effect: Allow
+             Principal: { Service: ec2.amazonaws.com }
+             Action: sts:AssumeRole
++      # the most this role may ever hold. The owner creates it (DEPLOY.md 0.1), and the deployer can create no
++      # role without it. A new permission here also needs a new version of that policy.
++      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/solace-staging-boundary"
+       ManagedPolicyArns:
+         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+       Tags:
+         - { Key: Project, Value: solace-staging }
++        - { Key: Environment, Value: !Ref EnvironmentName }
++
++  # LLM calls use this role through IMDSv2; no static AWS key exists on the host.
++  BedrockInvokePolicy:
++    Type: AWS::IAM::RolePolicy
++    Condition: HasBedrockModels
++    Properties:
++      PolicyName: solace-staging-bedrock-invoke
++      RoleName: !Ref InstanceRole
++      PolicyDocument:
++        Version: "2012-10-17"
++        Statement:
++          - Effect: Allow
++            Action:
++              - bedrock:InvokeModel
++              - bedrock:InvokeModelWithResponseStream
++            Resource: !Ref BedrockInvokeResourceArns
++
++  # The host reads the code archive and writes only the release gate's results, never an archive.
++  ArtifactAccessPolicy:
++    Type: AWS::IAM::RolePolicy
++    Properties:
++      PolicyName: solace-staging-artifact-access
++      RoleName: !Ref InstanceRole
++      PolicyDocument:
++        Version: "2012-10-17"
++        Statement:
++          - Effect: Allow
++            Action: s3:GetObject
++            Resource: !Sub "${ArtifactBucket.Arn}/artifacts/*"
++          - Effect: Allow
++            Action: s3:PutObject
++            Resource:
++              - !Sub "${ArtifactBucket.Arn}/gate/*/results/*"
++              - !Sub "${ArtifactBucket.Arn}/gate/*/ssm-output/*"
++          # the SSM agent uploads command output with the bucket-owner-full-control ACL
++          - Effect: Allow
++            Action: s3:PutObjectAcl
++            Resource: !Sub "${ArtifactBucket.Arn}/gate/*/ssm-output/*"
++
++  # AmazonSSMManagedInstanceCore allows reading every parameter. Secrets come only from the SOPS
++  # file, so this account's parameters are denied (the public ones carry no account id).
++  NoParameterStorePolicy:
++    Type: AWS::IAM::RolePolicy
++    Properties:
++      PolicyName: solace-staging-no-parameter-store
++      RoleName: !Ref InstanceRole
++      PolicyDocument:
++        Version: "2012-10-17"
++        Statement:
++          - Effect: Deny
++            Action: ssm:*
++            Resource: !Sub "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/*"
++
++  # Code archives (artifacts/<tree>.zip) and release-gate results (gate/<tree>/). CloudFormation
++  # names it <stack name>-artifactbucket-<suffix>, inside the deployer policy's solace-staging-*.
++  # Retained because a bucket that holds objects cannot be deleted; its objects expire by themselves.
++  ArtifactBucket:
++    Type: AWS::S3::Bucket
++    DeletionPolicy: Retain
++    UpdateReplacePolicy: Retain
++    Properties:
++      VersioningConfiguration: { Status: Enabled }
++      BucketEncryption:
++        ServerSideEncryptionConfiguration:
++          # no key id: the AWS-managed aws/s3 key, whose own key policy covers this account through S3
++          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms" }
++            BucketKeyEnabled: true
++      PublicAccessBlockConfiguration:
++        BlockPublicAcls: true
++        BlockPublicPolicy: true
++        IgnorePublicAcls: true
++        RestrictPublicBuckets: true
++      LifecycleConfiguration:
++        Rules:
++          - Id: expire-after-14-days
++            Status: Enabled
++            ExpirationInDays: 14
++            NoncurrentVersionExpiration: { NoncurrentDays: 14 }
++            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
++      Tags:
++        - { Key: Project, Value: solace-staging }
++        - { Key: Environment, Value: !Ref EnvironmentName }
++
++  ArtifactBucketPolicy:
++    Type: AWS::S3::BucketPolicy
++    DeletionPolicy: Retain
++    UpdateReplacePolicy: Retain
++    Properties:
++      Bucket: !Ref ArtifactBucket
++      PolicyDocument:
++        Version: "2012-10-17"
++        Statement:
++          - Sid: DenyPlainHttp
++            Effect: Deny
++            Principal: "*"
++            Action: s3:*
++            Resource:
++              - !GetAtt ArtifactBucket.Arn
++              - !Sub "${ArtifactBucket.Arn}/*"
++            Condition:
++              Bool: { "aws:SecureTransport": "false" }
+ 
+   InstanceProfile:
+     Type: AWS::IAM::InstanceProfile
+@@ -101,6 +270,13 @@ Resources:
+       SubnetId: !Ref SubnetId
+       SecurityGroupIds:
+         - !Ref SecurityGroup
++      # IMDSv2 only. Two hops, because the services call Bedrock from inside containers.
++      MetadataOptions:
++        HttpEndpoint: enabled
++        HttpTokens: required
++        HttpPutResponseHopLimit: 2
++      # the deployer policy launches a volume only with the Project tag
++      PropagateTagsToVolumeOnCreation: true
+       BlockDeviceMappings:
+         - DeviceName: /dev/xvda
+           Ebs:
+@@ -111,31 +287,51 @@ Resources:
+       Tags:
+         - { Key: Name, Value: solace-staging }
+         - { Key: Project, Value: solace-staging }
++        - { Key: Environment, Value: !Ref EnvironmentName }
+       UserData:
+         Fn::Base64:
+           Fn::Sub: |
+             #!/bin/bash
+             set -euxo pipefail
+             dnf update -y
+-            dnf install -y docker git python3 python3-pip
++            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip
++
++            # Decrypted secrets live only here: root-only, in memory, empty after every boot.
++            grep -q ' /run/secrets tmpfs ' /etc/fstab || echo \
++              'tmpfs /run/secrets tmpfs size=16m,mode=0700,uid=0,gid=0,nosuid,nodev,noexec 0 0' >>/etc/fstab
++            mkdir -p /run/secrets
++            mountpoint -q /run/secrets || mount /run/secrets
++
++            # fetch URL SHA256 FILE: a wrong checksum ends the script before the file is used
++            fetch() {
++              curl -fsSL --retry 5 -o "$3" "$1"
++              echo "$2  $3" | sha256sum -c -
++            }
++            DL=$(mktemp -d)
++            fetch "https://github.com/docker/compose/releases/download/${DockerComposeVersion}/docker-compose-linux-x86_64" "${DockerComposeSha256}" "$DL/docker-compose"
++            fetch "https://github.com/docker/buildx/releases/download/${DockerBuildxVersion}/buildx-${DockerBuildxVersion}.linux-amd64" "${DockerBuildxSha256}" "$DL/docker-buildx"
++            fetch "https://github.com/astral-sh/uv/releases/download/${UvVersion}/uv-x86_64-unknown-linux-gnu.tar.gz" "${UvSha256}" "$DL/uv.tar.gz"
++            install -d -m 0755 /usr/local/lib/docker/cli-plugins
++            install -m 0755 "$DL/docker-compose" "$DL/docker-buildx" /usr/local/lib/docker/cli-plugins/
++            tar -xzf "$DL/uv.tar.gz" -C "$DL" --no-same-owner
++            install -m 0755 "$DL/uv-x86_64-unknown-linux-gnu/uv" /usr/local/bin/uv
++            rm -rf "$DL"
++
+             systemctl enable --now docker
+             usermod -aG docker ec2-user || true
+-            mkdir -p /usr/local/lib/docker/cli-plugins
+-            curl -SL "https://github.com/docker/compose/releases/download/${DockerComposeVersion}/docker-compose-linux-x86_64" \
+-              -o /usr/local/lib/docker/cli-plugins/docker-compose
+-            chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+-            docker --version || true
+-            docker compose version || true
++            docker --version
++            docker compose version
++            docker buildx version
++            python3.12 --version
++            aws --version
++            /usr/local/bin/uv --version
+             cat >/etc/motd <<'MOTD'
+             ============================================================
+-             Solace-AI STAGING host (ephemeral). SYNTHETIC DATA ONLY.
+-             No live/real PHI until the HIPAA BAA is signed.
+-             Next steps -- see infrastructure/aws-staging/DEPLOY.md:
+-               1) Put the repo here (git clone with a token, or scp/S3).
+-               2) Create .env.prod  (docs/STAGING-BRINGUP.md section 1).
+-               3) docker compose --env-file .env.prod \
+-                    -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+-               4) alembic upgrade head ; then the health checks (section 5).
++             Solace-AI ${EnvironmentName} host. SYNTHETIC DATA ONLY
++             until the go-live gate is recorded as passed.
++             Code arrives as an archive from the artifact bucket, and
++             secrets only through the render into /run/secrets.
++             Steps: infrastructure/aws-staging/DEPLOY.md
+             ============================================================
+             MOTD
+             touch /opt/solace-staging-ready
+@@ -144,8 +340,11 @@ Outputs:
+   InstanceId:
+     Description: EC2 instance id of the staging host.
+     Value: !Ref Instance
++  ArtifactBucketName:
++    Description: Code archives go to artifacts/, release-gate results come back under gate/.
++    Value: !Ref ArtifactBucket
+   SsmSessionCommand:
+-    Description: Open a keyless shell on the host (requires the AmazonSSMFullAccess grant).
++    Description: Open a keyless shell on the host (requires the deployer policy).
+     Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
+   SecurityGroupId:
+     Value: !Ref SecurityGroup
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
 index c282b5f..37a2a4b 100644
 --- a/tests/deploy/conftest.py
