@@ -199,9 +199,10 @@ async def test_postgres_get_pending_issues_atomic_claim_sql() -> None:
     assert "claimed_at = NOW()" in normalized
     assert "FOR UPDATE SKIP LOCKED" in normalized
     assert "RETURNING *" in normalized
-    # Stale-reclaim branch present, and params are (limit, stale_seconds, source_service).
+    # Stale-reclaim branch present, and params are (limit, stale_seconds, source_service, claim_token).
     assert "status = 'PUBLISHING'" in normalized
-    assert args == (50, 120.0, "svc-test")
+    assert args[:3] == (50, 120.0, "svc-test")
+    assert isinstance(args[3], UUID)
 
 
 # ===========================================================================

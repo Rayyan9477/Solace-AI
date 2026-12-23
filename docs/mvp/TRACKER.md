@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 238 | 5 | 0 | 1 | 90 | 0 | 0 | 334 |
+| Tasks | 238 | 4 | 0 | 1 | 91 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 18 / 34 | 6 / 35 | 6 | 0 |
+| W1 | 19 / 34 | 6 / 35 | 5 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -31,7 +31,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-03 | 6 / 21 |
 | WS-04 | 8 / 17 |
 | WS-05 | 9 / 23 |
-| WS-06 | 5 / 14 |
+| WS-06 | 6 / 14 |
 | WS-07 | 6 / 12 |
 | WS-08 | 0 / 21 |
 | WS-09 | 7 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 77 of 351 covered entries fixed (all their tasks done); 29 partly done.
+**Register entries:** 80 of 351 covered entries fixed (all their tasks done); 29 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -154,7 +154,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-06.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-063-consumer-bounded-in-place-retry-durable-dlq-malformed-messages-to-the-dlq-idempotency-recorded-only-after-success) | Consumer: bounded in-place retry, durable DLQ, malformed messages to the DLQ, idempotency recorded only after success | blocker | safety-critical | Opus | no | - | MVP-007, MVP-134, MVP-138 | `done` | 01f99a6; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-06.3-report.md; review PASS/APPROVED, PASS/APPROVED; 4 raised, 4 confirmed, 1 fix round(s), 0 parked |
 | [WS-06.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-065-transactional-outbox-publishconn-and-jsonb-parameters-passed-as-objects) | Transactional outbox publish(conn=) and JSONB parameters passed as objects | medium | safety-critical | Opus | yes | WS-06.3 | MVP-132, MVP-267 | `done` | tree 76ed0ec; 1 fix round(s); solace_events 307, realinfra event-plane 16 passed |
-| [WS-06.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-066-outbox-claims-claim-tokens-guarded-transitions-release-on-cancel-and-bookkeeping-failure-batch-circuit-break-poller-error-backoff-graceful-stop) | Outbox claims: claim tokens, guarded transitions, release on cancel and bookkeeping failure, batch circuit-break, poller error backoff, graceful stop | medium | safety-critical | Opus | yes | WS-06.5 | MVP-136, MVP-264, MVP-268 | `in-progress` | cloud lane 2026-12-22 (worktree) |
+| [WS-06.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-066-outbox-claims-claim-tokens-guarded-transitions-release-on-cancel-and-bookkeeping-failure-batch-circuit-break-poller-error-backoff-graceful-stop) | Outbox claims: claim tokens, guarded transitions, release on cancel and bookkeeping failure, batch circuit-break, poller error backoff, graceful stop | medium | safety-critical | Opus | yes | WS-06.5 | MVP-136, MVP-264, MVP-268 | `done` | tree 54698cf; 3 fix round(s); solace_events 415, realinfra event-plane 36, notification 371, analytics 198, user 423 passed, safety only B-1 red |
 | [WS-06.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-064-consume-loop-per-message-isolation-raw-bytes-decoding-seek-back-on-uncommittable-messages-commit-failure-recovery-partitions-processed-concurrently-proven-on-real-kafka) | Consume loop: per-message isolation, raw-bytes decoding, seek-back on uncommittable messages, commit-failure recovery, partitions processed concurrently, proven on real Kafka | blocker | safety-critical | Opus | yes | WS-06.3 | MVP-007, MVP-135 | `done` | tree 20d6426; 1 fix round(s); solace_events 359, realinfra event-plane 25, notification 316, analytics 198 passed |
 | [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `todo` |  |
 | [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `todo` |  |

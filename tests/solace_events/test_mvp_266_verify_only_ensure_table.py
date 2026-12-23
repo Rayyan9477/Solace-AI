@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -136,7 +137,8 @@ async def test_mvp_133_postgres_claim_filters_on_source_service():
     await PostgresOutboxStore(_RecordingPool(conn), source_service="svc-a").get_pending(limit=10, stale_after_seconds=60)
     sql, args = conn.calls[-1]
     assert "source_service = $3" in " ".join(sql.split())
-    assert args == (10, 60.0, "svc-a")
+    assert args[:3] == (10, 60.0, "svc-a")
+    assert isinstance(args[3], UUID)
 
 
 def test_mvp_133_create_publisher_requires_service_name_with_pool():

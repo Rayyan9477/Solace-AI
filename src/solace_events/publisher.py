@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
@@ -27,19 +29,31 @@ logger = structlog.get_logger(__name__)
 # Default window after which a record left in PUBLISHING (a poller that crashed
 # mid-send) is considered stale and re-claimable by another poller. Long enough to
 # comfortably exceed a normal send+ack, short enough to bound delivery latency.
-DEFAULT_CLAIM_STALE_SECONDS = 300.0
+# A flush stays inside it: it stops at its first failed send, and sends for at most half of it.
+DEFAULT_CLAIM_STALE_SECONDS = 120.0
 
 # P1-6: retry budget + per-record exponential backoff.
 # The old default of 3 attempts meant a brief (seconds-long) broker/network blip
-# could exhaust the budget and terminally FAIL a CRISIS event. Raise it so a
-# transient outage of many minutes (with backoff) cannot silently drop an event
-# before the durable DLQ recovery path even engages.
+# could exhaust the budget and terminally FAIL a CRISIS event. With the backoff below,
+# 10 attempts that fail at once span about 3 minutes (2+4+8+16+5x30 = 180 s); an event
+# whose broker outage lasts longer goes to the DLQ, and is sent again only when the DLQ
+# reaper (WS-06.7) re-drives it. This budget alone does not survive a longer outage.
 DEFAULT_MAX_RETRIES = 10
 # Backoff base/cap for a failed outbox send. next_retry_at = now + base * 2**(n-1),
 # capped at DEFAULT_RETRY_MAX_SECONDS, so a flapping producer does not re-attempt
-# the same record on every tight poll and burn the retry budget in one loop.
+# the same record on every tight poll and burn the retry budget in one loop. The cap
+# is also the longest an event waits for its next attempt once the broker is back.
 DEFAULT_RETRY_BASE_SECONDS = 2.0
-DEFAULT_RETRY_MAX_SECONDS = 300.0
+DEFAULT_RETRY_MAX_SECONDS = 30.0
+# MVP-136: bound on handing a flush's unsent claims back, so a hung database cannot hold up
+# the poller or its stop. Rows it does not reach are reclaimed as stale.
+CLAIM_RELEASE_TIMEOUT_SECONDS = 10.0
+# MVP-268: a failing poll loop logs at most one ERROR per this many seconds.
+POLL_ERROR_LOG_INTERVAL_SECONDS = 60.0
+# MVP-268: longest wait of the poller while the broker refuses every send. It is short because
+# it also delays the first event after the outage, and a new event of a topic that still works;
+# the single-row probes of ``EventPublisher.flush_outbox`` keep the load low, not this wait.
+SEND_FAILURE_BACKOFF_MAX_SECONDS = 0.5
 
 
 def compute_backoff_seconds(retry_count: int, base: float, cap: float) -> float:
@@ -51,7 +65,8 @@ def compute_backoff_seconds(retry_count: int, base: float, cap: float) -> float:
     """
     if base <= 0 or retry_count <= 0:
         return 0.0
-    delay = base * (2 ** (retry_count - 1))
+    # The exponent is bounded: a row whose dead letter cannot be written keeps counting.
+    delay = base * (2 ** min(retry_count - 1, 62))
     return float(min(delay, cap))
 
 
@@ -85,6 +100,9 @@ class OutboxRecord(BaseModel):
     # Set when a poller atomically claims the row (status -> PUBLISHING); used to
     # detect and reclaim stale claims left by a crashed poller.
     claimed_at: datetime | None = Field(default=None)
+    # MVP-264: identifies the claim (one flush). A transition that carries another token
+    # is refused, so a poller whose claim went stale cannot move the new owner's row.
+    claim_token: UUID | None = Field(default=None)
     # P1-6: earliest time a PENDING record may be re-claimed. Set to now+backoff
     # after a failed send so the record is not re-attempted on the very next poll.
     # None means immediately claimable.
@@ -106,6 +124,17 @@ class OutboxRecord(BaseModel):
         )
 
 
+def claim_order(record: OutboxRecord) -> datetime:
+    """Sort key of a claim: when the row became due, by its backoff or its creation (MVP-136).
+
+    A flush stops at its first failed send, so a row may wait only for the rows that were due
+    before it. By age alone, old failing rows would hold up every newer row; by retry count, a
+    row that failed once would wait for every row that arrives later. The rows of a topic that is
+    failing do not count here: ``flush_outbox`` claims them apart.
+    """
+    return record.next_retry_at or record.created_at
+
+
 class OutboxStore(Protocol):
     """Protocol for outbox persistence."""
 
@@ -120,7 +149,13 @@ class OutboxStore(Protocol):
         ...
 
     async def get_pending(
-        self, limit: int = 100, stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS
+        self,
+        limit: int = 100,
+        stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS,
+        *,
+        claim_token: UUID | None = None,
+        exclude_topics: Collection[str] = (),
+        only_topics: Collection[str] | None = None,
     ) -> list[OutboxRecord]:
         """Atomically CLAIM up to ``limit`` pending records for publishing.
 
@@ -131,6 +166,16 @@ class OutboxStore(Protocol):
         Records left in PUBLISHING longer than ``stale_after_seconds`` (a poller
         that crashed mid-send) are reclaimed.
 
+        Claims, and returns, the rows in the order they became due (``claim_order``): a
+        flush stops at its first failed send, so a failed row goes behind the rows that are
+        waiting, but not behind those that arrive after its backoff ended (MVP-136).
+        ``exclude_topics`` leaves the rows of those topics out, and ``only_topics`` (when not
+        None) claims from those topics alone, so that a topic that fails cannot hold up another.
+
+        The claimed rows are stamped with ``claim_token`` (a fresh one when omitted).
+        Pass it to the transitions below: each acts only on a row that is PUBLISHING
+        under that token, and without a token on any PUBLISHING row (MVP-264).
+
         NOTE: this is AT-LEAST-ONCE, not exactly-once. The stale-claim reclaim can
         re-publish a record whose owner sent it but died before ``mark_published``,
         so downstream consumers must dedupe on ``event.metadata.event_id`` (see
@@ -139,7 +184,9 @@ class OutboxStore(Protocol):
         """
         ...
 
-    async def mark_published(self, record_id: UUID) -> bool:
+    async def mark_published(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> bool:
         """Finalize a record THIS poller still owns (PUBLISHING -> PUBLISHED).
 
         Conditional on the row still being PUBLISHING: returns True if it was
@@ -148,18 +195,29 @@ class OutboxStore(Protocol):
         """
         ...
 
-    async def mark_failed(self, record_id: UUID, error: str) -> None:
-        """Mark record as failed."""
+    async def mark_failed(
+        self, record_id: UUID, error: str, *, claim_token: UUID | None = None
+    ) -> bool:
+        """Mark a claimed record as failed. False if the claim is no longer owned."""
         ...
 
-    async def increment_retry(self, record_id: UUID) -> int:
-        """Increment retry count and return new count."""
+    async def increment_retry(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> int | None:
+        """Increment a claimed record's retry count and return the new count.
+
+        None if the claim is no longer owned: the retry budget is then another poller's.
+        """
         ...
 
     async def reset_to_pending(
-        self, record_id: UUID, next_retry_at: datetime | None = None
-    ) -> None:
-        """Release a claimed record back to PENDING for retry.
+        self,
+        record_id: UUID,
+        next_retry_at: datetime | None = None,
+        *,
+        claim_token: UUID | None = None,
+    ) -> bool:
+        """Release a claimed record back to PENDING. False if the claim is no longer owned.
 
         ``next_retry_at`` (when given) delays the next claim to enforce backoff;
         None makes it immediately claimable again.
@@ -217,7 +275,8 @@ class InMemoryOutboxStore:
 
     Mirrors ``PostgresOutboxStore``'s per-service ownership (MVP-133): ``save`` stamps a
     record that has no ``source_service`` with this store's, and ``get_pending`` claims
-    only records whose ``source_service`` matches.
+    only records whose ``source_service`` matches. Transitions are guarded by the claim
+    token in the same way (MVP-264).
     """
 
     def __init__(self, source_service: str = "local") -> None:
@@ -241,7 +300,13 @@ class InMemoryOutboxStore:
             logger.debug("Outbox record saved", record_id=str(record.id))
 
     async def get_pending(
-        self, limit: int = 100, stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS
+        self,
+        limit: int = 100,
+        stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS,
+        *,
+        claim_token: UUID | None = None,
+        exclude_topics: Collection[str] = (),
+        only_topics: Collection[str] | None = None,
     ) -> list[OutboxRecord]:
         """Atomically claim pending (and reclaim stale) records for publishing.
 
@@ -249,14 +314,18 @@ class InMemoryOutboxStore:
         real contract: a claimed record flips to PUBLISHING and is not returned to
         a second concurrent caller; a PUBLISHING record whose ``claimed_at`` is
         older than ``stale_after_seconds`` is reclaimed. Only this store's service's
-        records are claimed (MVP-133).
+        records are claimed (MVP-133). Returns copies, as the Postgres store does, so an
+        earlier claimant keeps its own token when the record is reclaimed.
         """
+        token = claim_token or uuid4()
         async with self._lock:
             now = datetime.now(timezone.utc)
             stale_cutoff = now - timedelta(seconds=stale_after_seconds)
 
             def _claimable(r: OutboxRecord) -> bool:
-                if r.source_service != self._source_service:
+                if r.source_service != self._source_service or r.topic in exclude_topics:
+                    return False
+                if only_topics is not None and r.topic not in only_topics:
                     return False
                 if r.status == OutboxStatus.PENDING:
                     # Respect the backoff window: a record scheduled for a future
@@ -269,14 +338,26 @@ class InMemoryOutboxStore:
                 )
 
             claimable = [r for r in self._records.values() if _claimable(r)]
-            claimable.sort(key=lambda r: r.created_at)
+            claimable.sort(key=claim_order)
             claimed = claimable[:limit]
             for r in claimed:
                 r.status = OutboxStatus.PUBLISHING
                 r.claimed_at = now
-            return claimed
+                r.claim_token = token
+            return [r.model_copy() for r in claimed]
 
-    async def mark_published(self, record_id: UUID) -> bool:
+    def _owned(self, record_id: UUID, claim_token: UUID | None) -> OutboxRecord | None:
+        """The record, if it is PUBLISHING under ``claim_token`` (any claim when None)."""
+        record = self._records.get(record_id)
+        if record is None or record.status != OutboxStatus.PUBLISHING:
+            return None
+        if claim_token is not None and record.claim_token != claim_token:
+            return None
+        return record
+
+    async def mark_published(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> bool:
         """Finalize a record only while THIS poller still owns it (PUBLISHING).
 
         Conditional so a poller whose claim was stolen by the stale-reclaim sweep
@@ -284,39 +365,57 @@ class InMemoryOutboxStore:
         record was actually marked PUBLISHED.
         """
         async with self._lock:
-            record = self._records.get(record_id)
-            if record is None or record.status != OutboxStatus.PUBLISHING:
+            record = self._owned(record_id, claim_token)
+            if record is None:
                 return False
             record.status = OutboxStatus.PUBLISHED
             record.published_at = datetime.now(timezone.utc)
             record.claimed_at = None
+            record.claim_token = None
             return True
 
-    async def mark_failed(self, record_id: UUID, error: str) -> None:
-        """Mark record as failed."""
+    async def mark_failed(
+        self, record_id: UUID, error: str, *, claim_token: UUID | None = None
+    ) -> bool:
+        """Mark record as failed. False if the claim is no longer owned."""
         async with self._lock:
-            if record_id in self._records:
-                self._records[record_id].status = OutboxStatus.FAILED
-                self._records[record_id].last_error = error
+            record = self._owned(record_id, claim_token)
+            if record is None:
+                return False
+            record.status = OutboxStatus.FAILED
+            record.last_error = error
+            record.claimed_at = None
+            record.claim_token = None
+            return True
 
-    async def increment_retry(self, record_id: UUID) -> int:
-        """Increment retry count and return new count."""
+    async def increment_retry(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> int | None:
+        """Increment a claimed record's retry count. None if the claim is no longer owned."""
         async with self._lock:
-            if record_id in self._records:
-                self._records[record_id].retry_count += 1
-                return self._records[record_id].retry_count
-            return 0
+            record = self._owned(record_id, claim_token)
+            if record is None:
+                return None
+            record.retry_count += 1
+            return record.retry_count
 
     async def reset_to_pending(
-        self, record_id: UUID, next_retry_at: datetime | None = None
-    ) -> None:
+        self,
+        record_id: UUID,
+        next_retry_at: datetime | None = None,
+        *,
+        claim_token: UUID | None = None,
+    ) -> bool:
         """Release a claimed record back to PENDING, optionally after a backoff."""
         async with self._lock:
-            record = self._records.get(record_id)
-            if record is not None:
-                record.status = OutboxStatus.PENDING
-                record.claimed_at = None
-                record.next_retry_at = next_retry_at
+            record = self._owned(record_id, claim_token)
+            if record is None:
+                return False
+            record.status = OutboxStatus.PENDING
+            record.claimed_at = None
+            record.claim_token = None
+            record.next_retry_at = next_retry_at
+            return True
 
     def clear(self) -> None:
         """Clear all records (for testing)."""
@@ -439,6 +538,16 @@ class EventPublisher:
         self._retry_base_seconds = retry_base_seconds
         self._retry_max_seconds = retry_max_seconds
         self._started = False
+        # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
+        # then, so this is how the poller sees a broker outage (MVP-268).
+        self.last_flush_send_failed = False
+        # MVP-136: the topics whose last send failed, and those of them already retried in the
+        # current round. Their rows are claimed apart, so they hold up no other topic. Kept per
+        # process: after a restart each failing topic costs one failed send to find again.
+        self._failing_topics: set[str] = set()
+        self._retried_topics: set[str] = set()
+        # Claim releases in progress: the event loop itself keeps only weak references.
+        self._releases: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         """Start the publisher and verify the outbox tables (slot 010; no DDL, MVP-266)."""
@@ -533,17 +642,90 @@ class EventPublisher:
         return list(await asyncio.gather(*tasks))
 
     async def flush_outbox(self, batch_size: int = 100) -> int:
-        """Flush pending outbox records to Kafka."""
+        """Flush pending outbox records to Kafka; return how many were published.
+
+        First sends a batch of the topics that work, then retries one row of the topics whose
+        last send failed, which returns its topic to the batch when it is delivered. So a topic
+        that is down holds up another one by a failed send or two, whatever its backlog.
+
+        Stops at the first failed send: that record is scheduled for its retry (or dead-lettered),
+        and the rest of the batch is released at no retry cost, so an outage costs one send per
+        flush (``last_flush_send_failed`` tells). However the flush ends, including by
+        cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
+        outbox-store failure propagates.
+        """
         if not self._use_outbox:
             return 0
-        pending = await self._outbox_store.get_pending(batch_size)
+        self.last_flush_send_failed = False
+        _, published_count = await self._flush_claim(
+            batch_size, exclude_topics=tuple(self._failing_topics)
+        )
+        if self._failing_topics and not self.last_flush_send_failed:
+            published_count += await self._retry_failing_topic()
+        return published_count
+
+    async def _retry_failing_topic(self) -> int:
+        """Send one due row of the failing topics; return how many were published (0 or 1).
+
+        The topics take turns, so one that recovered does not wait for the backlog of another.
+        """
+        waiting = tuple(self._failing_topics - self._retried_topics)
+        if waiting:
+            claimed, published = await self._flush_claim(1, only_topics=waiting)
+            if claimed:
+                return published
+        if not self._retried_topics:
+            return 0
+        # Nothing is due in the topics whose turn it was: start the next round.
+        self._retried_topics.clear()
+        _, published = await self._flush_claim(1, only_topics=tuple(self._failing_topics))
+        return published
+
+    async def _flush_claim(
+        self,
+        limit: int,
+        *,
+        exclude_topics: Collection[str] = (),
+        only_topics: Collection[str] | None = None,
+    ) -> tuple[int, int]:
+        """Claim and send up to ``limit`` rows; return how many were claimed and published.
+
+        Stops at the first failed send, and, after at least one send, once half the stale window
+        has passed, so that no other poller reclaims and resends rows it is still working through.
+        """
+        token = uuid4()
+        send_until = time.monotonic() + DEFAULT_CLAIM_STALE_SECONDS / 2
+        # The claim runs in its own task: a cancelled flush must still learn what it claimed.
+        claim = asyncio.ensure_future(
+            self._outbox_store.get_pending(
+                limit,
+                claim_token=token,
+                exclude_topics=exclude_topics,
+                only_topics=only_topics,
+            )
+        )
+        settled: set[UUID] = set()
         published_count = 0
-        for record in pending:
-            try:
-                await self._producer.send(
-                    record.topic, record.partition_key, record.event_payload
-                )
-                marked = await self._outbox_store.mark_published(record.id)
+        try:
+            records = await asyncio.shield(claim)
+            for record in records:
+                try:
+                    await self._producer.send(
+                        record.topic, record.partition_key, record.event_payload
+                    )
+                except Exception as e:
+                    self.last_flush_send_failed = True
+                    self._failing_topics.add(record.topic)
+                    self._retried_topics.add(record.topic)
+                    await self._record_send_failure(record, e, token)
+                    settled.add(record.id)
+                    break
+                self._failing_topics.discard(record.topic)
+                self._retried_topics.discard(record.topic)
+                # Outside the try: the event was delivered, so a store failure here must not
+                # spend its retry budget or dead-letter it. It is released and sent again.
+                marked = await self._outbox_store.mark_published(record.id, claim_token=token)
+                settled.add(record.id)
                 if marked:
                     published_count += 1
                     logger.debug("Outbox record published", record_id=str(record.id))
@@ -556,45 +738,105 @@ class EventPublisher:
                         record_id=str(record.id),
                         event_id=str(record.event_id),
                     )
-            except Exception as e:
-                retry_count = await self._outbox_store.increment_retry(record.id)
-                if retry_count >= self._max_retries:
-                    # P1-6: route to the durable DLQ (retriable) BEFORE flipping the
-                    # outbox row terminal, so a permanently-failed event is never
-                    # lost with only a log line.
-                    await self._route_to_dlq(record, e, retry_count)
-                    await self._outbox_store.mark_failed(record.id, str(e))
-                    logger.error(
-                        "outbox_publish_failed_permanently",
-                        record_id=str(record.id),
-                        event_id=str(record.event_id),
-                        retry=retry_count,
-                        routed_to_dlq=self._dlq_store is not None,
-                        error=str(e),
-                    )
-                else:
-                    # Release the claim with an exponential-backoff window so a
-                    # flapping producer does not re-attempt on every poll and burn
-                    # the retry budget in one loop.
-                    delay = compute_backoff_seconds(
-                        retry_count, self._retry_base_seconds, self._retry_max_seconds
-                    )
-                    next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                    await self._outbox_store.reset_to_pending(
-                        record.id, next_retry_at=next_retry_at
-                    )
-                    logger.warning(
-                        "outbox_publish_failed_will_retry",
-                        record_id=str(record.id),
-                        retry=retry_count,
-                        backoff_seconds=delay,
-                    )
-        return published_count
+                if time.monotonic() >= send_until:
+                    break
+        finally:
+            release = asyncio.ensure_future(self._release_claims(claim, settled, token))
+            self._releases.add(release)
+            release.add_done_callback(self._releases.discard)
+            await asyncio.shield(release)
+        return len(records), published_count
+
+    async def _release_claims(
+        self, claim: asyncio.Future[list[OutboxRecord]], settled: set[UUID], token: UUID
+    ) -> None:
+        """Return the claimed records that are not ``settled`` to PENDING; never raises.
+
+        Each keeps its ``next_retry_at``, which is past, and so its place in ``claim_order``.
+        Bounded by ``CLAIM_RELEASE_TIMEOUT_SECONDS``. A record it cannot release is reclaimed
+        once its claim is stale.
+        """
+        if claim.done() and (claim.cancelled() or claim.exception() is not None):
+            return  # nothing was claimed, and the flush raises the reason itself
+        unreleased: int | None = None  # None: the claim itself never answered
+        error_type: str | None = None
+        try:
+            async with asyncio.timeout(CLAIM_RELEASE_TIMEOUT_SECONDS):
+                pending = [r for r in await claim if r.id not in settled]
+                unreleased = len(pending)
+                for record in pending:
+                    try:
+                        await self._outbox_store.reset_to_pending(
+                            record.id, next_retry_at=record.next_retry_at, claim_token=token
+                        )
+                        unreleased -= 1
+                    except Exception as e:
+                        error_type = type(e).__name__
+        except Exception as e:
+            error_type = type(e).__name__
+        if error_type is not None:
+            logger.warning(
+                "outbox_claim_release_failed", unreleased=unreleased, error_type=error_type
+            )
+
+    async def _record_send_failure(
+        self, record: OutboxRecord, error: Exception, token: UUID
+    ) -> None:
+        """Schedule the record's retry, or dead-letter it once its retry budget is spent."""
+        retry_count = await self._outbox_store.increment_retry(record.id, claim_token=token)
+        if retry_count is None:
+            # The claim went stale during the send: the row and its budget are another poller's.
+            logger.warning(
+                "outbox_send_failed_claim_lost",
+                record_id=str(record.id),
+                event_id=str(record.event_id),
+                error_type=type(error).__name__,
+            )
+        elif retry_count >= self._max_retries and (
+            # P1-6: route to the durable DLQ (retriable) BEFORE flipping the outbox row
+            # terminal. Nothing selects a FAILED row, so while a wired DLQ cannot take the
+            # event it stays in the outbox and is retried below.
+            await self._route_to_dlq(record, error, retry_count) or self._dlq_store is None
+        ):
+            # Here and in the DLQ record, the error's type only: a producer or serialisation
+            # error can quote the event payload (PHI).
+            marked = await self._outbox_store.mark_failed(
+                record.id, type(error).__name__, claim_token=token
+            )
+            logger.error(
+                "outbox_publish_failed_permanently",
+                record_id=str(record.id),
+                event_id=str(record.event_id),
+                retry=retry_count,
+                routed_to_dlq=self._dlq_store is not None,
+                claim_lost=not marked,
+                error_type=type(error).__name__,
+            )
+        else:
+            # Release the claim with an exponential-backoff window so a
+            # flapping producer does not re-attempt on every poll and burn
+            # the retry budget in one loop.
+            delay = compute_backoff_seconds(
+                retry_count, self._retry_base_seconds, self._retry_max_seconds
+            )
+            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+            await self._outbox_store.reset_to_pending(
+                record.id, next_retry_at=next_retry_at, claim_token=token
+            )
+            logger.warning(
+                "outbox_publish_failed_will_retry",
+                record_id=str(record.id),
+                retry=retry_count,
+                backoff_seconds=delay,
+                error_type=type(error).__name__,
+            )
 
     async def _route_to_dlq(
         self, record: OutboxRecord, error: Exception, retry_count: int
-    ) -> None:
+    ) -> bool:
         """Persist a permanently-failed outbox record into the durable DLQ (P1-6).
+
+        Returns whether the DLQ now holds the event; never raises.
 
         The DLQ record is marked retriable with a ``next_retry_at`` so the DLQ
         reaper (PostgresDLQStore.get_retriable) can re-drive it, and it remains a
@@ -609,7 +851,7 @@ class EventPublisher:
                 event_type=record.event_type,
                 hint="wire a dlq_store so failed events are recoverable/alertable",
             )
-            return
+            return False
         try:
             from .dead_letter import DeadLetterRecord, get_dlq_topic
 
@@ -624,7 +866,7 @@ class EventPublisher:
                 event_id=record.event_id,
                 user_id=record.aggregate_id,
                 consumer_group="outbox-publisher",
-                error_message=str(error),
+                error_message=type(error).__name__,
                 error_type=type(error).__name__,
                 retry_count=retry_count,
                 is_retriable=True,
@@ -637,7 +879,8 @@ class EventPublisher:
                 event_id=str(record.event_id),
                 dlq_topic=dlq_record.dlq_topic,
             )
-        except Exception as dlq_error:  # pragma: no cover - defensive
+            return True
+        except Exception as dlq_error:
             # Never let a DLQ-write failure mask the original error or crash the
             # poll loop; surface it loudly for alerting.
             logger.error(
@@ -648,50 +891,106 @@ class EventPublisher:
                 # and that argument is the event payload (PHI).
                 error_type=type(dlq_error).__name__,
             )
+            return False
 
 
 class OutboxPoller:
-    """Background service that polls and publishes outbox records."""
+    """Background service that polls and publishes outbox records.
+
+    While a flush raises (the outbox store is unreachable) the wait doubles from the poll
+    interval up to ``error_backoff_max_seconds``; a clean flush resets it (MVP-268). While the
+    broker refuses every send the wait doubles too, up to ``SEND_FAILURE_BACKOFF_MAX_SECONDS``;
+    a flush that delivered anything, or found nothing to send, ends that. ``stop()`` lets the
+    in-flight flush finish for up to ``stop_timeout_seconds`` (MVP-136).
+    """
 
     def __init__(
         self,
         publisher: EventPublisher,
         poll_interval_ms: int = 100,
         batch_size: int = 100,
+        error_backoff_max_seconds: float = 30.0,
+        stop_timeout_seconds: float = 10.0,
     ) -> None:
         self._publisher = publisher
         self._poll_interval_ms = poll_interval_ms
         self._batch_size = batch_size
+        self._error_backoff_max_seconds = error_backoff_max_seconds
+        self._stop_timeout_seconds = stop_timeout_seconds
         self._running = False
+        self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         """Start the poller."""
         self._running = True
+        self._stopping.clear()
         self._task = asyncio.create_task(self._poll_loop())
         logger.info("Outbox poller started", interval_ms=self._poll_interval_ms)
 
     async def stop(self) -> None:
-        """Stop the poller."""
+        """Stop the poller once its in-flight flush is done.
+
+        After ``stop_timeout_seconds``, or when this call is itself cancelled, the flush is
+        cancelled instead; either way it has released its claims when this returns.
+        """
         self._running = False
+        self._stopping.set()
         if self._task:
-            self._task.cancel()
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait({self._task}, timeout=self._stop_timeout_seconds)
+            finally:
+                if not self._task.done():
+                    logger.warning("outbox_poller_flush_cancelled_on_stop")
+                    self._task.cancel()
+                    await asyncio.wait({self._task})
         logger.info("Outbox poller stopped")
 
     async def _poll_loop(self) -> None:
         """Main polling loop."""
+        interval = self._poll_interval_ms / 1000
+        backoff_cap = max(self._error_backoff_max_seconds, interval)
+        send_backoff_cap = max(
+            min(SEND_FAILURE_BACKOFF_MAX_SECONDS, self._error_backoff_max_seconds), interval
+        )
+        failures = 0  # consecutive flushes that raised
+        send_failures = 0  # consecutive flushes that delivered nothing and stopped on a failed send
+        suppressed = 0  # failures not logged since the last ERROR line
+        last_logged: float | None = None
         while self._running:
+            delay = interval
             try:
                 published = await self._publisher.flush_outbox(self._batch_size)
+                failures = 0
+                # getattr: a publisher stand-in need not have the attribute.
+                if published == 0 and getattr(self._publisher, "last_flush_send_failed", False) is True:
+                    send_failures += 1
+                    delay = min(interval * 2 ** min(send_failures - 1, 30), send_backoff_cap)
+                else:
+                    send_failures = 0
                 if published > 0:
                     logger.debug("Outbox flush completed", published=published)
             except Exception as e:
-                logger.error("Outbox poll error", error=str(e))
-            await asyncio.sleep(self._poll_interval_ms / 1000)
+                failures += 1
+                # The exponent is bounded so a long outage cannot overflow the float.
+                delay = min(interval * 2 ** min(failures - 1, 30), backoff_cap)
+                now = time.monotonic()
+                if last_logged is None or now - last_logged >= POLL_ERROR_LOG_INTERVAL_SECONDS:
+                    # Type only: a driver message can quote an event payload (PHI).
+                    logger.error(
+                        "Outbox poll error",
+                        error_type=type(e).__name__,
+                        consecutive_failures=failures,
+                        suppressed=suppressed,
+                        retry_in_seconds=delay,
+                    )
+                    last_logged, suppressed = now, 0
+                else:
+                    suppressed += 1
+            try:
+                await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+            except TimeoutError:
+                pass
 
 
 def create_publisher(

@@ -211,6 +211,7 @@ class TestInMemoryOutboxStore:
             partition_key="key",
         )
         await store.save(record)
+        await store.get_pending()
         await store.mark_failed(record.id, "Connection error")
         assert store._records[record.id].status == OutboxStatus.FAILED
         assert store._records[record.id].last_error == "Connection error"
@@ -227,16 +228,17 @@ class TestInMemoryOutboxStore:
             partition_key="key",
         )
         await store.save(record)
+        await store.get_pending()
         count1 = await store.increment_retry(record.id)
         count2 = await store.increment_retry(record.id)
         assert count1 == 1
         assert count2 == 2
 
     @pytest.mark.asyncio
-    async def test_increment_retry_nonexistent_returns_zero(self, store: InMemoryOutboxStore) -> None:
-        """Test increment retry for nonexistent record returns 0."""
+    async def test_increment_retry_nonexistent_returns_none(self, store: InMemoryOutboxStore) -> None:
+        """Test increment retry for nonexistent record returns None."""
         count = await store.increment_retry(uuid4())
-        assert count == 0
+        assert count is None
 
     @pytest.mark.asyncio
     async def test_clear(self, store: InMemoryOutboxStore) -> None:

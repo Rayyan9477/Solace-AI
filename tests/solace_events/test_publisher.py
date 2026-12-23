@@ -122,6 +122,7 @@ class TestInMemoryOutboxStore:
         )
 
         await store.save(record)
+        await store.get_pending()
         await store.mark_failed(record.id, "Test error")
         pending = await store.get_pending()
 
@@ -140,6 +141,7 @@ class TestInMemoryOutboxStore:
         )
 
         await store.save(record)
+        await store.get_pending()
         new_count = await store.increment_retry(record.id)
 
         assert new_count == 1

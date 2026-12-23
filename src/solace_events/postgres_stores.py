@@ -17,16 +17,16 @@ or a ``conn`` given to :meth:`PostgresOutboxStore.save`, without that codec fail
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 
 from .dead_letter import DeadLetterRecord
 from .errors import EventPublishError, EventStoreSchemaError, OutboxOwnershipError
-from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus
+from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus, claim_order
 
 if TYPE_CHECKING:
     import asyncpg
@@ -182,7 +182,13 @@ class PostgresOutboxStore:
         logger.debug("outbox_record_saved", record_id=str(record.id))
 
     async def get_pending(
-        self, limit: int = 100, stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS
+        self,
+        limit: int = 100,
+        stale_after_seconds: float = DEFAULT_CLAIM_STALE_SECONDS,
+        *,
+        claim_token: UUID | None = None,
+        exclude_topics: Collection[str] = (),
+        only_topics: Collection[str] | None = None,
     ) -> list[OutboxRecord]:
         """Atomically CLAIM pending (and reclaim stale) records for publishing.
 
@@ -210,41 +216,60 @@ class PostgresOutboxStore:
         applies to both branches (a due PENDING row and a stale PUBLISHING reclaim), so
         a service never claims, backs off or reclaims another service's rows. The
         ``status IN`` term matches the partial index ``ix_event_outbox_claimable``.
+
+        MVP-264: the claimed rows carry ``claim_token`` (a fresh one when omitted). Every
+        transition below acts only on a row still PUBLISHING, and, when it is given a token,
+        only on one claimed with it.
+
+        MVP-136: rows go in the order they became due (``claim_order``, which the ORDER BY must
+        match), in the choice of rows and in the returned list (``RETURNING`` has no order of its
+        own). A flush stops at its first failed send, so any other order lets rows that keep
+        failing hold up a healthy one without limit. ``exclude_topics`` leaves the rows of
+        those topics out, and ``only_topics`` (when not None) claims from those topics alone:
+        the flush keeps a failing topic apart from the others with them.
         """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 """UPDATE event_outbox
-                   SET status = 'PUBLISHING', claimed_at = NOW()
+                   SET status = 'PUBLISHING', claimed_at = NOW(), claim_token = $4
                    WHERE id IN (
                        SELECT id FROM event_outbox
                        WHERE source_service = $3
                          AND status IN ('PENDING', 'PUBLISHING')
+                         AND topic <> ALL($5::text[])
+                         AND ($6::text[] IS NULL OR topic = ANY($6::text[]))
                          AND ((status = 'PENDING'
                                AND (next_retry_at IS NULL OR next_retry_at <= NOW()))
                               OR (status = 'PUBLISHING'
                                   AND claimed_at < NOW() - make_interval(secs => $2)))
-                       ORDER BY created_at ASC
+                       ORDER BY COALESCE(next_retry_at, created_at) ASC
                        LIMIT $1
                        FOR UPDATE SKIP LOCKED
                    )
                    RETURNING *""",
                 limit, float(stale_after_seconds), self._source_service,
+                claim_token or uuid4(), list(exclude_topics),
+                None if only_topics is None else list(only_topics),
             )
-            return [self._row_to_record(row) for row in rows]
+            return sorted((self._row_to_record(row) for row in rows), key=claim_order)
 
-    async def mark_published(self, record_id: UUID) -> bool:
+    async def mark_published(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> bool:
         """Finalize a record only while THIS poller still owns it (P2-8).
 
-        Conditional on the row still being PUBLISHING, so a poller whose claim was
-        stolen by the stale-reclaim sweep does not mark a row another poller now
-        owns. Returns True if it marked the row PUBLISHED, False otherwise.
+        Conditional on the row still being PUBLISHING under ``claim_token``, so a poller
+        whose claim was stolen by the stale-reclaim sweep does not mark a row another poller
+        now owns. Returns True if it marked the row PUBLISHED, False otherwise.
         """
         async with self._pool.acquire() as conn:
             result = await conn.execute(
                 """UPDATE event_outbox
-                   SET status = 'PUBLISHED', published_at = $2, claimed_at = NULL
-                   WHERE id = $1 AND status = 'PUBLISHING'""",
-                record_id, datetime.now(timezone.utc),
+                   SET status = 'PUBLISHED', published_at = $2,
+                       claimed_at = NULL, claim_token = NULL
+                   WHERE id = $1 AND status = 'PUBLISHING'
+                     AND ($3::uuid IS NULL OR claim_token = $3)""",
+                record_id, datetime.now(timezone.utc), claim_token,
             )
             marked = _affected_rows(result) > 0
             if not marked:
@@ -254,38 +279,59 @@ class PostgresOutboxStore:
             return marked
 
     async def reset_to_pending(
-        self, record_id: UUID, next_retry_at: datetime | None = None
-    ) -> None:
-        """Release a claimed record back to PENDING, optionally after a backoff."""
-        async with self._pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE event_outbox
-                   SET status = 'PENDING', claimed_at = NULL, next_retry_at = $2
-                   WHERE id = $1""",
-                record_id, next_retry_at,
-            )
+        self,
+        record_id: UUID,
+        next_retry_at: datetime | None = None,
+        *,
+        claim_token: UUID | None = None,
+    ) -> bool:
+        """Release a claimed record back to PENDING, optionally after a backoff.
 
-    async def mark_failed(self, record_id: UUID, error: str) -> None:
-        """Mark record as failed."""
+        Returns False, and changes nothing, if the claim is no longer owned (MVP-264).
+        """
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            result = await conn.execute(
                 """UPDATE event_outbox
-                   SET status = 'FAILED', last_error = $2
-                   WHERE id = $1""",
-                record_id, error,
+                   SET status = 'PENDING', claimed_at = NULL, claim_token = NULL,
+                       next_retry_at = $2
+                   WHERE id = $1 AND status = 'PUBLISHING'
+                     AND ($3::uuid IS NULL OR claim_token = $3)""",
+                record_id, next_retry_at, claim_token,
             )
+            return _affected_rows(result) > 0
 
-    async def increment_retry(self, record_id: UUID) -> int:
-        """Increment retry count and return new count."""
+    async def mark_failed(
+        self, record_id: UUID, error: str, *, claim_token: UUID | None = None
+    ) -> bool:
+        """Mark a claimed record as failed. False if the claim is no longer owned."""
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                """UPDATE event_outbox
+                   SET status = 'FAILED', last_error = $2,
+                       claimed_at = NULL, claim_token = NULL
+                   WHERE id = $1 AND status = 'PUBLISHING'
+                     AND ($3::uuid IS NULL OR claim_token = $3)""",
+                record_id, error, claim_token,
+            )
+            return _affected_rows(result) > 0
+
+    async def increment_retry(
+        self, record_id: UUID, *, claim_token: UUID | None = None
+    ) -> int | None:
+        """Increment a claimed record's retry count and return the new count.
+
+        None if the claim is no longer owned.
+        """
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 """UPDATE event_outbox
                    SET retry_count = retry_count + 1
-                   WHERE id = $1
+                   WHERE id = $1 AND status = 'PUBLISHING'
+                     AND ($2::uuid IS NULL OR claim_token = $2)
                    RETURNING retry_count""",
-                record_id,
+                record_id, claim_token,
             )
-            return row["retry_count"] if row else 0
+            return row["retry_count"] if row else None
 
     @staticmethod
     def _row_to_record(row: Any) -> OutboxRecord:
@@ -305,6 +351,7 @@ class PostgresOutboxStore:
             # from before the claimed_at migration); `in` on a Record checks
             # values, not column names, so .get is the correct guard here.
             claimed_at=row.get("claimed_at"),
+            claim_token=row.get("claim_token"),
             next_retry_at=row.get("next_retry_at"),
         )
 
