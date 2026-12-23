@@ -99,4 +99,6 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 
 - Brief answers. Do not spend tokens on things that do not need them, and keep a good pace.
 - Use they/them for the owner.
+- Do not wait when a choice blocks you (owner rule, 2026-12-23): take the option that the plan or the documentation recommends, record it as a Ruling and go on. Merging to `main`, pull requests, deploying, deleting, real patient data and naming people are still the owner's.
+- The first launch is a small, controlled pilot. Build crisis safety, alerts, privacy and access control as planned; where only comfort is at stake, prefer the lighter guardrail and improve it from user feedback. The clinician sign-off (X-15, X-04) comes after that launch; on-call clinicians (X-05) are needed before it.
 - Explain blockers plainly, and ask before anything destructive or outward-facing.
