@@ -13,14 +13,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 151 | 8 | 58 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 150 | 9 | 58 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 14 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 35 | 0 |
-| W3 | 0 / 24 | 0 / 40 | 18 | 0 |
+| W3 | 0 / 24 | 0 / 40 | 19 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
 
@@ -337,7 +337,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-09.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0911-audit-runtime-serialized-hmac-chain-writer-api-and-verify_chain) | Audit runtime: serialized HMAC chain, writer API and verify_chain | blocker | security-critical | Opus | yes | WS-09.10 | MVP-091, MVP-345, MVP-346, MVP-351 | `review` | built and reviewed clean, tree d53a0cd; held patch until the W1 and W2 barriers |
 | [WS-03.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-038-per-environment-sops--age-secrets-rendered-into-root-only-tmpfs-files-rotation-and-re-key-and-a-token-free-deploy) | Per-environment SOPS + age secrets rendered into root-only tmpfs files, rotation and re-key, and a token-free deploy | blocker | security-critical | Opus | yes | WS-03.20 | MVP-348, MVP-352 | `todo` | From WS-03.1 review: deploy wrapper refuses ENVIRONMENT outside {staging, production} and runs compose with a clean env (shell env overrides --env-file) |
 | [WS-05.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0515-w3-privacy-acceptance-suite-written-red) | W3 privacy acceptance suite written red | high | security-critical | Opus | yes | WS-05.13 | MVP-039 | `todo` |  |
-| [WS-06.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0611-event-table-erasure-retention-purge-and-the-usererasurecompleted-schema) | Event-table erasure, retention purge and the user.erasure.completed schema | high | security-critical | Opus | yes | - | MVP-054 | `todo` |  |
+| [WS-06.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0611-event-table-erasure-retention-purge-and-the-usererasurecompleted-schema) | Event-table erasure, retention purge and the user.erasure.completed schema | high | security-critical | Opus | yes | - | MVP-054 | `in-progress` | early W3 task |
 | [WS-09.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0912-audit_phi_access-dependency-and-the-chain-verifier-task) | audit_phi_access dependency and the chain verifier task | blocker | security-critical | Opus | no | WS-09.11 | MVP-091 | `review` | built and reviewed clean, tree 0c13314; held patch until the W1 and W2 barriers |
 | [WS-09.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0913-log-sanitizer-redacts-free-text-handles-nested-and-non-string-values-and-never-raises) | Log sanitizer redacts free text, handles nested and non-string values and never raises | high | security-critical | Opus | no | - | MVP-093, MVP-315, MVP-316 | `review` | built and reviewed clean, tree 184657f; held patch until the W1 and W2 barriers |
 | [WS-04.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-0410-audit-wiring-in-the-bootstrap-and-audit_hmac_key-as-a-required-secret) | Audit wiring in the bootstrap and AUDIT_HMAC_KEY as a required secret | blocker | security-critical | Opus | yes | - | MVP-091 | `todo` |  |

@@ -651,3 +651,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.3) Whoever first routes or deletes AuthenticationService.authenticate: it still verifies synchronously.
 - [ ] (from WS-08.3) Owner of src/solace_security/rate_limit.py (WS-07): give /api/v1/users/account-setup its own limit (10 a minute, as for auth-reset) as an auth route keyed on the address, so that it also fails closed.
 - [ ] (from WS-08.3) WS-08.4: the "Overlapping login" ruling (handoffs.md:286, from WS-14.F2) is done here in login; keep the check after create_session. Its session-index item (sorted set) is still needed.
+- [ ] (from WS-06.F2) Owner of config.py: ProducerSettings.enable_idempotence has no effect in the event plane now. Remove it, or say so there.
+- [ ] (from WS-06.F2) WS-06.11 and WS-06.12: OutboxPoller now uses EventPublisher.held_up, overtake(), finish_overtaking() and cancel_overtaking(). New log events: outbox_overtaking_claim_failed, outbox_overtaking_not_settled.
+- [ ] (from WS-06.F2) WS-13.8 and every new consumer: during an outage more events than before have a send that was given up on, so duplicates are more likely. Drop them by event_id.
+- [ ] (from WS-06.F2) Owner of config.py: ProducerSettings.enable_idempotence has no effect in the event plane now. Remove it, or say so there (unchanged from the first round).
+- [ ] (from WS-06.F2) WS-06.11 and WS-06.12: OutboxPoller now also reads EventPublisher.lanes_slow, besides held_up, overtake(), finish_overtaking() and cancel_overtaking(). In a long outage a row's retry_count can be lower than its number of tries.
+- [ ] (from WS-06.F2) WS-13.8 and every new consumer: during an outage more events than before have a send that was given up on, so duplicates are more likely (unchanged from the first round).
+- [ ] (from WS-06.F2) Owner of WS-06.8 (readiness): topics_not_accepting_sends() also forgets a failed send after 180 s. After a database outage longer than that, during a broker outage, it reports the broken topic as working until the next send to it fails. I read this in the code and did not test or change it.

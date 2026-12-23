@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from solace_events import publisher as publisher_module
 from solace_events.dead_letter import DeadLetterStore
 from solace_events.postgres_stores import PostgresOutboxStore
 from solace_events.publisher import EventPublisher, MockKafkaProducerAdapter, OutboxRecord
@@ -79,7 +80,10 @@ async def test_mvp_264_a_call_without_a_token_still_needs_a_claimed_row(pg_migra
     assert (row["status"], row["last_error"]) == ("FAILED", "x")
 
 
-async def test_mvp_136_cancelled_flush_releases_its_rows(pg_migrated):
+async def test_mvp_136_cancelled_flush_releases_its_rows(pg_migrated, monkeypatch):
+    # WS-06.F2: the rows behind a send that hangs go back after this time, also before the cancellation.
+    monkeypatch.setattr(publisher_module, "HELD_UP_AFTER_SECONDS", 60.0)
+
     class _Blocking(MockKafkaProducerAdapter):
         async def send(self, topic: str, key: str, value: dict[str, Any]) -> None:
             sending.set()

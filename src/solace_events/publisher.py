@@ -7,7 +7,7 @@ import contextlib
 import json
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
@@ -65,10 +65,24 @@ SEND_FAILURE_BACKOFF_MAX_SECONDS = 0.5
 # WS-06.7: once a failed send to a failing topic took this long (a request timeout, not a refusal),
 # the flush makes no second one, because the healthy topics wait for the whole flush.
 SLOW_SEND_SECONDS = 1.0
-# WS-06.8: longest one send may take. An idempotent aiokafka producer retries for as long as the broker
-# is silent, and a new event of the topic waits for each older send. An event given up on here can still
-# reach the broker later: a duplicate, which consumers drop by ``event_id``.
+# WS-06.8: longest one send may take. The client gives a batch up after as long, but a send can also wait
+# for metadata or for a full batch before it. An event given up on here can still reach the broker later:
+# a duplicate, which consumers drop by ``event_id``.
 SEND_TIMEOUT_SECONDS = 10.0
+# WS-06.F2: once a send has been in flight this long, or the lanes of the failing topics have taken this long together,
+# never-sent events go past them. Short, because sends that fail a little faster, or a slow database, hold up the others as
+# well: this and the longest wait of the poller still make about one new event per second.
+HELD_UP_AFTER_SECONDS = 0.25
+# Sends that go past a hanging one, at most, and how many of them the topics that fail can take. One failing event per
+# second that takes ``SEND_TIMEOUT_SECONDS`` needs ten; the rest is for bursts and for the topics that work.
+OVERTAKING_SENDS = 20
+OVERTAKING_SENDS_FAILING = 16
+# Retries that go past a hanging send, at most. They are not counted, see ``EventPublisher.overtake``.
+OVERTAKING_RETRIES = 16
+# They often end together. So many of them use the store at once, so that the service keeps its database connections.
+OVERTAKING_STORE_CALLS = 4
+# The pause after a claim for them that failed.
+OVERTAKING_ERROR_PAUSE_SECONDS = 1.0
 # MVP-053: connecting to the broker. ``start()`` waits this long for the first attempt and then lets it go
 # on in the background; one attempt is given up after its own limit; the wait between attempts doubles
 # from ``EventPublisher._connect_backoff_base`` up to the cap, forever.
@@ -524,6 +538,10 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
             params["request_timeout_ms"], int(SEND_TIMEOUT_SECONDS * 1000)
         )
         params["metadata_max_age_ms"] = min(params["metadata_max_age_ms"], _METADATA_MAX_AGE_MS)
+        # WS-06.F2: an idempotent client numbers its batches, and aiokafka also counts one that it gives up while the
+        # partition has no leader. The broker then refuses every later batch of that partition, until the process is
+        # restarted. Nothing is lost without the numbers: the outbox repeats, and consumers drop duplicates.
+        params["enable_idempotence"] = False
         self._producer = AIOKafkaProducer(**params)
         self._client_tasks = _KafkaClientTasks()
         try:
@@ -644,8 +662,29 @@ class EventPublisher:
         # that did not have the last failed send goes first, wherever that send was made.
         self._turns_taken: dict[bool, set[str]] = {True: set(), False: set()}
         self._never_sent_lane_first = True
+        # WS-06.F2: how many sends to each topic are in flight for longer than HELD_UP_AFTER_SECONDS. Such a topic
+        # is kept apart like a failing one, or a delivery of another partition would let its rows into the batch.
+        self._hanging_sends: dict[str, int] = {}
+        # Whether a send of the running flush hangs, and whether its lanes take long; the poller then calls ``overtake``.
+        self.held_up = self.lanes_slow = False
+        # The sends that go past it, and whether each is the first one of its record.
+        self._overtaking: dict[asyncio.Task[None], bool] = {}
+        self._retry_turns = 0  # how many retries may go past, see ``overtake``
+        # The failed events whose first send took no time of the lanes, and when the next retry may go there. See
+        # ``_flush_failing_topics``.
+        self._turns_owed = 0
+        self._next_retry_at = 0.0
+        # When a send to any topic last failed, or a claim: while no row can be claimed, no send can fail.
+        self._quiet_since = 0.0
+        # Whether that wait follows a fast send, and whether the last flush left the retries out for it: the poller
+        # must not take such a flush for one that found nothing to send, or the next waits would be shorter.
+        self._short_pause = self.retries_paused = False
+        # Held from a claim until its first sends have begun, so that the claims of the poller's own line and of those
+        # that go past it cannot send newer rows of a user before older ones.
+        self._claiming = asyncio.Lock()
+        self._overtaking_store_calls = asyncio.Semaphore(OVERTAKING_STORE_CALLS)
         # Claim releases in progress: the event loop itself keeps only weak references.
-        self._releases: set[asyncio.Task[None]] = set()
+        self._releases: set[asyncio.Future[None]] = set()
         # MVP-353. Made here, so that it is scraped at 0 first: an alert on increase() misses the first
         # failure of a series that is born at 1. A store stand-in need not have the attribute.
         service = source_service or getattr(self._outbox_store, "source_service", None)
@@ -848,19 +887,26 @@ class EventPublisher:
 
         The batch stops at its first failed send: that record is scheduled for its retry (or
         dead-lettered), and the rest is released at no retry cost, so an outage costs at most two
-        sends per flush (``last_flush_send_failed`` tells). However the flush ends, including by
+        sends per flush (``last_flush_send_failed`` tells). A send that hangs stops the batch too, and
+        the rest is released while it is still in flight (WS-06.F2). However the flush ends, including by
         cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
         outbox-store failure propagates.
         """
         if not self._use_outbox or not self._connected:
             return 0
-        self.last_flush_send_failed = False
+        self.last_flush_send_failed = self.retries_paused = False
+        if not self._overtaking and time.monotonic() - self._quiet_since > SEND_FAILURE_CURRENT_SECONDS:
+            self._turns_owed = 0  # that outage is over; another replica may have delivered its events
         _, published_count = await self._flush_claim(
-            batch_size, exclude_topics=tuple(self._failing_topics)
+            batch_size, exclude_topics=tuple(self._topics_apart())
         )
-        if self._failing_topics and not self.last_flush_send_failed:
+        if self._topics_apart() and not self.last_flush_send_failed:
             published_count += await self._flush_failing_topics()
         return published_count
+
+    def _topics_apart(self) -> set[str]:
+        """The topics whose last send failed, or that have a send that hangs."""
+        return self._failing_topics | self._hanging_sends.keys()
 
     async def _flush_failing_topics(self) -> int:
         """Send one never-sent row and one due retry of the failing topics; return how many went out.
@@ -868,38 +914,65 @@ class EventPublisher:
         Claimed by due time alone, the retries of a failing backlog would go ahead of a new crisis
         event for minutes; without the second lane, new failing rows would hold up every retry.
         After a slow failed send the other lane waits for the next flush, and then goes first.
+
+        New rows that went past the lanes took no time here. The retries must not get it, or an outage
+        would spend the retry budgets faster (WS-06.F2). So for each of them a failed retry is followed by
+        a pause as long as its own send, with the waits of the poller that belong to such a turn: two after
+        a slow send, and one after a fast one, because both lanes share a flush then. An event that is
+        delivered owes no turn any more, see ``_send``.
         """
         published = 0
-        for never_sent in (self._never_sent_lane_first, not self._never_sent_lane_first):
-            if not self._failing_topics:
-                break
-            started = time.monotonic()
-            published += await self._flush_lane(never_sent)
-            if self.last_flush_send_failed and time.monotonic() - started >= SLOW_SEND_SECONDS:
-                break
+
+        def slow() -> None:
+            self.lanes_slow = True
+
+        timer = asyncio.get_running_loop().call_later(HELD_UP_AFTER_SECONDS, slow)
+        try:
+            for never_sent in (self._never_sent_lane_first, not self._never_sent_lane_first):
+                if not self._topics_apart():
+                    break
+                started = time.monotonic()
+                if not never_sent and started < self._next_retry_at:
+                    self.retries_paused = self._short_pause
+                    continue
+                claimed, sent = await self._flush_lane(never_sent)
+                published += sent
+                took = time.monotonic() - started
+                if claimed and not sent:
+                    if never_sent:
+                        self._turns_owed += started < self._next_retry_at  # it used the pause of another one
+                    elif self._turns_owed:
+                        self._turns_owed -= 1
+                        self._short_pause = took < SLOW_SEND_SECONDS
+                        waits = (1 if self._short_pause else 2) * SEND_FAILURE_BACKOFF_MAX_SECONDS
+                        self._next_retry_at = time.monotonic() + took + waits
+                if self.last_flush_send_failed and took >= SLOW_SEND_SECONDS:
+                    break
+        finally:
+            timer.cancel()
+            self.lanes_slow = False
         return published
 
-    async def _flush_lane(self, never_sent: bool) -> int:
-        """Send one due row of a lane of the failing topics; return how many were published (0 or 1).
+    async def _flush_lane(self, never_sent: bool) -> tuple[int, int]:
+        """Send one due row of a lane of the failing topics; return how many were claimed and published.
 
         The topics take turns, so one that recovered does not wait for the backlog of another.
         """
         taken = self._turns_taken[never_sent]
-        waiting = tuple(self._failing_topics - taken)
+        waiting = tuple(self._topics_apart() - taken)
         if waiting:
             claimed, published = await self._flush_claim(
                 1, only_topics=waiting, never_sent=never_sent
             )
             if claimed:
-                return published
+                return claimed, published
         if not taken:
-            return 0
+            return 0, 0
         # Nothing is due in the topics whose turn it was: start the next round.
         taken.clear()
-        _, published = await self._flush_claim(
-            1, only_topics=tuple(self._failing_topics), never_sent=never_sent
+        return await self._flush_claim(
+            1, only_topics=tuple(self._topics_apart()), never_sent=never_sent
         )
-        return published
 
     async def _flush_claim(
         self,
@@ -911,71 +984,251 @@ class EventPublisher:
     ) -> tuple[int, int]:
         """Claim and send up to ``limit`` rows; return how many were claimed and published.
 
-        Stops at the first failed send, and, after at least one send, once half the stale window
-        has passed, so that no other poller reclaims and resends rows it is still working through.
+        Stops at the first failed send, at a send that hangs, and, after at least one send, once half
+        the stale window has passed, so that no other poller reclaims and resends rows it is still
+        working through.
         """
         token = uuid4()
-        send_until = time.monotonic() + DEFAULT_CLAIM_STALE_SECONDS / 2
-        # The claim runs in its own task: a cancelled flush must still learn what it claimed.
-        claim = asyncio.ensure_future(
-            self._outbox_store.get_pending(
-                limit,
-                claim_token=token,
-                exclude_topics=exclude_topics,
-                only_topics=only_topics,
-                never_sent=never_sent,
-            )
-        )
+        claim: asyncio.Future[list[OutboxRecord]] | None = None
         settled: set[UUID] = set()
+        releases: list[asyncio.Future[None]] = []
         published_count = 0
+
+        def held_up(record: OutboxRecord) -> None:
+            """``record`` hangs: the rows behind it need not wait for it."""
+            self.held_up = True
+            rest = {r.id for r in records} - settled - {record.id}
+            if rest and claim is not None:
+                releases.append(self._release(claim, settled | {record.id}, token))
+                settled.update(rest)
+
         try:
-            records = await asyncio.shield(claim)
-            for record in records:
+            async with self._claiming:  # whoever waits for it goes on after the first send below has begun
+                send_until = time.monotonic() + DEFAULT_CLAIM_STALE_SECONDS / 2
+                # The claim runs in its own task: a cancelled flush must still learn what it claimed.
+                claim = asyncio.ensure_future(
+                    self._outbox_store.get_pending(
+                        limit,
+                        claim_token=token,
+                        exclude_topics=exclude_topics,
+                        only_topics=only_topics,
+                        never_sent=never_sent,
+                    )
+                )
                 try:
-                    async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-                        await self._producer.send(
-                            record.topic, record.partition_key, record.event_payload
-                        )
-                except (Exception, asyncio.CancelledError) as e:
-                    if isinstance(e, asyncio.CancelledError) and _cancel_requested():
-                        raise  # the flush is being cancelled; the client did not raise it by itself
+                    records = await asyncio.shield(claim)
+                except (Exception, asyncio.CancelledError):
+                    self._quiet_since = time.monotonic()
+                    raise
+            for record in records:
+                error = await self._send(record, held_up)
+                if error is not None:
                     self.last_flush_send_failed = True
-                    self._failing_topics.add(record.topic)
-                    if not _is_unsendable(e):
-                        self._send_failed_at[record.topic] = time.monotonic()
                     self._turns_taken[record.retry_count == 0].add(record.topic)
                     self._never_sent_lane_first = record.retry_count != 0
-                    await self._record_send_failure(record, e, token)
+                    await self._record_send_failure(record, error, token)
                     settled.add(record.id)
                     break
-                self._failing_topics.discard(record.topic)
-                self._send_failed_at.pop(record.topic, None)
-                for taken in self._turns_taken.values():
-                    taken.discard(record.topic)
-                # Outside the try: the event was delivered, so a store failure here must not
-                # spend its retry budget or dead-letter it. It is released and sent again.
-                marked = await self._outbox_store.mark_published(record.id, claim_token=token)
+                # The event was delivered, so a store failure here must not spend its retry
+                # budget or dead-letter it. It is released and sent again.
+                published_count += await self._mark_published(record, token)
                 settled.add(record.id)
-                if marked:
-                    published_count += 1
-                    logger.debug("Outbox record published", record_id=str(record.id))
-                else:
-                    # Our claim was stolen mid-send (stale-reclaim). Another poller
-                    # owns this row now and will finalize it — do not count it.
-                    # Delivery is at-least-once; consumers dedupe on event_id.
-                    logger.warning(
-                        "outbox_mark_published_race",
-                        record_id=str(record.id),
-                        event_id=str(record.event_id),
-                    )
-                if time.monotonic() >= send_until:
+                if self.held_up or time.monotonic() >= send_until:
                     break
         finally:
-            release = asyncio.ensure_future(self._release_claims(claim, settled, token))
-            self._releases.add(release)
-            release.add_done_callback(self._releases.discard)
-            await asyncio.shield(release)
+            self.held_up = False
+            if claim is not None:
+                releases.append(self._release(claim, settled, token))
+            await asyncio.shield(asyncio.gather(*releases))
         return len(records), published_count
+
+    async def _send(
+        self, record: OutboxRecord, on_hang: Callable[[OutboxRecord], None] | None = None
+    ) -> BaseException | None:
+        """Send one record; return why it failed, or None. Raises only when the caller is cancelled.
+
+        Keeps the state of the record's topic. ``on_hang`` is called once if the send hangs.
+        """
+        topic, hangs = record.topic, False
+
+        def hang() -> None:
+            nonlocal hangs
+            hangs = True
+            self._hanging_sends[topic] = self._hanging_sends.get(topic, 0) + 1
+            if on_hang is not None:
+                on_hang(record)
+
+        timer = asyncio.get_running_loop().call_later(HELD_UP_AFTER_SECONDS, hang)
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                await self._producer.send(topic, record.partition_key, record.event_payload)
+        except (Exception, asyncio.CancelledError) as e:
+            if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                raise  # the flush is being cancelled; the client did not raise it by itself
+            self._failing_topics.add(topic)
+            self._quiet_since = time.monotonic()
+            if not _is_unsendable(e):
+                self._send_failed_at[topic] = time.monotonic()
+            return e
+        finally:
+            timer.cancel()
+            if hangs:
+                self._hanging_sends[topic] -= 1
+                if not self._hanging_sends[topic]:
+                    del self._hanging_sends[topic]
+        self._failing_topics.discard(topic)
+        self._send_failed_at.pop(topic, None)
+        if record.retry_count:  # it had failed, so it can be one of those that owe a turn
+            self._turns_owed = max(self._turns_owed - 1, 0)
+        for taken in self._turns_taken.values():
+            taken.discard(topic)
+        return None
+
+    async def _mark_published(self, record: OutboxRecord, token: UUID) -> bool:
+        """Finalize a delivered record. False if another poller owns it by now."""
+        if await self._outbox_store.mark_published(record.id, claim_token=token):
+            logger.debug("Outbox record published", record_id=str(record.id))
+            return True
+        # Our claim was stolen mid-send (stale-reclaim). Another poller
+        # owns this row now and will finalize it — do not count it.
+        # Delivery is at-least-once; consumers dedupe on event_id.
+        logger.warning(
+            "outbox_mark_published_race",
+            record_id=str(record.id),
+            event_id=str(record.event_id),
+        )
+        return False
+
+    async def overtake(self) -> bool:
+        """Send new events, and some retries, past a flush that is held up (WS-06.F2); False if a claim failed.
+
+        Does not wait for those sends: ``finish_overtaking`` does. The topics that work go first,
+        and a backlog of the others cannot take every place.
+
+        The rows that the hanging send held up are released first: newer rows of the same users must
+        not be claimed before them.
+
+        For each new event that failed one retry may go, once the lanes are behind by more than one
+        turn. Without them, the retry of an event that could be delivered would wait behind all that
+        failed meanwhile. They are not counted when they fail: the lanes had no time for them, and an
+        outage would spend the retry budgets faster.
+        """
+        if self._releases:
+            await asyncio.wait(set(self._releases))
+        apart = tuple(self._topics_apart())
+        if not await self._overtake_with(OVERTAKING_SENDS, exclude_topics=apart):
+            return False
+        if apart and not await self._overtake_with(OVERTAKING_SENDS_FAILING, only_topics=apart):
+            return False
+        return await self._overtake_with(OVERTAKING_RETRIES, never_sent=False)
+
+    async def _overtake_with(
+        self,
+        places: int,
+        *,
+        never_sent: bool = True,
+        exclude_topics: Collection[str] = (),
+        only_topics: Collection[str] | None = None,
+    ) -> bool:
+        """Claim a row for each free one of ``places``, and start its send. False if the claim failed."""
+        free = places - sum(first is never_sent for first in self._overtaking.values())
+        if not never_sent:
+            free = min(free, self._retry_turns)
+        if free <= 0:
+            return True
+        async with self._claiming:
+            token = uuid4()
+            claim = asyncio.ensure_future(
+                self._outbox_store.get_pending(
+                    free,
+                    claim_token=token,
+                    exclude_topics=exclude_topics,
+                    only_topics=only_topics,
+                    never_sent=never_sent,
+                )
+            )
+            try:
+                records = await asyncio.shield(claim)
+            except (Exception, asyncio.CancelledError) as e:
+                if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                    await asyncio.shield(self._release(claim, set(), token))
+                    raise
+                # Type only: a driver message can quote an event payload (PHI).
+                logger.warning("outbox_overtaking_claim_failed", error_type=type(e).__name__)
+                return False
+            if not never_sent:
+                self._retry_turns = max(self._retry_turns - len(records), 0)
+            for record in records:
+                others = {r.id for r in records} - {record.id}
+                # Started eagerly: a task that is cancelled before its first step would not release its
+                # claim, and the sends of one user must begin in the order of the claim.
+                task = asyncio.Task(
+                    self._send_overtaking(record, claim, others, token),
+                    loop=asyncio.get_running_loop(),
+                    eager_start=True,
+                )
+                if not task.done():
+                    self._overtaking[task] = never_sent
+                    task.add_done_callback(self._overtaking.pop)
+        return True
+
+    async def _send_overtaking(
+        self,
+        record: OutboxRecord,
+        claim: asyncio.Future[list[OutboxRecord]],
+        others: set[UUID],
+        token: UUID,
+    ) -> None:
+        """Send one record and settle it, or hand it back; raises only when cancelled."""
+        settled, never_sent = False, record.retry_count == 0
+        self._turns_owed += never_sent
+        try:
+            error = await self._send(record)
+            if never_sent and error is None:
+                self._turns_owed = max(self._turns_owed - 1, 0)
+            elif never_sent and self._turns_owed > 1:
+                self._retry_turns = min(self._retry_turns + 1, OVERTAKING_RETRIES)
+            async with self._overtaking_store_calls:
+                if error is None:
+                    await self._mark_published(record, token)
+                elif never_sent:
+                    await self._record_send_failure(record, error, token)
+                else:
+                    await self._schedule_retry(record, record.retry_count, error, token)
+            settled = True
+        except (Exception, asyncio.CancelledError) as e:
+            if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                raise
+            logger.warning(
+                "outbox_overtaking_not_settled",
+                record_id=str(record.id),
+                error_type=type(e).__name__,
+            )
+        finally:
+            if not settled:
+                await asyncio.shield(self._release(claim, others, token))
+
+    async def finish_overtaking(self) -> None:
+        """Wait until the sends that ``overtake`` started have ended, and every claim is settled or released.
+
+        A send that is cancelled twice ends before its release does, so the releases are waited for as well.
+        """
+        while waiting := {*self._overtaking, *self._releases}:
+            await asyncio.wait(waiting)
+
+    def cancel_overtaking(self) -> None:
+        """Cancel the sends that ``overtake`` started. Their claims are released once ``finish_overtaking`` returns."""
+        for task in self._overtaking:
+            task.cancel()
+
+    def _release(
+        self, claim: asyncio.Future[list[OutboxRecord]], settled: set[UUID], token: UUID
+    ) -> asyncio.Future[None]:
+        """``_release_claims`` in a task of its own, which goes on when the caller is cancelled."""
+        release = asyncio.ensure_future(self._release_claims(claim, settled, token))
+        self._releases.add(release)
+        release.add_done_callback(self._releases.discard)
+        return release
 
     async def _release_claims(
         self, claim: asyncio.Future[list[OutboxRecord]], settled: set[UUID], token: UUID
@@ -1048,23 +1301,29 @@ class EventPublisher:
                 error_type=type(error).__name__,
             )
         else:
-            # Release the claim with an exponential-backoff window so a
-            # flapping producer does not re-attempt on every poll and burn
-            # the retry budget in one loop.
-            delay = compute_backoff_seconds(
-                retry_count, self._retry_base_seconds, self._retry_max_seconds
-            )
-            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-            await self._outbox_store.reset_to_pending(
-                record.id, next_retry_at=next_retry_at, claim_token=token
-            )
-            logger.warning(
-                "outbox_publish_failed_will_retry",
-                record_id=str(record.id),
-                retry=retry_count,
-                backoff_seconds=delay,
-                error_type=type(error).__name__,
-            )
+            await self._schedule_retry(record, retry_count, error, token)
+
+    async def _schedule_retry(
+        self, record: OutboxRecord, retry_count: int, error: BaseException, token: UUID
+    ) -> None:
+        """Release the claim with an exponential-backoff window.
+
+        So a flapping producer does not re-attempt on every poll and burn the retry budget in one loop.
+        """
+        delay = compute_backoff_seconds(
+            retry_count, self._retry_base_seconds, self._retry_max_seconds
+        )
+        next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        await self._outbox_store.reset_to_pending(
+            record.id, next_retry_at=next_retry_at, claim_token=token
+        )
+        logger.warning(
+            "outbox_publish_failed_will_retry",
+            record_id=str(record.id),
+            retry=retry_count,
+            backoff_seconds=delay,
+            error_type=type(error).__name__,
+        )
 
     async def _route_to_dlq(
         self, record: OutboxRecord, error: BaseException, retry_count: int
@@ -1139,8 +1398,10 @@ class OutboxPoller:
     While a flush raises (the outbox store is unreachable) the wait doubles from the poll
     interval up to ``error_backoff_max_seconds``; a clean flush resets it (MVP-268). While the
     broker refuses every send the wait doubles too, up to ``SEND_FAILURE_BACKOFF_MAX_SECONDS``;
-    a flush that delivered anything, or found nothing to send, ends that. ``stop()`` lets the
-    in-flight flush finish for up to ``stop_timeout_seconds`` (MVP-136).
+    a flush that delivered anything, or found nothing to send, ends that (not one that left retries
+    out, see ``EventPublisher.retries_paused``). While a send of the flush hangs, or its lanes are slow,
+    never-sent events go past it (WS-06.F2). ``stop()`` lets the in-flight flush, and the sends that
+    went past it, finish for up to ``stop_timeout_seconds`` (MVP-136).
     """
 
     def __init__(
@@ -1169,10 +1430,10 @@ class OutboxPoller:
         logger.info("Outbox poller started", interval_ms=self._poll_interval_ms)
 
     async def stop(self) -> None:
-        """Stop the poller once its in-flight flush is done.
+        """Stop the poller once its in-flight flush, and the sends that went past it, are done.
 
-        After ``stop_timeout_seconds``, or when this call is itself cancelled, the flush is
-        cancelled instead; either way it has released its claims when this returns.
+        After ``stop_timeout_seconds``, or when this call is itself cancelled, they are
+        cancelled instead; either way they have released their claims when this returns.
         """
         self._running = False
         self._stopping.set()
@@ -1182,11 +1443,42 @@ class OutboxPoller:
             finally:
                 if not self._task.done():
                     logger.warning("outbox_poller_flush_cancelled_on_stop")
-                    self._task.cancel()
+                    if not self._task.cancelling():  # by another call: it is releasing its claims
+                        self._task.cancel()
                     await asyncio.wait({self._task})
         logger.info("Outbox poller stopped")
 
+    async def _flush(self) -> int:
+        """One flush. While one of its sends hangs, or its lanes are slow, never-sent events are sent past it."""
+        # A publisher stand-in need not have more than ``flush_outbox``.
+        publisher = self._publisher if isinstance(self._publisher, EventPublisher) else None
+        pause = interval = self._poll_interval_ms / 1000
+        flush = asyncio.ensure_future(self._publisher.flush_outbox(self._batch_size))
+        try:
+            while not (await asyncio.wait({flush}, timeout=pause))[0]:
+                if publisher is not None and (publisher.held_up or publisher.lanes_slow) and self._running:
+                    claimed = await publisher.overtake()
+                    pause = interval if claimed else OVERTAKING_ERROR_PAUSE_SECONDS
+        finally:
+            if not flush.done():  # this task is being cancelled
+                flush.cancel()
+                if publisher is not None:
+                    publisher.cancel_overtaking()
+                await asyncio.wait({flush})
+        return flush.result()
+
     async def _poll_loop(self) -> None:
+        """Poll until ``stop()``, then let the sends that went past a hanging one end."""
+        if not isinstance(self._publisher, EventPublisher):
+            return await self._poll()
+        try:
+            await self._poll()
+            await self._publisher.finish_overtaking()
+        finally:
+            self._publisher.cancel_overtaking()
+            await self._publisher.finish_overtaking()
+
+    async def _poll(self) -> None:
         """Main polling loop."""
         interval = self._poll_interval_ms / 1000
         backoff_cap = max(self._error_backoff_max_seconds, interval)
@@ -1200,13 +1492,13 @@ class OutboxPoller:
         while self._running:
             delay = interval
             try:
-                published = await self._publisher.flush_outbox(self._batch_size)
+                published = await self._flush()
                 self.consecutive_failures = 0
                 # getattr: a publisher stand-in need not have the attribute.
                 if published == 0 and getattr(self._publisher, "last_flush_send_failed", False) is True:
                     send_failures += 1
                     delay = min(interval * 2 ** min(send_failures - 1, 30), send_backoff_cap)
-                else:
+                elif published > 0 or getattr(self._publisher, "retries_paused", False) is not True:
                     send_failures = 0
                 if published > 0:
                     logger.debug("Outbox flush completed", published=published)
