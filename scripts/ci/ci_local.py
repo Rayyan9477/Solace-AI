@@ -19,8 +19,9 @@ STAGES: tuple[tuple[str, list[str]], ...] = (
     # non-gating (D-17): --report always exits 0; the pairs are input for the owner's post-program commit decision
     ("tracked-closure", [PY, str(ROOT / "scripts" / "ci" / "check_tracked_closure.py"), "--report"]),
     ("realinfra", [*RUN, "--tier", "realinfra", "--require-realinfra"]),
-    ("e2e dev", [*RUN, "--tier", "e2e", "--profile", "dev"]),
-    ("e2e strict", [*RUN, "--tier", "e2e", "--profile", "strict"]),
+    # as CI's e2e job: without --require-realinfra a machine without Docker skips every test and reads PASS
+    ("e2e dev", [*RUN, "--tier", "e2e", "--profile", "dev", "--require-realinfra"]),
+    ("e2e strict", [*RUN, "--tier", "e2e", "--profile", "strict", "--require-realinfra"]),
 )
 
 

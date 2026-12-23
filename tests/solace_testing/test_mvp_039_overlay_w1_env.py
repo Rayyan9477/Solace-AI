@@ -1,5 +1,6 @@
-"""The W1 environment of the e2e stack (MVP-039, WS-05.21): the fake LLM as Bedrock in dev and no LLM in strict
-(D-04), auth rate limits for test traffic, a link base strict accepts, and an edge that never calls a public CA.
+"""The W1 environment of the e2e stack (MVP-039, WS-05.21 and WS-05.8): the fake LLM as Bedrock in dev and no LLM in
+strict (D-04), auth rate limits for test traffic, a link base strict accepts, an edge that never calls a public CA, and
+re-pages a test can wait for.
 
 Each test renders exactly the files the e2e fixture uses (``StackConfig.compose_files``); no container starts. The
 renders hold generated secrets, so messages name services and variables, never values.
@@ -110,3 +111,11 @@ def test_mvp_039_the_edge_never_asks_a_public_ca_for_a_certificate(render, profi
     assert env["DOMAIN"].endswith(".localhost") or env["DOMAIN"] == "localhost"
     for site in ("CADDY_API_SITE", "CADDY_AUTH_SITE"):         # plain-HTTP port sites: no host, so no certificate
         assert urlsplit(f"//{env[site]}").hostname is None, site
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_039_only_the_repage_delay_is_shortened_for_the_crisis_suites(render, profile, environment):
+    """IF-09, D-06: a test can wait 30 s for a re-page; the 15 minute window and the budget stay as deployed."""
+    env = render(profile, environment)["notification-service"]["environment"]
+    assert _differs(env, {"NOTIFICATION_REPAGE_AFTER_SECONDS": "30", "NOTIFICATION_ALERT_COALESCE_SECONDS": "900",
+                          "NOTIFICATION_MAX_REPAGES": "3"}) == []

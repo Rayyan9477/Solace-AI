@@ -16,9 +16,9 @@
 #   - caddy: published only on ephemeral 127.0.0.1 ports, as plain-HTTP sites :8080 (api) and :8081 (auth), with
 #     a .localhost DOMAIN so that it never asks a public CA for a certificate;
 #   - every app service: mail to mailpit (STARTTLS with the per-run CA in strict), no SMS or push, Bedrock with the
-#     LLM off (D-04), high auth rate limits, test-only notification addresses, Weaviate off, and the per-run CA
-#     mounted at /run/secrets/e2e-ca.crt (the file SSL_CERT_FILE names in strict; mounted in both profiles, unused
-#     in dev).
+#     LLM off (D-04), high auth rate limits, test-only notification addresses and re-page delay, Weaviate off, and
+#     the per-run CA mounted at /run/secrets/e2e-ca.crt (the file SSL_CERT_FILE names in strict; mounted in both
+#     profiles, unused in dev).
 #   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, and
 #     a link base on the harness's app host.
 # It never touches build or image of a base service, nor any other strict setting.
@@ -49,6 +49,10 @@ x-e2e-app-environment: &e2e-app-env
   # notification
   NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
   NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
+  # IF-09, D-06: a test waits 30 s for a re-page, not 15 minutes. The window and the budget are the deployed values.
+  NOTIFICATION_REPAGE_AFTER_SECONDS: "30"
+  NOTIFICATION_ALERT_COALESCE_SECONDS: "900"
+  NOTIFICATION_MAX_REPAGES: "3"
   # memory
   WEAVIATE_ENABLED: "false"
 

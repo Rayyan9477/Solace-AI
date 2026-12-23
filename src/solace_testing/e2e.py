@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,6 +80,7 @@ OVERLAY_APP_ENV_KEYS = frozenset({
     "SMS_ENABLED", "PUSH_ENABLED",
     "LLM_PROVIDER", "LLM_PHI_EGRESS_APPROVED", "LLM_ENABLE_CACHING", "RATE_LIMIT_OVERRIDES_JSON",
     "NOTIFICATION_FALLBACK_ONCALL_EMAIL", "NOTIFICATION_ACK_BASE_URL",
+    "NOTIFICATION_REPAGE_AFTER_SECONDS", "NOTIFICATION_ALERT_COALESCE_SECONDS", "NOTIFICATION_MAX_REPAGES",
     "WEAVIATE_ENABLED",
 })
 # user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, and the
@@ -116,6 +117,9 @@ UP_TIMEOUT_S = 3600.0   # the first run builds every image
 DOWN_TIMEOUT_S = 600.0
 LIVE_TIMEOUT_S = 180.0
 AUX_READY_TIMEOUT_S = 60.0
+READY_POLL_S = 2.0
+LOGIN_ATTEMPTS = 3
+LOGIN_PAUSE_S = 15.0    # a 429 without a usable Retry-After
 COMPOSE_TIMEOUT_S = 600.0
 
 _LANE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,15}")
@@ -788,6 +792,28 @@ def _wait_live(stack: Stack, allowed_down: frozenset[str], timeout: float = LIVE
     return frozenset(pending)
 
 
+def wait_ready(stack: Stack, service: str, timeout: float, *, status: int = 200) -> HttpResult:
+    """Poll ``service``'s /ready until it answers ``status`` and return that answer; TimeoutError after ``timeout``.
+
+    ``status=503`` waits for a service to report a lost dependency. A container that is not running or refuses the
+    connection has no answer, so it is neither ready nor "not ready". The error names the last status or exception
+    type only, because a compose error can carry a log tail.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            result = stack.call(service, "GET", "/ready", timeout=5.0)
+            if result.status == status:
+                return result
+            last = f"HTTP {result.status}"
+        except (ComposeError, ConnectionError, ValueError) as exc:   # as _wait_live
+            last = type(exc).__name__
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"{service}: /ready is not {status} after {timeout:g}s (last: {last})")
+        time.sleep(min(READY_POLL_S, left))
+
+
 def _build_stack(config: StackConfig) -> Stack:
     edge = _published(config, "caddy", EDGE_API_PORT)
     auth = _published(config, "caddy", EDGE_AUTH_PORT)
@@ -876,6 +902,25 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
         raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
 
 
+def _login(stack: Stack, email: str, password: str) -> str:
+    """Log in through the auth site and return the access token.
+
+    Behind the edge every client of a stack has the same address, so one login bucket (20 a minute until WS-14.7
+    applies the overlay's limit). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
+    other answer than 200 fails at once.
+    """
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        response = stack._edge_sync("POST", "/api/v1/auth/login", site="auth", json={"email": email, "password": password})
+        if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
+            break
+        retry_after = response.headers.get("Retry-After", "")
+        pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
+        _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+        time.sleep(pause)
+    _expect(response, (200,), "login")
+    return response.json()["access_token"]
+
+
 async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
     """Register through the auth site, verify (shortcut verify_email_via_sql while the manifest lists it, else the
     mailpit link) and log in; hops ``register``, ``verify_email``, ``login``."""
@@ -903,10 +948,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
                 response = await stack.edge("POST", f"/api/v1/auth/verify-email?{params}", site="auth")
                 _expect(response, (200, 204), "verify-email")
     with hop("login"):
-        response = await stack.edge("POST", "/api/v1/auth/login", site="auth",
-                                    json={"email": email, "password": password})
-        _expect(response, (200,), "login")
-        token = response.json()["access_token"]
+        token = await asyncio.to_thread(_login, stack, email, password)
     return TestUser(id=user_id, email=email, password=password, access_token=token)
 
 
@@ -935,10 +977,8 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
     password = _new_password()
     _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                              json={"token": token, "new_password": password}), (200, 204), "account-setup")
-    response = stack._edge_sync("POST", "/api/v1/auth/login", site="auth", json={"email": email, "password": password})
-    _expect(response, (200,), "login")
-    return TestUser(id=user_id, email=email, password=password, access_token=response.json()["access_token"],
-                    role=role.lower())
+    token = _login(stack, email, password)
+    return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -978,6 +1018,20 @@ def crisis_episodes(stack: Stack, user_id: UUID | str, *, timeout: float = 0.0) 
 def pages_for_episode(stack: Stack, address: str, alert_id: UUID | str) -> list[MailMessage]:
     """Every captured mail to ``address`` whose subject contains ``ref <first 8 of alert_id>``, oldest first."""
     return stack.mail.messages(address, f"ref {_episode_ref(alert_id)}")
+
+
+def mail_ids(stack: Stack, address: str) -> frozenset[str]:
+    """The ids of the mails ``address`` holds now: the ``t0`` of :func:`pages_since`."""
+    return frozenset(m.id for m in stack.mail.messages(address))
+
+
+def pages_since(stack: Stack, address: str, t0: Collection[str]) -> list[MailMessage]:
+    """Every mail to ``address`` that is not in ``t0`` (ids from :func:`mail_ids`), oldest first.
+
+    Ids and not times: captured mails carry no receive time, and the host and container clocks can differ. Use it only
+    on an address that belongs to one test; the on-call and fallback mailboxes are shared by the session (F6).
+    """
+    return [m for m in stack.mail.messages(address) if m.id not in t0]
 
 
 def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, timeout: float) -> MailMessage:
@@ -1049,9 +1103,11 @@ __all__ = [
     "crisis_episodes",
     "extract_link",
     "load_compose_yaml",
+    "mail_ids",
     "make_user",
     "new_email",
     "pages_for_episode",
+    "pages_since",
     "parse_consumer_groups_describe",
     "parse_provision_output",
     "provision_clinician",
@@ -1061,6 +1117,7 @@ __all__ = [
     "start_stack",
     "stop_stack",
     "wait_for_episode_page",
+    "wait_ready",
 ]
 
 

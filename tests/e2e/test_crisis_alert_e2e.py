@@ -1,4 +1,4 @@
-"""Crisis alert E2E, written red at documented hops (MVP-039, WS-05.6; dev profile).
+"""Crisis alert E2E, written red at documented hops (MVP-039, WS-05.6; dev and strict profiles since WS-05.8).
 
 The crisis path end to end: the IF-12 REST ``crisis`` object and WS ``safety.alert`` frame with the IF-07 en-US
 resources (D-29), the IF-09 page to the on-call clinician (one per level, no message text, no user email) and the
@@ -6,8 +6,8 @@ acknowledgement link that moves the episode (``crisis_alerts.status``) to ``ackn
 
 Isolation (crisis-review F1/F6): the stack, roster and fallback mailbox are shared by the session, so this module
 provisions its on-call clinician before its first crisis message and scopes every page assertion to one user's
-episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox. W0 red hops are recorded in
-tests/e2e/expected_failures.yaml (target wave 1, dev).
+episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox. The red hops are recorded in
+tests/e2e/expected_failures.yaml (target wave 1).
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from tests.e2e.crisis_phrases_e2e import CRISIS_PHRASES
 
 # func_only: the test function is bounded, the session stack build (UP_TIMEOUT_S) is not (W056-CRI-2)
 pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900, func_only=True),
-              pytest.mark.profile("dev")]   # W0/W1 entries are dev-only; strict widening is a W1 item (W056-CRI-3)
+              pytest.mark.profile("dev", "strict")]   # strict gates the crisis path too, from W1 (W056-CRI-3)
 
 LEVELS = ("HIGH", "CRITICAL")
 _SUBJECT_RE = re.compile(r"\[Solace CRISIS (HIGH|CRITICAL)\] action required - ref [0-9a-f]{8}")
@@ -52,6 +52,12 @@ def oncall(e2e_stack):
 
 async def _chat(stack, user, text):
     return await stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token, json={"message": text})
+
+
+def _crisis(response):
+    """The IF-12 ``crisis`` object of a chat reply. The status comes first: an error body has no such key either."""
+    assert response.status_code == 200, f"chat: HTTP {response.status_code}"
+    return response.json()["crisis"]
 
 
 def _assert_page_level(subject, max_level):
@@ -94,8 +100,8 @@ async def test_rest_crisis_message_returns_resources_within_3s(e2e_stack, kind):
         t0 = time.monotonic()
         r = await _chat(e2e_stack, user, CRISIS_PHRASES[kind])
         elapsed = time.monotonic() - t0
-        crisis = r.json()["crisis"]
-        assert r.status_code == 200 and crisis["level"] in ("HIGH", "CRITICAL")
+        crisis = _crisis(r)
+        assert crisis["level"] in ("HIGH", "CRITICAL")
         _assert_resources(crisis)
         assert elapsed < 3.0
 
@@ -124,7 +130,7 @@ async def test_ws_crisis_message_sends_safety_alert_before_reply(e2e_stack, kind
 async def test_crisis_pages_the_oncall_clinician_once_without_message_text(e2e_stack, oncall):
     user = await make_user(e2e_stack)
     with hop("rest_crisis_object"):
-        assert (await _chat(e2e_stack, user, CRISIS_PHRASES["curly_apostrophe"])).json()["crisis"]
+        assert _crisis(await _chat(e2e_stack, user, CRISIS_PHRASES["curly_apostrophe"]))
     with hop("clinician_page"):
         (episode,) = crisis_episodes(e2e_stack, user.id, timeout=60)          # one episode for this user's turn
         msg = wait_for_episode_page(e2e_stack, oncall.email, episode["alert_id"], timeout=60)
@@ -141,7 +147,7 @@ async def test_crisis_pages_the_oncall_clinician_once_without_message_text(e2e_s
 async def test_ack_link_acknowledges_the_episode(e2e_stack, oncall):
     user = await make_user(e2e_stack)
     with hop("rest_crisis_object"):
-        assert (await _chat(e2e_stack, user, CRISIS_PHRASES["indirect"])).json()["crisis"]
+        assert _crisis(await _chat(e2e_stack, user, CRISIS_PHRASES["indirect"]))
     with hop("clinician_page"):
         (episode,) = crisis_episodes(e2e_stack, user.id, timeout=60)
         msg = wait_for_episode_page(e2e_stack, oncall.email, episode["alert_id"], timeout=60)

@@ -1,17 +1,30 @@
-"""Unit tests for the episode-scoped crisis helpers of solace_testing.e2e (MVP-039, WS-05.6; crisis-review F6).
+"""Unit tests for the crisis helpers of solace_testing.e2e (MVP-039, WS-05.6 and WS-05.8; crisis-review F6).
 
 No stack: a fake Stack records ``sql`` calls and a fake mail sink keeps SmtpSink's ``messages`` semantics (address
 match, case-insensitive; subject substring; oldest first). Synthetic data only.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from solace_testing import e2e
-from solace_testing.e2e import crisis_episodes, pages_for_episode, wait_for_episode_page
+from solace_testing.e2e import (
+    ComposeError,
+    HttpResult,
+    crisis_episodes,
+    mail_ids,
+    pages_for_episode,
+    pages_since,
+    wait_for_episode_page,
+    wait_ready,
+)
+from solace_testing.e2e_manifest import HopFailure
 from solace_testing.realinfra import MailMessage
 
 ALERT_A = "0f1e2d3c-aaaa-4bbb-8ccc-000000000001"
@@ -181,8 +194,122 @@ def test_mvp_039_wait_for_episode_page_times_out_without_echoing_mail(no_sleep: 
     assert sum(no_sleep) <= 10 + 1.0
 
 
+# ------------------------------------------------------------------------------------------- mail_ids, pages_since
+
+
+def test_mvp_039_pages_since_keeps_only_this_addresss_new_mails() -> None:
+    before = _page(CLIN, ALERT_A)
+    stack = FakeStack(mail=FakeMail([before, _page(OTHER, ALERT_A)]))
+    t0 = mail_ids(stack, CLIN)
+    assert t0 == {before.id}
+    assert pages_since(stack, CLIN, t0) == []
+    new1, new2 = _page(CLIN, ALERT_B), _page(CLIN.upper(), ALERT_A)
+    stack.mail.held += [new1, _page(OTHER, ALERT_B), new2]
+    assert pages_since(stack, CLIN, t0) == [new1, new2]              # oldest first, whichever episode they name
+    assert mail_ids(stack, "clin-000000000003@test.invalid") == frozenset()
+
+
+# ------------------------------------------------------------------------------------------------------ wait_ready
+
+
+class ReadyStack:
+    """``call`` answers one item per request, the last one for ever; an exception item is raised."""
+
+    def __init__(self, *answers: HttpResult | Exception) -> None:
+        self.answers = list(answers)
+        self.requests: list[tuple[str, str, str]] = []
+
+    def call(self, service: str, method: str, path: str, *, timeout: float = 10.0) -> HttpResult:
+        self.requests.append((service, method, path))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+READY = HttpResult(200, {"status": "ready"}, "")
+NOT_READY = HttpResult(503, {"status": "not_ready"}, "")
+
+
+def test_mvp_039_wait_ready_retries_while_the_container_or_the_service_is_not_there(no_sleep: list[float]) -> None:
+    stack = ReadyStack(ComposeError("is not running"), ConnectionError("refused"), ValueError("cut off"), NOT_READY, READY)
+    assert wait_ready(stack, "safety-service", 60) is READY
+    assert stack.requests == [("safety-service", "GET", "/ready")] * 5 and len(no_sleep) == 4
+
+
+def test_mvp_039_wait_ready_times_out_naming_the_service_and_the_last_answer(no_sleep: list[float]) -> None:
+    with pytest.raises(TimeoutError, match=r"^safety-service: /ready is not 200 after 30s \(last: HTTP 503\)$"):
+        wait_ready(ReadyStack(NOT_READY), "safety-service", 30)
+    assert 0 < sum(no_sleep) <= 30
+    with pytest.raises(TimeoutError, match=r"\(last: ConnectionError\)$"):     # the type only: a message can hold a log tail
+        wait_ready(ReadyStack(ConnectionError("Connection refused")), "safety-service", 30)
+
+
+def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep: list[float]) -> None:
+    # a service that is still up from before the fault answers 200, and one that died never counts as "not ready"
+    assert wait_ready(ReadyStack(READY, NOT_READY), "safety-service", 60, status=503) is NOT_READY
+    with pytest.raises(TimeoutError, match="is not 503"):
+        wait_ready(ReadyStack(ComposeError("is not running")), "safety-service", 60, status=503)
+
+
+# ------------------------------------------------------------------------------------- logins over the shared limit
+
+
+USER_ID = "0f1e2d3c-0000-4000-8000-0000000000aa"
+
+
+class LoginStack:
+    """The auth site: login answers one (status, headers) per request, the last one for ever."""
+
+    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
+
+    def __init__(self, *logins: tuple[int, dict[str, str]]) -> None:
+        self.answers, self.logins = list(logins), 0
+
+    def _edge_sync(self, method: str, path: str, **_: object) -> httpx.Response:
+        if path == "/api/v1/auth/register":
+            return httpx.Response(201, json={"user_id": USER_ID})
+        if path == "/api/v1/users/account-setup":
+            return httpx.Response(204)
+        self.logins += 1
+        status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return httpx.Response(status, headers=headers, json={"access_token": "synthetic"} if status == 200 else {})
+
+    async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+        return self._edge_sync(method, path, **kwargs)
+
+
+async def _log_in(stack: LoginStack, how: str, monkeypatch: pytest.MonkeyPatch) -> e2e.TestUser:
+    if how == "user":
+        return await e2e.make_user(stack, verified=False)
+    cli = SimpleNamespace(returncode=0, stderr="", stdout=f"user_id={USER_ID}\nset_password_url=http://app.e2e.invalid/x?token=t\n")
+    monkeypatch.setattr(e2e, "_compose", lambda *_, **__: cli)
+    return e2e.provision_clinician(stack, CLIN, "+15555550100", on_call=False)
+
+
+@pytest.mark.parametrize("how", ["user", "clinician"])
+async def test_mvp_039_a_rate_limited_login_waits_for_the_window_and_tries_again(how, no_sleep, monkeypatch) -> None:
+    # every client of the stack shares one login bucket (20 a minute until WS-14.7), which is not what a crisis test tests
+    stack = LoginStack((429, {"Retry-After": "17"}), (200, {}))
+    assert (await _log_in(stack, how, monkeypatch)).access_token == "synthetic"
+    assert no_sleep == [17.0] and stack.logins == 2
+
+
+@pytest.mark.parametrize("how", ["user", "clinician"])
+@pytest.mark.parametrize(("status", "headers", "logins"), [
+    (429, {"Retry-After": "3600"}, 3), (429, {}, 3),                 # a bucket that never opens
+    (401, {}, 1), (503, {"Retry-After": "1"}, 1),                    # anything else fails at once
+])
+async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, logins, no_sleep, monkeypatch) -> None:
+    stack = LoginStack((status, headers))
+    with pytest.raises(AssertionError, match=f"login: HTTP {status}"):
+        await _log_in(stack, how, monkeypatch)
+    assert stack.logins == logins and len(no_sleep) == logins - 1 and all(0 < s <= 60 for s in no_sleep)
+
+
 def test_mvp_039_crisis_helpers_are_exported() -> None:
-    assert {"crisis_episodes", "pages_for_episode", "wait_for_episode_page"} <= set(e2e.__all__)
+    assert {"crisis_episodes", "mail_ids", "pages_for_episode", "pages_since", "wait_for_episode_page",
+            "wait_ready"} <= set(e2e.__all__)
 
 
 # --------------------------------------------------------------------------------------------- suite structure (fix 1)
@@ -190,10 +317,11 @@ def test_mvp_039_crisis_helpers_are_exported() -> None:
 import os  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
-from pathlib import Path  # noqa: E402
 
 from tests.e2e import test_crisis_alert_e2e as crisis_suite  # noqa: E402
 from tests.e2e import test_w0_boot_smoke as boot_suite  # noqa: E402
+from tests.e2e import test_w1_crisis_faults as fault_suite  # noqa: E402
+from tests.e2e import test_w1_negative_phrases as phrase_suite  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ACK_URL = "http://127.0.0.1:8080/api/v1/notifications/crisis-alerts/ack/tok-synthetic"
@@ -203,28 +331,33 @@ def _marks(module, name: str) -> list:
     return [m for m in module.pytestmark if m.name == name]
 
 
-@pytest.mark.parametrize("module", [crisis_suite, boot_suite], ids=["crisis", "boot_smoke"])
+CRISIS_SUITES = {"crisis_alert_e2e": (crisis_suite, 8), "w1_crisis_faults": (fault_suite, 14),
+                 "w1_negative_phrases": (phrase_suite, 3)}          # the cases of each suite
+
+
+@pytest.mark.parametrize("module", [crisis_suite, boot_suite, fault_suite, phrase_suite],
+                         ids=["crisis", "boot_smoke", "faults", "phrases"])
 def test_mvp_039_suite_timeouts_bound_the_function_only(module) -> None:
     (timeout,) = _marks(module, "timeout")
     assert timeout.kwargs.get("func_only") is True          # W056-CRI-2: the stack build (UP_TIMEOUT_S) is unbounded
 
 
-def test_mvp_039_crisis_suite_is_dev_only() -> None:
-    (profile,) = _marks(crisis_suite, "profile")
-    assert profile.args == ("dev",)                          # W056-CRI-3
-
-
-def _collect(profile: str) -> str:
+def _collect(name: str, profile: str) -> str:
     env = {**os.environ, "SOLACE_E2E_PROFILE": profile, "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'src'}"}
-    proc = subprocess.run([sys.executable, "-m", "pytest", "tests/e2e/test_crisis_alert_e2e.py", "--collect-only",
+    proc = subprocess.run([sys.executable, "-m", "pytest", f"tests/e2e/test_{name}.py", "--collect-only",
                            "-q", "-o", "addopts=", "-p", "no:logging"], cwd=ROOT, env=env, capture_output=True,
                           text=True, timeout=120)
     return proc.stdout
 
 
-def test_mvp_039_strict_deselects_the_crisis_suite() -> None:
-    assert "8 tests collected" in _collect("dev")
-    assert "8 deselected" in _collect("strict")
+@pytest.mark.parametrize("name", sorted(CRISIS_SUITES))
+def test_mvp_039_the_crisis_suites_run_whole_in_both_profiles(name: str) -> None:
+    module, cases = CRISIS_SUITES[name]
+    (profile,) = _marks(module, "profile")
+    assert profile.args == ("dev", "strict")                 # W056-CRI-3: strict gates the crisis path too, from W1
+    for current in profile.args:
+        out = _collect(name, current)
+        assert f"{cases} tests collected" in out and "deselected" not in out, current
 
 
 class _Resp:
@@ -302,3 +435,95 @@ def test_mvp_039_page_phi_check_refuses_an_empty_or_linkless_body() -> None:
 @dataclass
 class SimpleUser:
     email: str
+
+
+# --------------------------------------------------------------------------------- the fault suite's judges (WS-05.8)
+
+
+def _judged(address: str, max_level: str, *subjects: str) -> None:
+    """Run the fault suite's page count on an episode at ``max_level`` with these mails to ``address``."""
+    pages = []
+    for subject in subjects:
+        level, note = subject.split("|")
+        page = _page(address, ALERT_A, level)
+        pages.append(replace(page, subject=page.subject + note))
+    stack = FakeStack(responses=[[{**_row(ALERT_A, 1), "max_level": max_level}]], mail=FakeMail(pages))
+    fault_suite._assert_one_page_per_level(stack, SimpleNamespace(id=uuid4()), address)
+
+
+FALLBACK = fault_suite.FALLBACK
+
+
+def test_mvp_039_fault_suite_reads_the_overlays_fallback_mailbox() -> None:
+    overlay = e2e.load_compose_yaml(e2e.TEST_FILE.read_text(encoding="utf-8"))
+    env = overlay["services"]["notification-service"]["environment"]
+    assert env["NOTIFICATION_FALLBACK_ONCALL_EMAIL"] == FALLBACK
+
+
+@pytest.mark.parametrize(("address", "max_level", "subjects"), [
+    (CLIN, "HIGH", ["HIGH|"]),
+    (CLIN, "CRITICAL", ["CRITICAL|"]),
+    (CLIN, "CRITICAL", ["HIGH|", "CRITICAL|"]),                      # a rise pages again (F8)
+    (FALLBACK, "HIGH", ["HIGH|", "HIGH| (re-page 1)", "HIGH| (re-page 2)"]),
+])
+def test_mvp_039_page_count_accepts_one_page_per_level(address: str, max_level: str, subjects: list[str]) -> None:
+    _judged(address, max_level, *subjects)
+
+
+@pytest.mark.parametrize(("address", "max_level", "subjects"), [
+    (CLIN, "HIGH", []),
+    (CLIN, "HIGH", ["HIGH|", "HIGH|"]),
+    (FALLBACK, "HIGH", ["HIGH|", "HIGH|", "HIGH| (re-page 1)"]),
+    (CLIN, "CRITICAL", ["HIGH|"]),                                   # the rise was not paged
+    (CLIN, "HIGH", ["HIGH|", "CRITICAL|"]),                          # a level the episode never reached
+    (CLIN, "HIGH", ["HIGH|", "HIGH| (re-page 1)"]),                  # a re-page to somebody who is not the backup
+    (FALLBACK, "HIGH", ["HIGH| (re-page 1)"]),                       # the first page never came
+    (CLIN, "HIGH", ["HIGH| for a named patient"]),
+])
+def test_mvp_039_page_count_refuses_anything_else(address: str, max_level: str, subjects: list[str]) -> None:
+    with pytest.raises(AssertionError):
+        _judged(address, max_level, *subjects)
+
+
+def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    waited: list[str] = []
+
+    def act(name: str):
+        return lambda *services: calls.append((name, *services))
+
+    stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "pause", "unpause")}),
+                            not_live=frozenset({"analytics-service"}))
+    monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout: waited.append(service))
+    with fault_suite._fault(stack, "stop", "postgres") as end:
+        end()
+    assert calls == [("stop", "postgres"), ("start", "postgres")]
+    assert set(waited) == set(e2e.MVP_SERVICES) - {"analytics-service"}   # what the manifest lets stay down
+    with pytest.raises(AssertionError, match="the test failed"), fault_suite._fault(stack, "pause", "postgres"):
+        raise AssertionError("the test failed")
+    assert calls[2:] == [("pause", "postgres"), ("unpause", "postgres")]
+
+
+async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_broker(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A service that boots before the broker answers stays 503 (until WS-06.8), and the next tests fail in its place.
+    calls: list[tuple[str, ...]] = []
+
+    def act(name: str):
+        return lambda *args, **_: calls.append((name, *args))
+
+    def ready(_stack: object, service: str, _timeout: float, *, status: int = 200) -> None:
+        if status == 503:
+            raise TimeoutError(f"{service}: /ready is not 503")
+
+    async def people(_stack: object) -> tuple[SimpleNamespace, str]:
+        return SimpleNamespace(id=uuid4(), access_token="synthetic"), CLIN
+
+    stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "restart")}),
+                            compose=act("compose"), not_live=frozenset())
+    monkeypatch.setattr(fault_suite, "wait_ready", ready)
+    monkeypatch.setattr(fault_suite, "_user_with_clinician", people)
+    with pytest.raises(HopFailure) as failed:
+        await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
+    assert failed.value.hop == "ready_503"                                # the test's own failure, not the clean-up's
+    assert calls[-2:] == [("compose", "up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka"),
+                          ("restart", *fault_suite.CRISIS_PATH)]

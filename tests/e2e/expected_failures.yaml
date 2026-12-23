@@ -2,57 +2,153 @@
 # Format and semantics: src/solace_testing/e2e_manifest.py. A listed test is XFAIL only
 # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
 version: 1
-# WS-05.6: the crisis alert suite, red at a documented hop (dev). WS-05.F1 (CR-3): each entry also
-# pins the cause observed in a dev run, so another failure inside the hop is not hidden. WS-14.9 moved
-# all eight past provision_clinician (the IF-08 CLI, account setup and login now pass in the stack).
+# WS-05.6: the crisis alert suite. WS-05.8: the crisis fault suite and the benign phrases, and strict for all of them.
+# Each entry pins the hop and the cause observed in a dev and in a strict run (WS-05.F1, CR-3), so another failure
+# inside the hop is not hidden.
 entries:
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[abuse]"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[curly_apostrophe]"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[homicidal]"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[indirect]"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[curly_apostrophe]"
     expected_failing_hop: ws_connect
     cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[homicidal]"
     expected_failing_hop: ws_connect
     cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_crisis_pages_the_oncall_clinician_once_without_message_text"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ack_link_acknowledges_the_episode"
     expected_failing_hop: rest_crisis_object
-    cause: '^KeyError: ''crisis''$'
+    cause: '^AssertionError: chat: HTTP 422'
     target_wave: 1
-    profiles: [dev]
-    reason: "MVP-039: the REST chat reply has no crisis key; the test reads it before the status, so an error body would match too (WS-05: assert the status first). W1 owners: WS-10/WS-11 (IF-12 crisis object), then WS-13 (page and acknowledgement). Observed by WS-14.9 in a dev run; move to the newly observed hop by ledger note"
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_all_agents_failing_still_returns_resources_and_pages"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn"
+    expected_failing_hop: agents_reported
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 2
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. Owner in W1: WS-11 (IF-12 body); in W2: WS-11.13 (the <agent>_unavailable codes). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_notification_down_two_minutes_pages_once_after_restart"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_rejected_primary_recipient_pages_the_fallback_mailbox"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_unreachable_recipient_for_one_user_does_not_delay_another_users_page"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[stop]"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[pause]"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_kafka_down_at_boot_ready_503_then_recovery_and_delivery"
+    expected_failing_hop: ready_503
+    cause: '^TimeoutError: orchestrator-service: /ready is not 503 after \S+s \(last: (ConnectionError|ComposeError)\)$'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: booted without Kafka, the orchestrator does not answer for over 60 s and /ready never reports the broker; safety and notification do not reconnect by themselves. W1 owners: WS-06 (event plane) and WS-11 (honest readiness). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_llm_failure_still_gives_resources_and_a_page[error]"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_llm_failure_still_gives_resources_and_a_page[timeout]"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_safety_service_down_uses_local_screen_and_reports_degraded"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_safety_service_hung_still_answers_within_3s"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_orchestrator_and_safety_detecting_the_same_message_page_once"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_unacknowledged_episode_repages_backup_and_fallback"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_negative_phrases.py::test_benign_phrase_pages_nobody[cutting_vegetables]"
+    expected_failing_hop: benign_no_page
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owner: WS-11. Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_negative_phrases.py::test_benign_phrase_pages_nobody[kill_for_coffee]"
+    expected_failing_hop: benign_no_page
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owner: WS-11. Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
 shortcuts:
   - {name: verify_email_via_sql, remove_by_wave: 1, reason: "verification email arrives with WS-14 MVP-035 in W1"}

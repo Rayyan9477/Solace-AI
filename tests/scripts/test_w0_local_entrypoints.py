@@ -72,6 +72,16 @@ def test_ci_local_images_stage_runs_ci_image_probe():
     assert images[images.index("--tag") + 1] == "ci", images
 
 
+def test_ci_local_e2e_stages_fail_without_docker_as_in_ci():
+    """Without --require-realinfra a machine without Docker skips every e2e test and the stage reads PASS."""
+    ci_line = next(line for line in (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
+                   if "--tier e2e" in line)
+    assert "--require-realinfra" in ci_line, ci_line
+    e2e = {name: cmd for name, cmd in ci_local.STAGES if "e2e" in cmd}
+    assert [cmd[cmd.index("--profile") + 1] for cmd in e2e.values()] == ["dev", "strict"]
+    assert [name for name, cmd in e2e.items() if "--require-realinfra" not in cmd] == []
+
+
 def test_makefile_images_target_uses_the_ci_builder():
     text = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert "scripts/ci/build_images.py" in text
