@@ -381,3 +381,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.9) WS-13.10: the runbook should say that a confirmation can be refused after a rise, that the clinician list is not reachable through Caddy, and that a link lasts 24 h.
 - [ ] (from WS-13.9) WS-13.16 (W4): consider sending the shown level with acknowledge-by-id too.
 - [ ] (from WS-13.9) WS-03.6: the edge still replaces Referrer-Policy on the link pages. The meta referrer tag covers it in browsers.
+- [ ] (from WS-09.7) WS-09.8: add the retired keys to the keys mapping in PHICodec.from_settings. The constructor already accepts and checks several ids, but a mapping hides duplicate ids and an overlap with the active id, so refuse those before merging.
+- [ ] (from WS-09.7) WS-04.8: call get_phi_codec(strict=spec_is_strict(spec)). The PHIConfigError text names variables or settings fields, never values, and is safe to log.
+- [ ] (from WS-09.7) All adopters (WS-10.10, 14.10, 15.8, 16.8, 16.9, 17.5, 18.4, 08.x): field is always table.column, so prefer encrypt/decrypt over the row helpers. Never turn a PHIDecryptError into an empty result. Strict refuses existing plaintext rows, so state that for your table.
+- [ ] (from WS-09.7) WS-03 (runbook, D-07): ENCRYPTION_SEARCH_HASH_SALT never rotates; a new value breaks every search hash.

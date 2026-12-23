@@ -1,0 +1,1021 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.7-report.md b/docs/mvp/exec-state/reports/WS-09.7-report.md
+new file mode 100644
+index 0000000..531935f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.7-report.md
+@@ -0,0 +1,68 @@
++# WS-09.7 report: PHI field codec (IF-13)
++
++Base tree `344767acc187db5faef2b1a89720a83555903390`. Head tree: printed by the `WS-09.7:head` checkpoint (`snapshots/snapshots.log`).
++
++## Files
++- `src/solace_security/phi_codec.py` (new)
++- `src/solace_security/encryption.py`: `EncryptionSettings.key_id` (`ENCRYPTION_KEY_ID`, default `k1`); `_strict_environment()` calls `is_strict_environment` from `solace_security.production_guards` through a function-local import; the unused local `_STRICT_ENVIRONMENTS` is gone.
++- `tests/solace_security/test_mvp_055_phi_codec.py` (new): the brief's tests plus the readiness addenda, 103 cases.
++
++## RED
++- First run, before any code: `ModuleNotFoundError: No module named 'solace_security.phi_codec'` (1 collection error).
++- Two later defects, each with its own RED:
++  - `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 20` escaped from `decrypt` (it is a `ValueError` and holds the plaintext): 1 failed, 99 passed.
++  - `UnicodeEncodeError ... '\udcff' in position 32` escaped from `from_settings` (it holds the search salt): 1 failed, 100 passed.
++- Because the first RED is an import error only, 31 mutations were run on a copy of the tree. 28 were killed at once; the 3 survivors (owner canonical form, strict bare environment on a cached lax codec, the undecodable `.env` text) got a new or tighter test and are now killed. The brief's `test_mvp_055_owner_id_forms_are_equivalent` cannot fail on its own: its owner UUID has no letters.
++
++## GREEN
++- `tests/solace_security/test_mvp_055_phi_codec.py`: 103 passed.
++
++## Regression
++- `tests/solace_security`: 3849 passed.
++- `tests/integration`: 297 passed.
++- `tests/bootstrap`: 383 passed, 23 skipped.
++- The 23 skips are Docker-backed Prometheus and alert-rule tests that are off by default.
++- Extra: lint gate 4, lazy exports 6, import roots 13 (1 xfailed), syntax and imports 55, `test_base_models.py` 42, safety `test_mvp_088_strict_escalation_repository.py` 17: all passed.
++
++## Proposed rulings
++1. The strict requirement is sticky: once a caller asked for strict, a failed strict build does not fall back to the earlier lax codec, and every later call without an argument builds strict. - Otherwise a service that failed its strict check could still read plaintext through `get_phi_codec()`. - Cost if wrong: one flag to remove.
++2. `strict=False` under a strict `ENVIRONMENT` is ignored, in `get_phi_codec` and in `from_settings`. - Either side strict means strict. - Cost if wrong: two expressions.
++3. The 16-byte search salt rule sits in the constructor (for `allow_plaintext=False`) and does not count surrounding whitespace. Outside strict an empty salt is accepted, as WS-09.17 expects. - No construction path can skip it, and dev has an empty salt until WS-04.8. - Cost if wrong: move one check.
++4. `encrypt_fields` and `decrypt_fields` raise `KeyError` for a column that is not in the row. - A mistyped name would leave the real column in clear text without a sign. - Cost if wrong: adopters pass only the columns they selected.
++5. The whole envelope is checked before a key id is named, so only a well-formed envelope can give "unknown key id <id>". - Clear text that starts with `enc:v1:` must not reach a log. - Cost if wrong: none for readers of real rows.
++6. A value, owner or purpose of the wrong type raises `TypeError`; text that is not valid Unicode raises `ValueError` without the text. - Cost if wrong: one error class.
++
++## Hand-offs
++- WS-09.8: add the retired keys to the `keys` mapping in `PHICodec.from_settings`; the constructor already accepts several ids and checks each. Its messages quote no key id. It cannot see a duplicate or an overlap with the active id (a mapping hides it), so WS-09.8 must refuse those before it merges.
++- WS-04.8: call `get_phi_codec(strict=spec_is_strict(spec))`; the `PHIConfigError` text names variables or settings fields, never values, and is safe to log.
++- All adopters (WS-10.10, 14.10, 15.8, 16.8, 16.9, 17.5, 18.4, 08.x): `field` is always `table.column`; never turn a `PHIDecryptError` into an empty result; strict refuses existing plaintext rows, so state that for your table.
++- All adopters: `encrypt_fields` / `decrypt_fields` bind the bare column key (IF-13 says so), not `table.column`. A value written with them does not open with `decrypt(field="table.column")`, and it can be moved between two tables of one owner that share a column name. Prefer `encrypt` / `decrypt`.
++- WS-03 (runbook, D-07): `ENCRYPTION_SEARCH_HASH_SALT` never rotates; a new value breaks every search hash.
++
++## Not verified
++- No service uses the codec yet; nothing was run on a live stack or a database.
++- `mypy` is not installed in the venv, so types were not checked. `ruff check` is clean on the three files.
++- The effect of an invalid `ENCRYPTION_KEY_ID` on safety-service (it still builds `EncryptionSettings` for the legacy encryptor, so strict would refuse to start) follows from the code; it was not run.
++
++## Fix round 1
++Both findings are closed. They were test gaps: `phi_codec.py` and `encryption.py` did not change, so the RED is a mutant of the source on a copy, not a failing test on the current code.
++
++- **WS-09.7-R0-SPEC-1 (decrypt side copy):** the round-trip test and the module-level helper test now compare the encrypted row with a snapshot after `decrypt_fields`.
++- **WS-09.7-R0-SPEC-2 (16-byte salt accepted):** new `test_mvp_055_strict_accepts_a_search_salt_of_exactly_16_bytes`, through the constructor and through `get_phi_codec(strict=True)`, with 16 ASCII characters and with 8 two-byte characters (the limit counts bytes).
++- **Same class, found here:** no test accepted the longest key id (32 characters) or one with `-` and `_`. New `test_mvp_055_every_valid_key_id_works_from_settings_to_envelope` covers settings, constructor and envelope parser together.
++
++| Mutant | Before (103 tests) | After (108 tests) |
++|---|---|---|
++| `decrypt_fields` edits the caller's row | survived | killed |
++| salt minimum 17 | survived | killed |
++| salt comparison `<=` | survived | killed |
++| salt counted in characters | survived | killed |
++| key id limit 31 in the constructor | survived | killed |
++| key id limit 31 in the envelope parser | survived | killed |
++| key id limit 31 in the settings | survived | killed |
++| key id without `-` and `_` | survived | killed |
++| `encrypt_fields` edits the caller's row, salt minimum 15, envelope minimum 29 bytes | killed | killed |
++
++- GREEN: `tests/solace_security/test_mvp_055_phi_codec.py`: 108 passed.
++- Regression: `tests/solace_security` 3854 passed; `tests/integration` 297 passed; `tests/bootstrap` 383 passed, 23 skipped (the same Docker-backed tests as before).
++- Head tree: printed by the `WS-09.7:fix1-head` checkpoint (`snapshots/snapshots.log`).
+diff --git a/src/solace_security/encryption.py b/src/solace_security/encryption.py
+index 7eef517..fc905c5 100644
+--- a/src/solace_security/encryption.py
++++ b/src/solace_security/encryption.py
+@@ -30,7 +30,6 @@ PBKDF2_ITERATIONS = 600000
+ # MVP-092: accepted ENCRYPTION_MASTER_KEY encodings.
+ _MASTER_KEY_BASE64_PREFIX = "base64:"
+ _MASTER_KEY_HEX_PATTERN = re.compile(r"[0-9A-Fa-f]{64}")
+-_STRICT_ENVIRONMENTS = frozenset({"staging", "production"})
+ # Fixed text: it names the working formats and never includes the value, its length or a fragment.
+ _MASTER_KEY_FORMAT_ERROR = (
+     "ENCRYPTION_MASTER_KEY must be exactly 32 bytes of key material: 64 hex characters "
+@@ -41,8 +40,10 @@ _MASTER_KEY_FORMAT_ERROR = (
+ 
+ 
+ def _strict_environment() -> bool:
+-    """True in staging and production (the IF-01 ``is_strict_environment`` rule, read locally)."""
+-    return os.environ.get("ENVIRONMENT", "development").strip().lower() in _STRICT_ENVIRONMENTS
++    """True in staging and production (the IF-01 ``is_strict_environment`` rule)."""
++    from solace_security.production_guards import is_strict_environment
++
++    return is_strict_environment()
+ 
+ 
+ def parse_master_key(value: str, *, strict: bool) -> bytes:
+@@ -114,6 +115,11 @@ class EncryptionSettings(BaseSettings):
+         default=SecretStr(""),
+         description="Salt for deterministic search hashes. Set via ENCRYPTION_SEARCH_HASH_SALT env var.",
+     )
++    key_id: str = Field(
++        default="k1",
++        pattern=r"^[A-Za-z0-9_-]{1,32}$",
++        description="Id of the active master key, stored in every PHI codec envelope. Set via ENCRYPTION_KEY_ID env var.",
++    )
+     enable_key_rotation: bool = Field(default=True)
+     key_rotation_days: int = Field(default=90)
+     # hide_input_in_errors: defence in depth for str()/repr() of any ValidationError built from
+diff --git a/src/solace_security/phi_codec.py b/src/solace_security/phi_codec.py
+new file mode 100644
+index 0000000..ed0a4ac
+--- /dev/null
++++ b/src/solace_security/phi_codec.py
+@@ -0,0 +1,299 @@
++"""Solace-AI PHI field codec (IF-13): AES-256-GCM text columns bound to their field and owner.
++
++Usage::
++
++    codec = get_phi_codec()
++    stored = codec.encrypt(note, field="therapy_sessions.summary", owner_id=user_id)
++    note = codec.decrypt(stored, field="therapy_sessions.summary", owner_id=user_id)
++
++A stored value is ``enc:v1:<key_id>:<base64url(nonce || ciphertext || tag), no padding>``. ``field`` is
++always ``table.column``: field and owner are authenticated, so a value copied to another column or
++another user's row does not decrypt.
++
++No exception raised here carries a plaintext, key, salt or ciphertext value, in its text or in its
++exception chain. A ``PHIDecryptError`` means the row could not be read; callers must let it surface
++and never turn it into an empty result.
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import os
++import re
++import threading
++from collections.abc import Iterable, Mapping
++from typing import Any
++from uuid import UUID
++
++from cryptography.exceptions import InvalidTag
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++from solace_security.encryption import (
++    KEY_SIZE,
++    NONCE_SIZE,
++    TAG_SIZE,
++    EncryptionSettings,
++    parse_master_key,
++)
++from solace_security.production_guards import is_strict_environment
++
++MIN_SEARCH_SALT_SIZE = 16
++
++_PREFIX = "enc:v1:"
++_KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
++_ENVELOPE_PATTERN = re.compile(r"enc:v1:([A-Za-z0-9_-]{1,32}):([A-Za-z0-9_-]+)")
++_PURPOSE_SEPARATOR = "\x1f"
++
++
++class PHIConfigError(Exception):
++    """The codec cannot be built. Not a ``ValueError``: the runtime maps those to 400 BAD_REQUEST."""
++
++
++class PHIDecryptError(Exception):
++    """A stored value cannot be read. Not a ``ValueError``: this is a 500, never the client's fault."""
++
++
++def _derive_data_key(master: bytes, key_id: str) -> bytes:
++    """Derive the AES-256 data key of ``key_id`` from its master key."""
++    return HKDF(
++        algorithm=hashes.SHA256(), length=KEY_SIZE, salt=None, info=b"solace-phi:" + key_id.encode()
++    ).derive(master)
++
++
++def _utf8(text: str, what: str) -> bytes:
++    """Encode ``text``; the UnicodeEncodeError, which holds the whole text, does not escape."""
++    try:
++        return text.encode("utf-8")
++    except UnicodeEncodeError:
++        pass
++    raise ValueError(f"{what} is not valid Unicode text")
++
++
++def _associated_data(field: str, owner_id: str | UUID) -> bytes:
++    """``<field>:<owner>``, the owner in canonical UUID form when it is a UUID."""
++    if not isinstance(field, str):
++        raise TypeError(f"field must be str, not {type(field).__name__}")
++    if not field.strip() or ":" in field:
++        raise ValueError("field must be a non-blank name without ':'")
++    if not isinstance(owner_id, str | UUID):
++        raise TypeError(f"owner_id must be str or UUID, not {type(owner_id).__name__}")
++    owner = str(owner_id)
++    if not owner.strip():
++        raise ValueError("owner_id must not be blank")
++    try:
++        owner = str(UUID(owner))
++    except ValueError:
++        pass  # a non-UUID owner is bound exactly as given
++    return _utf8(f"{field}:{owner}", "field or owner_id")
++
++
++def _require_text(value: object, what: str) -> None:
++    if not isinstance(value, str):
++        raise TypeError(f"{what} must be str or None, not {type(value).__name__}")
++
++
++class PHICodec:
++    """Encrypts, decrypts and search-hashes PHI text. Build it with ``get_phi_codec()``.
++
++    ``keys`` maps each key id to a 32-byte master key; one data key per id is derived here, once
++    (MVP-187). New values use ``active_key_id``; every id in ``keys`` can decrypt.
++    """
++
++    def __init__(
++        self,
++        *,
++        active_key_id: str,
++        keys: Mapping[str, bytes],
++        search_salt: bytes,
++        allow_plaintext: bool,
++    ) -> None:
++        # The messages never quote a key id: an operator who swaps id and key puts the key there.
++        ciphers: dict[str, AESGCM] = {}
++        for key_id, master in keys.items():
++            if not isinstance(key_id, str) or not _KEY_ID_PATTERN.fullmatch(key_id):
++                raise PHIConfigError("a PHI key id does not match ^[A-Za-z0-9_-]{1,32}$")
++            if not isinstance(master, bytes) or len(master) != KEY_SIZE:
++                raise PHIConfigError(f"every PHI master key must be exactly {KEY_SIZE} bytes")
++            ciphers[key_id] = AESGCM(_derive_data_key(master, key_id))
++        if active_key_id not in ciphers:
++            raise PHIConfigError("the active PHI key id has no key")
++        if not allow_plaintext and len(search_salt.strip()) < MIN_SEARCH_SALT_SIZE:
++            raise PHIConfigError(
++                f"ENCRYPTION_SEARCH_HASH_SALT must be at least {MIN_SEARCH_SALT_SIZE} bytes in staging and production"
++            )
++        self._active_key_id = active_key_id
++        self._ciphers = ciphers
++        self._search_salt = search_salt
++        self._allow_plaintext = allow_plaintext
++
++    @classmethod
++    def from_settings(cls, settings: EncryptionSettings, *, strict: bool | None = None) -> PHICodec:
++        """Build the codec from settings; strict when asked for OR when ``ENVIRONMENT`` is strict."""
++        strict = bool(strict) or is_strict_environment()
++        # Parsed again: settings.master_key_bytes knows only the bare ENVIRONMENT, not a service's own.
++        try:
++            master = parse_master_key(settings.master_key.get_secret_value(), strict=strict)
++            search_salt = _utf8(
++                settings.search_hash_salt.get_secret_value(), "ENCRYPTION_SEARCH_HASH_SALT"
++            )
++        except ValueError as exc:
++            failure = str(exc)  # both raise a fixed text that never holds the value
++        else:
++            return cls(
++                active_key_id=settings.key_id,
++                keys={settings.key_id: master},
++                search_salt=search_salt,
++                allow_plaintext=not strict,
++            )
++        raise PHIConfigError(failure)
++
++    @property
++    def active_key_id(self) -> str:
++        """The id of the key that encrypts new values."""
++        return self._active_key_id
++
++    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        """Encrypt ``value`` for one ``table.column`` of one owner. ``None`` stays ``None``."""
++        if value is None:
++            return None
++        _require_text(value, f"value of field {field}")
++        associated_data = _associated_data(field, owner_id)
++        plaintext = _utf8(value, f"value of field {field}")
++        nonce = os.urandom(NONCE_SIZE)
++        sealed = nonce + self._ciphers[self._active_key_id].encrypt(
++            nonce, plaintext, associated_data
++        )
++        return f"{_PREFIX}{self._active_key_id}:{base64.urlsafe_b64encode(sealed).decode().rstrip('=')}"
++
++    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        """Decrypt a stored value; raises ``PHIDecryptError`` when it cannot be read.
++
++        A value without the envelope prefix is returned as it is outside staging and production,
++        and refused there.
++        """
++        if value is None:
++            return None
++        _require_text(value, f"value of field {field}")
++        associated_data = _associated_data(field, owner_id)
++        if not value.startswith(_PREFIX):
++            if self._allow_plaintext:
++                return value
++            raise PHIDecryptError(f"unencrypted value refused for field {field}")
++        # The whole envelope is checked before the key id is named: clear text that happens to
++        # start with the prefix must not reach a log through "unknown key id".
++        key_id, sealed = self._open_envelope(value, field)
++        cipher = self._ciphers.get(key_id)
++        if cipher is None:
++            raise PHIDecryptError(f"unknown key id {key_id}")
++        try:
++            plaintext = cipher.decrypt(sealed[:NONCE_SIZE], sealed[NONCE_SIZE:], associated_data)
++        except InvalidTag:
++            raise PHIDecryptError(f"ciphertext authentication failed for field {field}") from None
++        try:
++            return plaintext.decode("utf-8")
++        except UnicodeDecodeError:  # it holds the whole plaintext, so it is not chained
++            pass
++        raise PHIDecryptError(f"malformed ciphertext for field {field}")
++
++    @staticmethod
++    def _open_envelope(value: str, field: str) -> tuple[str, bytes]:
++        """Split an envelope into its key id and its ``nonce || ciphertext || tag`` bytes."""
++        match = _ENVELOPE_PATTERN.fullmatch(value)
++        if match is not None:
++            key_id, payload = match.groups()
++            try:
++                sealed = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
++            except ValueError:
++                sealed = b""  # an impossible length; the pattern refused foreign characters
++            if len(sealed) >= NONCE_SIZE + TAG_SIZE:
++                return key_id, sealed
++        raise PHIDecryptError(f"malformed ciphertext for field {field}")
++
++    def search_hash(self, value: str, *, purpose: str) -> str:
++        """Deterministic hash for equality lookups, scoped to ``purpose`` (normally ``table.column``)."""
++        if not isinstance(value, str) or not isinstance(purpose, str):
++            raise TypeError("search_hash value and purpose must be str")
++        if not purpose.strip() or _PURPOSE_SEPARATOR in purpose:
++            raise ValueError("search_hash purpose must be a non-blank name")
++        message = _utf8(purpose + _PURPOSE_SEPARATOR + value, "search_hash value")
++        return hmac.new(self._search_salt, message, hashlib.sha256).hexdigest()
++
++    def encrypt_fields(
++        self, row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
++    ) -> dict[str, Any]:
++        """Return a copy of ``row`` with ``fields`` encrypted; a missing column raises ``KeyError``.
++
++        The bound field name is the column key alone, so the result is read back with
++        ``decrypt_fields`` and not with ``decrypt(field="table.column")``.
++        """
++        result = dict(row)
++        for name in fields:
++            result[name] = self.encrypt(result[name], field=name, owner_id=owner_id)
++        return result
++
++    def decrypt_fields(
++        self, row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
++    ) -> dict[str, Any]:
++        """Return a copy of ``row`` with ``fields`` decrypted; the inverse of ``encrypt_fields``."""
++        result = dict(row)
++        for name in fields:
++            result[name] = self.decrypt(result[name], field=name, owner_id=owner_id)
++        return result
++
++
++_codec: PHICodec | None = None
++_codec_strict = False  # sticky: once a caller asked for strict, no later caller gets a lax codec
++_codec_lock = threading.Lock()
++
++
++def get_phi_codec(*, strict: bool | None = None) -> PHICodec:
++    """Return the process-wide codec, built from ``ENCRYPTION_*`` on first use.
++
++    It is strict when any caller passed ``strict=True`` (a service's own environment) or the bare
++    ``ENVIRONMENT`` is strict; a lax codec is then replaced, and never the other way round.
++    Raises ``PHIConfigError`` on any settings or key error; a failure is not cached.
++    """
++    global _codec, _codec_strict
++    with _codec_lock:
++        if not _codec_strict and (strict or is_strict_environment()):
++            _codec_strict = True
++            _codec = None
++        if _codec is None:
++            _codec = PHICodec.from_settings(_load_settings(), strict=_codec_strict)
++        return _codec
++
++
++def reset_phi_codec() -> None:
++    """Forget the process-wide codec and its strictness (tests only)."""
++    global _codec, _codec_strict
++    with _codec_lock:
++        _codec = None
++        _codec_strict = False
++
++
++def _load_settings() -> EncryptionSettings:
++    """Read ``EncryptionSettings``; raised outside the ``except`` block so no input is chained."""
++    try:
++        return EncryptionSettings()
++    except Exception as exc:
++        # Only the plain ValueError of EncryptionSettings.__init__ is known to hold no value.
++        failure = str(exc) if type(exc) is ValueError else type(exc).__name__
++    raise PHIConfigError(f"invalid ENCRYPTION_* settings: {failure}")
++
++
++def encrypt_fields(
++    row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
++) -> dict[str, Any]:
++    """``PHICodec.encrypt_fields`` on the process-wide codec."""
++    return get_phi_codec().encrypt_fields(row, fields, owner_id=owner_id)
++
++
++def decrypt_fields(
++    row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
++) -> dict[str, Any]:
++    """``PHICodec.decrypt_fields`` on the process-wide codec."""
++    return get_phi_codec().decrypt_fields(row, fields, owner_id=owner_id)
+diff --git a/tests/solace_security/test_mvp_055_phi_codec.py b/tests/solace_security/test_mvp_055_phi_codec.py
+new file mode 100644
+index 0000000..8ecc3e2
+--- /dev/null
++++ b/tests/solace_security/test_mvp_055_phi_codec.py
+@@ -0,0 +1,599 @@
++"""MVP-055 / MVP-187: the IF-13 PHI codec encrypts with owner-bound AAD and one key derivation per key id."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import threading
++import time
++import traceback
++import uuid
++
++import pytest
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++from pydantic import SecretStr
++
++import solace_security.encryption as encryption
++from solace_security.encryption import EncryptionSettings
++from solace_security.phi_codec import (
++    PHICodec,
++    PHIConfigError,
++    PHIDecryptError,
++    decrypt_fields,
++    encrypt_fields,
++    get_phi_codec,
++    reset_phi_codec,
++)
++
++KEY = bytes(range(32))
++SALT = b"s" * 32
++OWNER = uuid.UUID("11111111-2222-4333-8444-555555555555")
++HEX_KEY = "ab" * 32
++RAW_KEY = "raw-key-for-tests-of-32-bytes!!!"
++SEARCH_SALT = "search-salt-for-tests-0123456789"
++ENCRYPTION_VARS = (
++    "ENCRYPTION_MASTER_KEY",
++    "ENCRYPTION_SEARCH_HASH_SALT",
++    "ENCRYPTION_KEY_ID",
++    "ENCRYPTION_RETIRED_KEYS_JSON",
++)
++
++
++@pytest.fixture(autouse=True)
++def _isolated_settings(monkeypatch, tmp_path):
++    """No .env file, no ambient ENCRYPTION_* value and no codec left over from another test."""
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    for name in ENCRYPTION_VARS:
++        monkeypatch.delenv(name, raising=False)
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
++
++
++@pytest.fixture
++def configured(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", HEX_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SEARCH_SALT)
++
++
++def _seal(payload: bytes, *, key_id: str = "k1") -> str:
++    return f"enc:v1:{key_id}:" + base64.urlsafe_b64encode(payload).decode().rstrip("=")
++
++
++def _rendered(exc: BaseException) -> str:
++    """Everything a logger could print: the traceback text plus each linked exception's attributes."""
++    parts = ["".join(traceback.format_exception(exc))]
++    current: BaseException | None = exc
++    while current is not None:
++        parts.append(
++            repr(current.args) + repr(vars(current)) + repr(getattr(current, "object", ""))
++        )
++        current = current.__cause__ or current.__context__
++    return "\n".join(parts)
++
++
++@pytest.fixture
++def codec():
++    return PHICodec(active_key_id="k1", keys={"k1": KEY}, search_salt=SALT, allow_plaintext=False)
++
++
++def test_mvp_055_round_trip_and_envelope(codec):
++    ciphertext = codec.encrypt(
++        "I took all my pills", field="safety_assessments.content", owner_id=OWNER
++    )
++    assert ciphertext.startswith("enc:v1:k1:")
++    assert "pills" not in ciphertext
++    assert (
++        codec.decrypt(ciphertext, field="safety_assessments.content", owner_id=OWNER)
++        == "I took all my pills"
++    )
++
++
++def test_mvp_055_nonce_is_random(codec):
++    assert codec.encrypt("same", field="f", owner_id=OWNER) != codec.encrypt(
++        "same", field="f", owner_id=OWNER
++    )
++
++
++def test_mvp_055_aad_binds_owner_and_field(codec):
++    ciphertext = codec.encrypt("x", field="users.email", owner_id=OWNER)
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt(ciphertext, field="users.email", owner_id=uuid.uuid4())
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt(ciphertext, field="users.bio", owner_id=OWNER)
++
++
++def test_mvp_055_owner_id_forms_are_equivalent(codec):
++    ciphertext = codec.encrypt("x", field="f", owner_id=OWNER)
++    assert codec.decrypt(ciphertext, field="f", owner_id=str(OWNER).upper()) == "x"
++
++
++def test_mvp_055_none_passthrough(codec):
++    assert codec.encrypt(None, field="f", owner_id=OWNER) is None
++    assert codec.decrypt(None, field="f", owner_id=OWNER) is None
++
++
++def test_mvp_055_plaintext_rejected_when_strict(codec):
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt("plain text", field="f", owner_id=OWNER)
++
++
++def test_mvp_055_plaintext_tolerated_in_dev():
++    dev = PHICodec(active_key_id="k1", keys={"k1": KEY}, search_salt=SALT, allow_plaintext=True)
++    assert dev.decrypt("plain text", field="f", owner_id=OWNER) == "plain text"
++
++
++def test_mvp_055_search_hash_is_deterministic_and_purpose_scoped(codec):
++    first = codec.search_hash("alice@example.test", purpose="users.email")
++    assert first == codec.search_hash("alice@example.test", purpose="users.email")
++    assert len(first) == 64
++    assert first != codec.search_hash("alice@example.test", purpose="other")
++
++
++def test_mvp_055_field_helpers_round_trip(codec):
++    row = {"id": OWNER, "email": "a@b.test", "bio": None, "role": "user"}
++    encrypted = codec.encrypt_fields(row, ["email", "bio"], owner_id=OWNER)
++    assert (
++        encrypted["email"].startswith("enc:v1:k1:")
++        and encrypted["bio"] is None
++        and encrypted["role"] == "user"
++    )
++    before = dict(encrypted)
++    assert codec.decrypt_fields(encrypted, ["email", "bio"], owner_id=OWNER) == row
++    assert encrypted == before  # the caller's stored row never turns into clear text
++    with pytest.raises(TypeError):
++        codec.encrypt_fields({"n": 5}, ["n"], owner_id=OWNER)
++
++
++def test_mvp_055_get_phi_codec_strict_without_key_raises(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file is read
++    for name in (
++        "ENCRYPTION_MASTER_KEY",
++        "ENCRYPTION_SEARCH_HASH_SALT",
++        "ENCRYPTION_KEY_ID",
++        "ENCRYPTION_RETIRED_KEYS_JSON",
++    ):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    reset_phi_codec()
++    try:
++        with pytest.raises(PHIConfigError):
++            get_phi_codec()
++    finally:
++        reset_phi_codec()
++
++
++def test_mvp_055_get_phi_codec_is_a_singleton_with_env_key_id(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "search-salt-for-tests-0123456789")
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "k7")
++    monkeypatch.delenv("ENCRYPTION_RETIRED_KEYS_JSON", raising=False)
++    reset_phi_codec()
++    try:
++        first = get_phi_codec()
++        assert first is get_phi_codec()
++        assert first.active_key_id == "k7"
++        assert first.encrypt("x", field="f", owner_id=OWNER).startswith("enc:v1:k7:")
++    finally:
++        reset_phi_codec()
++
++
++def test_mvp_187_one_key_derivation_per_key_id(monkeypatch):
++    import solace_security.phi_codec as phi_codec
++
++    calls = []
++    real = phi_codec._derive_data_key
++    monkeypatch.setattr(
++        phi_codec,
++        "_derive_data_key",
++        lambda master, key_id: calls.append(key_id) or real(master, key_id),
++    )
++    codec = PHICodec(active_key_id="k1", keys={"k1": KEY}, search_salt=SALT, allow_plaintext=False)
++    for _ in range(500):
++        codec.decrypt(codec.encrypt("note", field="f", owner_id=OWNER), field="f", owner_id=OWNER)
++    assert calls == ["k1"]
++
++
++def test_mvp_187_2000_round_trips_under_two_seconds(codec):
++    start = time.perf_counter()
++    for _ in range(2000):
++        codec.decrypt(
++            codec.encrypt("x" * 200, field="f", owner_id=OWNER), field="f", owner_id=OWNER
++        )
++    assert time.perf_counter() - start < 2.0
++
++
++# --- addenda from W2-readiness.md: strictness, error types, envelope checks, constructor checks ---
++
++
++def test_mvp_055_errors_are_not_value_errors():
++    """The runtime maps every ValueError to 400 BAD_REQUEST; a failed decrypt must stay a 500."""
++    assert not issubclass(PHIDecryptError, ValueError)
++    assert not issubclass(PHIConfigError, ValueError)
++
++
++def test_mvp_055_envelope_matches_the_if13_derivation_and_aad(codec):
++    """The stored format is a contract: rows written today must open with the documented formula."""
++    payload = codec.encrypt("caf\u00e9", field="users.email", owner_id=str(OWNER).upper()).split(
++        ":", 3
++    )[3]
++    assert "=" not in payload
++    raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
++    data_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"solace-phi:k1").derive(
++        KEY
++    )
++    assert (
++        AESGCM(data_key).decrypt(raw[:12], raw[12:], f"users.email:{OWNER}".encode()).decode()
++        == "caf\u00e9"
++    )
++    expected = hmac.new(SALT, b"users.email\x1falice@example.test", hashlib.sha256).hexdigest()
++    assert codec.search_hash("alice@example.test", purpose="users.email") == expected
++
++
++def test_mvp_055_own_strict_under_a_lax_bare_environment_refuses_plaintext(configured, monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    codec = get_phi_codec(strict=True)
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt("plain text", field="users.email", owner_id=OWNER)
++
++
++def test_mvp_055_strict_bare_environment_beats_a_lax_argument(configured, monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "staging")
++    settings = EncryptionSettings()
++    for codec in (get_phi_codec(strict=False), PHICodec.from_settings(settings, strict=False)):
++        with pytest.raises(PHIDecryptError):
++            codec.decrypt("plain text", field="users.email", owner_id=OWNER)
++
++
++def test_mvp_055_lax_singleton_is_upgraded_and_never_downgraded(configured):
++    lax = get_phi_codec()
++    assert lax.decrypt("plain text", field="users.email", owner_id=OWNER) == "plain text"
++    strict = get_phi_codec(strict=True)
++    assert strict is not lax
++    for later in (get_phi_codec(), get_phi_codec(strict=False), get_phi_codec(strict=True)):
++        assert later is strict
++    with pytest.raises(PHIDecryptError):
++        strict.decrypt("plain text", field="users.email", owner_id=OWNER)
++    ciphertext = lax.encrypt("written before the upgrade", field="users.email", owner_id=OWNER)
++    assert (
++        strict.decrypt(ciphertext, field="users.email", owner_id=OWNER)
++        == "written before the upgrade"
++    )
++
++
++def test_mvp_055_lax_singleton_is_upgraded_by_a_strict_bare_environment(configured, monkeypatch):
++    lax = get_phi_codec()
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    strict = get_phi_codec()
++    assert strict is not lax
++    with pytest.raises(PHIDecryptError):
++        strict.decrypt("plain text", field="users.email", owner_id=OWNER)
++
++
++def test_mvp_055_failed_strict_upgrade_does_not_fall_back_to_the_lax_codec(configured, monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short")
++    get_phi_codec()
++    with pytest.raises(PHIConfigError):
++        get_phi_codec(strict=True)
++    with pytest.raises(PHIConfigError):
++        get_phi_codec()
++
++
++def test_mvp_055_config_failure_is_not_cached(monkeypatch):
++    with pytest.raises(PHIConfigError):
++        get_phi_codec()
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", HEX_KEY)
++    assert get_phi_codec().active_key_id == "k1"
++
++
++def test_mvp_187_concurrent_first_use_builds_one_codec(configured, monkeypatch):
++    import solace_security.phi_codec as phi_codec
++
++    calls = []
++    real = phi_codec._derive_data_key
++
++    def slow(master, key_id):
++        calls.append(key_id)
++        time.sleep(0.05)
++        return real(master, key_id)
++
++    monkeypatch.setattr(phi_codec, "_derive_data_key", slow)
++    barrier = threading.Barrier(8)
++    seen = []
++
++    def worker():
++        barrier.wait()
++        seen.append(get_phi_codec())
++
++    threads = [threading.Thread(target=worker) for _ in range(8)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++    assert calls == ["k1"]
++    assert len(seen) == 8 and len(set(map(id, seen))) == 1
++
++
++def test_mvp_055_strict_argument_refuses_a_raw_master_key(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", RAW_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SEARCH_SALT)
++    assert get_phi_codec().active_key_id == "k1"  # accepted outside strict
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_MASTER_KEY") as exc:
++        get_phi_codec(strict=True)
++    assert RAW_KEY not in _rendered(exc.value)
++
++
++@pytest.mark.parametrize("salt", [None, "", "short-salt-0123", " " * 32])
++def test_mvp_055_strict_requires_a_search_salt_of_16_bytes(monkeypatch, salt):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", HEX_KEY)
++    if salt is not None:
++        monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", salt)
++    assert (
++        get_phi_codec().encrypt("x", field="users.email", owner_id=OWNER).startswith("enc:v1:k1:")
++    )
++    reset_phi_codec()
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_SEARCH_HASH_SALT") as exc:
++        get_phi_codec(strict=True)
++    if salt and salt.strip():
++        assert salt not in _rendered(exc.value)
++    with pytest.raises(PHIConfigError):
++        PHICodec(
++            active_key_id="k1",
++            keys={"k1": KEY},
++            search_salt=(salt or "").encode(),
++            allow_plaintext=False,
++        )
++
++
++@pytest.mark.parametrize("salt", ["s" * 16, "\u00e9" * 8])
++def test_mvp_055_strict_accepts_a_search_salt_of_exactly_16_bytes(monkeypatch, salt):
++    """The limit is inclusive and counts UTF-8 bytes, not characters."""
++    assert len(salt.encode()) == 16
++    PHICodec(active_key_id="k1", keys={"k1": KEY}, search_salt=salt.encode(), allow_plaintext=False)
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", HEX_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", salt)
++    assert get_phi_codec(strict=True).active_key_id == "k1"
++
++
++@pytest.mark.parametrize("key_id", ["k", "k" * 32, "Key_2026-12"])
++def test_mvp_055_every_valid_key_id_works_from_settings_to_envelope(
++    configured, monkeypatch, key_id
++):
++    """Settings, constructor and envelope parser must accept the same ids, or rows become unreadable."""
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", key_id)
++    codec = get_phi_codec(strict=True)
++    ciphertext = codec.encrypt("x", field="users.bio", owner_id=OWNER)
++    assert ciphertext.startswith(f"enc:v1:{key_id}:")
++    assert codec.decrypt(ciphertext, field="users.bio", owner_id=OWNER) == "x"
++
++
++@pytest.mark.parametrize("key_id", ["", "bad:id", "k 1", "k1\n", "k" * 33, HEX_KEY])
++def test_mvp_055_bad_encryption_key_id_is_a_config_error_without_the_value(
++    configured, monkeypatch, key_id
++):
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", key_id)
++    with pytest.raises(PHIConfigError, match="key_id") as exc:
++        get_phi_codec()
++    if key_id:
++        assert key_id not in _rendered(exc.value)
++
++
++def test_mvp_055_bad_master_key_never_reaches_the_error(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "not-a-valid-master-key-value")
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_MASTER_KEY") as exc:
++        get_phi_codec()
++    assert "not-a-valid-master-key-value" not in _rendered(exc.value)
++
++
++def test_mvp_055_undecodable_search_salt_never_reaches_the_error(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", HEX_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SEARCH_SALT + "\udcff")
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_SEARCH_HASH_SALT") as exc:
++        get_phi_codec()
++    assert SEARCH_SALT not in _rendered(exc.value)
++
++
++def test_mvp_055_undecodable_env_file_never_reaches_the_error(tmp_path):
++    """UnicodeDecodeError keeps the whole file, keys included, in ``.object``."""
++    (tmp_path / ".env").write_bytes(b"ENCRYPTION_MASTER_KEY=" + HEX_KEY.encode() + b"\n\xff\n")
++    with pytest.raises(PHIConfigError, match="UnicodeDecodeError$") as exc:
++        get_phi_codec()
++    assert HEX_KEY not in _rendered(exc.value)
++
++
++@pytest.mark.parametrize(
++    ("active", "keys"),
++    [
++        ("k1", {}),
++        ("k2", {"k1": KEY}),
++        ("k1", {"k1": KEY[:31]}),
++        ("k1", {"k1": KEY + b"x"}),
++        ("k1", {"k1": "a" * 32}),
++        ("k1", {"k1": KEY, "bad:id": KEY}),
++        ("k1", {"k1": KEY, "k2": b"short"}),
++        ("k1\n", {"k1\n": KEY}),
++    ],
++)
++def test_mvp_055_constructor_refuses_a_bad_keyring(active, keys):
++    with pytest.raises(PHIConfigError) as exc:
++        PHICodec(active_key_id=active, keys=keys, search_salt=SALT, allow_plaintext=False)
++    assert "bad:id" not in str(exc.value)
++
++
++def test_mvp_055_keyring_is_copied_and_never_rendered():
++    keys = {"k1": KEY}
++    codec = PHICodec(active_key_id="k1", keys=keys, search_salt=SALT, allow_plaintext=False)
++    ciphertext = codec.encrypt("x", field="users.email", owner_id=OWNER)
++    keys.clear()
++    assert codec.decrypt(ciphertext, field="users.email", owner_id=OWNER) == "x"
++    assert repr(KEY) not in repr(codec) and repr(SALT) not in repr(codec)
++
++
++@pytest.mark.parametrize("allow_plaintext", [True, False])
++@pytest.mark.parametrize(
++    "value",
++    [
++        "enc:v1:",
++        "enc:v1:k1",
++        "enc:v1:k1:",
++        "enc:v1:Jane Doe called:about her pills",
++        "enc:v1:Jane:about her pills",
++        "enc:v1:" + "k" * 33 + ":" + "A" * 40,
++        _seal(b"x" * 27),
++        _seal(b"x" * 28) + "=",
++        _seal(b"x" * 28)[:-2] + "!!",
++        "enc:v1:k1:" + "A" * 41,
++        _seal(b"x" * 28) + "\n",
++    ],
++)
++def test_mvp_055_malformed_envelope_is_refused_and_never_echoed(value, allow_plaintext):
++    codec = PHICodec(
++        active_key_id="k1", keys={"k1": KEY}, search_salt=SALT, allow_plaintext=allow_plaintext
++    )
++    with pytest.raises(PHIDecryptError) as exc:
++        codec.decrypt(value, field="users.bio", owner_id=OWNER)
++    assert str(exc.value) == "malformed ciphertext for field users.bio"
++    assert "Jane" not in _rendered(exc.value)
++
++
++def test_mvp_055_unknown_key_id_and_tampering_are_named(codec):
++    ciphertext = codec.encrypt("I took all my pills", field="users.bio", owner_id=OWNER)
++    with pytest.raises(PHIDecryptError, match="^unknown key id k9$"):
++        codec.decrypt(ciphertext.replace(":k1:", ":k9:"), field="users.bio", owner_id=OWNER)
++    flipped = ciphertext[:20] + ("A" if ciphertext[20] != "A" else "B") + ciphertext[21:]
++    with pytest.raises(
++        PHIDecryptError, match="^ciphertext authentication failed for field users.bio$"
++    ):
++        codec.decrypt(flipped, field="users.bio", owner_id=OWNER)
++
++
++def test_mvp_055_key_ids_do_not_share_a_data_key():
++    """Relabelling a row with another id must fail, even when both ids hold the same master key."""
++    codec = PHICodec(
++        active_key_id="k1", keys={"k1": KEY, "k2": KEY}, search_salt=SALT, allow_plaintext=False
++    )
++    ciphertext = codec.encrypt("x", field="users.bio", owner_id=OWNER)
++    with pytest.raises(PHIDecryptError, match="authentication failed"):
++        codec.decrypt(ciphertext.replace(":k1:", ":k2:"), field="users.bio", owner_id=OWNER)
++
++
++@pytest.mark.parametrize("operation", ["encrypt", "decrypt"])
++@pytest.mark.parametrize(
++    ("field", "owner", "error"),
++    [
++        ("", OWNER, ValueError),
++        ("  ", OWNER, ValueError),
++        ("users:email", OWNER, ValueError),
++        ("users.email", "", ValueError),
++        ("users.email", "  ", ValueError),
++        ("users.email", None, TypeError),
++        ("users.email", 7, TypeError),
++        (None, OWNER, TypeError),
++    ],
++)
++def test_mvp_055_unbound_field_or_owner_is_refused(operation, field, owner, error):
++    codec = PHICodec(active_key_id="k1", keys={"k1": KEY}, search_salt=SALT, allow_plaintext=True)
++    with pytest.raises(error):
++        getattr(codec, operation)("x", field=field, owner_id=owner)
++
++
++def test_mvp_055_uuid_owner_is_canonical_in_every_spelling(codec):
++    """OWNER above holds no letters, so its upper-case form alone proves nothing."""
++    owner = uuid.UUID("abcdefab-cdef-4abc-8def-abcdefabcdef")
++    ciphertext = codec.encrypt("x", field="users.bio", owner_id=str(owner).upper())
++    for spelling in (owner, str(owner), owner.hex, f"{{{owner}}}"):
++        assert codec.decrypt(ciphertext, field="users.bio", owner_id=spelling) == "x"
++
++
++def test_mvp_055_non_uuid_owner_round_trips_exactly(codec):
++    ciphertext = codec.encrypt("x", field="users.bio", owner_id="System:Job")
++    assert codec.decrypt(ciphertext, field="users.bio", owner_id="System:Job") == "x"
++    with pytest.raises(PHIDecryptError):
++        codec.decrypt(ciphertext, field="users.bio", owner_id="system:job")
++
++
++@pytest.mark.parametrize("operation", ["encrypt", "decrypt"])
++@pytest.mark.parametrize("value", [5, b"pills", ["pills"]])
++def test_mvp_055_non_text_value_is_a_type_error_without_the_value(codec, operation, value):
++    with pytest.raises(TypeError) as exc:
++        getattr(codec, operation)(value, field="users.bio", owner_id=OWNER)
++    assert "pills" not in str(exc.value)
++
++
++def test_mvp_055_unencodable_text_never_reaches_the_error(codec):
++    """UnicodeEncodeError keeps the whole plaintext in ``.object``."""
++    text = "I took all my pills \ud800"
++    with pytest.raises(ValueError, match="users.bio") as exc:
++        codec.encrypt(text, field="users.bio", owner_id=OWNER)
++    assert "pills" not in _rendered(exc.value)
++    with pytest.raises(ValueError) as exc:
++        codec.search_hash(text, purpose="users.bio")
++    assert "pills" not in _rendered(exc.value)
++
++
++def test_mvp_055_authentic_but_undecodable_bytes_never_reach_the_error(codec):
++    """UnicodeDecodeError is a ValueError (a 400) and keeps the whole plaintext in ``.object``."""
++    data_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"solace-phi:k1").derive(
++        KEY
++    )
++    nonce = b"n" * 12
++    sealed = nonce + AESGCM(data_key).encrypt(
++        nonce, b"I took all my pills \xff", f"users.bio:{OWNER}".encode()
++    )
++    with pytest.raises(PHIDecryptError, match="^malformed ciphertext for field users.bio$") as exc:
++        codec.decrypt(_seal(sealed), field="users.bio", owner_id=OWNER)
++    assert "pills" not in _rendered(exc.value)
++
++
++def test_mvp_055_empty_and_envelope_like_text_round_trip(codec):
++    for text in ("", "enc:v1:k1:not really", "\u0000 \U0001f600"):
++        ciphertext = codec.encrypt(text, field="users.bio", owner_id=OWNER)
++        assert codec.decrypt(ciphertext, field="users.bio", owner_id=OWNER) == text
++
++
++@pytest.mark.parametrize("purpose", ["", " ", "users\x1femail"])
++def test_mvp_055_search_hash_refuses_an_ambiguous_purpose(codec, purpose):
++    with pytest.raises(ValueError):
++        codec.search_hash("alice@example.test", purpose=purpose)
++
++
++def test_mvp_055_field_helpers_refuse_a_missing_column(codec):
++    """A mistyped column name must not leave the real column in clear text without a sign."""
++    row = {"email": "a@b.test"}
++    with pytest.raises(KeyError):
++        codec.encrypt_fields(row, ["emial"], owner_id=OWNER)
++    with pytest.raises(KeyError):
++        codec.decrypt_fields(row, ["emial"], owner_id=OWNER)
++    assert codec.encrypt_fields(row, ["email"], owner_id=OWNER) is not row
++    assert row == {"email": "a@b.test"}
++
++
++def test_mvp_055_field_helpers_bind_the_column_key(codec):
++    encrypted = codec.encrypt_fields({"email": "a@b.test"}, ["email"], owner_id=OWNER)
++    assert codec.decrypt(encrypted["email"], field="email", owner_id=OWNER) == "a@b.test"
++
++
++def test_mvp_055_module_level_helpers_use_the_singleton(configured):
++    row = {"email": "a@b.test", "role": "user"}
++    encrypted = encrypt_fields(row, ["email"], owner_id=OWNER)
++    assert get_phi_codec().decrypt(encrypted["email"], field="email", owner_id=OWNER) == "a@b.test"
++    before = dict(encrypted)
++    assert decrypt_fields(encrypted, ["email"], owner_id=OWNER) == row
++    assert encrypted == before
++
++
++def test_mvp_055_settings_key_id_defaults_to_k1_and_legacy_strictness_follows_if01(monkeypatch):
++    assert EncryptionSettings(master_key=SecretStr(HEX_KEY)).key_id == "k1"
++    seen = []
++    monkeypatch.setattr(
++        "solace_security.production_guards.is_strict_environment",
++        lambda env=None: seen.append(env) or True,
++    )
++    assert encryption._strict_environment() is True
++    assert seen == [None]
