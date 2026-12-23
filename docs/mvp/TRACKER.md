@@ -13,14 +13,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 175 | 11 | 31 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 174 | 11 | 32 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 24 | 0 |
-| W3 | 0 / 24 | 0 / 40 | 8 | 0 |
+| W3 | 0 / 24 | 0 / 40 | 9 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
 
@@ -332,7 +332,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-03.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-037-file-delivered-secrets-in-both-profiles-and-per-developer-generated-dev-values) | File-delivered secrets in both profiles and per-developer generated dev values | high | security-critical | Opus | yes | - | MVP-348, MVP-349 | `todo` |  |
 | [WS-05.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0512-stub-oidc-provider-for-google-sign-in-tests) | Stub OIDC provider for Google sign-in tests | high | standard | Sonnet | no | - | MVP-039 | `todo` |  |
 | [WS-09.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0910-slot-011-append-only-audit_events) | Slot 011: append-only audit_events | blocker | security-critical | Opus | yes | WS-09.9 | MVP-091, MVP-345 | `review` | built and reviewed clean, tree 3c76ed1; held patch until the W1 and W2 barriers |
-| [WS-03.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0320-aws-access-for-the-decided-design-the-deployer-policy-for-medcodex-local-an-instance-role-with-scoped-bedrock-invoke-and-no-secret-store-imdsv2-for-containers-the-artifact-bucket-and-the-secrets-tmpfs) | AWS access for the decided design: the deployer policy for MedCodex-Local, an instance role with scoped Bedrock invoke and no secret store, IMDSv2 for containers, the artifact bucket and the secrets tmpfs | high | security-critical | Opus | no | WS-03.7 | support | `todo` |  |
+| [WS-03.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0320-aws-access-for-the-decided-design-the-deployer-policy-for-medcodex-local-an-instance-role-with-scoped-bedrock-invoke-and-no-secret-store-imdsv2-for-containers-the-artifact-bucket-and-the-secrets-tmpfs) | AWS access for the decided design: the deployer policy for MedCodex-Local, an instance role with scoped Bedrock invoke and no secret store, IMDSv2 for containers, the artifact bucket and the secrets tmpfs | high | security-critical | Opus | no | WS-03.7 | support | `in-progress` | early W3 task; AWS steps wait for the owner |
 | [WS-05.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0513-harness-secrets-from-files-if-22-and-the-secrets-injection-e2e-written-red) | Harness secrets from files (IF-22) and the secrets-injection E2E written red | high | security-critical | Opus | yes | WS-05.12 | MVP-039 | `todo` |  |
 | [WS-09.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0911-audit-runtime-serialized-hmac-chain-writer-api-and-verify_chain) | Audit runtime: serialized HMAC chain, writer API and verify_chain | blocker | security-critical | Opus | yes | WS-09.10 | MVP-091, MVP-345, MVP-346, MVP-351 | `review` | built and reviewed clean, tree d53a0cd; held patch until the W1 and W2 barriers |
 | [WS-03.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-038-per-environment-sops--age-secrets-rendered-into-root-only-tmpfs-files-rotation-and-re-key-and-a-token-free-deploy) | Per-environment SOPS + age secrets rendered into root-only tmpfs files, rotation and re-key, and a token-free deploy | blocker | security-critical | Opus | yes | WS-03.20 | MVP-348, MVP-352 | `todo` | From WS-03.1 review: deploy wrapper refuses ENVIRONMENT outside {staging, production} and runs compose with a clean env (shell env overrides --env-file) |
@@ -349,7 +349,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-07.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-078-clinician-subject-scoping-can_access_subject-authorize_subject-and-set_subject_context) | Clinician subject scoping: can_access_subject, authorize_subject and set_subject_context | medium | security-critical | Opus | yes | - | MVP-120, MVP-141 | `todo` |  |
 | [WS-09.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0914-uuids-survive-the-sanitizer) | UUIDs survive the sanitizer | medium | standard | Sonnet | no | WS-09.13 | MVP-189 | `todo` |  |
 | [WS-09.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0916-audit-chain-verify-cli-for-the-e2e-suite-and-the-nightly-job) | Audit chain verify CLI for the E2E suite and the nightly job | blocker | security-critical | Opus | yes | WS-09.11, WS-09.12 | MVP-091 | `in-progress` | early W3 task, stacked on held patches |
-| [WS-09.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0917-salt-only-crisis-pseudonym-for-erased-users-crisis-records) | Salt-only crisis pseudonym for erased users' crisis records | blocker | security-critical | Opus | no | - | MVP-029, MVP-089 | `in-progress` | early W3 task, stacked on held patches |
+| [WS-09.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0917-salt-only-crisis-pseudonym-for-erased-users-crisis-records) | Salt-only crisis pseudonym for erased users' crisis records | blocker | security-critical | Opus | no | - | MVP-029, MVP-089 | `review` | built and reviewed clean, tree f113c63; held patch until the W1 and W2 barriers |
 | [WS-14.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1413-if-16-erasure-consumer-helper-for-every-phi-service) | IF-16 erasure consumer helper for every PHI service | blocker | security-critical | Opus | no | WS-06.11, WS-09.11 | MVP-029 | `todo` |  |
 | [WS-14.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1414-slot-012-w3-body-erasure-requests-and-per-service-completions) | Slot 012 (W3 body): erasure requests and per-service completions | blocker | standard | Sonnet | yes | - | MVP-029 | `in-progress` | stacked on held patches |
 

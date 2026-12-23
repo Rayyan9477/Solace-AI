@@ -1,0 +1,462 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.17-report.md b/docs/mvp/exec-state/reports/WS-09.17-report.md
+new file mode 100644
+index 0000000..8017f19
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.17-report.md
+@@ -0,0 +1,49 @@
++# WS-09.17 report: salt-only crisis pseudonym
++
++Base tree `a5b594b1f5769da21e65a452c411280d5fc45dee`. Head tree: printed by the `WS-09.17:head` checkpoint (`snapshots/snapshots.log`).
++
++## Files
++- `src/solace_security/phi_codec.py`
++  - New: `crisis_pseudonym(user_id, *, strict=None) -> UUID`, private `_SearchSaltSettings` and `_load_search_salt`. The salt is cached; `reset_phi_codec()` clears it.
++  - Moved without a change of behaviour, so that both users share one copy: the salt length rule (`_require_search_salt`), the HMAC formula (`_purpose_hash`) and the sticky strictness (`_apply_strictness`).
++- `tests/solace_security/test_mvp_029_crisis_pseudonym.py` (new): the brief's tests plus the readiness addenda, 45 cases. One case pins a value computed with `openssl`, outside the module.
++
++## RED
++Before any code: `ImportError: cannot import name 'crisis_pseudonym' from 'solace_security.phi_codec'` (1 collection error).
++
++That RED is an import error only, so 22 mutations were run on a copy: 22 killed, the unchanged control green. They cover the salt limit (15, 17, whitespace), a stripped salt, purpose, separator, digest half, canonical form, both strictness sources, the lax-then-strict cache, a cached failure, reset, error text and chaining, the master key and the `.env` file.
++
++## GREEN
++- `test_mvp_029_crisis_pseudonym.py`: 45 passed.
++- `ruff check` and `ruff format` are clean on both files.
++
++## Regression
++- `tests/solace_security`: 3998 passed.
++- `tests/integration/test_phi_encryption_activation.py`: 8 passed.
++
++## Correction to the readiness section
++It says that `UUID()` quotes nothing. For a 32-character value that is not hex it does: `invalid literal for int() with base 16: '<value>'`. The function raises the fixed text `user_id must be a UUID` and does not chain that error.
++
++## Proposed rulings
++1. The search salt never rotates (readiness ruling, now in the module docstring). - A new salt changes every pseudonym. - Cost if wrong: old crisis records of an erased person can no longer be linked to each other.
++2. Strictness is one sticky flag for the process, shared by `get_phi_codec` and `crisis_pseudonym`. - Otherwise a service that failed its strict check could still write unsalted pseudonyms through a later call without the argument. - Cost if wrong: one flag to split.
++3. A `.env` file or a salt that cannot be decoded raises `PHIConfigError` outside strict too, as in the codec. - An unreadable salt is not an empty salt. - Cost if wrong: one condition.
++
++## Hand-offs
++- WS-13.14: at startup call `crisis_pseudonym(UUID(int=0), strict=<the service's own strictness>)`, not the bare form in its brief; later calls then stay strict.
++- WS-12.12: use `crisis_pseudonym`, or give `search_hash` a `UUID` in lower-case canonical form. `search_hash` hashes text as given, so an upper-case id gives another value there.
++
++## Not verified
++- No service calls the function yet; nothing was run in a container or against a database.
++- Types: `mypy` was not run (WS-09.7 found it is not in the venv).
++
++## Fix round 1
++Base tree `f2fb231dd27ba0f7b6b3fae0da2d804488f30eb2`. Head tree: printed by the `WS-09.17:fix1-head` checkpoint.
++
++- **WS-09.17-R0-SPEC-1 (minor): closed.** The `crisis_pseudonym` docstring paragraph in `phi_codec.py` is wrapped again; no word changed.
++  - RED: `awk 'length>118'` on the file printed line 417 (155 characters). 118 is the longest line of the file at `HEAD`. GREEN: it prints nothing.
++  - The check is a command, not a new pytest case: the change has no runtime effect. The AST before and after is equal apart from whitespace in strings.
++  - Class: this was the only line of the task above the file's own maximum. Other lines of 101 to 114 characters, old and new, stay: they match the file, and the project's ruff configuration accepts them.
++- `ruff check` and `ruff format --check`: clean on both files.
++- `test_mvp_029_crisis_pseudonym.py`: 45 passed. `tests/integration/test_phi_encryption_activation.py`: 8 passed.
++- `tests/solace_security`: 3997 passed, 1 failed. The failure is a timing case, `test_ws09_f3_escaped_phi.py::test_a_long_line_is_scanned_in_linear_time[form-pluses]` (1.79 s against a limit of 1.5 s, load average about 14). It tests `phi_protection`, not this module. Re-run on its own after two minutes, all 45 cases of that test passed.
+diff --git a/src/solace_security/phi_codec.py b/src/solace_security/phi_codec.py
+index ba4852e..f8f15df 100644
+--- a/src/solace_security/phi_codec.py
++++ b/src/solace_security/phi_codec.py
+@@ -14,7 +14,10 @@ Rotation is by key id (MVP-351): set a new ``ENCRYPTION_MASTER_KEY`` with a new
+ and move the old pair into ``ENCRYPTION_RETIRED_KEYS_JSON`` (``{key_id: master_key}``). Retired keys only
+ decrypt; a pair may be removed only when no stored row carries its id. One master key under two ids is
+ refused, so an id cannot be renamed without a new key. ``ENCRYPTION_SEARCH_HASH_SALT`` does not rotate:
+-a new salt breaks every stored search hash.
++a new salt breaks every stored search hash and crisis pseudonym.
++
++``crisis_pseudonym(user_id)`` replaces the user id in the crisis records kept after an erasure (D-24).
++It needs the search salt only, so it works in a service that holds no master key.
+ 
+ No exception raised here carries a plaintext, key, salt or ciphertext value, in its text or in its
+ exception chain. A ``PHIDecryptError`` means the row could not be read; callers must let it surface
+@@ -38,6 +41,8 @@ from cryptography.exceptions import InvalidTag
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++from pydantic import SecretStr
++from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_security.encryption import (
+     KEY_SIZE,
+@@ -55,6 +60,7 @@ _PREFIX = "enc:v1:"
+ _KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
+ _ENVELOPE_PATTERN = re.compile(r"enc:v1:([A-Za-z0-9_-]{1,32}):([A-Za-z0-9_-]+)")
+ _PURPOSE_SEPARATOR = "\x1f"
++_CRISIS_PSEUDONYM_PURPOSE = "crisis_pseudonym"
+ 
+ 
+ class PHIConfigError(Exception):
+@@ -162,6 +168,20 @@ def _associated_data(field: str, owner_id: str | UUID) -> bytes:
+     return _utf8(f"{field}:{owner}", "field or owner_id")
+ 
+ 
++def _require_search_salt(salt: bytes) -> None:
++    """The strict rule for the search salt; surrounding whitespace does not count towards its length."""
++    if len(salt.strip()) < MIN_SEARCH_SALT_SIZE:
++        raise PHIConfigError(
++            f"ENCRYPTION_SEARCH_HASH_SALT must be at least {MIN_SEARCH_SALT_SIZE} bytes in staging and production"
++        )
++
++
++def _purpose_hash(salt: bytes, value: str, purpose: str) -> str:
++    """HMAC-SHA256 of ``purpose`` and ``value``: the one formula of search hashes and pseudonyms."""
++    message = _utf8(purpose + _PURPOSE_SEPARATOR + value, "search_hash value")
++    return hmac.new(salt, message, hashlib.sha256).hexdigest()
++
++
+ def _require_text(value: object, what: str) -> None:
+     if not isinstance(value, str):
+         raise TypeError(f"{what} must be str or None, not {type(value).__name__}")
+@@ -192,10 +212,8 @@ class PHICodec:
+             ciphers[key_id] = AESGCM(_derive_data_key(master, key_id))
+         if active_key_id not in ciphers:
+             raise PHIConfigError("the active PHI key id has no key")
+-        if not allow_plaintext and len(search_salt.strip()) < MIN_SEARCH_SALT_SIZE:
+-            raise PHIConfigError(
+-                f"ENCRYPTION_SEARCH_HASH_SALT must be at least {MIN_SEARCH_SALT_SIZE} bytes in staging and production"
+-            )
++        if not allow_plaintext:
++            _require_search_salt(search_salt)
+         self._active_key_id = active_key_id
+         self._ciphers = ciphers
+         self._search_salt = search_salt
+@@ -297,8 +315,7 @@ class PHICodec:
+             raise TypeError("search_hash value and purpose must be str")
+         if not purpose.strip() or _PURPOSE_SEPARATOR in purpose:
+             raise ValueError("search_hash purpose must be a non-blank name")
+-        message = _utf8(purpose + _PURPOSE_SEPARATOR + value, "search_hash value")
+-        return hmac.new(self._search_salt, message, hashlib.sha256).hexdigest()
++        return _purpose_hash(self._search_salt, value, purpose)
+ 
+     def encrypt_fields(
+         self, row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
+@@ -323,11 +340,33 @@ class PHICodec:
+         return result
+ 
+ 
++class _SearchSaltSettings(BaseSettings):
++    """The search salt alone: ``EncryptionSettings`` cannot be built without a master key."""
++
++    search_hash_salt: SecretStr = SecretStr("")
++    model_config = SettingsConfigDict(
++        env_prefix="ENCRYPTION_", env_file=".env", extra="ignore", hide_input_in_errors=True
++    )
++
++
+ _codec: PHICodec | None = None
++_search_salt: bytes | None = None  # of crisis_pseudonym; the codec keeps its own
+ _codec_strict = False  # sticky: once a caller asked for strict, no later caller gets a lax codec
+ _codec_lock = threading.Lock()
+ 
+ 
++def _apply_strictness(strict: bool | None) -> None:
++    """Turn the process strict when asked for; the codec and salt read before that are dropped.
++
++    The caller holds ``_codec_lock``.
++    """
++    global _codec, _search_salt, _codec_strict
++    if not _codec_strict and (strict or is_strict_environment()):
++        _codec_strict = True
++        _codec = None
++        _search_salt = None
++
++
+ def get_phi_codec(*, strict: bool | None = None) -> PHICodec:
+     """Return the process-wide codec, built from ``ENCRYPTION_*`` on first use.
+ 
+@@ -335,21 +374,20 @@ def get_phi_codec(*, strict: bool | None = None) -> PHICodec:
+     ``ENVIRONMENT`` is strict; a lax codec is then replaced, and never the other way round.
+     Raises ``PHIConfigError`` on any settings or key error; a failure is not cached.
+     """
+-    global _codec, _codec_strict
++    global _codec
+     with _codec_lock:
+-        if not _codec_strict and (strict or is_strict_environment()):
+-            _codec_strict = True
+-            _codec = None
++        _apply_strictness(strict)
+         if _codec is None:
+             _codec = PHICodec.from_settings(_load_settings(), strict=_codec_strict)
+         return _codec
+ 
+ 
+ def reset_phi_codec() -> None:
+-    """Forget the process-wide codec and its strictness (tests only)."""
+-    global _codec, _codec_strict
++    """Forget the process-wide codec, search salt and strictness (tests only)."""
++    global _codec, _search_salt, _codec_strict
+     with _codec_lock:
+         _codec = None
++        _search_salt = None
+         _codec_strict = False
+ 
+ 
+@@ -363,6 +401,41 @@ def _load_settings() -> EncryptionSettings:
+     raise PHIConfigError(f"invalid ENCRYPTION_* settings: {failure}")
+ 
+ 
++def _load_search_salt() -> bytes:
++    """Read the search salt; raised outside the ``except`` block so no input is chained."""
++    try:
++        return _SearchSaltSettings().search_hash_salt.get_secret_value().encode("utf-8")
++    except Exception as exc:
++        failure = type(exc).__name__  # the text of a UnicodeEncodeError can hold the salt
++    raise PHIConfigError(f"ENCRYPTION_SEARCH_HASH_SALT cannot be read: {failure}")
++
++
++def crisis_pseudonym(user_id: UUID | str, *, strict: bool | None = None) -> UUID:
++    """Return the stable pseudonym of ``user_id`` for crisis records kept after an erasure (D-24).
++
++    For a ``UUID`` it equals ``UUID(hex=codec.search_hash(str(user_id), purpose="crisis_pseudonym")[:32])``
++    but reads ``ENCRYPTION_SEARCH_HASH_SALT`` only; every text form of one UUID gives one pseudonym.
++    Strictness is that of ``get_phi_codec``; strict raises ``PHIConfigError`` for a missing or short
++    salt, and a failure is not cached. An id that is not a UUID raises ``ValueError`` without the value.
++    """
++    global _search_salt
++    try:
++        canonical = str(UUID(str(user_id)))
++    except ValueError:
++        canonical = None  # UUID quotes a 32-character value in its error, so it is not chained
++    if canonical is None:
++        raise ValueError("user_id must be a UUID")
++    with _codec_lock:
++        _apply_strictness(strict)
++        if _search_salt is None:
++            salt = _load_search_salt()
++            if _codec_strict:
++                _require_search_salt(salt)
++            _search_salt = salt
++        salt = _search_salt
++    return UUID(hex=_purpose_hash(salt, canonical, _CRISIS_PSEUDONYM_PURPOSE)[:32])
++
++
+ def encrypt_fields(
+     row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
+ ) -> dict[str, Any]:
+diff --git a/tests/solace_security/test_mvp_029_crisis_pseudonym.py b/tests/solace_security/test_mvp_029_crisis_pseudonym.py
+new file mode 100644
+index 0000000..ae8d0cf
+--- /dev/null
++++ b/tests/solace_security/test_mvp_029_crisis_pseudonym.py
+@@ -0,0 +1,221 @@
++"""Supports MVP-029 / MVP-089 (R-13-3): a salt-only crisis pseudonym equal to the codec's search hash."""
++
++from __future__ import annotations
++
++import traceback
++import uuid
++
++import pytest
++
++from solace_security.phi_codec import (
++    PHIConfigError,
++    PHIDecryptError,
++    crisis_pseudonym,
++    get_phi_codec,
++    reset_phi_codec,
++)
++
++USER = uuid.UUID("abcdef01-2222-4333-8444-5555555555ab")  # letters, so that upper case differs
++SALT = "search-salt-for-tests-0123456789"
++OTHER_SALT = "another-salt-for-tests-987654321"
++MASTER_KEY = "ab" * 32
++# printf 'crisis_pseudonym\x1f<USER>' | openssl dgst -sha256 -hmac <SALT>, the first 32 hex characters
++PSEUDONYM = uuid.UUID("786eafe0-8e7e-b405-ce34-e5aba3d67756")
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file is read
++    for name in (
++        "ENCRYPTION_MASTER_KEY",
++        "ENCRYPTION_SEARCH_HASH_SALT",
++        "ENCRYPTION_KEY_ID",
++        "ENCRYPTION_RETIRED_KEYS_JSON",
++    ):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
++
++
++def _codec_pseudonym(user_id: uuid.UUID) -> uuid.UUID:
++    """The form WS-12.12 uses in safety-service, which holds the master key."""
++    digest = get_phi_codec().search_hash(str(user_id), purpose="crisis_pseudonym")
++    return uuid.UUID(hex=digest[:32])
++
++
++def _rendered(exc: BaseException) -> str:
++    """Everything a logger could print: the traceback text plus each linked exception's attributes."""
++    parts = ["".join(traceback.format_exception(exc))]
++    current: BaseException | None = exc
++    while current is not None:
++        parts.append(
++            repr(current.args) + repr(vars(current)) + repr(getattr(current, "object", ""))
++        )
++        current = current.__cause__ or current.__context__
++    return "\n".join(parts)
++
++
++def test_mvp_029_pseudonym_is_pinned(monkeypatch):
++    """Stored crisis rows carry this value: another formula would unlink them from each other."""
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    assert crisis_pseudonym(USER) == PSEUDONYM
++
++
++@pytest.mark.parametrize(
++    "salt",
++    [SALT, "s" * 16, SALT + " ", " " + SALT, "\u00e9" * 8],
++    ids=["normal", "16-bytes", "trailing-space", "leading-space", "16-bytes-non-ascii"],
++)
++def test_mvp_029_pseudonym_equals_the_codec_search_hash(monkeypatch, salt):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", MASTER_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", salt)
++    assert crisis_pseudonym(USER) == _codec_pseudonym(USER)
++
++
++@pytest.mark.parametrize("salt", [None, "", "short-salt"])
++def test_mvp_029_lax_accepts_any_salt_and_equals_the_codec(monkeypatch, salt):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", MASTER_KEY)
++    if salt is not None:
++        monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", salt)
++    assert crisis_pseudonym(USER) == _codec_pseudonym(USER)
++
++
++def test_mvp_029_salt_from_the_env_file_equals_the_codec(tmp_path):
++    (tmp_path / ".env").write_text(
++        f"ENCRYPTION_MASTER_KEY={MASTER_KEY}\nENCRYPTION_SEARCH_HASH_SALT={SALT}\n"
++    )
++    assert crisis_pseudonym(USER) == _codec_pseudonym(USER) == PSEUDONYM
++
++
++@pytest.mark.parametrize(
++    "form", [str(USER), str(USER).upper(), USER.hex, f"{{{USER}}}", USER.urn], ids=str
++)
++def test_mvp_029_every_form_of_one_id_gives_one_pseudonym(monkeypatch, form):
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    assert crisis_pseudonym(form) == PSEUDONYM
++
++
++def test_mvp_029_pseudonym_needs_only_the_salt(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    first = crisis_pseudonym(USER)
++    assert isinstance(first, uuid.UUID)
++    assert first == crisis_pseudonym(USER)
++    assert first != USER
++    assert first != crisis_pseudonym(uuid.UUID("99999999-2222-4333-8444-555555555555"))
++
++
++@pytest.mark.parametrize("environment", ["production", "staging"])
++@pytest.mark.parametrize("salt", [None, "", "short-salt", "s" * 15, " " * 32, "s" * 15 + " "])
++def test_mvp_029_strict_requires_a_16_byte_salt(monkeypatch, environment, salt):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    if salt is not None:
++        monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", salt)
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_SEARCH_HASH_SALT") as exc:
++        crisis_pseudonym(USER)
++    rendered = _rendered(exc.value)
++    assert str(USER) not in str(exc.value)
++    if salt and salt.strip():
++        assert salt not in rendered
++
++
++def test_mvp_029_a_service_can_ask_for_strict(monkeypatch):
++    """Notification may be strict through its own variable while the bare ENVIRONMENT is not."""
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short-salt")
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER, strict=True)
++
++
++def test_mvp_029_strict_false_does_not_relax_a_strict_environment(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short-salt")
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER, strict=False)
++
++
++def test_mvp_029_a_salt_cached_by_a_lax_call_is_checked_by_a_strict_one(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short-salt")
++    crisis_pseudonym(USER)
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER, strict=True)
++    with pytest.raises(PHIConfigError):  # the requirement stays, as in get_phi_codec
++        crisis_pseudonym(USER)
++
++
++def test_mvp_029_a_salt_cached_by_a_lax_call_is_checked_when_the_environment_turns_strict(
++    monkeypatch,
++):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short-salt")
++    crisis_pseudonym(USER)
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER)
++
++
++def test_mvp_029_strictness_is_shared_with_the_codec(monkeypatch):
++    """One process has one strictness, whichever function asked for it first."""
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", MASTER_KEY)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    lax = get_phi_codec()
++    assert lax.decrypt("plain text", field="f", owner_id=USER) == "plain text"
++    crisis_pseudonym(USER, strict=True)
++    with pytest.raises(PHIDecryptError):
++        get_phi_codec().decrypt("plain text", field="f", owner_id=USER)
++
++    reset_phi_codec()
++    get_phi_codec(strict=True)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "short-salt")
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER)
++
++
++def test_mvp_029_a_failure_is_not_cached(monkeypatch):
++    with pytest.raises(PHIConfigError):
++        crisis_pseudonym(USER)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    assert crisis_pseudonym(USER) == PSEUDONYM
++
++
++def test_mvp_029_the_salt_is_cached_until_reset(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    crisis_pseudonym(USER)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", OTHER_SALT)
++    assert crisis_pseudonym(USER) == PSEUDONYM
++    reset_phi_codec()
++    assert crisis_pseudonym(USER) != PSEUDONYM
++
++
++@pytest.mark.parametrize(
++    "value",
++    ["not-a-uuid", "", "alice-at-example-test-0123456789", "z" * 32, "\udcff" * 32, None, 7],
++    ids=ascii,
++)
++def test_mvp_029_non_uuid_input_is_rejected_without_the_value(monkeypatch, value):
++    """``UUID`` quotes a 32-character value in its own error, so that error must not be chained."""
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    with pytest.raises(ValueError, match="^user_id must be a UUID$") as exc:
++        crisis_pseudonym(value)
++    assert exc.value.__cause__ is None
++    assert exc.value.__context__ is None
++
++
++@pytest.mark.parametrize("environment", ["test", "production"])
++def test_mvp_029_undecodable_salt_never_reaches_the_error(monkeypatch, environment):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT + "\udcff")
++    with pytest.raises(PHIConfigError, match="ENCRYPTION_SEARCH_HASH_SALT") as exc:
++        crisis_pseudonym(USER)
++    assert SALT not in _rendered(exc.value)
++
++
++def test_mvp_029_undecodable_env_file_never_reaches_the_error(tmp_path):
++    """UnicodeDecodeError keeps the whole file, the salt included, in ``.object``."""
++    (tmp_path / ".env").write_bytes(b"ENCRYPTION_SEARCH_HASH_SALT=" + SALT.encode() + b"\n\xff\n")
++    with pytest.raises(PHIConfigError, match="UnicodeDecodeError$") as exc:
++        crisis_pseudonym(USER)
++    assert SALT not in _rendered(exc.value)
