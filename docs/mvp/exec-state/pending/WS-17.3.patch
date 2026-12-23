@@ -1,0 +1,369 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.3-report.md b/docs/mvp/exec-state/reports/WS-17.3-report.md
+new file mode 100644
+index 0000000..ae223ac
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.3-report.md
+@@ -0,0 +1,39 @@
++# WS-17.3 report: slot 018 puts the memory PHI tables under RLS
++
++Status: DONE. Base tree `7f6691f906a98c253a9119a33cb65d94dfcf40c4`; the head tree is in `snapshots/snapshots.log` (label `WS-17.3:head`).
++
++## Files
++- `migrations/versions/018_memory.py`: ENABLE and FORCE RLS plus `<table>_by_user` (USING and WITH CHECK, 009's NULLIF form) on `session_summaries`, `therapeutic_events` and `memory_user_profiles`; `downgrade()` undoes it. The docstring records that there is no `user_facts` table.
++- `tests/migrations/test_chain_real_pg.py`: the three memory entries removed from `RLS_DEFERRED`, nothing else.
++- `tests/realinfra/memory-service/conftest.py` (new): `superuser_conn`, `seed_users`, `cpm_default`, `phi_codec`.
++- `tests/realinfra/memory-service/test_mvp_018_memory_slot.py` (new): 14 cases.
++
++## RED (tests written, slot still empty)
++- `test_mvp_018_memory_slot.py`: 12 failed, 2 passed. Every case on the three tables failed: `assert (False, False) == (True, True)`, `DID NOT RAISE InsufficientPrivilegeError` (6 cases), and rows visible with no user set. The 2 that passed are the guards: `memory_records` (under RLS since 002) and the `user_facts` decision.
++- `test_mvp_041_user_scoped_data_is_rls_protected_at_head`: 1 failed, once the three entries had left `RLS_DEFERRED`.
++
++## GREEN and regression (Docker on, SOLACE_REQUIRE_REALINFRA=1)
++- `tests/realinfra/memory-service`: 14 passed.
++- `tests/migrations`: 141 passed.
++- `services/memory_service/tests`: 504 passed.
++- `tests/realinfra/memory-service` with the safety RLS and slot 012 files in one session: 49 passed, so `cpm_default` gives the session pool back.
++- `ruff check` on the slot and the new test directory: clean.
++
++## Checks on a copy (since deleted)
++- Mutations, all caught: no FORCE (3 failed), `therapeutic_events` left out (4), `WITH CHECK (true)` (9), no NULLIF (6), a downgrade that leaves RLS enabled (`test_mvp_105_downgrade_to_011...`, 1).
++- `phi_codec` works against the held WS-09.7 code (`phi_codec.py` and `encryption.py` from lane ws097): it encrypts under `test-k1`, forgets the codec afterwards and works together with `cpm_default`. `seed_users` leaves no rows.
++
++## Proposed rulings
++- Ruling: RLS lands before the memory writers are fixed (WS-17.5) - today's inserts already fail on NOT NULL `updated_at` and `encryption_key_id` - cost if wrong: a memory write path fails closed until WS-17.5.
++- Ruling: `phi_codec` ships with a lazy import and no test in this tree - its module is WS-09.7's - cost if wrong: a one-line fixture fix in WS-17.5.
++- Ruling: `seed_users` deletes its users after the test (memory rows cascade), unlike WS-14's `seed_user` - later tests start clean - cost if wrong: a test that leaves a row with an ON DELETE RESTRICT key to users errors at teardown and must delete that row itself.
++
++## Hand-offs
++- WS-17.5, 17.6, 17.11: every read, write and background consolidation of these tables must run under `acting_as_user(<owner>)`; otherwise a read silently returns nothing.
++- WS-17.5, 17.6: `api.py` lets a clinician or admin act on another user's memory, but the pool then carries the caller's id, so RLS returns no rows and context is built without history or safety information. Scope to `request.user_id` after the role check, as `MemoryService.delete_user_data` does.
++- WS-17.11: `PostgresRepository.delete_user_data` does not delete `memory_user_profiles`, and it deletes from `user_facts`, which does not exist, so the whole erase rolls back (loudly) on the real schema.
++- `handoffs.md` line 83 (from WS-17.2): only its RLS part for `therapeutic_events` is covered here; do not tick the whole line.
++
++## Not verified
++- The memory repositories against these tables on real Postgres (WS-17.5, 17.6, 17.11).
++- `phi_codec` inside this tree, until WS-09.7 lands.
+diff --git a/migrations/versions/018_memory.py b/migrations/versions/018_memory.py
+index e6413bc..cccd4ec 100644
+--- a/migrations/versions/018_memory.py
++++ b/migrations/versions/018_memory.py
+@@ -1,4 +1,4 @@
+-"""Slot 018: memory service. Empty until filled.
++"""Slot 018: memory service (per-user RLS on the three memory PHI tables 009 does not cover).
+ 
+ Revision ID: 018_memory
+ Revises: 017_orchestrator_checkpoints
+@@ -17,11 +17,13 @@ per-user RLS policy uses 009's ``NULLIF_PREDICATE`` for USING and WITH CHECK. A
+ ``user_id`` column must ENABLE and FORCE row level security with such a policy, or be added to
+ ``RLS_DEFERRED`` in ``tests/migrations/test_chain_real_pg.py`` with a reason, and every view
+ is created ``WITH (security_invoker = true)``.
++
++There is no ``user_facts`` table, by decision (D-01): a fact is a ``memory_records`` row with tier
++``tier_5_semantic`` and content_type ``fact``. That table has been under RLS since 002.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++from alembic import context, op
+ 
+ # Alembic identifiers
+ revision = "018_memory"
+@@ -29,6 +31,14 @@ down_revision = "017_orchestrator_checkpoints"
+ branch_labels = None
+ depends_on = None
+ 
++# 001's memory tables that no earlier revision put under RLS (006 deferred them).
++_RLS_TABLES: tuple[str, ...] = (
++    "session_summaries",
++    "therapeutic_events",
++    "memory_user_profiles",
++)
++_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
++
+ 
+ def _is_postgres() -> bool:
+     bind = context.get_bind()
+@@ -36,8 +46,22 @@ def _is_postgres() -> bool:
+ 
+ 
+ def upgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    # Only the row's owner. Without a user a read finds nothing and a write is refused, so every reader, writer and
++    # background consolidation of these tables must run inside acting_as_user(user_id).
++    for table in _RLS_TABLES:
++        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
++        op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
++        op.execute(f"DROP POLICY IF EXISTS {table}_by_user ON {table}")
++        op.execute(f"CREATE POLICY {table}_by_user ON {table} "
++                   f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    for table in reversed(_RLS_TABLES):
++        op.execute(f"DROP POLICY IF EXISTS {table}_by_user ON {table}")
++        op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
++        op.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
+diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
+index 4d8d3e9..34b1c80 100644
+--- a/tests/migrations/test_chain_real_pg.py
++++ b/tests/migrations/test_chain_real_pg.py
+@@ -239,9 +239,6 @@ RLS_DEFERRED: frozenset[str] = frozenset({
+     "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
+     "risk_alert_windows",       # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers and the digest sweep have no user context; no message text
+     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
+-    "session_summaries",        # WS-17.3 puts it under RLS in slot 018
+-    "therapeutic_events",       # WS-17.3 puts it under RLS in slot 018
+-    "memory_user_profiles",     # WS-17.3 puts it under RLS in slot 018
+     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
+ })
+ # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.
+diff --git a/tests/realinfra/memory-service/conftest.py b/tests/realinfra/memory-service/conftest.py
+new file mode 100644
+index 0000000..ebd0f44
+--- /dev/null
++++ b/tests/realinfra/memory-service/conftest.py
+@@ -0,0 +1,103 @@
++"""WS-17 real-infra fixtures: memory-service repositories on the IF-19 Postgres.
++
++* ``superuser_conn`` -> an asyncpg connection to ``pg_migrated.dsn_superuser`` (with the pool's JSON codec). Tests
++  seed and read back through it, because row level security does not bind it; the service itself never uses it.
++* ``seed_users`` -> ``async seed_users(n) -> list[UUID]``: ``n`` synthetic users rows inserted as the superuser,
++  deleted again (with the memory rows that cascade from them) after the test.
++* ``cpm_default`` -> ConnectionPoolManager's ``"default"`` pool built from ``POSTGRES_*`` exactly as a service
++  builds it, logging in as ``solace_app`` (NOSUPERUSER NOBYPASSRLS). ``pg_migrated``'s own ``"default"``
++  registration is set aside for the test and put back afterwards, so later tests in the session still use it.
++  Every statement on a memory table needs ``acting_as_user(user_id)``: without it a read finds nothing.
++* ``phi_codec`` -> the process PHI codec on synthetic keys, with ``test-k1`` active; forgotten after the test.
++"""
++from __future__ import annotations
++
++import contextlib
++from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++from urllib.parse import unquote, urlsplit
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager, init_connection
++
++SeedUsers = Callable[[int], Awaitable[list[UUID]]]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def superuser_conn(pg_migrated: Any) -> AsyncIterator[asyncpg.Connection]:
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser, timeout=30)
++    try:
++        await init_connection(conn)
++        yield conn
++    finally:
++        await conn.close()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def seed_users(superuser_conn: asyncpg.Connection) -> AsyncIterator[SeedUsers]:
++    seeded: list[UUID] = []
++
++    async def _seed(n: int) -> list[UUID]:
++        ids = [uuid4() for _ in range(n)]
++        now = datetime.now(UTC)
++        for uid in ids:
++            await superuser_conn.execute(
++                "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++                "VALUES ($1, $2, $2, 'none', $3, 'argon2-synthetic', 'Seed User')",
++                uid, now, f"seed-{uid.hex}@test.invalid")
++            seeded.append(uid)
++        return ids
++
++    yield _seed
++    await superuser_conn.execute("DELETE FROM users WHERE id = ANY($1::uuid[])", seeded)
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def cpm_default(pg_migrated: Any, monkeypatch: pytest.MonkeyPatch,
++                      tmp_path: Path) -> AsyncIterator[asyncpg.Pool]:
++    parts = urlsplit(pg_migrated.dsn_app)
++    monkeypatch.setenv("POSTGRES_HOST", parts.hostname or "")
++    monkeypatch.setenv("POSTGRES_PORT", str(parts.port))
++    monkeypatch.setenv("POSTGRES_USER", unquote(parts.username or ""))
++    monkeypatch.setenv("POSTGRES_PASSWORD", unquote(parts.password or ""))
++    monkeypatch.setenv("POSTGRES_DATABASE", unquote(parts.path.lstrip("/")))
++    monkeypatch.setenv("POSTGRES_SSL_MODE", "disable")
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    # pg_migrated's "default" registration is set aside (not closed): close_all_pools() below would otherwise
++    # close the session's app_pool under every later test that uses it.
++    kept = {store: getattr(ConnectionPoolManager, store).pop("default", None)
++            for store in ("_pools", "_pool_configs", "_locks")}
++    await ConnectionPoolManager.close_all_pools()
++    try:
++        with contextlib.chdir(tmp_path):  # POSTGRES_* only: no .env from the working directory
++            pool = await ConnectionPoolManager.get_pool("default")
++        yield pool
++    finally:
++        await ConnectionPoolManager.close_all_pools()
++        for store, value in kept.items():
++            if value is not None:
++                getattr(ConnectionPoolManager, store)["default"] = value
++
++
++@pytest.fixture
++def phi_codec(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Any]:
++    # Imported here: the module is WS-09.7's, and the tests that need no codec must run without it.
++    from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "search-salt-for-tests-0123456789")
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.delenv("ENCRYPTION_RETIRED_KEYS_JSON", raising=False)
++    reset_phi_codec()
++    try:
++        with contextlib.chdir(tmp_path):  # ENCRYPTION_* only: no .env from the working directory
++            codec = get_phi_codec()
++        yield codec
++    finally:
++        reset_phi_codec()
+diff --git a/tests/realinfra/memory-service/test_mvp_018_memory_slot.py b/tests/realinfra/memory-service/test_mvp_018_memory_slot.py
+new file mode 100644
+index 0000000..bfa22ef
+--- /dev/null
++++ b/tests/realinfra/memory-service/test_mvp_018_memory_slot.py
+@@ -0,0 +1,129 @@
++"""Slot 018: memory PHI tables are RLS-isolated per user (WS-17.3).
++
++Isolation runs twice: on a raw ``solace_app`` connection, where the test sets the user itself, and on the service's
++own ``default`` pool, which takes the user from ``acting_as_user``.
++"""
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from datetime import UTC, datetime
++from typing import Any
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++_NOW = datetime.now(UTC)
++# The NOT NULL columns without a server default, besides the five common ones that _insert adds.
++ROWS: dict[str, dict[str, Any]] = {
++    "session_summaries": {"session_number": 1, "summary_text": "enc:v1:synthetic", "session_date": _NOW},
++    "therapeutic_events": {"event_type": "synthetic", "title": "enc:v1:synthetic",
++                           "description": "enc:v1:synthetic", "occurred_at": _NOW, "ingested_at": _NOW},
++    "memory_user_profiles": {},
++}
++SLOT_TABLES = tuple(ROWS)
++RLS_TABLES = ("memory_records", *SLOT_TABLES)  # memory_records has been under RLS since 002
++_PREDICATE = "(user_id = (NULLIF(current_setting('app.current_user_id'::text, true), ''::text))::uuid)"
++
++
++async def _insert(conn: Any, table: str, owner: UUID) -> UUID:
++    row = {"id": uuid4(), "user_id": owner, "created_at": _NOW, "updated_at": _NOW, "encryption_key_id": "test-k1",
++           **ROWS[table]}
++    if table == "session_summaries":
++        row["session_id"] = uuid4()
++    names, params = ", ".join(row), ", ".join(f"${i}" for i in range(1, len(row) + 1))
++    await conn.execute(f"INSERT INTO {table} ({names}) VALUES ({params})", *row.values())  # noqa: S608
++    return row["id"]
++
++
++async def _ids(conn: Any, table: str) -> set[UUID]:
++    return {r["id"] for r in await conn.fetch(f"SELECT id FROM {table}")}  # noqa: S608
++
++
++async def _act_as(conn: asyncpg.Connection, user: UUID | None) -> None:
++    await conn.execute("SELECT set_config('app.current_user_id', $1, false)", str(user) if user else "")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def app_conn(pg_migrated) -> AsyncIterator[asyncpg.Connection]:
++    """A fresh solace_app session, so ``app.current_user_id`` has never been set on it."""
++    conn = await asyncpg.connect(pg_migrated.dsn_app, timeout=30)
++    try:
++        yield conn
++    finally:
++        await conn.close()
++
++
++@pytest.mark.parametrize("table", RLS_TABLES)
++async def test_slot018_rls_is_forced_with_one_nullif_policy(superuser_conn, table) -> None:
++    flags = await superuser_conn.fetchrow(
++        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = $1::text::regclass", table)
++    policies = await superuser_conn.fetch(
++        "SELECT policyname, permissive, roles::text[] AS roles, cmd, qual, with_check FROM pg_policies "
++        "WHERE schemaname = 'public' AND tablename = $1", table)
++    assert tuple(flags) == (True, True)
++    assert [tuple(p) for p in policies] == [
++        (f"{table}_by_user", "PERMISSIVE", ["public"], "ALL", _PREDICATE, _PREDICATE)]
++
++
++@pytest.mark.parametrize("table", SLOT_TABLES)
++async def test_slot018_solace_app_cannot_write_or_read_another_users_row(app_conn, seed_users, table) -> None:
++    owner, intruder = await seed_users(2)
++    await _act_as(app_conn, intruder)
++    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
++        await _insert(app_conn, table, owner)
++    await _act_as(app_conn, owner)
++    row = await _insert(app_conn, table, owner)
++    assert await _ids(app_conn, table) == {row}
++    await _act_as(app_conn, intruder)
++    assert await _ids(app_conn, table) == set()
++
++
++@pytest.mark.parametrize("table", SLOT_TABLES)
++async def test_slot018_without_a_user_nothing_is_read_or_written(
++        app_conn, superuser_conn, seed_users, table) -> None:
++    [owner] = await seed_users(1)
++    row = await _insert(superuser_conn, table, owner)
++    assert await _ids(app_conn, table) == set()  # the setting was never set
++    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
++        await _insert(app_conn, table, owner)
++    await _act_as(app_conn, owner)
++    assert await _ids(app_conn, table) == {row}
++    await _act_as(app_conn, None)  # what the pool leaves behind on release
++    assert await _ids(app_conn, table) == set()
++    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
++        await _insert(app_conn, table, owner)
++
++
++@pytest.mark.parametrize("table", SLOT_TABLES)
++async def test_slot018_service_pool_isolates_every_command(cpm_default, superuser_conn, seed_users, table) -> None:
++    owner, intruder = await seed_users(2)
++    with acting_as_user(owner):
++        async with ConnectionPoolManager.acquire("default") as conn:
++            row = await _insert(conn, table, owner)
++            assert await _ids(conn, table) == {row}
++            with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
++                await conn.execute(f"UPDATE {table} SET user_id = $1 WHERE id = $2", intruder, row)  # noqa: S608
++    with acting_as_user(intruder):
++        async with ConnectionPoolManager.acquire("default") as conn:
++            assert await _ids(conn, table) == set()
++            assert await conn.execute(
++                f"UPDATE {table} SET encryption_key_id = 'taken' WHERE id = $1", row) == "UPDATE 0"  # noqa: S608
++            assert await conn.execute(f"DELETE FROM {table} WHERE id = $1", row) == "DELETE 0"  # noqa: S608
++    stored = await superuser_conn.fetchrow(
++        f"SELECT user_id, encryption_key_id FROM {table} WHERE id = $1", row)  # noqa: S608
++    assert tuple(stored) == (owner, "test-k1")
++    with acting_as_user(owner):
++        async with ConnectionPoolManager.acquire("default") as conn:
++            assert await conn.execute(f"DELETE FROM {table} WHERE id = $1", row) == "DELETE 1"  # noqa: S608
++
++
++async def test_slot018_records_the_no_user_facts_decision(superuser_conn) -> None:
++    # Guard, not a defect test: facts are memory_records rows (D-01), so this passed before the slot was filled too.
++    assert await superuser_conn.fetchval("SELECT to_regclass('public.user_facts')") is None

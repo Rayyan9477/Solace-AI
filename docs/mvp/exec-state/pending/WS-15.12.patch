@@ -1,0 +1,215 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.12-report.md b/docs/mvp/exec-state/reports/WS-15.12-report.md
+new file mode 100644
+index 0000000..55aa42f2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.12-report.md
+@@ -0,0 +1,76 @@
++# WS-15.12: no invented "Depression" plan, no diagnosis in greetings (MVP-202, D-30)
++
++Base tree: `03d813abc17a56a0c70943f5c4ac02cc9a74674b` (`WS-15.12:base`).
++
++## Files
++- `services/therapy_service/src/domain/service.py`: `UNSPECIFIED_DIAGNOSIS`, `_stated_diagnosis(context)`, used by both plan paths.
++- `services/therapy_service/src/domain/response_generator.py`: first-session greeting names no diagnosis.
++- `services/therapy_service/tests/test_mvp_202_no_invented_diagnosis.py` (new).
++- `services/therapy_service/tests/test_response_generator.py`: the first-session test (renamed, docstring) now asserts the diagnosis is absent, as the brief requires.
++- (`snapshots.log` changes from the checkpoint tool.)
++
++## RED
++- Before any code: collection error on the new file (no `UNSPECIFIED_DIAGNOSIS`).
++- With only the constant added: `15 failed, 29 passed`. Failures: `'Depression' == 'unspecified'`; `'' == 'unspecified'`,
++  `'   ' == 'unspecified'`; pydantic `string_type` errors for `None`, `7` and a list; `'Bipolar' not in` greeting;
++  the first-session greeting test.
++- `supplied_diagnosis_is_kept_in_the_plan` passed before the change: it is a preservation guard, not a RED.
++
++## GREEN and regression
++- New file plus `test_response_generator.py`: `44 passed`.
++- `services/therapy_service/tests`: `555 passed, 1 xfailed` (the xfail is not from this task).
++
++## Proposed rulings
++- A blank or non-string `diagnosis` becomes `unspecified` - nothing was stated (D-30); before, it crashed or stored a blank -
++  a caller sending a list or code loses it silently.
++- The greeting names no diagnosis even when the caller supplies one - D-30 - a less personal greeting.
++
++## Notes and hand-offs
++- Technique selection matches diagnosis text. With `unspecified` it takes the `else` branch and offers every technique
++  of the modality, exposure included for CBT. Depression already reached that branch for non-matching categories, so
++  nothing new is offered. WS-15.17 adds the exposure rule.
++- `treatment_planner.py` and `technique_selector.py` still log the diagnosis (WS-15.15, W3). Not touched.
++
++## Not verified
++- No running stack or real infrastructure (the brief asks for none). Ruff findings in the two source files were
++  compared with the base only, not fixed.
++
++## Fix round 1
++
++Finding WS-15.12-R0-MINOR-1 (the plan still carries an invented severity): accepted, closed in this report. There is no
++code or test change, as the finding asks. So there is no RED either: a test would have to pin the `MODERATE` default.
++
++**MVP-202 stays partly open.** This task closes the diagnosis half (plan label and greeting). The register row also names
++the severity and modality defaults, and those remain.
++
++What an empty context `{}` still produces (run on this tree):
++
++| Field | Planner on | Planner off (`_create_mock_treatment_plan`) |
++|---|---|---|
++| `severity` | `MODERATE` | `MODERATE`, even when the caller supplies `SEVERE` or a PHQ-9 score |
++| `primary_modality` | `cbt` | `cbt`, even when the caller supplies `dbt` |
++| `adjunct_modalities` | `[mindfulness]` | `[mindfulness]` |
++
++- `GET /sessions/{id}/treatment-plan` returns all three with nothing that marks them as unassessed.
++- With the planner on, the default severity sets stepped-care level 2 and 2 sessions a week. `SEVERE` gives level 4 and 5 a week.
++- A supplied `phq9_score` of 22 with no severity gives level 4, yet the plan still says `MODERATE`.
++- Severity does not change the treatment duration today, although the finding says it does: the keys of
++  `severity_session_multiplier` are lowercase and the enum values uppercase, so every severity gives 12 weeks.
++
++### Proposed ruling
++- The `MODERATE` and CBT defaults are working assumptions for care intensity and technique choice, not an assessment. They
++  stay until the hand-off below lands - `SeverityLevel` is shared, has no "unspecified" value, and is outside this task's
++  files - until then a user or a later reader can take `MODERATE` for a clinical finding.
++
++### Hand-off (needs an owner)
++- **Severity half of MVP-202, proposed owner WS-15.18 (W5).** That task already edits `TreatmentPlanDTO`, `create_plan` and
++  `_treatment_plan_to_dto`. Its brief does not mention this, so it must be added. Work: make `severity` optional in the
++  treatment-plan response, or mark it (and the modality) as unassessed; derive nothing clinical from a default; make the
++  planner-off path use what the caller supplied. The `treatment_plans.severity` column (`NOT NULL` today) and
++  `postgres_repository.py:326` (an empty value reads back as `MODERATE`) must follow.
++- **Do not close MVP-202 on WS-15.12.** Its register row lists only this task; add WS-15.18 to it.
++- **Same place, separate defects** (not in this task's scope): the multiplier keys above; and a `severity` of `None` or an
++  unknown string raises from `start_session` with the planner on (`AttributeError`, `ValueError`).
++
++### Regression
++- `services/therapy_service/tests`: `555 passed, 1 xfailed`, the same as before this round.
+diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
+index cb1fbef..b5dd839 100644
+--- a/services/therapy_service/src/domain/response_generator.py
++++ b/services/therapy_service/src/domain/response_generator.py
+@@ -37,7 +37,7 @@ class ResponseGenerator:
+     def generate_initial_message(session_number: int, treatment_plan: TreatmentPlanDTO) -> str:
+         """Generate initial session greeting."""
+         if session_number == 1:
+-            return f"Welcome to your first therapy session. I'm here to support you with {treatment_plan.primary_diagnosis}. This is a safe space where we can work together on your well-being. How are you feeling today?"
++            return "Welcome to your first session. This is a safe space where we can work together on your well-being. How are you feeling today?"
+         return f"Welcome back to session {session_number}. I'm glad you're here. How have things been since we last spoke?"
+ 
+     @staticmethod
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index a95b4da..ec888b9 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -34,6 +34,16 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
++UNSPECIFIED_DIAGNOSIS = "unspecified"
++
++
++def _stated_diagnosis(context: dict[str, Any]) -> str:
++    """The diagnosis the caller stated; therapy never invents one (D-30)."""
++    diagnosis = context.get("diagnosis")
++    if isinstance(diagnosis, str) and diagnosis.strip():
++        return diagnosis
++    return UNSPECIFIED_DIAGNOSIS
++
+ 
+ class TherapyOrchestratorSettings(BaseSettings):
+     """Therapy orchestrator configuration."""
+@@ -187,7 +197,7 @@ class TherapyOrchestrator(ServiceBase):
+             if self._treatment_planner:
+                 plan = self._treatment_planner.create_plan(
+                     user_id=user_id,
+-                    diagnosis=context.get("diagnosis", "Depression"),
++                    diagnosis=_stated_diagnosis(context),
+                     severity=SeverityLevel(context.get("severity", SeverityLevel.MODERATE.value)) if isinstance(context.get("severity"), str) else context.get("severity", SeverityLevel.MODERATE),
+                     modality=TherapyModality(context.get("modality", TherapyModality.CBT.value)) if isinstance(context.get("modality"), str) else context.get("modality", TherapyModality.CBT),
+                     phq9_score=context.get("phq9_score"),
+@@ -609,7 +619,7 @@ class TherapyOrchestrator(ServiceBase):
+         return TreatmentPlanDTO(
+             plan_id=plan_id,
+             user_id=user_id,
+-            primary_diagnosis=context.get("diagnosis", "Depression"),
++            primary_diagnosis=_stated_diagnosis(context),
+             severity=SeverityLevel.MODERATE,
+             primary_modality=TherapyModality.CBT,
+             adjunct_modalities=[TherapyModality.MINDFULNESS],
+diff --git a/services/therapy_service/tests/test_mvp_202_no_invented_diagnosis.py b/services/therapy_service/tests/test_mvp_202_no_invented_diagnosis.py
+new file mode 100644
+index 0000000..33f68f1
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_202_no_invented_diagnosis.py
+@@ -0,0 +1,51 @@
++"""MVP-202: an empty start context never invents a diagnosis, and greetings name none."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++
++from services.therapy_service.src.domain.service import UNSPECIFIED_DIAGNOSIS, TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++
++
++async def _orch(planner: bool = True) -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               treatment_planner=TreatmentPlanner() if planner else None)
++    await orch.initialize()
++    return orch
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("planner", [True, False])
++async def test_mvp_202_empty_context_plan_has_no_diagnosis(planner) -> None:
++    orch = await _orch(planner)
++    start = await orch.start_session(uuid4(), uuid4(), {})
++    assert (await orch.get_treatment_plan(start.session_id)).primary_diagnosis == UNSPECIFIED_DIAGNOSIS == "unspecified"
++    assert "Depression" not in start.initial_message
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("planner", [True, False])
++@pytest.mark.parametrize("supplied", [None, "", "   ", 7, ["Depression"]])
++async def test_mvp_202_blank_or_non_string_diagnosis_is_unspecified(planner, supplied) -> None:
++    orch = await _orch(planner)
++    start = await orch.start_session(uuid4(), uuid4(), {"diagnosis": supplied})
++    assert (await orch.get_treatment_plan(start.session_id)).primary_diagnosis == UNSPECIFIED_DIAGNOSIS
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("planner", [True, False])
++async def test_mvp_202_supplied_diagnosis_is_kept_in_the_plan(planner) -> None:
++    orch = await _orch(planner)
++    start = await orch.start_session(uuid4(), uuid4(), {"diagnosis": "Bipolar disorder"})
++    assert (await orch.get_treatment_plan(start.session_id)).primary_diagnosis == "Bipolar disorder"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("planner", [True, False])
++async def test_mvp_202_greeting_never_names_a_supplied_diagnosis(planner) -> None:
++    start = await (await _orch(planner)).start_session(uuid4(), uuid4(), {"diagnosis": "Bipolar disorder"})
++    assert "Bipolar" not in start.initial_message
+diff --git a/services/therapy_service/tests/test_response_generator.py b/services/therapy_service/tests/test_response_generator.py
+index 5d4a3e7..2f83d81 100644
+--- a/services/therapy_service/tests/test_response_generator.py
++++ b/services/therapy_service/tests/test_response_generator.py
+@@ -92,8 +92,8 @@ class TestGenerateTherapeuticResponse:
+ class TestGenerateInitialMessage:
+     """Tests for generate_initial_message."""
+ 
+-    def test_first_session_message(self) -> None:
+-        """Test initial message for first session."""
++    def test_first_session_message_names_no_diagnosis(self) -> None:
++        """The first-session greeting names no diagnosis (D-30)."""
+         plan = TreatmentPlanDTO(
+             plan_id=uuid4(),
+             user_id=uuid4(),
+@@ -107,7 +107,7 @@ class TestGenerateInitialMessage:
+         )
+         message = ResponseGenerator.generate_initial_message(1, plan)
+         assert "first" in message.lower()
+-        assert "Depression" in message
++        assert "Depression" not in message
+         assert "feeling" in message.lower()
+ 
+     def test_followup_session_message(self) -> None:
