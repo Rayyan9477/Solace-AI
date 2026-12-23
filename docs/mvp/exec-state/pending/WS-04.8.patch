@@ -56,79 +56,8 @@ index 343329f..438922c 100644
    ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
    ENCRYPTION_RETIRED_KEYS_JSON: ${ENCRYPTION_RETIRED_KEYS_JSON:-}
    AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
-diff --git a/docs/mvp/exec-state/reports/WS-04.8-report.md b/docs/mvp/exec-state/reports/WS-04.8-report.md
-new file mode 100644
-index 0000000..234eae2
---- /dev/null
-+++ b/docs/mvp/exec-state/reports/WS-04.8-report.md
-@@ -0,0 +1,65 @@
-+# WS-04.8 report: PHI codec warm-up in the bootstrap (IF-01, supports MVP-055)
-+
-+Base tree `e28630bb7d0c9877b0009859856f23c44dbdda23`. Head tree: printed by the `WS-04.8:head` checkpoint (`snapshots/snapshots.log`).
-+
-+## Files
-+- `src/solace_infrastructure/runtime/bootstrap.py`: `_start_phi_codec` runs when `spec.handles_phi`, after the datastores and before the service tokens and the event plane. It calls `get_phi_codec(strict=spec_is_strict(spec))`, sets `runtime.phi_codec` and registers the critical readiness check `phi_codec`, whose detail is the active key id.
-+- `src/solace_security/production_guards.py`: the dev salt is in `FORBIDDEN_VALUES`.
-+- `docker-compose.yml`, `deploy/env/env-contract.yaml`: dev defaults for `ENCRYPTION_MASTER_KEY` (the value of `EncryptionSettings.for_development()`) and `ENCRYPTION_SEARCH_HASH_SALT`. `.env.example` is rendered from the registry; only two comments changed, both values stay blank.
-+- `tests/bootstrap/test_mvp_055_codec_warmup.py` (new): the brief's four tests plus the readiness addenda, 32 cases.
-+- `tests/bootstrap/conftest.py`: `fakes` sets valid `ENCRYPTION_*` values and resets the codec before and after.
-+- `tests/bootstrap/test_mvp_031_production_guards.py`: one more refused dev value.
-+
-+## RED
-+`test_mvp_055_codec_warmup.py` and `test_mvp_031_production_guards.py` before the change: **33 failed, 64 passed**.
-+- `AttributeError: ... has no attribute 'get_phi_codec'` (the brief's RED)
-+- 8 x `DID NOT RAISE StartupDependencyError` (a strict service started with a missing, malformed or too weak key, salt, key id or retired map)
-+- `assert 200 == 503` (`/ready` in dev without a key), 7 x `KeyError: 'phi_codec'` (compose defaults)
-+- the dev salt was accepted by the strict guard
-+
-+## GREEN
-+- The same two files: 97 passed.
-+- 16 of 16 mutations killed on a copy, unchanged control green (strictness argument, order, critical flag, error handling, log text, each dev default, the forbidden salt).
-+- `ruff check` is clean on the two source files and the new test.
-+
-+## Regression
-+| Suite | Result |
-+|---|---|
-+| tests/bootstrap (with the nine conformance probes) | 416 passed, 23 skipped |
-+| tests/solace_security | 3953 passed |
-+| tests/deploy | 245 passed, 25 skipped |
-+| tests/integration, tests/solace_testing, tests/scripts | 297; 413; 285 passed, 27 skipped |
-+| safety | 693 passed, 1 failed (known red `test_no_events_emitted_without_publisher`), 1 skipped, 1 xfailed |
-+| orchestrator, memory, therapy | 350 (1 xfailed); 504; 539 (1 xfailed) |
-+| diagnosis, personality, user | 364; 390; 627 |
-+| notification, analytics | 744 (7 skipped); 198 |
-+| tests/build | 281 passed, 11 failed: the known `.venv` symlink failures of a lane worktree |
-+
-+## Live stacks (images built from this worktree)
-+| Stack | Result |
-+|---|---|
-+| Plain `docker-compose.yml`, no variable set (only host ports removed) | all nine services `/ready` 200; the seven PHI services show `phi_codec` ok with detail `k1`; notification and analytics have no such check; neither dev value appears in a log |
-+| Boot smoke, dev | 25 passed |
-+| Boot smoke, strict staging | 35 passed |
-+| Boot smoke, strict production | first run: 30 errors, `zookeeper-1 is unhealthy`, no service had started; second run: 35 passed |
-+
-+The zookeeper failure came at a machine load of about 20; its cause was not traced. The new test file was tidied after these runs (imports, compose reader); no source, compose or registry file changed.
-+
-+## Proposed rulings
-+1. Compose dev has a public default key and salt, both refused in strict (readiness ruling 1, accepted). There is no fallback in Python: without compose a missing key stays visible as `/ready` 503. - Cost if wrong: two compose lines.
-+2. A codec failure outside strict gives `/ready` 503; in strict the service does not start (readiness ruling 2, accepted). For a `PHIConfigError` there is one extra line, `phi_codec_config_refused`, with the fixed text. It is ERROR in dev too, as `event_plane_config_refused` is. - The operator needs the variable name, and `component_start_failed` logs the class only. - Cost if wrong: one log level.
-+3. Any other exception is logged by class only. - Its text is not known to be free of values. - Cost if wrong: a less clear log line.
-+
-+## Hand-offs
-+- WS-10.10, 14.10, 16.8, 16.9, 17.5, 18.4: use `runtime.phi_codec`. It is `None` only when a dev start could not build it, and `/ready` is then 503; never write plaintext in that case.
-+- Service suites that start the runtime with `handles_phi=True`: the codec is process-wide and its strictness is sticky. A fixture that changes `ENCRYPTION_*` or strictness must call `reset_phi_codec()` before and after.
-+- WS-12.12: on plain compose dev, safety-service now also activates the legacy `configure_phi_encryption` (seen in its log), because the key is no longer blank.
-+- WS-10.10, 14.10 and later: rows that a dev stack writes with the public dev key are not protected. Dev holds synthetic data only.
-+
-+## Not verified
-+- The Docker-backed cases that are off by default in tests/bootstrap (23) and tests/deploy (25) were not run.
-+- A strict container start with a bad key was not run; it is covered in process.
-+- No service stores data with the codec yet.
-+- Types: `mypy` was not run.
-+
-+All stacks, volumes, networks and `:ws048` images are removed; no `:dev` tag was touched.
 diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
-index 6721f46..c7497dc 100644
+index 503e542..9da0ad4 100644
 --- a/src/solace_infrastructure/runtime/bootstrap.py
 +++ b/src/solace_infrastructure/runtime/bootstrap.py
 @@ -13,8 +13,8 @@ FastAPI app the same way:
@@ -142,23 +71,23 @@ index 6721f46..c7497dc 100644
  
  Every lifespan is bracketed by the runtime (MVP-332). The canonical shape is
  ``service_runtime``, which starts the runtime on entry and stops it on every exit: after the
-@@ -84,6 +84,7 @@ from solace_infrastructure.runtime.metrics import (
- )
+@@ -85,6 +85,7 @@ from solace_infrastructure.runtime.metrics import (
  from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
  from solace_security.auth import AuthSettings
+ from solace_security.middleware import build_token_blacklist, configure_token_blacklist
 +from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
  from solace_security.production_guards import ProductionGuards
  from solace_security.rate_limit import install_rate_limiting
  from solace_security.service_auth import (
-@@ -110,6 +111,7 @@ SHUTDOWN_STEP_TIMEOUT_SECONDS = 5.0
- SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
+@@ -112,6 +113,7 @@ SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
  
  READINESS_REFRESHER_TASK = "readiness_refresher"
+ TOKEN_REVOCATION_COMPONENT = "token_revocation"
 +PHI_CODEC_COMPONENT = "phi_codec"
  SERVICE_TOKENS_COMPONENT = "service_tokens"
  EVENT_PLANE_COMPONENT = "event_plane"
  
-@@ -138,10 +140,10 @@ class ServiceRuntime:
+@@ -140,10 +142,10 @@ class ServiceRuntime:
      """What one service process started, and what ``/live`` and ``/ready`` report on.
  
      The component attributes start as ``None`` and are set by ``start_service_runtime``:
@@ -173,7 +102,7 @@ index 6721f46..c7497dc 100644
      """
  
      def __init__(self, spec: ServiceRuntimeSpec) -> None:
-@@ -150,7 +152,7 @@ class ServiceRuntime:
+@@ -152,7 +154,7 @@ class ServiceRuntime:
          self.redis: Any = None
          self.event_plane: ServiceEventPlane | None = None
          self.service_tokens: ServiceTokenManager | None = None
@@ -182,7 +111,7 @@ index 6721f46..c7497dc 100644
          self._readiness_checks: dict[str, _RegisteredCheck] = {}
          self._background_tasks: dict[str, asyncio.Task[Any]] = {}
          self._shutdown_closers: list[tuple[str, ShutdownCloser]] = []
-@@ -448,9 +450,11 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+@@ -450,10 +452,12 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
      2. ``configure_service_logging(spec)``;
      3. the Postgres ``default`` pool when ``spec.uses_postgres`` (plus the schema-head check in
         strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
@@ -190,23 +119,25 @@ index 6721f46..c7497dc 100644
 +    4. the PHI codec when ``spec.handles_phi``, so a bad key stops a strict service before any
 +       consumer runs;
 +    5. the service token manager (``start_service_tokens``), then the event plane on the
-        ``default`` pool unless ``spec.event_plane`` is ``"none"``;
+        ``default`` pool unless ``spec.event_plane`` is ``"none"``, then the shared token revocation
+        store on the Redis client;
 -    5. the readiness refresher: a registered background task that re-evaluates readiness every
 +    6. the readiness refresher: a registered background task that re-evaluates readiness every
         ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
  
      Sets ``app.state.runtime`` once everything has started. In a strict environment a component
-@@ -463,7 +467,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+@@ -466,8 +470,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
      Raises:
          ProductionSecurityError: when the strict start-up guards find a violation.
          StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
--            (pool or schema head), Redis, the service tokens or the event plane fails to start.
-+            (pool or schema head), Redis, the PHI codec, the service tokens or the event plane
-+            fails to start.
+-            (pool or schema head), Redis, the service tokens, the event plane or the token
+-            revocation store fails to start.
++            (pool or schema head), Redis, the PHI codec, the service tokens, the event plane or the
++            token revocation store fails to start.
      """
      ProductionGuards.assert_startup(
          spec.environment,
-@@ -477,6 +482,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+@@ -481,6 +485,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
              runtime.pg_pool = await start_postgres(spec, runtime)
          if spec.uses_redis:
              runtime.redis = await start_redis(spec, runtime)
@@ -215,8 +146,8 @@ index 6721f46..c7497dc 100644
          runtime.service_tokens = start_service_tokens(spec, runtime)
          if spec.event_plane != "none":
              runtime.event_plane = await _start_event_plane(spec, runtime)
-@@ -496,6 +503,36 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
-     return runtime
+@@ -519,6 +525,36 @@ def _configure_token_revocation(spec: ServiceRuntimeSpec, runtime: ServiceRuntim
+     runtime.register_shutdown(TOKEN_REVOCATION_COMPONENT, _clear)
  
  
 +def _start_phi_codec(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> PHICodec | None:
@@ -252,7 +183,7 @@ index 6721f46..c7497dc 100644
  def start_service_tokens(
      spec: ServiceRuntimeSpec, runtime: ServiceRuntime
  ) -> ServiceTokenManager | None:
-@@ -739,6 +776,7 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
+@@ -762,6 +798,7 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
  
  __all__ = [
      "EVENT_PLANE_COMPONENT",
