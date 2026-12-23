@@ -1,0 +1,439 @@
+diff --git a/docs/mvp/exec-state/reports/WS-14.11-report.md b/docs/mvp/exec-state/reports/WS-14.11-report.md
+new file mode 100644
+index 0000000..aaf0d13
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.11-report.md
+@@ -0,0 +1,53 @@
++# WS-14.11 report: slot 012 (W2 body), PII columns that fit ciphertext, the email blind index, consent document version
++
++Status: DONE. Base tree `65cdeda61b64fd4c19dc547fecf8d504493229d3` (`WS-14.11:base`); this task alone is `f78a47c1e301d2fdf9d69a2257269b61755ff438` (`WS-14.11:done`). WS-14.14 is built on top in the same file (own report); the tree with both is labelled `WS-14.11:head` in `snapshots/snapshots.log`.
++
++## Files
++- `migrations/versions/012_user_accounts.py`: `upgrade()` and `downgrade()` only. The W1 body is kept.
++  - `users.email`, `display_name`, `phone_number` are `text`. `ix_users_email` is dropped.
++  - `users.email_hash VARCHAR(64)` with unique `uq_users_email_hash`; unique `uq_users_email_plaintext` on `lower(email) WHERE email_hash IS NULL`.
++  - `consent_records.document_version VARCHAR(20) NOT NULL DEFAULT '1.0'` and `expires_at`.
++- `tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py` (new): 5 cases, the brief's two (both with a few more assertions) and three from the readiness section.
++
++## RED
++5 failed: `{'email': 'character varying'} != {'email': 'text'}`; `KeyError: 'document_version'`; `DID NOT RAISE UniqueViolationError` (two addresses that differ only in case); `column "email_hash" of relation "users" does not exist`; `column "document_version" does not exist`.
++
++## GREEN and regression (Docker on, SOLACE_REQUIRE_REALINFRA=1)
++- New file: 5 passed.
++- On the `WS-14.11:done` tree: `test_chain_real_pg.py` + `test_mvp_041_slot_chain.py` 43 passed; `tests/realinfra/accounts-roster-consent-erasure` 105 passed, including `test_mvp_106_duplicate_email_is_refused_by_the_index_and_writes_nothing`.
++- With WS-14.14 on top: `tests/migrations` 141 passed; the accounts directory 112; `services/user-service/tests` 640; slot 015 schema + safety RLS 42; `test_phi_encryption_activation.py` 8. `ruff check` clean.
++- Mutations on a copy (since deleted), all caught: plaintext index without `lower`, or without its predicate; hash index not unique; a downgrade that casts; `document_version` nullable; a downgrade that restores a non-unique email index.
++
++## Proposed rulings
++- Ruling: one account per address through `uq_users_email_plaintext` until the hash is written (accepted in W2-readiness) - no window for duplicate accounts - cost if wrong: one index that WS-14.10 can drop.
++- Ruling: `downgrade()` relies on Postgres refusing a value that is too long, with no separate "ciphertext present" check (W2-readiness) - no value is ever cut, and the whole step rolls back - cost if wrong: ciphertext that still fits the old width is kept as it is, but its `email_hash` is dropped and must be computed again after the next upgrade.
++
++## Hand-offs
++- WS-14.10: `anonymize()` in `postgres_repository.py` writes a plaintext literal into `email` in SQL. It must write ciphertext and a new `email_hash`; an old hash that stays keeps the erased address linkable and stops it from registering again. `USER_INSERT_SQL` and `update_profile` also write PII columns.
++- WS-14.10: every write of `email` must write `email_hash` in the same statement. A row with ciphertext and no hash is guarded by neither index: the plaintext index then compares ciphertext, which never repeats.
++- WS-14.10: `test_mvp_105_provision_cli_pg.py` reads `WHERE email = $1` in three places and breaks once email is ciphertext. Declare it.
++- WS-14.10: the ORM model in `src/solace_infrastructure/database/entities/user_entities.py` still has the old widths, `unique=True` on `email`, no `email_hash`, and no consent `document_version`/`expires_at`. Not a declared file here; the chain is the only source of the schema.
++- WS-14.12: `has_active_consent` reads only `granted`. Once `expires_at` is stored, an expired consent must count as not given.
++- Controller/ops: `SCHEMA_HEAD` does not change, so the schema check cannot see an amended slot. Every database already at head must be recreated (`docker compose down -v`).
++
++## Not verified
++- No service writes `email_hash`, ciphertext, `document_version` or `expires_at` yet; the `enc:v1:` values in the tests are synthetic text, not codec output.
++- No full stack was started.
++
++## Fix round 1
++Base tree `160aae8b8cbf0221bb9b93df81035d0b6c0a784d` (`WS-14.11:head`); the result is labelled `WS-14.11:fix1-head` in `snapshots/snapshots.log`. Only the two new test files and this report changed; the migration was already correct.
++
++- **WS-14.11-R0-SPEC-1: closed.**
++  - `test_slot012_one_open_request_per_user_and_completion_keys` stores a second service for the same request and reads both rows back.
++  - The class is "a unique key whose columns no test pins". New `test_slot012_erasure_tables_have_exactly_the_specified_keys` compares every primary, foreign and unique key of both erasure tables, and the open-request index, with the exact definition. `test_mvp_218_...` does the same for `uq_users_email_hash` and `uq_users_email_plaintext`.
++- **RED:** the shipped migration is correct, so each test was shown red against a mutated migration in a copy (since deleted). Every mutant passed the old tests (12 passed):
++
++| Mutant | New tests |
++|---|---|
++| completions keyed on `request_id` only | 2 failed (`UniqueViolationError ... erasure_service_completions_pkey`) |
++| `uq_erasure_requests_open_user` also on `reason` | 1 failed |
++| `uq_users_email_plaintext` also on `display_name` | 1 failed |
++| `uq_users_email_hash` also on `display_name` | 1 failed |
++
++- **GREEN and regression** (Docker on, `SOLACE_REQUIRE_REALINFRA=1`): both files 13 passed; `tests/migrations` 141; `tests/realinfra/accounts-roster-consent-erasure` 113; `services/user-service/tests` 640 (first run cut off by the 10-minute limit of the command, then run again on its own). `ruff check` clean.
++- Hand-off to WS-14.10: if it drops or changes `uq_users_email_plaintext`, it must change the exact definition in `test_mvp_218_slot012_pii_columns.py` too.
+diff --git a/docs/mvp/exec-state/reports/WS-14.14-report.md b/docs/mvp/exec-state/reports/WS-14.14-report.md
+new file mode 100644
+index 0000000..d69838e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.14-report.md
+@@ -0,0 +1,42 @@
++# WS-14.14 report: slot 012 (W3 body), erasure requests and per-service completions
++
++Status: DONE. Built on WS-14.11: base tree `f78a47c1e301d2fdf9d69a2257269b61755ff438` (`WS-14.11:done`); the head is labelled `WS-14.14:done` in `snapshots/snapshots.log`.
++
++## Files
++- `migrations/versions/012_user_accounts.py`: `upgrade()` and `downgrade()` only.
++  - `erasure_requests` as in the brief, plus `repeat_count SMALLINT NOT NULL DEFAULT 0`, `ck_erasure_requests_status`, `ck_erasure_requests_completed_at`, `ix_erasure_requests_user_id` and `uq_erasure_requests_open_user` (`WHERE status = 'fanout'`). No key to `users`.
++  - `erasure_service_completions` as in the brief (primary key `request_id, service_name`; cascade from the request).
++  - `REVOKE DELETE` on both tables from `solace_app`. `downgrade()` drops both tables first, the child before the parent.
++- `tests/migrations/test_chain_real_pg.py`: the one entry `"erasure_requests"` in `RLS_DEFERRED`, placed away from the lines WS-17.3 removes. `git apply --check` of the held `WS-17.3.patch` on top passes.
++- `tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_slot012_erasure_tables.py` (new): 7 cases.
++
++## RED
++- New file: 7 failed: `assert None is False` (no table), `assert {} == {'completed_at': ...}`, `UndefinedTableError: relation "erasure_requests" does not exist` (4 cases), `KeyError: 'ix_erasure_requests_user_id'`.
++- With the tables in place and no `RLS_DEFERRED` entry, `test_mvp_041_user_scoped_data_is_rls_protected_at_head`: 1 failed, `{'unprotected_user_tables_not_deferred': ['erasure_requests']}`.
++
++## GREEN and regression (Docker on, SOLACE_REQUIRE_REALINFRA=1)
++- New file 7 passed. `tests/migrations` 141 passed (round trip and `test_mvp_105_downgrade_to_011...` included). `tests/realinfra/accounts-roster-consent-erasure` 112 passed. `services/user-service/tests` 640 passed. Slot 015 schema + safety RLS 42 passed. `ruff check` clean.
++- Mutations on a copy (since deleted), all caught: no REVOKE; REVOKE on one table; the `completed_at` check in one direction only; the open-request index without its predicate; no cascade; a foreign key to `users`.
++
++## Changes to the brief's test
++- `INSERT_REQ` also sets `completed_at` when the status is `complete`: the accepted check refuses the brief's row without it.
++- `init_connection(conn)` instead of `json.dumps` (W3-readiness).
++
++## Proposed rulings (the first three are accepted in W3-readiness)
++- Ruling: `solace_app` cannot DELETE erasure records - D-24 keeps them like audit rows - cost if wrong: one GRANT.
++- Ruling: `completed_at` is set exactly when `status = 'complete'` - a half-written completion cannot be stored - cost if wrong: one constraint.
++- Ruling: `repeat_count` now, for WS-14.F3 - slots are easier to fill once - cost if wrong: one unused column.
++- Ruling: `solace_app` keeps UPDATE on both tables - WS-14.16 updates the request; for the completions it is only 009's default - cost if wrong: one REVOKE.
++
++## Hand-offs
++- WS-14.16: write `status = 'complete'` and `completed_at` in one statement, also for a request that is complete when it is inserted (no expected services).
++- WS-14.16: `reason` is `VARCHAR(32)`, so store a reason code, never the user's free text. `local_stores` and `stores` are open JSONB: write store names and counts only. The database does not enforce this.
++- WS-14.16: the tables have no RLS, so the status route must check the admin role itself.
++- WS-14.F3: `repeat_count` has no upper bound and no writer yet.
++- Controller/ops: `SCHEMA_HEAD` does not change, so every database already at head must be recreated (`docker compose down -v`).
++
++## Not verified
++- No code reads or writes these tables yet. No full stack was started.
++
++## Fix round 1
++WS-14.11-R0-SPEC-1 (the completions key was not proven) is closed in `test_mvp_029_slot012_erasure_tables.py`, now 8 cases. Evidence: "Fix round 1" in `WS-14.11-report.md`.
+diff --git a/migrations/versions/012_user_accounts.py b/migrations/versions/012_user_accounts.py
+index db60222..ec85a57 100644
+--- a/migrations/versions/012_user_accounts.py
++++ b/migrations/versions/012_user_accounts.py
+@@ -55,11 +55,66 @@ def upgrade() -> None:
+         sa.CheckConstraint("purpose IN ('email_verification','account_setup')", name="ck_account_tokens_purpose"),
+     )
+     op.create_index("ix_account_tokens_user_purpose", "account_tokens", ["user_id", "purpose"])
++    # MVP-218: the PII columns hold codec ciphertext, which outgrows a fixed width and differs on every write. The
++    # unique blind index finds an account by address; a row without a hash yet stays unique on the address itself.
++    for column, width in (("email", 255), ("display_name", 100), ("phone_number", 20)):
++        op.alter_column("users", column, type_=sa.Text(), existing_type=sa.String(width))
++    op.drop_index("ix_users_email", table_name="users")
++    op.add_column("users", sa.Column("email_hash", sa.String(64), nullable=True))
++    op.create_index("uq_users_email_hash", "users", ["email_hash"], unique=True)
++    op.create_index("uq_users_email_plaintext", "users", [sa.text("lower(email)")], unique=True,
++                    postgresql_where=sa.text("email_hash IS NULL"))
++    # MVP-220: the version of the document a consent was given to, and when that consent ends.
++    op.add_column("consent_records",
++                  sa.Column("document_version", sa.String(20), nullable=False, server_default="1.0"))
++    op.add_column("consent_records", sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True))
++    # MVP-029: which erasures were asked for and which services have finished. The rows outlive the user, so there is
++    # no key to users; they hold ids, service names and counts only and are kept like audit rows (D-24). No RLS: they
++    # are written after the user is gone and read by an admin.
++    op.create_table(
++        "erasure_requests",
++        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
++        sa.Column("user_id", postgresql.UUID(as_uuid=True), nullable=False),
++        sa.Column("reason", sa.String(32), nullable=False),
++        sa.Column("status", sa.String(16), nullable=False),
++        sa.Column("expected_services", postgresql.ARRAY(sa.String(64)), nullable=False),
++        sa.Column("local_stores", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
++        sa.Column("requested_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
++        # How often the same request was published again, for events handled after the first erasure (WS-14.F3).
++        sa.Column("repeat_count", sa.SmallInteger(), nullable=False, server_default=sa.text("0")),
++        sa.CheckConstraint("status IN ('fanout','complete')", name="ck_erasure_requests_status"),
++        sa.CheckConstraint("(status = 'complete') = (completed_at IS NOT NULL)",
++                           name="ck_erasure_requests_completed_at"),
++    )
++    op.create_index("ix_erasure_requests_user_id", "erasure_requests", ["user_id"])
++    op.create_index("uq_erasure_requests_open_user", "erasure_requests", ["user_id"], unique=True,
++                    postgresql_where=sa.text("status = 'fanout'"))
++    op.create_table(
++        "erasure_service_completions",
++        sa.Column("request_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("erasure_requests.id", ondelete="CASCADE"), primary_key=True),
++        sa.Column("service_name", sa.String(64), primary_key=True),
++        sa.Column("stores", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
++        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
++    )
++    op.execute("REVOKE DELETE ON erasure_requests, erasure_service_completions FROM solace_app")
+ 
+ 
+ def downgrade() -> None:
+     if not _is_postgres():
+         return
++    op.drop_table("erasure_service_completions")
++    op.drop_table("erasure_requests")
++    op.drop_column("consent_records", "expires_at")
++    op.drop_column("consent_records", "document_version")
++    op.drop_index("uq_users_email_plaintext", table_name="users")
++    op.drop_index("uq_users_email_hash", table_name="users")
++    op.drop_column("users", "email_hash")
++    # No postgresql_using: Postgres then refuses a value that is too long, where an explicit cast would cut it.
++    for column, width in (("phone_number", 20), ("display_name", 100), ("email", 255)):
++        op.alter_column("users", column, type_=sa.String(width), existing_type=sa.Text())
++    op.create_index("ix_users_email", "users", ["email"], unique=True)
+     op.drop_index("ix_account_tokens_user_purpose", table_name="account_tokens")
+     op.drop_table("account_tokens")
+     op.drop_column("users", "is_backup")
+diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
+index 4d8d3e9..ff4e208 100644
+--- a/tests/migrations/test_chain_real_pg.py
++++ b/tests/migrations/test_chain_real_pg.py
+@@ -234,6 +234,7 @@ async def test_mvp_041_schema_head_check_passes_as_app_role(pg_server, fresh_dat
+ # added here with a reason. This file is WS-02's, so both changes are WS-02 requests.
+ RLS_DEFERRED: frozenset[str] = frozenset({
+     "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
++    "erasure_requests",         # slot 012 (WS-14.14): written after the user is gone and read by an admin; ids, service names and counts only
+     "notifications",            # non-RLS by design (IF-03); WS-13.3 keeps the slot 015 notification tables non-RLS
+     "oauth_accounts",           # non-RLS by design (IF-03): written before authentication (WS-08.12)
+     "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_slot012_erasure_tables.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_slot012_erasure_tables.py
+new file mode 100644
+index 0000000..99e92bc
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_slot012_erasure_tables.py
+@@ -0,0 +1,137 @@
++"""Slot 012 (W3): erasure bookkeeping tables, one open request per user, completions keyed per service."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import asyncpg
++import pytest
++
++from solace_infrastructure.database.connection_manager import init_connection
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++INSERT_REQ = ("INSERT INTO erasure_requests (id, user_id, reason, status, expected_services, completed_at) "
++              "VALUES ($1, $2, 'user_request', $3::text, ARRAY['memory-service'], "
++              "CASE WHEN $3::text = 'complete' THEN now() END)")
++TZ, WORD = "timestamp with time zone", "character varying"
++EXPECTED_COLUMNS = {  # name: (type, NOT NULL, default)
++    "erasure_requests": {
++        "id": ("uuid", True, None), "user_id": ("uuid", True, None), "reason": (f"{WORD}(32)", True, None),
++        "status": (f"{WORD}(16)", True, None), "expected_services": (f"{WORD}(64)[]", True, None),
++        "local_stores": ("jsonb", True, "'{}'::jsonb"), "requested_at": (TZ, True, "now()"),
++        "completed_at": (TZ, False, None), "repeat_count": ("smallint", True, "0")},
++    "erasure_service_completions": {
++        "request_id": ("uuid", True, None), "service_name": (f"{WORD}(64)", True, None),
++        "stores": ("jsonb", True, "'{}'::jsonb"), "completed_at": (TZ, True, None)},
++}
++EXPECTED_KEYS = {
++    "erasure_requests": {"erasure_requests_pkey": "PRIMARY KEY (id)"},
++    "erasure_service_completions": {
++        "erasure_service_completions_pkey": "PRIMARY KEY (request_id, service_name)",
++        "erasure_service_completions_request_id_fkey":
++            "FOREIGN KEY (request_id) REFERENCES erasure_requests(id) ON DELETE CASCADE"},
++}
++
++
++async def test_slot012_erasure_tables_exist_without_rls(superuser_conn) -> None:
++    for table in ("erasure_requests", "erasure_service_completions"):
++        assert await superuser_conn.fetchval("SELECT relrowsecurity FROM pg_class WHERE relname = $1", table) is False
++
++
++async def test_slot012_erasure_tables_have_exactly_the_specified_columns(superuser_conn) -> None:
++    """Exact, because D-24 lets these rows outlive the user: ids, service names and counts, nothing else."""
++    for table, expected in EXPECTED_COLUMNS.items():
++        rows = await superuser_conn.fetch(
++            "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, "
++            "pg_get_expr(d.adbin, d.adrelid) AS default FROM pg_attribute a "
++            "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
++            "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped", f"public.{table}")
++        assert {r["attname"]: (r["type"], r["attnotnull"], r["default"]) for r in rows} == expected
++
++
++async def test_slot012_one_open_request_per_user_and_completion_keys(pg_migrated, seed_user) -> None:
++    uid = await seed_user()
++    conn = await asyncpg.connect(pg_migrated.dsn_app)
++    try:
++        await init_connection(conn)
++        first, done = uuid4(), uuid4()
++        await conn.execute(INSERT_REQ, first, uid, "fanout")
++        with pytest.raises(asyncpg.UniqueViolationError) as second_open:
++            await conn.execute(INSERT_REQ, uuid4(), uid, "fanout")
++        assert second_open.value.constraint_name == "uq_erasure_requests_open_user"
++        await conn.execute(INSERT_REQ, done, uid, "complete")
++        await conn.execute("INSERT INTO erasure_service_completions (request_id, service_name, stores, completed_at) "
++                           "VALUES ($1, 'memory-service', $2, now())", first, {"memory_records": 3})
++        with pytest.raises(asyncpg.UniqueViolationError):
++            await conn.execute("INSERT INTO erasure_service_completions (request_id, service_name, completed_at) "
++                               "VALUES ($1, 'memory-service', now())", first)
++        await conn.execute("INSERT INTO erasure_service_completions (request_id, service_name, completed_at) "
++                           "VALUES ($1, 'safety-service', now())", first)  # one row per service, not per request
++        with pytest.raises(asyncpg.CheckViolationError) as unknown_status:
++            await conn.execute(INSERT_REQ, uuid4(), uid, "pending")
++        assert unknown_status.value.constraint_name == "ck_erasure_requests_status"
++        assert {r["service_name"]: r["stores"] for r in await conn.fetch(
++            "SELECT service_name, stores FROM erasure_service_completions WHERE request_id = $1", first)} == {
++            "memory-service": {"memory_records": 3}, "safety-service": {}}
++    finally:
++        await conn.close()
++
++
++async def test_slot012_completed_at_is_set_exactly_when_the_request_is_complete(pg_migrated) -> None:
++    async with pg_migrated.app_pool.acquire() as conn:
++        await conn.execute(INSERT_REQ, request := uuid4(), uuid4(), "fanout")
++        for half in ("status = 'complete'", "completed_at = now()"):
++            with pytest.raises(asyncpg.CheckViolationError) as refused:
++                await conn.execute(f"UPDATE erasure_requests SET {half} WHERE id = $1", request)  # noqa: S608
++            assert refused.value.constraint_name == "ck_erasure_requests_completed_at"
++        await conn.execute("UPDATE erasure_requests SET status = 'complete', completed_at = now() WHERE id = $1", request)
++
++
++async def test_slot012_a_request_outlives_its_user_and_a_completion_needs_a_request(
++        pg_migrated, superuser_conn, seed_user) -> None:
++    uid, request = await seed_user(), uuid4()
++    completion = ("INSERT INTO erasure_service_completions (request_id, service_name, completed_at) "
++                  "VALUES ($1, 'memory-service', now())")
++    async with pg_migrated.app_pool.acquire() as conn:
++        await conn.execute(INSERT_REQ, request, uid, "fanout")
++        await conn.execute(completion, request)
++        with pytest.raises(asyncpg.ForeignKeyViolationError):
++            await conn.execute(completion, uuid4())
++    await superuser_conn.execute("DELETE FROM users WHERE id = $1", uid)
++    assert await superuser_conn.fetchval("SELECT user_id FROM erasure_requests WHERE id = $1", request) == uid
++    await superuser_conn.execute("DELETE FROM erasure_requests WHERE id = $1", request)
++    assert await superuser_conn.fetchval(
++        "SELECT count(*) FROM erasure_service_completions WHERE request_id = $1", request) == 0
++
++
++async def test_slot012_the_app_role_cannot_delete_erasure_records(superuser_conn) -> None:
++    """D-24 keeps these rows like audit rows; 009 grants DELETE on every new table by default."""
++    rows = await superuser_conn.fetch(
++        "SELECT t, p, has_table_privilege('solace_app', t, p) AS ok FROM "
++        "unnest(ARRAY['erasure_requests', 'erasure_service_completions']) AS t, "
++        "unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS p")
++    assert len(rows) == 10
++    assert {(r["t"], r["p"]): r["ok"] for r in rows} == {
++        (r["t"], r["p"]): r["p"] in ("SELECT", "INSERT", "UPDATE") for r in rows}
++
++
++async def test_slot012_erasure_tables_have_exactly_the_specified_keys(superuser_conn) -> None:
++    """Exact, because a key with a column too few or too many still passes a duplicate of the whole row."""
++    for table, keys in EXPECTED_KEYS.items():
++        rows = await superuser_conn.fetch(
++            "SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint "
++            "WHERE conrelid = to_regclass($1) AND contype IN ('p', 'f', 'u')", f"public.{table}")
++        assert {r["conname"]: r["def"] for r in rows} == keys
++    unique = await superuser_conn.fetch(
++        "SELECT i.relname, pg_get_indexdef(i.oid) AS def FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
++        "WHERE x.indrelid = ANY(ARRAY['erasure_requests', 'erasure_service_completions']::regclass[]) "
++        "AND x.indisunique AND NOT x.indisprimary")
++    assert {r["relname"]: r["def"] for r in unique} == {"uq_erasure_requests_open_user": (
++        "CREATE UNIQUE INDEX uq_erasure_requests_open_user ON public.erasure_requests USING btree (user_id) "
++        "WHERE ((status)::text = 'fanout'::text)")}
++
++
++async def test_slot012_requests_are_indexed_by_user(superuser_conn) -> None:
++    indexes = {r["indexname"]: r["indexdef"] for r in await superuser_conn.fetch(
++        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'erasure_requests'")}
++    assert indexes["ix_erasure_requests_user_id"] == (
++        "CREATE INDEX ix_erasure_requests_user_id ON public.erasure_requests USING btree (user_id)")
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py
+new file mode 100644
+index 0000000..ef9dabd
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py
+@@ -0,0 +1,100 @@
++"""Slot 012 (W2): PII columns hold codec ciphertext, email is found by a unique blind index, consent stores its document version."""
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import asyncpg
++import pytest
++from sqlalchemy.exc import DBAPIError
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++async def _columns(conn, table):
++    rows = await conn.fetch("SELECT column_name, data_type, character_maximum_length AS width, is_nullable, "
++                            "column_default FROM information_schema.columns WHERE table_name = $1", table)
++    return {r["column_name"]: r for r in rows}
++
++
++async def test_slot012_users_pii_columns_fit_ciphertext_and_email_has_a_blind_index(superuser_conn) -> None:
++    users = await _columns(superuser_conn, "users")
++    assert {c: users[c]["data_type"] for c in ("email", "display_name", "phone_number", "bio")} == {
++        "email": "text", "display_name": "text", "phone_number": "text", "bio": "text"}
++    assert {c: users[c]["is_nullable"] for c in ("email", "display_name", "phone_number")} == {
++        "email": "NO", "display_name": "NO", "phone_number": "YES"}
++    assert (users["email_hash"]["data_type"], users["email_hash"]["width"]) == ("character varying", 64)
++    indexes = {r["indexname"]: r["indexdef"] for r in await superuser_conn.fetch(
++        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'users'")}
++    assert "CREATE UNIQUE INDEX" in indexes["uq_users_email_hash"]
++    # The exact key: one more column in either index would let the same address in twice.
++    assert indexes["uq_users_email_hash"] == (
++        "CREATE UNIQUE INDEX uq_users_email_hash ON public.users USING btree (email_hash)")
++    assert indexes["uq_users_email_plaintext"] == (
++        "CREATE UNIQUE INDEX uq_users_email_plaintext ON public.users USING btree (lower(email)) "
++        "WHERE (email_hash IS NULL)")
++    assert not [d for d in indexes.values() if d.startswith("CREATE UNIQUE INDEX") and d.endswith("(email)")]
++
++
++async def test_slot012_consent_records_store_the_document_version(superuser_conn) -> None:
++    consent = await _columns(superuser_conn, "consent_records")
++    assert consent["document_version"]["is_nullable"] == "NO" and "1.0" in consent["document_version"]["column_default"]
++    assert (consent["document_version"]["data_type"], consent["document_version"]["width"]) == ("character varying", 20)
++    assert consent["expires_at"]["is_nullable"] == "YES"
++    assert consent["expires_at"]["data_type"] == "timestamp with time zone"
++
++
++async def test_slot012_one_account_per_address_until_the_hash_is_written(seed_user) -> None:
++    """``email_hash`` stays NULL until WS-14.10 writes it, and NULLs never collide: the address itself must."""
++    local = f"mixed-{uuid4().hex[:12]}"
++    await seed_user(email=f"{local}@test.invalid")
++    with pytest.raises(asyncpg.UniqueViolationError) as refused:
++        await seed_user(email=f"{local.upper()}@Test.Invalid")
++    assert refused.value.constraint_name == "uq_users_email_plaintext"
++
++
++async def test_slot012_the_blind_index_alone_decides_once_a_hash_is_written(seed_user) -> None:
++    email, digest = f"hashed-{uuid4().hex[:12]}@test.invalid", uuid4().hex * 2
++    await seed_user(email=email, email_hash=digest)
++    with pytest.raises(asyncpg.UniqueViolationError) as refused:
++        await seed_user(email_hash=digest)  # ciphertext differs on every write, the hash does not
++    assert refused.value.constraint_name == "uq_users_email_hash"
++    await seed_user(email=email, email_hash=uuid4().hex * 2)
++
++
++async def test_slot012_migrates_live_rows_and_the_downgrade_never_cuts_a_value(pg_migrated) -> None:
++    from scripts.db.migrate import run_migrations
++
++    pg = await pg_migrated.create_database("solace_slot012_down", migrate_to="011_audit_trail")
++    user, email = uuid4(), f"{uuid4().hex[:12]}@test.invalid"
++    rows = "SELECT email, display_name, phone_number FROM users WHERE id = $1"
++
++    async def migrate(command: str, target: str) -> None:
++        await asyncio.to_thread(run_migrations, pg.dsn_migrator, command, target)
++
++    conn = await asyncpg.connect(pg.dsn_superuser, timeout=30)
++    try:
++        await conn.execute(
++            "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name, "
++            "phone_number) VALUES ($1, now(), now(), 'synthetic', $2, 'synthetic', 'Synthetic', '+15550100')", user, email)
++        await conn.execute(
++            "INSERT INTO consent_records (id, created_at, updated_at, user_id, consent_type, granted, granted_at) "
++            "VALUES ($1, now(), now(), $2, 'synthetic', true, now())", uuid4(), user)
++        await migrate("upgrade", "012_user_accounts")
++        assert tuple(await conn.fetchrow(rows, user)) == (email, "Synthetic", "+15550100")
++        assert tuple(await conn.fetchrow("SELECT document_version, expires_at FROM consent_records")) == ("1.0", None)
++
++        for column, fits in (("email", email), ("display_name", "Synthetic"), ("phone_number", "+15550100")):
++            envelope = "enc:v1:" + "x" * 293
++            await conn.execute(f"UPDATE users SET {column} = $1 WHERE id = $2", envelope, user)  # noqa: S608
++            with pytest.raises(DBAPIError, match="value too long for type character varying"):
++                await migrate("downgrade", "011_audit_trail")
++            assert await conn.fetchval(f"SELECT {column} FROM users WHERE id = $1", user) == envelope  # noqa: S608
++            assert await conn.fetchval("SELECT version_num FROM alembic_version") == "012_user_accounts"
++            await conn.execute(f"UPDATE users SET {column} = $1 WHERE id = $2", fits, user)  # noqa: S608
++
++        await migrate("downgrade", "011_audit_trail")
++        assert tuple(await conn.fetchrow(rows, user)) == (email, "Synthetic", "+15550100")
++        assert await conn.fetchval("SELECT count(*) FROM consent_records WHERE user_id = $1", user) == 1
++    finally:
++        await conn.close()

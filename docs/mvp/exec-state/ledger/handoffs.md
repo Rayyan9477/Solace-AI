@@ -542,3 +542,21 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-16.2) WS-16.8: the ORM class DiagnosisRecord in src/solace_infrastructure/database/entities/diagnosis_entities.py still declares both codes as String(20), lacks the two new columns and does not list the codes in __phi_fields__. Align it with the schema.
 - [ ] (from WS-16.2) WS-16.8: diagnosis_hypotheses.dsm5_code and icd11_code are still VARCHAR(20) and nothing writes that table today. Whoever starts to write it must widen and encrypt them first.
 - [ ] (from WS-10.12) WS-12.3-D: the reviewer found that the lexicon does not flag two farewell messages (CASE 0 and CASE 1 in scratchpad/lanes/WS-10.12/x1safe_farewell.py); decide whether this kind belongs in the list
+- [ ] (from WS-14.11) WS-14.10: anonymize() must write ciphertext and a new email_hash. An old hash that stays keeps the erased address linkable and stops it from registering again. USER_INSERT_SQL and update_profile also write PII columns.
+- [ ] (from WS-14.11) WS-14.10: every write of email must write email_hash in the same statement.
+- [ ] (from WS-14.11) WS-14.10: test_mvp_105_provision_cli_pg.py reads WHERE email = $1 in three places and breaks once email is ciphertext; declare it.
+- [ ] (from WS-14.11) WS-14.10: the ORM model src/solace_infrastructure/database/entities/user_entities.py still has the old widths, unique email, no email_hash, and no consent document_version or expires_at.
+- [ ] (from WS-14.11) WS-14.12: has_active_consent reads only granted; an expired consent (expires_at) must count as not given.
+- [ ] (from WS-14.11) WS-14.16: set status 'complete' and completed_at in one statement, also when a request is complete at insert.
+- [ ] (from WS-14.11) WS-14.16: reason is VARCHAR(32), so store a code and never free text. The JSONB columns must hold store names and counts only; the database does not enforce this.
+- [ ] (from WS-14.11) WS-14.16: the erasure tables have no RLS, so the status route must check the admin role itself.
+- [ ] (from WS-14.11) WS-14.F3: repeat_count exists (SMALLINT, default 0) and has no writer yet.
+- [ ] (from WS-14.11) WS-14.10: if it drops or changes uq_users_email_plaintext, it must also change the exact index definition asserted in tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py.
+- [ ] (from WS-03.20) WS-03.11: add ec2:AuthorizeSecurityGroupIngress and ec2:RevokeSecurityGroupIngress, with the Project resource-tag condition, to its host policy; W3 leaves them out because it opens no port.
+- [ ] (from WS-03.20) WS-03.11: its brief runs `python -m cfnlint`, which the installed version does not have. Use cfnlint.runner.main as in test_cfn_lint_reports_nothing, or the cfn-lint script.
+- [ ] (from WS-03.20) WS-03.11 or the owner: consider a permissions boundary on solace-staging-* roles.
+- [ ] (from WS-03.20) WS-03.8: /run/secrets is empty after every boot; the host has unzip; record the IMDS hop limit 2 in KNOWN-LIMITATIONS; rewrite DEPLOY.md sections 5 and 6.
+- [ ] (from WS-03.20) WS-05.19: call /usr/local/bin/uv by its full path, check /opt/solace-staging-ready first, and send command output under gate/<tree>/ssm-output/. Bucket objects expire after 14 days.
+- [ ] (from WS-03.20) handoffs.md:234 (from WS-03.19) is done: a test checks that no container in dev, strict staging or strict production mounts a .aws path or gets AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE or AWS_WEB_IDENTITY_TOKEN_FILE.
+- [ ] (from WS-03.20) WS-03.11: its role needs s3:ListBucket and the CloudWatch agent actions, so it must extend the boundary (a new version published by the owner), the iam:PolicyARN list of the role policy, and the exact tables in tests/deploy/test_d25_aws_access.py.
+- [ ] (from WS-03.20) WS-03.11 and WS-05.19: a preflight on 'the policy is attached' now means two policies (SolaceStagingDeployerForMedCodexLocal and SolaceStagingRolesForMedCodexLocal) and the existing policy solace-staging-boundary.
