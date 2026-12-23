@@ -1,0 +1,488 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.1-report.md b/docs/mvp/exec-state/reports/WS-08.1-report.md
+new file mode 100644
+index 0000000..c5bff25
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.1-report.md
+@@ -0,0 +1,65 @@
++# WS-08.1 report: lockout state machine (MVP-215, MVP-219)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree `6f6d603704652570ed3ca6b2b5102294590e2f26`.
++
++## What changed
++
++- `services/user-service/src/domain/entities.py`: new `User.lock_expired()`; `record_login_attempt` changes nothing while
++  the lock is active and starts a new count after it has expired; `can_login` checks deleted, suspended, locked, pending
++  verification, other.
++- `services/user-service/src/infrastructure/postgres_repository.py`: `record_login_failure` applies the same rules in SQL,
++  still one UPDATE, decided by the database clock. This is the path production uses; the entity method has no caller there.
++- `services/user-service/src/infrastructure/repository.py`: docstring of the abstract method.
++- `services/user-service/tests/fixtures.py`: the in-memory store follows the same rules.
++- New `services/user-service/tests/test_mvp_215_lockout_state.py` and
++  `tests/realinfra/accounts-roster-consent-erasure/test_mvp_215_lockout_pg.py`.
++- `test_ws14_f2_column_updates.py` and `test_ws14_f2_column_updates_pg.py`: the `_bad_attempt` entry only. The seeded lock
++  has expired, so a failure now also writes `locked_until` (as the readiness section says).
++
++`docs/mvp/exec-state/snapshots/snapshots.log` also differs: the checkpoint tool appends to it.
++
++## RED (before the change)
++
++- Unit (new file and the f2 file): `11 failed, 56 passed`. In the new file 9 fail: no `lock_expired`; the count goes to 6 and
++  the account locks again after one wrong password; three failures in an active lock give 8 and move the lock; a pending
++  account reports "Email verification required"; **the Google callback answers 200 with tokens for a locked pending account**.
++  The other 2 are the f2 `bad_attempt` cases.
++- Postgres, new file: `6 failed` (counts 6, 9, 8, 8, 10 and 9 where 1, 4, 5, 5, 5 and 4 are right).
++- Postgres, f2 `bad_attempt` cases: `2 failed, 1 passed`.
++- Not RED, kept as regressions: success clears everything; an ACTIVE locked account; an expired lock on a pending account;
++  deletion and suspension before the lock.
++
++## GREEN and regression
++
++- New unit file and f2 file: `67 passed`. New Postgres file: `6 passed`.
++- `services/user-service/tests`: `640 passed`.
++- `tests/realinfra/accounts-roster-consent-erasure` with `SOLACE_REQUIRE_REALINFRA=1`: `100 passed`.
++- Mutants of the SQL, on a copy (unchanged copy: 6 passed): count moves in an active lock, 2 failed; lock moves in an active
++  lock, 2 failed; an expired lock is kept, 4 failed; the lock is decided on the old count, 4 failed.
++
++- Ruff: the new files are clean; the changed files have the findings they had before. After this lint-only edit the new unit
++  file ran again: `13 passed`; the full suite was not repeated for it.
++
++## Proposed rulings
++
++- The SQL store is part of this task - the entity method has no production caller, so the brief alone would leave MVP-215
++  open - cost if wrong: one more file to merge with WS-14.10.
++- A failure in an active lock logs `login_failed_while_locked` in the entity - otherwise the attempt leaves no trace there -
++  cost if wrong: one log line.
++
++## Concerns
++
++- After each lock expires an attacker gets 5 tries per 30 minutes, where the old defect gave 1. This is what the brief asks
++  for; the login route's per-address rate limit
++  (`auth-login` in `solace_security/rate_limit.py`) is the other control.
++- `UserService.record_login_attempt` logs `account_locked` again for a failure that arrives while the lock is active (only
++  possible in a race, as the login route refuses a locked account first). Kept, as the readiness section rules.
++
++## Hand-offs
++
++None.
++
++## Not verified
++
++- No full stack or E2E run.
++- No test moves the service clock away from the database clock; that the database decides is by reading the SQL.
+diff --git a/services/user-service/src/domain/entities.py b/services/user-service/src/domain/entities.py
+index 7818217..9dc4052 100644
+--- a/services/user-service/src/domain/entities.py
++++ b/services/user-service/src/domain/entities.py
+@@ -171,7 +171,8 @@ class User(BaseModel):
+         """
+         Record login attempt and enforce lockout policy.
+ 
+-        Business Rule: Lock account after max failed attempts.
++        Business Rule: Lock account after max failed attempts. A failure while the lock is active changes
++        nothing; the first failure after the lock has expired starts a new count.
+ 
+         Args:
+             success: Whether login was successful
+@@ -184,7 +185,12 @@ class User(BaseModel):
+             self.last_login = datetime.now(timezone.utc)
+             self.updated_at = datetime.now(timezone.utc)
+             logger.info("login_successful", user_id=str(self.user_id))
++        elif self.is_locked():
++            logger.warning("login_failed_while_locked", user_id=str(self.user_id))
+         else:
++            if self.lock_expired():
++                self.login_attempts = 0
++                self.locked_until = None
+             self.login_attempts += 1
+             self.updated_at = datetime.now(timezone.utc)
+ 
+@@ -211,6 +217,10 @@ class User(BaseModel):
+             return False
+         return datetime.now(timezone.utc) < self.locked_until
+ 
++    def lock_expired(self) -> bool:
++        """Check if a lock was set and its time has passed."""
++        return self.locked_until is not None and not self.is_locked()
++
+     def is_active(self) -> bool:
+         """Check if account is active and not deleted."""
+         return (
+@@ -223,6 +233,9 @@ class User(BaseModel):
+         """
+         Check if user can login.
+ 
++        The lock is reported before the verification state: some callers let an unverified account pass, and none
++        may let a locked one pass.
++
+         Returns:
+             Tuple of (can_login, error_message)
+         """
+@@ -230,10 +243,10 @@ class User(BaseModel):
+             return False, "Account has been deleted"
+         if self.status == AccountStatus.SUSPENDED:
+             return False, "Account is suspended"
+-        if self.status == AccountStatus.PENDING_VERIFICATION:
+-            return False, "Email verification required"
+         if self.is_locked():
+             return False, f"Account is locked until {self.locked_until.isoformat()}"
++        if self.status == AccountStatus.PENDING_VERIFICATION:
++            return False, "Email verification required"
+         if self.status != AccountStatus.ACTIVE:
+             return False, f"Account is {self.status.value}"
+         return True, None
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index 369df96..53c147a 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -288,10 +288,13 @@ class PostgresUserRepository(UserRepository):
+ 
+     async def record_login_failure(self, user_id: UUID, *, max_attempts: int, lockout: timedelta) -> int | None:
+         """Count a failed login in PostgreSQL; the database adds, so overlapping failures all count."""
++        # The database's clock decides whether a lock is active. An expired lock (set, not active) counts from 0.
++        attempts = "CASE WHEN locked_until IS NULL THEN login_attempts ELSE 0 END + 1"
+         query = f"""
+             UPDATE {self._table} SET
+-                login_attempts = login_attempts + 1,
+-                locked_until = CASE WHEN login_attempts + 1 >= $2 THEN now() + $3::interval ELSE locked_until END,
++                login_attempts = CASE WHEN locked_until > now() THEN login_attempts ELSE {attempts} END,
++                locked_until = CASE WHEN locked_until > now() THEN locked_until
++                                    WHEN {attempts} >= $2 THEN now() + $3::interval END,
+                 updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL
+             RETURNING login_attempts
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index 8c3f1cd..3a67e13 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -233,6 +233,9 @@ class UserRepository(ABC):
+         """
+         Count a failed login, and lock the account for ``lockout`` from ``max_attempts`` failures on.
+ 
++        A failure while the lock is active changes neither the count nor the lock. The first failure after the
++        lock has expired starts a new count.
++
+         Returns:
+             The failures counted so far, or None if the user does not exist or is deleted
+         """
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 9a2b2c6..622c894 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -158,6 +158,10 @@ class InMemoryUserRepository(UserRepository):
+             user = self._live(user_id)
+             if user is None:
+                 return None
++            if user.is_locked():
++                return user.login_attempts
++            if user.lock_expired():
++                user.login_attempts, user.locked_until = 0, None
+             user.login_attempts += 1
+             if user.login_attempts >= max_attempts:
+                 user.locked_until = _now() + lockout
+diff --git a/services/user-service/tests/test_mvp_215_lockout_state.py b/services/user-service/tests/test_mvp_215_lockout_state.py
+new file mode 100644
+index 0000000..8d67c25
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_215_lockout_state.py
+@@ -0,0 +1,163 @@
++"""MVP-215 / MVP-219: lockout resets when it expires, never extends while active, and wins over verification state.
++
++``tests/realinfra/accounts-roster-consent-erasure/test_mvp_215_lockout_pg.py`` holds the store checks on Postgres,
++where the lock is decided in production.
++"""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from urllib.parse import parse_qs, urlparse
++
++import pytest
++from fastapi.testclient import TestClient
++from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
++from test_oauth_endpoints import _build_oauth_app, _stub_verifier_for
++
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus
++from src.oauth import InMemoryOAuthStateStore
++
++
++def _user(**fields) -> User:
++    base = {"email": "alice@example.com", "password_hash": "$argon2id$synthetic", "display_name": "Alice",
++            "status": AccountStatus.ACTIVE, "email_verified": True}
++    return User(**(base | fields))
++
++
++def _fail(user: User, times: int = 1) -> None:
++    for _ in range(times):
++        user.record_login_attempt(success=False, max_attempts=5, lockout_duration_minutes=30)
++
++
++def _past() -> datetime:
++    return datetime.now(UTC) - timedelta(seconds=1)
++
++
++def _future() -> datetime:
++    return datetime.now(UTC) + timedelta(minutes=10)
++
++
++# --- The entity ---
++
++
++def test_mvp_215_expired_lock_resets_the_failure_counter():
++    user = _user()
++    _fail(user, 5)
++    assert user.is_locked() and user.login_attempts == 5
++    user.locked_until = _past()
++    assert user.lock_expired() is True
++    _fail(user, 1)
++    assert (user.login_attempts, user.is_locked(), user.locked_until) == (1, False, None)
++
++
++def test_mvp_215_only_a_lock_in_the_past_has_expired():
++    assert _user().lock_expired() is False
++    assert _user(locked_until=_future()).lock_expired() is False
++    assert _user(locked_until=_past()).lock_expired() is True
++
++
++def test_mvp_215_five_new_failures_after_expiry_lock_again():
++    user = _user()
++    _fail(user, 5)
++    user.locked_until = _past()
++    _fail(user, 4)
++    assert not user.is_locked() and user.login_attempts == 4
++    _fail(user, 1)
++    assert user.is_locked() and user.login_attempts == 5
++
++
++def test_mvp_215_failures_during_an_active_lock_do_not_extend_it():
++    user = _user()
++    _fail(user, 5)
++    first_lock = user.locked_until
++    _fail(user, 3)
++    assert (user.locked_until, user.login_attempts) == (first_lock, 5)
++
++
++def test_mvp_215_success_still_clears_everything():
++    user = _user(login_attempts=3)
++    user.record_login_attempt(success=True, max_attempts=5, lockout_duration_minutes=30)
++    assert (user.login_attempts, user.locked_until) == (0, None) and user.last_login is not None
++
++
++@pytest.mark.parametrize("status", [AccountStatus.PENDING_VERIFICATION, AccountStatus.ACTIVE])
++def test_mvp_219_lock_is_reported_before_verification_state(status):
++    user = _user(status=status, email_verified=status is AccountStatus.ACTIVE, login_attempts=5,
++                 locked_until=_future())
++    allowed, reason = user.can_login()
++    assert allowed is False
++    assert reason.startswith("Account is locked")
++
++
++def test_mvp_219_expired_lock_on_pending_account_reports_verification():
++    user = _user(status=AccountStatus.PENDING_VERIFICATION, email_verified=False, login_attempts=5, locked_until=_past())
++    assert user.can_login() == (False, "Email verification required")
++
++
++def test_mvp_219_deletion_and_suspension_are_reported_before_the_lock():
++    user = _user(status=AccountStatus.SUSPENDED, locked_until=_future())
++    assert user.can_login() == (False, "Account is suspended")
++    user.deleted_at = _past()
++    assert user.can_login() == (False, "Account has been deleted")
++
++
++# --- The in-memory store keeps the rules of the Postgres store ---
++
++
++@pytest.fixture
++def users() -> InMemoryUserRepository:
++    return InMemoryUserRepository()
++
++
++@pytest.fixture
++def svc(users) -> UserService:
++    return UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository())
++
++
++async def _attempts(svc: UserService, user: User, times: int) -> None:
++    for _ in range(times):
++        await svc.record_login_attempt(user.user_id, success=False)
++
++
++async def test_mvp_215_store_one_wrong_password_after_expiry_does_not_lock_again(users, svc):
++    user = await users.save(_user(login_attempts=5, locked_until=_past()))
++    await _attempts(svc, user, 1)
++    stored = await users.get_by_id(user.user_id)
++    assert (stored.login_attempts, stored.locked_until) == (1, None)
++    assert await svc.record_login_attempt(user.user_id, success=True) is True
++
++
++async def test_mvp_215_store_five_new_failures_after_expiry_lock_again(users, svc):
++    user = await users.save(_user(login_attempts=5, locked_until=_past()))
++    await _attempts(svc, user, 4)
++    assert not (await users.get_by_id(user.user_id)).is_locked()
++    await _attempts(svc, user, 1)
++    stored = await users.get_by_id(user.user_id)
++    assert stored.is_locked() and stored.login_attempts == 5
++
++
++async def test_mvp_215_store_failures_during_an_active_lock_do_not_extend_it(users, svc):
++    until = _future()
++    user = await users.save(_user(login_attempts=5, locked_until=until))
++    await _attempts(svc, user, 3)
++    stored = await users.get_by_id(user.user_id)
++    assert (stored.login_attempts, stored.locked_until) == (5, until)
++
++
++# --- The Google callback lets "Email verification required" pass, so the lock must win over it ---
++
++
++async def test_mvp_219_google_callback_refuses_a_locked_pending_account():
++    email = "locked-pending@example.com"
++    app = _build_oauth_app(store=InMemoryOAuthStateStore(), verifier=_stub_verifier_for(email))
++    with TestClient(app) as client:
++        # Verified but not yet active, so the callback does not activate the account.
++        await app.state.service.user_repository.save(_user(
++            email=email, status=AccountStatus.PENDING_VERIFICATION, login_attempts=5, locked_until=_future()))
++        start = client.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
++        response = client.get("/api/v1/auth/oauth/google/callback", params={"code": "c-1", "state": state},
++                              follow_redirects=False)
++    assert response.status_code == 403, response.text
++    assert "access_token" not in response.json()
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index 123c227..0819856 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -172,7 +172,8 @@ CALLERS = {
+     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
+                {"display_name", "updated_at"}),
+     _good_attempt: (ATTEMPT, ("ok", "refused", "refused"), set()),
+-    _bad_attempt: ({"login_attempts", "updated_at"}, ("done", "done", "done"), {"login_attempts", "updated_at"}),
++    _bad_attempt: ({"login_attempts", "locked_until", "updated_at"}, ("done", "done", "done"),
++                   {"login_attempts", "locked_until", "updated_at"}),
+     _password: ({"password_hash", "updated_at"}, ("ok", "CHANGE_FAILED", "USER_NOT_FOUND"), set()),
+     _verify: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
+     _verify_by_link_only: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_215_lockout_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_215_lockout_pg.py
+new file mode 100644
+index 0000000..53acf17
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_215_lockout_pg.py
+@@ -0,0 +1,104 @@
++"""MVP-215: on Postgres, as solace_app, an expired lock restarts the failure count and an active lock never moves.
++
++``services/user-service/tests/test_mvp_215_lockout_state.py`` holds the same checks on the entity and in memory.
++"""
++from __future__ import annotations
++
++import asyncio
++from datetime import timedelta
++from types import SimpleNamespace
++
++import pytest
++import pytest_asyncio
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++EXPIRED = "login_attempts = 5, locked_until = now() - interval '1 second'"
++LOCKED = "login_attempts = 5, locked_until = now() + interval '10 minutes'"
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def env(us, cpm_default, superuser_conn, seed_user) -> SimpleNamespace:
++    users = us.mod("infrastructure.postgres_repository").PostgresUserRepository()
++    svc = us.mod("domain.service").UserService(
++        user_repository=users,
++        preferences_repository=us.mod("infrastructure.postgres_repository").PostgresUserPreferencesRepository())
++    uid = await seed_user(role="user", status="active", locale="en-US", email_verified=True)
++
++    async def change(columns: str) -> None:
++        await superuser_conn.execute(f"UPDATE users SET {columns} WHERE id = $1", uid)  # noqa: S608
++
++    async def lock() -> SimpleNamespace:
++        """The stored lock, and how long it still runs by the database's clock."""
++        return SimpleNamespace(**dict(await superuser_conn.fetchrow(
++            "SELECT login_attempts AS attempts, locked_until AS until, locked_until - now() AS left "
++            "FROM users WHERE id = $1", uid)))
++
++    async def fail(times: int = 1) -> None:
++        for _ in range(times):
++            await svc.record_login_attempt(uid, success=False)
++
++    return SimpleNamespace(svc=svc, uid=uid, conn=superuser_conn, change=change, lock=lock, fail=fail)
++
++
++async def _overlapping_failures(env, columns: str, count: int) -> None:
++    """Start ``count`` failures while a change of ``columns`` is not committed yet; commit once they all wait for it."""
++    async with env.conn.transaction():
++        await env.change(columns)
++        tasks = [asyncio.create_task(env.fail()) for _ in range(count)]
++        try:
++            async with asyncio.timeout(30):
++                while await env.conn.fetchval("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted") < count:
++                    await asyncio.sleep(0.02)
++        except BaseException:
++            for task in tasks:
++                task.cancel()
++            raise
++    await asyncio.gather(*tasks)
++
++
++def _full_lock(left: timedelta) -> bool:
++    return timedelta(minutes=29) < left <= timedelta(minutes=30)
++
++
++async def test_mvp_215_one_wrong_password_after_expiry_does_not_lock_again(env) -> None:
++    await env.change(EXPIRED)
++    await env.fail()
++    lock = await env.lock()
++    assert (lock.attempts, lock.until) == (1, None)
++    assert await env.svc.record_login_attempt(env.uid, success=True) is True
++
++
++async def test_mvp_215_five_new_failures_after_expiry_lock_again(env) -> None:
++    await env.change(EXPIRED)
++    await env.fail(4)
++    lock = await env.lock()
++    assert (lock.attempts, lock.until) == (4, None)
++    await env.fail()
++    lock = await env.lock()
++    assert lock.attempts == 5 and _full_lock(lock.left)
++
++
++async def test_mvp_215_failures_during_an_active_lock_do_not_extend_it(env) -> None:
++    await env.change(LOCKED)
++    before = await env.lock()
++    await env.fail(3)
++    after = await env.lock()
++    assert (after.attempts, after.until) == (5, before.until)
++
++
++async def test_mvp_215_failures_that_waited_for_the_lock_do_not_extend_it(env) -> None:
++    await _overlapping_failures(env, LOCKED, 3)
++    lock = await env.lock()
++    assert lock.attempts == 5 and lock.left <= timedelta(minutes=10)
++
++
++async def test_mvp_215_parallel_failures_after_expiry_all_count_and_lock(env) -> None:
++    await _overlapping_failures(env, EXPIRED, 5)
++    lock = await env.lock()
++    assert lock.attempts == 5 and _full_lock(lock.left)
++
++
++async def test_mvp_215_parallel_failures_after_expiry_below_the_limit_do_not_lock(env) -> None:
++    await _overlapping_failures(env, EXPIRED, 4)
++    lock = await env.lock()
++    assert (lock.attempts, lock.until) == (4, None)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 0eb70be..f7766d1 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -159,7 +159,8 @@ CALLERS = {
+     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
+                {"display_name", "updated_at"}),
+     _good_attempt: (ATTEMPT, ("ok", "refused", "refused"), set()),
+-    _bad_attempt: ({"login_attempts", "updated_at"}, ("done", "done", "done"), {"login_attempts", "updated_at"}),
++    _bad_attempt: ({"login_attempts", "locked_until", "updated_at"}, ("done", "done", "done"),
++                   {"login_attempts", "locked_until", "updated_at"}),
+     _password: ({"password_hash", "updated_at"}, ("ok", "CHANGE_FAILED", "USER_NOT_FOUND"), set()),
+     _verify: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
+     _verify_by_link_only: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),

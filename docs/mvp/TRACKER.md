@@ -13,14 +13,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 178 | 10 | 29 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 176 | 11 | 30 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 22 | 0 |
-| W3 | 0 / 24 | 0 / 40 | 7 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 23 | 0 |
+| W3 | 0 / 24 | 0 / 40 | 8 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
 
@@ -239,7 +239,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| [WS-14.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1411-slot-012-w2-body-ciphertext-width-pii-columns-the-email-blind-index-and-the-consent-document-version) | Slot 012 (W2 body): ciphertext-width PII columns, the email blind index and the consent document version | medium | standard | Sonnet | yes | - | MVP-218, MVP-220 | `todo` |  |
+| [WS-14.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1411-slot-012-w2-body-ciphertext-width-pii-columns-the-email-blind-index-and-the-consent-document-version) | Slot 012 (W2 body): ciphertext-width PII columns, the email blind index and the consent document version | medium | standard | Sonnet | yes | - | MVP-218, MVP-220 | `in-progress` | stacked on held patches |
 | [WS-17.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-173-slot-018-puts-every-memory-phi-table-under-rls-and-records-the-user_facts-decision) | Slot 018 puts every memory PHI table under RLS and records the user_facts decision | high | security-critical | Opus | yes | - | MVP-060, MVP-062 | `review` | built and reviewed clean, tree a077314; held patch until the W1 barrier |
 | [WS-02.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-02-data-platform-schema.md#task-ws-028-pool-sizes-that-fit-a-stock-postgres-max_connections) | Pool sizes that fit a stock Postgres max_connections | medium | standard | Sonnet | yes | - | MVP-140 | `todo` |  |
 | [WS-09.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-097-phi-field-codec-if-13) | PHI field codec (IF-13) | high | security-critical | Opus | no | - | MVP-055, MVP-187 | `review` | built and reviewed clean, tree 4372acd; held patch until the W1 barrier |
@@ -262,7 +262,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-16.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-163-screen-every-diagnosis-message-with-the-shared-lexicon-before-any-llm-call-and-keep-the-flags-when-reasoning-times-out) | Screen every diagnosis message with the shared lexicon before any LLM call and keep the flags when reasoning times out | high | safety-critical | Opus | no | - | MVP-046, MVP-047 | `todo` |  |
 | [WS-16.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-164-self-harm-symptoms-and-llm-reported-ideation-raise-the-turns-risk-and-llm-failures-are-visible) | Self-harm symptoms and LLM-reported ideation raise the turn's risk, and LLM failures are visible | high | safety-critical | Opus | no | WS-16.3 | MVP-049 | `todo` |  |
-| [WS-08.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-081-lockout-state-machine-an-expired-lock-resets-the-counter-and-a-lock-is-checked-before-verification-state) | Lockout state machine: an expired lock resets the counter and a lock is checked before verification state | medium | security-critical | Opus | no | - | MVP-215, MVP-219 | `in-progress` | early W2 task |
+| [WS-08.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-081-lockout-state-machine-an-expired-lock-resets-the-counter-and-a-lock-is-checked-before-verification-state) | Lockout state machine: an expired lock resets the counter and a lock is checked before verification state | medium | security-critical | Opus | no | - | MVP-215, MVP-219 | `review` | built and reviewed clean, tree 66da7de; held patch until the W1 barrier |
 | [WS-15.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-154-screen-every-therapy-message-with-the-shared-lexicon-before-any-memory-or-llm-io) | Screen every therapy message with the shared lexicon before any memory or LLM I/O | medium | safety-critical | Opus | no | - | MVP-195, MVP-321 | `todo` |  |
 | [WS-16.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-165-publish-at-most-one-categories-only-safetycrisisdetected-per-turn-with-the-turn-id-from-assess-and-extract-symptoms) | Publish at most one categories-only `safety.crisis.detected` per turn, with the turn id, from `/assess` and `/extract-symptoms` | medium | safety-critical | Opus | no | WS-16.4 | MVP-121, MVP-253, MVP-260, MVP-262 | `todo` |  |
 | [WS-08.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-082-login-refuses-unverified-accounts-in-every-strict-environment-and-never-lets-a-lock-through-verify-email-takes-the-emailed-token) | Login refuses unverified accounts in every strict environment and never lets a lock through; verify-email takes the emailed token | medium | security-critical | Opus | no | WS-08.1 | MVP-213, MVP-219 | `todo` |  |
@@ -351,7 +351,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-09.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0916-audit-chain-verify-cli-for-the-e2e-suite-and-the-nightly-job) | Audit chain verify CLI for the E2E suite and the nightly job | blocker | security-critical | Opus | yes | WS-09.11, WS-09.12 | MVP-091 | `in-progress` | early W3 task, stacked on held patches |
 | [WS-09.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0917-salt-only-crisis-pseudonym-for-erased-users-crisis-records) | Salt-only crisis pseudonym for erased users' crisis records | blocker | security-critical | Opus | no | - | MVP-029, MVP-089 | `in-progress` | early W3 task, stacked on held patches |
 | [WS-14.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1413-if-16-erasure-consumer-helper-for-every-phi-service) | IF-16 erasure consumer helper for every PHI service | blocker | security-critical | Opus | no | WS-06.11, WS-09.11 | MVP-029 | `todo` |  |
-| [WS-14.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1414-slot-012-w3-body-erasure-requests-and-per-service-completions) | Slot 012 (W3 body): erasure requests and per-service completions | blocker | standard | Sonnet | yes | - | MVP-029 | `todo` |  |
+| [WS-14.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1414-slot-012-w3-body-erasure-requests-and-per-service-completions) | Slot 012 (W3 body): erasure requests and per-service completions | blocker | standard | Sonnet | yes | - | MVP-029 | `in-progress` | stacked on held patches |
 
 ### W3 Phase B (services): 40 tasks
 
