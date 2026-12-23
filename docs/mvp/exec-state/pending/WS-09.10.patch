@@ -1,0 +1,400 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.10-report.md b/docs/mvp/exec-state/reports/WS-09.10-report.md
+new file mode 100644
+index 0000000..9ac7adf
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.10-report.md
+@@ -0,0 +1,87 @@
++# WS-09.10 report: slot 011, append-only `audit_events`
++
++Status: done (early W3 task, to be kept as a held patch until W1 and W2 close).
++Base tree `95e2b33d8e6e1d5a7b2bf8bbf162c3a509906d14`. The head tree is in the dispatch result.
++
++## Files
++
++- `migrations/versions/011_audit_trail.py`: `upgrade()`, `downgrade()`, first docstring line, the unused `sa` import.
++- `tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_events_schema.py` (new, 8 cases).
++
++## RED
++
++`SOLACE_REQUIRE_REALINFRA=1 pytest tests/realinfra/phi-codec-audit-llm`, slot still empty:
++`8 failed in 27.03s`. Cause: `UndefinedTableError: relation "audit_events" does not exist`; the catalogue
++assertions found nothing.
++
++## GREEN
++
++Same command after the change: `8 passed in 25.35s`.
++
++Mutations, on a copy. Unchanged: 8 passed. Each of these fails at least one case: no REVOKE (2), no UPDATE rule (4),
++no DELETE rule (4), a trigger that does not raise (2), `request_id VARCHAR(64)` (2), `GRANT ALL` on the sequence (1),
++function left behind by the downgrade (1). A foreign-key mutant failed every case and gave no summary line: it
++probably broke the migration itself, so it proves nothing about the "no foreign key" assertion.
++
++## Regression
++
++- `tests/migrations`: 141 passed (286.80s), files unedited. `test_mvp_041_audit_events_is_append_only_when_present`
++  is no longer vacuous.
++- `tests/realinfra tests/test_syntax_and_imports.py`: 355 passed (841.47s). A first run hit the 595 s shell limit and
++  was interrupted without a result; this is the full re-run.
++- `ruff check` on both files: clean.
++
++## Proposed rulings
++
++1. Keep the `DO INSTEAD NOTHING` rules beside the privileges - D-10 names them and later briefs drop them by name -
++   cost if wrong: replace them with a raising trigger. Effect: UPDATE and DELETE report 0 rows without an error, for
++   `solace_app` too. The brief's `InsufficientPrivilegeError` assertion for these two was therefore replaced: 0 rows
++   with the rules in place, the privilege error once the rules are gone, and the privileges read from the catalogue.
++2. `request_id` and `correlation_id` are `VARCHAR(128)`, not 64 - the runtime accepts an `X-Request-ID` of 128
++   characters, and a caller could otherwise keep an access out of the trail - cost if wrong: wider columns.
++3. The tests write to private databases, not the shared `solace` one - their rows have a dummy hash and would break
++   the chain that later audit tests verify in the same session - cost if wrong: a few seconds per run.
++
++## Hand-offs
++
++- WS-09.11 and every later writer: no `INSERT ... ON CONFLICT` on `audit_events` (PostgreSQL refuses it on a table with
++  an UPDATE rule; from the readiness notes, not tested here).
++- WS-09.11: cut `request_id` and `correlation_id` at 128, not 64.
++- Controller, on landing: recreate every database that is already at or past 011 (`docker compose down -v`). The
++  revision id does not change, so the schema check cannot see that the table is missing.
++- Closes the tracker note from WS-02.3 and R-02.6 (revoke UPDATE, DELETE and TRUNCATE).
++
++## Concerns
++
++- The table owner or a superuser can still drop the rules or the trigger; only the HMAC chain (WS-09.11) shows that.
++- `downgrade()` below 011 destroys the trail, against the 6-year retention. It is only for development unless the table
++  is exported first.
++
++## Not verified
++
++- No real writer, hash chain, backup or restore of this table (WS-09.11, WS-09.12, WS-09.16).
++- The compose stack was not started. Unit suites of the services were not run: no service code uses the table yet.
++
++## Fix round 1
++
++Base tree `40769423f95abfbe5c80ad264688230513361d8a`. Only the test file and this report changed; the migration did not.
++
++**WS-09.10-R0-SPEC-1 (closed).** The schema case now compares the full set of triggers on `audit_events` (name, function,
++enabled) and the full set of rules (name, UPDATE or DELETE, enabled). The class was "a name that a later task uses and
++no test states": the function name was stated only in the downgrade case, the rule names only through `DROP RULE`.
++
++RED: the migration already has the right names, so the new assertions pass on it. They were shown to fail on mutants of
++a copy (`cp -r`, since removed):
++
++| Mutant | Cases run | Result |
++|---|---|---|
++| none | schema case | 1 passed |
++| trigger renamed to `x_trunc` (the finding's mutant) | whole file | 1 failed (the schema case), 7 passed |
++| UPDATE rule renamed | schema case | 1 failed |
++| DELETE rule renamed | schema case | 1 failed |
++| truncate function renamed | schema case | 1 failed |
++
++No mutant was run for a disabled trigger or rule.
++
++GREEN and regression, real PostgreSQL: `tests/realinfra/phi-codec-audit-llm` 8 passed (33.46s); `tests/migrations`
++141 passed (359.40s). `ruff check` on both files: clean. The rest of `tests/realinfra` was not run again.
+diff --git a/migrations/versions/011_audit_trail.py b/migrations/versions/011_audit_trail.py
+index c2b73cb..1cdb332 100644
+--- a/migrations/versions/011_audit_trail.py
++++ b/migrations/versions/011_audit_trail.py
+@@ -1,4 +1,4 @@
+-"""Slot 011: the audit trail. Empty until filled.
++"""Slot 011: the audit trail (the append-only ``audit_events`` table).
+ 
+ Revision ID: 011_audit_trail
+ Revises: 010_event_plane
+@@ -23,8 +23,7 @@ is created ``WITH (security_invoker = true)``.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++from alembic import context, op
+ 
+ # Alembic identifiers
+ revision = "011_audit_trail"
+@@ -39,8 +38,73 @@ def _is_postgres() -> bool:
+ 
+ 
+ def upgrade() -> None:
+-    pass
++    # MVP-091 / MVP-345 (WS-09.10): the one durable audit store (IF-14, D-10). Rows hold ids and action codes
++    # only. subject_user_id has no foreign key, so deleting a user never touches the trail. request_id and
++    # correlation_id are as wide as the longest X-Request-ID the runtime accepts, so no caller can keep its own
++    # access out of the trail with a long one.
++    if not _is_postgres():
++        return
++    op.execute(
++        """
++        CREATE TABLE audit_events (
++            chain_seq BIGSERIAL PRIMARY KEY,
++            event_id UUID NOT NULL UNIQUE,
++            occurred_at TIMESTAMPTZ NOT NULL,
++            writer_service VARCHAR(64) NOT NULL,
++            event_type VARCHAR(64) NOT NULL,
++            actor_id VARCHAR(128) NOT NULL,
++            actor_type VARCHAR(16) NOT NULL CHECK (actor_type IN ('user', 'service', 'system')),
++            action VARCHAR(128) NOT NULL,
++            outcome VARCHAR(16) NOT NULL,
++            resource_type VARCHAR(64) NOT NULL,
++            resource_id VARCHAR(128),
++            subject_user_id UUID,
++            request_id VARCHAR(128),
++            correlation_id VARCHAR(128),
++            details JSONB NOT NULL DEFAULT '{}'::jsonb,
++            details_sha256 CHAR(64) NOT NULL,
++            hmac_key_id VARCHAR(32) NOT NULL,
++            previous_hash CHAR(64),
++            event_hash CHAR(64) NOT NULL
++        )
++        """
++    )
++    op.execute("CREATE INDEX ix_audit_events_subject ON audit_events (subject_user_id, occurred_at)")
++    op.execute("CREATE INDEX ix_audit_events_type_time ON audit_events (event_type, occurred_at)")
++    op.execute("CREATE INDEX ix_audit_events_writer ON audit_events (writer_service, chain_seq)")
++
++    # Append-only for solace_app by privilege: 009's default privileges also granted UPDATE and DELETE.
++    op.execute("REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM solace_app")
++    op.execute("GRANT SELECT, INSERT ON audit_events TO solace_app")
++    op.execute("GRANT USAGE, SELECT ON SEQUENCE audit_events_chain_seq_seq TO solace_app")
++
++    # And for the owner and a superuser, whom no privilege stops. A rewritten statement reports 0 rows without an
++    # error, for solace_app too (the rewrite comes before the privilege check). INSERT ... ON CONFLICT is not
++    # possible on a table with an UPDATE rule.
++    op.execute("CREATE RULE audit_events_no_update AS ON UPDATE TO audit_events DO INSTEAD NOTHING")
++    op.execute("CREATE RULE audit_events_no_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING")
++    op.execute(
++        """
++        CREATE FUNCTION audit_events_reject_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
++        BEGIN
++            RAISE EXCEPTION 'audit_events is append-only';
++        END
++        $$
++        """
++    )
++    op.execute(
++        "CREATE TRIGGER audit_events_no_truncate BEFORE TRUNCATE ON audit_events "
++        "FOR EACH STATEMENT EXECUTE FUNCTION audit_events_reject_truncate()"
++    )
++    op.execute(
++        "COMMENT ON TABLE audit_events IS 'Append-only audit trail with one HMAC chain (IF-14, D-10). "
++        "Ids and action codes only, no PHI. Keep for 6 years.'"
++    )
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    # Destroys the trail. The table's indexes, rules, trigger and sequence go with it; the function does not.
++    if not _is_postgres():
++        return
++    op.execute("DROP TABLE audit_events")
++    op.execute("DROP FUNCTION audit_events_reject_truncate()")
+diff --git a/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_events_schema.py b/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_events_schema.py
+new file mode 100644
+index 0000000..5102759
+--- /dev/null
++++ b/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_events_schema.py
+@@ -0,0 +1,205 @@
++"""MVP-091 / MVP-345: slot 011 creates an append-only audit_events table on real PostgreSQL.
++
++Every row goes into a private database: these rows carry no real HMAC, so in the session's shared database they would
++break the chain that the later audit tests verify.
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import subprocess
++import sys
++import uuid
++from pathlib import Path
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.asyncio(loop_scope="session")]
++
++ROOT = Path(__file__).resolve().parents[3]
++
++_INSERT = (
++    "INSERT INTO audit_events (chain_seq, event_id, occurred_at, writer_service, event_type, actor_id, actor_type,"
++    " action, outcome, resource_type, request_id, correlation_id, details, details_sha256, hmac_key_id, event_hash)"
++    " VALUES (nextval('audit_events_chain_seq_seq'), COALESCE($1, gen_random_uuid()), now(), 'schema-test',"
++    " 'phi_read', 'u-1', $2, 'GET /x', 'success', 'test', $3, $3, '{}'::jsonb, repeat('0', 64), 'kid',"
++    " repeat('a', 64))"
++)
++
++# column -> (type, NOT NULL, default)
++EXPECTED_COLUMNS = {
++    "chain_seq": ("bigint", True, "nextval('audit_events_chain_seq_seq'::regclass)"),
++    "event_id": ("uuid", True, None),
++    "occurred_at": ("timestamp with time zone", True, None),
++    "writer_service": ("character varying(64)", True, None),
++    "event_type": ("character varying(64)", True, None),
++    "actor_id": ("character varying(128)", True, None),
++    "actor_type": ("character varying(16)", True, None),
++    "action": ("character varying(128)", True, None),
++    "outcome": ("character varying(16)", True, None),
++    "resource_type": ("character varying(64)", True, None),
++    "resource_id": ("character varying(128)", False, None),
++    "subject_user_id": ("uuid", False, None),
++    "request_id": ("character varying(128)", False, None),
++    "correlation_id": ("character varying(128)", False, None),
++    "details": ("jsonb", True, "'{}'::jsonb"),
++    "details_sha256": ("character(64)", True, None),
++    "hmac_key_id": ("character varying(32)", True, None),
++    "previous_hash": ("character(64)", False, None),
++    "event_hash": ("character(64)", True, None),
++}
++
++
++async def _insert(conn: asyncpg.Connection, *, event_id: uuid.UUID | None = None, actor_type: str = "user",
++                  request_id: str | None = None) -> None:
++    await conn.execute(_INSERT, event_id, actor_type, request_id)
++
++
++@pytest_asyncio.fixture(scope="module", loop_scope="session")
++async def audit_db(pg_migrated):
++    return await pg_migrated.create_database(f"audit091_{uuid.uuid4().hex[:8]}")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def superuser(audit_db):
++    conn = await asyncpg.connect(audit_db.dsn_superuser, timeout=30)
++    try:
++        yield conn
++    finally:
++        await conn.close()
++
++
++async def test_mvp_091_slot_011_creates_exactly_the_specified_table(superuser):
++    columns = {r["attname"]: (r["type"], r["attnotnull"], r["default"]) for r in await superuser.fetch(
++        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, "
++        "pg_get_expr(d.adbin, d.adrelid) AS default FROM pg_attribute a "
++        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
++        "WHERE a.attrelid = to_regclass('public.audit_events') AND a.attnum > 0 AND NOT a.attisdropped")}
++    assert columns == EXPECTED_COLUMNS
++    indexes = {r["indexname"]: r["indexdef"].split(" USING ")[1] for r in await superuser.fetch(
++        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'audit_events'")}
++    assert indexes == {
++        "audit_events_pkey": "btree (chain_seq)",
++        "audit_events_event_id_key": "btree (event_id)",
++        "ix_audit_events_subject": "btree (subject_user_id, occurred_at)",
++        "ix_audit_events_type_time": "btree (event_type, occurred_at)",
++        "ix_audit_events_writer": "btree (writer_service, chain_seq)",
++    }
++    # No foreign key: a hard-deleted user must leave the trail untouched.
++    assert {r["contype"] for r in await superuser.fetch(
++        "SELECT contype::text FROM pg_constraint WHERE conrelid = 'public.audit_events'::regclass")} == {"p", "u", "c"}
++    # Later tasks disable the trigger and drop the rules by name. ev_type: '2' is UPDATE, '4' is DELETE; 'O' is enabled.
++    assert {(r["tgname"], r["function"], r["enabled"]) for r in await superuser.fetch(
++        "SELECT tgname, tgfoid::regproc::text AS function, tgenabled::text AS enabled FROM pg_trigger "
++        "WHERE tgrelid = 'public.audit_events'::regclass AND NOT tgisinternal")} == {
++        ("audit_events_no_truncate", "audit_events_reject_truncate", "O")}
++    assert {(r["rulename"], r["event"], r["enabled"]) for r in await superuser.fetch(
++        "SELECT rulename, ev_type::text AS event, ev_enabled::text AS enabled FROM pg_rewrite "
++        "WHERE ev_class = 'public.audit_events'::regclass")} == {
++        ("audit_events_no_update", "2", "O"), ("audit_events_no_delete", "4", "O")}
++    comment = await superuser.fetchval("SELECT obj_description('public.audit_events'::regclass)")
++    assert "IF-14" in comment and "D-10" in comment
++
++
++async def test_mvp_091_solace_app_may_only_insert_and_select(audit_db, superuser):
++    privileges = {r["p"] for r in await superuser.fetch(
++        "SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p "
++        "WHERE has_table_privilege('solace_app', 'audit_events', p)")}
++    assert privileges == {"SELECT", "INSERT"}
++    # setval() needs UPDATE on the sequence; the app role may only draw the next number.
++    assert {r["p"] for r in await superuser.fetch(
++        "SELECT p FROM unnest(ARRAY['USAGE','SELECT','UPDATE']) AS p "
++        "WHERE has_sequence_privilege('solace_app', 'audit_events_chain_seq_seq', p)")} == {"USAGE", "SELECT"}
++    async with audit_db.app_pool.acquire() as conn:
++        assert await conn.fetchval("SELECT current_user") == "solace_app"
++        await _insert(conn)
++        rows = await conn.fetch("SELECT * FROM audit_events ORDER BY chain_seq")
++        assert len(rows) >= 1
++        # The rules drop both statements before the executor checks privileges, so they report 0 rows, no error.
++        assert await conn.execute("UPDATE audit_events SET actor_id = 'x'") == "UPDATE 0"
++        assert await conn.execute("DELETE FROM audit_events") == "DELETE 0"
++        with pytest.raises(asyncpg.InsufficientPrivilegeError):
++            await conn.execute("TRUNCATE audit_events")
++        assert await conn.fetch("SELECT * FROM audit_events ORDER BY chain_seq") == rows
++
++
++async def test_mvp_091_solace_app_is_refused_even_without_the_rules(superuser):
++    """The privileges hold on their own: with both rules gone, solace_app still cannot rewrite the trail."""
++    transaction = superuser.transaction()
++    await transaction.start()  # rolled back: the rules stay for the other tests
++    try:
++        await _insert(superuser)
++        await superuser.execute("DROP RULE audit_events_no_update ON audit_events")
++        await superuser.execute("DROP RULE audit_events_no_delete ON audit_events")
++        await superuser.execute("SET LOCAL ROLE solace_app")
++        for statement in ("UPDATE audit_events SET actor_id = 'x'", "DELETE FROM audit_events"):
++            with pytest.raises(asyncpg.InsufficientPrivilegeError):
++                async with superuser.transaction():
++                    await superuser.execute(statement)
++    finally:
++        await transaction.rollback()
++
++
++@pytest.mark.parametrize("role", ["superuser", "migrator"])
++async def test_mvp_345_owner_cannot_silently_rewrite_or_truncate(audit_db, role):
++    """The migrator owns the table and the superuser bypasses every privilege: the rules and the trigger hold both."""
++    conn = await asyncpg.connect(getattr(audit_db, f"dsn_{role}"), timeout=30)
++    try:
++        await _insert(conn)
++        rows_before = await conn.fetch("SELECT * FROM audit_events ORDER BY chain_seq")
++        assert await conn.execute("UPDATE audit_events SET actor_id = 'tampered'") == "UPDATE 0"
++        assert await conn.execute("DELETE FROM audit_events") == "DELETE 0"
++        with pytest.raises(asyncpg.RaiseError, match="audit_events is append-only"):
++            await conn.execute("TRUNCATE audit_events")
++        assert await conn.fetch("SELECT * FROM audit_events ORDER BY chain_seq") == rows_before
++    finally:
++        await conn.close()
++
++
++async def test_mvp_345_an_event_id_is_stored_once_and_the_actor_type_is_known(audit_db):
++    async with audit_db.app_pool.acquire() as conn:
++        event_id = uuid.uuid4()
++        await _insert(conn, event_id=event_id)
++        with pytest.raises(asyncpg.UniqueViolationError):
++            await _insert(conn, event_id=event_id)
++        for actor_type in ("user", "service", "system"):
++            await _insert(conn, actor_type=actor_type)
++        with pytest.raises(asyncpg.CheckViolationError):
++            await _insert(conn, actor_type="robot")
++
++
++async def test_mvp_091_the_longest_accepted_request_id_is_stored(audit_db):
++    """The runtime accepts an X-Request-ID of 128 characters; a narrower column would lose that caller's audit row."""
++    request_id = "r" * 128
++    async with audit_db.app_pool.acquire() as conn:
++        await _insert(conn, request_id=request_id)
++        assert await conn.fetchval("SELECT count(*) FROM audit_events WHERE request_id = $1 AND correlation_id = $1",
++                                   request_id) == 1
++
++
++async def test_mvp_091_downgrade_removes_the_table_and_the_function(pg_migrated):
++    db = await pg_migrated.create_database(f"audit091_down_{uuid.uuid4().hex[:8]}", migrate_to="011_audit_trail")
++
++    def migrate(command: str, target: str) -> None:
++        env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL_FILE"}
++        env.update(DATABASE_URL=db.dsn_migrator, ENVIRONMENT="test",
++                   PYTHONPATH=os.pathsep.join((str(ROOT), str(ROOT / "src"))))
++        proc = subprocess.run([sys.executable, "-m", "scripts.db.migrate", command, target],  # noqa: S603 - fixed argv
++                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
++        assert proc.returncode == 0, f"{command} {target} failed with exit code {proc.returncode}"
++
++    async def objects() -> set[str]:
++        (row,) = await db.superuser_fetch(
++            "SELECT to_regclass('public.audit_events')::text AS a, "
++            "to_regclass('public.audit_events_chain_seq_seq')::text AS b, "
++            "to_regproc('public.audit_events_reject_truncate')::text AS c")
++        return {v for v in row.values() if v is not None}
++
++    everything = {"audit_events", "audit_events_chain_seq_seq", "audit_events_reject_truncate"}
++    assert await objects() == everything
++    await asyncio.to_thread(migrate, "downgrade", "010_event_plane")
++    assert await objects() == set()
++    await asyncio.to_thread(migrate, "upgrade", "011_audit_trail")
++    assert await objects() == everything

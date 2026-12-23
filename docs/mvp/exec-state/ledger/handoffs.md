@@ -432,3 +432,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.12) WS-15.18 (W5, proposed owner; its brief does not mention this, so it must be added): make severity optional in the treatment-plan response, or mark severity and modality as unassessed. Derive nothing clinical from a default, and make the planner-off path use the severity, PHQ-9 score and modality the caller supplied (it ignores them today). The treatment_plans.severity column (NOT NULL today) and postgres_repository.py:326 (an empty value reads back as MODERATE) must follow.
 - [ ] (from WS-15.12) Register: add WS-15.18 to the MVP-202 row, which lists only WS-15.12.
 - [ ] (from WS-15.12) Unowned therapy defects: the severity_session_multiplier keys never match the enum values. With the planner on, start_session raises AttributeError for severity None and ValueError for an unknown severity or modality string.
+- [ ] (from WS-09.10) WS-09.11 and every later writer: no INSERT ... ON CONFLICT on audit_events, because the table has an UPDATE rule.
+- [ ] (from WS-09.10) WS-09.11: request_id and correlation_id are VARCHAR(128); cut them at 128, not 64.
+- [ ] (from WS-09.10) Later audit tests in tests/realinfra: write rows with dummy hashes only to a private database (pg_migrated.create_database), or they break the chain in the shared one.
+- [ ] (from WS-18.3) WS-18.4: after a conflict the stored profile id can differ from the in-memory one, so read by user_id only. WS-09.7 must land first, or the phi_codec fixture raises ModuleNotFoundError.
+- [ ] (from WS-18.3) WS-18.12: write the tombstone with ON CONFLICT DO NOTHING inside acting_as_user, consider revoking UPDATE and DELETE from solace_app, and test that an erased profile cannot come back.

@@ -1,0 +1,348 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.3-report.md b/docs/mvp/exec-state/reports/WS-18.3-report.md
+new file mode 100644
+index 0000000..5341536
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.3-report.md
+@@ -0,0 +1,43 @@
++# WS-18.3: slot 021 (one profile per user, RLS-isolated erasure tombstone)
++
++Status: DONE. Base tree `680b54d228c00f975640697020f59f07c2c55d5f`; head is the "WS-18.3:head" checkpoint.
++
++## Files
++- `migrations/versions/021_personality_analytics.py`: unique index `uq_personality_profiles_user_id`; table `personality_erasure_tombstones (user_id PK, FK users ON DELETE CASCADE, erased_at)` with RLS enabled and forced and the 009 predicate for USING and WITH CHECK. `downgrade()` removes them in reverse. Both return early off Postgres. 001's plain `ix_personality_profiles_user_id` stays. Docstring title and imports tidied; revision ids unchanged.
++- `tests/realinfra/personality-analytics/conftest.py` (new): `superuser_conn`, `seed_users`, `cpm_default`, `phi_codec`.
++- `tests/realinfra/personality-analytics/test_mvp_021_personality_slot.py` (new): the brief's 3 tests, the 3 from the readiness file, and 3 more (upsert by `user_id` as `solace_app`, index names, exact tombstone columns and keys).
++
++## RED (slot empty, `SOLACE_REQUIRE_REALINFRA=1`): 9 failed
++- One profile per user: `DID NOT RAISE UniqueViolationError`. Upsert: `InvalidColumnReferenceError` (no unique constraint for ON CONFLICT). Index names: the unique index is missing.
++- RLS flags: the row is `None`. Columns: `[]`. The other four: `UndefinedTableError: relation "personality_erasure_tombstones" does not exist`.
++
++## GREEN and regression
++- `tests/realinfra/personality-analytics`: 9 passed.
++- `tests/migrations`: 141 passed (base round trip, downgrade to 011, RLS audit).
++- `services/personality_service/tests`: 390 passed.
++- ruff: clean on the three files.
++- Mutations on a copy: 9 of 9 killed (no ENABLE, no FORCE, USING true, WITH CHECK true, no NULLIF, index not unique, no cascade, downgrade keeps the index, downgrade keeps the table). Without FORCE, only the catalogue test fails: `solace_app` does not own the table, so no behaviour changes for it.
++- Fixtures: on a copy with `pending/WS-09.7.patch` applied, a throw-away probe (4 passed) showed that `phi_codec` encrypts, decrypts and is reset, that `cpm_default` logs in as `solace_app`, and that the session's `app_pool` stays usable afterwards.
++
++## Proposed rulings
++- Ruling: the unique index lands before the repository writes `ON CONFLICT (user_id)` (WS-18.4) - today's `save_profile` omits NOT NULL `encryption_key_id`, so every insert already fails and no working path breaks - cost if wrong: profiles stay in memory only until WS-18.4.
++- Ruling: `solace_app` keeps UPDATE and DELETE on the tombstones, limited by RLS to the user's own row - the brief asks for the default privileges - cost if wrong: a bug running as that user could remove the marker.
++- Ruling: `phi_codec` ships unused, with a lazy import - WS-09.7 is a held patch and WS-18.4 is the first user - cost if wrong: a small fixture fix in WS-18.4.
++- Ruling: `upgrade()` does not merge duplicate profiles; it fails if a user has two - deleting clinical rows in a migration is worse than stopping, and no deployed database exists - cost if wrong: one manual clean-up before the upgrade.
++
++## Hand-offs
++- Controller, at landing: a database already at `021_personality_analytics` does not get these objects, and the schema-head check cannot see it. Recreate every dev and E2E database (`docker compose down -v`).
++- Controller: tick the WS-14.4 hand-off for slot 021. Grants come only from 009's default privileges; no function, trigger or data is added.
++- WS-18.4: after a conflict the stored `id` can differ from the in-memory one; read by `user_id`. WS-09.7 must land first, or `phi_codec` raises `ModuleNotFoundError`.
++- WS-18.12: write the tombstone with `ON CONFLICT DO NOTHING`, inside `acting_as_user`. Consider revoking UPDATE and DELETE, and test that an erased profile cannot come back. The table alone blocks nothing: `save_profile` must check it.
++
++## Not verified
++- No service code reads or writes the tombstone table yet (WS-18.12).
++- The upgrade of a database that already holds duplicate profiles was not run.
++- Index build and lock time on a large table (built non-concurrently).
++
++## Fix round 1 (base tree `5d9a73233f7ca3f3dd579244c4fd8c0d3af0709c`; head is the "WS-18.3:fix1-head" checkpoint)
++- WS-18.3-R0-SPEC-1, closed. `test_slot021_tombstone_table_has_forced_rls_with_nullif` now fetches every policy on the table and asserts that there is exactly one: `personality_erasure_tombstones_by_user`, PERMISSIVE, for ALL commands, role `public`. The RLS flag and NULLIF assertions are kept. The other produced names (index, table, columns) were already pinned.
++- RED: the migration was already right, so the new assertion passes on it. It was shown to fail on a copy with a mutated slot. Policy renamed to `wrong_name`: 1 failed, 8 passed (the reviewer got 9 passed before this fix). Second policy added: 1 failed, 8 passed.
++- GREEN: `tests/realinfra/personality-analytics` 9 passed; `tests/migrations` 141 passed; `services/personality_service/tests` 390 passed; ruff clean.
++- Only the test file and this report changed. The migration and the conftest are as in round 0.
+diff --git a/migrations/versions/021_personality_analytics.py b/migrations/versions/021_personality_analytics.py
+index d3ec64d..1b523f2 100644
+--- a/migrations/versions/021_personality_analytics.py
++++ b/migrations/versions/021_personality_analytics.py
+@@ -1,4 +1,4 @@
+-"""Slot 021: personality and analytics. Empty until filled. The chain head.
++"""Slot 021: personality and analytics (one profile per user, erasure tombstones). The chain head.
+ 
+ Revision ID: 021_personality_analytics
+ Revises: 020_diagnosis
+@@ -22,8 +22,9 @@ is created ``WITH (security_invoker = true)``.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++import sqlalchemy as sa
++from alembic import context, op
++from sqlalchemy.dialects import postgresql
+ 
+ # Alembic identifiers
+ revision = "021_personality_analytics"
+@@ -31,6 +32,8 @@ down_revision = "020_diagnosis"
+ branch_labels = None
+ depends_on = None
+ 
++_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
++
+ 
+ def _is_postgres() -> bool:
+     bind = context.get_bind()
+@@ -38,8 +41,29 @@ def _is_postgres() -> bool:
+ 
+ 
+ def upgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    # MVP-080: one profile per user. ON CONFLICT (user_id) infers this index. 001's plain ix_..._user_id stays, so
++    # that downgrade() restores the earlier schema exactly.
++    op.create_index("uq_personality_profiles_user_id", "personality_profiles", ["user_id"], unique=True)
++    # MVP-172: an erased user's profile must not come back. Only who and when are kept (D-24), and only the user
++    # themself can write or read the row. DML for solace_app comes from 009.
++    op.create_table(
++        "personality_erasure_tombstones",
++        sa.Column("user_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
++        sa.Column("erased_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++    )
++    op.execute("ALTER TABLE personality_erasure_tombstones ENABLE ROW LEVEL SECURITY")
++    op.execute("ALTER TABLE personality_erasure_tombstones FORCE ROW LEVEL SECURITY")
++    op.execute("DROP POLICY IF EXISTS personality_erasure_tombstones_by_user ON personality_erasure_tombstones")
++    op.execute("CREATE POLICY personality_erasure_tombstones_by_user ON personality_erasure_tombstones "
++               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    op.execute("DROP POLICY IF EXISTS personality_erasure_tombstones_by_user ON personality_erasure_tombstones")
++    op.drop_table("personality_erasure_tombstones")
++    op.drop_index("uq_personality_profiles_user_id", table_name="personality_profiles")
+diff --git a/tests/realinfra/personality-analytics/conftest.py b/tests/realinfra/personality-analytics/conftest.py
+new file mode 100644
+index 0000000..4b63bee
+--- /dev/null
++++ b/tests/realinfra/personality-analytics/conftest.py
+@@ -0,0 +1,95 @@
++"""WS-18 real-infra fixtures on the IF-19 Postgres (used by WS-18.3, WS-18.4 and WS-18.12).
++
++* ``superuser_conn`` -> an asyncpg connection to ``pg_migrated.dsn_superuser`` (with the pool's JSON codec). Tests
++  seed and read back through it; the service itself never uses it.
++* ``seed_users`` -> ``async seed_users(n) -> list[UUID]``: synthetic users rows inserted as the superuser.
++* ``cpm_default`` -> ConnectionPoolManager's ``"default"`` pool built from ``POSTGRES_*`` exactly as a service
++  builds it, logging in as ``solace_app`` (NOSUPERUSER NOBYPASSRLS), so every repository query runs under RLS.
++  ``pg_migrated``'s own ``"default"`` registration is set aside for the test and put back afterwards, so later
++  tests in the session still use it.
++* ``phi_codec`` -> the process-wide PHI codec (IF-13, WS-09.7) built from synthetic ``ENCRYPTION_*`` values, and
++  dropped again afterwards.
++"""
++from __future__ import annotations
++
++import contextlib
++from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
++from pathlib import Path
++from typing import Any
++from urllib.parse import unquote, urlsplit
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager, init_connection
++
++_INSERT_USER = ("INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++                "VALUES ($1, now(), now(), 'none', $2, 'argon2-synthetic', 'Seed User')")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def superuser_conn(pg_migrated: Any) -> AsyncIterator[asyncpg.Connection]:
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser, timeout=30)
++    try:
++        await init_connection(conn)
++        yield conn
++    finally:
++        await conn.close()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def seed_users(superuser_conn: asyncpg.Connection) -> Callable[[int], Awaitable[list[UUID]]]:
++    async def _seed(n: int) -> list[UUID]:
++        user_ids = [uuid4() for _ in range(n)]
++        for user_id in user_ids:
++            await superuser_conn.execute(_INSERT_USER, user_id, f"seed-{user_id.hex}@test.invalid")
++        return user_ids
++
++    return _seed
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def cpm_default(pg_migrated: Any, monkeypatch: pytest.MonkeyPatch,
++                      tmp_path: Path) -> AsyncIterator[asyncpg.Pool]:
++    parts = urlsplit(pg_migrated.dsn_app)
++    monkeypatch.setenv("POSTGRES_HOST", parts.hostname or "")
++    monkeypatch.setenv("POSTGRES_PORT", str(parts.port))
++    monkeypatch.setenv("POSTGRES_USER", unquote(parts.username or ""))
++    monkeypatch.setenv("POSTGRES_PASSWORD", unquote(parts.password or ""))
++    monkeypatch.setenv("POSTGRES_DATABASE", unquote(parts.path.lstrip("/")))
++    monkeypatch.setenv("POSTGRES_SSL_MODE", "disable")
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    # pg_migrated's "default" registration is set aside (not closed): close_all_pools() below would otherwise
++    # close the session's app_pool under every later test that uses it.
++    kept = {store: getattr(ConnectionPoolManager, store).pop("default", None)
++            for store in ("_pools", "_pool_configs", "_locks")}
++    await ConnectionPoolManager.close_all_pools()
++    try:
++        with contextlib.chdir(tmp_path):  # POSTGRES_* only: no .env from the working directory
++            pool = await ConnectionPoolManager.get_pool("default")
++        yield pool
++    finally:
++        await ConnectionPoolManager.close_all_pools()
++        for store, value in kept.items():
++            if value is not None:
++                getattr(ConnectionPoolManager, store)["default"] = value
++
++
++@pytest.fixture
++def phi_codec(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Any]:
++    # Imported here: solace_security.phi_codec arrives with WS-09.7, and the slot 021 tests do not need it.
++    from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "search-salt-for-tests-0123456789")
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.delenv("ENCRYPTION_RETIRED_KEYS_JSON", raising=False)
++    reset_phi_codec()
++    try:
++        with contextlib.chdir(tmp_path):  # ENCRYPTION_* only: no .env from the working directory
++            codec = get_phi_codec()
++        yield codec
++    finally:
++        reset_phi_codec()
+diff --git a/tests/realinfra/personality-analytics/test_mvp_021_personality_slot.py b/tests/realinfra/personality-analytics/test_mvp_021_personality_slot.py
+new file mode 100644
+index 0000000..75a0681
+--- /dev/null
++++ b/tests/realinfra/personality-analytics/test_mvp_021_personality_slot.py
+@@ -0,0 +1,129 @@
++"""Slot 021: one personality profile per user and an RLS-isolated erasure tombstone (WS-18.3)."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import asyncpg
++import pytest
++
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++INSERT_PROFILE = ("INSERT INTO personality_profiles (id, user_id, created_at, updated_at, encryption_key_id) "
++                  "VALUES ($1, $2, now(), now(), 'test-k1')")
++INSERT_TOMBSTONE = "INSERT INTO personality_erasure_tombstones (user_id) VALUES ($1)"
++SELECT_TOMBSTONE = "SELECT erased_at FROM personality_erasure_tombstones WHERE user_id = $1"
++SET_USER = "SELECT set_config('app.current_user_id', $1, false)"
++
++
++async def test_slot021_allows_one_profile_per_user(superuser_conn, seed_users) -> None:
++    (user_id,) = await seed_users(1)
++    await superuser_conn.execute(INSERT_PROFILE, uuid4(), user_id)
++    with pytest.raises(asyncpg.UniqueViolationError):
++        await superuser_conn.execute(INSERT_PROFILE, uuid4(), user_id)
++
++
++async def test_slot021_profile_upsert_by_user_id_keeps_one_row_for_the_app_role(
++        cpm_default, seed_users, superuser_conn) -> None:
++    """The ``ON CONFLICT (user_id)`` that WS-18.4 writes needs the unique index and must pass RLS as the owner."""
++    (user_id,) = await seed_users(1)
++    upsert = INSERT_PROFILE + " ON CONFLICT (user_id) DO UPDATE SET assessment_count = 2"
++    with acting_as_user(user_id):
++        for _ in range(2):
++            async with ConnectionPoolManager.acquire("default") as conn:
++                await conn.execute(upsert, uuid4(), user_id)
++    rows = await superuser_conn.fetch("SELECT assessment_count FROM personality_profiles WHERE user_id = $1", user_id)
++    assert [r["assessment_count"] for r in rows] == [2]
++
++
++async def test_slot021_index_names_and_the_index_from_001_stay(superuser_conn) -> None:
++    rows = await superuser_conn.fetch(
++        "SELECT indexname, indexdef LIKE 'CREATE UNIQUE INDEX%' AS is_unique FROM pg_indexes "
++        "WHERE tablename = 'personality_profiles' AND indexdef LIKE '%(user_id)'")
++    assert {r["indexname"]: r["is_unique"] for r in rows} == {
++        "ix_personality_profiles_user_id": False, "uq_personality_profiles_user_id": True}
++
++
++async def test_slot021_tombstone_table_has_forced_rls_with_nullif(superuser_conn) -> None:
++    rows = await superuser_conn.fetch(
++        "SELECT c.relrowsecurity, c.relforcerowsecurity, p.policyname, p.permissive, p.cmd, p.roles::text[] AS roles, "
++        "p.qual, p.with_check FROM pg_class c JOIN pg_policies p ON p.tablename = c.relname "
++        "WHERE c.relname = 'personality_erasure_tombstones'")
++    # Exactly one policy: a second permissive one would be OR-ed with it and could open the table.
++    assert [(r["policyname"], r["permissive"], r["cmd"], r["roles"]) for r in rows] == [
++        ("personality_erasure_tombstones_by_user", "PERMISSIVE", "ALL", ["public"])]
++    (row,) = rows
++    assert row["relrowsecurity"] and row["relforcerowsecurity"]
++    assert "NULLIF" in row["qual"].upper() and "NULLIF" in row["with_check"].upper()
++
++
++async def test_slot021_tombstone_holds_only_the_user_id_and_the_erasure_time(superuser_conn) -> None:
++    """D-24: nothing else about an erased user is kept."""
++    columns = await superuser_conn.fetch(
++        "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns "
++        "WHERE table_name = 'personality_erasure_tombstones' ORDER BY ordinal_position")
++    assert [tuple(c.values()) for c in columns] == [
++        ("user_id", "uuid", "NO", None), ("erased_at", "timestamp with time zone", "NO", "now()")]
++    constraints = await superuser_conn.fetch(
++        "SELECT pg_get_constraintdef(k.oid) AS definition FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
++        "WHERE c.relname = 'personality_erasure_tombstones' AND k.contype IN ('p', 'f')")
++    assert sorted(c["definition"] for c in constraints) == [
++        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE", "PRIMARY KEY (user_id)"]
++
++
++async def test_slot021_solace_app_cannot_tombstone_or_see_another_user(pg_migrated, seed_users) -> None:
++    owner, intruder = await seed_users(2)
++    conn = await asyncpg.connect(pg_migrated.dsn_app)
++    try:
++        await conn.execute(SET_USER, str(intruder))
++        with pytest.raises(asyncpg.InsufficientPrivilegeError):
++            await conn.execute(INSERT_TOMBSTONE, owner)
++        await conn.execute(SET_USER, str(owner))
++        await conn.execute(INSERT_TOMBSTONE, owner)
++        await conn.execute(SET_USER, str(intruder))
++        assert await conn.fetchval("SELECT count(*) FROM personality_erasure_tombstones") == 0
++    finally:
++        await conn.close()
++
++
++async def test_slot021_repeated_erasure_keeps_the_first_erasure_time(cpm_default, seed_users) -> None:
++    (owner,) = await seed_users(1)
++    seen = []
++    with acting_as_user(owner):
++        for _ in range(2):  # two transactions, so now() moves between them
++            async with ConnectionPoolManager.acquire("default") as conn:
++                await conn.execute(INSERT_TOMBSTONE + " ON CONFLICT DO NOTHING", owner)
++                seen.append(await conn.fetchval(SELECT_TOMBSTONE, owner))
++    assert seen[0] is not None and seen[1] == seen[0]
++
++
++async def test_slot021_intruder_cannot_remove_or_change_a_tombstone(pg_migrated, seed_users, superuser_conn) -> None:
++    owner, intruder = await seed_users(2)
++    await superuser_conn.execute(INSERT_TOMBSTONE, owner)
++    before = await superuser_conn.fetchval(SELECT_TOMBSTONE, owner)
++    conn = await asyncpg.connect(pg_migrated.dsn_app)
++    try:
++        await conn.execute(SET_USER, str(intruder))
++        assert await conn.execute("DELETE FROM personality_erasure_tombstones WHERE user_id = $1", owner) == "DELETE 0"
++        assert await conn.execute("UPDATE personality_erasure_tombstones SET erased_at = 'infinity' "
++                                  "WHERE user_id = $1", owner) == "UPDATE 0"
++    finally:
++        await conn.close()
++    assert await superuser_conn.fetchval(SELECT_TOMBSTONE, owner) == before
++
++
++async def test_slot021_without_a_user_context_nothing_is_written_or_read(pg_migrated, seed_users,
++                                                                         superuser_conn) -> None:
++    tombstoned, target = await seed_users(2)
++    await superuser_conn.execute(INSERT_TOMBSTONE, tombstoned)
++    conn = await asyncpg.connect(pg_migrated.dsn_app)
++    try:
++        await conn.execute(SET_USER, str(tombstoned))
++        assert await conn.fetchval("SELECT count(*) FROM personality_erasure_tombstones") == 1
++        await conn.execute(SET_USER, "")  # what a pooled connection holds after the previous user is reset
++        assert await conn.fetchval("SELECT count(*) FROM personality_erasure_tombstones") == 0
++        with pytest.raises(asyncpg.InsufficientPrivilegeError):
++            await conn.execute(INSERT_TOMBSTONE, target)
++    finally:
++        await conn.close()
