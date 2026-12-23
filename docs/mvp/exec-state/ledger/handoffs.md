@@ -529,3 +529,11 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.8) WS-15.13 (replaces the earlier wrong item): an admin can erase another user today, because erase_user_data already sets the RLS user to the target. The gap is the count: the plan delete runs first and cascades, so the erasure report gives therapy_sessions as 0 when the sessions belong to a plan. WS-15.13 already plans to reverse the order in gdpr.py. The new admin-erasure test does not assert that count, so the reversal will not break it.
 - [ ] (from WS-09.17) WS-13.14: at startup call crisis_pseudonym(UUID(int=0), strict=<the service's own strictness>), not the bare form in its brief; later calls then stay strict.
 - [ ] (from WS-09.17) WS-12.12: use crisis_pseudonym, or give search_hash a lower-case canonical UUID. search_hash hashes text as given, so an upper-case id gives another value there.
+- [ ] (from WS-11.5) WS-11.7: _ws_answer in api.py is the place to honour a frame's thread_id. Keep the screen before the refusal.
+- [ ] (from WS-11.5) WS-11.15: a 4401 close before accept shows as HTTP 403 to real clients. client_message_id must be a string. seq is an extra field on safety.alert and chat.response while replay is on.
+- [ ] (from WS-11.5) WS-11.16 and WS-11.17: use _ws_refused to get the alert for a refused message. Read the waiting frames with _ws_left_behind before the server closes a socket itself, because uvicorn drops them after a close.
+- [ ] (from WS-11.5) WS-11.17 and the owner of the image flag: reconcile the 8 KB and 16384-byte frame limits with messages of 4000 characters.
+- [ ] (from WS-11.5) WS-10.6: IF-12 has no field for crisis_watch_until, so the socket does not show it.
+- [ ] (from WS-11.5) WS-10.6 (crisis watch, graph_builder.py): crisis_for_refused_message has no thread_id and starts no watch. Once its API allows it, _ws_refused and _crisis_of_refused in api.py can use it.
+- [ ] (from WS-11.5) WS-11.4 / WS-11.15: a REST body with its text under another name than `message` still gets a 422 without a screen, only the log chat_refused_body_not_screened.
+- [ ] (from WS-11.5) WS-11.4 / WS-11.15 (already in the report, same class on REST): a REST body whose message is not a text, for example a list of parts, still gets a 422 without a screen, only a log.
