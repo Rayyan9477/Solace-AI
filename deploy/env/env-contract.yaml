@@ -4,7 +4,8 @@
 #   name                the variable the container sees
 #   source              the env-file / secrets-store key it is interpolated from; null = compose literal
 #   services            compose services that receive it
-#   profiles            dev (docker-compose.yml) and/or strict (+ docker-compose.prod.yml); default both
+#   profiles            dev (docker-compose.yml) and/or strict (+ docker-compose.prod.yml); default both;
+#                       [] = registered, but neither compose profile may set it (test overlay or dev shell only)
 #   secret              never committed; .env.example writes it blank; strict values are generated in tests
 #   format              text|int|bool|url|email|hostport|csv|json|urlsafe24|urlsafe48|hex64|fernet|bcrypt|pem
 #   required_in_strict  the strict overlay uses ${SOURCE:?...}, so a strict render fails while it is unset
@@ -16,7 +17,10 @@
 #
 # The pseudo-service "compose" marks a compose interpolation source that no container sees (for
 # example SOLACE_SECRETS_DIR, the host directory of the file secrets); it is registered so the
-# strict render requires it and .env.example documents it.
+# strict render requires it and .env.example documents it. An operator value with a dev default in its
+# container row also has a "compose" row, placed first, with dev_default "": .env.example then writes the line
+# blank, so compose falls back to the dev default in dev and a copied file fails the strict ${SOURCE:?...}
+# guard instead of passing it with a dev placeholder (WS-03.6).
 #
 # Rules (IF-02): every service gate variable is always ${ENVIRONMENT}; strict = ENVIRONMENT in
 # {staging, production} (D-14). .env.example is rendered from this file
@@ -271,6 +275,7 @@ variables:
     format: urlsafe24
     group: oauth
     notes: Google OAuth client secret.
+  - {name: GOOGLE_OAUTH_REDIRECT_URI, source: GOOGLE_OAUTH_REDIRECT_URI, services: [compose], format: url, dev_default: "", group: oauth, notes: "strict requires it once GOOGLE_OAUTH_CLIENT_ID is set and is empty without. Blank in dev: http://localhost:8001/api/v1/auth/oauth/google/callback"}
   - name: GOOGLE_OAUTH_REDIRECT_URI
     source: GOOGLE_OAUTH_REDIRECT_URI
     services: [user-service]
@@ -278,11 +283,12 @@ variables:
     dev_default: http://localhost:8001/api/v1/auth/oauth/google/callback
     example: https://auth.solace.example.invalid/api/v1/auth/oauth/google/callback
     group: oauth
-    notes: the localhost default is development only; strict is empty unless set.
+    notes: the localhost default is development only; strict requires it once GOOGLE_OAUTH_CLIENT_ID is set and is empty without.
   - {name: GOOGLE_OAUTH_ISSUER, services: [user-service], format: url, dev_default: "https://accounts.google.com", strict_default: "https://accounts.google.com", group: oauth, notes: the test overlay points it at the stub IdP}
   - {name: GOOGLE_OAUTH_AUTHORIZE_URL, services: [user-service], format: url, dev_default: "https://accounts.google.com/o/oauth2/v2/auth", strict_default: "https://accounts.google.com/o/oauth2/v2/auth", group: oauth}
   - {name: GOOGLE_OAUTH_TOKEN_URL, services: [user-service], format: url, dev_default: "https://oauth2.googleapis.com/token", strict_default: "https://oauth2.googleapis.com/token", group: oauth}
   - {name: GOOGLE_OAUTH_JWKS_URL, services: [user-service], format: url, dev_default: "https://www.googleapis.com/oauth2/v3/certs", strict_default: "https://www.googleapis.com/oauth2/v3/certs", group: oauth}
+  - {name: OAUTH_ALLOWED_REDIRECT_ORIGINS, source: OAUTH_ALLOWED_REDIRECT_ORIGINS, services: [compose], format: csv, dev_default: "", group: oauth, notes: "origins the OAuth start redirect may return to; strict requires it once GOOGLE_OAUTH_CLIENT_ID is set and is empty without. Blank in dev: http://localhost:3000"}
   - name: OAUTH_ALLOWED_REDIRECT_ORIGINS
     source: OAUTH_ALLOWED_REDIRECT_ORIGINS
     services: [user-service]
@@ -290,7 +296,19 @@ variables:
     dev_default: http://localhost:3000
     example: https://app.solace.example.invalid
     group: oauth
-    notes: origins the OAuth start redirect may return to; strict is empty unless set.
+    notes: origins the OAuth start redirect may return to; strict requires it once GOOGLE_OAUTH_CLIENT_ID is set and is empty without.
+
+  # --- accounts (user-service; WS-14.6, WS-14.9) ----------------------------------------------
+  - {name: USER_SERVICE_FRONTEND_URL, source: USER_SERVICE_FRONTEND_URL, services: [compose], format: url, required_in_strict: true, dev_default: "", group: accounts, notes: "https base of verification and set-password links, never localhost in strict. Blank in dev: http://localhost:3000"}
+  - name: USER_SERVICE_FRONTEND_URL
+    source: USER_SERVICE_FRONTEND_URL
+    services: [user-service]
+    format: url
+    required_in_strict: true
+    dev_default: http://localhost:3000
+    example: https://app.solace.example.invalid
+    group: accounts
+    notes: base of verification and set-password links; never localhost in strict.
 
   # --- LLM (the five LLM services, existing LLM_ prefix; D-04) -------------------------------
   - name: LLM_PORTKEY_API_KEY
@@ -334,6 +352,29 @@ variables:
   - {name: ORCHESTRATOR_TRUSTED_PROXY_HOPS, services: [orchestrator-service], format: int, dev_default: "0", strict_default: "1", group: legacy, notes: "equals TRUSTED_PROXY_HOPS; Caddy appends exactly one X-Forwarded-For hop (P2-12)"}
   - {name: LANGGRAPH_STRICT_MSGPACK, services: [orchestrator-service], format: bool, dev_default: "true", strict_default: "true", group: orchestrator, notes: "langgraph's strict msgpack checkpoint decoding; the PYSEC-2026-83 fix is opt-in (WS-01.F2)"}
 
+  - {name: ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS, services: [orchestrator-service], dev_default: "2.8", strict_default: "2.8", group: orchestrator, notes: "seconds, a decimal (WS-10.5)"}
+  - {name: ORCHESTRATOR_CHECKPOINT_TTL_DAYS, services: [orchestrator-service], format: int, dev_default: "30", strict_default: "30", group: orchestrator, notes: WS-10.10}
+  - {name: ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS, services: [orchestrator-service], format: int, dev_default: "3600", strict_default: "3600", group: orchestrator, notes: WS-10.10}
+  - {name: ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS, services: [orchestrator-service], format: int, dev_default: "12", strict_default: "12", group: orchestrator, notes: WS-11.10}
+
+  # --- safety, therapy and diagnosis tuning (requests R-12-6, WS-15 R4, WS-16 R5) -----------
+  - {name: CRISIS_WATCH_SECONDS, services: [safety-service], format: int, dev_default: "1800", strict_default: "1800", group: clinical, notes: WS-12.6}
+  - {name: LLM_ASSESSOR_TIMEOUT_SECONDS, services: [safety-service], dev_default: "1.5", strict_default: "1.5", group: clinical, notes: "seconds, a decimal (WS-12)"}
+  - {name: SAFETY_SERVICE_MAX_TRACKED_USERS, services: [safety-service], format: int, dev_default: "10000", strict_default: "10000", group: clinical, notes: WS-12.16}
+  - {name: SAFETY_SERVICE_STATE_TTL_SECONDS, services: [safety-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: WS-12.16}
+  - {name: SAFETY_ML_EXTRAS_ENABLED, services: [safety-service], profiles: [], format: bool, group: clinical, notes: "development only (WS-12.18); never set in compose, retired with WS-12.13"}
+  - {name: THERAPY_SESSION_STORE_SESSION_TTL, services: [therapy-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: seconds}
+  - {name: THERAPY_SESSION_STORE_MAX_MESSAGES, services: [therapy-service], format: int, dev_default: "50", strict_default: "50", group: clinical}
+  - {name: THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS, services: [therapy-service], format: int, dev_default: "7000", strict_default: "7000", group: clinical, notes: below ORCHESTRATOR_AGENT_TIMEOUT_SECONDS}
+  - {name: THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS, services: [therapy-service], format: int, dev_default: "1500", strict_default: "1500", group: clinical}
+  - {name: DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS, services: [diagnosis-service], profiles: [], format: int, group: clinical, notes: "the code default applies (10000; 6000 once WS-16.5 keeps the crisis screen on a timeout). A timed-out turn drops its safety flags until then, so compose must not shorten it"}
+  - {name: DIAGNOSIS_SERVICE_ENABLE_ANTI_SYCOPHANCY, services: [diagnosis-service], format: bool, dev_default: "true", strict_default: "true", group: clinical}
+  - {name: DIAGNOSIS_SERVICE_CRISIS_WATCH_TURNS, services: [diagnosis-service], format: int, dev_default: "3", strict_default: "3", group: clinical, notes: WS-16.6}
+  - {name: DIAGNOSIS_SERVICE_CRISIS_WATCH_SECONDS, services: [diagnosis-service], format: int, dev_default: "1800", strict_default: "1800", group: clinical, notes: WS-16.6}
+  - {name: DIAGNOSIS_SESSION_STORE_SESSION_TTL, services: [diagnosis-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: seconds}
+  - {name: DIAGNOSIS_SESSION_STORE_MAX_MESSAGES, services: [diagnosis-service], format: int, dev_default: "50", strict_default: "50", group: clinical, notes: WS-16.9}
+  - {name: DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS, services: [diagnosis-service], format: int, dev_default: "8", strict_default: "8", group: clinical, notes: WS-16.9}
+
   # --- memory and Weaviate (D-04: Weaviate is opt-in, compose profile vector; MVP-002) ----------
   - name: WEAVIATE_ENABLED
     source: WEAVIATE_ENABLED
@@ -358,29 +399,136 @@ variables:
     notes: Weaviate API key; Weaviate holds PHI-derived embeddings (P2-16).
   - {name: AUTHENTICATION_APIKEY_ALLOWED_KEYS, source: WEAVIATE_API_KEY, services: [weaviate], secret: true, format: urlsafe48, required_in_strict: true, dev_default: solace-dev-key-change-in-production, group: memory, notes: the key the Weaviate server accepts}
 
-  # --- notification (the full IF-02 notification block lands in WS-03.6) ---------------------
-  - {name: EMAIL_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: notification}
-  - name: EMAIL_SMTP_HOST
-    source: SMTP_HOST
+  # --- notification (IF-02, IF-09; D-12, D-28: email is the paging channel, MVP-042) ----------
+  # Strict also refuses to render with EMAIL_ENABLED other than true, EMAIL_SMTP_TLS_MODE other than starttls
+  # or tls, or an EMAIL_SMTP_PORT of the other mode (the strict-email-* configs in docker-compose.prod.yml).
+  - name: EMAIL_ENABLED
+    source: EMAIL_ENABLED
     services: [notification-service]
-    format: text
+    format: bool
+    dev_default: "true"
+    strict_default: "true"
+    group: notification
+    notes: email is the crisis paging channel; strict refuses any value but true.
+  - {name: EMAIL_SMTP_HOST, source: EMAIL_SMTP_HOST, services: [compose], required_in_strict: true, dev_default: "", group: notification, notes: "SMTP relay host. Strict: the Amazon SES SMTP endpoint of the pilot Region (D-12), for example email-smtp.us-east-1.amazonaws.com. Blank in dev: the mailhog sink"}
+  - name: EMAIL_SMTP_HOST
+    source: EMAIL_SMTP_HOST
+    services: [notification-service]
+    required_in_strict: true
     dev_default: mailhog
     example: email-smtp.us-east-1.amazonaws.com
     group: notification
-    notes: SMTP relay host; mailhog is the dev sink (WS-03.6 renames the source and requires it in strict).
+    notes: "SMTP relay host; mailhog is the dev sink only. Strict: the Amazon SES SMTP endpoint of the pilot Region (D-12)."
   - name: EMAIL_SMTP_PORT
-    source: SMTP_PORT
+    source: EMAIL_SMTP_PORT
     services: [notification-service]
     format: int
     dev_default: "1025"
-    example: "587"
+    strict_default: "587"
     group: notification
-    notes: SMTP relay port.
-  - {name: SMS_ENABLED, services: [notification-service], format: bool, dev_default: "false", strict_default: "false", group: notification}
-  - {name: PUSH_ENABLED, services: [notification-service], format: bool, dev_default: "false", strict_default: "false", group: notification}
+    notes: "SMTP relay port; it must fit EMAIL_SMTP_TLS_MODE. Strict accepts 587 (the default), 2587 or 25 with starttls and 465 or 2465 with tls, and refuses the dev sink's 1025."
+  - name: EMAIL_SMTP_USERNAME
+    source: EMAIL_SMTP_USERNAME
+    services: [notification-service]
+    secret: true
+    format: urlsafe24
+    required_in_strict: true
+    group: notification
+    notes: SES SMTP username (an access key id, half of the credential); empty in dev, where the client does not log in.
+  - name: EMAIL_SMTP_PASSWORD
+    source: EMAIL_SMTP_PASSWORD
+    services: [notification-service]
+    secret: true
+    format: urlsafe24
+    required_in_strict: true
+    group: notification
+    notes: SES SMTP password.
+  - name: EMAIL_SMTP_TLS_MODE
+    source: EMAIL_SMTP_TLS_MODE
+    services: [notification-service]
+    dev_default: none
+    strict_default: starttls
+    group: notification
+    notes: "starttls, tls (implicit) or none; none is for development and test only, strict refuses it."
+  - {name: EMAIL_FROM_EMAIL, source: EMAIL_FROM_EMAIL, services: [compose], format: email, required_in_strict: true, dev_default: "", group: notification, notes: "sender of every message; its domain must be a verified SES identity. Blank in dev: alerts@localhost.invalid"}
+  - name: EMAIL_FROM_EMAIL
+    source: EMAIL_FROM_EMAIL
+    services: [notification-service]
+    format: email
+    required_in_strict: true
+    dev_default: alerts@localhost.invalid
+    example: alerts@solace.example.invalid
+    group: notification
+    notes: sender of every message; its domain must be a verified SES identity.
+  - name: EMAIL_FROM_NAME
+    source: EMAIL_FROM_NAME
+    services: [notification-service]
+    dev_default: Solace-AI
+    strict_default: Solace-AI
+    group: notification
+    notes: sender display name.
+  - {name: NOTIFICATION_FALLBACK_ONCALL_EMAIL, source: NOTIFICATION_FALLBACK_ONCALL_EMAIL, services: [compose], format: email, required_in_strict: true, dev_default: "", group: notification, notes: "the monitored shared clinical inbox paged when no clinician can be reached; keep it on a different mail provider (D-12). Blank in dev: fallback-oncall@localhost.invalid"}
+  - name: NOTIFICATION_FALLBACK_ONCALL_EMAIL
+    source: NOTIFICATION_FALLBACK_ONCALL_EMAIL
+    services: [notification-service]
+    format: email
+    required_in_strict: true
+    dev_default: fallback-oncall@localhost.invalid
+    example: fallback-oncall@clinic.example.invalid
+    group: notification
+    notes: "the monitored shared clinical inbox paged when no clinician can be reached; keep it on a different mail provider (D-12)."
+  - {name: NOTIFICATION_ALERT_COALESCE_SECONDS, services: [notification-service], format: int, dev_default: "900", strict_default: "900", group: notification, notes: "IF-09: one page per user per window"}
+  - {name: NOTIFICATION_REPAGE_AFTER_SECONDS, services: [notification-service], format: int, dev_default: "900", strict_default: "900", group: notification, notes: "IF-09: an unacknowledged alert is paged again after this"}
+  - {name: NOTIFICATION_MAX_REPAGES, services: [notification-service], format: int, dev_default: "3", strict_default: "3", group: notification, notes: IF-09}
+  - {name: NOTIFICATION_ACK_BASE_URL, source: DOMAIN, services: [notification-service], required_in_strict: true, dev_default: "http://api.localhost:8088", group: notification, notes: "base of the one-time acknowledgement link. Strict: always https://api.<DOMAIN>. Dev: NOTIFICATION_ACK_BASE_URL, default http://api.localhost:8088"}
+  - {name: NOTIFICATION_ACK_BASE_URL, source: NOTIFICATION_ACK_BASE_URL, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: notification, notes: "dev and test only: base of the acknowledgement links; strict ignores it and uses https://api.<DOMAIN>"}
+  - name: SMS_ENABLED
+    source: SMS_ENABLED
+    services: [notification-service]
+    format: bool
+    dev_default: "false"
+    strict_default: "false"
+    group: notification
+    notes: optional second channel for CRITICAL alerts (D-12); true needs the three SMS account settings below.
+  - {name: SMS_PROVIDER_URL, source: SMS_PROVIDER_URL, services: [notification-service], format: url, dev_default: "https://api.twilio.com/2010-04-01", strict_default: "https://api.twilio.com/2010-04-01", group: notification, notes: Twilio-compatible API base URL}
+  - {name: SMS_ACCOUNT_SID, source: SMS_ACCOUNT_SID, services: [notification-service], group: notification, notes: SMS provider account id}
+  - {name: SMS_AUTH_TOKEN, source: SMS_AUTH_TOKEN, services: [notification-service], secret: true, format: urlsafe24, group: notification, notes: SMS provider auth token}
+  - {name: SMS_FROM_NUMBER, source: SMS_FROM_NUMBER, services: [notification-service], group: notification, notes: "SMS sender number, E.164"}
+  - {name: PUSH_ENABLED, services: [notification-service], format: bool, dev_default: "false", strict_default: "false", group: notification, notes: out of scope (D-12)}
+
+  # --- alerting (WS-04.7: docker-compose.observability.yml runs alertmanager in both profiles) ---
+  - name: ALERTMANAGER_EMAIL_TO
+    source: ALERTMANAGER_EMAIL_TO
+    services: [alertmanager]
+    format: email
+    required_in_strict: true
+    dev_default: ""
+    example: ops@solace.example.invalid
+    group: alerting
+    notes: the operations mailbox every alert goes to.
+  - name: ALERTMANAGER_EMAIL_FROM
+    source: ALERTMANAGER_EMAIL_FROM
+    services: [alertmanager]
+    format: email
+    example: alertmanager@solace.example.invalid
+    group: alerting
+    notes: sender of the alert emails.
+  - name: ALERTMANAGER_SMTP_SMARTHOST
+    source: ALERTMANAGER_SMTP_SMARTHOST
+    services: [alertmanager]
+    format: hostport
+    required_in_strict: true
+    dev_default: ""
+    example: "smtp.ops-mail.example.invalid:587"
+    group: alerting
+    notes: "SMTP relay as host:port; use another provider than EMAIL_SMTP_HOST, so an outage of the crisis relay can still be reported."
+  - {name: ALERTMANAGER_SMTP_USERNAME, source: ALERTMANAGER_SMTP_USERNAME, services: [alertmanager], group: alerting, notes: SMTP login of the alert relay}
+  - {name: ALERTMANAGER_SMTP_PASSWORD, source: ALERTMANAGER_SMTP_PASSWORD, services: [alertmanager], secret: true, format: urlsafe24, group: alerting, notes: SMTP password of the alert relay}
+  - {name: ALERTMANAGER_SMTP_REQUIRE_TLS, source: ALERTMANAGER_SMTP_REQUIRE_TLS, services: [alertmanager], format: bool, dev_default: "true", strict_default: "true", group: alerting, notes: false only for a local sink without TLS}
 
   # --- edge (WS-03.5: Caddy runs in both profiles and gets only its five variables; the two edge
   # services get the CORS origins and the trusted proxy hop count, MVP-225, D-26) ---------------
+  - {name: DOMAIN, source: DOMAIN, services: [compose], required_in_strict: true, dev_default: "", group: edge, notes: "primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS. Blank in dev: localhost"}
   - name: DOMAIN
     source: DOMAIN
     services: [caddy]
@@ -389,6 +537,7 @@ variables:
     example: solace.example.invalid
     group: edge
     notes: primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS.
+  - {name: CADDY_ADMIN_EMAIL, source: CADDY_ADMIN_EMAIL, services: [compose], format: email, required_in_strict: true, dev_default: "", group: edge, notes: "ACME (Let's Encrypt) contact address. Blank in dev: dev-ops@example.invalid"}
   - name: CADDY_ADMIN_EMAIL
     source: CADDY_ADMIN_EMAIL
     services: [caddy]
@@ -411,6 +560,7 @@ variables:
   - {name: CADDY_AUTH_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://auth.localhost:8088", group: edge, notes: "the user-service site address. Strict: always auth.<DOMAIN>. Dev: CADDY_AUTH_SITE, default http://auth.localhost:8088"}
   - {name: CADDY_API_SITE, source: CADDY_API_SITE, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: edge, notes: "dev and test only: Caddy's orchestrator site address (an explicit http:// address); strict ignores it and uses api.<DOMAIN>"}
   - {name: CADDY_AUTH_SITE, source: CADDY_AUTH_SITE, services: [compose], profiles: [dev], dev_default: "http://auth.localhost:8088", group: edge, notes: "dev and test only: Caddy's user-service site address; strict ignores it and uses auth.<DOMAIN>"}
+  - {name: CORS_ALLOWED_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [compose], format: csv, required_in_strict: true, dev_default: "", group: edge, notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null'). Blank in dev: http://localhost:3000"}
   - name: CORS_ALLOWED_ORIGINS
     source: CORS_ALLOWED_ORIGINS
     services: [orchestrator-service, user-service]
@@ -422,6 +572,8 @@ variables:
     notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null')."
   - {name: ORCHESTRATOR_CORS_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [orchestrator-service], format: csv, required_in_strict: true, dev_default: http://localhost:3000, group: legacy, notes: equals CORS_ALLOWED_ORIGINS}
   - {name: TRUSTED_PROXY_HOPS, services: [orchestrator-service, user-service], format: int, dev_default: "0", strict_default: "1", group: edge, notes: "X-Forwarded-For hops to trust: 0 in dev (no proxy), 1 in strict (Caddy appends exactly one hop; D-26)"}
+
+  - {name: RATE_LIMIT_OVERRIDES_JSON, services: *app, profiles: [], format: json, group: edge, notes: "per-route limits; set only by docker-compose.test.yml (WS-05.21), because it can loosen the auth limits"}
 
   # --- observability (MVP-040: no committed Grafana admin password; the GRAFANA_USER and
   # GRAFANA_PASSWORD interpolation names are dropped for GRAFANA_ADMIN_USER/GRAFANA_ADMIN_PASSWORD) --
@@ -476,37 +628,37 @@ variables:
   - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
   - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
   - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
-  - {name: THERAPY_KAFKA_BOOTSTRAP_SERVERS, services: [therapy-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
+  - {name: THERAPY_KAFKA_BOOTSTRAP_SERVERS, services: [therapy-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, retired: true}
   - {name: KAFKA_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
   - {name: USER_KAFKA_ENABLE, services: [user-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
   - {name: USER_KAFKA_BOOTSTRAP_SERVERS, services: [user-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
   - {name: MEMORY_KAFKA_BOOTSTRAP_SERVERS, services: [memory-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
   - {name: CONSUMER_KAFKA_ENABLED, services: [analytics-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
   - {name: CONSUMER_KAFKA_BOOTSTRAP_SERVERS, services: [analytics-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
-  - {name: USER_DB_HOST, services: [user-service], dev_default: postgres, strict_default: postgres, group: legacy}
-  - {name: USER_DB_PORT, services: [user-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
-  - {name: USER_DB_NAME, services: [user-service], dev_default: solace, strict_default: solace, group: legacy}
-  - {name: USER_DB_USER, services: [user-service], dev_default: solace_app, strict_default: solace_app, group: legacy}
+  - {name: USER_DB_HOST, services: [user-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
+  - {name: USER_DB_PORT, services: [user-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
+  - {name: USER_DB_NAME, services: [user-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
+  - {name: USER_DB_USER, services: [user-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
   - {name: USER_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [user-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
-  - {name: DIAGNOSIS_DB_HOST, services: [diagnosis-service], dev_default: postgres, strict_default: postgres, group: legacy}
-  - {name: DIAGNOSIS_DB_PORT, services: [diagnosis-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
-  - {name: DIAGNOSIS_DB_NAME, services: [diagnosis-service], dev_default: solace, strict_default: solace, group: legacy}
-  - {name: DIAGNOSIS_DB_USER, services: [diagnosis-service], dev_default: solace_app, strict_default: solace_app, group: legacy}
+  - {name: DIAGNOSIS_DB_HOST, services: [diagnosis-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
+  - {name: DIAGNOSIS_DB_PORT, services: [diagnosis-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
+  - {name: DIAGNOSIS_DB_NAME, services: [diagnosis-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
+  - {name: DIAGNOSIS_DB_USER, services: [diagnosis-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
   - {name: DIAGNOSIS_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [diagnosis-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
   - {name: MEMORY_DB_HOST, services: [memory-service], dev_default: postgres, strict_default: postgres, group: legacy}
   - {name: MEMORY_DB_PORT, services: [memory-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
   - {name: MEMORY_DB_DATABASE, services: [memory-service], dev_default: solace, strict_default: solace, group: legacy}
   - {name: MEMORY_DB_USER, services: [memory-service], dev_default: solace_app, strict_default: solace_app, group: legacy}
   - {name: MEMORY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [memory-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
-  - {name: THERAPY_DB_HOST, services: [therapy-service], dev_default: postgres, strict_default: postgres, group: legacy}
-  - {name: THERAPY_DB_PORT, services: [therapy-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
-  - {name: THERAPY_DB_DATABASE, services: [therapy-service], dev_default: solace, strict_default: solace, group: legacy}
-  - {name: THERAPY_DB_USER, services: [therapy-service], dev_default: solace_app, strict_default: solace_app, group: legacy}
+  - {name: THERAPY_DB_HOST, services: [therapy-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
+  - {name: THERAPY_DB_PORT, services: [therapy-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
+  - {name: THERAPY_DB_DATABASE, services: [therapy-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
+  - {name: THERAPY_DB_USER, services: [therapy-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
   - {name: THERAPY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [therapy-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
-  - {name: PERSONALITY_DB_HOST, services: [personality-service], dev_default: postgres, strict_default: postgres, group: legacy}
-  - {name: PERSONALITY_DB_PORT, services: [personality-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy}
-  - {name: PERSONALITY_DB_NAME, services: [personality-service], dev_default: solace, strict_default: solace, group: legacy}
-  - {name: PERSONALITY_DB_USER, services: [personality-service], dev_default: solace_app, strict_default: solace_app, group: legacy}
+  - {name: PERSONALITY_DB_HOST, services: [personality-service], dev_default: postgres, strict_default: postgres, group: legacy, retired: true}
+  - {name: PERSONALITY_DB_PORT, services: [personality-service], format: int, dev_default: "5432", strict_default: "5432", group: legacy, retired: true}
+  - {name: PERSONALITY_DB_NAME, services: [personality-service], dev_default: solace, strict_default: solace, group: legacy, retired: true}
+  - {name: PERSONALITY_DB_USER, services: [personality-service], dev_default: solace_app, strict_default: solace_app, group: legacy, retired: true}
   - {name: PERSONALITY_DB_PASSWORD, source: POSTGRES_PASSWORD, services: [personality-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: legacy}
   - {name: USER_REDIS_HOST, services: [user-service], dev_default: redis, strict_default: redis, group: legacy}
   - {name: USER_REDIS_PORT, services: [user-service], format: int, dev_default: "6379", strict_default: "6379", group: legacy}

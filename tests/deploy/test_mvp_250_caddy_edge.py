@@ -141,19 +141,21 @@ def test_strict_render_requires_edge_sources(render, source):
 
 @pytest.mark.integration
 @pytest.mark.realinfra
-@pytest.mark.parametrize("host,upstream", [("api.example.test", "orchestrator-service:8000"),
-                                           ("auth.example.test", "user-service:8001")])
-def test_adapted_never_routed_precedes_the_proxy_in_both_sites(caddy_adapt, host, upstream):
+@pytest.mark.parametrize("host,upstreams", [
+    ("api.example.test", ["notification-service:8003", "orchestrator-service:8000"]),   # WS-03.6: crisis alerts first
+    ("auth.example.test", ["user-service:8001"])])
+def test_adapted_never_routed_precedes_the_proxy_in_both_sites(caddy_adapt, host, upstreams):
     handlers = _site_routes(caddy_adapt(API_SITE_ENV), host)
     paths = [p for n in _walk(handlers) for m in n.get("match", []) if isinstance(m, dict) for p in m.get("path", [])]
     for path in NEVER:
         assert path in paths, path
     order = _first_handler_order(handlers)
     assert order.index("static_response") < order.index("reverse_proxy")
-    proxy = next(n for n in _walk(handlers) if n.get("handler") == "reverse_proxy")
-    assert [u["dial"] for u in proxy["upstreams"]] == [upstream]
-    active = proxy["health_checks"]["active"]
-    assert (active["uri"], active["passes"], active["fails"]) == ("/live", 1, 3)
+    proxies = [n for n in _walk(handlers) if n.get("handler") == "reverse_proxy"]
+    assert [[u["dial"] for u in p["upstreams"]] for p in proxies] == [[u] for u in upstreams]
+    for proxy in proxies:
+        active = proxy["health_checks"]["active"]
+        assert (active["uri"], active["passes"], active["fails"]) == ("/live", 1, 3)
 
 @pytest.mark.integration
 @pytest.mark.realinfra

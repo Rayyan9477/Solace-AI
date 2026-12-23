@@ -40,7 +40,16 @@
 #   AUDIT_HMAC_KEY, POSTGRES_PASSWORD, POSTGRES_MIGRATOR_PASSWORD, POSTGRES_SUPERUSER_PASSWORD,
 #   REDIS_PASSWORD, USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY,
 #   WEAVIATE_API_KEY, GRAFANA_ADMIN_PASSWORD, DOMAIN, CADDY_ADMIN_EMAIL, BASIC_AUTH_HASH,
-#   CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR.
+#   CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR, EMAIL_SMTP_HOST, EMAIL_SMTP_USERNAME, EMAIL_SMTP_PASSWORD,
+#   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL.
+# With GOOGLE_OAUTH_CLIENT_ID set (Google sign-in on), also GOOGLE_OAUTH_REDIRECT_URI and
+# OAUTH_ALLOWED_REDIRECT_ORIGINS.
+#
+# Crisis paging (MVP-042, C-5): notification-service also mounts the config
+# strict-email-${EMAIL_ENABLED:-true}-${EMAIL_SMTP_TLS_MODE:-starttls}-${EMAIL_SMTP_PORT:-587}. Only names
+# with email on, a TLS mode and a port that speaks that mode are defined (starttls: 587, 2587 or 25; tls: 465
+# or 2465, the ports Amazon SES serves, D-12), so any other combination fails the render the same way. A relay
+# on another port needs its own config name below.
 # REDIS_PASSWORD must be URL-safe (for example python -c "import secrets; print(secrets.token_urlsafe(24))"):
 # it is written into REDIS_URL and SAFETY_REPO_REDIS_URL, and into the server's config file.
 #
@@ -156,9 +165,11 @@ services:
       FERNET_FIELD_KEY: ${FERNET_FIELD_KEY:?FERNET_FIELD_KEY must be set}
       USER_DB_PASSWORD: *strict-app-db-password
       USER_REDIS_PASSWORD: *strict-redis-password
-      # The localhost OAuth defaults are development only; strict is empty unless set.
-      GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-}
-      OAUTH_ALLOWED_REDIRECT_ORIGINS: ${OAUTH_ALLOWED_REDIRECT_ORIGINS:-}
+      USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:?USER_SERVICE_FRONTEND_URL must be set}
+      # The localhost OAuth defaults are development only. Strict: empty while Google sign-in is off
+      # (no client id), required once it is on.
+      GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_CLIENT_ID:+${GOOGLE_OAUTH_REDIRECT_URI:?GOOGLE_OAUTH_REDIRECT_URI must be set when GOOGLE_OAUTH_CLIENT_ID is set}}
+      OAUTH_ALLOWED_REDIRECT_ORIGINS: ${GOOGLE_OAUTH_CLIENT_ID:+${OAUTH_ALLOWED_REDIRECT_ORIGINS:?OAUTH_ALLOWED_REDIRECT_ORIGINS must be set when GOOGLE_OAUTH_CLIENT_ID is set}}
       # MVP-225: edge service behind Caddy's one hop; explicit origins are required in strict.
       TRUSTED_PROXY_HOPS: "1"
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
@@ -254,8 +265,25 @@ services:
       # P1-9: the notification runtime gate (ServiceConfig.env) follows ENVIRONMENT so the
       # crisis-consumer-required and PHI-log-sanitizer production guards fire.
       NOTIFICATION_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
+      # MVP-042, D-12: crisis pages go out through the operator's relay over TLS, never the dev mailhog.
+      EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:?EMAIL_SMTP_HOST must be set}
+      EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
+      EMAIL_SMTP_USERNAME: ${EMAIL_SMTP_USERNAME:?EMAIL_SMTP_USERNAME must be set}
+      EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:?EMAIL_SMTP_PASSWORD must be set}
+      EMAIL_SMTP_TLS_MODE: ${EMAIL_SMTP_TLS_MODE:-starttls}
+      EMAIL_FROM_EMAIL: ${EMAIL_FROM_EMAIL:?EMAIL_FROM_EMAIL must be set}
+      NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:?NOTIFICATION_FALLBACK_ONCALL_EMAIL must be set}
+      # always the API site (the link holds a one-time token); no env file can change it
+      NOTIFICATION_ACK_BASE_URL: https://api.${DOMAIN:?DOMAIN must be set}
+    # x-strict-environment's config plus the paging check (see the header); compose replaces a merged
+    # list, so both are written out here.
+    configs:
+      - source: strict-environment-${ENVIRONMENT:?ENVIRONMENT must be set}
+        target: /run/solace/strict-environment
+      - source: strict-email-${EMAIL_ENABLED:-true}-${EMAIL_SMTP_TLS_MODE:-starttls}-${EMAIL_SMTP_PORT:-587}
+        target: /run/solace/strict-email
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
 
   analytics-service:
     ports: !reset []
@@ -390,6 +418,17 @@ configs:
     content: staging
   strict-environment-production:
     content: production
+  # MVP-042: the only email settings strict accepts (EMAIL_ENABLED, EMAIL_SMTP_TLS_MODE, EMAIL_SMTP_PORT).
+  strict-email-true-starttls-587:
+    content: starttls
+  strict-email-true-starttls-2587:
+    content: starttls
+  strict-email-true-starttls-25:
+    content: starttls
+  strict-email-true-tls-465:
+    content: tls
+  strict-email-true-tls-2465:
+    content: tls
 
 secrets:
   postgres-ca.crt:

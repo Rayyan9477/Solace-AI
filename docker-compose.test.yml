@@ -67,6 +67,8 @@ services:
       MP_SMTP_TLS_CERT: ${E2E_SSL_CERT_FILE:+/run/secrets/mailpit.crt}
       MP_SMTP_TLS_KEY: ${E2E_SSL_CERT_FILE:+/run/secrets/mailpit.key}
       MP_SMTP_REQUIRE_STARTTLS: ${E2E_SSL_CERT_FILE:+true}
+      # strict requires SMTP credentials, so notification-service logs in (over STARTTLS); accept any
+      MP_SMTP_AUTH_ACCEPT_ANY: ${E2E_SSL_CERT_FILE:+true}
     secrets:
       - source: e2e-mailpit.crt
         target: mailpit.crt

@@ -216,3 +216,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.6) WS-14.9: use issue(user_id, 'account_setup', timedelta(hours=72)) and consume(token, 'account_setup').
 - [ ] (from WS-14.6) WS-14 erasure task: register account_tokens with delete_for_user. The rows outlive a soft delete today; verify_email already refuses them.
 - [ ] (from WS-14.6) WS-08: UserService.verify_email(None, token) is ready for the {token} body.
+- [ ] (from WS-03.6) WS-04.7: the six ALERTMANAGER_* rows and the Prometheus directory mount are ready. ALERTMANAGER_EMAIL_FROM is not required in strict (per the brief), so render-config.sh must refuse an empty sender.
+- [ ] (from WS-03.6) WS-05.21: RATE_LIMIT_OVERRIDES_JSON is registered for all nine app services with profiles [], so only the test overlay may set it. Strict boot smoke is the joint gate there (R-29).
+- [ ] (from WS-03.6) WS-05.8: set USER_SERVICE_FRONTEND_URL in the test overlay (R-14-6). It is now required in strict.
+- [ ] (from WS-03.6) WS-14.6: USER_SERVICE_NOTIFICATION_SERVICE_URL still has a reader; retire it when user-service moves to SERVICE_NOTIFICATION_SERVICE_URL.
+- [ ] (from WS-03.6) WS-16.5: DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS is registered but not set in compose, so the new code default of 6000 will apply without a compose change.
+- [ ] (from WS-03.6) WS-03.15 or a small fix task: retire the remaining unread DB password and Redis aliases together with the edits to test_mvp_003, test_mvp_116 and test_mvp_118.
+- [ ] (from WS-03.6) WS-03.8 and docs: docs/STAGING-BRINGUP.md lacks the new required strict names, and the D-29 locale entry (R-12-12) in docs/KNOWN-LIMITATIONS.md is outstanding.
+- [ ] WS-13.8 (from WS-03.6, re-addressed because WS-13.7 is done): strict start-up of notification-service must refuse the dev mail catcher (mailhog) as SMTP host, example.* or localhost addresses as sender or fallback mailbox, and SMS enabled without its account settings. Compose can only check that a value is set. Do NOT refuse .invalid names: the strict E2E profile uses them.
+- [ ] WS-14.7 (from WS-03.6, re-addressed because WS-14.6 is done; same file main.py): strict must refuse *.localhost and loopback hosts for USER_SERVICE_FRONTEND_URL (done in WS-14.6) and should require https except for .invalid hosts, which the strict E2E profile uses over http.
+- [ ] WS-05.21 (from WS-14.6 and WS-03.6): the strict profile of docker-compose.test.yml needs USER_SERVICE_FRONTEND_URL=http://app.e2e.invalid, or user-service does not start. It was addressed to WS-05.8, but the strict boot smoke comes first.

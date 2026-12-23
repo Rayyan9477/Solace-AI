@@ -58,6 +58,24 @@
     import security_headers
     header X-Frame-Options "DENY"
 
+    # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
+    # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
+    # sorts this path-matched route ahead of the catch-all below, and it has its own never_routed.
+    route /api/v1/notifications/crisis-alerts/* {
+        import never_routed
+        handle /api/v1/notifications/crisis-alerts/* {
+            reverse_proxy notification-service:8003 {
+                health_uri /live
+                health_interval 10s
+                health_timeout 5s
+                health_fails 3
+                health_passes 1
+                lb_try_duration 10s
+                lb_try_interval 250ms
+            }
+        }
+    }
+
     route {
         import never_routed
         reverse_proxy orchestrator-service:8000 {

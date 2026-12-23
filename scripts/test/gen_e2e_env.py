@@ -29,13 +29,17 @@ Format rules (a registry secret without one stops the run with ``no format rule 
     hex32      ENCRYPTION_MASTER_KEY, ENCRYPTION_SEARCH_HASH_SALT, AUDIT_HMAC_KEY        secrets.token_hex(32)
     urlsafe32  AUTH_SECRET_KEY, USER_SERVICE_JWT_SECRET_KEY, every *_PASSWORD, WEAVIATE_API_KEY,
                LLM_PORTKEY_API_KEY, GOOGLE_OAUTH_CLIENT_SECRET, BACKUP_ENCRYPTION_KEY,
-               USER_SERVICE_FIELD_ENCRYPTION_KEY                                         secrets.token_urlsafe(32)
+               USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
     fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
     derived    REDIS_URL from REDIS_PASSWORD                                             redis://:<pw>@redis:6379/0
     literal    ENCRYPTION_KEY_ID="e2e-k1", ENCRYPTION_RETIRED_KEYS_JSON="{}"
     unset      LLM_ANTHROPIC_API_KEY (D-04: the overlay pins it empty, so nothing reaches a provider),
-               AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule)
+               AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule),
+               SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider)
+
+EMAIL_SMTP_USERNAME and EMAIL_SMTP_PASSWORD are written in strict only: the client logs in when it has a username,
+and only the strict mailpit offers AUTH (over STARTTLS, any credentials).
 
 DIR must be new, empty, or an earlier run: the generator writes ``DIR/.solace-e2e-run`` (RUN_MARKER) and refuses a
 non-empty DIR without it, so it never restricts or writes into a foreign directory, and the harness deletes only
@@ -96,12 +100,14 @@ HEX32: Final = frozenset({"ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT"
 URLSAFE32: Final = frozenset({
     "AUTH_SECRET_KEY", "USER_SERVICE_JWT_SECRET_KEY", "WEAVIATE_API_KEY", "LLM_PORTKEY_API_KEY",
     "GOOGLE_OAUTH_CLIENT_SECRET", "BACKUP_ENCRYPTION_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY",
+    "EMAIL_SMTP_USERNAME",
 })
 FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
 BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
 DERIVED: Final = {"REDIS_URL": ("REDIS_PASSWORD", "redis://:{}@redis:6379/0")}
 LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
-UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "AUTH_PRIVATE_KEY_PEM"})
+UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN"})
+STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})  # the dev mailpit offers no AUTH
 BASIC_AUTH_PASSWORD: Final = "E2E_BASIC_AUTH_PASSWORD"
 BCRYPT_ROUNDS: Final = 10  # caddy verifies it on every basic-auth request; the test value needs no more
 
@@ -194,7 +200,8 @@ def _strict_operator_values(rows: list[dict[str, Any]], values: dict[str, str]) 
             continue
         if row.get("strict_default") is not None or source in out:
             continue
-        example = row.get("example")
+        # any row of the source may hold the example (as deploy.env.registry.synthetic_values reads it)
+        example = next((r["example"] for r in rows if r.get("source") == source and r.get("example") is not None), None)
         if example is None:
             missing.append(source)
         else:
@@ -376,7 +383,7 @@ def _run(args: argparse.Namespace) -> int:
     files = _write_certs(command, secrets_dir, strict=strict)
 
     for name in sources:
-        if name in values:
+        if name in values or (name in STRICT_ONLY and not strict):
             continue
         value = _generate(rule_for(name) or "unset", name, values)
         if value is not None:

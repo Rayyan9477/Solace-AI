@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 235 | 4 | 0 | 1 | 94 | 0 | 0 | 334 |
+| Tasks | 233 | 5 | 0 | 1 | 95 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 19 / 34 | 9 / 35 | 5 | 0 |
+| W1 | 20 / 34 | 9 / 35 | 6 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -28,7 +28,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 |---|---|
 | WS-01 | 14 / 18 |
 | WS-02 | 7 / 9 |
-| WS-03 | 6 / 21 |
+| WS-03 | 7 / 21 |
 | WS-04 | 8 / 17 |
 | WS-05 | 9 / 23 |
 | WS-06 | 6 / 14 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 85 of 351 covered entries fixed (all their tasks done); 29 partly done.
+**Register entries:** 86 of 351 covered entries fixed (all their tasks done); 29 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -162,7 +162,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `todo` |  |
 | [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `done` | ffae041; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.18-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 3 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-122-solace_clinical-core-normalization-max-only-fusion-and-versioned-crisis-resources) | solace_clinical core: normalization, max-only fusion and versioned crisis resources | blocker | safety-critical | Opus | no | - | MVP-030 | `done` | 86ed747; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-12.2-report.md; review PASS/APPROVED, PASS/APPROVED; 3 raised, 3 confirmed, 2 fix round(s), 0 parked |
-| [WS-03.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-036-notification-delivery-env-contract-the-crisis-acknowledgement-route-and-the-w1w2-env-sync) | Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync | high | safety-critical | Opus | yes | - | MVP-042 | `in-progress` | cloud lane 2026-12-22 |
+| [WS-03.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-036-notification-delivery-env-contract-the-crisis-acknowledgement-route-and-the-w1w2-env-sync) | Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync | high | safety-critical | Opus | yes | - | MVP-042 | `done` | tree ad5b8cc; 3 fix round(s); tests/deploy with real infra 241, scripts and alignment 299, config, security and e2e helpers 600 passed |
 | [WS-05.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0521-w1-overlay-env-sync-the-d-04-bedrock-wiring-to-the-fake-llm-and-test-traffic-auth-rate-limits) | W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits | high | security-critical | Sonnet | no | - | MVP-039 | `todo` |  |
 | [WS-05.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-058-w1-crisis-fault-suite-and-negative-phrase-e2e-written-red) | W1 crisis fault suite and negative-phrase E2E written red | high | safety-critical | Opus | yes | - | MVP-039 | `todo` | From WS-05.2: exactly-once assertions against a retrying producer must pass consume_until(settle=...) longer than the retry interval; tests/realinfra conftests must import _realinfra_isolate |
 | [WS-06.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0610-backlog-lag-and-dlq-signals-for-the-crisis-pipeline) | Backlog, lag and DLQ signals for the crisis pipeline | blocker | safety-critical | Sonnet | yes | WS-06.9 | MVP-353 | `todo` |  |
@@ -172,9 +172,9 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-09.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-094-llm-settings-read-the-documented-keys-and-honour-the-phi-egress-decision) | LLM settings read the documented keys and honour the PHI-egress decision | high | standard | Sonnet | no | WS-09.18 | MVP-057 | `done` | 30d5bbd; report docs/mvp/exec-state/reports/WS-09.4-report.md; review PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `fixing` | fix round 3: S1-S2 committed (6c1ea6b); S3, S4, S5 and the S1 re-review run in the cloud session |
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `done` | tree c55f111; 0 fix round(s); migrations 141, realinfra slot 014 5 passed |
-| [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `todo` |  |
+| [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
-| [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `todo` | From WS-04.5: scraped metrics' service label becomes exported_service - use honor_labels: true or relabel; prom/prometheus:v2.47.0 must be pulled again |
+| [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-05.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0520-testsintegration-stewardship-the-llm-timeout-test-follows-if-15-and-code-owner-edits-are-sanctioned) | tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned | medium | standard | Sonnet | no | WS-09.3 | MVP-139 | `done` | fb5ef41; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.20-report.md; review CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0522-deployed-configuration-phrase-set-recall-e2e-written-red) | Deployed-configuration phrase-set recall E2E written red | high | safety-critical | Opus | yes | WS-05.21, WS-05.8, WS-12.3 | MVP-039 | `todo` |  |
 | [WS-05.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-057-contract-test-framework-and-crisis-chain-event-contracts-if-20) | Contract-test framework and crisis-chain event contracts (IF-20) | medium | safety-critical | Opus | no | WS-12.2 | MVP-357 | `done` | 6e5f68b; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.7-report.md; review PASS/APPROVED, PASS/APPROVED; 2 raised, 2 confirmed, 1 fix round(s), 0 parked |

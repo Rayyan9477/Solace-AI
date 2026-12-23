@@ -317,7 +317,8 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
-      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # the directory, so prometheus.yml and the rule files next to it (WS-04.7) are both visible
+      - ./infrastructure/prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
     restart: unless-stopped
     networks:
@@ -364,10 +365,6 @@ services:
       FERNET_TOKEN_KEY: "${FERNET_TOKEN_KEY:-8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=}"
       FERNET_FIELD_KEY: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}"
       # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
-      USER_DB_HOST: *pg-host
-      USER_DB_PORT: *pg-port
-      USER_DB_NAME: *pg-database
-      USER_DB_USER: *pg-app-user
       USER_DB_PASSWORD: *pg-app-password
       USER_REDIS_HOST: *redis-host
       USER_REDIS_PORT: *redis-port
@@ -377,6 +374,8 @@ services:
       USER_SERVICE_THERAPY_SERVICE_URL: *therapy-url
       USER_SERVICE_NOTIFICATION_SERVICE_URL: *notification-url
       SECURITY_JWT_SECRET: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
+      # base of the verification and set-password links (WS-14.6, WS-14.9)
+      USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:-http://localhost:3000}
       # OAuth is off unless both the client id and secret are set (IF-02, IF-17).
       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
       GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
@@ -414,6 +413,10 @@ services:
       SAFETY_ENVIRONMENT: ${ENVIRONMENT:-development}
       SAFETY_PORT: 8002
       SAFETY_REPO_STORAGE_BACKEND: postgres
+      CRISIS_WATCH_SECONDS: "1800"
+      LLM_ASSESSOR_TIMEOUT_SECONDS: "1.5"
+      SAFETY_SERVICE_MAX_TRACKED_USERS: "10000"
+      SAFETY_SERVICE_STATE_TTL_SECONDS: "86400"
       # legacy aliases (IF-02): the DSN is built from the same POSTGRES_PASSWORD source as solace_app's
       SAFETY_REPO_POSTGRES_DSN: postgresql+asyncpg://solace_app:${POSTGRES_PASSWORD:-solace_app_dev_only}@postgres:5432/solace
       SAFETY_REPO_REDIS_URL: *redis-url
@@ -447,10 +450,29 @@ services:
       # binding var is NOTIFICATION_SERVICE_ENV; MVP-004: derived from ENVIRONMENT.
       NOTIFICATION_SERVICE_ENV: ${ENVIRONMENT:-development}
       NOTIFICATION_SERVICE_PORT: 8003
-      EMAIL_ENABLED: "true"
-      EMAIL_SMTP_HOST: ${SMTP_HOST:-mailhog}
-      EMAIL_SMTP_PORT: ${SMTP_PORT:-1025}
-      SMS_ENABLED: "false"
+      # Crisis paging (D-12, D-28, IF-09): email is the paging channel. Dev sends plain SMTP to mailhog; the
+      # strict overlay requires a relay with credentials, a sender and a fallback mailbox, and refuses to
+      # render with email off or without TLS.
+      EMAIL_ENABLED: ${EMAIL_ENABLED:-true}
+      EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:-mailhog}
+      EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-1025}
+      EMAIL_SMTP_USERNAME: ${EMAIL_SMTP_USERNAME:-}
+      EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:-}
+      EMAIL_SMTP_TLS_MODE: ${EMAIL_SMTP_TLS_MODE:-none}
+      EMAIL_FROM_EMAIL: ${EMAIL_FROM_EMAIL:-alerts@localhost.invalid}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-Solace-AI}
+      NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:-fallback-oncall@localhost.invalid}
+      NOTIFICATION_ALERT_COALESCE_SECONDS: "900"
+      NOTIFICATION_REPAGE_AFTER_SECONDS: "900"
+      NOTIFICATION_MAX_REPAGES: "3"
+      # base of the one-time acknowledgement link; Caddy routes it here (Caddyfile, the API site)
+      NOTIFICATION_ACK_BASE_URL: ${NOTIFICATION_ACK_BASE_URL:-http://api.localhost:8088}
+      # SMS is an optional second channel for CRITICAL alerts; push is out of scope (D-12)
+      SMS_ENABLED: ${SMS_ENABLED:-false}
+      SMS_PROVIDER_URL: ${SMS_PROVIDER_URL:-https://api.twilio.com/2010-04-01}
+      SMS_ACCOUNT_SID: ${SMS_ACCOUNT_SID:-}
+      SMS_AUTH_TOKEN: ${SMS_AUTH_TOKEN:-}
+      SMS_FROM_NUMBER: ${SMS_FROM_NUMBER:-}
       PUSH_ENABLED: "false"
       # legacy aliases (IF-02)
       KAFKA_ENABLED: "true"
@@ -458,7 +480,7 @@ services:
     ports:
       - "127.0.0.1:8003:8003"
     # Notification consumes crisis events from Kafka. mailhog is a DEV-only SMTP sink
-    # (dev profile); a real relay is set through the SMTP_HOST interpolation source.
+    # (dev profile).
     depends_on:
       <<: *app-depends-on
       # IF-01 SPEC uses_redis=True: the runtime pings REDIS_URL at startup
@@ -481,11 +503,13 @@ services:
       <<: [*app-env, *data-plane-env, *llm-env]
       DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:-development}
       DIAGNOSIS_PORT: 8004
+      DIAGNOSIS_SERVICE_ENABLE_ANTI_SYCOPHANCY: "true"
+      DIAGNOSIS_SERVICE_CRISIS_WATCH_TURNS: "3"
+      DIAGNOSIS_SERVICE_CRISIS_WATCH_SECONDS: "1800"
+      DIAGNOSIS_SESSION_STORE_SESSION_TTL: "86400"
+      DIAGNOSIS_SESSION_STORE_MAX_MESSAGES: "50"
+      DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS: "8"
       # legacy aliases (IF-02)
-      DIAGNOSIS_DB_HOST: *pg-host
-      DIAGNOSIS_DB_PORT: *pg-port
-      DIAGNOSIS_DB_NAME: *pg-database
-      DIAGNOSIS_DB_USER: *pg-app-user
       DIAGNOSIS_DB_PASSWORD: *pg-app-password
       DIAGNOSIS_REDIS_HOST: *redis-host
       DIAGNOSIS_REDIS_PORT: *redis-port
@@ -564,11 +588,12 @@ services:
       <<: [*app-env, *data-plane-env, *llm-env]
       THERAPY_ENVIRONMENT: ${ENVIRONMENT:-development}
       THERAPY_PORT: 8006
+      # below the orchestrator's 8 s agent timeout
+      THERAPY_ORCHESTRATOR_MAX_PROCESSING_TIME_MS: "7000"
+      THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS: "1500"
+      THERAPY_SESSION_STORE_SESSION_TTL: "86400"
+      THERAPY_SESSION_STORE_MAX_MESSAGES: "50"
       # legacy aliases (IF-02)
-      THERAPY_DB_HOST: *pg-host
-      THERAPY_DB_PORT: *pg-port
-      THERAPY_DB_DATABASE: *pg-database
-      THERAPY_DB_USER: *pg-app-user
       THERAPY_DB_PASSWORD: *pg-app-password
       THERAPY_REDIS_HOST: *redis-host
       THERAPY_REDIS_PORT: *redis-port
@@ -577,7 +602,6 @@ services:
       THERAPY_SESSION_REDIS_PORT: *redis-port
       THERAPY_SESSION_REDIS_PASSWORD: *redis-password
       THERAPY_KAFKA_ENABLED: "true"
-      THERAPY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
       THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
     ports:
       - "127.0.0.1:8006:8006"
@@ -603,10 +627,6 @@ services:
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
       PERSONALITY_PORT: 8007
       # legacy aliases (IF-02)
-      PERSONALITY_DB_HOST: *pg-host
-      PERSONALITY_DB_PORT: *pg-port
-      PERSONALITY_DB_NAME: *pg-database
-      PERSONALITY_DB_USER: *pg-app-user
       PERSONALITY_DB_PASSWORD: *pg-app-password
       PERSONALITY_REDIS_HOST: *redis-host
       PERSONALITY_REDIS_PORT: *redis-port
@@ -641,6 +661,10 @@ services:
       ORCHESTRATOR_AGENT_TIMEOUT_SECONDS: "8"
       ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS: "2"
       ORCHESTRATOR_WS_MAX_PER_USER: "3"
+      ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS: "2.8"
+      ORCHESTRATOR_CHECKPOINT_TTL_DAYS: "30"
+      ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS: "3600"
+      ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS: "12"
       # legacy aliases (IF-02): the agents' and the treatment client's peer names
       ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL: *safety-url
       ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL: *therapy-url
