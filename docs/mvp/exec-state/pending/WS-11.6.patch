@@ -1,0 +1,600 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.9-report.md b/docs/mvp/exec-state/reports/WS-10.9-report.md
+new file mode 100644
+index 0000000..97dc716
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.9-report.md
+@@ -0,0 +1,49 @@
++# WS-10.9: slot 017 (LangGraph checkpoint tables)
++
++Status: DONE. Built on the WS-11.6:done tree `96807c5cb84337767af84ab6e7e0c5788e8f72ba`; WS-10.9:done tree
++`e2cda8393c35b17b81d2d2a043c42f42049d6bfd`. The WS-11.6:head checkpoint adds only the two reports.
++
++## Files
++- `migrations/versions/017_orchestrator_checkpoints.py` (`CHECKPOINT_MIGRATIONS`, `upgrade()`, `downgrade()`, imports, docstring)
++- `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_checkpoint_slot.py` (new, 5 tests; 8 after fix round 1)
++- `services/orchestrator_service/tests/test_mvp_066_slot017_ddl.py` (new, 2 tests)
++
++## Change
++The 10 statements of the installed langgraph-checkpoint-postgres 3.1.1, copied exactly and run in order; the three
++`CONCURRENTLY` ones (6 to 8) in an autocommit block. Then versions 0 to 9 are recorded. The slot does not import langgraph.
++The downgrade drops the four tables. The docstring states that the tables have no RLS and why, that the upgrade is not
++atomic, that an invalid index is rebuilt (fix round 1), and that a langgraph bump needs a new revision.
++
++## RED (slot empty): 5 and 2 failed
++- `assert {} == {'checkpoint_...` (tables), `UndefinedTableError: relation "checkpoint_migrations" does not exist`,
++  `psycopg.errors.UndefinedTable: relation "checkpoint_blobs" does not exist`, no valid index, versions `[]`
++- `AttributeError: module 'slot017' has no attribute 'CHECKPOINT_MIGRATIONS'`; the scaffold imports sqlalchemy
++
++## GREEN: 5 and 2 passed
++The brief's tests, plus: versions exactly 0 to 9; the three indexes exist and are valid; the real `AsyncPostgresSaver` saves,
++reads and deletes a synthetic thread as `solace_app` without `setup()` (this also uses `task_path`); an upgrade that
++stopped after the first index is completed by the next run; no langgraph import in the slot.
++
++Mutations on a copy, each caught: no version rows, one version short, `task_path` skipped, indexes skipped, no DML for
++`solace_app` on the blobs, and a downgrade that keeps a table (caught by `test_mvp_105_downgrade_to_011_...`).
++
++## Regression
++As in `WS-11.6-report.md`, run with both slots: `tests/migrations` 141 passed, orchestrator suite 352 passed and 1 xfailed.
++
++## Rulings
++Accepted from the readiness file: `solace_app` keeps DML on `checkpoint_migrations`. `RLS_DEFERRED` needs no entry (the audit
++looks at tables with a `user_id` column), so `test_chain_real_pg.py` is unchanged.
++
++## Concerns
++- `solace_app` can read every thread's checkpoints. No service may write real ones before WS-10.10 and WS-11.7 land.
++
++## Hand-offs
++- WS-10.10: never call `setup()`; check `max(v)` in `checkpoint_migrations` at start-up. It must be the library's last index.
++- Controller: OPEN-ITEMS R-10 still says the package is not installed; it is (3.1.1, both locks). Recreate dev and E2E databases
++  after landing (`docker compose down -v`).
++
++## Not verified
++- Landing together with the other held slots, and a full stack.
++
++## Fix round 1
++The slot now rebuilds an index that an interrupted build left invalid. Evidence: `WS-11.6-report.md`, "Fix round 1".
+diff --git a/docs/mvp/exec-state/reports/WS-11.6-report.md b/docs/mvp/exec-state/reports/WS-11.6-report.md
+new file mode 100644
+index 0000000..097beea
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.6-report.md
+@@ -0,0 +1,65 @@
++# WS-11.6: slot 016 (orchestrator_threads under RLS)
++
++Status: DONE. Base tree `7d7074ce253a32a5fa0eadb34dd052583fa09ca1`; WS-11.6:done tree
++`96807c5cb84337767af84ab6e7e0c5788e8f72ba` (without slot 017). WS-10.9 is built on top; see `WS-10.9-report.md`.
++
++## Files
++- `migrations/versions/016_orchestrator_threads.py` (`upgrade()`, `downgrade()`, imports, first docstring line)
++- `tests/realinfra/orchestrator-edge-contracts/test_mvp_070_threads_schema.py` (new, 5 tests)
++
++## Change
++The table of the brief, with `ck_orchestrator_threads_channel`, `ix_orchestrator_threads_user_id`, RLS enabled and forced,
++and the policy `orchestrator_threads_by_user` (009's NULLIF predicate for USING and WITH CHECK). `RLS_DEFERRED` needs no entry.
++
++## RED (slot empty): 5 failed
++`asyncpg.exceptions.UndefinedTableError: relation "orchestrator_threads" does not exist` in every test.
++
++## GREEN: 5 passed
++The brief's test, plus: user b updates 0 and deletes 0 of a's threads and cannot hand a thread to a; without a user nothing
++can be inserted, updated or deleted; channel `sms` is refused by the named check; exact columns, key, index, policy and
++forced RLS, and no foreign key.
++
++Mutations on a copy, each caught: no FORCE, no ENABLE, `WITH CHECK (true)`, no NULLIF, `sms` allowed, no index, and a
++downgrade that keeps the table (caught by `test_mvp_105_downgrade_to_011_...`). The unmutated copy passed.
++
++## Regression
++- `tests/migrations`: 141 passed with slot 016 alone, 141 passed with 016 and 017 (real infra required)
++- `tests/realinfra/orchestrator-edge-contracts` 5, `tests/realinfra/orchestrator-graph-crisis` 5 passed
++- `services/orchestrator_service/tests`: 352 passed, 1 xfailed (was there before)
++- `tests/solace_infrastructure/database`: 175 passed
++
++## Rulings
++Accepted from the readiness file: no foreign key to `users`; `VARCHAR(200)` ids, with the length check in WS-11.7. None new.
++
++## Hand-offs
++- WS-11.7: `INSERT ... ON CONFLICT (thread_id) DO NOTHING RETURNING` returns no row for another user's thread and also for the
++  caller's own existing thread. Read the row back as the caller to tell them apart: a row means theirs, none means refuse.
++- WS-11.7: the key is global and a WebSocket thread id is `<user id>:<session id>`, so it can be guessed. If a user may
++  bind any id, B can bind A's id first and lock A out of that thread. Refuse an id that starts with another user's UUID.
++- WS-11.7: the erasure (`delete_user_threads`) must delete these rows itself, and as the user: without a user it deletes 0
++  rows and raises no error.
++- WS-11.7: refuse ids over 200 characters before the insert, but after the crisis screen.
++- Controller: tick `handoffs.md` "(from WS-14.4) ... every later slot owner" for slots 016 and 017. A database already at
++  021 does not get the new tables: recreate every dev and E2E database after landing (`docker compose down -v`).
++
++## Not verified
++- Landing together with the other held slots (012, 018 to 021): run `tests/migrations` after each landing.
++- No service uses the table yet, and no full stack was started.
++
++## Fix round 1
++Base tree `9357c01170ebe7c02dfec8fb060465b98ee99827` (WS-11.6:head); new checkpoint `WS-11.6:fix1-head`.
++
++**WS-11.6-R0-MINOR-1 (slot 017 stamps over an invalid index): closed.** Before each of the three concurrent builds, inside the
++autocommit block, the slot looks for an index of that name with `indisvalid` false, drops it with `DROP INDEX CONCURRENTLY`
++and builds it again. A valid index is kept. The operator has nothing to do by hand, so the docstring now says only "run the
++upgrade again". An interrupted drop also leaves `indisvalid` false, so the next run repairs that too.
++
++- Test: `test_mvp_066_an_index_left_invalid_is_rebuilt_by_the_next_run`, once per index. A second session holds the lock of an
++  open insert, the real library statement is cancelled by `statement_timeout`, the test checks that the leftover is invalid,
++  and then runs the upgrade. It also checks that indexes built before the stop keep their oid.
++- RED: 3 failed, 5 passed. `assert await _valid_indexes(pg) == INDEXES` lacks the interrupted index although the upgrade succeeded.
++- GREEN: 8 passed. Mutation on a copy (drop the index even when it is valid): 2 failed; the unmutated copy passed.
++- Regression: `tests/migrations` 141 passed; `orchestrator-edge-contracts` 5; `orchestrator-graph-crisis` 8;
++  `services/orchestrator_service/tests` 352 passed, 1 xfailed (as before). Ruff is clean on the changed files.
++- Not tested: a rerun while the blocking transaction is still open. The drop waits for it; if that times out, the run fails and
++  the revision stays at 016.
+diff --git a/migrations/versions/016_orchestrator_threads.py b/migrations/versions/016_orchestrator_threads.py
+index 0a665fa..9071a8d 100644
+--- a/migrations/versions/016_orchestrator_threads.py
++++ b/migrations/versions/016_orchestrator_threads.py
+@@ -1,4 +1,4 @@
+-"""Slot 016: orchestrator threads. Empty until filled.
++"""Slot 016: orchestrator threads (which user owns a chat thread).
+ 
+ Revision ID: 016_orchestrator_threads
+ Revises: 015_notification
+@@ -20,8 +20,7 @@ is created ``WITH (security_invoker = true)``.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++from alembic import context, op
+ 
+ # Alembic identifiers
+ revision = "016_orchestrator_threads"
+@@ -29,6 +28,8 @@ down_revision = "015_notification"
+ branch_labels = None
+ depends_on = None
+ 
++_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
++
+ 
+ def _is_postgres() -> bool:
+     bind = context.get_bind()
+@@ -36,8 +37,37 @@ def _is_postgres() -> bool:
+ 
+ 
+ def upgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    # MVP-070: one row per chat thread, bound to its user on first use. The table holds ids, counters and times only,
++    # never message text. It has no foreign key to users: a missing users row must never stop a chat turn, so erasure
++    # deletes these rows itself (WS-11.7).
++    op.execute("""
++        CREATE TABLE orchestrator_threads (
++            thread_id            varchar(200) PRIMARY KEY,
++            user_id              uuid NOT NULL,
++            session_id           varchar(200) NOT NULL,
++            channel              text NOT NULL,
++            therapy_session_id   uuid,
++            diagnosis_session_id uuid,
++            diagnosis_turns      integer NOT NULL DEFAULT 0,
++            last_turn_id         uuid,
++            created_at           timestamptz NOT NULL DEFAULT now(),
++            last_turn_at         timestamptz NOT NULL DEFAULT now(),
++            CONSTRAINT ck_orchestrator_threads_channel CHECK (channel IN ('rest','ws'))
++        )
++    """)
++    op.execute("CREATE INDEX ix_orchestrator_threads_user_id ON orchestrator_threads (user_id)")
++    # Only the thread's owner. Without a user a read finds nothing and a write is refused. A claim on another user's
++    # thread (ON CONFLICT DO NOTHING) returns no row.
++    op.execute("ALTER TABLE orchestrator_threads ENABLE ROW LEVEL SECURITY")
++    op.execute("ALTER TABLE orchestrator_threads FORCE ROW LEVEL SECURITY")
++    op.execute("CREATE POLICY orchestrator_threads_by_user ON orchestrator_threads "
++               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    op.execute("DROP POLICY orchestrator_threads_by_user ON orchestrator_threads")
++    op.execute("DROP TABLE orchestrator_threads")  # takes its index and check with it
+diff --git a/migrations/versions/017_orchestrator_checkpoints.py b/migrations/versions/017_orchestrator_checkpoints.py
+index 6f45ea8..caff75e 100644
+--- a/migrations/versions/017_orchestrator_checkpoints.py
++++ b/migrations/versions/017_orchestrator_checkpoints.py
+@@ -1,4 +1,4 @@
+-"""Slot 017: orchestrator LangGraph checkpoints. Empty until filled.
++"""Slot 017: orchestrator LangGraph checkpoints (the four tables of langgraph-checkpoint-postgres 3.1.1).
+ 
+ Revision ID: 017_orchestrator_checkpoints
+ Revises: 016_orchestrator_threads
+@@ -20,11 +20,24 @@ per-user RLS policy uses 009's ``NULLIF_PREDICATE`` for USING and WITH CHECK. A
+ ``user_id`` column must ENABLE and FORCE row level security with such a policy, or be added to
+ ``RLS_DEFERRED`` in ``tests/migrations/test_chain_real_pg.py`` with a reason, and every view
+ is created ``WITH (security_invoker = true)``.
++
++No RLS here: the library's tables have no ``user_id`` column, so ``solace_app`` can read the
++checkpoints of every thread. Isolation comes from ``orchestrator_threads`` ownership (WS-11.7) and
++owner-bound encryption (WS-10.10). Until both are in place, no service may write real checkpoints.
++
++The upgrade is not atomic: CREATE INDEX CONCURRENTLY cannot run in a transaction, so the
++tables are committed before the indexes. If it stops there, ``alembic_version`` stays at 016;
++run the upgrade again, every statement can be repeated. A concurrent build that was interrupted
++leaves an invalid index (``pg_index.indisvalid`` is false) that ``IF NOT EXISTS`` would skip, so
++the upgrade drops such an index first and builds it again. A valid index is kept.
++
++A langgraph bump that adds a migration turns the drift test red
++(``services/orchestrator_service/tests/test_mvp_066_slot017_ddl.py``). Once a database is
++deployed, the new statements go into a new revision, never into this one.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++from alembic import context, op
+ 
+ # Alembic identifiers
+ revision = "017_orchestrator_checkpoints"
+@@ -32,15 +45,87 @@ down_revision = "016_orchestrator_threads"
+ branch_labels = None
+ depends_on = None
+ 
++# ``BasePostgresSaver.MIGRATIONS`` of langgraph-checkpoint-postgres 3.1.1, copied exactly; the index in the list is the
++# version in checkpoint_migrations. Copied and not imported: the migrate job does not depend on langgraph.
++CHECKPOINT_MIGRATIONS: list[str] = [
++    ("CREATE TABLE IF NOT EXISTS checkpoint_migrations (\n"
++     "    v INTEGER PRIMARY KEY\n"
++     ");"),
++    ("CREATE TABLE IF NOT EXISTS checkpoints (\n"
++     "    thread_id TEXT NOT NULL,\n"
++     "    checkpoint_ns TEXT NOT NULL DEFAULT '',\n"
++     "    checkpoint_id TEXT NOT NULL,\n"
++     "    parent_checkpoint_id TEXT,\n"
++     "    type TEXT,\n"
++     "    checkpoint JSONB NOT NULL,\n"
++     "    metadata JSONB NOT NULL DEFAULT '{}',\n"
++     "    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)\n"
++     ");"),
++    ("CREATE TABLE IF NOT EXISTS checkpoint_blobs (\n"
++     "    thread_id TEXT NOT NULL,\n"
++     "    checkpoint_ns TEXT NOT NULL DEFAULT '',\n"
++     "    channel TEXT NOT NULL,\n"
++     "    version TEXT NOT NULL,\n"
++     "    type TEXT NOT NULL,\n"
++     "    blob BYTEA,\n"
++     "    PRIMARY KEY (thread_id, checkpoint_ns, channel, version)\n"
++     ");"),
++    ("CREATE TABLE IF NOT EXISTS checkpoint_writes (\n"
++     "    thread_id TEXT NOT NULL,\n"
++     "    checkpoint_ns TEXT NOT NULL DEFAULT '',\n"
++     "    checkpoint_id TEXT NOT NULL,\n"
++     "    task_id TEXT NOT NULL,\n"
++     "    idx INTEGER NOT NULL,\n"
++     "    channel TEXT NOT NULL,\n"
++     "    type TEXT,\n"
++     "    blob BYTEA NOT NULL,\n"
++     "    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)\n"
++     ");"),
++    "ALTER TABLE checkpoint_blobs ALTER COLUMN blob DROP not null;",
++    "SELECT 1;",
++    ("\n"
++     "    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoints_thread_id_idx ON checkpoints(thread_id);\n"
++     "    "),
++    ("\n"
++     "    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoint_blobs_thread_id_idx ON checkpoint_blobs(thread_id);\n"
++     "    "),
++    ("\n"
++     "    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoint_writes_thread_id_idx ON checkpoint_writes(thread_id);\n"
++     "    "),
++    "ALTER TABLE checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';",
++]
++
+ 
+ def _is_postgres() -> bool:
+     bind = context.get_bind()
+     return bind is not None and bind.dialect.name == "postgresql"
+ 
+ 
++def _is_invalid(index: str) -> bool:
++    """True for what an interrupted concurrent build leaves: the name is taken, but no query uses the index."""
++    invalid = op.get_bind().exec_driver_sql("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid")
++    return index in invalid.scalars().all()
++
++
+ def upgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    # MVP-066: the library's own statements, in its order. The last one follows the three concurrent index builds.
++    for statement in CHECKPOINT_MIGRATIONS:
++        if "CONCURRENTLY" in statement:
++            index = statement.split("IF NOT EXISTS ")[1].split()[0]
++            with op.get_context().autocommit_block():
++                if _is_invalid(index):
++                    op.execute(f"DROP INDEX CONCURRENTLY {index}")
++                op.execute(statement)
++        else:
++            op.execute(statement)
++    op.execute("INSERT INTO checkpoint_migrations (v) "
++               f"SELECT generate_series(0, {len(CHECKPOINT_MIGRATIONS) - 1}) ON CONFLICT DO NOTHING")
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints", "checkpoint_migrations"):
++        op.execute(f"DROP TABLE {table}")  # each takes its own index
+diff --git a/services/orchestrator_service/tests/test_mvp_066_slot017_ddl.py b/services/orchestrator_service/tests/test_mvp_066_slot017_ddl.py
+new file mode 100644
+index 0000000..321ad9b
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_066_slot017_ddl.py
+@@ -0,0 +1,26 @@
++"""MVP-066: the slot's embedded DDL equals the locked library's migrations (drift guard)."""
++from __future__ import annotations
++
++import ast
++import importlib.util
++import pathlib
++
++from langgraph.checkpoint.postgres.base import BasePostgresSaver
++
++SLOT = pathlib.Path(__file__).resolve().parents[3] / "migrations/versions/017_orchestrator_checkpoints.py"
++
++
++def test_mvp_066_slot017_embeds_the_library_migrations() -> None:
++    """Red after a langgraph bump: add a new revision with the new statements once a database is deployed, never edit 017."""
++    spec = importlib.util.spec_from_file_location("slot017", SLOT)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    assert mod.CHECKPOINT_MIGRATIONS == list(BasePostgresSaver.MIGRATIONS)
++
++
++def test_mvp_066_slot017_does_not_import_the_library() -> None:
++    """The migrate job must run without langgraph, and a bump must never change what an old revision does."""
++    tree = ast.parse(SLOT.read_text(encoding="utf-8"))
++    imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
++    imported |= {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
++    assert imported == {"__future__", "alembic"}
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_threads_schema.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_threads_schema.py
+new file mode 100644
+index 0000000..a47fe59
+--- /dev/null
++++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_threads_schema.py
+@@ -0,0 +1,111 @@
++"""MVP-070: orchestrator_threads isolates thread ownership per user under RLS as solace_app."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import asyncpg
++import pytest
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++INSERT = "INSERT INTO orchestrator_threads (thread_id, user_id, session_id, channel) VALUES ($1, $2, 's1', 'rest')"
++COLUMNS = {  # name: (type, NOT NULL, default)
++    "thread_id": ("character varying(200)", True, None),
++    "user_id": ("uuid", True, None),
++    "session_id": ("character varying(200)", True, None),
++    "channel": ("text", True, None),
++    "therapy_session_id": ("uuid", False, None),
++    "diagnosis_session_id": ("uuid", False, None),
++    "diagnosis_turns": ("integer", True, "0"),
++    "last_turn_id": ("uuid", False, None),
++    "created_at": ("timestamp with time zone", True, "now()"),
++    "last_turn_at": ("timestamp with time zone", True, "now()"),
++}
++
++
++async def _as_user(conn: asyncpg.Connection, user: str) -> None:
++    await conn.execute("SELECT set_config('app.current_user_id', $1, false)", user)
++
++
++async def test_mvp_070_thread_rows_are_isolated_per_user(pg_migrated) -> None:
++    a, b = str(uuid4()), str(uuid4())
++    async with pg_migrated.app_pool.acquire() as conn:
++        await _as_user(conn, a)
++        await conn.execute(INSERT, f"t-{a}", a)
++        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
++            await conn.execute(INSERT, f"t-{b}", b)
++        assert await conn.fetchval("SELECT count(*) FROM orchestrator_threads WHERE thread_id=$1", f"t-{a}") == 1
++        await _as_user(conn, b)
++        assert await conn.fetchval("SELECT count(*) FROM orchestrator_threads") == 0
++        assert await conn.fetchval(f"{INSERT} ON CONFLICT (thread_id) DO NOTHING RETURNING user_id", f"t-{a}", b) is None
++        await _as_user(conn, "")
++        assert await conn.fetchval("SELECT count(*) FROM orchestrator_threads") == 0
++
++
++async def test_mvp_070_another_user_cannot_change_delete_or_take_over_a_thread(pg_migrated) -> None:
++    a, b = str(uuid4()), str(uuid4())
++    async with pg_migrated.app_pool.acquire() as conn:
++        await _as_user(conn, a)
++        await conn.execute(INSERT, f"t-{a}", a)
++        await _as_user(conn, b)
++        await conn.execute(INSERT, f"t-{b}", b)
++        assert await conn.execute("UPDATE orchestrator_threads SET diagnosis_turns = 9 WHERE thread_id=$1", f"t-{a}") == "UPDATE 0"
++        assert await conn.execute("DELETE FROM orchestrator_threads WHERE thread_id=$1", f"t-{a}") == "DELETE 0"
++        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):  # WITH CHECK: b cannot give a thread to a
++            await conn.execute("UPDATE orchestrator_threads SET user_id = $2 WHERE thread_id=$1", f"t-{b}", a)
++        # The owner can do both, so the zeros above come from the policy and not from a missing grant.
++        assert await conn.execute("UPDATE orchestrator_threads SET diagnosis_turns = 1 WHERE thread_id=$1", f"t-{b}") == "UPDATE 1"
++        assert await conn.execute("DELETE FROM orchestrator_threads WHERE thread_id=$1", f"t-{b}") == "DELETE 1"
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT user_id::text, diagnosis_turns FROM orchestrator_threads WHERE thread_id = ANY($1)", [f"t-{a}", f"t-{b}"])
++    assert [tuple(r) for r in rows] == [(a, 0)]
++
++
++async def test_mvp_070_without_a_user_no_thread_can_be_written(pg_migrated) -> None:
++    a = str(uuid4())
++    async with pg_migrated.app_pool.acquire() as conn:
++        await _as_user(conn, a)
++        await conn.execute(INSERT, f"t-{a}", a)
++        await _as_user(conn, "")  # what a reset connection carries
++        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
++            await conn.execute(INSERT, f"t2-{a}", a)
++        assert await conn.execute("UPDATE orchestrator_threads SET diagnosis_turns = 9") == "UPDATE 0"
++        assert await conn.execute("DELETE FROM orchestrator_threads") == "DELETE 0"
++
++
++async def test_mvp_070_only_rest_and_ws_channels_are_stored(pg_migrated) -> None:
++    a = str(uuid4())
++    insert = "INSERT INTO orchestrator_threads (thread_id, user_id, session_id, channel) VALUES ($1, $2, 's1', $3)"
++    async with pg_migrated.app_pool.acquire() as conn:
++        await _as_user(conn, a)
++        for channel in ("rest", "ws"):
++            await conn.execute(insert, f"{channel}-{a}", a, channel)
++        with pytest.raises(asyncpg.exceptions.CheckViolationError) as refused:
++            await conn.execute(insert, f"sms-{a}", a, "sms")
++    assert refused.value.constraint_name == "ck_orchestrator_threads_channel"
++
++
++async def test_mvp_070_table_has_the_contract_shape_and_forced_rls(pg_migrated) -> None:
++    columns = await pg_migrated.superuser_fetch(
++        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, "
++        "pg_get_expr(d.adbin, d.adrelid) AS default FROM pg_attribute a "
++        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
++        "WHERE a.attrelid = 'public.orchestrator_threads'::regclass AND a.attnum > 0 AND NOT a.attisdropped")
++    assert {r["attname"]: (r["type"], r["attnotnull"], r["default"]) for r in columns} == COLUMNS
++    constraints = await pg_migrated.superuser_fetch(
++        "SELECT contype::text AS kind, pg_get_constraintdef(oid) AS def FROM pg_constraint "
++        "WHERE conrelid = 'public.orchestrator_threads'::regclass")
++    by_kind = {r["kind"]: r["def"] for r in constraints}
++    assert by_kind.keys() == {"p", "c"}  # no foreign key: a missing users row must not stop a chat turn
++    assert by_kind["p"] == "PRIMARY KEY (thread_id)"
++    indexes = {r["indexname"]: r["indexdef"] for r in await pg_migrated.superuser_fetch(
++        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'orchestrator_threads'")}
++    assert indexes["ix_orchestrator_threads_user_id"].endswith("USING btree (user_id)")
++    rls = await pg_migrated.superuser_fetch(
++        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.orchestrator_threads'::regclass")
++    assert tuple(rls[0]) == (True, True)
++    policies = await pg_migrated.superuser_fetch(
++        "SELECT policyname, cmd, permissive, qual, with_check FROM pg_policies WHERE tablename = 'orchestrator_threads'")
++    assert [(r["policyname"], r["cmd"], r["permissive"]) for r in policies] == [
++        ("orchestrator_threads_by_user", "ALL", "PERMISSIVE")]
++    assert policies[0]["qual"] == policies[0]["with_check"]
+diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_checkpoint_slot.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_checkpoint_slot.py
+new file mode 100644
+index 0000000..d52af19
+--- /dev/null
++++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_checkpoint_slot.py
+@@ -0,0 +1,123 @@
++"""MVP-066: slot 017 creates the LangGraph checkpoint tables so no runtime DDL is needed."""
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import asyncpg
++import psycopg
++import pytest
++from langgraph.checkpoint.base import empty_checkpoint
++from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
++from langgraph.checkpoint.postgres.base import BasePostgresSaver
++from psycopg.rows import dict_row
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++SLOT, BEFORE_SLOT = "017_orchestrator_checkpoints", "016_orchestrator_threads"
++TABLES = {"checkpoints", "checkpoint_blobs", "checkpoint_writes", "checkpoint_migrations"}
++INDEXES = {"checkpoints_thread_id_idx": "checkpoints", "checkpoint_blobs_thread_id_idx": "checkpoint_blobs",
++           "checkpoint_writes_thread_id_idx": "checkpoint_writes"}
++ALL_VERSIONS = list(range(len(BasePostgresSaver.MIGRATIONS)))
++
++
++async def _versions(pg) -> list[int]:
++    return [r["v"] for r in await pg.superuser_fetch("SELECT v FROM checkpoint_migrations ORDER BY v")]
++
++
++async def _valid_indexes(pg) -> dict[str, str]:
++    rows = await pg.superuser_fetch(
++        "SELECT i.indexrelid::regclass::text AS name, i.indrelid::regclass::text AS on_table, i.indisvalid AND i.indisready AS ok "
++        "FROM pg_index i WHERE i.indexrelid::regclass::text = ANY($1)", list(INDEXES))
++    return {r["name"]: r["on_table"] for r in rows if r["ok"]}
++
++
++async def _index_oids(pg) -> dict[str, int]:
++    return {r["relname"]: r["oid"] for r in await pg.superuser_fetch(
++        "SELECT relname, oid FROM pg_class WHERE relkind = 'i' AND relname = ANY($1)", list(INDEXES))}
++
++
++async def test_mvp_066_checkpoint_tables_exist_owned_by_migrator(pg_migrated) -> None:
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT tablename, tableowner FROM pg_tables WHERE schemaname='public' AND tablename = ANY($1)", list(TABLES))
++    assert {r["tablename"]: r["tableowner"] for r in rows} == dict.fromkeys(TABLES, "solace_migrator")
++    assert await _versions(pg_migrated) == ALL_VERSIONS  # every library migration, with no gap
++
++
++async def test_mvp_066_app_role_has_dml_but_no_ddl(pg_migrated) -> None:
++    async with pg_migrated.app_pool.acquire() as conn:
++        await conn.execute("INSERT INTO checkpoint_migrations (v) VALUES (9999)")
++        await conn.execute("DELETE FROM checkpoint_migrations WHERE v = 9999")
++        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
++            await conn.execute("DROP TABLE checkpoint_writes")
++
++
++async def test_mvp_066_thread_indexes_are_valid(pg_migrated) -> None:
++    """An interrupted concurrent build leaves an invalid index, which IF NOT EXISTS then skips."""
++    assert await _valid_indexes(pg_migrated) == INDEXES
++
++
++async def test_mvp_066_the_library_saver_works_as_app_role_without_setup(pg_migrated) -> None:
++    thread = f"mvp066-{uuid4()}"
++    config = {"configurable": {"thread_id": thread, "checkpoint_ns": ""}}
++    checkpoint = empty_checkpoint()
++    checkpoint["channel_values"] = {"steps": ["synthetic"]}  # a list goes to checkpoint_blobs
++    checkpoint["channel_versions"] = {"steps": "1"}
++    async with await psycopg.AsyncConnection.connect(
++            pg_migrated.dsn_app, autocommit=True, prepare_threshold=0, row_factory=dict_row) as conn:
++        saver = AsyncPostgresSaver(conn)
++        saved = await saver.aput(config, checkpoint, {"source": "loop", "step": 1}, {"steps": "1"})
++        await saver.aput_writes(saved, [("steps", ["pending"])], task_id="task-1", task_path="~node")
++        found = await saver.aget_tuple(config)
++        assert found is not None and found.checkpoint["channel_values"] == {"steps": ["synthetic"]}
++        assert found.pending_writes == [("task-1", "steps", ["pending"])]
++        paths = await pg_migrated.superuser_fetch("SELECT task_path FROM checkpoint_writes WHERE thread_id = $1", thread)
++        assert [r["task_path"] for r in paths] == ["~node"]
++        await saver.adelete_thread(thread)
++        assert await saver.aget_tuple(config) is None
++
++
++async def test_mvp_066_a_stopped_upgrade_is_completed_by_the_next_run(pg_migrated) -> None:
++    """The slot commits before its concurrent indexes, so a stop there leaves the tables without the revision."""
++    from scripts.db.migrate import run_migrations
++
++    pg = await pg_migrated.create_database("mvp066_stopped", migrate_to=BEFORE_SLOT)
++    migrator = await asyncpg.connect(pg.dsn_migrator)
++    try:
++        for statement in BasePostgresSaver.MIGRATIONS[:7]:  # the tables and the first of the three indexes
++            await migrator.execute(statement)
++    finally:
++        await migrator.close()
++    await asyncio.to_thread(run_migrations, pg.dsn_migrator, "upgrade", SLOT)
++    assert await _versions(pg) == ALL_VERSIONS
++    assert await _valid_indexes(pg) == INDEXES
++    assert await pg.superuser_fetch("SELECT 1 FROM information_schema.columns "
++                                    "WHERE table_name = 'checkpoint_writes' AND column_name = 'task_path'")
++
++
++@pytest.mark.parametrize("name", INDEXES)
++async def test_mvp_066_an_index_left_invalid_is_rebuilt_by_the_next_run(pg_migrated, name) -> None:
++    """A concurrent build is really interrupted here: it waits for an open writer until the statement times out."""
++    from scripts.db.migrate import run_migrations
++
++    pg = await pg_migrated.create_database(f"mvp066_{INDEXES[name]}", migrate_to=BEFORE_SLOT)
++    build = next(i for i, statement in enumerate(BasePostgresSaver.MIGRATIONS) if f" {name} " in statement)
++    writer, migrator = await asyncpg.connect(pg.dsn_migrator), await asyncpg.connect(pg.dsn_migrator)
++    try:
++        for statement in BasePostgresSaver.MIGRATIONS[:build]:
++            await migrator.execute(statement)
++        built_before = await _index_oids(pg)
++        await migrator.execute("SET statement_timeout = '1s'")
++        async with writer.transaction():
++            await writer.execute(f"LOCK TABLE {INDEXES[name]} IN ROW EXCLUSIVE MODE")  # what an INSERT holds until it commits
++            with pytest.raises(asyncpg.exceptions.QueryCanceledError):
++                await migrator.execute(BasePostgresSaver.MIGRATIONS[build])
++    finally:
++        await writer.close()
++        await migrator.close()
++    assert name in await _index_oids(pg) and name not in await _valid_indexes(pg)  # the leftover is there, and invalid
++
++    await asyncio.to_thread(run_migrations, pg.dsn_migrator, "upgrade", SLOT)
++    assert await _valid_indexes(pg) == INDEXES
++    assert await _versions(pg) == ALL_VERSIONS
++    assert (await _index_oids(pg)).items() >= built_before.items()  # a valid index is kept, not built again

@@ -1,0 +1,1039 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.13-report.md b/docs/mvp/exec-state/reports/WS-18.13-report.md
+new file mode 100644
+index 0000000..74d8d18
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.13-report.md
+@@ -0,0 +1,76 @@
++# WS-18.13: analytics logs carry no event payloads, identifier values or exception text (MVP-109)
++
++First commit only; the erasure subscriber in `main.py` (readiness "second commit") waits for WS-06.11.
++Base tree `aa2ef3529796294d17089cdd6691ef75d0dd0d5a`. Tree with only this task: `748340d06b9221ecfe58d5b031cd2bad7979b2ad` (`WS-18.13:done`).
++WS-18.14 was built on top; see its report.
++
++## Files (under services/analytics-service)
++- `src/consumer.py`: `safe_event_type` (registered name, else `unregistered`) and a parsed-or-nil event id. No value
++  on `invalid_uuid_in_event`; `consume_loop_error` and `batch_event_failed` carry `error_type` only; the debug lines
++  log the safe type; `system_event_tracked` no longer logs `source_service`.
++- `src/repository.py`: `invalid_uuid_in_row` has no value; nine `error=str(e)` lines are `error_type`.
++- `src/api.py`: `event_ingested` and `event_ingest_failed` log the safe type.
++- `tests/test_mvp_109_no_payload_logging.py`: new, 24 cases.
++- `tests/test_mvp_235_ingest_payload.py`: one assertion changed, the expected key set of
++  `event_processing_failed` now includes `event_id`, as this brief's log contract requires.
++
++## RED and GREEN
++- RED on the base code: `23 failed, 1 passed`, each on the logged value or key set (one is the `AttributeError` for a
++  non-mapping event). The pass is the `handle_event` aggregator failure, which WS-18.9 had already made clean.
++  The brief's first case fails only on the missing `event_id`; WS-18.10 had removed the payload from that line.
++- Sample RED lines, one per logging change:
++  - `assert 'jane.doe' not in "[('warning'...': 'None'})]"` (identifier warning);
++  - `assert 'synthetic d...phrase alpha' not in "[('info', '...ory': {}}})]"` (consume loop / batch);
++  - `assert 'jane_doe' not in "[('info', '...jane_doe'})]"` (ingest line);
++  - `AssertionError: assert ['consumer.py....py:159', ...] == []` (source guard).
++- GREEN: `services/analytics-service/tests` 423 passed.
++- `tests/bootstrap/test_service_conformance.py` 21 passed; `tests/build/test_mvp_038_lint_gate.py` 4 passed.
++- ruff: new test file clean; `src` findings are the existing style classes.
++
++## Proposed rulings
++- Ruling: `event_processing_failed` carries `event_id` on the REST path too, and the WS-18.10 assertion follows - the
++  brief's contract names it - cost if wrong: one key to drop.
++- Ruling: `api.py` (declared by WS-18.14 in this merged run) changes its two ingest log lines - a dotted lowercase
++  name passes validation and can spell a person's name - cost if wrong: less detail for an unregistered type.
++- Ruling: valid user ids on the repository's erasure lines stay - an id, not PHI, as for `aggregations.py` - cost if
++  wrong: three kwargs to drop.
++
++## Hand-offs
++- `aggregations.py` (not declared): closed in fix round 1, without a change to that file.
++- Shared event plane: its log lines carry `error_type` only, but the dead-letter row stores
++  `safe_error_message(exc)`, which holds up to 200 characters of an analytics handler's exception text.
++- WS-06.11 follow-up: the second commit of this task (erasure of analytics dead letters) is open.
++- Tick the analytics half of A-3 (`handoffs.md`, from WS-18.7).
++- The two WS-18.10 lines "WS-18.13 or the consumer owner" were withdrawn by WS-18.10 itself; nothing was done.
++
++## Not verified
++- No real ClickHouse (a fake client raises) and no real broker; `main.py` does not wire the repository.
++
++## Fix round 1
++Base tree `03dec90eafda4705092ebb303a5529e35371dd6b` (`WS-18.13:head`); head tree is in the return message
++(`WS-18.13:fix1-head`).
++
++**R0-SPEC-1 and R0-CRITICAL-2 (one defect): closed.** The four handlers in `src/consumer.py` that hand the event type
++to the aggregator (session, memory, personality, diagnosis) now pass `safe_event_type(...)`. This covers the debug
++line, both metric warnings, the metric name, the labels and the dashboard total. `aggregations.py` is unchanged.
++An unregistered type is still accepted and counted, as `events.unregistered`, or as `assessment_type=unregistered`.
++
++**Same class, found in the sweep:** `metrics_query` in `src/api.py` logged the caller's `metric_name` as sent. It now
++logs the name only if the store tracks it, else `untracked`.
++
++- Tests, all in `test_mvp_109_no_payload_logging.py` (24 to 47 cases): the ingest test now records the aggregations and
++  consumer loggers too, for all seven prefixes; new tests cover the staff reads (`/metrics/names`, `/dashboard`,
++  `/stats`, `/consumer/stats`, `/metrics/query`), the two metric warnings, registered types keeping their names, and the
++  query log line.
++- RED: `12 failed, 35 passed`, for example `'jane_doe' is contained here: 'session.jane_doe', 'user_id': ...`,
++  `assert 'events.unregistered' in ['events.session.jane_doe', 'session.duration_ms']` and
++  `{'metric_name': 'events.jane_doe', ...} != {'metric_name': 'untracked', ...}`.
++- GREEN: 47 passed. Regression: `services/analytics-service/tests` 504 passed; `test_service_conformance.py` 21 passed;
++  `test_mvp_038_lint_gate.py` 4 passed; ruff clean on the test file.
++- Mutation on a copy: undoing each of the four hand-overs alone fails 3, 2, 3 and 3 cases.
++
++Proposed ruling: an unregistered type is counted under one name and not refused at ingest - WS-18.10 pins that such an
++event is accepted - cost if wrong: no per-type count for a type that is missing from `EVENT_REGISTRY`.
++
++Not changed: `technique` and `model_used` stay token-checked labels, as WS-18.10 decided. They reach no log line, but a
++dotted token there can still spell a name in a label that staff read.
+diff --git a/docs/mvp/exec-state/reports/WS-18.14-report.md b/docs/mvp/exec-state/reports/WS-18.14-report.md
+new file mode 100644
+index 0000000..ea5bd94
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.14-report.md
+@@ -0,0 +1,34 @@
++# WS-18.14: analytics read APIs are staff-only (MVP-234)
++
++Base tree `748340d06b9221ecfe58d5b031cd2bad7979b2ad` (`WS-18.13:done`); head tree is in the return message.
++No `authorize_subject` (WS-07.8) is needed: no read route takes a subject.
++
++## Files (under services/analytics-service)
++- `src/api.py`: `ANALYTICS_READ_ROLES = (Role.ADMIN.value, Role.SUPERADMIN.value)`; the eight read routes depend on
++  `require_roles`; the whole `except ImportError` stub auth is deleted; unused imports of `get_current_user` and
++  `get_current_service` are gone.
++- `tests/test_mvp_234_staff_only_reads.py`: new, 58 cases, including on-behalf-of 403, no token 401, a sweep over
++  `router.routes` with no services set, and staff reaching the 503.
++- `tests/test_mvp_235_ingest_payload.py`: `test_mvp_235_without_solace_security_the_guard_still_refuses` pinned the
++  deleted stub. It now asserts that `api.py` raises `ImportError` and defines no router. Its unused `HTTPException`
++  import is gone. **This changes assertions, not only setup; reviewers should check it.**
++- `test_api.py` is unchanged.
++
++## RED and GREEN
++- RED: `33 failed, 25 passed`: `assert 200 == 403` (user, clinician, on-behalf-of), `assert 503 == 403` (sweep), and
++  the missing `ANALYTICS_READ_ROLES`. The passes are the staff and 401 guards.
++- GREEN and regression: `services/analytics-service/tests` 481 passed; `test_mvp_038_lint_gate.py` with
++  `test_service_conformance.py` 25 passed; `tests/security` 65 passed.
++- ruff: new test file clean; `api.py` 16 findings, all of classes it had before.
++
++## Proposed rulings
++- Ruling: clinicians get no dashboard (D-18, D-21), as in the brief - cost if wrong: one role in a tuple.
++- Ruling: the stub test follows the deletion and asserts the refusal at import - without the library nothing is served,
++  which is the stronger form of what it protected - cost if wrong: one test to rewrite.
++
++## Hand-offs
++- WS-07.11 (R-18-06): add MFA for the staff roles on `ANALYTICS_READ_ROLES`.
++
++## Not verified
++- Real staff tokens and a live stack (tests override `get_current_user`; only the no-token case runs it).
++- The pinned `test_mvp_008` / container image cases of `tests/build` were not run.
+diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
+index 03572b4..c1190d0 100644
+--- a/services/analytics-service/src/api.py
++++ b/services/analytics-service/src/api.py
+@@ -38,7 +38,7 @@ try:
+         ReportTimeRange,
+         ReportPeriod,
+     )
+-    from .consumer import AnalyticsConsumer
++    from .consumer import AnalyticsConsumer, safe_event_type
+ except ImportError:
+     from aggregations import (
+         AggregationWindow,
+@@ -54,54 +54,25 @@ except ImportError:
+         ReportTimeRange,
+         ReportPeriod,
+     )
+-    from consumer import AnalyticsConsumer
++    from consumer import AnalyticsConsumer, safe_event_type
+ 
+-try:
+-    from solace_security.middleware import (
+-        AuthenticatedUser,
+-        AuthenticatedService,
+-        get_current_user,
+-        get_current_service,
+-        require_roles,
+-        require_service_permission,
+-    )
+-    from solace_security.service_auth import ServicePermission
+-except ImportError:
+-    import warnings as _warnings
+-    _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
+-
+-    from dataclasses import dataclass, field as _field
+-    from enum import Enum as _Enum
+-    from uuid import UUID as _UUID
+-
+-    @dataclass
+-    class AuthenticatedUser:
+-        user_id: _UUID = None
+-        roles: list = _field(default_factory=list)
+-
+-    @dataclass
+-    class AuthenticatedService:
+-        service_id: str = "stub"
+-
+-    async def get_current_user():
+-        raise NotImplementedError("solace_security is not installed")
+-
+-    async def get_current_service():
+-        raise NotImplementedError("solace_security is not installed")
+-
+-    def require_roles(*roles):
+-        return get_current_user
+-
+-    class ServicePermission(str, _Enum):
+-        WRITE_ANALYTICS = "service:write:analytics"
+-
+-    def require_service_permission(*permissions):
+-        return get_current_service
++from solace_security.authorization import Role
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    require_roles,
++    require_service_permission,
++)
++from solace_security.service_auth import ServicePermission
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+ 
++# The read routes are for staff only (MVP-234). Clinicians and users, on-behalf-of principals
++# included, get 403. Admins read no PHI here: these are counters (D-18, D-21).
++ANALYTICS_READ_ROLES = (Role.ADMIN.value, Role.SUPERADMIN.value)
++
+ 
+ _analytics_aggregator: AnalyticsAggregator | None = None
+ _report_service: ReportService | None = None
+@@ -375,7 +346,7 @@ class IngestEventResponse(BaseModel):
+ 
+ @router.get("/dashboard", response_model=DashboardResponse)
+ async def get_dashboard(
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+ ) -> DashboardResponse:
+     """Get dashboard metrics summary."""
+@@ -399,11 +370,13 @@ async def get_dashboard(
+ @router.post("/metrics/query", response_model=MetricsListResponse)
+ async def query_metrics(
+     request: MetricQueryRequest,
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+ ) -> MetricsListResponse:
+     """Query aggregated metrics."""
+-    logger.info("metrics_query", metric_name=request.metric_name, window=request.window)
++    # An untracked name is the caller's own text.
++    tracked = request.metric_name in await aggregator.store.get_metric_names()
++    logger.info("metrics_query", metric_name=request.metric_name if tracked else "untracked", window=request.window)
+     start_time = datetime.now(timezone.utc)
+ 
+     window_map = {
+@@ -452,7 +425,7 @@ async def query_metrics(
+ 
+ @router.get("/metrics/names", response_model=list[str])
+ async def list_metric_names(
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+ ) -> list[str]:
+     """List all available metric names."""
+@@ -462,7 +435,7 @@ async def list_metric_names(
+ 
+ @router.get("/reports/types", response_model=ReportTypesResponse)
+ async def list_report_types(
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     report_service: ReportService = Depends(get_report_service),
+ ) -> ReportTypesResponse:
+     """List available report types."""
+@@ -476,7 +449,7 @@ async def generate_report(
+     start_time: datetime | None = Query(default=None, description="Start time (UTC)"),
+     end_time: datetime | None = Query(default=None, description="End time (UTC)"),
+     use_cache: bool = Query(default=True, description="Use cached report if available"),
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     report_service: ReportService = Depends(get_report_service),
+ ) -> ReportResponse:
+     """Generate an analytics report."""
+@@ -519,7 +492,7 @@ async def generate_report(
+ async def get_report(
+     report_type: str,
+     period: Literal["hourly", "daily", "weekly", "monthly"] = Query(default="daily"),
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     report_service: ReportService = Depends(get_report_service),
+ ) -> ReportResponse:
+     """Get a standard period report by type."""
+@@ -587,14 +560,14 @@ async def ingest_event(
+     success = _is_countable(fields) and await consumer.process_event(event_data)
+ 
+     if success:
+-        logger.info("event_ingested", event_id=str(event_id), event_type=request.event_type)
++        logger.info("event_ingested", event_id=str(event_id), event_type=safe_event_type(request.event_type))
+         return IngestEventResponse(
+             accepted=True,
+             event_id=str(event_id),
+             message="Event accepted for processing",
+         )
+     else:
+-        logger.warning("event_ingest_failed", event_type=request.event_type)
++        logger.warning("event_ingest_failed", event_type=safe_event_type(request.event_type))
+         return IngestEventResponse(
+             accepted=False,
+             message="Event processing failed",
+@@ -603,7 +576,7 @@ async def ingest_event(
+ 
+ @router.get("/consumer/stats", response_model=ConsumerStatsResponse)
+ async def get_consumer_stats(
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     consumer: AnalyticsConsumer = Depends(get_consumer),
+ ) -> ConsumerStatsResponse:
+     """Get consumer statistics."""
+@@ -613,7 +586,7 @@ async def get_consumer_stats(
+ 
+ @router.get("/stats", response_model=ServiceStatsResponse)
+ async def get_service_stats(
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+     report_service: ReportService = Depends(get_report_service),
+     consumer: AnalyticsConsumer = Depends(get_consumer),
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index 52e2b41..a461cdb 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, ConfigDict
+ import structlog
+ 
+ from solace_events.errors import NonRetryableEventError
+-from solace_events.schemas import BaseEvent
++from solace_events.schemas import EVENT_REGISTRY, BaseEvent
+ 
+ try:
+     from .aggregations import AnalyticsAggregator, as_utc
+@@ -32,6 +32,29 @@ logger = structlog.get_logger(__name__)
+ 
+ EventHandler = Callable[["AnalyticsEvent"], Awaitable[None]]
+ 
++# Log contract (MVP-109): a failure line carries event_type, event_id, error_type and counts only.
++# No payload value, identifier value or exception text is logged.
++# The aggregator gets the safe type too: it logs it, and keeps it as a metric name, a label and a total.
++
++
++def safe_event_type(value: Any) -> str:
++    """An event type that may be logged or counted: a registered name. Anything else is the sender's own text."""
++    return value if isinstance(value, str) and value in EVENT_REGISTRY else "unregistered"
++
++
++def _safe_event_id(value: Any) -> str:
++    """An event id that may be logged: a parsed UUID, or the nil UUID."""
++    try:
++        return str(UUID(str(value)))
++    except ValueError:
++        return str(UUID(int=0))
++
++
++def _raw_event_id(event_data: Any) -> str:
++    """The loggable id of an event that has not been normalised, whatever its shape."""
++    metadata = event_data.get("metadata") if isinstance(event_data, dict) else None
++    return _safe_event_id(metadata.get("event_id") if isinstance(metadata, dict) else None)
++
+ 
+ class EventCategory(str, Enum):
+     """Categories of events consumed."""
+@@ -67,7 +90,7 @@ class AnalyticsEvent:
+         try:
+             return UUID(str(value))
+         except (ValueError, AttributeError):
+-            logger.warning("invalid_uuid_in_event", field=field_name, value=str(value)[:50])
++            logger.warning("invalid_uuid_in_event", field=field_name)
+             return cls._NIL_UUID
+ 
+     @classmethod
+@@ -251,7 +274,7 @@ class AnalyticsEventProcessor:
+             await self._handle_system_event(event)
+         else:
+             logger.debug("unhandled_event_category", category=event.category.value,
+-                         event_type=event.event_type)
++                         event_type=safe_event_type(event.event_type))
+ 
+     async def _handle_session_event(self, event: AnalyticsEvent) -> None:
+         """Handle session-related events."""
+@@ -263,7 +286,7 @@ class AnalyticsEventProcessor:
+         }
+         metadata = {k: v for k, v in metadata.items() if v is not None}
+         await self._aggregator.track_session_event(
+-            event_type=event.event_type,
++            event_type=safe_event_type(event.event_type),
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
+@@ -304,7 +327,7 @@ class AnalyticsEventProcessor:
+             # Other safety.* events (crisis.resolved, incident.*, plan.*,
+             # risk.level_changed, ...) are not clinical counters here — ignore them so
+             # they don't inflate the assessment count.
+-            logger.debug("safety_event_not_counted", event_type=event.event_type)
++            logger.debug("safety_event_not_counted", event_type=safe_event_type(event.event_type))
+ 
+     async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
+         """Handle therapy-related events."""
+@@ -325,7 +348,7 @@ class AnalyticsEventProcessor:
+         severity = primary.get("severity", "unknown") if isinstance(primary, dict) else "unknown"
+         stepped_care = event.payload.get("stepped_care_level", 0)
+         await self._aggregator.track_diagnosis_event(
+-            assessment_type=event.event_type,
++            assessment_type=safe_event_type(event.event_type),
+             severity=str(severity),
+             stepped_care_level=int(stepped_care),
+             timestamp=event.timestamp,
+@@ -340,7 +363,7 @@ class AnalyticsEventProcessor:
+         }
+         metadata = {k: v for k, v in metadata.items() if v is not None}
+         await self._aggregator.track_session_event(
+-            event_type=event.event_type,
++            event_type=safe_event_type(event.event_type),
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
+@@ -356,7 +379,7 @@ class AnalyticsEventProcessor:
+         }
+         metadata = {k: v for k, v in metadata.items() if v is not None}
+         await self._aggregator.track_session_event(
+-            event_type=event.event_type,
++            event_type=safe_event_type(event.event_type),
+             user_id=event.user_id,
+             session_id=event.session_id,
+             metadata=metadata,
+@@ -365,8 +388,7 @@ class AnalyticsEventProcessor:
+ 
+     async def _handle_system_event(self, event: AnalyticsEvent) -> None:
+         """Handle system-level events (health, errors, metrics)."""
+-        logger.debug("system_event_tracked", event_type=event.event_type,
+-                     source=event.source_service)
++        logger.debug("system_event_tracked", event_type=safe_event_type(event.event_type))
+ 
+ 
+ class AnalyticsConsumer:
+@@ -438,7 +460,7 @@ class AnalyticsConsumer:
+ 
+             logger.debug(
+                 "event_processed",
+-                event_type=event.event_type,
++                event_type=safe_event_type(event.event_type),
+                 category=event.category.value,
+                 processing_time_ms=processing_time,
+             )
+@@ -447,8 +469,9 @@ class AnalyticsConsumer:
+         except Exception as e:
+             self._metrics.record_failure()
+             # No message and no event: both carry the caller's payload (PHI).
+-            logger.error("event_processing_failed", event_type=str(event_data.get("event_type")),
+-                         error_type=type(e).__name__)
++            raw_type = event_data.get("event_type") if isinstance(event_data, dict) else None
++            logger.error("event_processing_failed", event_type=safe_event_type(raw_type),
++                         event_id=_raw_event_id(event_data), error_type=type(e).__name__)
+             return False
+ 
+     async def handle_event(self, event: BaseEvent) -> None:
+@@ -484,8 +507,8 @@ class AnalyticsConsumer:
+         """Count a failed plane event, and log nothing of its content (PHI)."""
+         self._metrics.record_failure()
+         metadata = getattr(event, "metadata", None)
+-        logger.error("event_processing_failed", event_type=event.event_type,
+-                     event_id=str(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
++        logger.error("event_processing_failed", event_type=safe_event_type(event.event_type),
++                     event_id=_safe_event_id(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
+ 
+     async def consume_loop(self) -> None:
+         """Main consumption loop for batch processing."""
+@@ -509,7 +532,7 @@ class AnalyticsConsumer:
+             except asyncio.CancelledError:
+                 break
+             except Exception as e:
+-                logger.error("consume_loop_error", error=str(e))
++                logger.error("consume_loop_error", error_type=type(e).__name__)
+                 await asyncio.sleep(1)
+ 
+     async def _process_batch(self) -> None:
+@@ -534,7 +557,7 @@ class AnalyticsConsumer:
+             except Exception as e:
+                 self._metrics.record_failure()
+                 failed += 1
+-                logger.error("batch_event_failed", event_type=event.event_type, error=str(e))
++                logger.error("batch_event_failed", error_type=type(e).__name__)
+ 
+         total_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
+         logger.info(
+diff --git a/services/analytics-service/src/repository.py b/services/analytics-service/src/repository.py
+index 14bb31a..e66c8ec 100644
+--- a/services/analytics-service/src/repository.py
++++ b/services/analytics-service/src/repository.py
+@@ -45,7 +45,7 @@ def _safe_uuid(value: Any, field_name: str = "unknown") -> UUID:
+     try:
+         return UUID(str(value))
+     except (ValueError, AttributeError, TypeError):
+-        logger.warning("invalid_uuid_in_row", field=field_name, value=str(value)[:50])
++        logger.warning("invalid_uuid_in_row", field=field_name)
+         return _NIL_UUID
+ 
+ 
+@@ -139,7 +139,7 @@ class ClickHouseRepository(AnalyticsRepository):
+             except ImportError:
+                 raise RepositoryConnectionError("clickhouse-connect package not installed")
+             except Exception as e:
+-                logger.error("clickhouse_connection_failed", error=str(e))
++                logger.error("clickhouse_connection_failed", error_type=type(e).__name__)
+                 raise RepositoryConnectionError(f"Failed to connect to ClickHouse: {e}")
+ 
+     async def disconnect(self) -> None:
+@@ -156,7 +156,7 @@ class ClickHouseRepository(AnalyticsRepository):
+         try:
+             return await asyncio.to_thread(self._client.command, "SELECT 1") == 1
+         except Exception as e:
+-            logger.warning("clickhouse_health_check_failed", error=str(e))
++            logger.warning("clickhouse_health_check_failed", error_type=type(e).__name__)
+             return False
+ 
+     async def insert_event(self, event: AnalyticsEvent) -> None:
+@@ -178,7 +178,7 @@ class ClickHouseRepository(AnalyticsRepository):
+             logger.debug("events_inserted", count=len(events))
+             return len(events)
+         except Exception as e:
+-            logger.error("event_insert_failed", error=str(e))
++            logger.error("event_insert_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to insert events: {e}")
+ 
+     async def insert_metric(self, metric: MetricRecord) -> None:
+@@ -199,7 +199,7 @@ class ClickHouseRepository(AnalyticsRepository):
+             logger.debug("metrics_inserted", count=len(metrics))
+             return len(metrics)
+         except Exception as e:
+-            logger.error("metric_insert_failed", error=str(e))
++            logger.error("metric_insert_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to insert metrics: {e}")
+ 
+     async def query_events(
+@@ -231,7 +231,7 @@ class ClickHouseRepository(AnalyticsRepository):
+                 source_service=row[7], payload=row[8] or {}, created_at=row[9],
+             ) for row in result.result_rows]
+         except Exception as e:
+-            logger.error("event_query_failed", error=str(e))
++            logger.error("event_query_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to query events: {e}")
+ 
+     async def query_metrics(
+@@ -258,7 +258,7 @@ class ClickHouseRepository(AnalyticsRepository):
+                 window_end=row[6], window_type=row[7], created_at=row[8],
+             ) for row in result.result_rows]
+         except Exception as e:
+-            logger.error("metric_query_failed", error=str(e))
++            logger.error("metric_query_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to query metrics: {e}")
+ 
+     async def get_aggregations(
+@@ -286,7 +286,7 @@ class ClickHouseRepository(AnalyticsRepository):
+                 labels=row[10] or {}, computed_at=row[11],
+             ) for row in result.result_rows]
+         except Exception as e:
+-            logger.error("aggregation_query_failed", error=str(e))
++            logger.error("aggregation_query_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to query aggregations: {e}")
+ 
+     async def store_aggregation(self, aggregation: AggregationRecord) -> None:
+@@ -305,7 +305,7 @@ class ClickHouseRepository(AnalyticsRepository):
+                 "window_end", "count", "sum_value", "min_value", "max_value",
+                 "avg_value", "labels", "computed_at"])
+         except Exception as e:
+-            logger.error("aggregation_store_failed", error=str(e))
++            logger.error("aggregation_store_failed", error_type=type(e).__name__)
+             raise QueryError(f"Failed to store aggregation: {e}")
+ 
+     async def delete_user_data(self, user_id: UUID | str) -> int:
+@@ -350,7 +350,7 @@ class ClickHouseRepository(AnalyticsRepository):
+                 total += matched
+             return total
+         except Exception as e:
+-            logger.error("clickhouse_user_delete_failed", user_id=uid, error=str(e))
++            logger.error("clickhouse_user_delete_failed", user_id=uid, error_type=type(e).__name__)
+             raise QueryError(f"Failed to delete user data: {e}")
+ 
+ 
+diff --git a/services/analytics-service/tests/test_mvp_109_no_payload_logging.py b/services/analytics-service/tests/test_mvp_109_no_payload_logging.py
+new file mode 100644
+index 0000000..5c08639
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_109_no_payload_logging.py
+@@ -0,0 +1,335 @@
++"""MVP-109: analytics never logs payload values (WS-18.13)."""
++from __future__ import annotations
++
++import asyncio
++import re
++import sys
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++import aggregations as aggregations_module
++import api as api_module
++import consumer as consumer_module
++import repository as repository_module
++from consumer import AnalyticsEvent
++
++from solace_events.errors import NonRetryableEventError
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++PHRASE = "synthetic disclosure phrase alpha"
++CONDITION = "synthetic condition beta"
++ADDRESS = "jane.doe@example.com"
++NIL = str(UUID(int=0))
++SRC = Path(__file__).parent.parent / "src"
++
++
++class _RecordingLogger:
++    def __init__(self) -> None:
++        self.entries: list[tuple[str, str, dict]] = []
++
++    def _add(self, level, event, **kwargs):
++        self.entries.append((level, event, kwargs))
++
++    def debug(self, event, **kwargs): self._add("debug", event, **kwargs)
++    def info(self, event, **kwargs): self._add("info", event, **kwargs)
++    def warning(self, event, **kwargs): self._add("warning", event, **kwargs)
++    def error(self, event, **kwargs): self._add("error", event, **kwargs)
++
++    def lines(self, name: str) -> list[dict]:
++        return [kw for _, event, kw in self.entries if event == name]
++
++
++def _record(monkeypatch, module) -> _RecordingLogger:
++    recorder = _RecordingLogger()
++    monkeypatch.setattr(module, "logger", recorder)
++    return recorder
++
++
++def _now() -> str:
++    return datetime.now(UTC).isoformat()
++
++
++def _crisis(event_type: str = "safety.crisis.detected", event_id: str | None = None, **extra) -> dict:
++    return {"event_type": event_type, "user_id": str(uuid4()),
++            "metadata": {"event_id": event_id or str(uuid4()), "timestamp": _now()},
++            "crisis_level": "CRITICAL", "trigger_indicators": [PHRASE], "detection_layer": 1,
++            "primary_hypothesis": {"condition_name": CONDITION}, **extra}
++
++
++def _fail_with_phrase(monkeypatch, aggregator, method: str = "track_crisis_event") -> None:
++    async def _boom(*args, **kwargs):
++        raise RuntimeError(f"failed while handling {PHRASE}")
++
++    monkeypatch.setattr(aggregator, method, _boom)
++
++
++def _assert_clean(recorder: _RecordingLogger) -> None:
++    text = repr(recorder.entries)
++    for value in (PHRASE, CONDITION, "jane.doe"):
++        assert value not in text
++
++
++async def test_mvp_109_processing_failure_logs_no_payload(monkeypatch, analytics_consumer,
++                                                          analytics_aggregator) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    _fail_with_phrase(monkeypatch, analytics_aggregator)
++    event = _crisis()
++    assert await analytics_consumer.process_event(event) is False
++    _assert_clean(recorder)
++    assert recorder.lines("event_processing_failed") == [
++        {"event_type": "safety.crisis.detected", "event_id": event["metadata"]["event_id"],
++         "error_type": "RuntimeError"}]
++
++
++def test_mvp_109_invalid_identifier_warning_omits_the_value(monkeypatch) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    AnalyticsEvent.from_raw({"event_type": "session.started", "user_id": ADDRESS,
++                             "metadata": {"timestamp": _now()}})
++    assert "jane.doe" not in repr(recorder.entries)
++    assert {"field": "user_id"} in recorder.lines("invalid_uuid_in_event")
++
++
++async def test_mvp_109_raw_event_type_and_event_id_are_not_logged(monkeypatch, analytics_consumer) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    bad = _crisis(event_type=f"safety.{ADDRESS}", event_id=ADDRESS)
++    bad["metadata"]["timestamp"] = PHRASE  # the parse error quotes it
++    assert await analytics_consumer.process_event(bad) is False
++    _assert_clean(recorder)
++    assert recorder.lines("event_processing_failed") == [
++        {"event_type": "unregistered", "event_id": NIL, "error_type": "ValueError"}]
++
++
++async def test_mvp_109_an_event_that_is_not_a_mapping_is_still_reported(monkeypatch, analytics_consumer) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    assert await analytics_consumer.process_event([PHRASE]) is False
++    _assert_clean(recorder)
++    assert recorder.lines("event_processing_failed") == [
++        {"event_type": "unregistered", "event_id": NIL, "error_type": "AttributeError"}]
++
++
++@pytest.mark.parametrize("event_type", [
++    f"safety.{ADDRESS}", f"system.{ADDRESS}", f"other.{ADDRESS}",
++])
++async def test_mvp_109_debug_lines_carry_no_free_text(monkeypatch, analytics_consumer, event_type) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    event = _crisis(event_type=event_type)
++    event["metadata"]["source_service"] = ADDRESS
++    assert await analytics_consumer.process_event(event) is True
++    _assert_clean(recorder)
++    assert recorder.lines("event_processed")[0]["event_type"] == "unregistered"
++
++
++async def test_mvp_109_handle_event_failure_logs_no_payload(monkeypatch, analytics_consumer,
++                                                            analytics_aggregator) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    _fail_with_phrase(monkeypatch, analytics_aggregator)
++    data, event_id = _crisis(), uuid4()
++    event = SimpleNamespace(event_type="safety.crisis.detected", metadata=SimpleNamespace(event_id=event_id),
++                            to_dict=lambda: data)
++    with pytest.raises(RuntimeError):
++        await analytics_consumer.handle_event(event)
++    _assert_clean(recorder)
++    assert recorder.lines("event_processing_failed") == [
++        {"event_type": "safety.crisis.detected", "event_id": str(event_id), "error_type": "RuntimeError"}]
++
++
++async def test_mvp_109_handle_event_unparsable_payload(monkeypatch, analytics_consumer) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    data = _crisis()
++    data["metadata"]["timestamp"] = PHRASE
++    event = SimpleNamespace(event_type=f"safety.{ADDRESS}", metadata=SimpleNamespace(event_id=ADDRESS),
++                            to_dict=lambda: data)
++    with pytest.raises(NonRetryableEventError) as raised:
++        await analytics_consumer.handle_event(event)
++    assert str(raised.value) == "event could not be normalised for analytics"
++    _assert_clean(recorder)
++    assert recorder.lines("event_processing_failed") == [
++        {"event_type": "unregistered", "event_id": NIL, "error_type": "ValueError"}]
++
++
++async def test_mvp_109_batch_failure_logs_the_error_type_only(monkeypatch, analytics_consumer,
++                                                              analytics_aggregator) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    _fail_with_phrase(monkeypatch, analytics_aggregator)
++    analytics_consumer._batch.append(AnalyticsEvent.from_raw(_crisis()))
++    await analytics_consumer._process_batch()
++    _assert_clean(recorder)
++    assert recorder.lines("batch_event_failed") == [{"error_type": "RuntimeError"}]
++
++
++async def test_mvp_109_consume_loop_failure_logs_the_error_type_only(monkeypatch, analytics_consumer) -> None:
++    recorder = _record(monkeypatch, consumer_module)
++    bad = _crisis()
++    bad["metadata"]["timestamp"] = PHRASE
++    await analytics_consumer.enqueue_event(bad)
++    await analytics_consumer.start()
++    try:
++        async with asyncio.timeout(5):
++            while not recorder.lines("consume_loop_error"):
++                await asyncio.sleep(0.01)
++    finally:
++        analytics_consumer._consume_task.cancel()
++        await analytics_consumer.stop()
++    _assert_clean(recorder)
++    assert recorder.lines("consume_loop_error") == [{"error_type": "ValueError"}]
++
++
++def _client(aggregator, report_service, consumer) -> TestClient:
++    app = FastAPI()
++    app.include_router(api_module.router)
++    api_module.set_dependencies(aggregator, report_service, consumer)
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="synthetic-service", permissions=["service:write:analytics"])
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
++    return TestClient(app)
++
++
++@pytest.mark.parametrize("prefix", ["session", "memory", "personality", "diagnosis", "safety", "therapy", "system"])
++@pytest.mark.parametrize("accepted", [True, False])
++def test_mvp_109_ingest_lines_carry_no_free_text_event_type(monkeypatch, analytics_aggregator, report_service,
++                                                            analytics_consumer, accepted, prefix) -> None:
++    """A dotted lowercase name passes validation and can still spell a person's name."""
++    recorder = _record(monkeypatch, api_module)
++    inner = [_record(monkeypatch, module) for module in (aggregations_module, consumer_module)]
++    client = _client(analytics_aggregator, report_service, analytics_consumer)
++    payload = {"duration_seconds": 5} if accepted else {"detection_layer": 99}
++    response = client.post("/api/v1/analytics/events/ingest", json={
++        "event_type": f"{prefix}.jane_doe", "user_id": str(uuid4()), "payload": payload})
++    assert response.json()["accepted"] is accepted
++    for log in (recorder, *inner):
++        assert "jane_doe" not in repr(log.entries)
++    name = "event_ingested" if accepted else "event_ingest_failed"
++    assert recorder.lines(name)[0]["event_type"] == "unregistered"
++
++
++@pytest.mark.parametrize(("prefix", "metric"), [
++    ("session", "events.unregistered"), ("memory", "events.unregistered"),
++    ("personality", "events.unregistered"), ("diagnosis", "diagnosis.assessments"),
++])
++def test_mvp_109_staff_reads_show_no_free_text_event_type(analytics_aggregator, report_service, analytics_consumer,
++                                                          prefix, metric) -> None:
++    """The type is also a metric name, a label and a dashboard key: the event is counted, its text is not kept."""
++    client = _client(analytics_aggregator, report_service, analytics_consumer)
++    base = "/api/v1/analytics"
++    assert client.post(f"{base}/events/ingest", json={
++        "event_type": f"{prefix}.jane_doe", "user_id": str(uuid4()),
++        "payload": {"duration_seconds": 5}}).json()["accepted"] is True
++    names = client.get(f"{base}/metrics/names").json()
++    assert metric in names
++    answers = [client.get(f"{base}/{path}") for path in ("metrics/names", "dashboard", "stats", "consumer/stats")]
++    answers += [client.post(f"{base}/metrics/query", json={"metric_name": name}) for name in names]
++    for answer in answers:
++        assert answer.status_code == 200
++        assert "jane_doe" not in answer.text
++    assert sum(m["count"] for m in client.post(
++        f"{base}/metrics/query", json={"metric_name": metric}).json()["metrics"]) == 1
++
++
++@pytest.mark.parametrize("prefix", ["session", "memory", "personality", "diagnosis"])
++async def test_mvp_109_metric_warnings_carry_no_free_text_event_type(monkeypatch, prefix) -> None:
++    recorder = _record(monkeypatch, aggregations_module)
++    store = aggregations_module.MetricsStore(max_windows_per_metric=1)
++    consumer = consumer_module.AnalyticsConsumer(aggregations_module.AnalyticsAggregator(store))
++    for offset in (timedelta(days=1), timedelta(days=-1)):  # one in the future, one older than the only window
++        event = _crisis(event_type=f"{prefix}.{ADDRESS}")
++        event["metadata"]["timestamp"] = (datetime.now(UTC) + offset).isoformat()
++        assert await consumer.process_event(event) is True
++    assert recorder.lines("metric_time_in_future") and recorder.lines("metric_record_dropped")
++    _assert_clean(recorder)
++    assert "jane.doe" not in repr(store._buckets)
++
++
++async def test_mvp_109_a_registered_type_keeps_its_name_in_the_counters(analytics_consumer,
++                                                                        analytics_aggregator) -> None:
++    types = ("session.started", "memory.stored", "personality.assessed", "diagnosis.completed")
++    for event_type in types:
++        assert await analytics_consumer.process_event(_crisis(event_type=event_type)) is True
++    assert await analytics_aggregator.get_event_summary() == dict.fromkeys(types[:3], 1)
++    counted = await analytics_aggregator.store.get_aggregated("diagnosis.assessments")
++    assert [m.labels["assessment_type"] for m in counted] == ["diagnosis.completed"]
++
++
++@pytest.mark.parametrize(("name", "logged"), [("events.jane_doe", "untracked"),
++                                              ("events.session.started", "events.session.started")])
++async def test_mvp_109_metric_query_logs_a_tracked_name_only(monkeypatch, analytics_aggregator, report_service,
++                                                             analytics_consumer, name, logged) -> None:
++    recorder = _record(monkeypatch, api_module)
++    await analytics_consumer.process_event(_crisis(event_type="session.started"))
++    client = _client(analytics_aggregator, report_service, analytics_consumer)
++    assert client.post("/api/v1/analytics/metrics/query", json={"metric_name": name}).status_code == 200
++    assert recorder.lines("metrics_query") == [{"metric_name": logged, "window": "hour"}]
++
++
++class _FailingClickHouse:
++    def _fail(self, *args, **kwargs):
++        raise RuntimeError(f"rejected row {PHRASE}")
++
++    insert = query = command = _fail
++
++
++@pytest.mark.parametrize(("line", "call"), [
++    ("clickhouse_health_check_failed", lambda repo, now: repo.health_check()),
++    ("event_insert_failed", lambda repo, now: repo.insert_events_batch(
++        [repository_module.AnalyticsEvent(event_id=uuid4(), event_type="session.started", category="session", user_id=uuid4(),
++                                          timestamp=now, correlation_id=uuid4(), source_service="synthetic")])),
++    ("metric_insert_failed", lambda repo, now: repo.insert_metrics_batch(
++        [repository_module.MetricRecord(metric_id=uuid4(), metric_name="m", value=1, timestamp=now,
++                                       window_start=now, window_end=now, window_type="hour")])),
++    ("event_query_failed", lambda repo, now: repo.query_events(now, now)),
++    ("metric_query_failed", lambda repo, now: repo.query_metrics("m", now, now)),
++    ("aggregation_query_failed", lambda repo, now: repo.get_aggregations("m", "hour", now, now)),
++    ("aggregation_store_failed", lambda repo, now: repo.store_aggregation(
++        repository_module.AggregationRecord(aggregation_id=uuid4(), metric_name="m", window_type="hour", window_start=now,
++                                            window_end=now, count=1, sum_value=1))),
++    ("clickhouse_user_delete_failed", lambda repo, now: repo.delete_user_data(uuid4())),
++])
++async def test_mvp_109_repository_failures_log_no_exception_text(monkeypatch, line, call) -> None:
++    recorder = _record(monkeypatch, repository_module)
++    repo = repository_module.ClickHouseRepository(repository_module.ClickHouseConfig())
++    repo._client, repo._connected = _FailingClickHouse(), True
++    try:
++        await call(repo, datetime.now(UTC))
++    except repository_module.QueryError:
++        pass
++    _assert_clean(recorder)
++    assert recorder.lines(line)[0]["error_type"] == "RuntimeError"
++
++
++async def test_mvp_109_connection_failure_logs_no_exception_text(monkeypatch) -> None:
++    recorder = _record(monkeypatch, repository_module)
++
++    def _fail(**kwargs):
++        raise RuntimeError(f"refused {PHRASE}")
++
++    monkeypatch.setitem(sys.modules, "clickhouse_connect", SimpleNamespace(get_client=_fail))
++    with pytest.raises(repository_module.RepositoryConnectionError):
++        await repository_module.ClickHouseRepository(repository_module.ClickHouseConfig()).connect()
++    _assert_clean(recorder)
++    assert recorder.lines("clickhouse_connection_failed") == [{"error_type": "RuntimeError"}]
++
++
++def test_mvp_109_invalid_row_identifier_omits_the_value(monkeypatch) -> None:
++    recorder = _record(monkeypatch, repository_module)
++    repository_module._safe_uuid(ADDRESS, "user_id")
++    assert recorder.lines("invalid_uuid_in_row") == [{"field": "user_id"}]
++
++
++def test_mvp_109_no_source_line_logs_exception_text_or_values() -> None:
++    needles = re.compile(r"error=str\(|error=f[\"']|event_data=|value=str\(|exc_info=|logger\.exception\(")
++    found = [f"{path.name}:{number}" for path in sorted(SRC.glob("*.py"))
++             for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
++             if needles.search(text)]
++    assert found == []
+diff --git a/services/analytics-service/tests/test_mvp_234_staff_only_reads.py b/services/analytics-service/tests/test_mvp_234_staff_only_reads.py
+new file mode 100644
+index 0000000..fd3d5d3
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_234_staff_only_reads.py
+@@ -0,0 +1,88 @@
++"""MVP-234: analytics read endpoints require a staff role (WS-18.14)."""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.routing import APIRoute
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++import api as api_module
++from api import router, set_dependencies
++
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++READS = [
++    ("GET", "/api/v1/analytics/dashboard", None),
++    ("POST", "/api/v1/analytics/metrics/query", {"metric_name": "safety.assessments"}),
++    ("GET", "/api/v1/analytics/metrics/names", None),
++    ("GET", "/api/v1/analytics/reports/types", None),
++    ("POST", "/api/v1/analytics/reports/generate?report_type=safety_overview", None),
++    ("GET", "/api/v1/analytics/reports/safety_overview", None),
++    ("GET", "/api/v1/analytics/consumer/stats", None),
++    ("GET", "/api/v1/analytics/stats", None),
++]
++INGEST = "/api/v1/analytics/events/ingest"
++EVERY_OTHER_ROUTE = [
++    (method, route.path.replace("{report_type}", "safety_overview"))
++    for route in router.routes if isinstance(route, APIRoute) and route.path != INGEST
++    for method in sorted(route.methods)
++]
++
++
++def _app(aggregator, reports, consumer, **principal) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router)
++    set_dependencies(aggregator, reports, consumer)
++    if principal:
++        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=str(uuid4()), **principal)
++    return app
++
++
++def _client(roles, aggregator, reports, consumer) -> TestClient:
++    return TestClient(_app(aggregator, reports, consumer, token_type=TokenType.ACCESS, roles=roles))
++
++
++@pytest.mark.parametrize("method,path,body", READS)
++@pytest.mark.parametrize("roles,expected", [(["user"], 403), (["clinician"], 403), (["admin"], 200), (["superadmin"], 200)])
++def test_mvp_234_reads_are_staff_only(method, path, body, roles, expected, analytics_aggregator, report_service,
++                                      analytics_consumer) -> None:
++    client = _client(roles, analytics_aggregator, report_service, analytics_consumer)
++    response = client.request(method, path, json=body)
++    assert response.status_code == expected
++
++
++def test_mvp_234_staff_means_admin_and_superadmin() -> None:
++    assert api_module.ANALYTICS_READ_ROLES == ("admin", "superadmin")
++
++
++@pytest.mark.parametrize("method,path,body", READS)
++def test_mvp_234_an_on_behalf_of_principal_is_refused(method, path, body, analytics_aggregator, report_service,
++                                                      analytics_consumer) -> None:
++    client = TestClient(_app(analytics_aggregator, report_service, analytics_consumer,
++                             token_type=TokenType.SERVICE, roles=["user"], via_service="orchestrator-service"))
++    assert client.request(method, path, json=body).status_code == 403
++
++
++@pytest.mark.parametrize("method,path,body", READS)
++def test_mvp_234_no_token_is_401(method, path, body, analytics_aggregator, report_service,
++                                 analytics_consumer) -> None:
++    client = TestClient(_app(analytics_aggregator, report_service, analytics_consumer))
++    assert client.request(method, path, json=body).status_code == 401
++
++
++@pytest.mark.parametrize("method,path", EVERY_OTHER_ROUTE)
++def test_mvp_234_every_route_but_ingest_refuses_a_user_before_anything_else(method, path) -> None:
++    """Taken from the router, so a new route cannot be missed. No services are set: the role check runs before the 503."""
++    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["user"]))
++    assert client.request(method, path).status_code == 403
++
++
++def test_mvp_234_staff_reach_the_503_of_an_uninitialised_service() -> None:
++    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["admin"]))
++    assert client.get("/api/v1/analytics/dashboard").status_code == 503
+diff --git a/services/analytics-service/tests/test_mvp_235_ingest_payload.py b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+index bae2b0e..76dfd21 100644
+--- a/services/analytics-service/tests/test_mvp_235_ingest_payload.py
++++ b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
+ from uuid import UUID, uuid4
+ 
+ import pytest
+-from fastapi import FastAPI, HTTPException
++from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ 
+ SRC = Path(__file__).parent.parent / "src"
+@@ -130,7 +130,7 @@ def test_mvp_235_bad_value_is_refused_and_not_logged(
+     assert response.status_code == 200
+     assert response.json() == {"accepted": False, "event_id": None, "message": "Event processing failed"}
+     assert log.error.call_args.args == ("event_processing_failed",)
+-    assert set(log.error.call_args.kwargs) == {"event_type", "error_type"}
++    assert set(log.error.call_args.kwargs) == {"event_type", "event_id", "error_type"}
+     assert log.error.call_args.kwargs["event_type"] == event_type
+     assert "SENTINEL" not in str(log.mock_calls)
+ 
+@@ -311,19 +311,11 @@ def test_mvp_235_event_type_is_a_dotted_name(
+ 
+ 
+ def test_mvp_235_without_solace_security_the_guard_still_refuses(monkeypatch) -> None:
++    """There is no stub auth (WS-18.14): without the library the routes cannot be loaded at all."""
+     monkeypatch.setitem(sys.modules, "solace_security.middleware", None)
+     spec = importlib.util.spec_from_file_location("api_without_security", SRC / "api.py")
+     module = importlib.util.module_from_spec(spec)
+     monkeypatch.setitem(sys.modules, spec.name, module)
+-    with pytest.warns(UserWarning, match="stub auth"):
++    with pytest.raises(ImportError, match="solace_security"):
+         spec.loader.exec_module(module)
+-
+-    app = FastAPI()
+-    app.include_router(module.router)
+-    module.set_dependencies(None, None, MagicMock())
+-    response = TestClient(app, raise_server_exceptions=False).post(URL, json={**CRISIS, "user_id": str(uuid4())})
+-
+-    assert response.status_code >= 400
+-    guard = module.require_service_permission(module.ServicePermission.WRITE_ANALYTICS.value)
+-    with pytest.raises((NotImplementedError, HTTPException)):
+-        guard().send(None)  # no event loop: asyncio.run here would unset the loop other tests use
++    assert not hasattr(module, "router")

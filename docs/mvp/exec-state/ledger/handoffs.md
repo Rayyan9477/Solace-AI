@@ -560,3 +560,32 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-03.20) handoffs.md:234 (from WS-03.19) is done: a test checks that no container in dev, strict staging or strict production mounts a .aws path or gets AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE or AWS_WEB_IDENTITY_TOKEN_FILE.
 - [ ] (from WS-03.20) WS-03.11: its role needs s3:ListBucket and the CloudWatch agent actions, so it must extend the boundary (a new version published by the owner), the iam:PolicyARN list of the role policy, and the exact tables in tests/deploy/test_d25_aws_access.py.
 - [ ] (from WS-03.20) WS-03.11 and WS-05.19: a preflight on 'the policy is attached' now means two policies (SolaceStagingDeployerForMedCodexLocal and SolaceStagingRolesForMedCodexLocal) and the existing policy solace-staging-boundary.
+- [ ] (from WS-07.8) Tick handoffs.md:136: every crisis_alerts row in the WS-07.8 real-infra test passes max_level and status explicitly.
+- [ ] (from WS-07.8) WS-14.20, WS-15.14, WS-16.14, WS-17.12: can_access_subject is async and must be awaited; a forgotten await is always true and would allow everybody. Never guard the deletion of a user's data with it or with authorize_subject.
+- [ ] (from WS-07.8) Same four tasks: take the audit actor from the principal, not from get_current_user_id(), after authorize_subject.
+- [ ] (from WS-07.8) Runbook owner: acknowledging a crisis episode through the e-mail link gives no access to the patient's data; the clinician must sign in and acknowledge there.
+- [ ] (from WS-07.8) WS-07.11: add the MFA condition to the clinician branch of can_access_subject.
+- [ ] (from WS-07.8) WS-08.21: mint the loc claim in user-service's own issuer (always a string). The shared JWTManager.create_access_token has no locale argument.
+- [ ] (from WS-07.8) WS-11.21: handoffs.md:104 (the 429 body stays en-US) is still open and was not touched here.
+- [ ] (from WS-18.13) WS-07.11 (R-18-06): add MFA for the staff roles on ANALYTICS_READ_ROLES.
+- [ ] (from WS-18.13) Owner of analytics aggregations.py: session_event_tracked and the metric_record_dropped / metric_time_in_future lines can carry a caller's event type.
+- [ ] (from WS-18.13) Owner of the shared event plane: the dead-letter row holds exception text of handler failures.
+- [ ] (from WS-18.13) WS-18.13 second commit after WS-06.11: subscribe solace-group-erasure-analytics-service to user.deleted.
+- [ ] (from WS-18.13) The earlier aggregations.py hand-off of WS-18.13 is closed; the other hand-offs in the report stand (dead-letter exception text in the shared event plane, the second commit after WS-06.11, the A-3 tick).
+- [ ] (from WS-11.6) WS-11.7: INSERT ... ON CONFLICT (thread_id) DO NOTHING RETURNING returns no row for another user's thread and also for the caller's own existing thread. Read the row back as the caller: a row means it is theirs, no row means refuse.
+- [ ] (from WS-11.6) WS-11.7: thread_id is a global key and WebSocket ids are '<user id>:<session id>', so another user could bind someone's id first and lock them out of that thread. Refuse an id that starts with another user's UUID.
+- [ ] (from WS-11.6) WS-11.7: there is no foreign key to users, so erasure must delete orchestrator_threads rows itself, acting as the user. Without a user context it deletes 0 rows and raises no error.
+- [ ] (from WS-11.6) WS-11.7: refuse thread and session ids over 200 characters before the insert, but only after the crisis screen has run.
+- [ ] (from WS-11.6) WS-10.10: never call AsyncPostgresSaver.setup(). At start-up, check that max(v) in checkpoint_migrations equals the library's last index.
+- [ ] (from WS-09.12) WS-17.14: subject(request) is called after the handler, also after a refusal, in the same task, so a ContextVar set in the handler is visible.
+- [ ] (from WS-09.12) Adopters (WS-14.20, WS-17.14, WS-18.F1 and others): put audit_phi_access first in dependencies=[...]; pass subject= wherever a clinician can ask for another person; refuse with HTTPException, not a returned JSONResponse.
+- [ ] (from WS-09.12) WS-14.18: start audit_chain_verifier(stop_event=stop) in user-service: register_background_task first, then register_shutdown.
+- [ ] (from WS-09.12) WS-04.12: also alert when user-service has had no solace_audit_chain_verify_ok value of 1 for 26 hours (NaN means unknown; the other services export NaN), on the age of the textfile, and on a falling solace_audit_chain_tip_seq.
+- [ ] (from WS-09.12) WS-05.15, CR-13, WS-04.12: a plain exec has no secrets after WS-03.7. Use: docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
+- [ ] (from WS-09.12) CR-13, WS-04.12: user-service has no solace_textfile_metrics volume yet, and its user must be able to write there.
+- [ ] (from WS-09.12) WS-05.15: read the last stdout line of the verify command; the reason, checked and tip_seq are in the last stderr line.
+- [ ] (from WS-09.12) WS-04.10: bootstrap may import audit_runtime by name. The verify command does not load bootstrap, and a test holds that.
+- [ ] (from WS-09.12) WS-04.12, CR-13 (replaces the earlier hand-off): do not alert on a falling solace_audit_chain_tip_seq for a deleted tail; the next row lifts the tip again. The nightly job keeps tip_seq and tip_hash from the last stderr line, outside the database host, and gives them to the next run as `--expect-tip SEQ:HASH`. A missing or changed row is then exit 1, reason tip_regressed, and solace_audit_chain_verify_ok 0. Still alert on the age of the textfile.
+- [ ] (from WS-09.12) Adopters of audit_phi_access: a status set on the injected Response is now recorded. Still refuse with HTTPException, not with a returned JSONResponse.
+- [ ] (from WS-09.12) WS-04.12 and CR-13: replace the stored tip only after a run that exits 0 and has a non-null tip_seq; otherwise keep the older one. Leave --expect-tip out while no tip is stored. Exit 2 checks nothing and writes neither the JSON lines nor the text file, so treat it as a job failure. Read tip_regressed on stderr also when reason names a break. Full text in the WS-09.16 report.
+- [ ] (from WS-09.12) WS-15.15 and any other task that calls audit() itself for an on-behalf-of call: add details["on_behalf_of"] = the acted-for user when the subject column does not name them. The WS-15.15 readiness section still shows the old row format with via_service only.

@@ -1,0 +1,2036 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.12-report.md b/docs/mvp/exec-state/reports/WS-09.12-report.md
+new file mode 100644
+index 0000000..e8900d8
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.12-report.md
+@@ -0,0 +1,235 @@
++# WS-09.12 report: audit_phi_access and the chain verifier
++
++Status: done, held patch (early W3), on top of WS-09.9 to 09.11. Base tree `1c8e580b34887104f022ef558f29e9f3edaea3ae`,
++head tree `eddbf72eddca517de68fe0d63436e61333215683` (before WS-09.16, which edits the same module).
++
++## Files
++
++- `src/solace_security/audit_runtime.py`: `audit_phi_access`, `audit_chain_verifier`, reason `tip_regressed`
++- `tests/solace_security/test_mvp_091_audit_phi_access.py` (new, 46 cases; the brief's four keep their assertions)
++
++Two cases on a real PostgreSQL (a request leaves one row that verifies; the verifier sees a deleted tail) are in the
++real-infra file of WS-09.16.
++
++## RED
++
++46 failed, all on the missing names:
++
++```
++     32 AttributeError: module 'solace_security.audit_runtime' has no attribute 'audit_phi_access'
++     11 AttributeError: module 'solace_security.audit_runtime' has no attribute 'audit_chain_verifier'
++      3 AttributeError: ... no attribute '_VERIFY_RETRY_S' (2) / 'Request' (1)
++```
++
++That proves only that the functions were missing, so the behaviours were checked by mutation on a copy (since removed):
++19 mutants, 18 failed a test at once. "A good check waits 5 minutes instead of the interval" survived; the stop test was
++tightened and now fails on it.
++
++## GREEN and regression
++
++The new file: 46 passed. The suites ran once, on the final tree with WS-09.16: see `WS-09.16-report.md`.
++
++## Behaviour beyond the brief
++
++From the readiness notes: `subject(request)` runs after the `yield` and may fail; 422 for an invalid request; the verifier
++survives an error (NaN, retry after 5 minutes at most), remembers the tip and waits on the event.
++
++Mine:
++
++- The dependency waits for the audit through `bounded()`, 1 s at most. FastAPI sends a normal reply before the exit code
++  of the dependency, but an **error reply only after it**, so a hung database would have held each refusal for 4.5 s.
++- A cancelled request gets its row too (`FAILURE`, 500).
++- `not_configured` gives 0 and CRITICAL, tip NaN, and is retried after 5 minutes at most.
++- `audit_chain_verify_failed` also has `tip_regressed`, so a chain that is broken and cut short shows both.
++
++## Proposed rulings
++
++1. Without a route on the request the row says `__unmatched__`, not `request.url.path` as the brief has it - a raw path
++   holds ids, the trail is never erased, and the metrics do the same - cost if wrong: none seen; dependencies run only on
++   a matched route.
++2. `via_service` counts only for a SERVICE token - a user token's metadata comes from its claims - cost if wrong: none.
++3. A regressed tip is reported once, then the new tip counts - otherwise a restore would alert forever - cost if wrong:
++   with the default interval the gauge is 0 for one day, and the CRITICAL line stays.
++4. An audit that takes longer than 1 s goes on behind the reply - cost if wrong: a crash in that time loses a row.
++
++## Hand-offs
++
++- WS-17.14: `subject` is called after the handler, also after a refusal, in the same task. A `ContextVar` works.
++- Adopters (WS-14.20, 17.14, WS-18.F1 and others): put it first in `dependencies=[...]`; pass `subject=` wherever a
++  clinician can ask for another person; refuse with `HTTPException`, not with a returned `JSONResponse`.
++- WS-14.18: start `audit_chain_verifier(stop_event=stop)`; `register_background_task` first, then `register_shutdown`.
++- WS-04.12: `min(solace_audit_chain_verify_ok) == 0` or `absent(...)` never fires while the value is NaN, that is, when no
++  check can run. Also alert when user-service has had no value of 1 for 26 hours. The other services export NaN.
++
++## Known limits and not verified
++
++- The status of a `Response` that the handler returns is recorded as the declared status. A `ValueError`, which the runtime
++  answers with 400, is recorded as 500 (`FAILURE` either way).
++- A background task that fails after the reply gives `FAILURE` 500, although the client got its data.
++- A 401 from `get_current_user` gives no row. A restart forgets the tip.
++- No service uses either function yet; no run of the whole stack.
++
++## Fix round 1 (covers WS-09.16 too; base `32ed2ae26b64ca0fff3695529bc1c906fedf78a2`, `WS-09.16:head`)
++
++Five of six findings are closed. **MINOR-3 is open:** the patch below is tested, but it needs an edit outside my files.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | Tests for the default interval (86400.0) and the writer name `audit-verify-cli`. |
++| SPEC-2 | A test with a pool close that never returns; the 10 s value is asserted. |
++| MINOR-1 | A failed lookup of the last tip no longer hides a break: gauge 0, CRITICAL with `tip_regressed` None, and also `audit_chain_verify_error`. NaN only when the chain was good or not checked. The old tip is kept and looked up again after 5 minutes at most. |
++| MINOR-2 | `tip_hash` on stderr; docstrings and the hand-off corrected; new option `--expect-tip SEQ:HASH`, which fails with `tip_regressed` when that row is gone or changed. |
++| API-1 | The dependency takes the injected `Response`, so a status set by the handler or a later dependency is recorded. Only a returned `Response` stays invisible. |
++
++**RED:** 24 failed, 74 passed in the two unit files; 2 failed, 9 passed on a real PostgreSQL. Examples:
++
++```
++E   assert (nan, nan) == (0.0, 4.0)                                   (MINOR-1)
++E   KeyError: 'tip_hash'                                              (MINOR-2, real PostgreSQL)
++E   assert (<SUCCESS>, 200) == (<DENIED>, 404)                        (API-1)
++```
++
++SPEC-1 and SPEC-2 lacked tests, not code, so their tests pass on the old code. Their RED is the mutant of the finding on a
++copy: each of the three fails exactly one test. 11 more mutants of this round all fail too.
++
++**GREEN (final code, one process each):** `tests/solace_security` 4042 passed; `tests/realinfra/phi-codec-audit-llm` 74
++passed; `tests/integration` 297 passed; `tests/test_syntax_and_imports.py tests/bootstrap` 438 passed, 23 skipped
++(`SOLACE_REQUIRE_REALINFRA` not set). ruff is clean.
++
++**Changed in existing tests:** the direct call without a route passes a `Response`; the exact stderr dictionaries also have
++`tip_hash`.
++
++### MINOR-3, open
++
++I agree with it. A new detail key changes `ALLOWED_DETAIL_KEYS`, and
++`test_mvp_091_audit_runtime.py::test_mvp_091_the_allowed_detail_keys_are_the_agreed_ones` (WS-09.11) asserts the exact set.
++That file is not declared here, and this is an assertion, not setup. On a copy, with the key added to that set, the two files
++gave 196 passed; without it, only that test failed. To apply it, after a ruling on the key:
++
++1. Add `"on_behalf_of"` to `ALLOWED_DETAIL_KEYS` and to the set in that test.
++2. In `_dependency`, compute the subject before the details, and pass it on:
++
++```python
++            subject_user_id = principal.user_id if subject is None else _subject_of(request, subject)
++            if via_service:
++                details["via_service"] = via_service
++                if principal.user_id != subject_user_id:  # else the row would not say who asked
++                    details["on_behalf_of"] = principal.user_id
++```
++
++3. Test a refusal for a SERVICE principal with subject = another person (key set), None (key set), the same user (no key).
++
++Until then the trail does not name the user behind a service call for another person.
++
++### Proposed ruling
++
++`--expect-tip` is an extension of the CLI in the WS-09.16 brief - without it no run of the command can see a cut tail -
++cost if wrong: one unused option.
++
++## Fix round 2 (covers WS-09.16 too; base `95a6ce5194231260fda8b92a9827f36b1b0d8932`, `WS-09.12:fix1-head`)
++
++Five of six findings are closed. **MINOR-3 is still open** and needs a decision from the controller, see below.
++
++| Finding | Change |
++|---|---|
++| R1-MINOR-1, R1-API-2 | `--expect-tip` is looked up on a broken chain too. New field `tip_regressed` on stderr: true, false, or null when no tip was given or there is no answer. The break keeps its `reason` and `first_bad_seq`. A lookup that fails on a broken chain leaves the break, with null and the type in `error`; on a good chain it is still `check_failed`. |
++| R1-SPEC-1, R1-MINOR-2, R1-API-1 | The docstring, the `--expect-tip` help and the hand-off in `WS-09.16-report.md` say: replace the stored tip only after a run that exits 0 and has a `tip_seq`, else keep the older one; leave the option out while there is none; exit 2 checks and writes nothing. |
++
++**RED:** 20 failed, 25 passed in the CLI file; 2 failed, 9 passed on a real PostgreSQL. All but the text test fail on the
++missing field (`KeyError: 'tip_regressed'`, or the exact stderr dictionary without it). So each behaviour was also checked by
++mutation on a copy (since removed): 9 mutants, all fail, among them "lookup only when the chain is good" (6 tests).
++
++A test runs a job that follows the rule through an empty trail, a good night, an outage, a break with a cut tail, the cut
++alone and one more night: it keeps the last good tip and reports the cut each time. The real PostgreSQL test does the same
++for a damaged row 1 with the tail present and then deleted.
++
++**GREEN (final code, one process each):** `tests/realinfra/phi-codec-audit-llm` 74 passed; `tests/integration` 297 passed;
++`tests/test_syntax_and_imports.py tests/bootstrap` 438 passed, 23 skipped (`SOLACE_REQUIRE_REALINFRA` not set); ruff is clean.
++
++`tests/solace_security`: 4047 passed, **2 failed**. Both are `test_ws09_f3_escaped_phi.py::test_a_long_line_is_scanned_in_linear_time`
++(1.58 s against a limit of 1.5 s, 0.85 s against 0.75 s), the timing cases that the controller lists as failing under load.
++Alone they failed again, but on two other cases (load average 16, 2 failed, 43 passed). This round does not touch that code,
++but the suite was not seen fully green here.
++
++**Changed in existing tests:** three exact stderr dictionaries also have `tip_regressed`.
++`test_mvp_091_cli_a_broken_chain_keeps_its_own_reason` keeps its assertions and now has four cases.
++
++### MINOR-3, open
++
++I agree with the finding. It cannot be closed inside my files: a new detail key breaks the exact set in
++`test_mvp_091_audit_runtime.py::test_mvp_091_the_allowed_detail_keys_are_the_agreed_ones`. That is an assertion, not setup;
++its docstring says that a new key needs a decision; and the ledger has no ruling on it. The keys that exist mean other
++things, so I did not put the user in one of them.
++
++The patch of fix round 1 still applies. On a copy of this round's code:
++
++- the test below fails on the current code (2 of 3 cases);
++- with the patch, only the exact-set test fails (195 passed);
++- with the key in that set too, 196 passed.
++
++```python
++@pytest.mark.parametrize(("subject", "named"), [(PATIENT, CLINICIAN), (None, CLINICIAN), (CLINICIAN, None)])
++def test_mvp_091_a_refused_service_call_names_the_user_behind_it(recorded, subject, named):
++    def refuse():
++        raise HTTPException(status_code=403)
++
++    principal = AuthenticatedUser(user_id=CLINICIAN, token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    _call(_one_route(refuse, principal=principal,
++                     dependency=ar.audit_phi_access("therapy_notes", subject=lambda _request: subject)))
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_id"], kwargs["subject_user_id"]) == ("orchestrator-service", subject)
++    assert kwargs["details"].get("on_behalf_of") == named
++    assert ar.sanitize_details(kwargs["details"]) == kwargs["details"]  # the key and the id reach the row
++```
++
++**Needed from the controller:** the ruling, and `tests/solace_security/test_mvp_091_audit_runtime.py` as a declared file for
++that one line. Proposed ruling: `on_behalf_of` joins the IF-14 detail keys, set only when the user differs from the subject -
++a refused attempt on another person's data must name who tried - cost if wrong: one more user id in rows that are never
++erased.
++
++## Fix round 3 (base `630c44a244fc75200bf4b808cf1d5f84b7c5b413`, `WS-09.12:fix3-base`)
++
++**MINOR-3 is fixed in the code. One test is red on purpose and needs one line from the controller, see below.**
++
++The actor stays the calling service. The new detail `on_behalf_of` holds the user it acted for, whenever the subject column
++of the row does not name that user: another person, no subject, a `subject` callable that fails, or a text that is not a UUID
++(the column is then NULL). The same user in another UUID form counts as the same. It is set on every outcome, not only on a
++refusal. User tokens never get it: there the actor is the user.
++
++Changed: `ALLOWED_DETAIL_KEYS`, `_dependency` and the docstring of `audit_phi_access`.
++
++**RED:** 7 failed, 65 passed in `test_mvp_091_audit_phi_access.py`, all on the missing user (`None == '99999999-...'`). The new
++test on a real PostgreSQL (the case of the finding: 403, both users in the stored row, chain verifies) fails on a copy
++without the fix: `At index 3 diff: None != '99999999-...'`. Ten mutants of the condition, the value and the key all fail.
++
++**GREEN and regression (final code, one process each):**
++
++- `test_mvp_091_audit_phi_access.py` 72 passed
++- `tests/realinfra/phi-codec-audit-llm` 75 passed (`SOLACE_REQUIRE_REALINFRA=1`)
++- `tests/integration` 297 passed; `tests/test_syntax_and_imports.py tests/bootstrap` 438 passed, 23 skipped
++- `tests/solace_security` 4059 passed, **2 failed**:
++  - `test_ws09_f3_escaped_phi.py::test_a_long_line_is_scanned_in_linear_time[zeros-in-brackets]`: 0.81 s against 0.75 s, a
++    known timing case.
++  - `test_mvp_091_audit_runtime.py::test_mvp_091_the_allowed_detail_keys_are_the_agreed_ones`: **caused by this change.**
++
++### Needed from the controller
++
++That test pins the exact key set and says that a new key needs a decision. Its file is not declared for this task and the line
++is an assertion, so I did not touch it. After the ruling, line 92 becomes:
++
++```python
++        "backup", "consent_type", "consent_version", "granted", "via_service", "on_behalf_of", "sid",
++```
++
++On a copy with that line, the file is green (133 passed). If the ruling goes the other way, take the key out of
++`ALLOWED_DETAIL_KEYS` and the three lines out of `_dependency`, with the new tests.
++
++**Proposed ruling:** `on_behalf_of` joins the IF-14 detail keys, set only when the subject column does not name that user - an
++attempt on another person's data must name who tried - cost if wrong: one more user id in rows that are never erased.
++
++**Hand-off:** WS-15.15 and other tasks that call `audit()` themselves for an on-behalf-of call copy the old row format (their
++readiness notes say `details={"via_service": ...}`). They need `on_behalf_of` under the same rule.
++
++## Controller addition at the hold (2026-12-23)
++
++R3-MINOR-1 is closed: `on_behalf_of` is an agreed detail key (ledger ruling), and the exact set in `test_mvp_091_audit_runtime.py` holds it.
+diff --git a/docs/mvp/exec-state/reports/WS-09.16-report.md b/docs/mvp/exec-state/reports/WS-09.16-report.md
+new file mode 100644
+index 0000000..d35592c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.16-report.md
+@@ -0,0 +1,79 @@
++# WS-09.16 report: the audit chain verify command
++
++Status: done, held patch (early W3). Base tree `eddbf72eddca517de68fe0d63436e61333215683` (`WS-09.12:head`). The head tree
++is in `snapshots.log` under `WS-09.16:head`.
++
++## Files
++
++- `src/solace_security/audit_runtime.py`: `main()`, `_run_verify`, the `__main__` block
++- `tests/solace_security/test_mvp_091_audit_verify_cli.py` (new, 24 cases)
++- `tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_verify_cli_pg.py` (new, 10 cases, 2 of them for WS-09.12)
++
++## RED
++
++Unit: 24 failed, `AttributeError: module 'solace_security.audit_runtime' has no attribute 'main'`.
++
++Real PostgreSQL: 9 failed, 1 passed. The command printed nothing and exited 0, also when it could not check:
++
++```
++E   assert (0, []) == (0, ['{"ok": ...seq": null}'])
++E   assert (0, []) == (1, ['{"ok": ...ad_seq": 1}'])     (no retired key)
++E   assert (0, []) == (1, ['{"ok": ...seq": null}'])     (no database, wrong password, short key, strict without TLS)
++```
++
++The one that passed is the row of `audit_phi_access`, built before in WS-09.12.
++Mutation on a copy (since removed): 10 mutants of the command, all fail.
++
++## GREEN and regression (final tree, one process each)
++
++| Suite | Result |
++|---|---|
++| `tests/solace_security` | 4014 passed |
++| `tests/realinfra/phi-codec-audit-llm` (real PostgreSQL) | 73 passed |
++| `tests/integration` | 297 passed |
++| `tests/test_syntax_and_imports.py tests/bootstrap` | 438 passed, 23 skipped (`SOLACE_REQUIRE_REALINFRA` not set) |
++
++ruff: clean on the module and the test files.
++
++## Differences from the brief
++
++- The real-infra tests use a private database and session-loop fixtures, because they tamper with the chain. User,
++  password and database name are unquoted. The brief's assertions are unchanged.
++- A close of the pool that fails or hangs (10 s) does not change the result.
++
++## Proposed rulings
++
++1. A text file that cannot be written is exit 1 with `ok: false` and `textfile_failed` on stderr, also for a good chain -
++   the old file would go on saying 1 - cost if wrong: one failed job over a full or missing volume.
++2. An empty table is exit 0, with `checked` 0 on stderr (from the readiness notes) - a new installation has no rows - cost
++   if wrong: a truncated trail passes here, unless the run gets `--expect-tip`. A `--start-seq` beyond the tip passes the same way.
++
++## Hand-offs
++
++- WS-05.15, CR-13, WS-04.12: after WS-03.7 a plain `exec` has no secrets. Use
++  `docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify`.
++- WS-04.12, CR-13: a job that does not run leaves the old file with a 1. Alert on its age
++  (`node_textfile_mtime_seconds`).
++- WS-04.12, CR-13 (corrected in fix rounds 1 and 2): do not alert on a falling `solace_audit_chain_tip_seq` for a deleted tail.
++  It falls only when nothing was written after the cut; the next row gets a higher number than the deleted ones. The job
++  stores a tip instead:
++  - It takes `tip_seq` and `tip_hash` from the last stderr line and gives them to the next run as `--expect-tip SEQ:HASH`.
++  - It **replaces the stored tip only after a run that exits 0 and has a `tip_seq`**. After any other run it keeps the
++    older one: the tip is null when the check could not run or the trail is empty, and after `tip_regressed` it is the tip
++    of the cut trail, which would pass the next night.
++  - It leaves the option out while no tip is stored. `--expect-tip null:null` is exit 2: no check, no JSON lines, and the
++    text file keeps its old value. Treat exit 2 as a failure of the job.
++  - A missing row is exit 1 with `solace_audit_chain_verify_ok` 0 and `tip_regressed` true on stderr. That field is also
++    set when the chain is broken, where `reason` stays that of the break. Null: no tip was given, or no answer.
++  - After `tip_regressed` or a break, every run fails until a person has looked at it and set a new tip by hand. A damaged
++    row cannot be repaired; `--start-seq` with the number after it checks the rest, and those runs can exit 0 again.
++  - Keep the tip outside the database host, or whoever cuts the trail can change it too.
++- WS-04.12: user-service does not have the volume `solace_textfile_metrics` yet; its user must be able to write to it.
++- WS-05.15: read the last line of stdout; the reason and the pool's log lines are on stderr.
++- WS-04.10: bootstrap imports this module by name. The command does not load bootstrap, and a test holds that.
++
++## Not verified
++
++- The host timer, the volume and the alert (W4). The command inside a built image, and through the entrypoint.
++- A strict run over real TLS: only its refusal was tested.
++- The time for a large trail. The command has no limit of its own beyond the pool's 60 s for one query.
+diff --git a/src/solace_security/audit_runtime.py b/src/solace_security/audit_runtime.py
+index bc64102..4294e16 100644
+--- a/src/solace_security/audit_runtime.py
++++ b/src/solace_security/audit_runtime.py
+@@ -10,27 +10,43 @@ column and the hash of the row before. ``verify_chain`` recomputes it. Rows hold
+ ``audit()`` never raises: a login or a crisis page must not depend on it. A lost row shows as the log line
+ ``audit_write_failed`` and on ``solace_audit_write_failures_total``.
+ 
++A route that reads or changes PHI gets its row from ``audit_phi_access``. user-service runs ``audit_chain_verifier``.
++
++On demand and from the nightly job:
++
++    python -m solace_security.audit_runtime verify [--start-seq N] [--expect-tip SEQ:HASH] [--textfile PATH]
++
++In a running container the entrypoint must load the secrets first, which a plain ``exec`` skips:
++
++    docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
++
+ This module is not exported by ``solace_security/__init__.py``: ``python -m`` would load it twice.
+ """
+ from __future__ import annotations
+ 
++import argparse
+ import asyncio
+ import contextlib
+ import hashlib
+ import hmac
+ import json
+ import re
+-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+-from dataclasses import dataclass
++import sys
++from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
++from dataclasses import dataclass, replace
+ from datetime import UTC, datetime
+ from enum import Enum
+ from typing import TYPE_CHECKING, Any, Literal
+ from uuid import UUID, uuid4
+ 
+ import structlog
+-from prometheus_client import REGISTRY, Gauge
++from fastapi import Depends, Request, Response
++from fastapi.exceptions import RequestValidationError
++from prometheus_client import REGISTRY, CollectorRegistry, Gauge, write_to_textfile
++from starlette.exceptions import HTTPException
+ 
+ from .audit import AuditEventType, AuditOutcome, AuditSettings
++from .middleware import AuthenticatedUser, get_current_user
+ from .production_guards import is_strict_environment
+ 
+ if TYPE_CHECKING:
+@@ -43,7 +59,7 @@ REDACTED = "[REDACTED]"
+ ALLOWED_DETAIL_KEYS = frozenset({
+     "route", "method", "status_code", "reason_code", "count", "stores", "service", "channel", "template_id", "level",
+     "categories", "attempt", "mfa", "amr", "erasure_request_id", "alert_id", "kid", "role", "on_call", "backup",
+-    "consent_type", "consent_version", "granted", "via_service", "sid",
++    "consent_type", "consent_version", "granted", "via_service", "on_behalf_of", "sid",
+ })
+ 
+ _MAX_DETAIL_CHARS = 128
+@@ -61,6 +77,8 @@ _STRICT_BACKOFF_S = (0.05, 0.1, 0.2)
+ _ACQUIRE_TIMEOUT_S = 2.0
+ _MAX_WRITES_PER_PROCESS = 2  # a write that waits for the lock holds a connection the service needs
+ _VERIFY_ACQUIRE_TIMEOUT_S = 10.0
++_CLOSE_TIMEOUT_S = 10.0
++_VERIFY_RETRY_S = 300.0  # audit_chain_verifier, after a check that could not run
+ _SET_LIMITS = (
+     "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';"
+     " SET LOCAL idle_in_transaction_session_timeout = '1s'"
+@@ -100,7 +118,9 @@ _ROWS = (
+ )
+ 
+ ActorType = Literal["user", "service", "system"]
+-VerifyReason = Literal["ok", "details_mismatch", "unknown_key", "hash_mismatch", "link_mismatch", "not_configured"]
++VerifyReason = Literal[
++    "ok", "details_mismatch", "unknown_key", "hash_mismatch", "link_mismatch", "not_configured", "tip_regressed",
++]
+ 
+ 
+ class AuditConfigError(RuntimeError):
+@@ -449,8 +469,8 @@ async def verify_chain_on(
+     """Recompute the chain from ``start_seq`` to ``end_seq``, both included; the whole trail by default.
+ 
+     Rows added after the start are left for the next check. A gap in the numbers is no fault, since a failed write
+-    leaves one. Rows deleted from the end do not show: compare the tip with an earlier one for that. Raises when the
+-    database cannot be read.
++    leaves one. Rows deleted from the end do not show: for that, check that the row of an earlier tip is still there. A
++    higher tip proves nothing, since the numbers are not wound back. Raises when the database cannot be read.
+     """
+     if batch_size < 1:
+         raise ValueError("batch_size must be at least 1")
+@@ -660,8 +680,272 @@ async def verify_chain(start_seq: int | None = None, end_seq: int | None = None)
+     return await verify_chain_on(runtime.pool, runtime.keyring, start_seq=start_seq, end_seq=end_seq)
+ 
+ 
++async def _tip_is_gone(last: tuple[int, str], result: ChainVerification) -> bool:
++    """Whether the row that was the tip at an earlier check is missing or has another hash."""
++    if (result.tip_seq, result.tip_hash) == last:
++        return False
++    row = await verify_chain(start_seq=last[0], end_seq=last[0])
++    return (row.tip_seq, row.tip_hash) != last
++
++
++async def audit_chain_verifier(*, interval_seconds: float = 86400.0, stop_event: asyncio.Event | None = None) -> None:
++    """Check the whole chain now and every ``interval_seconds``, until ``stop_event`` is set or the task is cancelled.
++
++    Sets ``solace_audit_chain_verify_ok`` (1 or 0) and ``solace_audit_chain_tip_seq``; a chain that is not intact is
++    logged as CRITICAL ``audit_chain_verify_failed``. A check that could not run makes both NaN ("unknown", which is not
++    "broken") and is repeated after 5 minutes at most. A break that was found is reported in any case, also when the
++    lookup of the last tip fails; ``tip_regressed`` is None in that line.
++
++    Rows deleted from the end leave an intact chain. So this remembers the last tip and reports ``tip_regressed`` when
++    that row is gone or changed; ``first_bad_seq`` is its number. It is reported once, then the new tip counts. A
++    restart forgets the tip.
++    """
++    stop = asyncio.Event() if stop_event is None else stop_event
++    last: tuple[int, str] | None = None
++    while not stop.is_set():
++        pause = min(interval_seconds, _VERIFY_RETRY_S)
++        result: ChainVerification | None = None
++        configured = False
++        tip_regressed: bool | None = False
++        try:
++            result = await verify_chain()
++            configured = result.reason != "not_configured"
++            if configured and last is not None:
++                tip_regressed = None  # not known until the lookup has answered
++                tip_regressed = await _tip_is_gone(last, result)
++        except Exception as exc:
++            logger.error("audit_chain_verify_error", error_type=type(exc).__name__)
++        if result is None or (result.ok and tip_regressed is None):
++            AUDIT_CHAIN_VERIFY_OK.set(float("nan"))
++            AUDIT_CHAIN_TIP_SEQ.set(float("nan"))
++        else:
++            if tip_regressed and result.ok:
++                result = replace(result, ok=False, reason="tip_regressed", first_bad_seq=last[0])
++            AUDIT_CHAIN_VERIFY_OK.set(1 if result.ok else 0)
++            AUDIT_CHAIN_TIP_SEQ.set((result.tip_seq or 0) if configured else float("nan"))
++            if not result.ok:
++                logger.critical(
++                    "audit_chain_verify_failed", first_bad_seq=result.first_bad_seq, reason=result.reason,
++                    checked=result.checked, tip_seq=result.tip_seq, tip_regressed=tip_regressed,
++                )
++            if configured and tip_regressed is not None:  # else the old tip is still to be looked up
++                pause = interval_seconds
++                last = None if result.tip_seq is None else (result.tip_seq, result.tip_hash)
++        with contextlib.suppress(TimeoutError):
++            await asyncio.wait_for(stop.wait(), pause)
++
++
++# --- PHI routes ----------------------------------------------------------------------------------------------------
++
++_EVENT_BY_METHOD = {
++    "GET": AuditEventType.PHI_READ, "HEAD": AuditEventType.PHI_READ, "DELETE": AuditEventType.PHI_DELETE,
++}
++_DENIED_STATUS = frozenset({401, 403, 404})
++_UNMATCHED_ROUTE = "__unmatched__"  # as in the metrics; the raw path holds ids
++
++
++def _status_of(error: BaseException) -> int:
++    if isinstance(error, HTTPException):
++        return error.status_code
++    return 422 if isinstance(error, RequestValidationError) else 500
++
++
++def _outcome_of(status_code: int) -> AuditOutcome:
++    if status_code < 400:
++        return AuditOutcome.SUCCESS
++    return AuditOutcome.DENIED if status_code in _DENIED_STATUS else AuditOutcome.FAILURE
++
++
++def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> str | None:
++    try:
++        return subject(request)
++    except Exception as exc:
++        logger.warning("audit_subject_unknown", error_type=type(exc).__name__)
++        return None
++
++
++def audit_phi_access(
++    resource_type: str, *, subject: Callable[[Request], str | None] | None = None,
++) -> Callable[..., AsyncIterator[None]]:
++    """A dependency that writes one audit row for each request to a PHI route.
++
++        @router.get("/patients/{user_id}/notes", dependencies=[
++            Depends(audit_phi_access("therapy_notes", subject=lambda request: request.path_params["user_id"]))])
++
++    Put it in ``dependencies=[...]`` of the route or the router, first in the list: FastAPI solves those before the
++    parameters, and this one does not see a refusal by a dependency that ran before it. A request without a valid
++    caller (401 from ``get_current_user``) gives no row.
++
++    ``subject`` names the patient. It runs after the handler, so a route that reads the patient from its body can keep
++    the id while it runs. Without it the subject is the caller: pass it on every route where a clinician can ask for
++    the data of another person.
++
++    For an on-behalf-of token the actor is the calling service. The detail ``on_behalf_of`` then names the user it acted
++    for, unless that user is the subject.
++
++    The row holds the method, the route template and the status, never a path, a query or a body. The status is the one
++    of the raised ``HTTPException``, 422 for a request that is not valid, 500 for any other error, and else the one set
++    on the injected ``Response`` or declared for the route. The status of a ``Response`` that the handler returns is not
++    visible here, so refuse with ``HTTPException``.
++
++    A normal reply is sent before the row is written. An error reply is sent after it and waits a second at most.
++    """
++
++    async def _dependency(
++        request: Request, response: Response, principal: AuthenticatedUser = Depends(get_current_user),
++    ) -> AsyncIterator[None]:
++        route = request.scope.get("route")
++        status_code = 500
++        try:
++            yield
++            # FastAPI hands one Response, without a status, to all dependencies and the handler.
++            status_code = response.status_code or getattr(route, "status_code", None) or 200
++        except BaseException as exc:  # a cancelled request too: the data may have been read
++            status_code = _status_of(exc)
++            raise
++        finally:
++            template = getattr(route, "path", None) or _UNMATCHED_ROUTE
++            details: dict[str, str | int | bool] = {
++                "method": request.method, "route": template, "status_code": status_code,
++            }
++            via_service = None
++            if principal.is_service_token:  # a user token can carry this name in its own claims
++                via_service = principal.via_service or principal.metadata.get("via_service")
++            subject_user_id = principal.user_id if subject is None else _subject_of(request, subject)
++            if via_service:
++                details["via_service"] = via_service
++                if _uuid_or_none(subject_user_id) != principal.user_id:  # else the subject column names the user
++                    details["on_behalf_of"] = principal.user_id
++            await bounded(audit(
++                _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
++                actor_id=via_service or principal.user_id,
++                actor_type="service" if via_service else "user",
++                action=f"{request.method} {template}",
++                outcome=_outcome_of(status_code),
++                resource_type=resource_type,
++                subject_user_id=subject_user_id,
++                details=details,
++            ))
++
++    return _dependency
++
++
+ def reset_audit_runtime() -> None:
+     """Forget the configuration (tests, and the verify command). Writes already under way finish."""
+     global _runtime, _unconfigured_logged
+     _runtime = None
+     _unconfigured_logged = False
++
++
++# --- the verify command --------------------------------------------------------------------------------------------
++
++
++async def _check_once(
++    start_seq: int | None, expected_tip: tuple[int, str] | None,
++    pool_factory: Callable[[], Awaitable[asyncpg.Pool]] | None,
++) -> tuple[ChainVerification, bool | None, str | None]:
++    """The result, whether the expected tip is gone (None: not asked for, or no answer), and why there is no answer."""
++    try:
++        if pool_factory is not None:
++            pool = await pool_factory()
++        else:
++            # Imported here: solace_infrastructure imports solace_security.
++            from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++
++            pool = await ConnectionPoolManager.get_pool("default")
++        await configure_service_audit("audit-verify-cli", pool)
++        result = await verify_chain(start_seq=start_seq)
++        if expected_tip is None:
++            return result, None, None
++        try:
++            tip_regressed = await _tip_is_gone(expected_tip, result)
++        except Exception as exc:
++            if result.ok:
++                raise
++            return result, None, type(exc).__name__  # the break is proven, whatever happened to the tail
++        if tip_regressed and result.ok:
++            result = replace(result, ok=False, reason="tip_regressed", first_bad_seq=expected_tip[0])
++        return result, tip_regressed, None
++    finally:
++        reset_audit_runtime()
++        if pool_factory is None:
++            with contextlib.suppress(Exception):  # the result stands, also when the pool does not close
++                await asyncio.wait_for(ConnectionPoolManager.close_all_pools(), _CLOSE_TIMEOUT_S)
++
++
++def _write_gauges(path: str, ok: bool, tip_seq: int | None) -> None:
++    """The two gauges for the node exporter, replaced as a whole."""
++    registry = CollectorRegistry()
++    Gauge("solace_audit_chain_verify_ok", "1 when the audit chain verified at the last run, else 0.",
++          registry=registry).set(1 if ok else 0)
++    Gauge("solace_audit_chain_tip_seq", "Sequence number of the last audit row at the last run, 0 when unknown.",
++          registry=registry).set(tip_seq or 0)
++    write_to_textfile(path, registry)
++
++
++async def _run_verify(
++    args: argparse.Namespace, pool_factory: Callable[[], Awaitable[asyncpg.Pool]] | None,
++) -> int:
++    ok, first_bad_seq, checked, tip_seq, tip_hash = False, None, 0, None, None
++    reason, tip_regressed, error = "check_failed", None, None
++    try:
++        result, tip_regressed, error = await _check_once(args.start_seq, args.expect_tip, pool_factory)
++        ok, first_bad_seq, reason = result.ok, result.first_bad_seq, result.reason
++        checked, tip_seq, tip_hash = result.checked, result.tip_seq, result.tip_hash
++    except Exception as exc:  # by type only: a database error can quote the DSN or a row
++        reason = "config_error" if isinstance(exc, AuditConfigError) else "check_failed"
++        error = type(exc).__name__
++    if args.textfile is not None:
++        try:
++            _write_gauges(args.textfile, ok, tip_seq)
++        except Exception as exc:  # the file from the last run may still say 1
++            ok, reason, error = False, "textfile_failed", type(exc).__name__
++    print(json.dumps({"event": "audit_chain_verify_cli", "reason": reason, "checked": checked, "tip_seq": tip_seq,
++                      "tip_hash": tip_hash, "tip_regressed": tip_regressed, "error": error}),
++          file=sys.stderr, flush=True)
++    print(json.dumps({"ok": ok, "first_bad_seq": first_bad_seq}), flush=True)
++    return 0 if ok else 1
++
++
++def _tip_argument(value: str) -> tuple[int, str]:
++    if not re.fullmatch(r"[0-9]{1,19}:[0-9a-f]{64}", value):
++        raise argparse.ArgumentTypeError("expected SEQ:HASH, the tip_seq and tip_hash of an earlier run")
++    sequence, event_hash = value.split(":")
++    return int(sequence), event_hash
++
++
++def main(
++    argv: Sequence[str] | None = None, *, pool_factory: Callable[[], Awaitable[asyncpg.Pool]] | None = None,
++) -> int:
++    """Check the chain once. Prints ``{"ok": ..., "first_bad_seq": ...}`` as the last line of stdout.
++
++    Returns 0 when the chain verifies and 1 for everything else: a broken chain, a missing key, a database error, a
++    text file that could not be written. An invalid command line exits with 2, checks nothing and writes neither the
++    JSON lines nor the text file. One JSON line on stderr says why, and how many rows were checked: an empty table
++    verifies too.
++
++    Never writes a row. Rows deleted from the end leave an intact chain, and the tip does not show them either: the next
++    row gets a higher number than the deleted ones. So store ``tip_seq`` and ``tip_hash`` (an HMAC, no key material) of
++    the stderr line and give them to the next run as ``--expect-tip``. It fails when that row is gone or has another
++    hash: ``tip_regressed`` is then true on stderr. It is also the reason, unless the chain itself is broken, which
++    keeps its own. Null means that no tip was given or that the check or the lookup could not run.
++
++    Replace the stored tip only after a run that exits 0 and has a ``tip_seq``. After any other run keep the older one:
++    a run that could not check, or found no rows, has none, and the tip of a trail that was cut would hide the cut from
++    the next run. Until there is one, leave the option out.
++    """
++    parser = argparse.ArgumentParser(prog="python -m solace_security.audit_runtime", allow_abbrev=False)
++    commands = parser.add_subparsers(dest="command", required=True)
++    verify = commands.add_parser("verify", help="check the audit chain", allow_abbrev=False)
++    verify.add_argument("--start-seq", type=int, metavar="N", help="first chain_seq to check (default: the whole trail)")
++    verify.add_argument("--expect-tip", type=_tip_argument, metavar="SEQ:HASH",
++                        help="tip_seq and tip_hash of the last run that exited 0 with a tip_seq (leave the option out"
++                             " before that): fail when that row is gone or has another hash")
++    verify.add_argument("--textfile", metavar="PATH", help="also write the result for the node exporter (*.prom)")
++    return asyncio.run(_run_verify(parser.parse_args(argv), pool_factory))
++
++
++if __name__ == "__main__":
++    # Before anything logs: structlog writes to stdout by default, which holds the result line only.
++    structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
++    raise SystemExit(main())
+diff --git a/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_verify_cli_pg.py b/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_verify_cli_pg.py
+new file mode 100644
+index 0000000..974dbf7
+--- /dev/null
++++ b/tests/realinfra/phi-codec-audit-llm/test_mvp_091_audit_verify_cli_pg.py
+@@ -0,0 +1,254 @@
++"""MVP-091: `python -m solace_security.audit_runtime verify` as a real subprocess against slot 011.
++
++The tests tamper with the trail, so they use a private database: the chain in the session's shared one stays intact.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import pathlib
++import subprocess
++import sys
++import uuid
++from urllib.parse import unquote, urlsplit
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from fastapi import Depends, FastAPI, HTTPException
++from httpx import ASGITransport, AsyncClient
++from prometheus_client import REGISTRY
++from structlog.testing import capture_logs
++
++from solace_security import audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import AuditKeyring, AuditWriter
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.asyncio(loop_scope="session")]
++REPO = pathlib.Path(__file__).resolve().parents[3]
++KEY = "audit-key-A-" + "a" * 32
++OLD_KEY = "audit-key-B-" + "b" * 32
++PATIENT = "11111111-2222-4333-8444-555555555555"
++OTHER_USER = "99999999-2222-4333-8444-555555555555"
++OK = json.dumps({"ok": True, "first_bad_seq": None})
++NOT_CHECKED = json.dumps({"ok": False, "first_bad_seq": None})
++
++
++@pytest_asyncio.fixture(scope="module", loop_scope="session")
++async def db(pg_migrated):
++    return await pg_migrated.create_database(f"audit091_{uuid.uuid4().hex[:8]}")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def su(db):
++    conn = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        await conn.execute("ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_truncate;"
++                           " TRUNCATE audit_events RESTART IDENTITY;"
++                           " ALTER TABLE audit_events ENABLE TRIGGER audit_events_no_truncate")
++        yield conn
++    finally:
++        await conn.close()
++
++
++async def _run(db, cwd, command, **overrides):
++    dsn = urlsplit(db.dsn_app)
++    env = dict(os.environ, ENVIRONMENT="test", AUDIT_HMAC_KEY=KEY, AUDIT_HMAC_RETIRED_KEYS_JSON="[]",
++               POSTGRES_HOST=dsn.hostname, POSTGRES_PORT=str(dsn.port), POSTGRES_USER=unquote(dsn.username),
++               POSTGRES_PASSWORD=unquote(dsn.password), POSTGRES_DATABASE=unquote(dsn.path.lstrip("/")),
++               POSTGRES_SSL_MODE="disable", POSTGRES_MIN_POOL_SIZE="1", POSTGRES_MAX_POOL_SIZE="2",
++               PYTHONPATH=os.pathsep.join([str(REPO), str(REPO / "src")]))
++    env.update(overrides)
++    done = await asyncio.to_thread(
++        subprocess.run, [sys.executable, *command], env=env, cwd=str(cwd), capture_output=True, text=True, timeout=120,
++    )
++    for secret in (env["AUDIT_HMAC_KEY"], OLD_KEY, env["POSTGRES_PASSWORD"]):
++        assert secret not in done.stdout + done.stderr
++    return done
++
++
++async def _cli(db, cwd, *args, **overrides):
++    done = await _run(db, cwd, ["-m", "solace_security.audit_runtime", "verify", *args], **overrides)
++    return done.returncode, done.stdout.strip().splitlines()
++
++
++async def _write(db, count, key=KEY):
++    writer = AuditWriter("svc-0", db.app_pool, AuditKeyring.from_keys(key))
++    for i in range(count):
++        await writer.write(AuditEventType.PHI_READ, actor_id=f"a-{i}", actor_type="user", action="GET /x",
++                           outcome=AuditOutcome.SUCCESS, resource_type="t")
++
++
++async def _tamper(su, statement):
++    """Slot 011 turns UPDATE and DELETE into nothing, also for a superuser."""
++    await su.execute("DROP RULE audit_events_no_update ON audit_events; DROP RULE audit_events_no_delete ON audit_events")
++    try:
++        await su.execute(statement)
++    finally:
++        await su.execute("CREATE RULE audit_events_no_update AS ON UPDATE TO audit_events DO INSTEAD NOTHING;"
++                         " CREATE RULE audit_events_no_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING")
++
++
++async def test_mvp_091_cli_verifies_detects_tamper_and_resumes(db, su, tmp_path):
++    await _write(db, 10)
++    assert await _cli(db, tmp_path) == (0, [OK])
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'someone-else' WHERE chain_seq = 5")
++    assert await _cli(db, tmp_path) == (1, [json.dumps({"ok": False, "first_bad_seq": 5})])
++    assert await _cli(db, tmp_path, "--start-seq", "6") == (0, [OK])
++    assert await su.fetchval("SELECT count(*) FROM audit_events") == 10  # the check itself writes no row
++
++
++async def test_mvp_091_cli_reports_on_stderr_and_writes_the_textfile(db, su, tmp_path):
++    await _write(db, 3)
++    target = tmp_path / "solace_audit.prom"
++    done = await _run(db, tmp_path, ["-m", "solace_security.audit_runtime", "verify", "--textfile", str(target)])
++    assert (done.returncode, done.stdout) == (0, OK + "\n")
++    assert json.loads(done.stderr.strip().splitlines()[-1]) == {
++        "event": "audit_chain_verify_cli", "reason": "ok", "checked": 3, "tip_seq": 3,
++        "tip_hash": await su.fetchval("SELECT event_hash::text FROM audit_events WHERE chain_seq = 3"),
++        "tip_regressed": None, "error": None}
++    text = target.read_text(encoding="utf-8")
++    assert "solace_audit_chain_verify_ok 1.0" in text
++    assert "solace_audit_chain_tip_seq 3.0" in text
++    assert [path.name for path in tmp_path.iterdir()] == ["solace_audit.prom"]
++
++
++async def test_mvp_091_cli_sees_a_deleted_tail_with_the_tip_of_the_run_before(db, su, tmp_path):
++    """The numbers are not wound back, so one new row lifts the tip above the old one."""
++    async def last_line(*args):
++        done = await _run(db, tmp_path, ["-m", "solace_security.audit_runtime", "verify", *args])
++        return done.returncode, done.stdout, json.loads(done.stderr.strip().splitlines()[-1])
++
++    await _write(db, 5)
++    before = (await last_line())[2]
++    expect = ("--expect-tip", f"{before['tip_seq']}:{before['tip_hash']}")
++    await _write(db, 1)
++    code, _, line = await last_line(*expect)
++    assert (code, line["tip_regressed"]) == (0, False)  # the trail has only grown
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'someone-else' WHERE chain_seq = 1")
++    code, out, line = await last_line(*expect)
++    assert (code, json.loads(out)["first_bad_seq"], line["reason"], line["tip_regressed"]) == (
++        1, 1, "hash_mismatch", False)
++    await _tamper(su, "DELETE FROM audit_events WHERE chain_seq >= 4")
++    code, out, line = await last_line(*expect)
++    assert (code, json.loads(out)["first_bad_seq"], line["reason"], line["tip_regressed"]) == (
++        1, 1, "hash_mismatch", True)  # the damaged row does not hide the cut
++    await _tamper(su, "UPDATE audit_events SET actor_id = 'a-0' WHERE chain_seq = 1")
++    await _write(db, 1)
++    assert await _cli(db, tmp_path) == (0, [OK])
++    code, out, line = await last_line(*expect)
++    assert (code, json.loads(out)) == (1, {"ok": False, "first_bad_seq": 5})
++    assert (line["reason"], line["tip_regressed"]) == ("tip_regressed", True)
++    assert line["tip_seq"] > before["tip_seq"]
++
++
++async def test_mvp_091_cli_needs_the_retired_key_after_a_rotation(db, su, tmp_path):
++    await _write(db, 2, OLD_KEY)
++    await _write(db, 2)
++    assert await _cli(db, tmp_path) == (1, [json.dumps({"ok": False, "first_bad_seq": 1})])
++    assert await _cli(db, tmp_path, AUDIT_HMAC_RETIRED_KEYS_JSON=json.dumps([OLD_KEY])) == (0, [OK])
++
++
++@pytest.mark.parametrize("overrides", [
++    {"POSTGRES_PORT": "1"},  # nothing listens there
++    {"POSTGRES_PASSWORD": "not-the-password"},
++    {"AUDIT_HMAC_KEY": "too-short"},
++    {"ENVIRONMENT": "production"},  # strict refuses a connection without TLS, as for a service
++])
++async def test_mvp_091_cli_that_cannot_check_exits_one(db, su, tmp_path, overrides):
++    await _write(db, 1)
++    assert await _cli(db, tmp_path, **overrides) == (1, [NOT_CHECKED])
++
++
++async def test_mvp_091_cli_loads_this_module_once(db, su, tmp_path):
++    """The service bootstrap imports this module by name; under ``python -m`` that would be a second copy."""
++    code = ("import runpy, sys\n"
++            "sys.argv = ['audit_runtime', 'verify']\n"
++            "try:\n"
++            "    runpy.run_module('solace_security.audit_runtime', run_name='__main__', alter_sys=True)\n"
++            "except SystemExit as done:\n"
++            "    assert done.code == 0, done.code\n"
++            "assert 'solace_security.audit_runtime' not in sys.modules\n"
++            "assert 'solace_infrastructure.runtime.bootstrap' not in sys.modules\n")
++    done = await _run(db, tmp_path, ["-c", code])
++    assert (done.returncode, done.stdout) == (0, OK + "\n"), done.stderr
++
++
++# --- WS-09.12 on a real table --------------------------------------------------------------------------------------
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def configured(db, su, monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("user-service", db.app_pool)
++    yield
++    ar.reset_audit_runtime()
++
++
++async def _until(condition):
++    async with asyncio.timeout(10):
++        while not condition():
++            await asyncio.sleep(0.02)
++
++
++async def test_mvp_091_the_verifier_sees_a_deleted_tail_that_the_cli_cannot(db, su, configured, tmp_path):
++    await _write(db, 5)
++    ar.AUDIT_CHAIN_VERIFY_OK.set(float("nan"))
++    stop = asyncio.Event()
++    with capture_logs() as logs:
++        task = asyncio.create_task(ar.audit_chain_verifier(interval_seconds=0.05, stop_event=stop))
++        try:
++            await _until(lambda: REGISTRY.get_sample_value("solace_audit_chain_verify_ok") == 1.0)
++            await _tamper(su, "DELETE FROM audit_events WHERE chain_seq >= 4")
++            await _write(db, 1)
++            await _until(lambda: any(entry["event"] == "audit_chain_verify_failed" for entry in logs))
++        finally:
++            stop.set()
++            await asyncio.wait_for(task, 10)
++    failure = next(entry for entry in logs if entry["event"] == "audit_chain_verify_failed")
++    assert (failure["reason"], failure["first_bad_seq"]) == ("tip_regressed", 5)
++    assert await _cli(db, tmp_path) == (0, [OK])
++
++
++async def test_mvp_091_a_request_leaves_one_row_that_verifies(db, su, configured):
++    app = FastAPI()
++    phi = ar.audit_phi_access("therapy_notes", subject=lambda request: request.path_params["user_id"])
++
++    @app.get("/patients/{user_id}/notes", dependencies=[Depends(phi)])
++    async def read_notes(user_id: str):
++        return {"notes": "PHI BODY"}
++
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=PATIENT, token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        assert (await client.get(f"/patients/{PATIENT}/notes")).status_code == 200
++    [row] = await su.fetch("SELECT writer_service, event_type, actor_id, actor_type, action, outcome, resource_type,"
++                           " subject_user_id::text AS subject, details::text AS details FROM audit_events")
++    assert json.loads(row["details"]) == {"method": "GET", "route": "/patients/{user_id}/notes", "status_code": 200,
++                                          "via_service": "orchestrator-service"}
++    assert tuple(row)[:-1] == ("user-service", "phi_read", "orchestrator-service", "service",
++                               "GET /patients/{user_id}/notes", "success", "therapy_notes", PATIENT)
++    assert (await ar.verify_chain()).ok is True
++
++
++async def test_mvp_091_a_refused_service_call_for_another_person_leaves_both_users_in_the_row(db, su, configured):
++    app = FastAPI()
++    phi = ar.audit_phi_access("therapy_notes", subject=lambda request: request.path_params["user_id"])
++
++    @app.get("/patients/{user_id}/notes", dependencies=[Depends(phi)])
++    async def read_notes(user_id: str):
++        raise HTTPException(status_code=403)
++
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=OTHER_USER, token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        assert (await client.get(f"/patients/{PATIENT}/notes")).status_code == 403
++    [row] = await su.fetch("SELECT actor_id, outcome, subject_user_id::text AS subject,"
++                           " details->>'on_behalf_of' AS on_behalf_of FROM audit_events")
++    assert tuple(row) == ("orchestrator-service", "denied", PATIENT, OTHER_USER)
++    assert (await ar.verify_chain()).ok is True
+diff --git a/tests/solace_security/test_mvp_091_audit_phi_access.py b/tests/solace_security/test_mvp_091_audit_phi_access.py
+new file mode 100644
+index 0000000..4c38568
+--- /dev/null
++++ b/tests/solace_security/test_mvp_091_audit_phi_access.py
+@@ -0,0 +1,685 @@
++"""MVP-091: PHI access is audited per request (actor, subject, route template, status) and the chain is verified."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import inspect
++import math
++import time
++
++import pytest
++from fastapi import APIRouter, Depends, FastAPI, HTTPException, Response, status
++from fastapi.testclient import TestClient
++from prometheus_client import REGISTRY
++from pydantic import BaseModel
++from structlog.contextvars import get_contextvars
++from structlog.testing import capture_logs
++
++import solace_security.audit_runtime as ar
++from solace_infrastructure.runtime.http import RequestContextMiddleware
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++PATIENT = "11111111-2222-4333-8444-555555555555"
++CLINICIAN = "99999999-2222-4333-8444-555555555555"
++
++
++class _Note(BaseModel):
++    text: str
++
++
++@pytest.fixture
++def recorded(monkeypatch):
++    calls = []
++
++    async def fake_audit(event_type, **kwargs):
++        calls.append((event_type, kwargs))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    return calls
++
++
++def _app(principal):
++    app = FastAPI()
++    phi = ar.audit_phi_access("therapy_notes", subject=lambda request: request.path_params["user_id"])
++
++    @app.get("/patients/{user_id}/notes")
++    async def read_notes(user_id: str, _audit: None = Depends(phi)):
++        return {"notes": "PHI BODY"}
++
++    @app.delete("/patients/{user_id}/notes")
++    async def delete_notes(user_id: str, _audit: None = Depends(phi)):
++        raise HTTPException(status_code=403, detail="not assigned")
++
++    app.dependency_overrides[get_current_user] = lambda: principal
++    return app
++
++
++def _user(user_id=CLINICIAN, **fields):
++    return AuthenticatedUser(user_id=user_id, token_type=TokenType.ACCESS, **fields)
++
++
++def _one_route(handler, *, principal=None, method="GET", dependency=None, **route):
++    """An app whose single route ``/x`` runs ``handler`` behind the audit dependency, placed first."""
++    app = FastAPI()
++    phi = dependency or ar.audit_phi_access("therapy_notes")
++    after = route.pop("after", [])
++    app.add_api_route("/x", handler, methods=[method], dependencies=[Depends(phi), *after], **route)
++    app.dependency_overrides[get_current_user] = lambda: principal or _user()
++    return app
++
++
++def _call(app, method="GET", **kwargs):
++    return TestClient(app, raise_server_exceptions=False).request(method, "/x", **kwargs)
++
++
++# --- the row -------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_091_phi_read_is_audited_with_route_template(recorded):
++    principal = AuthenticatedUser(user_id="clin-1", token_type=TokenType.ACCESS, roles=["clinician"])
++    response = TestClient(_app(principal)).get(f"/patients/{PATIENT}/notes")
++    assert response.status_code == 200
++    [(event_type, kwargs)] = recorded
++    assert event_type == AuditEventType.PHI_READ
++    assert (kwargs["actor_id"], kwargs["actor_type"], kwargs["subject_user_id"]) == ("clin-1", "user", PATIENT)
++    assert (kwargs["outcome"], kwargs["resource_type"]) == (AuditOutcome.SUCCESS, "therapy_notes")
++    assert kwargs["action"] == "GET /patients/{user_id}/notes"
++    assert kwargs["details"] == {"method": "GET", "route": "/patients/{user_id}/notes", "status_code": 200}
++    assert "PHI BODY" not in repr(kwargs)
++
++
++def test_mvp_091_denied_access_is_audited_as_denied(recorded):
++    principal = AuthenticatedUser(user_id="clin-2", token_type=TokenType.ACCESS, roles=["clinician"])
++    response = TestClient(_app(principal)).delete(f"/patients/{PATIENT}/notes")
++    assert response.status_code == 403
++    [(event_type, kwargs)] = recorded
++    assert (event_type, kwargs["outcome"], kwargs["details"]["status_code"]) == (
++        AuditEventType.PHI_DELETE, AuditOutcome.DENIED, 403,
++    )
++    assert "not assigned" not in repr(kwargs)
++
++
++def test_mvp_091_on_behalf_of_service_is_the_actor(recorded):
++    principal = AuthenticatedUser(user_id=PATIENT, token_type=TokenType.SERVICE, roles=["user"],
++                                  metadata={"via_service": "orchestrator-service"})
++    TestClient(_app(principal)).get(f"/patients/{PATIENT}/notes")
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_type"], kwargs["actor_id"]) == ("service", "orchestrator-service")
++    assert kwargs["details"]["via_service"] == "orchestrator-service"
++
++
++def test_mvp_091_the_via_service_field_names_the_actor_and_the_user_stays_the_subject(recorded):
++    principal = AuthenticatedUser(user_id=PATIENT, token_type=TokenType.SERVICE, via_service="memory-service")
++    _call(_one_route(lambda: None, principal=principal))
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_type"], kwargs["actor_id"], kwargs["subject_user_id"]) == ("service", "memory-service", PATIENT)
++
++
++def test_mvp_091_a_user_token_cannot_put_a_service_in_its_place(recorded):
++    """The metadata of a user token comes from its claims; only a service token names a calling service."""
++    principal = _user(metadata={"via_service": "orchestrator-service"})
++    _call(_one_route(lambda: None, principal=principal))
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_type"], kwargs["actor_id"]) == ("user", CLINICIAN)
++    assert "via_service" not in kwargs["details"]
++
++
++@pytest.mark.parametrize("refused", [True, False])
++@pytest.mark.parametrize(("subject", "named"), [
++    pytest.param(PATIENT, CLINICIAN, id="another-person"),
++    pytest.param(None, CLINICIAN, id="no-subject"),
++    pytest.param("not-a-uuid", CLINICIAN, id="a-subject-the-row-cannot-hold"),
++    pytest.param(CLINICIAN, None, id="the-same-user"),
++    pytest.param(CLINICIAN.replace("-", "").upper(), None, id="the-same-user-in-another-form"),
++])
++def test_mvp_091_a_service_call_names_the_user_behind_it(recorded, subject, named, refused):
++    """The actor is the service, so the row must say who asked when its subject column does not."""
++    def handler():
++        if refused:
++            raise HTTPException(status_code=403)
++
++    # The two forms of a service principal: via_service as a field and in the metadata.
++    for form in ({"via_service": "orchestrator-service"}, {"metadata": {"via_service": "orchestrator-service"}}):
++        recorded.clear()
++        principal = AuthenticatedUser(user_id=CLINICIAN, token_type=TokenType.SERVICE, **form)
++        _call(_one_route(handler, principal=principal,
++                         dependency=ar.audit_phi_access("therapy_notes", subject=lambda _request: subject)))
++        [(_, kwargs)] = recorded
++        assert (kwargs["actor_id"], kwargs["actor_type"]) == ("orchestrator-service", "service")
++        assert kwargs["subject_user_id"] == subject
++        assert kwargs["outcome"] == (AuditOutcome.DENIED if refused else AuditOutcome.SUCCESS)
++        assert kwargs["details"].get("on_behalf_of") == named
++        assert ar.sanitize_details(kwargs["details"]) == kwargs["details"]  # the key and the id reach the row
++
++
++def test_mvp_091_a_service_call_with_a_failing_subject_names_the_user(recorded):
++    def subject(_request):
++        raise KeyError("Jane Roe")
++
++    principal = AuthenticatedUser(user_id=CLINICIAN, token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    _call(_one_route(lambda: None, principal=principal, dependency=ar.audit_phi_access("memory", subject=subject)))
++    [(_, kwargs)] = recorded
++    assert (kwargs["subject_user_id"], kwargs["details"].get("on_behalf_of")) == (None, CLINICIAN)
++
++
++def test_mvp_091_a_user_token_has_no_user_behind_it(recorded):
++    """The actor is the user already."""
++    _call(_one_route(lambda: None, principal=_user(),
++                     dependency=ar.audit_phi_access("therapy_notes", subject=lambda _request: PATIENT)))
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_id"], kwargs["subject_user_id"]) == (CLINICIAN, PATIENT)
++    assert "on_behalf_of" not in kwargs["details"]
++
++
++@pytest.mark.parametrize(("method", "event_type"), [
++    ("GET", AuditEventType.PHI_READ), ("HEAD", AuditEventType.PHI_READ), ("DELETE", AuditEventType.PHI_DELETE),
++    ("POST", AuditEventType.PHI_WRITE), ("PUT", AuditEventType.PHI_WRITE), ("PATCH", AuditEventType.PHI_WRITE),
++])
++def test_mvp_091_the_method_gives_the_event_type(recorded, method, event_type):
++    _call(_one_route(lambda: None, method=method), method)
++    assert [(call[0], call[1]["action"]) for call in recorded] == [(event_type, f"{method} /x")]
++
++
++@pytest.mark.parametrize(("code", "outcome"), [
++    (400, AuditOutcome.FAILURE), (401, AuditOutcome.DENIED), (403, AuditOutcome.DENIED), (404, AuditOutcome.DENIED),
++    (409, AuditOutcome.FAILURE), (503, AuditOutcome.FAILURE), (304, AuditOutcome.SUCCESS),
++])
++def test_mvp_091_a_raised_status_gives_the_outcome_and_reaches_the_client(recorded, code, outcome):
++    def handler():
++        raise HTTPException(status_code=code)
++
++    assert _call(_one_route(handler)).status_code == code
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (outcome, code)
++
++
++def test_mvp_091_an_unexpected_error_is_a_failure_and_is_raised_unchanged(recorded):
++    error = RuntimeError("patient Jane Roe")
++
++    def handler():
++        raise error
++
++    with pytest.raises(RuntimeError) as raised:
++        TestClient(_one_route(handler)).get("/x")
++    assert raised.value is error
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (AuditOutcome.FAILURE, 500)
++    assert "Jane" not in repr(kwargs)
++
++
++def test_mvp_091_an_invalid_body_is_recorded_as_422(recorded):
++    def handler(note: _Note):
++        return None
++
++    assert _call(_one_route(handler, method="POST"), "POST", json={"text": {"PHI": 1}}).status_code == 422
++    [(event_type, kwargs)] = recorded
++    assert (event_type, kwargs["outcome"], kwargs["details"]["status_code"]) == (
++        AuditEventType.PHI_WRITE, AuditOutcome.FAILURE, 422)
++    assert "PHI" not in repr(kwargs["details"])
++
++
++def test_mvp_091_a_refusal_by_a_later_dependency_is_recorded(recorded):
++    def refuse():
++        raise HTTPException(status_code=403)
++
++    assert _call(_one_route(lambda: None, after=[Depends(refuse)])).status_code == 403
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (AuditOutcome.DENIED, 403)
++
++
++def test_mvp_091_the_declared_status_of_the_route_is_recorded(recorded):
++    assert _call(_one_route(lambda: None, method="POST", status_code=status.HTTP_201_CREATED), "POST").status_code == 201
++    assert recorded[0][1]["details"]["status_code"] == 201
++
++
++@pytest.mark.parametrize(("code", "outcome"), [
++    (202, AuditOutcome.SUCCESS), (403, AuditOutcome.DENIED), (404, AuditOutcome.DENIED), (503, AuditOutcome.FAILURE),
++])
++@pytest.mark.parametrize("declared", [None, 201])
++def test_mvp_091_a_status_set_on_the_injected_response_is_recorded(recorded, declared, code, outcome):
++    """The client gets that status, not the declared one of the route."""
++    def handler(response: Response):
++        response.status_code = code
++
++    assert _call(_one_route(handler, status_code=declared)).status_code == code
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (outcome, code)
++
++
++def test_mvp_091_a_status_set_by_a_later_dependency_is_recorded(recorded):
++    def gone(response: Response):
++        response.status_code = 404
++
++    assert _call(_one_route(lambda: None, after=[Depends(gone)])).status_code == 404
++    assert recorded[0][1]["details"]["status_code"] == 404
++
++
++def test_mvp_091_a_raised_status_wins_over_the_injected_response(recorded):
++    def handler(response: Response):
++        response.status_code = 202
++        raise HTTPException(status_code=403)
++
++    assert _call(_one_route(handler)).status_code == 403
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (AuditOutcome.DENIED, 403)
++
++
++def test_mvp_091_without_a_caller_there_is_no_row(recorded):
++    app = _one_route(lambda: None)
++    app.dependency_overrides.clear()
++    assert _call(app).status_code == 401
++    assert recorded == []
++
++
++def test_mvp_091_one_dependency_on_router_and_route_writes_one_row(recorded):
++    phi = ar.audit_phi_access("therapy_notes")
++    router = APIRouter(prefix="/api/v1", dependencies=[Depends(phi)])
++    router.add_api_route("/x/{item_id}", lambda: None, dependencies=[Depends(phi)])
++    app = FastAPI()
++    app.include_router(router)
++    app.dependency_overrides[get_current_user] = lambda: _user()
++    assert TestClient(app).get("/api/v1/x/7").status_code == 200
++    assert [call[1]["details"]["route"] for call in recorded] == ["/api/v1/x/{item_id}"]
++
++
++async def test_mvp_091_without_a_route_the_raw_path_is_not_recorded(recorded):
++    """A raw path holds ids, and the trail is never erased."""
++    request = ar.Request({"type": "http", "method": "GET", "path": "/patients/jane.roe@example.com", "headers": [],
++                          "query_string": b"", "path_params": {}})
++    access = contextlib.asynccontextmanager(ar.audit_phi_access("therapy_notes"))
++    async with access(request, Response(), _user()):
++        pass
++    [(_, kwargs)] = recorded
++    assert (kwargs["action"], kwargs["details"]["route"]) == ("GET __unmatched__", "__unmatched__")
++    assert "jane" not in repr(kwargs)
++
++
++# --- the subject ---------------------------------------------------------------------------------------------------
++
++
++def test_mvp_091_the_caller_is_the_subject_by_default(recorded):
++    _call(_one_route(lambda: None, principal=_user(PATIENT)))
++    assert recorded[0][1]["subject_user_id"] == PATIENT
++
++
++@pytest.mark.parametrize("refused", [False, True])
++def test_mvp_091_the_subject_is_read_after_the_handler(recorded, refused):
++    """A route that takes the patient from its body can only name them while it runs (WS-17.14)."""
++    found = {}
++
++    async def handler():
++        found["subject"] = PATIENT
++        if refused:
++            raise HTTPException(status_code=403)
++
++    _call(_one_route(handler, dependency=ar.audit_phi_access("memory", subject=lambda _request: found.get("subject"))))
++    [(_, kwargs)] = recorded
++    assert (kwargs["actor_id"], kwargs["subject_user_id"]) == (CLINICIAN, PATIENT)
++
++
++def test_mvp_091_a_failing_subject_does_not_lose_the_row_or_the_reply(recorded):
++    def subject(_request):
++        raise KeyError("Jane Roe")
++
++    with capture_logs() as logs:
++        response = _call(_one_route(lambda: None, dependency=ar.audit_phi_access("memory", subject=subject)))
++    assert response.status_code == 200
++    [(_, kwargs)] = recorded
++    assert (kwargs["subject_user_id"], kwargs["outcome"]) == (None, AuditOutcome.SUCCESS)
++    [line] = [entry for entry in logs if entry["event"] == "audit_subject_unknown"]
++    assert (line["log_level"], line["error_type"]) == ("warning", "KeyError")
++    assert "Jane" not in repr(logs)
++
++
++# --- the reply never depends on the audit --------------------------------------------------------------------------
++
++
++async def _asgi(app, sent, receive=None):
++    async def wait_for_disconnect():
++        await asyncio.Event().wait()
++
++    async def send(message):
++        sent.append(message["type"])
++
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "path": "/x",
++             "raw_path": b"/x", "root_path": "", "scheme": "http", "query_string": b"", "headers": [],
++             "client": ("test", 1), "server": ("test", 80)}
++    await app(scope, receive or wait_for_disconnect, send)
++
++
++async def test_mvp_091_the_reply_is_sent_before_the_row_is_written(monkeypatch):
++    sent, at_audit = [], []
++
++    async def fake_audit(_event_type, **_kwargs):
++        at_audit.extend(sent)
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    await _asgi(_one_route(lambda: None), sent)
++    assert at_audit == ["http.response.start", "http.response.body"]
++
++
++async def test_mvp_091_a_hung_audit_holds_a_refusal_for_a_second_at_most(monkeypatch):
++    """An error reply is sent after the dependency has ended, so its audit has a limit; the write goes on."""
++    finished, release = [], asyncio.Event()
++
++    async def slow_audit(_event_type, **_kwargs):
++        await release.wait()
++        finished.append(True)
++
++    def refuse():
++        raise HTTPException(status_code=403)
++
++    monkeypatch.setattr(ar, "audit", slow_audit)
++    sent = []
++    started = time.monotonic()
++    await asyncio.wait_for(_asgi(_one_route(refuse), sent), 10)
++    assert time.monotonic() - started < 3
++    assert sent == ["http.response.start", "http.response.body"]
++    release.set()
++    await asyncio.sleep(0.05)
++    assert finished == [True]
++
++
++async def test_mvp_091_a_request_that_is_cut_off_is_still_audited(recorded):
++    running = asyncio.Event()
++
++    async def handler():
++        running.set()
++        await asyncio.Event().wait()
++
++    request = asyncio.create_task(_asgi(_one_route(handler), []))
++    await asyncio.wait_for(running.wait(), 5)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    [(_, kwargs)] = recorded
++    assert (kwargs["outcome"], kwargs["details"]["status_code"]) == (AuditOutcome.FAILURE, 500)
++
++
++async def test_mvp_091_the_row_keeps_the_request_id(monkeypatch):
++    """The row is written after the reply; the log context must still hold the ids then."""
++    seen = []
++
++    async def fake_audit(_event_type, **_kwargs):
++        seen.append(get_contextvars().get("request_id"))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    app = _one_route(lambda: None)
++    app.add_middleware(RequestContextMiddleware, service_name="memory-service")
++    response = TestClient(app).get("/x")
++    assert seen == [response.headers["x-request-id"]]
++
++
++# --- the verifier --------------------------------------------------------------------------------------------------
++
++
++def _gauge(name):
++    return REGISTRY.get_sample_value(f"solace_audit_chain_{name}")
++
++
++class _Chain:
++    """verify_chain over a table of (chain_seq, event_hash).
++
++    ``fault`` makes the full check fail, or raise; ``lookup_error`` makes the lookup of the last tip raise.
++    """
++
++    def __init__(self, *rows):
++        self.rows = list(rows)
++        self.fault = None
++        self.lookup_error = None
++        self.full_checks = 0
++
++    async def verify(self, start_seq=None, end_seq=None):
++        full = start_seq is None and end_seq is None
++        self.full_checks += full
++        if full and isinstance(self.fault, Exception):
++            raise self.fault
++        if not full and self.lookup_error is not None:
++            raise self.lookup_error
++        in_range = [row for row in self.rows if end_seq is None or row[0] <= end_seq]
++        tip_seq, tip_hash = in_range[-1] if in_range else (None, None)
++        if full and self.fault:
++            return ar.ChainVerification(False, 1, self.fault, "hash_mismatch", tip_seq, tip_hash)
++        return ar.ChainVerification(True, len(in_range), None, "ok", tip_seq, tip_hash)
++
++
++@contextlib.asynccontextmanager
++async def _verifier(monkeypatch, chain, **kwargs):
++    monkeypatch.setattr(ar, "verify_chain", chain.verify)
++    stop = asyncio.Event()
++    task = asyncio.create_task(ar.audit_chain_verifier(stop_event=stop, **{"interval_seconds": 0.01, **kwargs}))
++    try:
++        yield task
++    finally:
++        stop.set()
++        await asyncio.wait_for(task, 5)
++
++
++async def _more_checks(chain, count=2):
++    """``count`` more full checks have begun, so at least one more has ended and set the gauges."""
++    wanted = chain.full_checks + count
++    async with asyncio.timeout(5):
++        while chain.full_checks < wanted:
++            await asyncio.sleep(0.001)
++
++
++def test_mvp_091_the_chain_is_checked_nightly_by_default():
++    """D-10. A short default would hash the whole trail again and again."""
++    parameters = inspect.signature(ar.audit_chain_verifier).parameters
++    assert {name: value.default for name, value in parameters.items()} == {
++        "interval_seconds": 86400.0, "stop_event": None}
++
++
++async def test_mvp_091_chain_verifier_sets_gauges(monkeypatch):
++    bad = ar.ChainVerification(ok=False, checked=3, first_bad_seq=2, reason="hash_mismatch", tip_seq=3, tip_hash="a" * 64)
++
++    async def fake_verify(start_seq=None, end_seq=None):
++        return bad
++
++    monkeypatch.setattr(ar, "verify_chain", fake_verify)
++    stop = asyncio.Event()
++    with capture_logs() as logs:
++        task = asyncio.create_task(ar.audit_chain_verifier(interval_seconds=0.01, stop_event=stop))
++        await asyncio.sleep(0.05)
++        stop.set()
++        await task
++    assert REGISTRY.get_sample_value("solace_audit_chain_verify_ok") == 0.0
++    assert REGISTRY.get_sample_value("solace_audit_chain_tip_seq") == 3.0
++    line = next(entry for entry in logs if entry["event"] == "audit_chain_verify_failed")
++    assert (line["log_level"], line["first_bad_seq"], line["reason"]) == ("critical", 2, "hash_mismatch")
++
++
++async def test_mvp_091_an_intact_growing_chain_stays_ok(monkeypatch):
++    chain = _Chain((1, "h1"))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            chain.rows.append((3, "h3"))  # a failed write leaves a gap
++            await _more_checks(chain, 3)
++    assert (_gauge("verify_ok"), _gauge("tip_seq")) == (1.0, 3.0)
++    assert not [entry for entry in logs if entry["log_level"] in ("critical", "error")]
++
++
++async def test_mvp_091_an_empty_trail_is_ok_with_tip_zero(monkeypatch):
++    chain = _Chain()
++    async with _verifier(monkeypatch, chain):
++        await _more_checks(chain)
++    assert (_gauge("verify_ok"), _gauge("tip_seq")) == (1.0, 0.0)
++
++
++@pytest.mark.parametrize(("after", "tip"), [
++    ([(1, "h1")], 1.0),  # the last rows deleted
++    ([], 0.0),  # all rows deleted
++    ([(1, "h1"), (3, "h3x")], 3.0),  # the last row signed again
++    ([(1, "h1"), (4, "h4")], 4.0),  # the last row deleted, and a new one added since
++])
++async def test_mvp_091_a_tip_that_is_gone_or_changed_is_reported(monkeypatch, after, tip):
++    """The rows left verify, so only the memory of the last tip shows it."""
++    chain = _Chain((1, "h1"), (3, "h3"))
++    seen = []
++    real_set = ar.AUDIT_CHAIN_VERIFY_OK.set
++    monkeypatch.setattr(ar.AUDIT_CHAIN_VERIFY_OK, "set", lambda value: (seen.append(value), real_set(value)))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            assert _gauge("verify_ok") == 1.0
++            seen.clear()
++            chain.rows[:] = after
++            await _more_checks(chain, 3)
++    assert 0.0 in seen
++    assert _gauge("tip_seq") == tip
++    failures = [entry for entry in logs if entry["event"] == "audit_chain_verify_failed"]
++    assert [(entry["reason"], entry["first_bad_seq"], entry["log_level"]) for entry in failures] == [
++        ("tip_regressed", 3, "critical")]  # once: a restore is one alert, then the new tip counts
++
++
++async def test_mvp_091_a_broken_chain_also_says_that_its_tip_is_gone(monkeypatch):
++    chain = _Chain((1, "h1"), (3, "h3"))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            chain.rows.pop()
++            chain.fault = 1
++            await _more_checks(chain)
++    first = next(entry for entry in logs if entry["event"] == "audit_chain_verify_failed")
++    assert (first["reason"], first["first_bad_seq"], first["tip_regressed"]) == ("hash_mismatch", 1, True)
++
++
++async def test_mvp_091_a_broken_chain_is_reported_when_the_tip_lookup_fails(monkeypatch):
++    """The break is proven; a database error in the second query must not turn it into "unknown"."""
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)
++    chain = _Chain((1, "h1"), (3, "h3"))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            chain.rows[:] = [(1, "h1"), (4, "h4")]
++            chain.fault = 1
++            chain.lookup_error = ConnectionError("password=secret db down")
++            await _more_checks(chain)
++            assert (_gauge("verify_ok"), _gauge("tip_seq")) == (0.0, 4.0)
++            chain.fault = chain.lookup_error = None  # the old tip is not forgotten
++            await _more_checks(chain)
++    failures = [entry for entry in logs if entry["event"] == "audit_chain_verify_failed"]
++    assert (failures[0]["log_level"], failures[0]["reason"], failures[0]["first_bad_seq"]) == (
++        "critical", "hash_mismatch", 1)
++    assert failures[0]["tip_regressed"] is None  # not known
++    assert (failures[-1]["reason"], failures[-1]["first_bad_seq"]) == ("tip_regressed", 3)
++    errors = [entry for entry in logs if entry["event"] == "audit_chain_verify_error"]
++    assert (errors[0]["log_level"], errors[0]["error_type"]) == ("error", "ConnectionError")
++    assert "secret" not in repr(logs)
++
++
++async def test_mvp_091_a_failed_tip_lookup_is_tried_again_soon(monkeypatch):
++    """Broken or not: whether the tail was cut is still open, so the next check does not wait for a day."""
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)
++    chain = _Chain((1, "h1"))
++
++    async def first_check_then_slow_interval(start_seq=None, end_seq=None):
++        result = await chain.verify(start_seq, end_seq)
++        if chain.full_checks == 1:
++            chain.rows.append((2, "h2"))
++            chain.fault, chain.lookup_error = 1, ConnectionError()
++        return result
++
++    pauses = []
++    real_wait_for = asyncio.wait_for
++
++    async def wait_for(awaitable, timeout):
++        pauses.append(timeout)
++        return await real_wait_for(awaitable, min(timeout, 0.01))
++
++    monkeypatch.setattr(ar, "verify_chain", first_check_then_slow_interval)
++    stop = asyncio.Event()
++    with monkeypatch.context() as patched:
++        patched.setattr(ar.asyncio, "wait_for", wait_for)
++        task = asyncio.create_task(ar.audit_chain_verifier(interval_seconds=3600, stop_event=stop))
++        await _more_checks(chain, 3)
++    stop.set()
++    await asyncio.wait_for(task, 5)
++    assert pauses[:2] == [3600, 0.01]
++
++
++async def test_mvp_091_a_good_chain_with_a_failed_tip_lookup_is_unknown(monkeypatch):
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)
++    chain = _Chain((1, "h1"), (3, "h3"))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            chain.rows[:] = [(1, "h1"), (4, "h4")]
++            chain.lookup_error = ConnectionError()
++            await _more_checks(chain)
++            assert math.isnan(_gauge("verify_ok")) and math.isnan(_gauge("tip_seq"))
++            assert not [entry for entry in logs if entry["event"] == "audit_chain_verify_failed"]
++            chain.lookup_error = None
++            await _more_checks(chain)
++    assert [entry["reason"] for entry in logs if entry["event"] == "audit_chain_verify_failed"] == ["tip_regressed"]
++
++
++async def test_mvp_091_a_check_that_cannot_run_is_unknown_and_is_tried_again_soon(monkeypatch):
++    assert ar._VERIFY_RETRY_S == 300
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)
++    chain = _Chain((3, "h3"))
++    chain.fault = ConnectionError("password=secret db down")
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain, interval_seconds=3600):
++            await _more_checks(chain, 3)
++            assert math.isnan(_gauge("verify_ok")) and math.isnan(_gauge("tip_seq"))
++            chain.fault = None
++            async with asyncio.timeout(5):
++                while _gauge("verify_ok") != 1.0:
++                    await asyncio.sleep(0.001)
++    errors = [entry for entry in logs if entry["event"] == "audit_chain_verify_error"]
++    assert (errors[0]["log_level"], errors[0]["error_type"]) == ("error", "ConnectionError")
++    assert "secret" not in repr(logs)
++
++
++async def test_mvp_091_a_check_that_cannot_run_does_not_forget_the_tip(monkeypatch):
++    chain = _Chain((1, "h1"), (3, "h3"))
++    with capture_logs() as logs:
++        async with _verifier(monkeypatch, chain):
++            await _more_checks(chain)
++            chain.fault = ConnectionError()
++            await _more_checks(chain)
++            chain.rows.pop()
++            chain.fault = None
++            await _more_checks(chain)
++    assert [entry["reason"] for entry in logs if entry["event"] == "audit_chain_verify_failed"] == ["tip_regressed"]
++
++
++async def test_mvp_091_an_unconfigured_trail_is_not_ok_and_is_tried_again_soon(monkeypatch):
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)
++    ar.reset_audit_runtime()
++    stop = asyncio.Event()
++    with capture_logs() as logs:
++        task = asyncio.create_task(ar.audit_chain_verifier(interval_seconds=3600, stop_event=stop))
++        async with asyncio.timeout(5):
++            while len([entry for entry in logs if entry["event"] == "audit_chain_verify_failed"]) < 2:
++                await asyncio.sleep(0.001)
++        stop.set()
++        await task
++    assert _gauge("verify_ok") == 0.0
++    assert math.isnan(_gauge("tip_seq"))
++    assert {entry.get("reason") for entry in logs if entry["event"] == "audit_chain_verify_failed"} == {"not_configured"}
++
++
++async def test_mvp_091_a_good_check_waits_the_interval_and_a_stop_does_not(monkeypatch):
++    monkeypatch.setattr(ar, "_VERIFY_RETRY_S", 0.01)  # only for a check that could not run
++    chain = _Chain((1, "h1"))
++    started = time.monotonic()
++    async with _verifier(monkeypatch, chain, interval_seconds=3600) as task:
++        await _more_checks(chain, 1)
++        await asyncio.sleep(0.05)
++        assert not task.done()
++    assert (chain.full_checks, time.monotonic() - started < 2) == (1, True)
++
++
++async def test_mvp_091_without_a_stop_event_a_cancel_ends_it(monkeypatch):
++    chain = _Chain((1, "h1"))
++    monkeypatch.setattr(ar, "verify_chain", chain.verify)
++    task = asyncio.create_task(ar.audit_chain_verifier(interval_seconds=0.01))
++    await _more_checks(chain)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
+diff --git a/tests/solace_security/test_mvp_091_audit_runtime.py b/tests/solace_security/test_mvp_091_audit_runtime.py
+index df8fae7..21d557d 100644
+--- a/tests/solace_security/test_mvp_091_audit_runtime.py
++++ b/tests/solace_security/test_mvp_091_audit_runtime.py
+@@ -90,6 +90,7 @@ def test_mvp_091_the_allowed_detail_keys_are_the_agreed_ones():
+         "route", "method", "status_code", "reason_code", "count", "stores", "service", "channel", "template_id",
+         "level", "categories", "attempt", "mfa", "amr", "erasure_request_id", "alert_id", "kid", "role", "on_call",
+         "backup", "consent_type", "consent_version", "granted", "via_service", "sid",
++        "on_behalf_of",
+     }
+ 
+ 
+diff --git a/tests/solace_security/test_mvp_091_audit_verify_cli.py b/tests/solace_security/test_mvp_091_audit_verify_cli.py
+new file mode 100644
+index 0000000..758016c
+--- /dev/null
++++ b/tests/solace_security/test_mvp_091_audit_verify_cli.py
+@@ -0,0 +1,377 @@
++"""MVP-091: the verify CLI reports the chain state with a stable stdout line and exit code."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++
++import pytest
++
++import solace_security.audit_runtime as ar
++
++KEY = "audit-key-A-" + "a" * 32
++
++
++async def _pool_factory():
++    return object()  # verify_chain_on is replaced below, so no query runs
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    ar.reset_audit_runtime()
++    yield
++    ar.reset_audit_runtime()
++
++
++def _result(ok, first_bad_seq=None):
++    return ar.ChainVerification(ok=ok, checked=7, first_bad_seq=first_bad_seq,
++                                reason="ok" if ok else "hash_mismatch", tip_seq=7, tip_hash="a" * 64)
++
++
++def _stub(monkeypatch, result, seen):
++    async def fake(pool, keyring, *, start_seq=None, end_seq=None, batch_size=1000):
++        seen.append(start_seq)
++        return result
++
++    monkeypatch.setattr(ar, "verify_chain_on", fake)
++
++
++def _last_stdout_line(capsys):
++    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
++
++
++def _last_lines(capsys):
++    """The last line of stdout and of stderr, and everything printed."""
++    captured = capsys.readouterr()
++    return (json.loads(captured.out.strip().splitlines()[-1]), json.loads(captured.err.strip().splitlines()[-1]),
++            captured.out + captured.err)
++
++
++def test_mvp_091_cli_intact_chain_exits_zero(monkeypatch, capsys):
++    seen = []
++    _stub(monkeypatch, _result(True), seen)
++    assert ar.main(["verify"], pool_factory=_pool_factory) == 0
++    assert _last_stdout_line(capsys) == {"ok": True, "first_bad_seq": None}
++    assert seen == [None]
++
++
++def test_mvp_091_cli_broken_chain_exits_one_and_names_the_row(monkeypatch, capsys):
++    seen = []
++    _stub(monkeypatch, _result(False, first_bad_seq=5), seen)
++    assert ar.main(["verify", "--start-seq", "3"], pool_factory=_pool_factory) == 1
++    assert _last_stdout_line(capsys) == {"ok": False, "first_bad_seq": 5}
++    assert seen == [3]
++
++
++def test_mvp_091_cli_config_error_exits_one_without_echoing_the_key(monkeypatch, capsys):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "short-key")
++    assert ar.main(["verify"], pool_factory=_pool_factory) == 1
++    captured = capsys.readouterr()
++    assert json.loads(captured.out.strip().splitlines()[-1]) == {"ok": False, "first_bad_seq": None}
++    assert "short-key" not in captured.out + captured.err
++
++
++def test_mvp_091_cli_database_error_exits_one(capsys):
++    async def broken():
++        raise ConnectionError("db down")
++
++    assert ar.main(["verify"], pool_factory=broken) == 1
++    assert _last_stdout_line(capsys) == {"ok": False, "first_bad_seq": None}
++
++
++@pytest.mark.parametrize(("ok", "gauge"), [(True, "1.0"), (False, "0.0")])
++def test_mvp_091_cli_textfile_holds_both_gauges(monkeypatch, tmp_path, ok, gauge):
++    _stub(monkeypatch, _result(ok, first_bad_seq=None if ok else 2), [])
++    target = tmp_path / "solace_audit.prom"
++    ar.main(["verify", "--textfile", str(target)], pool_factory=_pool_factory)
++    text = target.read_text(encoding="utf-8")
++    assert f"solace_audit_chain_verify_ok {gauge}" in text
++    assert "solace_audit_chain_tip_seq 7.0" in text
++
++
++@pytest.mark.parametrize("argv", [
++    ["verify", "--start-seq", "x"], [], ["check"], ["verify", "--unknown"], ["verify", "--start", "3"],
++    ["verify", "--expect-tip", "7"], ["verify", "--expect-tip", "7:abc"], ["verify", "--expect-tip", "x:" + "a" * 64],
++    ["verify", "--expect-tip", "7:" + "a" * 64 + "\n"],
++])
++def test_mvp_091_cli_rejects_an_invalid_command_line(argv):
++    with pytest.raises(SystemExit) as exc:
++        ar.main(argv, pool_factory=_pool_factory)
++    assert exc.value.code == 2
++
++
++# --- the diagnostic line on stderr ---------------------------------------------------------------------------------
++
++
++def test_mvp_091_cli_stderr_says_what_was_checked(monkeypatch, capsys):
++    _stub(monkeypatch, _result(False, first_bad_seq=5), [])
++    ar.main(["verify"], pool_factory=_pool_factory)
++    assert _last_lines(capsys)[1] == {
++        "event": "audit_chain_verify_cli", "reason": "hash_mismatch", "checked": 7, "tip_seq": 7, "tip_hash": "a" * 64,
++        "tip_regressed": None, "error": None}
++
++
++def test_mvp_091_cli_an_empty_trail_passes_and_says_that_nothing_was_checked(monkeypatch, capsys, tmp_path):
++    _stub(monkeypatch, ar.ChainVerification(True, 0, None, "ok", None, None), [])
++    target = tmp_path / "solace_audit.prom"
++    assert ar.main(["verify", "--textfile", str(target)], pool_factory=_pool_factory) == 0
++    out, err, _ = _last_lines(capsys)
++    assert out == {"ok": True, "first_bad_seq": None}
++    assert (err["checked"], err["tip_seq"]) == (0, None)
++    assert "solace_audit_chain_tip_seq 0.0" in target.read_text(encoding="utf-8")
++
++
++@pytest.mark.parametrize(("variable", "value"), [
++    ("AUDIT_HMAC_KEY", ""), ("AUDIT_HMAC_KEY", "secret-text"), ("AUDIT_HMAC_RETIRED_KEYS_JSON", "[secret-text"),
++    ("AUDIT_HMAC_RETIRED_KEYS_JSON", '["secret-text"]'),
++])
++def test_mvp_091_cli_a_configuration_error_is_named_by_type_only(monkeypatch, capsys, tmp_path, variable, value):
++    monkeypatch.setenv(variable, value)
++    target = tmp_path / "solace_audit.prom"
++    assert ar.main(["verify", "--textfile", str(target)], pool_factory=_pool_factory) == 1
++    out, err, printed = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": None}
++    assert err == {"event": "audit_chain_verify_cli", "reason": "config_error", "checked": 0, "tip_seq": None,
++                   "tip_hash": None, "tip_regressed": None, "error": "AuditConfigError"}
++    assert "secret-text" not in printed
++    assert KEY not in printed
++    text = target.read_text(encoding="utf-8")  # an old file would still say 1
++    assert "solace_audit_chain_verify_ok 0.0" in text
++    assert "solace_audit_chain_tip_seq 0.0" in text
++
++
++def test_mvp_091_cli_a_database_error_is_named_by_type_only(monkeypatch, capsys):
++    async def fails(*_args, **_kwargs):
++        raise ConnectionError("postgresql://solace_app:pw-text@db")
++
++    monkeypatch.setattr(ar, "verify_chain_on", fails)
++    assert ar.main(["verify"], pool_factory=_pool_factory) == 1
++    out, err, printed = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": None}
++    assert (err["reason"], err["error"]) == ("check_failed", "ConnectionError")
++    assert "pw-text" not in printed
++
++
++@pytest.mark.parametrize(("result", "first_bad_seq"), [(_result(True), None), (_result(False, 5), 5)])
++def test_mvp_091_cli_a_result_that_cannot_be_written_is_not_a_success(monkeypatch, capsys, tmp_path, result, first_bad_seq):
++    """The old file would go on saying 1, and exit 0 would hide it from the job that ran this."""
++    _stub(monkeypatch, result, [])
++    target = tmp_path / "missing" / "solace_audit.prom"
++    assert ar.main(["verify", "--textfile", str(target)], pool_factory=_pool_factory) == 1
++    out, err, _ = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": first_bad_seq}
++    assert (err["reason"], err["error"], err["checked"]) == ("textfile_failed", "FileNotFoundError", 7)
++
++
++# --- a tail that was cut off ---------------------------------------------------------------------------------------
++
++
++def _stub_rows(monkeypatch, *rows, lookup_error=None, fault=None):
++    """verify_chain_on over rows of (chain_seq, event_hash); the full check finds a break at row ``fault``."""
++    async def fake(pool, keyring, *, start_seq=None, end_seq=None, batch_size=1000):
++        if end_seq is not None and lookup_error is not None:
++            raise lookup_error
++        in_range = [row for row in rows if end_seq is None or row[0] <= end_seq]
++        tip_seq, tip_hash = in_range[-1] if in_range else (None, None)
++        if end_seq is None and fault is not None:
++            return ar.ChainVerification(False, 1, fault, "hash_mismatch", tip_seq, tip_hash)
++        return ar.ChainVerification(True, len(in_range), None, "ok", tip_seq, tip_hash)
++
++    monkeypatch.setattr(ar, "verify_chain_on", fake)
++
++
++OLD_TIP = "5:" + "e" * 64
++
++
++@pytest.mark.parametrize("rows", [
++    [(5, "e" * 64)],
++    [(5, "e" * 64), (6, "f" * 64)],
++])
++def test_mvp_091_cli_an_earlier_tip_that_is_still_there_passes(monkeypatch, capsys, rows):
++    _stub_rows(monkeypatch, *rows)
++    assert ar.main(["verify", "--expect-tip", OLD_TIP], pool_factory=_pool_factory) == 0
++    out, err, _ = _last_lines(capsys)
++    assert out == {"ok": True, "first_bad_seq": None}
++    assert (err["reason"], err["tip_seq"], err["tip_hash"]) == ("ok", *rows[-1])
++    assert err["tip_regressed"] is False
++
++
++@pytest.mark.parametrize("rows", [
++    [(3, "c" * 64)],  # the last rows deleted
++    [(3, "c" * 64), (6, "f" * 64)],  # and one written since: the tip is higher than before
++    [(5, "0" * 64)],  # signed again
++    [],
++])
++def test_mvp_091_cli_an_earlier_tip_that_is_gone_is_reported(monkeypatch, capsys, tmp_path, rows):
++    _stub_rows(monkeypatch, *rows)
++    target = tmp_path / "solace_audit.prom"
++    argv = ["verify", "--expect-tip", OLD_TIP, "--textfile", str(target)]
++    assert ar.main(argv, pool_factory=_pool_factory) == 1
++    out, err, _ = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": 5}
++    assert (err["reason"], err["tip_seq"]) == ("tip_regressed", rows[-1][0] if rows else None)
++    assert err["tip_regressed"] is True
++    assert "solace_audit_chain_verify_ok 0.0" in target.read_text(encoding="utf-8")
++
++
++@pytest.mark.parametrize(("rows", "tip_regressed"), [
++    ([(2, "b" * 64), (5, "e" * 64)], False),
++    ([(2, "b" * 64), (5, "e" * 64), (6, "f" * 64)], False),
++    ([(2, "b" * 64), (6, "f" * 64)], True),  # a break and a cut tail: two facts, and both are told
++    ([(2, "b" * 64), (5, "0" * 64)], True),
++])
++def test_mvp_091_cli_a_broken_chain_keeps_its_own_reason(monkeypatch, capsys, rows, tip_regressed):
++    """A damaged row stays damaged, so a cut that only an intact chain shows would never be seen."""
++    _stub_rows(monkeypatch, *rows, fault=2)
++    assert ar.main(["verify", "--expect-tip", OLD_TIP], pool_factory=_pool_factory) == 1
++    out, err, _ = _last_lines(capsys)
++    assert (out["first_bad_seq"], err["reason"]) == (2, "hash_mismatch")
++    assert (err["tip_regressed"], err["tip_seq"], err["error"]) == (tip_regressed, rows[-1][0], None)
++
++
++def test_mvp_091_cli_without_an_earlier_tip_nothing_is_said_about_it(monkeypatch, capsys):
++    for fault in (None, 2):
++        _stub_rows(monkeypatch, (6, "f" * 64), fault=fault, lookup_error=AssertionError("no lookup was asked for"))
++        ar.main(["verify"], pool_factory=_pool_factory)
++        err = _last_lines(capsys)[1]
++        assert (err["tip_regressed"], err["error"]) == (None, None)
++
++
++def test_mvp_091_cli_a_broken_chain_is_reported_when_the_tip_lookup_fails(monkeypatch, capsys):
++    """The break is proven. The error says why the second question has no answer."""
++    _stub_rows(monkeypatch, (2, "b" * 64), (6, "f" * 64), fault=2, lookup_error=ConnectionError("pw-text"))
++    assert ar.main(["verify", "--expect-tip", OLD_TIP], pool_factory=_pool_factory) == 1
++    out, err, printed = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": 2}
++    assert (err["reason"], err["checked"], err["tip_seq"]) == ("hash_mismatch", 1, 6)
++    assert (err["tip_regressed"], err["error"]) == (None, "ConnectionError")
++    assert "pw-text" not in printed
++
++
++def test_mvp_091_cli_an_earlier_tip_that_cannot_be_looked_up_is_not_a_success(monkeypatch, capsys):
++    _stub_rows(monkeypatch, (6, "f" * 64), lookup_error=ConnectionError("pw-text"))
++    assert ar.main(["verify", "--expect-tip", OLD_TIP], pool_factory=_pool_factory) == 1
++    out, err, printed = _last_lines(capsys)
++    assert out == {"ok": False, "first_bad_seq": None}
++    assert (err["reason"], err["error"]) == ("check_failed", "ConnectionError")
++    assert err["tip_regressed"] is None
++    assert "pw-text" not in printed
++
++
++def test_mvp_091_cli_the_rule_for_the_stored_tip_is_in_the_help_and_the_docstring(capsys):
++    with pytest.raises(SystemExit):
++        ar.main(["verify", "--help"], pool_factory=_pool_factory)
++    assert "the last run that exited 0 with a tip_seq" in " ".join(capsys.readouterr().out.split())
++    text = " ".join(ar.main.__doc__.split())
++    assert "Replace the stored tip only after a run that exits 0 and has a ``tip_seq``" in text
++    assert "Until there is one, leave the option out" in text
++
++
++def test_mvp_091_cli_a_job_that_follows_the_rule_never_loses_the_last_good_tip(monkeypatch, capsys):
++    """The nights of a new installation, an outage, a cut tail and the night after it."""
++    stored = None
++
++    def night(*rows, **stub):
++        nonlocal stored
++        _stub_rows(monkeypatch, *rows, **stub)
++        argv = ["verify", *(["--expect-tip", stored] if stored else [])]
++        code = ar.main(argv, pool_factory=_pool_factory)
++        err = _last_lines(capsys)[1]
++        if code == 0 and err["tip_seq"] is not None:
++            stored = f"{err['tip_seq']}:{err['tip_hash']}"
++        return code, err["reason"], err["tip_regressed"]
++
++    assert night() == (0, "ok", None)  # an empty trail has no tip to store
++    assert stored is None
++    assert night((5, "e" * 64)) == (0, "ok", None)
++    assert stored == OLD_TIP
++    assert night((6, "f" * 64), lookup_error=ConnectionError()) == (1, "check_failed", None)
++    assert night((3, "c" * 64), (7, "d" * 64), fault=3) == (1, "hash_mismatch", True)
++    assert night((3, "c" * 64), (7, "d" * 64)) == (1, "tip_regressed", True)
++    assert night((3, "c" * 64), (7, "d" * 64), (8, "a" * 64)) == (1, "tip_regressed", True)  # still told
++    assert stored == OLD_TIP
++
++
++# --- the process around it -----------------------------------------------------------------------------------------
++
++
++class _Manager:
++    """ConnectionPoolManager without a database."""
++
++    closed = 0
++    close_error: Exception | None = None
++
++    @classmethod
++    async def get_pool(cls, name):
++        assert name == "default"
++        return object()
++
++    @classmethod
++    async def close_all_pools(cls):
++        cls.closed += 1
++        if cls.close_error is not None:
++            raise cls.close_error
++
++
++@pytest.mark.parametrize("close_error", [None, ConnectionError("lost")])
++def test_mvp_091_cli_uses_the_service_pool_and_closes_it(monkeypatch, capsys, close_error):
++    from solace_infrastructure.database import connection_manager
++
++    manager = type("Manager", (_Manager,), {"close_error": close_error})
++    monkeypatch.setattr(connection_manager, "ConnectionPoolManager", manager)
++    _stub(monkeypatch, _result(True), [])
++    assert ar.main(["verify"]) == 0
++    assert _last_stdout_line(capsys) == {"ok": True, "first_bad_seq": None}
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "")
++    assert ar.main(["verify"]) == 1
++    assert manager.closed == 2
++
++
++def test_mvp_091_cli_does_not_wait_for_a_pool_that_never_closes(monkeypatch, capsys, tmp_path):
++    from solace_infrastructure.database import connection_manager
++
++    class Hanging(_Manager):
++        @classmethod
++        async def close_all_pools(cls):
++            cls.closed += 1
++            await asyncio.wait_for(asyncio.Event().wait(), 5)  # ends the test when the command has no limit
++
++    assert ar._CLOSE_TIMEOUT_S == 10
++    monkeypatch.setattr(ar, "_CLOSE_TIMEOUT_S", 0.05)
++    monkeypatch.setattr(connection_manager, "ConnectionPoolManager", Hanging)
++    _stub(monkeypatch, _result(True), [])
++    target = tmp_path / "solace_audit.prom"
++    started = time.monotonic()
++    assert ar.main(["verify", "--textfile", str(target)]) == 0
++    assert time.monotonic() - started < 3
++    assert _last_stdout_line(capsys) == {"ok": True, "first_bad_seq": None}
++    assert "solace_audit_chain_verify_ok 1.0" in target.read_text(encoding="utf-8")
++    assert Hanging.closed == 1
++
++
++def test_mvp_091_cli_names_itself_as_the_writer(monkeypatch):
++    names = []
++    real = ar.configure_service_audit
++
++    async def configure(service_name, pool, **kwargs):
++        names.append(service_name)
++        await real(service_name, pool, **kwargs)
++
++    monkeypatch.setattr(ar, "configure_service_audit", configure)
++    _stub(monkeypatch, _result(True), [])
++    assert ar.main(["verify"], pool_factory=_pool_factory) == 0
++    assert names == ["audit-verify-cli"]
++
++
++@pytest.mark.parametrize("key", [KEY, "short"])
++def test_mvp_091_cli_leaves_no_configuration_behind(monkeypatch, key):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", key)
++    _stub(monkeypatch, _result(True), [])
++    seen = []
++    real_reset = ar.reset_audit_runtime
++    monkeypatch.setattr(ar, "reset_audit_runtime", lambda: (seen.append(ar._runtime is not None), real_reset()))
++    ar.main(["verify"], pool_factory=_pool_factory)
++    assert seen == [key == KEY]
++    assert ar._runtime is None

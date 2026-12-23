@@ -1,0 +1,881 @@
+diff --git a/docs/mvp/exec-state/reports/WS-07.12-report.md b/docs/mvp/exec-state/reports/WS-07.12-report.md
+new file mode 100644
+index 0000000..6beddbb
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-07.12-report.md
+@@ -0,0 +1,35 @@
++# WS-07.12 report: the locale claim reaches the principal
++
++Status: DONE. Built on top of `WS-07.8:done` (`fdefe950ba732d55a6cdc4c3ca7b0e9559ad4ebd`). `WS-07.12:done`: `1d377223122503141d07d2d2d048115e5d839238`.
++
++## Files
++- `src/solace_security/auth.py`: `TokenPayload.loc: str | None = None`.
++- `src/solace_security/middleware.py`: `AuthenticatedUser.locale: str | None = None`, copied from `payload.loc` in `from_payload`.
++- New test: `tests/solace_security/test_mvp_317_locale_claim.py` (15).
++
++Nothing here checks, defaults or logs the value. A missing claim is `None`, and `solace_clinical.resolve_locale` turns that into `en-US`.
++
++## RED
++`14 failed, 1 passed`:
++- `AttributeError: 'AuthenticatedUser' object has no attribute 'locale'`
++- `AttributeError: 'TokenPayload' object has no attribute 'loc'`
++- `DID NOT RAISE HTTPException` for a `loc` that is not a string
++
++The one that passed is the "not logged" test: it guards against a later change, and a mutation shows that it can fail.
++
++## GREEN
++`15 passed`. 6 mutations on a scratch copy were all caught (mapping removed, default added, value trimmed, locale on the obo principal, value logged, type check removed).
++
++## Regression
++The same run as in the WS-07.8 report, on the final code of both tasks: all passed.
++
++## Rulings
++As in the readiness section: a `loc` that is not a string makes the token invalid (401, `Malformed token claims`). No new ones.
++
++## Notes and hand-offs
++- An on-behalf-of principal has no locale, even if the service token carries a `loc`. A service that is called for a user therefore sees `None`, which means `en-US`. If it needs the user's locale, the caller must send it in the request.
++- Tokens minted by the shared `JWTManager` now carry `"loc": null`, as they already do for `cns`. Its `create_access_token` has no locale argument; user-service has its own issuer, and WS-08.21 adds the claim there.
++- WS-11.21 keeps the open hand-off `handoffs.md:104` (the 429 body stays in en-US). Not touched here.
++
++## Not verified
++A token from user-service with a real `loc`: the issuer does not write the claim before WS-08.21.
+diff --git a/docs/mvp/exec-state/reports/WS-07.8-report.md b/docs/mvp/exec-state/reports/WS-07.8-report.md
+new file mode 100644
+index 0000000..f927d45
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-07.8-report.md
+@@ -0,0 +1,58 @@
++# WS-07.8 report: clinicians reach only their own patients
++
++Status: DONE. Built together with WS-07.12, which has its own report.
++- Base tree `2dddc8f12cea12345d5f30403374246c1d2b63c8`.
++- `WS-07.8:done`: `fdefe950ba732d55a6cdc4c3ca7b0e9559ad4ebd`, this task alone. An earlier checkpoint with the same label (`16ea21f7`) differs by one lint fix in `middleware.py`; use this one.
++- `WS-07.8:head` (both tasks and the reports) is in the agent's return.
++
++## Files
++- `src/solace_security/authorization.py`: `CLINICIAN_ACK_ACCESS_HOURS = 72`, `SubjectAccessChecker`, `PostgresSubjectAccessChecker`.
++- `src/solace_security/middleware.py`: `can_access_subject`, `set_subject_context`, `authorize_subject`.
++- New tests: `tests/solace_security/test_mvp_120_subject_scoping.py` (33), `tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py` (5).
++
++No route uses the check yet. The services adopt it in WS-14.20, 15.14, 16.14 and 17.12.
++
++## RED
++- Unit: `ImportError: cannot import name 'CLINICIAN_ACK_ACCESS_HOURS' from 'solace_security.authorization'`
++- Real Postgres: `ImportError: cannot import name 'PostgresSubjectAccessChecker' from 'solace_security.authorization'`
++
++Both are collection errors, as the brief expects, so no single test was seen failing before the code existed. The mutations below show that the tests can fail.
++
++## GREEN
++- `33 passed` and, on the migrated Postgres as `solace_app`, `5 passed`.
++- Under real RLS, a clinician reads none of an assigned patient's rows before `authorize_subject`, reads them after it, and still reads none of another user's.
++- 14 mutations on a scratch copy were all caught: 10 in the unit file, 4 in the SQL.
++
++## Regression (final code, both tasks)
++| Suite | Result |
++|---|---|
++| tests/solace_security | 3828 passed |
++| tests/integration | 297 passed |
++| tests/bootstrap/test_service_conformance.py | 21 passed |
++| services/orchestrator_service/tests | 350 passed, 1 xfailed |
++| services/user-service/tests | 627 passed |
++| tests/realinfra/service-auth-authz | 10 passed |
++| tests/security | 65 passed |
++| tests/test_syntax_and_imports.py, tests/alignment | 55 passed, 17 passed |
++
++## Changes to the brief's tests
++- The real-infra test uses small helpers and a superuser fixture on the session loop. Its cases and values are the brief's; `max_level` and `status` are always explicit (R-13-6).
++- `test_other_roles...` uses a checker that says yes to everything, so only the role can refuse.
++- Added: token types, spelling of UUIDs, a failed lookup, log content, the request context through FastAPI, reopened and resolved episodes, the e-mail link, a removed assignment, the default pool.
++
++## Proposed rulings
++The two rulings in the readiness section are applied. New:
++1. A principal whose own id is not a UUID is refused before any lookup - both tables hold UUIDs - cost if wrong: none, every issued user id is a UUID.
++2. An integer subject is refused and not converted - 32 digits would read as a valid UUID of somebody else - cost if wrong: none.
++3. The refusal log leaves out an id that is not a UUID (`None`) - it may be an e-mail address - cost if wrong: that one refusal is harder to trace.
++
++## Hand-offs
++- To tick: `handoffs.md:136` (pass `max_level` and `status`).
++- WS-14.20, 15.14, 16.14, 17.12: `can_access_subject` is async, so await it; a forgotten `await` is always true and would allow everybody. Never guard the deletion of a user's data with it: an assigned clinician passes for every verb.
++- Same tasks: after `authorize_subject` the RLS user is the patient for the rest of the request. Take the actor for audit rows from the principal, not from `get_current_user_id()`.
++- Runbook owner: acknowledging through the e-mail link gives no access. The clinician must sign in and acknowledge there.
++- WS-07.11 adds the MFA condition to the clinician branch.
++
++## Not verified
++- No service route, because none uses the check yet.
++- The 500 without text after a failed lookup: only that the error is raised and the RLS user stays the caller's.
+diff --git a/src/solace_security/auth.py b/src/solace_security/auth.py
+index 276a8da..4620fbc 100644
+--- a/src/solace_security/auth.py
++++ b/src/solace_security/auth.py
+@@ -142,6 +142,7 @@ class TokenPayload(BaseModel):
+     amr: list[str] = Field(default_factory=list, description="Authentication methods")
+     mfa: bool = Field(default=False, description="MFA completed")
+     cns: dict[str, Any] | None = Field(default=None, description="Consent claim")
++    loc: str | None = Field(default=None, description="User locale claim, unchecked (D-29)")
+     metadata: dict[str, Any] = Field(
+         default_factory=dict, description="Additional claims"
+     )
+diff --git a/src/solace_security/authorization.py b/src/solace_security/authorization.py
+index e08c3c2..177e667 100644
+--- a/src/solace_security/authorization.py
++++ b/src/solace_security/authorization.py
+@@ -5,11 +5,15 @@ import re
+ from abc import ABC, abstractmethod
+ from datetime import UTC, datetime
+ from enum import Enum
+-from typing import Any, ClassVar
++from typing import TYPE_CHECKING, Any, ClassVar, Protocol
++from uuid import UUID
+ 
+ import structlog
+ from pydantic import BaseModel, Field
+ 
++if TYPE_CHECKING:
++    import asyncpg
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -369,3 +373,75 @@ def create_default_policy_engine() -> PolicyEngine:
+ def create_authorizer(engine: PolicyEngine | None = None) -> Authorizer:
+     """Factory function to create authorizer."""
+     return Authorizer(engine or create_default_policy_engine())
++
++
++# How long an acknowledged crisis episode lets the acknowledging clinician reach that user (D-21).
++CLINICIAN_ACK_ACCESS_HOURS = 72
++
++
++class SubjectAccessChecker(Protocol):
++    """The two facts that let a clinician reach another user's PHI (IF-04, D-21)."""
++
++    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
++        """True when the user is assigned to the clinician now."""
++        ...
++
++    async def acknowledged_recent_episode(
++        self, clinician_id: str, subject_user_id: str, *, within_hours: int = CLINICIAN_ACK_ACCESS_HOURS
++    ) -> bool:
++        """True when the clinician acknowledged a crisis episode of the user in the last ``within_hours``."""
++        ...
++
++
++class PostgresSubjectAccessChecker:
++    """``SubjectAccessChecker`` on ``clinician_patient_assignments`` and ``crisis_alerts``.
++
++    Uses ``pool`` when one is given, else ``ConnectionPoolManager``'s ``"default"`` pool. Neither table
++    has RLS. An id that is not a UUID answers False without a query. A failed query raises: it is never
++    an answer. Nothing is cached, so a removed assignment ends the access at once.
++    """
++
++    _ASSIGNED_SQL: ClassVar[str] = (
++        "SELECT 1 FROM clinician_patient_assignments WHERE clinician_id = $1 AND patient_id = $2 LIMIT 1"
++    )
++    # Not filtered by status: an episode that opens again keeps its earlier acknowledgement. An
++    # acknowledgement through the e-mail link has no acknowledged_by, so it gives no access.
++    _ACKNOWLEDGED_SQL: ClassVar[str] = (
++        "SELECT 1 FROM crisis_alerts WHERE user_id = $1 AND acknowledged_by = $2 "
++        "AND acknowledged_at > now() - make_interval(hours => $3) LIMIT 1"
++    )
++
++    def __init__(self, pool: asyncpg.Pool | None = None) -> None:
++        self._pool = pool
++
++    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
++        ids = self._as_uuids(clinician_id, subject_user_id)
++        if ids is None:
++            return False
++        clinician, subject = ids
++        return await self._exists(self._ASSIGNED_SQL, clinician, subject)
++
++    async def acknowledged_recent_episode(
++        self, clinician_id: str, subject_user_id: str, *, within_hours: int = CLINICIAN_ACK_ACCESS_HOURS
++    ) -> bool:
++        ids = self._as_uuids(clinician_id, subject_user_id)
++        if ids is None:
++            return False
++        clinician, subject = ids
++        return await self._exists(self._ACKNOWLEDGED_SQL, subject, clinician, within_hours)
++
++    @staticmethod
++    def _as_uuids(clinician_id: str, subject_user_id: str) -> tuple[UUID, UUID] | None:
++        try:
++            return UUID(str(clinician_id)), UUID(str(subject_user_id))
++        except ValueError:
++            return None
++
++    async def _exists(self, query: str, *args: Any) -> bool:
++        if self._pool is not None:
++            return await self._pool.fetchval(query, *args) is not None
++        # Imported here: the security package must not import the infrastructure package at module level.
++        from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++
++        async with ConnectionPoolManager.acquire("default") as conn:
++            return await conn.fetchval(query, *args) is not None
+diff --git a/src/solace_security/middleware.py b/src/solace_security/middleware.py
+index 754a65e..3c94393 100644
+--- a/src/solace_security/middleware.py
++++ b/src/solace_security/middleware.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ 
+ import os
+ from collections.abc import Callable, Iterator
++from contextvars import Token
+ from functools import lru_cache
+ from typing import Any, NoReturn
+ from uuid import UUID
+@@ -43,7 +44,13 @@ from .auth import (
+     TokenPayload,
+     TokenType,
+ )
+-from .authorization import ROLE_PERMISSIONS, Role
++from .authorization import (
++    CLINICIAN_ACK_ACCESS_HOURS,
++    ROLE_PERMISSIONS,
++    PostgresSubjectAccessChecker,
++    Role,
++    SubjectAccessChecker,
++)
+ from .production_guards import is_strict_environment
+ from .service_auth import OBO_TOKEN_TTL_SECONDS, ServicePermission, resolve_service_permissions
+ 
+@@ -64,6 +71,10 @@ class AuthenticatedUser(BaseModel):
+     amr: list[str] = Field(default_factory=list, description="Authentication methods")
+     mfa: bool = Field(default=False, description="MFA completed")
+     cns: dict | None = Field(default=None, description="Consent claim")
++    locale: str | None = Field(
++        default=None,
++        description="The loc claim unchanged; solace_clinical.resolve_locale validates and defaults it",
++    )
+     via_service: str | None = Field(default=None, description="Calling service on behalf of the user")
+     metadata: dict = Field(default_factory=dict, description="Additional token metadata")
+ 
+@@ -79,6 +90,7 @@ class AuthenticatedUser(BaseModel):
+             amr=payload.amr,
+             mfa=payload.mfa,
+             cns=payload.cns,
++            locale=payload.loc,
+             metadata=payload.metadata,
+         )
+ 
+@@ -619,6 +631,100 @@ def require_service_permission(*permissions: str) -> Callable:
+     return _check_service_permissions
+ 
+ 
++def _canonical_uuid(value: str | UUID) -> str | None:
++    """The canonical lower-case UUID string, or None when ``value`` is not a UUID."""
++    if not isinstance(value, str | UUID):
++        return None  # str() of an int would be re-read as hex and silently become another identity
++    try:
++        return str(UUID(str(value)))
++    except ValueError:
++        return None
++
++
++async def can_access_subject(
++    principal: AuthenticatedUser,
++    subject_user_id: str | UUID,
++    *,
++    checker: SubjectAccessChecker | None = None,
++) -> bool:
++    """Whether ``principal`` may reach the PHI of ``subject_user_id`` (IF-04, D-21).
++
++    True for the user themself, also through an on-behalf-of token, without a lookup. True for a
++    clinician with their own access token when the user is assigned to them, or when they acknowledged a
++    crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``. False for every other role,
++    admins included, and when either id is not a UUID. ``checker`` defaults to
++    ``PostgresSubjectAccessChecker()``; a failed lookup raises and is never an answer.
++
++    The answer does not depend on the verb: an assigned clinician passes for every one. A route that
++    deletes a user's data must not use this check.
++    """
++    caller = _canonical_uuid(principal.user_id)
++    subject = _canonical_uuid(subject_user_id)
++
++    if caller is None or subject is None:
++        reason = "not_a_uuid"
++    elif caller == subject:
++        return True
++    elif (
++        Role.CLINICIAN.value not in principal.roles
++        or principal.token_type is not TokenType.ACCESS
++        or principal.via_service is not None
++    ):
++        reason = "role"
++    else:
++        if checker is None:
++            checker = PostgresSubjectAccessChecker()
++        if await checker.is_assigned(caller, subject):
++            return True
++        if await checker.acknowledged_recent_episode(caller, subject, within_hours=CLINICIAN_ACK_ACCESS_HOURS):
++            return True
++        reason = "unassigned"
++
++    # Canonical ids only: a rejected value may be an e-mail address or other PII.
++    logger.warning("subject_access_denied", user_id=caller, subject_user_id=subject, reason=reason)
++    return False
++
++
++def set_subject_context(subject_user_id: str | UUID) -> Token:
++    """Set the RLS user to the data owner; call it only after ``can_access_subject`` said True.
++
++    Returns the token for ``reset_current_user_id``.
++
++    Raises:
++        ValueError: the value is not a UUID; nothing is set and the value is not echoed.
++    """
++    subject = _canonical_uuid(subject_user_id)
++    if subject is None:
++        raise ValueError("set_subject_context requires a UUID user id")
++    from solace_common.request_context import set_current_user_id
++
++    return set_current_user_id(subject)
++
++
++async def authorize_subject(
++    principal: AuthenticatedUser,
++    subject_user_id: str | UUID,
++    *,
++    checker: SubjectAccessChecker | None = None,
++) -> None:
++    """Let ``principal`` act on the data of ``subject_user_id``, or raise 403 (IF-04, D-21).
++
++    After success the RLS user is the data owner for the rest of the request; after a refusal or a
++    failed lookup it is unchanged. Await it in an ``async def`` handler or an async dependency: a sync
++    one runs on a copy of the context, so the RLS user would be lost. Never use it to guard the
++    deletion of a user's data (see ``can_access_subject``).
++
++    Raises:
++        HTTPException: 403 with code ``SUBJECT_FORBIDDEN``.
++    """
++    if not await can_access_subject(principal, subject_user_id, checker=checker):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail={"code": "SUBJECT_FORBIDDEN", "message": "Not permitted for this user"},
++        )
++    set_subject_context(subject_user_id)
++
++
+ def _iter_dependency_calls(dependant: Dependant) -> Iterator[Any]:
+     """Every dependency callable in ``dependant``'s tree, depth first."""
+     for sub_dependant in dependant.dependencies:
+diff --git a/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py b/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
+new file mode 100644
+index 0000000..262f4f2
+--- /dev/null
++++ b/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
+@@ -0,0 +1,149 @@
++"""tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
++MVP-120: the checker's SQL matches the migrated schema and runs as solace_app.
++MVP-141: after authorization the clinician's connection reads the patient's rows, before it none."""
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from fastapi import HTTPException
++
++from solace_common.request_context import reset_current_user_id, set_current_user_id
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.auth import TokenType
++from solace_security.authorization import PostgresSubjectAccessChecker
++from solace_security.middleware import AuthenticatedUser, authorize_subject
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++_PLACEHOLDERS = {"uuid": lambda: uuid4(), "boolean": lambda: False, "integer": lambda: 0, "bigint": lambda: 0,
++                 "timestamp with time zone": lambda: datetime.now(timezone.utc), "jsonb": lambda: "{}",
++                 "ARRAY": lambda: []}
++
++
++async def _insert(conn: asyncpg.Connection, table: str, **known) -> None:
++    """Insert one row; every NOT NULL column without a default gets a typed placeholder."""
++    columns = await conn.fetch(
++        "SELECT column_name, data_type FROM information_schema.columns "
++        "WHERE table_name = $1 AND is_nullable = 'NO' AND column_default IS NULL", table)
++    values = dict(known)
++    for column in columns:
++        if column["column_name"] not in values:
++            values[column["column_name"]] = _PLACEHOLDERS.get(column["data_type"], lambda: f"x-{uuid4().hex[:12]}")()
++    names = ", ".join(values)
++    params = ", ".join(f"${i}" for i in range(1, len(values) + 1))
++    await conn.execute(f"INSERT INTO {table} ({names}) VALUES ({params})", *values.values())  # noqa: S608
++
++
++async def _user(conn: asyncpg.Connection, role: str = "user") -> UUID:
++    uid = uuid4()
++    await _insert(conn, "users", id=uid, email=f"{uid.hex}@test.invalid", role=role)
++    return uid
++
++
++async def _assign(conn: asyncpg.Connection, clinician: UUID, patient: UUID) -> None:
++    await _insert(conn, "clinician_patient_assignments", id=uuid4(), clinician_id=clinician, patient_id=patient,
++                  assigned_at=datetime.now(timezone.utc))
++
++
++async def _episode(conn: asyncpg.Connection, patient: UUID, by: UUID | None, hours_ago: float | None,
++                   status: str = "acknowledged") -> None:
++    """One crisis episode; max_level has no default and status is always explicit (R-13-6)."""
++    at = None if hours_ago is None else datetime.now(timezone.utc) - timedelta(hours=hours_ago)
++    await _insert(conn, "crisis_alerts", alert_id=uuid4(), user_id=patient, acknowledged_by=by,
++                  acknowledged_at=at, status=status, max_level="HIGH")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def superuser(pg_migrated):
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser, timeout=30)
++    try:
++        yield conn
++    finally:
++        await conn.close()
++
++
++@pytest.fixture(autouse=True)
++def _clean_context():
++    reset_current_user_id()
++    yield
++    reset_current_user_id()
++
++
++@pytest.mark.asyncio(loop_scope="session")  # app_pool belongs to the session-scoped IF-19 fixture
++async def test_checker_reads_assignments_and_recent_acknowledgements_as_solace_app(pg_migrated, superuser):
++    clinician, patient = await _user(superuser, "clinician"), await _user(superuser)
++    acked, stale = await _user(superuser), await _user(superuser)
++    await _assign(superuser, clinician, patient)
++    await _episode(superuser, acked, clinician, 10)
++    await _episode(superuser, stale, clinician, 80)
++    checker = PostgresSubjectAccessChecker(pool=pg_migrated.app_pool)
++    assert await checker.is_assigned(str(clinician), str(patient)) is True
++    assert await checker.is_assigned(str(clinician), str(acked)) is False
++    assert await checker.is_assigned(str(patient), str(clinician)) is False  # the assignment has a direction
++    assert await checker.acknowledged_recent_episode(str(clinician), str(acked)) is True
++    assert await checker.acknowledged_recent_episode(str(clinician), str(stale)) is False
++    assert await checker.acknowledged_recent_episode(str(clinician), str(acked), within_hours=9) is False
++    assert await checker.acknowledged_recent_episode(str(clinician), str(patient)) is False
++
++
++@pytest.mark.asyncio(loop_scope="session")
++async def test_only_the_clinician_who_acknowledged_gets_access_whatever_the_status(pg_migrated, superuser):
++    clinician, colleague = await _user(superuser, "clinician"), await _user(superuser, "clinician")
++    reopened, resolved, by_link = await _user(superuser), await _user(superuser), await _user(superuser)
++    await _episode(superuser, reopened, clinician, 10, status="open")
++    await _episode(superuser, resolved, clinician, 71.9, status="resolved")
++    await _episode(superuser, by_link, None, 1)  # acknowledged through the e-mail link: nobody is named
++    checker = PostgresSubjectAccessChecker(pool=pg_migrated.app_pool)
++    assert await checker.acknowledged_recent_episode(str(clinician), str(reopened)) is True
++    assert await checker.acknowledged_recent_episode(str(clinician), str(resolved)) is True
++    assert await checker.acknowledged_recent_episode(str(clinician), str(by_link)) is False
++    assert await checker.acknowledged_recent_episode(str(colleague), str(reopened)) is False
++
++
++@pytest.mark.asyncio(loop_scope="session")
++async def test_a_removed_assignment_ends_the_access_at_once_on_the_default_pool(pg_migrated, superuser):
++    clinician, patient = await _user(superuser, "clinician"), await _user(superuser)
++    await _assign(superuser, clinician, patient)
++    checker = PostgresSubjectAccessChecker()  # no pool: ConnectionPoolManager's "default"
++    assert await checker.is_assigned(str(clinician), str(patient)) is True
++    await superuser.execute("DELETE FROM clinician_patient_assignments WHERE clinician_id = $1", clinician)
++    assert await checker.is_assigned(str(clinician), str(patient)) is False
++
++
++@pytest.mark.asyncio(loop_scope="session")
++async def test_a_failed_query_raises(pg_migrated):
++    pool = await asyncpg.create_pool(pg_migrated.dsn_app, min_size=1, max_size=1)
++    await pool.close()
++    checker = PostgresSubjectAccessChecker(pool=pool)
++    with pytest.raises(asyncpg.InterfaceError):
++        await checker.is_assigned(str(uuid4()), str(uuid4()))
++    with pytest.raises(asyncpg.InterfaceError):
++        await checker.acknowledged_recent_episode(str(uuid4()), str(uuid4()))
++
++
++async def _themes_seen(patient: UUID) -> list[str]:
++    async with ConnectionPoolManager.acquire("default") as conn:
++        return [row["theme"] for row in await conn.fetch("SELECT theme FROM user_preferences WHERE user_id = $1",
++                                                         patient)]
++
++
++@pytest.mark.asyncio(loop_scope="session")
++async def test_an_authorized_clinician_reads_the_patients_rows_under_rls(pg_migrated, superuser):
++    clinician, patient, other = await _user(superuser, "clinician"), await _user(superuser), await _user(superuser)
++    await _assign(superuser, clinician, patient)
++    for uid in (patient, other):
++        await _insert(superuser, "user_preferences", user_id=uid, theme="dark")
++    principal = AuthenticatedUser(user_id=str(clinician), token_type=TokenType.ACCESS, roles=["clinician"])
++    set_current_user_id(str(clinician))
++    assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
++    with pytest.raises(HTTPException) as exc:
++        await authorize_subject(principal, other)
++    assert exc.value.status_code == 403
++    assert await _themes_seen(other) == []
++    await authorize_subject(principal, patient)
++    assert await _themes_seen(patient) == ["dark"]
++    assert await _themes_seen(other) == []
+diff --git a/tests/solace_security/test_mvp_120_subject_scoping.py b/tests/solace_security/test_mvp_120_subject_scoping.py
+new file mode 100644
+index 0000000..38c7abc
+--- /dev/null
++++ b/tests/solace_security/test_mvp_120_subject_scoping.py
+@@ -0,0 +1,253 @@
++"""MVP-120 / MVP-141: clinicians reach only assigned patients; the RLS user becomes the data owner only after authorization."""
++from __future__ import annotations
++
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import Depends, FastAPI, HTTPException
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from solace_common.request_context import get_current_user_id, reset_current_user_id, set_current_user_id
++from solace_security import middleware as mw
++from solace_security.auth import TokenType
++from solace_security.authorization import CLINICIAN_ACK_ACCESS_HOURS, PostgresSubjectAccessChecker
++from solace_security.middleware import AuthenticatedUser, authorize_subject, can_access_subject, set_subject_context
++
++
++class _Checker:
++    def __init__(self, assigned=(), acknowledged=()):
++        self.assigned, self.acknowledged, self.calls = set(assigned), set(acknowledged), []
++
++    async def is_assigned(self, clinician_id, subject_user_id):
++        self.calls.append(("assigned", clinician_id, subject_user_id))
++        return (clinician_id, subject_user_id) in self.assigned
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72):
++        self.calls.append(("ack", clinician_id, subject_user_id, within_hours))
++        return (clinician_id, subject_user_id) in self.acknowledged
++
++
++class _AllowAll(_Checker):
++    """Answers yes to everything, so a refusal can only come from the principal or the subject."""
++
++    async def is_assigned(self, clinician_id, subject_user_id):
++        await super().is_assigned(clinician_id, subject_user_id)
++        return True
++
++
++class _DatabaseDown:
++    async def is_assigned(self, clinician_id, subject_user_id):
++        raise ConnectionError("database down")
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72):
++        raise ConnectionError("database down")
++
++
++def _p(uid, *roles, via=None, token_type=None) -> AuthenticatedUser:
++    return AuthenticatedUser(user_id=str(uid),
++                             token_type=token_type or (TokenType.SERVICE if via else TokenType.ACCESS),
++                             roles=list(roles), via_service=via)
++
++
++@pytest.fixture(autouse=True)
++def _clean_context():
++    reset_current_user_id()
++    yield
++    reset_current_user_id()
++
++
++@pytest.mark.asyncio
++async def test_self_access_is_allowed_without_a_lookup():
++    uid, checker = uuid4(), _Checker()
++    assert await can_access_subject(_p(uid, "user"), uid, checker=checker) is True
++    assert checker.calls == []
++
++
++@pytest.mark.asyncio
++async def test_self_access_compares_uuids_not_spellings():
++    uid = uuid4()
++    assert await can_access_subject(_p(uid, "user"), str(uid).upper(), checker=_Checker()) is True
++    assert await can_access_subject(_p(str(uid).upper(), "user"), uid, checker=_Checker()) is True
++
++
++@pytest.mark.asyncio
++async def test_unassigned_clinician_is_denied_and_assigned_one_allowed():
++    clinician, patient, other = uuid4(), uuid4(), uuid4()
++    checker = _Checker(assigned={(str(clinician), str(patient))})
++    assert await can_access_subject(_p(clinician, "clinician"), patient, checker=checker) is True
++    assert await can_access_subject(_p(clinician, "clinician"), other, checker=checker) is False
++
++
++@pytest.mark.asyncio
++async def test_clinician_who_acknowledged_an_episode_within_72h_is_allowed():
++    clinician, patient = uuid4(), uuid4()
++    checker = _Checker(acknowledged={(str(clinician), str(patient))})
++    assert await can_access_subject(_p(clinician, "clinician"), patient, checker=checker) is True
++    assert ("ack", str(clinician), str(patient), 72) in checker.calls
++    assert CLINICIAN_ACK_ACCESS_HOURS == 72
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("roles", [("admin",), ("superadmin",), ("system",), ("user",), ("therapist",), ()])
++async def test_other_roles_never_reach_another_users_phi(roles):
++    checker = _AllowAll()
++    assert await can_access_subject(_p(uuid4(), *roles), uuid4(), checker=checker) is False
++    assert checker.calls == []
++
++
++@pytest.mark.asyncio
++async def test_obo_principal_reaches_only_its_own_user():
++    uid = uuid4()
++    principal = _p(uid, "user", via="orchestrator-service")
++    assert await can_access_subject(principal, uid, checker=_Checker()) is True
++    assert await can_access_subject(principal, uuid4(), checker=_AllowAll()) is False
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("principal", [
++    _p(uuid4(), "clinician", via="orchestrator-service"),
++    _p(uuid4(), "clinician", via="orchestrator-service", token_type=TokenType.ACCESS),
++    _p(uuid4(), "clinician", token_type=TokenType.SERVICE),
++    _p(uuid4(), "clinician", token_type=TokenType.API_KEY),
++    _p(uuid4(), "clinician", token_type=TokenType.REFRESH),
++], ids=["via-service", "access-via-service", "service-token", "api-key", "refresh-token"])
++async def test_the_clinician_branch_needs_the_clinicians_own_access_token(principal):
++    checker = _AllowAll()
++    assert await can_access_subject(principal, uuid4(), checker=checker) is False
++    assert checker.calls == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("subject", ["not-a-uuid", "", None, 12345678123456781234567812345678])
++async def test_non_uuid_subject_is_denied(subject):
++    checker = _AllowAll()
++    assert await can_access_subject(_p(uuid4(), "clinician"), subject, checker=checker) is False
++    assert checker.calls == []
++
++
++@pytest.mark.asyncio
++async def test_a_principal_without_a_uuid_is_denied():
++    checker = _AllowAll()
++    assert await can_access_subject(_p("dr@test.invalid", "clinician"), uuid4(), checker=checker) is False
++    assert await can_access_subject(_p("not-a-uuid", "user"), "not-a-uuid", checker=checker) is False
++    assert checker.calls == []
++
++
++@pytest.mark.asyncio
++async def test_without_a_checker_the_database_one_decides(monkeypatch):
++    asked = []
++
++    async def is_assigned(self, clinician_id, subject_user_id):
++        asked.append((clinician_id, subject_user_id))
++        return True
++
++    monkeypatch.setattr(PostgresSubjectAccessChecker, "is_assigned", is_assigned)
++    clinician, patient = uuid4(), uuid4()
++    assert await can_access_subject(_p(clinician, "clinician"), patient) is True
++    assert asked == [(str(clinician), str(patient))]
++
++
++@pytest.mark.asyncio
++async def test_authorize_subject_sets_the_rls_user_to_the_owner_only_after_success():
++    clinician, patient, other = uuid4(), uuid4(), uuid4()
++    checker = _Checker(assigned={(str(clinician), str(patient))})
++    set_current_user_id(str(clinician))
++    with pytest.raises(HTTPException) as exc:
++        await authorize_subject(_p(clinician, "clinician"), other, checker=checker)
++    assert exc.value.status_code == 403
++    assert exc.value.detail == {"code": "SUBJECT_FORBIDDEN", "message": "Not permitted for this user"}
++    assert get_current_user_id() == str(clinician)
++    await authorize_subject(_p(clinician, "clinician"), patient, checker=checker)
++    assert get_current_user_id() == str(patient)
++
++
++@pytest.mark.asyncio
++async def test_a_failed_lookup_is_an_error_never_an_answer():
++    clinician = uuid4()
++    set_current_user_id(str(clinician))
++    with pytest.raises(ConnectionError):
++        await can_access_subject(_p(clinician, "clinician"), uuid4(), checker=_DatabaseDown())
++    with pytest.raises(ConnectionError):
++        await authorize_subject(_p(clinician, "clinician"), uuid4(), checker=_DatabaseDown())
++    assert get_current_user_id() == str(clinician)
++
++
++def test_set_subject_context_sets_the_canonical_uuid_and_returns_a_reset_token():
++    caller, patient = uuid4(), uuid4()
++    set_current_user_id(str(caller))
++    token = set_subject_context(str(patient).upper())
++    assert get_current_user_id() == str(patient)
++    reset_current_user_id(token)
++    assert get_current_user_id() == str(caller)
++
++
++@pytest.mark.parametrize("value", ["jane@test.invalid", "", None, 12345678123456781234567812345678])
++def test_set_subject_context_requires_a_uuid(value):
++    set_current_user_id("unchanged")
++    with pytest.raises(ValueError) as exc:
++        set_subject_context(value)
++    assert "jane" not in str(exc.value)  # the rejected value may be an e-mail address
++    assert get_current_user_id() == "unchanged"
++
++
++@pytest.mark.asyncio
++async def test_a_refusal_is_logged_with_ids_and_a_reason_only():
++    clinician, patient = uuid4(), uuid4()
++    with capture_logs() as logs:
++        await can_access_subject(_p(clinician, "clinician"), patient, checker=_Checker())
++        await can_access_subject(_p(clinician, "admin"), patient, checker=_Checker())
++        await can_access_subject(_p(clinician, "clinician"), "jane@test.invalid", checker=_Checker())
++        await can_access_subject(_p("dr@test.invalid", "clinician"), patient, checker=_Checker())
++        await can_access_subject(_p(patient, "user"), patient, checker=_Checker())
++    ids = {"user_id": str(clinician), "subject_user_id": str(patient)}
++    base = {"event": "subject_access_denied", "log_level": "warning"}
++    assert logs == [
++        {**base, **ids, "reason": "unassigned"},
++        {**base, **ids, "reason": "role"},
++        {**base, "user_id": str(clinician), "subject_user_id": None, "reason": "not_a_uuid"},
++        {**base, "user_id": None, "subject_user_id": str(patient), "reason": "not_a_uuid"},
++    ]
++
++
++def test_the_owner_set_in_an_async_dependency_or_handler_is_the_rls_user_of_the_handler():
++    clinician, patient = uuid4(), uuid4()
++    checker = _Checker(assigned={(str(clinician), str(patient))})
++    app = FastAPI()
++
++    async def principal() -> AuthenticatedUser:
++        set_current_user_id(str(clinician))
++        return _p(clinician, "clinician")
++
++    async def subject(user_id: UUID, user: AuthenticatedUser = Depends(principal)) -> None:
++        await authorize_subject(user, user_id, checker=checker)
++
++    @app.get("/dependency/{user_id}", dependencies=[Depends(subject)])
++    async def by_dependency():
++        return get_current_user_id()
++
++    @app.get("/handler/{user_id}")
++    async def by_handler(user_id: UUID, user: AuthenticatedUser = Depends(principal)):
++        await mw.authorize_subject(user, user_id, checker=checker)
++        return get_current_user_id()
++
++    client = TestClient(app)
++    for path in ("dependency", "handler"):
++        assert client.get(f"/{path}/{patient}").json() == str(patient)
++        refused = client.get(f"/{path}/{uuid4()}")
++        assert refused.status_code == 403
++        assert refused.json() == {"detail": {"code": "SUBJECT_FORBIDDEN", "message": "Not permitted for this user"}}
++
++
++class _PoolThatMustNotBeUsed:
++    def __getattr__(self, name):
++        raise AssertionError(f"the pool was used: {name}")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("clinician,patient", [("dr@test.invalid", str(uuid4())), (str(uuid4()), "not-a-uuid")],
++                         ids=["clinician", "patient"])
++async def test_the_database_checker_answers_false_for_a_non_uuid_without_a_query(clinician, patient):
++    checker = PostgresSubjectAccessChecker(pool=_PoolThatMustNotBeUsed())
++    assert await checker.is_assigned(clinician, patient) is False
++    assert await checker.acknowledged_recent_episode(clinician, patient) is False
+diff --git a/tests/solace_security/test_mvp_317_locale_claim.py b/tests/solace_security/test_mvp_317_locale_claim.py
+new file mode 100644
+index 0000000..ffa25f6
+--- /dev/null
++++ b/tests/solace_security/test_mvp_317_locale_claim.py
+@@ -0,0 +1,100 @@
++"""D-29: the access token's `loc` claim reaches AuthenticatedUser.locale unchanged; service tokens carry none."""
++from __future__ import annotations
++
++import time
++from uuid import uuid4
++
++import jwt
++import pytest
++from fastapi import HTTPException
++from fastapi.security import HTTPAuthorizationCredentials
++from structlog.testing import capture_logs
++
++from solace_common.request_context import reset_current_user_id
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenPayload, TokenType
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++
++
++class _FakeURL:
++    path = "/api/v1/x"
++
++
++class _FakeRequest:
++    url = _FakeURL()
++
++
++@pytest.fixture
++def manager(monkeypatch) -> JWTManager:
++    m = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: m)
++    yield m
++    reset_current_user_id()
++
++
++def _creds(token: str) -> HTTPAuthorizationCredentials:
++    return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
++
++
++def _sign(**claims) -> str:
++    now = int(time.time())
++    base = {"sub": "u-1", "jti": "j-1", "iat": now, "exp": now + 600, "iss": "solace-ai", "aud": "solace-ai-api",
++            "type": "access"}
++    base.update(claims)
++    return jwt.encode({k: v for k, v in base.items() if v is not None}, SECRET, algorithm="HS256")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("loc", ["en-US", "fr-FR", "und", "not-a-locale", " EN_us ", ""])
++async def test_d29_loc_claim_reaches_the_principal_unchanged(manager, loc):
++    user = await mw.get_current_user(_FakeRequest(), _creds(_sign(loc=loc)))
++    assert user.locale == loc  # no defaulting or validation here: solace_clinical.resolve_locale owns the policy
++
++
++@pytest.mark.asyncio
++async def test_d29_missing_loc_claim_is_none_not_a_default(manager):
++    user = await mw.get_current_user(_FakeRequest(), _creds(_sign()))
++    assert user.locale is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("loc", [7, True, ["en-US"], {"tag": "en-US"}], ids=["int", "bool", "list", "object"])
++async def test_d29_a_loc_that_is_not_a_string_is_a_malformed_token(manager, loc):
++    with pytest.raises(HTTPException) as exc:
++        await mw.get_current_user(_FakeRequest(), _creds(_sign(loc=loc)))
++    assert exc.value.status_code == 401
++    assert exc.value.detail == "Malformed token claims"
++
++
++def test_d29_from_payload_maps_loc_for_the_websocket_path():
++    payload = TokenPayload(sub="u-1", type=TokenType.ACCESS, exp=int(time.time()) + 600, loc="pt-BR")
++    assert mw.AuthenticatedUser.from_payload(payload).locale == "pt-BR"
++    assert mw.AuthenticatedUser(user_id="u-1", token_type=TokenType.ACCESS).locale is None
++
++
++def test_d29_service_tokens_carry_no_locale(manager):
++    result = manager.decode_token_sync(manager.create_service_token("orchestrator-service"))
++    assert result.success is True and result.payload.loc is None
++
++
++@pytest.mark.asyncio
++async def test_d29_an_obo_principal_has_no_locale(manager):
++    uid = uuid4()
++    tokens = ServiceTokenManager(AuthSettings(secret_key=SECRET),
++                                 ServiceAuthSettings(service_name="orchestrator-service"))
++    obo = tokens.create_service_token("orchestrator-service", on_behalf_of=str(uid)).token
++    claims = jwt.decode(obo, SECRET, algorithms=["HS256"], options={"verify_aud": False})
++    with_loc = jwt.encode({**claims, "loc": "fr-FR"}, SECRET, algorithm="HS256")  # no issuer mints this
++    for token in (obo, with_loc):
++        user = await mw.get_current_user(_FakeRequest(), _creds(token))
++        assert (user.user_id, user.via_service, user.locale) == (str(uid), "orchestrator-service", None)
++
++
++@pytest.mark.asyncio
++async def test_d29_the_locale_is_not_logged(manager):
++    with capture_logs() as logs:
++        await mw.get_current_user(_FakeRequest(), _creds(_sign(loc="xx-Marker")))
++    assert any(entry["event"] == "user_authenticated" for entry in logs)
++    assert "xx-Marker" not in repr(logs)
