@@ -1,0 +1,305 @@
+diff --git a/docs/mvp/exec-state/reports/WS-14.12-report.md b/docs/mvp/exec-state/reports/WS-14.12-report.md
+new file mode 100644
+index 0000000..6a059a7
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.12-report.md
+@@ -0,0 +1,42 @@
++# WS-14.12 report: consent records store and return their document version; notification's contracts verify (MVP-220, MVP-357)
++
++Status: DONE. Base tree `b71e93ed69cf5fe4b2ce73a5e60f548f36b9d2be` (`WS-14.12:base`). Head tree: the last `WS-14.12:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/infrastructure/postgres_repository.py` (`PostgresConsentRepository`): `save` writes `document_version` and `expires_at`; reads return both; the integer `version` lock is never bound; `has_active_consent` answers False for an expired latest record.
++- `services/user-service/tests/fixtures.py`: the in-memory `has_active_consent` uses `is_active()`.
++- `tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py` (new, 3 cases).
++- `services/user-service/tests/test_mvp_357_user_provider_contracts.py` (new, 3 cases).
++- `tests/contracts/expected_failures.yaml` does not exist (WS-05.10 has not landed), so nothing was removed.
++
++## RED
++- Postgres file, 3 failed: `version Input should be a valid string [input_value=1, input_type=int]` (round trip and expiry cases); over-long version `(True, None, True) != (False, 'RECORD_FAILED', True)`, because the version was never stored.
++- Contract file, 1 failed, 2 passed: the expired grant still gave `(True, 'Seed', ..., '+15555550199')` instead of `(False, None, None, None)`.
++- The two contract checks passed on the old code (as the readiness section says). They are checks, not a RED.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new Postgres file (`SOLACE_REQUIRE_REALINFRA=1`) | 3 passed |
++| contract file, `test_consent.py`, `test_mvp_103_roster_api.py`, `test_repository.py` | 63 passed |
++| `services/user-service/tests` | 734 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 129 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/contracts` | 9 passed |
++
++Ruff: the new files are clean; the two edited files have the same finding count as `HEAD` (29 and 4).
++
++## Proposed rulings
++- Ruling: an expired consent is not consent; `has_active_consent` checks the latest record on the database clock and never falls back to an older one (accepted in W2-readiness) - matches `ConsentRecord.is_active()`; clinicians are still paged, only the patient's contact details are withheld - cost if wrong: one SQL expression.
++- Ruling: a document version over 20 characters is refused by the column and reaches the client as the existing 400 `RECORD_FAILED`; no model or route change - nothing is cut or stored - cost if wrong: the client gets a generic message instead of a field error.
++- Ruling: the provider check uses a real service token, not a `get_current_service` override (accepted) - a permission change that stops pages fails the check - cost if wrong: none.
++
++## Hand-offs
++- WS-05.10: `notification__user` has its provider verification now; its manifest must not get a `notification-user` provider entry (strict XPASS).
++- Owner of `infrastructure/repository.py`: the `has_active_consent` docstring does not mention expiry.
++- Owner of `domain/consent.py`: `ConsentService` is not constructed anywhere in `src`, and it calls `get_by_user`, `get_by_user_and_type` and `get_active_consent`, which `PostgresConsentRepository` does not have. Whoever wires it (the only writer of `expires_at`) must add them.
++
++## Not verified
++- No full stack was started.
++- No route sets `expires_at` today; expiry is proven through the repository and the in-memory API path only.
++- Consent rows written before this change read as version `1.0`: the version the user sent was never stored and cannot be recovered.
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index bbba262..4aedb75 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -783,8 +783,9 @@ class PostgresConsentRepository(ConsentRepository):
+     """PostgreSQL implementation of consent repository.
+ 
+     ``consent_records`` is under FORCE row level security keyed on ``app.current_user_id``: every call must
+-    run as the record's owner. The table's integer ``version`` column is the optimistic-lock counter, not
+-    the consented document version, so ``save`` never binds ``ConsentRecord.version`` to it.
++    run as the record's owner. ``ConsentRecord.version``, the version of the consented document, is stored in
++    ``document_version`` (MVP-220). The integer ``version`` column is the optimistic-lock counter and is never
++    bound to it.
+     """
+ 
+     def __init__(self, schema: str = "public", *, pool_name: str = "default") -> None:
+@@ -805,9 +806,9 @@ class PostgresConsentRepository(ConsentRepository):
+         query = f"""
+             INSERT INTO {self._table} (
+                 id, user_id, consent_type, granted, granted_at,
+-                ip_address, user_agent, created_at, updated_at
++                ip_address, user_agent, created_at, updated_at, document_version, expires_at
+             ) VALUES (
+-                $1, $2, $3, $4, $5, $6, $7, $8, $9
++                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+             )
+             RETURNING *
+         """
+@@ -823,6 +824,8 @@ class PostgresConsentRepository(ConsentRepository):
+                 consent.user_agent,
+                 consent.granted_at,
+                 consent.granted_at,
++                consent.version,
++                consent.expires_at,
+             )
+             logger.debug(
+                 "consent_saved_postgres",
+@@ -852,9 +855,12 @@ class PostgresConsentRepository(ConsentRepository):
+             return self._row_to_entity(dict(row))
+ 
+     async def has_active_consent(self, user_id: UUID, consent_type: ConsentType) -> bool:
+-        """Whether the user's latest record of this type grants consent (a tie counts as revoked)."""
++        """Whether the user's latest record of this type grants consent (a tie counts as revoked).
++
++        A grant past its ``expires_at``, on the database clock, is not consent; an older one does not come back.
++        """
+         query = f"""
+-            SELECT granted FROM {self._table}
++            SELECT granted AND (expires_at IS NULL OR expires_at > now()) FROM {self._table}
+             WHERE user_id = $1 AND consent_type = $2
+             ORDER BY granted_at DESC, granted ASC
+             LIMIT 1
+@@ -869,10 +875,11 @@ class PostgresConsentRepository(ConsentRepository):
+             user_id=row["user_id"],
+             consent_type=ConsentType(row["consent_type"]),
+             granted=row["granted"],
+-            version=row.get("version", "1.0"),
++            version=row["document_version"],
+             granted_at=row["granted_at"],
+             ip_address=row.get("ip_address"),
+             user_agent=row.get("user_agent"),
++            expires_at=row["expires_at"],
+         )
+ 
+ 
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 622c894..9810c49 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -506,7 +506,7 @@ class InMemoryConsentRepository(ConsentRepository):
+         records = [r for r in self._consents.get(user_id, []) if r.consent_type == consent_type]
+         if not records:
+             return False
+-        return max(records, key=lambda r: (r.granted_at, not r.granted)).granted
++        return max(records, key=lambda r: (r.granted_at, not r.granted)).is_active()
+ 
+     # --- Testing Utilities ---
+ 
+diff --git a/services/user-service/tests/test_mvp_357_user_provider_contracts.py b/services/user-service/tests/test_mvp_357_user_provider_contracts.py
+new file mode 100644
+index 0000000..5dd039d
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_357_user_provider_contracts.py
+@@ -0,0 +1,99 @@
++"""MVP-357 (provider side, WS-05 request 10): notification__user contracts verify against the real internal router."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from fixtures import (
++    InMemoryConsentRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from solace_testing.contracts import load_contracts, verify_provider
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus, ConsentRecord, ConsentType, UserRole
++from src.internal_api import internal_router
++
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "notification__user"
++SECRET = "test-secret-key-32-bytes-long!!!"
++
++
++def _auth_headers(consumer: str) -> dict[str, str]:
++    """A real service token: a permission change that stops the pager must fail this check."""
++    service = f"{consumer}-service"
++    manager = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=service))
++    return {"Authorization": f"Bearer {manager.create_service_token(service).token}",
++            "X-Request-ID": str(uuid4()), "X-Correlation-ID": str(uuid4())}
++
++
++def _care_team_id() -> UUID:
++    """The patient of the contract that expects 200; every other contract's user stays unknown."""
++    ids = [c.request.path_example["user_id"] for c in load_contracts(CONTRACTS)
++           if c.response.status == 200 and c.request.path_example]
++    assert len(ids) == 1
++    return UUID(ids[0])
++
++
++@pytest.fixture
++async def world(monkeypatch):
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    users, consents = InMemoryUserRepository(), InMemoryConsentRepository()
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                      consent_repository=consents)
++    patient = await users.save(User(user_id=_care_team_id(), email="patient@test.invalid", password_hash="x",
++                                    display_name="Seed", phone_number="+15555550199", status=AccountStatus.ACTIVE))
++    clinician = await users.save(User(email="clin@test.invalid", password_hash="x", display_name="Dr On",
++                                      role=UserRole.CLINICIAN, status=AccountStatus.ACTIVE, is_on_call=True,
++                                      phone_number="+15555550100", email_verified=True))
++    await users.assign_patient_to_clinician(clinician.user_id, patient.user_id)
++    app = FastAPI()
++    app.include_router(internal_router, prefix="/api/v1/internal")
++    app.state.service = SimpleNamespace(user_service=svc)
++    return SimpleNamespace(app=app, consents=consents, patient=patient, clinician=clinician)
++
++
++def _care_team(world) -> dict:
++    response = TestClient(world.app).get(f"/api/v1/internal/users/{world.patient.user_id}/care-team",
++                                         headers=_auth_headers("notification"))
++    assert response.status_code == 200
++    body = response.json()
++    assert [c["user_id"] for c in body["clinicians"]] == [str(world.clinician.user_id)]
++    return body
++
++
++def _identity(body: dict) -> tuple:
++    return (body["crisis_contact_consent"], body["display_name"], body["contact_email"], body["contact_phone_e164"])
++
++
++async def _grant(world, *, expires_at: datetime | None = None, age: timedelta = timedelta()) -> None:
++    await world.consents.save(ConsentRecord(consent_id=uuid4(), user_id=world.patient.user_id,
++                                            consent_type=ConsentType.CRISIS_CONTACT, granted=True, version="1.0",
++                                            granted_at=datetime.now(UTC) - age, expires_at=expires_at))
++
++
++async def test_notification__user_contracts_verify_against_the_internal_api(world) -> None:
++    results = verify_provider(world.app, CONTRACTS, auth_headers=_auth_headers)
++    assert len(results) == len(load_contracts(CONTRACTS)) >= 2
++
++
++async def test_notification__user_care_team_with_a_crisis_contact_grant_names_the_patient(world) -> None:
++    await _grant(world, expires_at=datetime.now(UTC) + timedelta(days=1))
++    assert _identity(_care_team(world)) == (True, "Seed", "patient@test.invalid", "+15555550199")
++    assert verify_provider(world.app, CONTRACTS, auth_headers=_auth_headers)
++
++
++async def test_mvp_220_an_expired_grant_withholds_the_contact_details_and_keeps_the_clinicians(world) -> None:
++    await _grant(world, age=timedelta(days=2))  # an older grant without an expiry must not come back
++    await _grant(world, expires_at=datetime.now(UTC) - timedelta(minutes=1), age=timedelta(days=1))
++    assert _identity(_care_team(world)) == (False, None, None, None)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py
+new file mode 100644
+index 0000000..2a1051c
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_220_consent_version_pg.py
+@@ -0,0 +1,68 @@
++"""MVP-220: the consent document version is stored in its own column and read back as text, per user under RLS."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from uuid import uuid4
++
++import pytest
++
++from solace_common.request_context import acting_as_user
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def _record(vo, user_id, *, granted=True, version="1.0",
++            consent_type=None, granted_at=None, expires_at=None):
++    return vo.ConsentRecord(consent_id=uuid4(), user_id=user_id, granted=granted, version=version,
++                            consent_type=consent_type or vo.ConsentType.CRISIS_CONTACT,
++                            granted_at=granted_at or datetime.now(UTC), expires_at=expires_at)
++
++
++async def test_mvp_220_document_version_round_trips(us, cpm_default, seed_user, superuser_conn) -> None:
++    repo, vo = us.mod("infrastructure.postgres_repository"), us.mod("domain.value_objects")
++    consents, owner, other = repo.PostgresConsentRepository(), await seed_user(), await seed_user()
++    with acting_as_user(owner):
++        await consents.save(vo.ConsentRecord(consent_id=uuid4(), user_id=owner,
++                                             consent_type=vo.ConsentType.PRIVACY_POLICY, granted=True, version="2.1"))
++        records = await consents.get_by_user_id(owner)
++    assert [(r.consent_type.value, r.version) for r in records] == [("privacy_policy", "2.1")]
++    row = await superuser_conn.fetchrow("SELECT version, document_version FROM consent_records WHERE user_id = $1", owner)
++    assert (row["document_version"], row["version"]) == ("2.1", 1)
++    with acting_as_user(other):
++        assert await consents.get_by_user_id(owner) == []
++
++
++async def test_mvp_220_expiry_round_trips_and_an_expired_consent_is_not_consent(us, cpm_default, seed_user) -> None:
++    repo, vo = us.mod("infrastructure.postgres_repository"), us.mod("domain.value_objects")
++    consents, owner, now = repo.PostgresConsentRepository(), await seed_user(), datetime.now(UTC)
++    kind = vo.ConsentType.CRISIS_CONTACT
++    current = _record(vo, owner, granted_at=now - timedelta(days=3), expires_at=now + timedelta(days=30))
++    with acting_as_user(owner):
++        await consents.save(current)
++        assert (await consents.get_by_id(current.consent_id)).expires_at == current.expires_at
++        assert await consents.has_active_consent(owner, kind) is True
++        # The latest decision has run out: the older grant that has not must not come back.
++        lapsed = _record(vo, owner, granted_at=now - timedelta(days=2), expires_at=now - timedelta(minutes=1))
++        await consents.save(lapsed)
++        assert await consents.has_active_consent(owner, kind) is False
++        assert [r.expires_at for r in await consents.get_by_user_id(owner)] == [current.expires_at, lapsed.expires_at]
++        await consents.save(_record(vo, owner, granted_at=now - timedelta(days=1)))
++        assert await consents.has_active_consent(owner, kind) is True  # no expiry: it does not run out
++        await consents.save(_record(vo, owner, granted=False, expires_at=now + timedelta(days=30)))
++        assert await consents.has_active_consent(owner, kind) is False
++
++
++async def test_mvp_220_an_over_long_version_is_refused_and_nothing_is_stored(us, cpm_default, seed_user,
++                                                                             superuser_conn) -> None:
++    repo, vo = us.mod("infrastructure.postgres_repository"), us.mod("domain.value_objects")
++    svc = us.mod("domain.service").UserService(
++        user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
++        consent_repository=repo.PostgresConsentRepository())
++    owner = await seed_user()
++    longest, too_long = "1." + "1" * 18, "1." + "1" * 19
++    with acting_as_user(owner):
++        refused = await svc.record_consent(owner, vo.ConsentType.CRISIS_CONTACT, True, too_long)
++        accepted = await svc.record_consent(owner, vo.ConsentType.CRISIS_CONTACT, True, longest)
++    assert (refused.success, refused.error_code, accepted.success) == (False, "RECORD_FAILED", True)
++    rows = await superuser_conn.fetch("SELECT document_version FROM consent_records WHERE user_id = $1", owner)
++    assert [r["document_version"] for r in rows] == [longest]

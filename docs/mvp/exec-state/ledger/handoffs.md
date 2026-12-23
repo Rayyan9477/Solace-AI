@@ -613,3 +613,6 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.10) WS-13 (alerts): add an alert rule for the ERROR events user_pii_unreadable and care_team_patient_unreadable; they mean that a clinician, or a patient's details, are missing from pages.
 - [ ] (from WS-14.10) WS-03 (key rotation runbook): keep a retired key until no users.encryption_key_id has its id; there is no bulk re-encryption. Never change ENCRYPTION_SEARCH_HASH_SALT.
 - [ ] (from WS-14.10) Still open from WS-14.11, no owner: the ORM model src/solace_infrastructure/database/entities/user_entities.py has the old widths, a unique email and no email_hash.
+- [ ] (from WS-14.12) WS-05.10: notification__user now has its provider verification; do not add a notification-user provider entry to tests/contracts/expected_failures.yaml (strict XPASS). The manifest does not exist yet, so nothing was removed.
+- [ ] (from WS-14.12) Owner of services/user-service/src/infrastructure/repository.py: the has_active_consent docstring does not mention expiry.
+- [ ] (from WS-14.12) Whoever wires ConsentService: add get_by_user, get_by_user_and_type and get_active_consent to the consent repositories.
