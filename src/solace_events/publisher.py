@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import structlog
 
 from .config import KafkaSettings, ProducerSettings, SolaceTopic
+from .consumer import _cancel_requested
 from .errors import EventPublishError
 from .schemas import BaseEvent, get_topic_for_event
 
@@ -37,7 +38,7 @@ DEFAULT_CLAIM_STALE_SECONDS = 120.0
 # could exhaust the budget and terminally FAIL a CRISIS event. With the backoff below,
 # 10 attempts that fail at once span about 3 minutes (2+4+8+16+5x30 = 180 s); an event
 # whose broker outage lasts longer goes to the DLQ, and is sent again only when the DLQ
-# reaper (WS-06.7) re-drives it. This budget alone does not survive a longer outage.
+# reaper (``DLQReaper``) re-drives it. This budget alone does not survive a longer outage.
 DEFAULT_MAX_RETRIES = 10
 # Backoff base/cap for a failed outbox send. next_retry_at = now + base * 2**(n-1),
 # capped at DEFAULT_RETRY_MAX_SECONDS, so a flapping producer does not re-attempt
@@ -54,6 +55,9 @@ POLL_ERROR_LOG_INTERVAL_SECONDS = 60.0
 # it also delays the first event after the outage, and a new event of a topic that still works;
 # the single-row probes of ``EventPublisher.flush_outbox`` keep the load low, not this wait.
 SEND_FAILURE_BACKOFF_MAX_SECONDS = 0.5
+# WS-06.7: once a failed send to a failing topic took this long (a request timeout, not a refusal),
+# the flush makes no second one, because the healthy topics wait for the whole flush.
+SLOW_SEND_SECONDS = 1.0
 
 
 def compute_backoff_seconds(retry_count: int, base: float, cap: float) -> float:
@@ -156,6 +160,7 @@ class OutboxStore(Protocol):
         claim_token: UUID | None = None,
         exclude_topics: Collection[str] = (),
         only_topics: Collection[str] | None = None,
+        never_sent: bool | None = None,
     ) -> list[OutboxRecord]:
         """Atomically CLAIM up to ``limit`` pending records for publishing.
 
@@ -171,6 +176,7 @@ class OutboxStore(Protocol):
         waiting, but not behind those that arrive after its backoff ended (MVP-136).
         ``exclude_topics`` leaves the rows of those topics out, and ``only_topics`` (when not
         None) claims from those topics alone, so that a topic that fails cannot hold up another.
+        ``never_sent`` limits the claim to rows without a failed send (True) or to retries (False).
 
         The claimed rows are stamped with ``claim_token`` (a fresh one when omitted).
         Pass it to the transitions below: each acts only on a row that is PUBLISHING
@@ -307,6 +313,7 @@ class InMemoryOutboxStore:
         claim_token: UUID | None = None,
         exclude_topics: Collection[str] = (),
         only_topics: Collection[str] | None = None,
+        never_sent: bool | None = None,
     ) -> list[OutboxRecord]:
         """Atomically claim pending (and reclaim stale) records for publishing.
 
@@ -326,6 +333,8 @@ class InMemoryOutboxStore:
                 if r.source_service != self._source_service or r.topic in exclude_topics:
                     return False
                 if only_topics is not None and r.topic not in only_topics:
+                    return False
+                if never_sent is not None and (r.retry_count == 0) != never_sent:
                     return False
                 if r.status == OutboxStatus.PENDING:
                     # Respect the backoff window: a record scheduled for a future
@@ -541,11 +550,15 @@ class EventPublisher:
         # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
         # then, so this is how the poller sees a broker outage (MVP-268).
         self.last_flush_send_failed = False
-        # MVP-136: the topics whose last send failed, and those of them already retried in the
-        # current round. Their rows are claimed apart, so they hold up no other topic. Kept per
-        # process: after a restart each failing topic costs one failed send to find again.
+        # MVP-136: the topics whose last send failed. Their rows are claimed apart, so they hold up
+        # no other topic. Kept per process: after a restart each failing topic costs one failed
+        # send to find again.
         self._failing_topics: set[str] = set()
-        self._retried_topics: set[str] = set()
+        # WS-06.7: a failing topic has two lanes, its never-sent rows (True) and its retries
+        # (False). Per lane: the failing topics that had their turn in the current round. The lane
+        # that did not have the last failed send goes first, wherever that send was made.
+        self._turns_taken: dict[bool, set[str]] = {True: set(), False: set()}
+        self._never_sent_lane_first = True
         # Claim releases in progress: the event loop itself keeps only weak references.
         self._releases: set[asyncio.Task[None]] = set()
 
@@ -617,7 +630,9 @@ class EventPublisher:
             await self._outbox_store.save(record, conn=conn)
         except EventPublishError:
             raise
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                raise  # the caller is being cancelled; the store did not raise it by itself
             # Name the error's type only: a driver message can quote the payload (PHI).
             raise EventPublishError(
                 f"outbox write failed for event {event.metadata.event_id} "
@@ -644,13 +659,14 @@ class EventPublisher:
     async def flush_outbox(self, batch_size: int = 100) -> int:
         """Flush pending outbox records to Kafka; return how many were published.
 
-        First sends a batch of the topics that work, then retries one row of the topics whose
-        last send failed, which returns its topic to the batch when it is delivered. So a topic
-        that is down holds up another one by a failed send or two, whatever its backlog.
+        First sends a batch of the topics that work, then one never-sent row and one due retry of
+        the topics whose last send failed; a delivered row returns its topic to the batch. So a
+        topic that is down holds up another one by a failed send or two, whatever its backlog, and
+        rows that keep failing do not hold up a new event of their own topic (WS-06.7).
 
-        Stops at the first failed send: that record is scheduled for its retry (or dead-lettered),
-        and the rest of the batch is released at no retry cost, so an outage costs one send per
-        flush (``last_flush_send_failed`` tells). However the flush ends, including by
+        The batch stops at its first failed send: that record is scheduled for its retry (or
+        dead-lettered), and the rest is released at no retry cost, so an outage costs at most two
+        sends per flush (``last_flush_send_failed`` tells). However the flush ends, including by
         cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
         outbox-store failure propagates.
         """
@@ -661,24 +677,46 @@ class EventPublisher:
             batch_size, exclude_topics=tuple(self._failing_topics)
         )
         if self._failing_topics and not self.last_flush_send_failed:
-            published_count += await self._retry_failing_topic()
+            published_count += await self._flush_failing_topics()
         return published_count
 
-    async def _retry_failing_topic(self) -> int:
-        """Send one due row of the failing topics; return how many were published (0 or 1).
+    async def _flush_failing_topics(self) -> int:
+        """Send one never-sent row and one due retry of the failing topics; return how many went out.
+
+        Claimed by due time alone, the retries of a failing backlog would go ahead of a new crisis
+        event for minutes; without the second lane, new failing rows would hold up every retry.
+        After a slow failed send the other lane waits for the next flush, and then goes first.
+        """
+        published = 0
+        for never_sent in (self._never_sent_lane_first, not self._never_sent_lane_first):
+            if not self._failing_topics:
+                break
+            started = time.monotonic()
+            published += await self._flush_lane(never_sent)
+            if self.last_flush_send_failed and time.monotonic() - started >= SLOW_SEND_SECONDS:
+                break
+        return published
+
+    async def _flush_lane(self, never_sent: bool) -> int:
+        """Send one due row of a lane of the failing topics; return how many were published (0 or 1).
 
         The topics take turns, so one that recovered does not wait for the backlog of another.
         """
-        waiting = tuple(self._failing_topics - self._retried_topics)
+        taken = self._turns_taken[never_sent]
+        waiting = tuple(self._failing_topics - taken)
         if waiting:
-            claimed, published = await self._flush_claim(1, only_topics=waiting)
+            claimed, published = await self._flush_claim(
+                1, only_topics=waiting, never_sent=never_sent
+            )
             if claimed:
                 return published
-        if not self._retried_topics:
+        if not taken:
             return 0
         # Nothing is due in the topics whose turn it was: start the next round.
-        self._retried_topics.clear()
-        _, published = await self._flush_claim(1, only_topics=tuple(self._failing_topics))
+        taken.clear()
+        _, published = await self._flush_claim(
+            1, only_topics=tuple(self._failing_topics), never_sent=never_sent
+        )
         return published
 
     async def _flush_claim(
@@ -687,6 +725,7 @@ class EventPublisher:
         *,
         exclude_topics: Collection[str] = (),
         only_topics: Collection[str] | None = None,
+        never_sent: bool | None = None,
     ) -> tuple[int, int]:
         """Claim and send up to ``limit`` rows; return how many were claimed and published.
 
@@ -702,6 +741,7 @@ class EventPublisher:
                 claim_token=token,
                 exclude_topics=exclude_topics,
                 only_topics=only_topics,
+                never_sent=never_sent,
             )
         )
         settled: set[UUID] = set()
@@ -713,15 +753,19 @@ class EventPublisher:
                     await self._producer.send(
                         record.topic, record.partition_key, record.event_payload
                     )
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
+                    if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                        raise  # the flush is being cancelled; the client did not raise it by itself
                     self.last_flush_send_failed = True
                     self._failing_topics.add(record.topic)
-                    self._retried_topics.add(record.topic)
+                    self._turns_taken[record.retry_count == 0].add(record.topic)
+                    self._never_sent_lane_first = record.retry_count != 0
                     await self._record_send_failure(record, e, token)
                     settled.add(record.id)
                     break
                 self._failing_topics.discard(record.topic)
-                self._retried_topics.discard(record.topic)
+                for taken in self._turns_taken.values():
+                    taken.discard(record.topic)
                 # Outside the try: the event was delivered, so a store failure here must not
                 # spend its retry budget or dead-letter it. It is released and sent again.
                 marked = await self._outbox_store.mark_published(record.id, claim_token=token)
@@ -770,9 +814,13 @@ class EventPublisher:
                             record.id, next_retry_at=record.next_retry_at, claim_token=token
                         )
                         unreleased -= 1
-                    except Exception as e:
+                    except (Exception, asyncio.CancelledError) as e:
+                        if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                            raise  # the time is up; the store did not raise it by itself
                         error_type = type(e).__name__
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                raise
             error_type = type(e).__name__
         if error_type is not None:
             logger.warning(
@@ -780,7 +828,7 @@ class EventPublisher:
             )
 
     async def _record_send_failure(
-        self, record: OutboxRecord, error: Exception, token: UUID
+        self, record: OutboxRecord, error: BaseException, token: UUID
     ) -> None:
         """Schedule the record's retry, or dead-letter it once its retry budget is spent."""
         retry_count = await self._outbox_store.increment_retry(record.id, claim_token=token)
@@ -832,14 +880,15 @@ class EventPublisher:
             )
 
     async def _route_to_dlq(
-        self, record: OutboxRecord, error: Exception, retry_count: int
+        self, record: OutboxRecord, error: BaseException, retry_count: int
     ) -> bool:
         """Persist a permanently-failed outbox record into the durable DLQ (P1-6).
 
-        Returns whether the DLQ now holds the event; never raises.
+        Returns whether the DLQ now holds the event; raises only when the flush is cancelled.
 
-        The DLQ record is marked retriable with a ``next_retry_at`` so the DLQ
-        reaper (PostgresDLQStore.get_retriable) can re-drive it, and it remains a
+        The DLQ record is marked retriable with a ``next_retry_at``, in the group
+        ``outbox:<source_service>``, so the DLQ reaper of the owning service (``DLQReaper``
+        with that ``outbox_group``) puts it back into the outbox, and it remains a
         durable, alertable record of the failed event. If no DLQ store is wired we
         log loudly — a failed crisis event must never disappear silently.
         """
@@ -865,7 +914,8 @@ class EventPublisher:
                 event_type=record.event_type,
                 event_id=record.event_id,
                 user_id=record.aggregate_id,
-                consumer_group="outbox-publisher",
+                # Stamped by the store on save (MVP-133).
+                consumer_group=f"outbox:{record.source_service}",
                 error_message=type(error).__name__,
                 error_type=type(error).__name__,
                 retry_count=retry_count,
@@ -880,7 +930,9 @@ class EventPublisher:
                 dlq_topic=dlq_record.dlq_topic,
             )
             return True
-        except Exception as dlq_error:
+        except (Exception, asyncio.CancelledError) as dlq_error:
+            if isinstance(dlq_error, asyncio.CancelledError) and _cancel_requested():
+                raise  # the flush is being cancelled; the store did not raise it by itself
             # Never let a DLQ-write failure mask the original error or crash the
             # poll loop; surface it loudly for alerting.
             logger.error(
@@ -970,7 +1022,9 @@ class OutboxPoller:
                     send_failures = 0
                 if published > 0:
                     logger.debug("Outbox flush completed", published=published)
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                    raise  # stop(), and not a client that raised it by itself
                 failures += 1
                 # The exponent is bounded so a long outage cannot overflow the float.
                 delay = min(interval * 2 ** min(failures - 1, 30), backoff_cap)

@@ -17,7 +17,7 @@ or a ``conn`` given to :meth:`PostgresOutboxStore.save`, without that codec fail
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -189,6 +189,7 @@ class PostgresOutboxStore:
         claim_token: UUID | None = None,
         exclude_topics: Collection[str] = (),
         only_topics: Collection[str] | None = None,
+        never_sent: bool | None = None,
     ) -> list[OutboxRecord]:
         """Atomically CLAIM pending (and reclaim stale) records for publishing.
 
@@ -226,7 +227,9 @@ class PostgresOutboxStore:
         own). A flush stops at its first failed send, so any other order lets rows that keep
         failing hold up a healthy one without limit. ``exclude_topics`` leaves the rows of
         those topics out, and ``only_topics`` (when not None) claims from those topics alone:
-        the flush keeps a failing topic apart from the others with them.
+        the flush keeps a failing topic apart from the others with them. ``never_sent`` limits
+        the claim to rows without a failed send (True) or to retries (False), so that the retries
+        of a failing topic do not hold up its new events (WS-06.7).
         """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
@@ -238,6 +241,7 @@ class PostgresOutboxStore:
                          AND status IN ('PENDING', 'PUBLISHING')
                          AND topic <> ALL($5::text[])
                          AND ($6::text[] IS NULL OR topic = ANY($6::text[]))
+                         AND ($7::boolean IS NULL OR (retry_count = 0) = $7)
                          AND ((status = 'PENDING'
                                AND (next_retry_at IS NULL OR next_retry_at <= NOW()))
                               OR (status = 'PUBLISHING'
@@ -249,7 +253,7 @@ class PostgresOutboxStore:
                    RETURNING *""",
                 limit, float(stale_after_seconds), self._source_service,
                 claim_token or uuid4(), list(exclude_topics),
-                None if only_topics is None else list(only_topics),
+                None if only_topics is None else list(only_topics), never_sent,
             )
             return sorted((self._row_to_record(row) for row in rows), key=claim_order)
 
@@ -519,7 +523,7 @@ class PostgresDLQStore:
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """UPDATE event_dead_letter
-                   SET resolved = TRUE, resolution_notes = $2
+                   SET resolved = TRUE, resolved_at = now(), resolution_notes = $2
                    WHERE id = $1""",
                 record_id, notes,
             )
@@ -549,6 +553,90 @@ class PostgresDLQStore:
                 "SELECT COUNT(*) as cnt FROM event_dead_letter WHERE NOT resolved",
             )
             return row["cnt"] if row else 0
+
+    async def claim_redrivable(
+        self, groups: Sequence[str], limit: int, lease_seconds: float
+    ) -> list[DeadLetterRecord]:
+        """Lease due records for a redrive in one atomic statement (see ``DLQStore``).
+
+        ``FOR UPDATE SKIP LOCKED`` keeps two reapers off the same row while the statement runs, and
+        the lease in ``next_retry_at`` does so afterwards.
+        """
+        if not groups:
+            return []
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """WITH due AS (
+                       SELECT id, next_retry_at AS due_at FROM event_dead_letter
+                       WHERE NOT resolved AND is_retriable AND consumer_group = ANY($1::text[])
+                         AND (next_retry_at IS NULL OR next_retry_at <= now())
+                       ORDER BY next_retry_at NULLS FIRST, dlq_entry_at
+                       LIMIT $2
+                       FOR UPDATE SKIP LOCKED
+                   )
+                   UPDATE event_dead_letter AS letter
+                   SET next_retry_at = now() + make_interval(secs => $3)
+                   FROM due WHERE letter.id = due.id
+                   RETURNING letter.*, due.due_at""",
+                list(groups), limit, float(lease_seconds),
+            )
+        # RETURNING has no order of its own.
+        rows = sorted(rows, key=lambda row: (
+            row["due_at"] is not None, row["due_at"] or row["dlq_entry_at"], row["dlq_entry_at"]))
+        return [
+            self._row_to_record(row).model_copy(
+                update={"next_retry_at": row["due_at"], "lease_ends_at": row["next_retry_at"]})
+            for row in rows
+        ]
+
+    async def record_redrive_failure(
+        self,
+        record_id: UUID,
+        error_message: str,
+        next_retry_at: datetime | None,
+        park: bool,
+        *,
+        resolution_notes: str | None = None,
+        lease_ends_at: datetime | None = None,
+    ) -> None:
+        """Schedule the next redrive after a failed one, or park the record (see ``DLQStore``)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE event_dead_letter
+                   SET redrive_count = redrive_count + 1, error_message = $2,
+                       last_failure_at = now(), is_retriable = NOT $4::boolean,
+                       next_retry_at = CASE
+                           WHEN $6::timestamptz IS NULL OR next_retry_at = $6 THEN $3::timestamptz
+                           ELSE next_retry_at END,
+                       resolution_notes = COALESCE($5, resolution_notes)
+                   WHERE id = $1 AND NOT resolved AND is_retriable""",
+                record_id, error_message, None if park else next_retry_at, park, resolution_notes,
+                lease_ends_at,
+            )
+
+    async def release_redrivable(self, records: Sequence[DeadLetterRecord]) -> None:
+        """End the lease of records that were not redriven (see ``DLQStore``)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE event_dead_letter AS letter SET next_retry_at = claimed.due_at
+                   FROM unnest($1::uuid[], $2::timestamptz[], $3::timestamptz[])
+                       AS claimed(id, due_at, lease_ends_at)
+                   WHERE letter.id = claimed.id AND letter.next_retry_at = claimed.lease_ends_at
+                     AND NOT letter.resolved AND letter.is_retriable""",
+                [record.id for record in records], [record.next_retry_at for record in records],
+                [record.lease_ends_at for record in records],
+            )
+
+    async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
+        """Count unresolved records per consumer group."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT consumer_group, COUNT(*) AS cnt FROM event_dead_letter
+                   WHERE NOT resolved AND consumer_group = ANY($1::text[])
+                   GROUP BY consumer_group""",
+                list(groups),
+            )
+        return dict.fromkeys(groups, 0) | {row["consumer_group"]: row["cnt"] for row in rows}
 
     @staticmethod
     def _row_to_record(row: Any) -> DeadLetterRecord:

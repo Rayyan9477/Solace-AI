@@ -372,7 +372,7 @@ async def test_mvp_136_failing_rows_ahead_of_a_crisis_row_do_not_block_it(poison
     outbox, producer = InMemoryOutboxStore(), _TopicDownProducer()
     pub = await _publisher(producer, outbox, 0, dlq_store=DeadLetterStore())
     for i in range(poison):
-        await outbox.save(_row("solace.bad", age_seconds=100 - i))
+        await outbox.save(_retried("solace.bad", age_seconds=100 - i, due_seconds_ago=100 - i))
     crisis = _row("solace.safety", age_seconds=1)
     await outbox.save(crisis)
     for _ in range(poison + 1):
@@ -417,11 +417,13 @@ def _bad_key(age_seconds: float) -> OutboxRecord:
 @pytest.mark.parametrize("batch_size", [1, 100])
 @pytest.mark.parametrize("retry_count", [1, 12])
 async def test_mvp_136_a_retried_crisis_row_is_sent_while_new_failing_rows_keep_arriving(batch_size, retry_count):
-    """In one topic only the rows due before it go first; an endless feed of undeliverable rows must not hold it back."""
+    """In one topic only the retries due before it go first; an endless feed of undeliverable rows must not hold it back."""
     outbox = InMemoryOutboxStore()
     pub = await _publisher(_KeyDownProducer(), outbox, 0, dlq_store=DeadLetterStore())
     for age in (5, 4, 3):
-        await outbox.save(_bad_key(age))
+        failing = _retried("solace.safety", age_seconds=age, due_seconds_ago=age)
+        failing.partition_key = "bad"
+        await outbox.save(failing)
     crisis = _retried("solace.safety", age_seconds=60, due_seconds_ago=1, retry_count=retry_count)
     await outbox.save(crisis)
     flushes = 0
@@ -496,8 +498,8 @@ async def test_mvp_136_a_healthy_row_waits_for_no_send_of_the_topics_known_to_fa
     outbox, bad = InMemoryOutboxStore(), ("solace.a", "solace.b", "solace.c")
     producer = _TopicsDownProducer(*bad)
     pub = await _publisher(producer, outbox, 0, dlq_store=DeadLetterStore())
-    for topic in bad * 5:
-        await outbox.save(_row(topic, 60))
+    for topic in bad * 5:  # retries only: a failing topic with new rows too gets a second send (WS-06.7)
+        await outbox.save(_retried(topic, 60, 60))
     for _ in range(12):
         producer.attempts.clear()
         await pub.flush_outbox()

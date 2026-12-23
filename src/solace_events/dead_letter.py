@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol, Sequence
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -151,6 +151,8 @@ class DeadLetterRecord(BaseModel):
     resolved: bool = Field(default=False)
     resolved_at: datetime | None = Field(default=None)
     resolution_notes: str | None = Field(default=None)
+    # Set only on the records ``claim_redrivable`` returns: until when the caller holds them. Not stored.
+    lease_ends_at: datetime | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(frozen=False)
 
@@ -258,6 +260,51 @@ class DLQStore(Protocol):
     async def count_by_topic(self) -> dict[str, int]: ...
     async def count_unresolved(self) -> int: ...
 
+    async def claim_redrivable(
+        self, groups: Sequence[str], limit: int, lease_seconds: float
+    ) -> list[DeadLetterRecord]:
+        """Lease up to ``limit`` due, unresolved, retriable records of ``groups``, oldest due first.
+
+        A leased record is not due again until ``lease_seconds`` have passed, so two reapers never
+        hold the same one; a reaper that dies loses it to the next claim after that. The returned
+        records carry the ``next_retry_at`` from before the claim, for ``release_redrivable``, and the end
+        of the lease in ``lease_ends_at``, which identifies the claim.
+        """
+        ...
+
+    async def record_redrive_failure(
+        self,
+        record_id: UUID,
+        error_message: str,
+        next_retry_at: datetime | None,
+        park: bool,
+        *,
+        resolution_notes: str | None = None,
+        lease_ends_at: datetime | None = None,
+    ) -> None:
+        """Count a failed redrive in ``redrive_count`` and make the record due at ``next_retry_at``.
+
+        ``park`` ends its redrives instead (``is_retriable=False``): it stays unresolved, and so
+        alertable, and ``resolution_notes`` says why. A record that is resolved or already parked
+        is left alone: the caller's lease ran out and another reaper settled it. With ``lease_ends_at``
+        (of the claimed record), a record that was claimed again since keeps the ``next_retry_at`` it has
+        now, so the lease of its new owner stays; the failure is still counted.
+        """
+        ...
+
+    async def release_redrivable(self, records: Sequence[DeadLetterRecord]) -> None:
+        """End the lease of claimed records that were not redriven, where it is still the caller's.
+
+        Each gets the ``next_retry_at`` it had before the claim (the one it carries) and so its
+        place in the claim order: due from now, it would go behind the backlog it was ahead of. A record
+        that was claimed again since is left alone: it would be handled twice at the same time.
+        """
+        ...
+
+    async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
+        """Unresolved records (parked ones included) per group; 0 for a group without any."""
+        ...
+
 
 class DeadLetterStore:
     """In-memory store for dead letter records (for testing and development)."""
@@ -309,6 +356,7 @@ class DeadLetterStore:
         async with self._lock:
             if record_id in self._records:
                 self._records[record_id].resolved = True
+                self._records[record_id].resolved_at = datetime.now(timezone.utc)
                 self._records[record_id].resolution_notes = notes
                 logger.info("DLQ record resolved", record_id=str(record_id))
 
@@ -331,6 +379,67 @@ class DeadLetterStore:
         """Count unresolved records."""
         async with self._lock:
             return sum(1 for r in self._records.values() if not r.resolved)
+
+    async def claim_redrivable(
+        self, groups: Sequence[str], limit: int, lease_seconds: float
+    ) -> list[DeadLetterRecord]:
+        """Lease due records for a redrive (see ``DLQStore``). Returns copies, as Postgres does."""
+        async with self._lock:
+            now = datetime.now(timezone.utc)
+            due = [
+                r for r in self._records.values()
+                if r.consumer_group in groups and r.is_retriable and not r.resolved
+                and (r.next_retry_at is None or r.next_retry_at <= now)
+            ]
+            due.sort(key=lambda r: (r.next_retry_at is not None, r.next_retry_at or r.dlq_entry_at,
+                                    r.dlq_entry_at))
+            lease_ends_at = now + timedelta(seconds=lease_seconds)
+            claimed = [r.model_copy(update={"lease_ends_at": lease_ends_at}) for r in due[:limit]]
+            for record in due[:limit]:
+                record.next_retry_at = lease_ends_at
+            return claimed
+
+    def _open(self, record_id: UUID) -> DeadLetterRecord | None:
+        """The record, unless it is resolved or parked."""
+        record = self._records.get(record_id)
+        return record if record and record.is_retriable and not record.resolved else None
+
+    async def record_redrive_failure(
+        self,
+        record_id: UUID,
+        error_message: str,
+        next_retry_at: datetime | None,
+        park: bool,
+        *,
+        resolution_notes: str | None = None,
+        lease_ends_at: datetime | None = None,
+    ) -> None:
+        """Schedule the next redrive after a failed one, or park the record (see ``DLQStore``)."""
+        async with self._lock:
+            record = self._open(record_id)
+            if record is None:
+                return
+            record.redrive_count += 1
+            record.error_message = error_message
+            record.last_failure_at = datetime.now(timezone.utc)
+            if lease_ends_at in (None, record.next_retry_at):
+                record.next_retry_at = None if park else next_retry_at
+            record.is_retriable = not park
+            record.resolution_notes = resolution_notes or record.resolution_notes
+
+    async def release_redrivable(self, records: Sequence[DeadLetterRecord]) -> None:
+        """End the lease of records that were not redriven (see ``DLQStore``)."""
+        async with self._lock:
+            for claimed in records:
+                record = self._open(claimed.id)
+                if record and claimed.lease_ends_at and record.next_retry_at == claimed.lease_ends_at:
+                    record.next_retry_at = claimed.next_retry_at
+
+    async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
+        """Count unresolved records per consumer group."""
+        async with self._lock:
+            open_groups = [r.consumer_group for r in self._records.values() if not r.resolved]
+            return {group: open_groups.count(group) for group in groups}
 
     def clear(self) -> None:
         """Clear all records (for testing)."""

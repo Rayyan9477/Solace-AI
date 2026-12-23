@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 231 | 3 | 0 | 1 | 99 | 0 | 0 | 334 |
+| Tasks | 230 | 3 | 0 | 1 | 100 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 22 / 34 | 11 / 35 | 4 | 0 |
+| W1 | 23 / 34 | 11 / 35 | 4 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -31,7 +31,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-03 | 8 / 21 |
 | WS-04 | 8 / 17 |
 | WS-05 | 10 / 23 |
-| WS-06 | 6 / 14 |
+| WS-06 | 7 / 14 |
 | WS-07 | 6 / 12 |
 | WS-08 | 0 / 21 |
 | WS-09 | 7 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 88 of 351 covered entries fixed (all their tasks done); 28 partly done.
+**Register entries:** 90 of 351 covered entries fixed (all their tasks done); 28 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -156,8 +156,8 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-06.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-065-transactional-outbox-publishconn-and-jsonb-parameters-passed-as-objects) | Transactional outbox publish(conn=) and JSONB parameters passed as objects | medium | safety-critical | Opus | yes | WS-06.3 | MVP-132, MVP-267 | `done` | tree 76ed0ec; 1 fix round(s); solace_events 307, realinfra event-plane 16 passed |
 | [WS-06.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-066-outbox-claims-claim-tokens-guarded-transitions-release-on-cancel-and-bookkeeping-failure-batch-circuit-break-poller-error-backoff-graceful-stop) | Outbox claims: claim tokens, guarded transitions, release on cancel and bookkeeping failure, batch circuit-break, poller error backoff, graceful stop | medium | safety-critical | Opus | yes | WS-06.5 | MVP-136, MVP-264, MVP-268 | `done` | tree 54698cf; 3 fix round(s); solace_events 415, realinfra event-plane 36, notification 371, analytics 198, user 423 passed, safety only B-1 red |
 | [WS-06.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-064-consume-loop-per-message-isolation-raw-bytes-decoding-seek-back-on-uncommittable-messages-commit-failure-recovery-partitions-processed-concurrently-proven-on-real-kafka) | Consume loop: per-message isolation, raw-bytes decoding, seek-back on uncommittable messages, commit-failure recovery, partitions processed concurrently, proven on real Kafka | blocker | safety-critical | Opus | yes | WS-06.3 | MVP-007, MVP-135 | `done` | tree 20d6426; 1 fix round(s); solace_events 359, realinfra event-plane 25, notification 316, analytics 198 passed |
-| [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `in-progress` | cloud lane 2026-12-23 (worktree) |
-| [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `todo` |  |
+| [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `done` | tree 2c9463b; 3 fix round(s); solace_events 496, realinfra event-plane 47, notification 549, analytics 198 passed, safety only B-1 red |
+| [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-09.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-093-generate-raises-llmunavailableerror-and-the-fallback-path-returns-llmresult) | generate() raises LLMUnavailableError and the fallback path returns LLMResult | medium | standard | Sonnet | no | - | MVP-139 | `done` | 4a5a0ac; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.3-report.md; review PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `todo` |  |
 | [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `done` | ffae041; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.18-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 3 raised, 2 confirmed, 1 fix round(s), 0 parked |

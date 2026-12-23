@@ -73,6 +73,7 @@ from .publisher import (
     OutboxStore,
     create_publisher,
 )
+from .reaper import DLQReaper, ReaperStats, outbox_requeuer
 from .schemas import (
     EVENT_REGISTRY,
     AssessmentCompletedEvent,
@@ -176,6 +177,10 @@ __all__ = [
     "RetryStrategy",
     "create_dead_letter_handler",
     "get_dlq_topic",
+    # DLQ reaper
+    "DLQReaper",
+    "ReaperStats",
+    "outbox_requeuer",
     # Errors
     "EventPlaneError",
     "RetryableEventError",
