@@ -407,3 +407,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.12) WS-05.21 / E2E owner: prove the verification mail on a live stack, then drop verify_email_via_sql.
 - [ ] (from WS-13.12) WS-12.9: safety-service's call to /send has no token and stays 401. The permission was not granted to safety; delete the call.
 - [ ] (from WS-13.12) WS-13 or WS-14 follow-up: align the user-service request timeout (10 s) with the email channel's retry budget.
+- [ ] (from WS-17.4) WS-07.9: memory GET /status now requires service:read:memory, and find_unguarded_service_routes(memory app) is empty.
+- [ ] (from WS-17.4) WS-17.17 and WS-17.18: the fixtures memory_service_inmem and memory_api are in the memory conftest. memory_api overrides get_current_user; for real tokens copy the token_client pattern in test_mvp_059_api_ownership.py.
+- [ ] (from WS-17.4) WS-17.12: move _require_session_owner from api.py into MemoryService (SessionOwnershipError mapped to 404 'Session not found') and drop the private attribute access. The HTTP tests already pin the behaviour.
+- [ ] (from WS-17.4) WS-17.13: /retrieve already logs query_present and query_length, and no memory API route logs request free text. The exception text in domain and repository logs is still open.
+- [ ] (from WS-17.4) WS-07.9: memory GET /status requires READ_MEMORY, now pinned with personality-service.

@@ -1,0 +1,641 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.4-report.md b/docs/mvp/exec-state/reports/WS-17.4-report.md
+new file mode 100644
+index 0000000..614c900
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.4-report.md
+@@ -0,0 +1,88 @@
++# WS-17.4 report: the memory API authorizes the caller's own UUID
++
++Early W2 lane; held as a patch until the W1 barrier. Base tree `e43a02bdd1d098d2b85890125b69212057d1e7e8`.
++
++## Files
++
++- `services/memory_service/src/api.py`: `_authorize(current_user, subject_user_id, *, staff_roles)` is the first statement of the nine subject routes and compares ids as strings. DELETE passes `(Role.ADMIN.value,)`. `GET /status` uses `require_service_permission(ServicePermission.READ_MEMORY.value)`.
++- `services/memory_service/tests/conftest.py`: fixtures `memory_service_inmem` and `memory_api` appended; the WS-17.2 fixtures are unchanged.
++- `services/memory_service/tests/test_mvp_059_api_ownership.py`: new, 66 cases (the brief's block plus the readiness addenda).
++
++## Evidence
++
++- **RED** (before the change to `api.py`): `20 failed, 46 passed`.
++  - 18 failures are 403s on a user's own memory: every route with a user principal, and every route with a real obo token.
++  - 1 failure: `/status` answered 200 to notification-service, which has no `READ_MEMORY`.
++  - 1 failure: `find_unguarded_service_routes(app)` returned `['GET /api/v1/memory/status']`.
++  - The 46 passes are guards on behaviour that must not change (non-owner refusals, staff bypass, route list).
++- **GREEN:** `66 passed`.
++- **Mutation check** on a copy: 16 of 16 mutants killed (each `_authorize` call removed, authorize after the service call, clinician allowed on DELETE, no `str()`, no or fewer staff roles, obo bypass, wrong status permission).
++- **Regression:**
++  - `services/memory_service/tests`: 570 passed
++  - `tests/contracts`: 9 passed
++  - `tests/bootstrap`: 383 passed, 23 skipped
++  - `tests/build/test_mvp_038_lint_gate.py`: 4 passed
++  - `tests/build/test_import_roots.py`: 13 passed, 1 xfailed
++  - `tests/integration/test_session_lifecycle.py`: 9 passed
++- Ruff reports the same 6 findings in `api.py` before and after the change.
++
++## Proposed rulings
++
++1. The clinician and admin bypass stays as it is (D-21; WS-17.12 replaces it) - the brief and readiness ask for it, and RLS keeps running as the caller - from WS-17.5 on, staff access to another user's memory does not work until W3.
++2. `/status` requires `READ_MEMORY` here - the WS-07 request table assigns it to WS-17 and WS-07.9 fails without it - a monitor using the token of a service without that grant gets 403 (I found no caller in the repo).
++3. All nine routes share one 403 text, "Cannot access another user's memory" - the brief's `_authorize` signature has no message argument - a client that matched the old per-route texts would break (none found).
++4. (Superseded by fix round 1.) The missing session ownership check is not fixed here - WS-17.12 owns it and `domain/service.py` is not a declared file - see the first concern.
++
++## Concerns
++
++Fix round 1 closed both at the API layer; see that section for what remains.
++
++1. **This change makes a cross-user session hole reachable.** `MemoryService.end_session` and `add_message` find the active session by `session_id` alone. The 403 on every user call used to hide that.
++   - With the change, user B can send their own `user_id` with user A's `session_id`. I confirmed at the service level that this ends A's session and returns A's message count, and that B's message is appended to A's session. From the code, a summary and key topics of A's messages are returned too when the consolidation pipeline is wired.
++   - B needs A's session id, a random UUID4.
++   - The fix is WS-17.12 (W3). I recommend moving its `_require_session_owner` part to WS-17.5, which already edits both methods, before this patch reaches real users.
++2. `/retrieve` logs the raw query text, which now happens for ordinary users' calls. WS-17.13 (W3) owns the fix.
++
++## Hand-offs
++
++- WS-17.12: move the session ownership check into `MemoryService` (see fix round 1).
++- WS-07.9: memory `/status` is guarded.
++- WS-17.17 and WS-17.18: `memory_service_inmem` and `memory_api` exist. `memory_api` overrides `get_current_user`; for real tokens see `token_client` in the new test file.
++
++## Not verified
++
++- The live stack, and a real Postgres or Redis: the tests use the in-memory service. Obo tokens were real, signed with a test key.
++- The orchestrator and therapy provider contracts (WS-17.17, WS-17.18).
++
++## Fix round 1
++
++| Finding | Result |
++|---|---|
++| SPEC-1 (`/status` permission not pinned) | Closed. The test also asserts 200 for personality-service, which holds `READ_MEMORY` but not `WRITE_MEMORY`. |
++| IMPORTANT-1 and FASTAPI-1 (foreign `session_id`) | Closed for HTTP callers, in `api.py`. |
++| MINOR-1 and FASTAPI-2 (raw query in the log) | Closed, with the fields WS-17.13 specifies. |
++
++**What changed in `api.py`**
++
++- `_require_session_owner(memory_service, subject_user_id, session_id)` runs straight after `_authorize` in `/session/end`, `/session/message` and `/consolidate`. When the active session belongs to somebody other than the subject it answers 404 "Session not found", before any read, write, counter or log line. Staff get the same 404 when `user_id` and `session_id` name different users.
++- An id with no active session still passes, as WS-17.12 plans and as the orchestrator's uuid5 ids need.
++- `/retrieve` logs `query_present` and `query_length`. `/session/start` no longer logs `session_type`, which is an unlimited caller string (same defect class).
++
++**Why not in `domain/service.py`:** the findings propose it, but this round may edit only the declared files. The three routes are the only outside callers of these methods, and there is no `await` between the check and the service's own lookup, so the session cannot change in between. The cost is that `api.py` reads the private `_active_sessions` until WS-17.12 moves the check.
++
++**The other routes that take a `session_id`** (`/retrieve`, `/context`, `/store`) look records up by user first, so a foreign id reaches nothing of the other user. A guard test pins this.
++
++**Evidence**
++
++- **RED** on the round 0 code: `15 failed, 75 passed` (10 session cases, 5 log cases). SPEC-1 has no RED on the real code, because the code was already right; its proof is the `WRITE_MEMORY` mutant, which passed all 66 tests before and now fails.
++- **GREEN:** `90 passed`.
++- **Mutation check** on a copy: 9 of 9 killed (check removed from each route, check always true, unknown ids refused, 403 for 404, `WRITE_MEMORY` on `/status`, raw query logged, `session_type` logged).
++- **The security reviewer's two-user probe**, re-run with the pipeline from `main.build_memory_service`: B's message 404, B's end 404, then A's own end 200 with A's 2 messages and summary.
++- **Regression:** `services/memory_service/tests` 594 passed; `tests/contracts` 9 passed; `tests/bootstrap` 383 passed, 23 skipped. Ruff still reports only the 6 old findings in `api.py`.
++
++**Proposed ruling:** the session ownership check sits in `api.py` until WS-17.12 - `domain/service.py` is not declared here - a new caller that bypasses the API before then would not be checked.
++
++**What remains**
++
++1. An unknown id answers 200 or 201 and a foreign active one 404, so a caller can tell that an id is in use. They would have to know the random UUID4 already, and they learn nothing else. WS-17.12 plans the same answers.
++2. `domain/service.py`, `consolidation.py` and the repositories log `str(e)` on failures, and exception text could carry user text. I only searched for these lines and did not trace them; those files are not declared. WS-17.5 and WS-17.13 edit `service.py` next.
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index 3a4b48a..9287d0a 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -26,15 +26,19 @@ from solace_security.middleware import (
+     AuthenticatedService,
+     get_current_user,
+     get_current_user_optional,
+-    get_current_service,
+     require_roles,
+     require_permissions,
++    require_service_permission,
+ )
+ from solace_security import Role, Permission
++from solace_security.service_auth import ServicePermission
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter(tags=["memory"])
+ 
++# Roles that may read and write another user's memory (D-21) until WS-17.12 scopes them.
++_STAFF_ROLES = (Role.CLINICIAN.value, Role.ADMIN.value)
++
+ 
+ def get_memory_service(request: Request) -> MemoryService:
+     """Dependency to get memory service from app state."""
+@@ -44,6 +48,32 @@ def get_memory_service(request: Request) -> MemoryService:
+     return request.app.state.memory_service
+ 
+ 
++def _authorize(
++    current_user: AuthenticatedUser, subject_user_id: UUID, *, staff_roles: tuple[str, ...]
++) -> None:
++    """403 unless the caller is the subject or holds one of ``staff_roles``.
++
++    The subject is a ``UUID`` and the principal's id a ``str``, so both are compared as
++    strings (MVP-059). Call it first in a handler, before any log line or service call.
++    """
++    if str(subject_user_id) == str(current_user.user_id) or current_user.has_any_role(list(staff_roles)):
++        return
++    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's memory")
++
++
++def _require_session_owner(memory_service: MemoryService, subject_user_id: UUID, session_id: UUID) -> None:
++    """404 when the active session belongs to somebody other than the subject.
++
++    The service finds an active session by its id alone, so the subject that ``_authorize``
++    accepted says nothing about the session. Call it straight after ``_authorize``. An id
++    without an active session passes: callers may use one that was never started here.
++    WS-17.12 moves this check into ``MemoryService``.
++    """
++    session = memory_service._active_sessions.get(session_id)
++    if session is not None and session.user_id != subject_user_id:
++        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
++
++
+ @router.post("/store", response_model=StoreMemoryResponse, status_code=status.HTTP_201_CREATED)
+ async def store_memory(
+     request: StoreMemoryRequest,
+@@ -51,9 +81,7 @@ async def store_memory(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> StoreMemoryResponse:
+     """Store a memory record to the specified tier."""
+-    # Verify user can only store memories for themselves (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot store memories for other users")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("store_memory_requested", user_id=str(request.user_id), tier=request.tier.value,
+                 authenticated_user=str(current_user.user_id))
+     result = await memory_service.store_memory(
+@@ -76,10 +104,9 @@ async def retrieve_memories(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> RetrieveMemoryResponse:
+     """Retrieve memories based on query and filters."""
+-    # Verify user can only retrieve their own memories (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot retrieve other user's memories")
+-    logger.info("retrieve_memories_requested", user_id=str(request.user_id), query=request.query,
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
++    logger.info("retrieve_memories_requested", user_id=str(request.user_id),
++                query_present=request.query is not None, query_length=len(request.query or ""),
+                 authenticated_user=str(current_user.user_id))
+     result = await memory_service.retrieve_memories(
+         user_id=request.user_id, session_id=request.session_id,
+@@ -107,9 +134,7 @@ async def assemble_context(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> ContextAssemblyResponse:
+     """Assemble context for LLM within token budget."""
+-    # Verify user can only access their own context (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's context")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("context_assembly_requested", user_id=str(request.user_id),
+                 token_budget=request.token_budget, authenticated_user=str(current_user.user_id))
+     result = await memory_service.assemble_context(
+@@ -134,11 +159,9 @@ async def start_session(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> SessionStartResponse:
+     """Start a new session for user."""
+-    # Verify user can only start sessions for themselves (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot start sessions for other users")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("session_start_requested", user_id=str(request.user_id),
+-                session_type=request.session_type, authenticated_user=str(current_user.user_id))
++                authenticated_user=str(current_user.user_id))
+     result = await memory_service.start_session(
+         user_id=request.user_id, session_type=request.session_type,
+         initial_context=request.initial_context,
+@@ -158,9 +181,8 @@ async def end_session(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> SessionEndResponse:
+     """End a session and optionally trigger consolidation."""
+-    # Verify user can only end their own sessions (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot end other user's sessions")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
++    _require_session_owner(memory_service, request.user_id, request.session_id)
+     logger.info("session_end_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     result = await memory_service.end_session(
+@@ -183,9 +205,8 @@ async def add_message(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> AddMessageResponse:
+     """Add a message to the current session."""
+-    # Verify user can only add messages to their own sessions (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot add messages to other user's sessions")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
++    _require_session_owner(memory_service, request.user_id, request.session_id)
+     logger.info("add_message_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), role=request.role,
+                 authenticated_user=str(current_user.user_id))
+@@ -210,9 +231,8 @@ async def trigger_consolidation(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> ConsolidationResponse:
+     """Trigger memory consolidation pipeline for a session."""
+-    # Verify user can only consolidate their own sessions (unless clinician/admin)
+-    if request.user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot consolidate other user's sessions")
++    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
++    _require_session_owner(memory_service, request.user_id, request.session_id)
+     logger.info("consolidation_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     result = await memory_service.consolidate(
+@@ -239,9 +259,7 @@ async def get_user_profile(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> UserProfileResponse:
+     """Get user profile from memory."""
+-    # Verify user can only access their own profile (unless clinician/admin)
+-    if user_id != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's profile")
++    _authorize(current_user, user_id, staff_roles=_STAFF_ROLES)
+     logger.info("user_profile_requested", user_id=str(user_id), authenticated_user=str(current_user.user_id))
+     result = await memory_service.get_user_profile(
+         user_id=user_id, include_knowledge_graph=include_knowledge_graph,
+@@ -260,11 +278,12 @@ async def get_user_profile(
+ @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def get_service_status(
+     memory_service: MemoryService = Depends(get_memory_service),
+-    _service: AuthenticatedService = Depends(get_current_service),
++    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.READ_MEMORY.value)),
+ ) -> dict[str, Any]:
+     """Get memory service status and statistics.
+ 
+-    REV-09: gated behind service auth (no unauthenticated operational leak).
++    REV-09: gated behind service auth (no unauthenticated operational leak); the calling
++    service must be granted ``service:read:memory``.
+     """
+     return await memory_service.get_status()
+ 
+@@ -276,9 +295,8 @@ async def delete_user_data(
+     memory_service: MemoryService = Depends(get_memory_service),
+ ) -> Response:
+     """Delete all memory data for a user (GDPR compliance)."""
+-    # Only allow self-deletion or admin deletion
+-    if user_id != current_user.user_id and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete other user's data without admin role")
++    # Only self-deletion or admin deletion
++    _authorize(current_user, user_id, staff_roles=(Role.ADMIN.value,))
+     logger.info("user_data_deletion_requested", user_id=str(user_id),
+                 authenticated_user=str(current_user.user_id))
+     await memory_service.delete_user_data(user_id=user_id)
+diff --git a/services/memory_service/tests/conftest.py b/services/memory_service/tests/conftest.py
+index 44686b1..166255d 100644
+--- a/services/memory_service/tests/conftest.py
++++ b/services/memory_service/tests/conftest.py
+@@ -1,18 +1,28 @@
+-"""Shared fixtures for memory-service tests (WS-17.2).
++"""Shared fixtures for memory-service tests (WS-17.2, WS-17.4).
+ 
+ ``recording_cpm`` replaces the shared ConnectionPoolManager's ``acquire`` /
+ ``transaction`` / ``close_pool`` / ``close_all_pools`` with recorders, so the
+ repository can be exercised without a real Postgres.
++
++``memory_service_inmem`` is a real ``MemoryService`` with no stores, and ``memory_api`` serves
++it over HTTP to a chosen principal.
+ """
+ from __future__ import annotations
+ 
+-from collections.abc import AsyncIterator
++from collections.abc import AsyncIterator, Callable
+ from contextlib import asynccontextmanager
+ from typing import Any
+ 
+ import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
+ 
++from services.memory_service.src.api import router
++from services.memory_service.src.domain.models import MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
+ 
+ 
+ class RecordingConnection:
+@@ -76,3 +86,25 @@ def recording_cpm(monkeypatch: pytest.MonkeyPatch) -> RecordingPoolManager:
+     monkeypatch.setattr(ConnectionPoolManager, "close_pool", _close_pool)
+     monkeypatch.setattr(ConnectionPoolManager, "close_all_pools", _close_all_pools)
+     return recorder
++
++
++@pytest.fixture
++def memory_service_inmem() -> MemoryService:
++    """A real memory service with no stores, automatic consolidation or decay."""
++    return MemoryService(MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False))
++
++
++@pytest.fixture
++def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]:
++    """``memory_api(user_id, roles=None)``: a client whose requests come from that user."""
++
++    def _client(user_id: str, roles: list[str] | None = None) -> TestClient:
++        app = FastAPI()
++        app.include_router(router, prefix="/api/v1/memory")
++        app.state.memory_service = memory_service_inmem
++        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"]
++        )
++        return TestClient(app)
++
++    return _client
+diff --git a/services/memory_service/tests/test_mvp_059_api_ownership.py b/services/memory_service/tests/test_mvp_059_api_ownership.py
+new file mode 100644
+index 0000000..30861ac
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_059_api_ownership.py
+@@ -0,0 +1,298 @@
++"""MVP-059: a user's own token reaches their own memory (WS-17.4)."""
++from __future__ import annotations
++
++from unittest.mock import MagicMock
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.memory_service.src import api as api_module
++from services.memory_service.src.api import router
++from services.memory_service.src.domain import service as service_module
++from services.memory_service.src.domain.consolidation import ConsolidationPipeline
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.main import app as service_app
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.middleware import find_unguarded_service_routes
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++
++OWN_ROUTES = [
++    ("/api/v1/memory/context", lambda u: {"user_id": u, "current_message": "synthetic hello"}),
++    ("/api/v1/memory/store", lambda u: {"user_id": u, "content": "synthetic note"}),
++    ("/api/v1/memory/retrieve", lambda u: {"user_id": u}),
++    ("/api/v1/memory/session/start", lambda u: {"user_id": u}),
++    ("/api/v1/memory/session/end", lambda u: {"user_id": u, "session_id": str(uuid4())}),
++    ("/api/v1/memory/session/message",
++     lambda u: {"user_id": u, "session_id": str(uuid4()), "role": "user", "content": "synthetic"}),
++    ("/api/v1/memory/consolidate", lambda u: {"user_id": u, "session_id": str(uuid4())}),
++]
++
++# Every route that names a subject, as (method, path of that subject, body for that subject).
++SUBJECT_ROUTES = [
++    *(("POST", lambda _u, path=path: path, body) for path, body in OWN_ROUTES),
++    ("GET", lambda u: f"/api/v1/memory/profile/{u}", lambda _u: None),
++    ("DELETE", lambda u: f"/api/v1/memory/user/{u}", lambda _u: None),
++]
++SUBJECT_IDS = ["context", "store", "retrieve", "session-start", "session-end", "session-message",
++               "consolidate", "profile", "delete"]
++STAFF_ROUTES = SUBJECT_ROUTES[:-1]
++STAFF_IDS = SUBJECT_IDS[:-1]
++
++
++def _call(client: TestClient, route, subject: str, **kwargs):
++    method, path, body = route
++    return client.request(method, path(subject), json=body(subject), **kwargs)
++
++
++def _assert_refused_before_the_service(client: TestClient, route, **kwargs) -> None:
++    """The call is a 403 and the memory service is never reached."""
++    service = MagicMock(spec=MemoryService)
++    client.app.state.memory_service = service
++    response = _call(client, route, str(uuid4()), **kwargs)
++    assert response.status_code == 403, response.text
++    assert service.mock_calls == []
++
++
++@pytest.mark.parametrize("path,body", OWN_ROUTES)
++def test_mvp_059_own_user_token_is_not_forbidden(memory_api, path, body) -> None:
++    user_id = str(uuid4())
++    response = memory_api(user_id).post(path, json=body(user_id))
++    assert response.status_code in (200, 201), response.text
++
++
++def test_mvp_059_own_profile_and_self_delete(memory_api) -> None:
++    user_id = str(uuid4())
++    client = memory_api(user_id)
++    assert client.get(f"/api/v1/memory/profile/{user_id}").status_code == 200
++    assert client.delete(f"/api/v1/memory/user/{user_id}").status_code == 204
++
++
++def test_mvp_059_another_users_memory_is_still_forbidden(memory_api) -> None:
++    client = memory_api(str(uuid4()))
++    assert client.post("/api/v1/memory/context", json={"user_id": str(uuid4())}).status_code == 403
++
++
++# --- Beyond the brief's block: the W2 readiness addenda ---
++
++
++def test_mvp_059_every_route_with_a_subject_is_listed_here() -> None:
++    """A new memory route must join SUBJECT_ROUTES, or be /status."""
++    placeholder = "{user_id}"
++    listed = {(method, path(placeholder)) for method, path, _body in SUBJECT_ROUTES}
++    served = {(method, f"/api/v1/memory{route.path}") for route in router.routes for method in route.methods}
++    assert served == listed | {("GET", "/api/v1/memory/status")}
++
++
++@pytest.mark.parametrize("roles", [["user"], ["therapist"]], ids=lambda r: r[0])
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_mvp_059_a_non_owner_is_refused_on_every_route(memory_api, route, roles) -> None:
++    _assert_refused_before_the_service(memory_api(str(uuid4()), roles), route)
++
++
++def test_mvp_059_a_principal_that_is_not_a_uuid_is_refused(memory_api) -> None:
++    for route in SUBJECT_ROUTES:
++        _assert_refused_before_the_service(memory_api("not-a-uuid"), route)
++
++
++@pytest.mark.parametrize("role", ["clinician", "admin"])
++@pytest.mark.parametrize("route", STAFF_ROUTES, ids=STAFF_IDS)
++def test_mvp_059_the_staff_bypass_is_unchanged_until_ws_17_12(memory_api, route, role) -> None:
++    response = _call(memory_api(str(uuid4()), [role]), route, str(uuid4()))
++    assert response.status_code in (200, 201), response.text
++
++
++def test_mvp_059_a_clinician_cannot_delete_another_user_but_an_admin_can(memory_api, memory_service_inmem) -> None:
++    patient = str(uuid4())
++    stored = _call(memory_api(patient), SUBJECT_ROUTES[1], patient)
++    assert stored.status_code == 201, stored.text
++    path = f"/api/v1/memory/user/{patient}"
++    assert memory_api(str(uuid4()), ["clinician"]).delete(path).status_code == 403
++    assert UUID(patient) in memory_service_inmem._tier_3_session
++    assert memory_api(str(uuid4()), ["admin"]).delete(path).status_code == 204
++    assert UUID(patient) not in memory_service_inmem._tier_3_session
++
++
++# --- Real tokens through the real get_current_user and get_current_service ---
++
++
++@pytest.fixture
++def token_client(memory_service_inmem, monkeypatch) -> TestClient:
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/memory")
++    app.state.memory_service = memory_service_inmem
++    return TestClient(app)
++
++
++def _service_headers(service: str, on_behalf_of: str | None = None) -> dict[str, str]:
++    tokens = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=service))
++    return {"Authorization": f"Bearer {tokens.create_service_token(service, on_behalf_of=on_behalf_of).token}"}
++
++
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_mvp_059_an_obo_call_reaches_the_user_it_acts_for(token_client, route) -> None:
++    user_id = str(uuid4())
++    response = _call(token_client, route, user_id, headers=_service_headers("orchestrator-service", user_id))
++    assert response.status_code in (200, 201, 204), response.text
++
++
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_mvp_059_an_obo_call_reaches_no_other_user(token_client, route) -> None:
++    _assert_refused_before_the_service(
++        token_client, route, headers=_service_headers("orchestrator-service", str(uuid4())))
++
++
++def test_ws_17_4_status_needs_the_read_memory_permission(token_client) -> None:
++    # personality-service may read memory but not write it, so it pins which permission is asked for.
++    for reader in ("orchestrator-service", "personality-service"):
++        allowed = token_client.get("/api/v1/memory/status", headers=_service_headers(reader))
++        assert allowed.status_code == 200, f"{reader}: {allowed.text}"
++    refused = token_client.get("/api/v1/memory/status", headers=_service_headers("notification-service"))
++    assert refused.status_code == 403
++    assert "statistics" not in refused.text
++
++
++def test_ws_17_4_no_service_route_is_unguarded() -> None:
++    assert find_unguarded_service_routes(service_app) == []
++
++
++# --- Fix round 1: a session id in the body is a second reference to somebody's data ---
++
++A_TEXT = "SYNTHETIC I feel anxious about work since the move"
++B_TEXT = "SYNTHETIC text that belongs to the other user"
++SESSION_ROUTES = [
++    ("/api/v1/memory/session/end", {}),
++    ("/api/v1/memory/session/message", {"role": "user", "content": B_TEXT}),
++    ("/api/v1/memory/consolidate", {}),
++]
++SESSION_IDS = ["session-end", "session-message", "consolidate"]
++
++
++@pytest.fixture
++def live_session(memory_api, memory_service_inmem, monkeypatch) -> tuple[str, str]:
++    """User A and their active session with one message, on a service that writes summaries."""
++    monkeypatch.setattr(memory_service_inmem, "_consolidation_pipeline", ConsolidationPipeline())
++    owner = str(uuid4())
++    client = memory_api(owner)
++    session_id = client.post("/api/v1/memory/session/start", json={"user_id": owner}).json()["session_id"]
++    added = client.post("/api/v1/memory/session/message",
++                        json={"user_id": owner, "session_id": session_id, "role": "user", "content": A_TEXT})
++    assert added.status_code == 201, added.text
++    return owner, session_id
++
++
++@pytest.mark.parametrize("roles", [["user"], ["clinician"], ["admin"]], ids=lambda r: r[0])
++@pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
++def test_ws_17_4_another_users_session_is_not_found(
++    memory_api, memory_service_inmem, live_session, path, extra, roles
++) -> None:
++    owner, session_id = live_session
++    other = str(uuid4())
++    stats = dict(memory_service_inmem._stats)
++    response = memory_api(other, roles).post(path, json={"user_id": other, "session_id": session_id, **extra})
++    assert response.status_code == 404, response.text
++    assert response.json() == {"detail": "Session not found"}
++    # Nothing was read, written or counted, and A's session is as A left it.
++    assert memory_service_inmem._stats == stats
++    assert UUID(other) not in memory_service_inmem._tier_3_session
++    session = memory_service_inmem._active_sessions[UUID(session_id)]
++    assert [m.content for m in session.messages] == [A_TEXT]
++    ended = memory_api(owner).post("/api/v1/memory/session/end", json={"user_id": owner, "session_id": session_id})
++    assert ended.status_code == 200, ended.text
++    assert ended.json()["message_count"] == 1
++    assert "anxiety" in ended.json()["key_topics"]
++
++
++def test_ws_17_4_an_obo_call_cannot_use_another_users_session(token_client, live_session) -> None:
++    _owner, session_id = live_session
++    other = str(uuid4())
++    for path, extra in SESSION_ROUTES:
++        response = token_client.post(path, json={"user_id": other, "session_id": session_id, **extra},
++                                     headers=_service_headers("orchestrator-service", other))
++        assert response.status_code == 404, f"{path}: {response.text}"
++
++
++@pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
++def test_ws_17_4_the_session_owner_and_staff_acting_for_them_are_served(
++    memory_api, live_session, path, extra
++) -> None:
++    owner, session_id = live_session
++    body = {"user_id": owner, "session_id": session_id, **extra}
++    # /session/end removes the session, and the second call then meets an id nobody holds: also served.
++    for client in (memory_api(str(uuid4()), ["clinician"]), memory_api(owner)):
++        response = client.post(path, json=body)
++        assert response.status_code in (200, 201), response.text
++
++
++@pytest.mark.parametrize("path,extra", [
++    ("/api/v1/memory/retrieve", {}),
++    ("/api/v1/memory/context", {"current_message": "synthetic hello"}),
++    ("/api/v1/memory/store", {"content": B_TEXT}),
++], ids=["retrieve", "context", "store"])
++def test_ws_17_4_a_session_filter_never_leaves_the_callers_own_records(
++    memory_api, memory_service_inmem, live_session, path, extra
++) -> None:
++    """These routes look records up by user first, so a foreign session id finds nothing of A's."""
++    owner, session_id = live_session
++    other = str(uuid4())
++    response = memory_api(other).post(path, json={"user_id": other, "session_id": session_id, **extra})
++    assert response.status_code in (200, 201), response.text
++    assert A_TEXT not in response.text
++    assert [r.content for r in memory_service_inmem._tier_3_session[UUID(owner)]] == [A_TEXT]
++    assert len(memory_service_inmem._active_sessions[UUID(session_id)].messages) == 1
++
++
++# --- Fix round 1: no route logs the caller's free text ---
++
++
++class _RecordingLogger:
++    def __init__(self) -> None:
++        self.calls: list[tuple[str, dict]] = []
++
++    def __getattr__(self, _level):
++        return lambda event, **fields: self.calls.append((event, fields))
++
++
++FREE_TEXT = "SYNTHETIC-FREE-TEXT"
++TEXT_ROUTES = [
++    ("/api/v1/memory/retrieve", {"query": FREE_TEXT}),
++    ("/api/v1/memory/context", {"current_message": FREE_TEXT, "retrieval_query": FREE_TEXT,
++                                "priority_topics": [FREE_TEXT]}),
++    ("/api/v1/memory/store", {"content": FREE_TEXT, "content_type": FREE_TEXT, "metadata": {"note": FREE_TEXT}}),
++    ("/api/v1/memory/session/start", {"session_type": FREE_TEXT, "initial_context": {"note": FREE_TEXT}}),
++    ("/api/v1/memory/session/message",
++     {"session_id": str(uuid4()), "role": "user", "content": FREE_TEXT, "emotion_detected": FREE_TEXT,
++      "metadata": {"note": FREE_TEXT}}),
++]
++
++
++@pytest.mark.parametrize("path,extra", TEXT_ROUTES, ids=["retrieve", "context", "store", "session-start",
++                                                         "session-message"])
++def test_ws_17_4_no_route_logs_the_callers_free_text(memory_api, monkeypatch, path, extra) -> None:
++    log = _RecordingLogger()
++    monkeypatch.setattr(api_module, "logger", log)
++    monkeypatch.setattr(service_module, "logger", log)
++    user_id = str(uuid4())
++    response = memory_api(user_id).post(path, json={"user_id": user_id, **extra})
++    assert response.status_code in (200, 201), response.text
++    assert log.calls
++    assert FREE_TEXT not in repr(log.calls)
++
++
++@pytest.mark.parametrize("query,present,length", [(None, False, 0), ("", True, 0), ("synthetic", True, 9)])
++def test_ws_17_4_retrieve_logs_only_the_shape_of_the_query(memory_api, monkeypatch, query, present, length) -> None:
++    log = _RecordingLogger()
++    monkeypatch.setattr(api_module, "logger", log)
++    user_id = str(uuid4())
++    assert memory_api(user_id).post("/api/v1/memory/retrieve",
++                                    json={"user_id": user_id, "query": query}).status_code == 200
++    [(event, fields)] = log.calls
++    assert event == "retrieve_memories_requested"
++    assert fields == {"user_id": user_id, "authenticated_user": user_id,
++                      "query_present": present, "query_length": length}

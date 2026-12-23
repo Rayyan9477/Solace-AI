@@ -13,14 +13,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 202 | 7 | 9 | 1 | 115 | 0 | 0 | 334 |
+| Tasks | 200 | 8 | 10 | 1 | 115 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 31 / 34 | 17 / 35 | 12 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 4 | 0 |
-| W3 | 0 / 24 | 0 / 40 | 1 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 5 | 0 |
+| W3 | 0 / 24 | 0 / 40 | 2 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
 
@@ -282,7 +282,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-11.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-118-pooled-agent-transport-per-hop-timeout-no-unsafe-retries-correlation-headers-on-every-hop) | Pooled agent transport: per-hop timeout, no unsafe retries, correlation headers on every hop | medium | standard | Sonnet | no | WS-11.7 | MVP-159, MVP-162, MVP-293, MVP-356 | `todo` |  |
 | [WS-15.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-159-durable-treatment-plans-cas-rebase-on-a-missing-key-and-risk-persisted-at-session-end) | Durable treatment plans, CAS rebase on a missing key and risk persisted at session end | medium | standard | Opus | yes | WS-15.7, WS-15.8 | MVP-190, MVP-192, MVP-196 | `todo` |  |
 | [WS-16.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-169-encrypted-capped-diagnosis-session-blobs-in-redis) | Encrypted, capped diagnosis session blobs in Redis | low | security-critical | Opus | no | WS-16.8 | MVP-252 | `todo` |  |
-| [WS-17.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-174-the-memory-api-authorizes-the-callers-own-uuid-http-level-tests) | The memory API authorizes the caller's own UUID; HTTP-level tests | high | security-critical | Opus | no | - | MVP-059 | `in-progress` | early W2 lane; held until the W1 barrier |
+| [WS-17.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-174-the-memory-api-authorizes-the-callers-own-uuid-http-level-tests) | The memory API authorizes the caller's own UUID; HTTP-level tests | high | security-critical | Opus | no | - | MVP-059 | `review` | built and reviewed clean, tree ab29137; held patch until the W1 barrier |
 | [WS-18.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-185-persist-first-then-cache-a-failed-durable-write-changes-nothing-and-is-reported) | Persist first, then cache: a failed durable write changes nothing and is reported | low | standard | Sonnet | no | WS-18.4 | MVP-304 | `todo` |  |
 | [WS-08.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-086-atomic-refresh-rotation-with-a-30-second-grace-for-an-exact-retry-reuse-after-the-grace-revokes-only-that-session) | Atomic refresh rotation with a 30-second grace for an exact retry; reuse after the grace revokes only that session | medium | security-critical | Opus | yes | WS-08.5 | MVP-224 | `todo` |  |
 | [WS-11.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-119-therapy-provider-contract-and-session-lifecycle) | Therapy provider contract and session lifecycle | blocker | safety-critical | Opus | no | WS-11.7, WS-11.8 | MVP-022, MVP-078 | `todo` |  |
@@ -302,7 +302,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-16.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1611-the-diagnosis-crisis-vignette-runs-the-real-step-1-and-asserts-the-published-event) | The diagnosis crisis vignette runs the real step 1 and asserts the published event | medium | safety-critical | Sonnet | no | WS-16.10 | MVP-360 | `todo` |  |
 | [WS-17.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-176-memory-reads-decode-the-migrated-schema-filter-before-limit-and-never-fall-back-silently) | Memory reads decode the migrated schema, filter before LIMIT and never fall back silently | high | security-critical | Opus | yes | WS-17.5 | MVP-061, MVP-149, MVP-283 | `todo` |  |
 | [WS-17.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-177-crisis-retention-through-the-shared-lexicon-safety-critical-records-are-never-evicted) | Crisis retention through the shared lexicon; safety-critical records are never evicted | medium | safety-critical | Opus | no | WS-17.5 | MVP-144 | `todo` |  |
-| [WS-17.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-178-the-context-assembler-renders-chronological-order-and-keeps-the-newest-turns-within-budget) | The context assembler renders chronological order and keeps the newest turns within budget | medium | standard | Sonnet | no | - | MVP-146, MVP-147 | `todo` | worktree ready; starts when the machine has room |
+| [WS-17.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-178-the-context-assembler-renders-chronological-order-and-keeps-the-newest-turns-within-budget) | The context assembler renders chronological order and keeps the newest turns within budget | medium | standard | Sonnet | no | - | MVP-146, MVP-147 | `in-progress` | stacked on the held WS-17.4 |
 | [WS-18.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1810-eventsingest-requires-write_analytics-and-counts-the-fields-it-is-given) | /events/ingest requires WRITE_ANALYTICS and counts the fields it is given | low | security-critical | Opus | no | WS-18.9 | MVP-235 | `todo` |  |
 | [WS-18.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-187-empty-sources-and-zero-sample-counts-are-rejected-before-any-state-change-errors-carry-no-exception-text) | Empty sources and zero sample counts are rejected before any state change; errors carry no exception text | low | standard | Sonnet | no | WS-18.6 | MVP-303, MVP-306 | `todo` |  |
 | [WS-10.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-1012-negation-aware-emotion-scoring) | Negation-aware emotion scoring | high | safety-critical | Sonnet | no | - | MVP-074 | `todo` |  |
@@ -328,7 +328,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| [WS-09.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-099-legacy-audit-model-full-field-hash-recomputing-verification-shared-tip-and-if-14-event-types) | Legacy audit model: full-field hash, recomputing verification, shared tip and IF-14 event types | blocker | security-critical | Opus | no | - | MVP-345, MVP-346 | `todo` |  |
+| [WS-09.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-099-legacy-audit-model-full-field-hash-recomputing-verification-shared-tip-and-if-14-event-types) | Legacy audit model: full-field hash, recomputing verification, shared tip and IF-14 event types | blocker | security-critical | Opus | no | - | MVP-345, MVP-346 | `in-progress` | early W3 lane (audit chain); held patch |
 | [WS-03.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-037-file-delivered-secrets-in-both-profiles-and-per-developer-generated-dev-values) | File-delivered secrets in both profiles and per-developer generated dev values | high | security-critical | Opus | yes | - | MVP-348, MVP-349 | `todo` |  |
 | [WS-05.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0512-stub-oidc-provider-for-google-sign-in-tests) | Stub OIDC provider for Google sign-in tests | high | standard | Sonnet | no | - | MVP-039 | `todo` |  |
 | [WS-09.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0910-slot-011-append-only-audit_events) | Slot 011: append-only audit_events | blocker | security-critical | Opus | yes | WS-09.9 | MVP-091, MVP-345 | `in-progress` | early W3 lane (audit chain); held until the W1 and W2 barriers |
