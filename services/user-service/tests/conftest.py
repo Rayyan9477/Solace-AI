@@ -21,3 +21,6 @@ os.environ.setdefault("SECURITY_JWT_SECRET", _test_secret)
 # Fernet keys required by lifespan() in main.py
 os.environ.setdefault("FERNET_TOKEN_KEY", Fernet.generate_key().decode())
 os.environ.setdefault("FERNET_FIELD_KEY", Fernet.generate_key().decode())
+
+# A closed local port: suite runs never wait on DNS for notification-service (MVP-035).
+os.environ.setdefault("SERVICE_NOTIFICATION_SERVICE_URL", "http://127.0.0.1:9")

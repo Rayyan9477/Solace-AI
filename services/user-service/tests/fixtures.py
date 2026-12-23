@@ -7,6 +7,11 @@ These are NOT suitable for production - data is lost on restart.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import secrets
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import UUID
 
 import structlog
@@ -20,6 +25,7 @@ from src.domain.value_objects import (
     ConsentType,
 )
 from src.infrastructure.repository import (
+    AccountTokenRepository,
     UserRepository,
     UserPreferencesRepository,
     ConsentRepository,
@@ -396,3 +402,60 @@ class InMemoryConsentRepository(ConsentRepository):
         """Clear all data (for testing)."""
         self._consents.clear()
         self._consents_by_id.clear()
+
+
+class InMemoryAccountTokenRepository(AccountTokenRepository):
+    """
+    In-memory account token repository for testing, on the clock ``now``.
+
+    NOT suitable for production - data is lost on restart.
+    """
+
+    def __init__(self, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+        self._now = now
+        self._rows: dict[str, dict[str, Any]] = {}
+        self.issued: list[tuple[UUID, str, str]] = []  # user id, purpose, raw token
+
+    @staticmethod
+    def _hash(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    async def issue(self, user_id: UUID, purpose: str, ttl: timedelta) -> str:
+        """Store the hash of a new token and return the raw token."""
+        token, now = secrets.token_urlsafe(32), self._now()
+        self._rows[self._hash(token)] = {
+            "user_id": user_id, "purpose": purpose, "created_at": now, "expires_at": now + ttl, "used_at": None,
+        }
+        self.issued.append((user_id, purpose, token))
+        return token
+
+    async def consume(self, token: str, purpose: str, *, user_id: UUID | None = None) -> UUID | None:
+        """Mark a live token used and return its user id."""
+        row, now = self._rows.get(self._hash(token)), self._now()
+        if row is None or row["purpose"] != purpose or row["used_at"] is not None or row["expires_at"] <= now:
+            return None
+        if user_id is not None and row["user_id"] != user_id:
+            return None
+        row["used_at"] = now
+        return row["user_id"]
+
+    async def revoke(self, user_id: UUID, purpose: str) -> int:
+        """Mark the user's unused tokens of this purpose used."""
+        live = [r for r in self._rows.values()
+                if r["user_id"] == user_id and r["purpose"] == purpose and r["used_at"] is None]
+        for row in live:
+            row["used_at"] = self._now()
+        return len(live)
+
+    async def delete_for_user(self, user_id: UUID) -> int:
+        """Delete every token row of the user."""
+        mine = [h for h, r in self._rows.items() if r["user_id"] == user_id]
+        for token_hash in mine:
+            del self._rows[token_hash]
+        return len(mine)
+
+    # --- Testing Utilities ---
+
+    def rows(self) -> dict[str, dict[str, Any]]:
+        """The stored rows by token hash."""
+        return dict(self._rows)

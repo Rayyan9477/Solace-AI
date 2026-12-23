@@ -751,3 +751,9 @@
 - 2026-12-23T00:35:47 Task WS-12.5: complete (fc8097f; 2 fix round(s), outcome clean; safety 669 passed with only B-1 red, integration 297, bootstrap 310 passed)
 - 2026-12-23T00:36:11 Ruling: WS-16.F1 created - the diagnosis crisis event is reduced to category codes in W1, before WS-11.2 turns that producer on; the rest of WS-16.5 stays in W2 - otherwise raw user text reaches Kafka and clinician email - cost if wrong: a small part of WS-16.5 is done early.
 - 2026-12-23T00:36:11 start WS-16.F1 (cloud lane in a worktree)
+- 2026-12-23T00:36:48 Ruling: WS-14.6 build_user_service_state calls initialize_service_auth and mints one token as a check; failure is fatal in strict and one service_auth_unavailable warning in dev and test - nothing else initialises service auth today, and initialize_service_auth alone does not notice a missing key - if wrong: WS-04.6 removes one function.
+- 2026-12-23T00:36:48 Ruling: WS-14.6 verify_email moves only PENDING_VERIFICATION to ACTIVE - a link must not reactivate a suspended or inactive account - if wrong: such a user has a verified email but still needs an admin.
+- 2026-12-23T00:36:48 Ruling: WS-14.6 The strict link guard also follows the bare ENVIRONMENT, and refuses all of 127.0.0.0/8, ::1, 0.0.0.0, *.localhost and URLs without a host - the brief names only localhost, 127.0.0.1 and empty - if wrong: one helper to relax.
+- 2026-12-23T00:36:48 Ruling: WS-14.6 A token-store failure after the signup commit is logged and signup still succeeds - CREATE_FAILED would lock the user out with EMAIL_EXISTS - if wrong: the user has to ask for a new link.
+- 2026-12-23T00:36:48 Ruling: WS-14.6 revoke marks unused tokens used and does not delete them; delete_for_user deletes the rows - same pattern as the WS-08 reset-token store - if wrong: old rows stay until erasure.
+- 2026-12-23T00:36:48 Task WS-14.6: complete (b5a80e2; 1 fix round(s), outcome clean; user-service 456, realinfra accounts 26, bootstrap 310 passed)

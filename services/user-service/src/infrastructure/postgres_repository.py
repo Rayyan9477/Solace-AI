@@ -15,7 +15,10 @@ Principles: Repository Pattern, Dependency Inversion
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
+from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -33,6 +36,8 @@ from ..domain.value_objects import (
     UserRole,
 )
 from .repository import (
+    AccountTokenPurpose,
+    AccountTokenRepository,
     ConsentRepository,
     DuplicateEntityError,
     EntityNotFoundError,
@@ -713,3 +718,61 @@ class PostgresConsentRepository(ConsentRepository):
             ip_address=row.get("ip_address"),
             user_agent=row.get("user_agent"),
         )
+
+
+class PostgresAccountTokenRepository(AccountTokenRepository):
+    """PostgreSQL implementation of the one-time account token repository.
+
+    ``account_tokens`` has no row level security: a token is looked up before anyone is authenticated
+    (slot 012). Issue and expiry both use the database clock.
+    """
+
+    def __init__(self, *, pool_name: str = "default") -> None:
+        self._pool_name = pool_name
+
+    def _acquire(self):
+        """A connection from the service's default pool."""
+        return ConnectionPoolManager.acquire(self._pool_name)
+
+    @staticmethod
+    def _hash(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    async def issue(self, user_id: UUID, purpose: AccountTokenPurpose, ttl: timedelta) -> str:
+        """Store the hash of a new token and return the raw token."""
+        token = secrets.token_urlsafe(32)
+        query = """
+            INSERT INTO public.account_tokens (token_hash, user_id, purpose, created_at, expires_at)
+            VALUES ($1, $2, $3, now(), now() + $4::interval)
+        """
+        async with self._acquire() as conn:
+            await conn.execute(query, self._hash(token), user_id, purpose, ttl)
+        logger.debug("account_token_issued_postgres", user_id=str(user_id), purpose=purpose)
+        return token
+
+    async def consume(self, token: str, purpose: str, *, user_id: UUID | None = None) -> UUID | None:
+        """Mark a live token used and return its user id; one UPDATE, so only one caller can win."""
+        query = """
+            UPDATE public.account_tokens SET used_at = now()
+            WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now()
+              AND ($3::uuid IS NULL OR user_id = $3::uuid)
+            RETURNING user_id
+        """
+        async with self._acquire() as conn:
+            return await conn.fetchval(query, self._hash(token), purpose, user_id)
+
+    async def revoke(self, user_id: UUID, purpose: AccountTokenPurpose) -> int:
+        """Mark the user's unused tokens of this purpose used."""
+        query = """
+            UPDATE public.account_tokens SET used_at = now()
+            WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL
+        """
+        async with self._acquire() as conn:
+            result = await conn.execute(query, user_id, purpose)
+        return int(result.split()[-1])
+
+    async def delete_for_user(self, user_id: UUID) -> int:
+        """Delete every token row of the user."""
+        async with self._acquire() as conn:
+            result = await conn.execute("DELETE FROM public.account_tokens WHERE user_id = $1", user_id)
+        return int(result.split()[-1])

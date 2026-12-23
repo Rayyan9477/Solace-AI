@@ -12,6 +12,7 @@ import structlog
 from fastapi import FastAPI
 
 from solace_infrastructure.runtime import StartupDependencyError, create_service_app
+from solace_security import service_auth
 import src.main as main
 from src.config import ServiceConfig, UserServiceSettings
 from src.events import UserDeletedEvent, to_kafka_event
@@ -100,6 +101,10 @@ def _lifespan_on_fake_runtime(monkeypatch: pytest.MonkeyPatch, runtime, bridge_e
 @pytest.mark.asyncio
 async def test_mvp_107_strict_event_bridge_failure_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     client = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    # What a strict composition needs before it reaches the bridge (WS-14.6).
+    monkeypatch.setattr(service_auth, "_service_token_manager", None)
+    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
+    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
     _lifespan_on_fake_runtime(monkeypatch, fake_runtime(redis=client, environment="production"),
                               ConnectionError("broker down"))

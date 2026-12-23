@@ -11,7 +11,7 @@ import pytest
 import structlog
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
+from fixtures import InMemoryAccountTokenRepository, InMemoryUserPreferencesRepository, InMemoryUserRepository
 
 import src.domain.entities as entities
 import src.domain.service as service_module
@@ -210,7 +210,13 @@ async def test_mvp_327_verification_email_logs_carry_no_address_or_token(monkeyp
     real_client = httpx.AsyncClient
     monkeypatch.setattr("src.domain.service.httpx.AsyncClient",
                         lambda **kw: real_client(transport=httpx.MockTransport(_respond), **kw))
-    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=InMemoryUserPreferencesRepository())
+
+    async def _headers(target_service, *, on_behalf_of=None):
+        return {"Authorization": "Bearer svc-token"}
+
+    monkeypatch.setattr(service_module, "service_auth_headers", _headers)
+    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=InMemoryUserPreferencesRepository(),
+                      account_token_repository=InMemoryAccountTokenRepository())
     with structlog.testing.capture_logs() as logs:
         user = (await svc.create_user(email="phi-log@example.com", password_hash="h", display_name="Phi")).user
         token, error = await svc.resend_verification_email(user.user_id)

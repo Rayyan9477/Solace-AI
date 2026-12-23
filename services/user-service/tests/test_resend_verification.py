@@ -8,12 +8,15 @@ real, still-unverified account, and is a silent no-op otherwise.
 """
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from src.domain.entities import User
 from src.domain.service import UserService
 
 from fixtures import (
+    InMemoryAccountTokenRepository,
     InMemoryUserRepository,
     InMemoryUserPreferencesRepository,
 )
@@ -23,6 +26,7 @@ def _service() -> UserService:
     return UserService(
         user_repository=InMemoryUserRepository(),
         preferences_repository=InMemoryUserPreferencesRepository(),
+        account_token_repository=InMemoryAccountTokenRepository(),
     )
 
 
@@ -32,11 +36,12 @@ async def test_resend_by_email_regenerates_and_sends_for_unverified(monkeypatch)
     user = User(email="new@example.com", password_hash="Hashed1a", display_name="New")
     assert user.email_verified is False
     await svc._user_repo.save(user)
-    original_token = user.email_verification_token
+    original_hashes = set(svc._account_tokens.rows())
 
     sent: list[tuple[str, str]] = []
 
-    async def _fake_send(email, display_name, token):  # noqa: ANN001
+    async def _fake_send(email, display_name, token, *, user_id):  # noqa: ANN001
+        assert user_id == user.user_id
         sent.append((email, token))
         return True
 
@@ -47,9 +52,10 @@ async def test_resend_by_email_regenerates_and_sends_for_unverified(monkeypatch)
     # A fresh verification email was sent and the token was regenerated.
     assert len(sent) == 1
     assert sent[0][0] == "new@example.com"
+    [new_hash] = set(svc._account_tokens.rows()) - original_hashes
+    assert new_hash == hashlib.sha256(sent[0][1].encode()).hexdigest()
     refreshed = await svc._user_repo.get_by_email("new@example.com")
-    assert refreshed.email_verification_token is not None
-    assert refreshed.email_verification_token != original_token
+    assert refreshed.email_verification_token is None  # the raw token is stored nowhere (MVP-230)
 
 
 @pytest.mark.asyncio

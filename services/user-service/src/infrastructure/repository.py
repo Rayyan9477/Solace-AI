@@ -10,7 +10,8 @@ Principles: Repository Pattern, Dependency Inversion, Interface Segregation
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -456,6 +457,63 @@ class ConsentRepository(ABC):
 
 
 # --- Repository Factory ---
+
+
+AccountTokenPurpose = Literal["email_verification", "account_setup"]
+
+
+class AccountTokenRepository(ABC):
+    """
+    Abstract repository for one-time account tokens (MVP-230).
+
+    Only the sha256 of a token is ever stored; ``issue`` returns the raw token once, for the emailed or
+    printed link. A token works once, for its own purpose, until it expires.
+    """
+
+    @abstractmethod
+    async def issue(self, user_id: UUID, purpose: AccountTokenPurpose, ttl: timedelta) -> str:
+        """
+        Create a token for the user that is valid for ``ttl``.
+
+        Returns:
+            The raw token. It is not stored and cannot be read back.
+        """
+        pass
+
+    @abstractmethod
+    async def consume(self, token: str, purpose: str, *, user_id: UUID | None = None) -> UUID | None:
+        """
+        Use a token up, atomically: of several concurrent calls at most one gets the user id.
+
+        Args:
+            token: Raw token
+            purpose: Purpose the token must have been issued for
+            user_id: When given, a token of another user is refused and stays usable
+
+        Returns:
+            The token's user id, or None for an unknown, used, expired or refused token
+        """
+        pass
+
+    @abstractmethod
+    async def revoke(self, user_id: UUID, purpose: AccountTokenPurpose) -> int:
+        """
+        Make the user's unused tokens of this purpose unusable.
+
+        Returns:
+            Number of tokens revoked
+        """
+        pass
+
+    @abstractmethod
+    async def delete_for_user(self, user_id: UUID) -> int:
+        """
+        Delete every token row of the user, used or not (GDPR erasure).
+
+        Returns:
+            Number of rows deleted
+        """
+        pass
 
 
 class RepositoryFactory:

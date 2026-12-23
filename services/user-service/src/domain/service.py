@@ -10,10 +10,12 @@ Principles: Single Responsibility, Dependency Inversion, Domain Events
 from __future__ import annotations
 
 import asyncio
-import secrets
+import ipaddress
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 import httpx
@@ -22,12 +24,13 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_common.request_context import acting_as_user
+from solace_infrastructure.runtime import is_strict_environment
 
 from .entities import User, UserPreferences
 from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 try:
-    from solace_security.service_auth import ServiceTokenManager, ServiceIdentity
+    from solace_security.service_auth import ServiceTokenManager, ServiceIdentity, service_auth_headers
     _SERVICE_AUTH_AVAILABLE = True
 except ImportError:
     _SERVICE_AUTH_AVAILABLE = False
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
     from solace_infrastructure.gdpr.erasure import UserDataErasure
 
     from ..infrastructure.repository import (
+        AccountTokenRepository,
         ConsentRepository,
         UserPreferencesRepository,
         UserRepository,
@@ -63,6 +67,21 @@ CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
 CONSENT_READ_TIMEOUT_SECONDS = 1.0
 
 
+def _is_reachable_host(url: str) -> bool:
+    """Whether ``url`` names a host that a link opened on someone else's device could reach."""
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # a DNS name
+    return not (address.is_loopback or address.is_unspecified)
+
+
 class ServiceIntegrationSettings(BaseSettings):
     """Configuration for inter-service communication."""
 
@@ -71,7 +90,8 @@ class ServiceIntegrationSettings(BaseSettings):
         description="URL of the Therapy Service for progress data",
     )
     notification_service_url: str = Field(
-        default="http://localhost:8005",
+        default="http://notification-service:8003",
+        validation_alias="SERVICE_NOTIFICATION_SERVICE_URL",
         description="URL of the Notification Service for emails/SMS",
     )
     frontend_url: str = Field(
@@ -89,7 +109,24 @@ class ServiceIntegrationSettings(BaseSettings):
         env_prefix="USER_SERVICE_",
         env_file=".env",
         extra="ignore",
+        populate_by_name=True,
     )
+
+    def validate_for_environment(self, environment: str) -> None:
+        """
+        Refuse a link base nobody outside this host can open, in a strict environment.
+
+        Strict is ``environment`` or the bare ``ENVIRONMENT`` being staging or production (D-14).
+
+        Raises:
+            ValueError: naming ``USER_SERVICE_FRONTEND_URL``, never its value.
+        """
+        if not (is_strict_environment(environment) or is_strict_environment()):
+            return
+        if not _is_reachable_host(self.frontend_url):
+            raise ValueError(
+                "USER_SERVICE_FRONTEND_URL must be an absolute URL whose host is not localhost or a loopback address"
+            )
 
 
 # --- Result Types ---
@@ -200,6 +237,8 @@ class UserService:
         max_login_attempts: int = 5,
         lockout_duration_minutes: int = 30,
         verification_token_expiry_hours: int = 24,
+        account_token_repository: AccountTokenRepository | None = None,
+        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         """
         Initialize user service.
@@ -214,6 +253,8 @@ class UserService:
             max_login_attempts: Max failed login attempts before lockout
             lockout_duration_minutes: Duration of account lockout
             verification_token_expiry_hours: Email verification token expiry
+            account_token_repository: One-time tokens; without it no verification link can be issued
+            http_client_factory: Builds the client that sends verification emails
         """
         self._user_repo = user_repository
         self._prefs_repo = preferences_repository
@@ -224,6 +265,8 @@ class UserService:
         self._max_login_attempts = max_login_attempts
         self._lockout_duration_minutes = lockout_duration_minutes
         self._verification_token_expiry_hours = verification_token_expiry_hours
+        self._account_tokens = account_token_repository
+        self._http_client_factory = http_client_factory
 
         # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
         self._user_data_erasure: UserDataErasure | None = None
@@ -280,7 +323,7 @@ class UserService:
         - The user and the default preferences are saved together or not at all (MVP-106)
         - Password must already be hashed by caller
         - Initial status is PENDING_VERIFICATION
-        - Verification token is generated automatically
+        - A one-time verification token is issued and emailed once the account is saved
 
         Args:
             email: User email (will be normalized)
@@ -305,9 +348,6 @@ class UserService:
                     error_code="EMAIL_EXISTS",
                 )
 
-            # Generate verification token
-            verification_token = secrets.token_urlsafe(32)
-
             # Create user entity
             user = User(
                 email=email.lower().strip(),
@@ -317,7 +357,6 @@ class UserService:
                 locale=locale,
                 role=role,
                 status=AccountStatus.PENDING_VERIFICATION,
-                email_verification_token=verification_token,
             )
 
             # Persist the user with default preferences, in one transaction. Registration has no
@@ -347,12 +386,17 @@ class UserService:
 
             logger.info("user_created", user_id=str(saved_user.user_id))
 
-            # Send verification email
-            email_sent = await self._send_verification_email(
-                email=saved_user.email,
-                display_name=saved_user.display_name,
-                token=verification_token,
-            )
+            # Send verification email. A token store failure is logged, not returned, for the same reason:
+            # the account exists and the user can ask for a new link.
+            email_sent = False
+            try:
+                _, email_sent = await self._issue_verification_email(saved_user)
+            except Exception as e:
+                logger.error(
+                    "verification_token_issue_failed",
+                    user_id=str(saved_user.user_id),
+                    error_type=type(e).__name__,
+                )
 
             if not email_sent:
                 logger.warning(
@@ -625,52 +669,57 @@ class UserService:
 
     async def verify_email(
         self,
-        user_id: UUID,
+        user_id: UUID | None,
         token: str,
     ) -> EmailVerificationResult:
         """
         Verify user email address.
 
         Business Rules:
-        - Token must match stored verification token
-        - User status transitions to ACTIVE
-        - Verification token is cleared after use
+        - The token works once, until it expires, and only for its own user (MVP-230)
+        - An unknown user, or a token that is unknown, used, expired or another user's, is always
+          INVALID_TOKEN: the caller cannot tell which
+        - PENDING_VERIFICATION becomes ACTIVE; a suspended or inactive account keeps its status
 
         Args:
-            user_id: User identifier
+            user_id: User identifier, or None when only the token is known
             token: Verification token
 
         Returns:
             EmailVerificationResult indicating success or error
         """
+        invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
+        already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
         try:
+            if user_id is not None:
+                # Checked first, so that neither case uses the token up.
+                user = await self._user_repo.get_by_id(user_id)
+                if not user:
+                    return invalid_token
+                if user.email_verified:
+                    return already_verified
+
+            if self._account_tokens is None:
+                logger.warning("verification_tokens_unavailable")
+                return invalid_token
+            user_id = await self._account_tokens.consume(token, "email_verification", user_id=user_id)
+            if user_id is None:
+                return invalid_token
+
+            # Read (again) after the token is used: tokens outlive a soft delete, and a status set
+            # meanwhile must not be overwritten.
             user = await self._user_repo.get_by_id(user_id)
             if not user:
-                return EmailVerificationResult(
-                    error="User not found",
-                    error_code="USER_NOT_FOUND",
-                )
-
+                return invalid_token
             if user.email_verified:
-                return EmailVerificationResult(
-                    error="Email already verified",
-                    error_code="ALREADY_VERIFIED",
-                )
-
-            # Verify token using constant-time comparison
-            if not user.email_verification_token or not secrets.compare_digest(
-                token, user.email_verification_token
-            ):
-                return EmailVerificationResult(
-                    error="Invalid verification token",
-                    error_code="INVALID_TOKEN",
-                )
+                return already_verified
 
             # Update user state
             user.email_verified = True
             user.email_verification_token = None
-            user.status = AccountStatus.ACTIVE
             user.updated_at = datetime.now(timezone.utc)
+            if user.status == AccountStatus.PENDING_VERIFICATION:
+                user.activate()
 
             # Persist changes
             await self._user_repo.update(user)
@@ -698,7 +747,7 @@ class UserService:
         user_id: UUID,
     ) -> tuple[str | None, str | None]:
         """
-        Generate new verification token and send verification email.
+        Revoke the user's previous verification links and email a new one.
 
         Args:
             user_id: User identifier
@@ -714,22 +763,13 @@ class UserService:
             if user.email_verified:
                 return None, "Email already verified"
 
-            # Generate new token
-            new_token = secrets.token_urlsafe(32)
-            user.email_verification_token = new_token
-            user.updated_at = datetime.now(timezone.utc)
-
-            # Persist changes
-            await self._user_repo.update(user)
+            if self._account_tokens is not None:
+                await self._account_tokens.revoke(user_id, "email_verification")
+            new_token, email_sent = await self._issue_verification_email(user)
+            if new_token is None:
+                return None, VERIFICATION_EMAIL_FAILED
 
             logger.info("verification_token_regenerated", user_id=str(user_id))
-
-            # Send verification email via notification service
-            email_sent = await self._send_verification_email(
-                email=user.email,
-                display_name=user.display_name,
-                token=new_token,
-            )
 
             if not email_sent:
                 logger.warning(
@@ -766,11 +806,29 @@ class UserService:
         # Delegate to the per-user regenerate+send; ignore its (token, error) tuple.
         await self.resend_verification_email(user.user_id)
 
+    async def _issue_verification_email(self, user: User) -> tuple[str | None, bool]:
+        """Issue a verification token and email its link: the raw token and whether the email was accepted.
+
+        Without a token repository nothing is issued or sent. A token store error propagates.
+        """
+        if self._account_tokens is None:
+            logger.warning("verification_tokens_unavailable")
+            return None, False
+        token = await self._account_tokens.issue(
+            user.user_id, "email_verification", timedelta(hours=self._verification_token_expiry_hours)
+        )
+        sent = await self._send_verification_email(
+            email=user.email, display_name=user.display_name, token=token, user_id=user.user_id
+        )
+        return token, sent
+
     async def _send_verification_email(
         self,
         email: str,
         display_name: str,
         token: str,
+        *,
+        user_id: UUID,
     ) -> bool:
         """
         Send verification email via notification service.
@@ -779,13 +837,13 @@ class UserService:
             email: Recipient email address
             display_name: User's display name
             token: Verification token
+            user_id: User the token belongs to
 
         Returns:
-            True if email was sent successfully, False otherwise
+            True if the notification service accepted the email, False otherwise
         """
-        verification_link = (
-            f"{self._integration_settings.frontend_url}/verify-email?token={token}"
-        )
+        query = urlencode({"user_id": str(user_id), "token": token})
+        verification_link = f"{self._integration_settings.frontend_url.rstrip('/')}/verify-email?{query}"
 
         url = f"{self._integration_settings.notification_service_url}/api/v1/notifications/email"
         timeout = httpx.Timeout(self._integration_settings.request_timeout)
@@ -802,8 +860,9 @@ class UserService:
         }
 
         try:
-            headers = self._get_service_auth_headers(ServiceIdentity.NOTIFICATION.value)
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            headers = await service_auth_headers("notification-service")
+            client_factory = self._http_client_factory or (lambda: httpx.AsyncClient(timeout=timeout))
+            async with client_factory() as client:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
 

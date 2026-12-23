@@ -29,9 +29,12 @@ import structlog
 
 from solace_infrastructure.runtime import (
     ServiceRuntimeSpec,
+    StartupDependencyError,
     create_service_app,
     service_runtime,
 )
+from solace_security.auth import AuthSettings
+from solace_security.service_auth import ServiceAuthSettings, initialize_service_auth
 
 from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
 from .api import router as api_router
@@ -42,6 +45,7 @@ from .infrastructure.jwt_service import JWTService
 from .infrastructure.password_service import PasswordService
 from .infrastructure.token_service import TokenService, create_token_service
 from .infrastructure.encryption_service import EncryptionService, create_encryption_service
+from .infrastructure.postgres_repository import PostgresAccountTokenRepository
 from .infrastructure.repository import (
     RepositoryFactory,
     RepositoryConfig,
@@ -50,7 +54,7 @@ from .infrastructure.repository import (
     ConsentRepository,
     reset_repositories,
 )
-from .domain.service import UserService
+from .domain.service import ServiceIntegrationSettings, UserService
 from .auth import SessionManager, AuthenticationService
 
 logger = structlog.get_logger(__name__)
@@ -166,6 +170,31 @@ class ServiceState:
 _state: ServiceState | None = None
 
 
+def _start_service_auth() -> None:
+    """Initialise this process's service identity and mint one token to prove that it works (MVP-035).
+
+    Without it every verification email is refused by notification-service. A strict environment does not
+    start; dev and test log one ``service_auth_unavailable`` warning.
+    """
+    try:
+        manager = initialize_service_auth(
+            auth_settings=AuthSettings(),
+            service_settings=ServiceAuthSettings(service_name=SPEC.service_name),
+        )
+        manager.get_or_create_token(SPEC.service_name, "notification-service")
+    except Exception as exc:
+        # ``from None`` and the class name only: a settings error quotes its input.
+        if _is_strict(SPEC.environment):
+            raise StartupDependencyError(
+                "service_auth", "no service token could be minted; check AUTH_SECRET_KEY"
+            ) from None
+        logger.warning(
+            "service_auth_unavailable",
+            error_type=type(exc).__name__,
+            hint="Set AUTH_SECRET_KEY; verification emails are not sent without it",
+        )
+
+
 async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     """Compose the user service from the runtime's datastores and store it on ``app.state.service``.
 
@@ -175,7 +204,8 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
-        StartupDependencyError: in a strict environment when ``runtime.redis`` is None.
+        StartupDependencyError: in a strict environment when ``runtime.redis`` is None,
+            ``USER_SERVICE_FRONTEND_URL`` is a local address or no service token can be minted.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
         RuntimeError: when ``FERNET_TOKEN_KEY`` or ``FERNET_FIELD_KEY`` is unset.
     """
@@ -197,6 +227,14 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     app.state.service = state
     await start_identity(runtime, app)
     password_service = state.password_service
+
+    # MVP-035: a verification email needs a link its reader can open and a service token.
+    integration_settings = ServiceIntegrationSettings()
+    try:
+        integration_settings.validate_for_environment(SPEC.environment)
+    except ValueError as exc:
+        raise StartupDependencyError("verification_links", str(exc)) from None
+    _start_service_auth()
 
     # REV-12: PHI-encryption exemption (documented). This service persists no
     # ClinicalBase entities — its User/Preferences/Consent models are its own and
@@ -240,9 +278,11 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         preferences_repository=preferences_repository,
         consent_repository=consent_repository,
         password_service=password_service,
+        integration_settings=integration_settings,
         max_login_attempts=settings.security.max_login_attempts,
         lockout_duration_minutes=settings.security.lockout_duration_minutes,
         verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
+        account_token_repository=PostgresAccountTokenRepository(),
     )
 
     # --- Store in App State ---

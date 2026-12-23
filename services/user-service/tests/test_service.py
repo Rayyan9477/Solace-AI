@@ -22,6 +22,7 @@ from src.domain.service import (
     UpdatePreferencesResult,
 )
 from fixtures import (
+    InMemoryAccountTokenRepository,
     InMemoryUserRepository,
     InMemoryUserPreferencesRepository,
     InMemoryConsentRepository,
@@ -73,11 +74,18 @@ def password_service() -> MockPasswordService:
 
 
 @pytest.fixture
+def account_tokens() -> InMemoryAccountTokenRepository:
+    """Create account token repository."""
+    return InMemoryAccountTokenRepository()
+
+
+@pytest.fixture
 def user_service(
     user_repository: InMemoryUserRepository,
     preferences_repository: InMemoryUserPreferencesRepository,
     consent_repository: InMemoryConsentRepository,
     password_service: MockPasswordService,
+    account_tokens: InMemoryAccountTokenRepository,
 ) -> UserService:
     """Create user service with dependencies."""
     return UserService(
@@ -85,6 +93,7 @@ def user_service(
         preferences_repository=preferences_repository,
         consent_repository=consent_repository,
         password_service=password_service,
+        account_token_repository=account_tokens,
     )
 
 
@@ -93,7 +102,7 @@ class TestUserServiceCreation:
 
     @pytest.mark.asyncio
     async def test_create_user_success(
-        self, user_service: UserService
+        self, user_service: UserService, account_tokens: InMemoryAccountTokenRepository
     ) -> None:
         """Test successful user creation."""
         result = await user_service.create_user(
@@ -108,7 +117,9 @@ class TestUserServiceCreation:
         assert result.user.display_name == "Test User"
         assert result.user.status == AccountStatus.PENDING_VERIFICATION
         assert result.user.email_verified is False
-        assert result.user.email_verification_token is not None
+        assert result.user.email_verification_token is None
+        assert [(uid, purpose) for uid, purpose, _ in account_tokens.issued] == [
+            (result.user.user_id, "email_verification")]
 
     @pytest.mark.asyncio
     async def test_create_user_duplicate_email(
@@ -269,7 +280,7 @@ class TestEmailVerification:
 
     @pytest.mark.asyncio
     async def test_verify_email_success(
-        self, user_service: UserService
+        self, user_service: UserService, account_tokens: InMemoryAccountTokenRepository
     ) -> None:
         """Test successful email verification."""
         create_result = await user_service.create_user(
@@ -278,7 +289,7 @@ class TestEmailVerification:
             display_name="Verify User",
         )
 
-        token = create_result.user.email_verification_token
+        token = account_tokens.issued[-1][2]
 
         verify_result = await user_service.verify_email(
             user_id=create_result.user.user_id,
@@ -314,7 +325,7 @@ class TestEmailVerification:
 
     @pytest.mark.asyncio
     async def test_verify_email_already_verified(
-        self, user_service: UserService
+        self, user_service: UserService, account_tokens: InMemoryAccountTokenRepository
     ) -> None:
         """Test verification of already verified email."""
         create_result = await user_service.create_user(
@@ -323,7 +334,7 @@ class TestEmailVerification:
             display_name="Verify User",
         )
 
-        token = create_result.user.email_verification_token
+        token = account_tokens.issued[-1][2]
 
         # First verification
         await user_service.verify_email(
