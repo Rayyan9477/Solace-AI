@@ -244,6 +244,15 @@ def _fake_aiokafka(messages: list[tuple[str, int, int, bytes]]) -> types.ModuleT
         async def commit(self, offsets: dict[Any, int]) -> None:
             self.committed.update(offsets)
 
+        def pause(self, *partitions: Any) -> None:
+            return None
+
+        def resume(self, *partitions: Any) -> None:
+            return None
+
+        def seek(self, partition: Any, offset: int) -> None:
+            raise AssertionError("this test has no uncommittable message to seek back to")
+
     module = types.ModuleType("aiokafka")
     module.AIOKafkaConsumer = FakeAIOKafkaConsumer  # type: ignore[attr-defined]
     module.TopicPartition = topic_partition  # type: ignore[attr-defined]

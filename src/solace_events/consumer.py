@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import json
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
@@ -30,6 +30,22 @@ DeadLetterCallback = Callable[[BaseEvent | None, str], Awaitable[None]]
 _LEDGER_RETRIES = 3
 _LEDGER_RETRY_SECONDS = 0.05
 
+# aiokafka retries a commit for as long as the broker is unreachable. Past this bound it counts as failed, so it can
+# hold neither its partition nor ``stop()``.
+_COMMIT_TIMEOUT_SECONDS = 30.0
+# How long ``stop()`` waits for the handler attempts in hand. It must end before the service runtime's 5 s shutdown
+# step does, so that the member still commits and leaves its group in order.
+_STOP_DRAIN_SECONDS = 4.0
+_POLL_TIMEOUT_MS = 1000
+# While partitions are being handled: aiokafka does not wake a waiting poll for records it had already buffered when
+# the partition was paused, so a long poll would delay them after the resume.
+_BUSY_POLL_TIMEOUT_MS = 100
+_POLL_ERROR_PAUSE_SECONDS = 1.0
+# Bounds the exponent of the redelivery backoff (a partition can stay uncommittable for days).
+_MAX_COUNTED_REDELIVERIES = 32
+
+PartitionKey = tuple[str, int]
+
 
 class ProcessingStatus(str, Enum):
     """Outcome of ``EventConsumer._process_message`` (IF-05).
@@ -37,7 +53,8 @@ class ProcessingStatus(str, Enum):
     - ``SUCCESS``: every handler ran without error. Committable.
     - ``SKIP``: no handler, an unknown event type or a duplicate. Committable.
     - ``FAILED``: the message is durably dead-lettered. Committable.
-    - ``RETRY``: the dead-letter write failed. NOT committable: the message must be redelivered.
+    - ``RETRY``: the dead-letter write failed, or ``stop()`` interrupted the retries. NOT committable: the message
+      must be redelivered.
     """
 
     SUCCESS = "SUCCESS"
@@ -68,6 +85,9 @@ class ConsumerMetrics:
     last_message_at: datetime | None = None
     processing_time_ms_total: int = 0
     current_lag: int = 0
+    # The last poll that raised nothing. The loop survives poll errors, so a live loop task alone does not show that
+    # the consumer still reads (WS-06.8 readiness).
+    last_poll_at: datetime | None = None
 
     def record_success(self, processing_time_ms: int) -> None:
         """Record successful processing."""
@@ -193,6 +213,18 @@ class KafkaConsumerAdapter(ABC):
     @abstractmethod
     async def commit(self, offsets: dict[tuple[str, int], int]) -> None: ...
 
+    async def seek(self, topic: str, partition: int, offset: int) -> None:
+        """Make ``offset`` the next message ``poll`` returns for the partition."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement seek")
+
+    async def pause(self, topic: str, partition: int) -> None:
+        """Stop ``poll`` returning the partition's messages until ``resume``."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement pause")
+
+    async def resume(self, topic: str, partition: int) -> None:
+        """Let ``poll`` return the partition's messages again."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement resume")
+
 
 class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
     """aiokafka consumer implementation."""
@@ -217,13 +249,18 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
             **self._consumer_settings.to_consumer_params(),
         }
         self._consumer = AIOKafkaConsumer(**params)
-        await self._consumer.start()
+        try:
+            await self._consumer.start()
+        except BaseException:  # a retried start must not leak one client per attempt
+            await self.stop()
+            raise
         logger.info("Kafka consumer started", group_id=self._consumer_settings.group_id)
 
     async def stop(self) -> None:
         """Stop the consumer."""
-        if self._consumer:
-            await self._consumer.stop()
+        consumer, self._consumer = self._consumer, None
+        if consumer:
+            await consumer.stop()
             logger.info("Kafka consumer stopped")
 
     async def subscribe(self, topics: list[str]) -> None:
@@ -239,7 +276,9 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         if not self._consumer:
             return []
         messages: list[tuple[str, int, int, Any]] = []
-        data = await self._consumer.getmany(timeout_ms=timeout_ms)
+        data = await self._consumer.getmany(
+            timeout_ms=timeout_ms, max_records=self._consumer_settings.max_poll_records
+        )
         for tp, records in data.items():
             for record in records:
                 messages.append((tp.topic, tp.partition, record.offset, record.value))
@@ -255,6 +294,24 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         await self._consumer.commit(tp_offsets)
         logger.debug("Offsets committed", count=len(offsets))
 
+    async def seek(self, topic: str, partition: int, offset: int) -> None:
+        """Rewind the partition. Raises when it is not assigned to this member."""
+        from aiokafka import TopicPartition
+
+        self._consumer.seek(TopicPartition(topic, partition), offset)
+
+    async def pause(self, topic: str, partition: int) -> None:
+        """Pause fetching the partition. Raises when it is not assigned to this member."""
+        from aiokafka import TopicPartition
+
+        self._consumer.pause(TopicPartition(topic, partition))
+
+    async def resume(self, topic: str, partition: int) -> None:
+        """Resume fetching the partition. Raises when it is not assigned to this member."""
+        from aiokafka import TopicPartition
+
+        self._consumer.resume(TopicPartition(topic, partition))
+
 
 class MockKafkaConsumerAdapter(KafkaConsumerAdapter):
     """Mock consumer for testing without Kafka."""
@@ -264,7 +321,9 @@ class MockKafkaConsumerAdapter(KafkaConsumerAdapter):
         self._subscribed_topics: list[str] = []
         self._committed_offsets: dict[tuple[str, int], int] = {}
         self._started = False
-        self._poll_index = 0
+        self._next_index: dict[tuple[str, int], int] = {}  # per partition: first queue index not yet polled
+        self._paused: set[tuple[str, int]] = set()
+        self._wake = asyncio.Event()  # ends a waiting poll early when messages may have become available
 
     async def start(self) -> None:
         self._started = True
@@ -281,23 +340,48 @@ class MockKafkaConsumerAdapter(KafkaConsumerAdapter):
     async def poll(
         self, timeout_ms: int = 1000
     ) -> list[tuple[str, int, int, dict[str, Any]]]:
-        if not self._started or self._poll_index >= len(self._messages):
-            await asyncio.sleep(timeout_ms / 1000)
-            return []
-        batch_end = min(self._poll_index + 10, len(self._messages))
-        messages = self._messages[self._poll_index : batch_end]
-        self._poll_index = batch_end
+        self._wake = asyncio.Event()
+        messages: list[tuple[str, int, int, dict[str, Any]]] = []
+        for index, message in enumerate(self._messages if self._started else []):
+            key = message[:2]
+            if key in self._paused or index < self._next_index.get(key, 0):
+                continue
+            messages.append(message)
+            self._next_index[key] = index + 1
+            if len(messages) == 10:
+                break
+        if not messages:
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout_ms / 1000)
+            except TimeoutError:
+                pass
         return messages
 
     async def commit(self, offsets: dict[tuple[str, int], int]) -> None:
         self._committed_offsets.update(offsets)
         logger.debug("Mock offsets committed", count=len(offsets))
 
+    async def seek(self, topic: str, partition: int, offset: int) -> None:
+        self._next_index[(topic, partition)] = next(
+            (index for index, message in enumerate(self._messages)
+             if message[:2] == (topic, partition) and message[2] >= offset),
+            len(self._messages),
+        )
+        self._wake.set()
+
+    async def pause(self, topic: str, partition: int) -> None:
+        self._paused.add((topic, partition))
+
+    async def resume(self, topic: str, partition: int) -> None:
+        self._paused.discard((topic, partition))
+        self._wake.set()
+
     def add_message(
         self, topic: str, partition: int, offset: int, value: dict[str, Any]
     ) -> None:
         """Add message to mock queue."""
         self._messages.append((topic, partition, offset, value))
+        self._wake.set()
 
     def get_committed_offsets(self) -> dict[tuple[str, int], int]:
         """Get committed offsets."""
@@ -307,7 +391,43 @@ class MockKafkaConsumerAdapter(KafkaConsumerAdapter):
         """Clear all messages and reset state."""
         self._messages.clear()
         self._committed_offsets.clear()
-        self._poll_index = 0
+        self._next_index.clear()
+        self._paused.clear()
+
+
+@dataclass(eq=False)
+class _PartitionWorker:
+    """One partition's polled batch, handled in offset order by its own task."""
+
+    key: PartitionKey
+    messages: list[tuple[int, Any]]
+    next_offset: int = field(init=False)  # the first offset without a confirmed commit
+    busy: bool = False  # a message is being handled or committed right now
+    # Set when the partition was polled again while this worker ran: it was reassigned to us (a rebalance drops the
+    # pause) and restarts at this offset. The new messages were dropped, so the worker has to seek.
+    refetched_from: int | None = None
+    task: asyncio.Task[None] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.next_offset = self.messages[0][0]
+
+    def covers_restart(self, next_offset: int) -> bool:
+        """False when the partition restarts outside what this worker handled: another member (or an offset reset)
+        moved its committed offset, and a commit of ours would overwrite it."""
+        return self.refetched_from is None or self.messages[0][0] <= self.refetched_from <= next_offset
+
+    def take_rewind_target(self) -> int:
+        """The offset the partition has to be sought to: the first uncommitted one, or the restart when we do not
+        cover it. Clears ``refetched_from``, so a later value means another reassignment."""
+        restart, covered = self.refetched_from, self.covers_restart(self.next_offset)
+        self.refetched_from = None
+        return self.next_offset if restart is None or covered else restart
+
+
+def _cancel_requested() -> bool:
+    """True when somebody cancelled the current task; False for a CancelledError that a callee raised on its own."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 class EventConsumer:
@@ -329,6 +449,18 @@ class EventConsumer:
     - If the DLQ write fails the result is ``RETRY``: not committable, the message must be redelivered.
     - The idempotency ledger is checked before the handlers and written only after they all succeeded, so a
       failed event is never recorded as processed. A ledger outage never stops the handlers from running.
+
+    ``consume_loop`` guarantees:
+
+    - Each partition with polled messages gets one worker, which handles them in offset order and commits each one
+      on its own. The partition is paused meanwhile and the others are still polled, so a retried message holds up
+      only its own partition. At most ``max_inflight_partitions`` messages (one per partition) are handled at once.
+    - After a ``RETRY`` or a failed commit the partition is sought back to its first uncommitted offset and resumed
+      after the retry backoff. No later message of the partition is committed first: redelivery, never loss.
+    - ``stop()`` lets the handler attempts in hand finish, for at most 4 s, and commits the messages that succeeded.
+      It interrupts the retry backoff and starts no new attempt: such a message is neither committed nor
+      dead-lettered, so it is redelivered. Cancelling the loop task (or ``stop()`` itself) abandons every message
+      in hand the same way.
     """
 
     def __init__(
@@ -344,9 +476,12 @@ class EventConsumer:
         retry_base_seconds: float = 1.0,
         retry_max_seconds: float = 16.0,
         handler_timeout_seconds: float = 30.0,
+        max_inflight_partitions: int = 16,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+        if max_inflight_partitions < 1:
+            raise ValueError("max_inflight_partitions must be at least 1")
         if retry_base_seconds < 0 or retry_max_seconds < 0:
             raise ValueError("retry_base_seconds and retry_max_seconds must not be negative")
         if handler_timeout_seconds <= 0:
@@ -374,10 +509,18 @@ class EventConsumer:
         self._sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
         self._handlers: dict[str, list[EventHandler]] = {}
         self._default_handlers: list[EventHandler] = []
-        self._offset_tracker = OffsetTracker()
+        self._max_inflight_partitions = max_inflight_partitions
+        self._slots = asyncio.Semaphore(max_inflight_partitions)
+        self._workers: dict[PartitionKey, _PartitionWorker] = {}
+        # Offsets of handled messages whose commit has no answer yet; empty unless a commit was cut off.
+        self._unconfirmed: dict[PartitionKey, int] = {}
+        self._redeliveries: dict[PartitionKey, int] = {}  # consecutive seek-backs, for the backoff
         self._metrics = ConsumerMetrics()
         self._running = False
+        self._stopping = asyncio.Event()
+        self._topics: list[str] = []
         self._loop_task: asyncio.Task[None] | None = None
+        self._poll_task: asyncio.Task[list[tuple[str, int, int, Any]]] | None = None
         self._last_commit = datetime.now(timezone.utc)
         self._dead_letter_handler: DeadLetterCallback | None = None
 
@@ -412,51 +555,213 @@ class EventConsumer:
         """Start consuming from topics."""
         await self._consumer.start()
         topic_names = [t.value if isinstance(t, SolaceTopic) else t for t in topics]
-        await self._consumer.subscribe(topic_names)
+        try:
+            await self._consumer.subscribe(topic_names)
+        except BaseException:
+            await self._consumer.stop()
+            raise
+        self._topics = topic_names
+        self._stopping.clear()
         self._running = True
         logger.info("Event consumer started", topics=topic_names)
 
+    async def add_topics(self, topics: list[str] | list[SolaceTopic]) -> None:
+        """Consume more topics with a started consumer: subscribe to the union, which rebalances the group."""
+        if not self._running:
+            raise RuntimeError("add_topics needs a started consumer")
+        names = [t.value if isinstance(t, SolaceTopic) else t for t in topics]
+        union = list(dict.fromkeys([*self._topics, *names]))
+        if union != self._topics:
+            await self._consumer.subscribe(union)
+            self._topics = union
+
     async def stop(self) -> None:
-        """Stop the consumer and cancel the running loop task if any."""
+        """Stop polling, let the handler attempts in hand finish (see the class docstring), then close the adapter.
+
+        The adapter is closed even when the final commit fails or ``stop()`` is cancelled.
+        """
         self._running = False
-        if self._loop_task and not self._loop_task.done():
-            self._loop_task.cancel()
-            try:
-                await self._loop_task
-            except asyncio.CancelledError:
-                pass
-            self._loop_task = None
-        await self._commit_offsets()
-        await self._consumer.stop()
+        self._stopping.set()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+        loop_task, self._loop_task = self._loop_task, None
+        try:
+            if loop_task is not None and not loop_task.done():
+                try:
+                    _, unfinished = await asyncio.wait({loop_task}, timeout=_STOP_DRAIN_SECONDS)
+                except asyncio.CancelledError:
+                    loop_task.cancel()
+                    await asyncio.wait({loop_task})
+                    raise
+                if unfinished:
+                    logger.warning("consumer_stop_abandons_running_handlers", consumer_group=self._consumer_group)
+                    loop_task.cancel()
+                    await asyncio.wait({loop_task})
+            await self._commit_offsets()
+        finally:
+            await self._consumer.stop()
         logger.info("Event consumer stopped")
 
     async def consume_loop(self) -> None:
-        """Main consumption loop."""
+        """Poll, and hand each partition's messages to its own worker, until ``stop()``. See the class docstring."""
         self._loop_task = asyncio.current_task()
-        while self._running:
+        try:
+            while self._running:
+                self._poll_task = asyncio.create_task(self._poll())
+                try:
+                    messages = await self._poll_task
+                except asyncio.CancelledError:
+                    if _cancel_requested():
+                        raise
+                    continue  # stop() cancelled the poll
+                if self._running:
+                    await self._dispatch(messages)
+                    await self._maybe_commit_periodic()
+            await self._finish_workers(abandon=False)
+        finally:
+            await self._finish_workers(abandon=True)
+
+    async def _poll(self) -> list[tuple[str, int, int, Any]]:
+        """One poll. An error is logged and answered with no messages after a pause: it never ends the loop."""
+        try:
+            messages = await self._consumer.poll(
+                timeout_ms=_BUSY_POLL_TIMEOUT_MS if self._workers else _POLL_TIMEOUT_MS
+            )
+            self._metrics.last_poll_at = datetime.now(timezone.utc)
+            return messages
+        except asyncio.CancelledError:
+            if _cancel_requested():
+                raise
+            error_type = "CancelledError"
+        except Exception as exc:
+            error_type = type(exc).__name__
+        logger.error("consumer_poll_failed", error_type=error_type, consumer_group=self._consumer_group)
+        await asyncio.sleep(_POLL_ERROR_PAUSE_SECONDS)
+        return []
+
+    async def _dispatch(self, messages: list[tuple[str, int, int, Any]]) -> None:
+        """Pause each polled partition and start its worker."""
+        batches: dict[PartitionKey, list[tuple[int, Any]]] = {}
+        for topic, partition, offset, value in messages:
+            batches.setdefault((topic, partition), []).append((offset, value))
+        for key, batch in batches.items():
             try:
-                messages = await self._consumer.poll(timeout_ms=1000)
-                for topic, partition, offset, value in messages:
-                    await self._offset_tracker.track_received(topic, partition, offset)
-                    result = await self._process_message(
-                        topic, partition, offset, value
-                    )
-                    # Advance offset for all terminal statuses (SUCCESS, FAILED,
-                    # SKIP). Only RETRY keeps the offset pending for reprocessing.
-                    # Without this, a single failed message blocks the entire
-                    # partition indefinitely (S-C1).
-                    if result.status != ProcessingStatus.RETRY:
-                        committable = await self._offset_tracker.mark_processed(
-                            topic, partition, offset
-                        )
-                        if committable:
-                            await self._maybe_commit({(topic, partition): committable})
-                await self._maybe_commit_periodic()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Consumer loop error", error=str(e))
-                await asyncio.sleep(1)
+                await self._consumer.pause(*key)
+            except NotImplementedError:
+                raise  # without pause and seek a message could be lost: refuse to consume
+            except Exception as exc:  # revoked since the poll: the commit fails too, and the new owner redelivers
+                logger.warning("partition_pause_failed", error_type=type(exc).__name__, **self._log_key(key))
+            worker = self._workers.get(key)
+            if worker is None:
+                worker = self._workers[key] = _PartitionWorker(key, batch)
+                worker.task = asyncio.create_task(self._run_worker(worker))
+                continue
+            restart = batch[0][0]
+            worker.refetched_from = (
+                restart if worker.refetched_from is None else min(restart, worker.refetched_from)
+            )
+            logger.info("partition_reassigned_while_handling", offset=restart, **self._log_key(key))
+
+    async def _finish_workers(self, *, abandon: bool) -> None:
+        """Wait for every worker to end. A worker with a message in hand finishes it unless ``abandon`` is set."""
+        workers = list(self._workers.values())
+        for worker in workers:
+            if abandon or not worker.busy:
+                worker.task.cancel()
+        if workers:
+            await asyncio.wait([worker.task for worker in workers])
+        self._workers.clear()
+
+    async def _run_worker(self, worker: _PartitionWorker) -> None:
+        """Handle the worker's batch, seek back when it was not completed, then resume the partition."""
+        try:
+            resumable = await self._run_batch(worker)
+        finally:
+            # Before the resume: messages polled from here on belong to a new worker.
+            self._workers.pop(worker.key, None)
+        if resumable:
+            try:
+                await self._consumer.resume(*worker.key)
+            except Exception as exc:  # revoked: a later assignment starts unpaused
+                logger.warning("partition_resume_failed", error_type=type(exc).__name__, **self._log_key(worker.key))
+
+    async def _run_batch(self, worker: _PartitionWorker) -> bool:
+        """True when the partition's position is right again, so that it can be resumed."""
+        try:
+            completed = await self._handle_messages(worker)
+        except asyncio.CancelledError:
+            if _cancel_requested():
+                raise
+            completed = False
+        if not self._running:
+            return False
+        if not completed and worker.refetched_from is None:
+            count = min(self._redeliveries.get(worker.key, 0) + 1, _MAX_COUNTED_REDELIVERIES)
+            self._redeliveries[worker.key] = count
+            if not await self._sleep_unless_stopping(self._backoff_seconds(count)):
+                return False
+        if completed and worker.refetched_from is None:
+            return True
+        while True:
+            sought = await self._seek_back(worker.key, worker.take_rewind_target())
+            if worker.refetched_from is None:
+                return sought
+
+    async def _handle_messages(self, worker: _PartitionWorker) -> bool:
+        """Handle and commit the batch message by message. False when it was not completed."""
+        for offset, value in worker.messages:
+            # One slot per message, not per batch: with every slot taken, a waiting partition gets the next free one.
+            async with self._slots:
+                if not self._running or worker.refetched_from is not None:
+                    return False
+                worker.busy = True
+                try:
+                    if not await self._handle_and_commit(worker, offset, value):
+                        return False
+                finally:
+                    worker.busy = False
+        return True
+
+    async def _handle_and_commit(self, worker: _PartitionWorker, offset: int, value: Any) -> bool:
+        """Process one message and commit ``offset + 1``. False when the message has to be redelivered."""
+        topic, partition = worker.key
+        try:
+            result = await self._process_message(topic, partition, offset, value)
+        except Exception as exc:  # not a handler error: those are retried and dead-lettered inside
+            logger.error("message_processing_error", error_type=type(exc).__name__, offset=offset,
+                         **self._log_key(worker.key))
+            result = await self._dead_letter(
+                {"topic": topic, "partition": partition, "offset": offset},
+                value=value, event=None, error=exc, attempts=0, retriable=True,
+            )
+        if result.status == ProcessingStatus.RETRY or not worker.covers_restart(offset + 1):
+            return False
+        self._unconfirmed[worker.key] = offset + 1
+        try:
+            await self._maybe_commit({worker.key: offset + 1})
+        except Exception as exc:  # a rebalance (CommitFailedError), a broker error or no answer in time
+            self._unconfirmed.pop(worker.key, None)
+            logger.warning("offset_commit_failed_message_will_be_redelivered", error_type=type(exc).__name__,
+                           offset=offset, **self._log_key(worker.key))
+            return False
+        self._unconfirmed.pop(worker.key, None)
+        self._redeliveries.pop(worker.key, None)
+        worker.next_offset = offset + 1
+        return True
+
+    async def _seek_back(self, key: PartitionKey, offset: int) -> bool:
+        """Rewind the partition. On failure it must stay paused: resuming would skip the uncommitted message."""
+        try:
+            await self._consumer.seek(*key, offset)
+        except Exception as exc:  # aiokafka: not assigned any more, so the next owner starts at the committed offset
+            logger.error("partition_seek_back_failed", error_type=type(exc).__name__, offset=offset,
+                         **self._log_key(key))
+            return False
+        logger.info("partition_sought_back", offset=offset, **self._log_key(key))
+        return True
+
+    def _log_key(self, key: PartitionKey) -> dict[str, Any]:
+        return {"topic": key[0], "partition": key[1], "consumer_group": self._consumer_group}
 
     async def _process_message(
         self, topic: str, partition: int, offset: int, value: dict[str, Any] | bytes
@@ -526,7 +831,11 @@ class EventConsumer:
                 )
                 if attempt < self._max_attempts:
                     self._metrics.record_retry()
-                    await self._sleep(self._backoff_seconds(attempt))
+                    if not await self._sleep_unless_stopping(self._backoff_seconds(attempt)):
+                        logger.warning("event_retries_interrupted_by_stop", attempt=attempt, **log_ctx)
+                        return ProcessingResult(
+                            status=ProcessingStatus.RETRY, event_id=event_id, error=safe_error_message(exc)
+                        )
                 continue
             # 6. Ledger write, only after success.
             await self._ledger_mark_processed(event_id, log_ctx)
@@ -556,11 +865,28 @@ class EventConsumer:
     @staticmethod
     async def _run_handlers(handlers: list[EventHandler], event: BaseEvent) -> None:
         for handler in handlers:
-            await handler(event)
+            try:
+                await handler(event)
+            except asyncio.CancelledError:
+                if _cancel_requested():  # the attempt timed out or the consumer is stopping
+                    raise
+                raise RuntimeError("handler raised CancelledError without being cancelled") from None
 
     def _backoff_seconds(self, failed_attempt: int) -> float:
         """Wait after failed attempt *n*: ``min(base * 2 ** (n - 1), max)``."""
         return min(self._retry_base_seconds * 2 ** (failed_attempt - 1), self._retry_max_seconds)
+
+    async def _sleep_unless_stopping(self, seconds: float) -> bool:
+        """Wait for a backoff. False when ``stop()`` was called before it ended."""
+        if self._stopping.is_set():
+            return False
+        waits = {asyncio.ensure_future(self._sleep(seconds)), asyncio.ensure_future(self._stopping.wait())}
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        return not self._stopping.is_set()
 
     async def _ledger_was_processed(self, event_id: UUID, log_ctx: dict[str, Any]) -> bool:
         """``was_processed`` with quick retries; an unreachable ledger answers False (run the handlers)."""
@@ -624,7 +950,11 @@ class EventConsumer:
                             dlq_error_type=type(save_exc).__name__, **log_ctx)
             return ProcessingResult(status=ProcessingStatus.RETRY, event_id=event_id, error=message)
         self._metrics.record_failure()
-        logger.error("event_dead_lettered", dlq_record_id=str(record.id), **log_ctx)
+        # An unreadable message on the crisis topic may be a crisis nobody is paged for: a human has to look.
+        unread_crisis = event is None and topic == SolaceTopic.SAFETY.value
+        (logger.critical if unread_crisis else logger.error)(
+            "event_dead_lettered", dlq_record_id=str(record.id), **log_ctx
+        )
         if self._dead_letter_handler is not None:
             try:
                 await self._dead_letter_handler(event, message)
@@ -654,25 +984,32 @@ class EventConsumer:
         return UUID(bytes=hash_bytes)
 
     async def _maybe_commit(self, offsets: dict[tuple[str, int], int]) -> None:
-        """Commit offsets if any."""
+        """Commit offsets if any, within ``_COMMIT_TIMEOUT_SECONDS``."""
         if offsets:
-            await self._consumer.commit(offsets)
+            await asyncio.wait_for(self._consumer.commit(offsets), timeout=_COMMIT_TIMEOUT_SECONDS)
 
     async def _maybe_commit_periodic(self) -> None:
-        """Commit periodically based on interval."""
+        """Every ``commit_interval_ms``, commit what a cut-off commit left unconfirmed."""
         now = datetime.now(timezone.utc)
         elapsed = (now - self._last_commit).total_seconds() * 1000
         if elapsed >= self._commit_interval_ms:
-            all_offsets = self._offset_tracker.get_all_committed()
-            if all_offsets:
-                await self._consumer.commit(all_offsets)
-                self._last_commit = now
+            self._last_commit = now
+            await self._commit_offsets()
 
     async def _commit_offsets(self) -> None:
-        """Commit all pending offsets."""
-        all_offsets = self._offset_tracker.get_all_committed()
-        if all_offsets:
-            await self._consumer.commit(all_offsets)
+        """Commit the unconfirmed offsets of idle partitions, once: a failure only means a redelivery.
+
+        Confirmed offsets are not committed again: after a rebalance that could move back what another member
+        committed since.
+        """
+        offsets = {key: offset for key, offset in self._unconfirmed.items() if key not in self._workers}
+        for key in offsets:
+            del self._unconfirmed[key]
+        try:
+            await self._maybe_commit(offsets)
+        except Exception as exc:
+            logger.warning("offset_flush_failed", error_type=type(exc).__name__,
+                           partitions=[list(key) for key in offsets], consumer_group=self._consumer_group)
 
 
 def create_consumer(

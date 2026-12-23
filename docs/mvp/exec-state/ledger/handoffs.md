@@ -157,3 +157,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.8) WS-14.9: assign_patient and set_on_call_status now refuse a clinician who is not ACTIVE, so create the account ACTIVE first, as its brief does. set_on_call_flags checks neither role nor status.
 - [ ] (from WS-14.8) The earlier hand-offs to WS-13.5, WS-14.12 and WS-14.9 in the report still stand.
 - [ ] (from WS-14.8) The hand-offs to WS-13.5, WS-14.12 and WS-14.9 in the report's earlier sections are unchanged. The unknown-patient body is exactly {"code": "USER_NOT_FOUND"} at the top level.
+- [ ] (from WS-06.4) WS-06.8: read consumer.metrics.last_poll_at (datetime or None) and use await consumer.add_topics(topics) on a started consumer. From reading its source, aiokafka's getmany returns no messages while the broker is unreachable, so poll age alone does not reveal a dead broker.
+- [ ] (from WS-06.4) WS-06.8 and WS-13.8: call consumer.stop() before cancelling the loop task. SafetyEventConsumer.stop() in notification cancels first today, so a page in hand is abandoned and redelivered instead of finished.
+- [ ] (from WS-06.4) WS-13.8 and WS-18: handlers of one consumer now run concurrently across partitions, so any shared handler state must allow that. Order within a partition is kept.
+- [ ] (from WS-06.4) WS-06.13: the OffsetTracker pruning now concerns a class the consumer no longer uses; prune it or retire it there.
+- [ ] (from WS-06.4) Integrator: WS-06.6 runs in another worktree and shares suites. After landing both, re-run tests/solace_events, tests/realinfra/event-plane, and the notification and analytics suites.
