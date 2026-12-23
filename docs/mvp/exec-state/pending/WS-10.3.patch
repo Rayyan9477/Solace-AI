@@ -1,0 +1,1319 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.3-report.md b/docs/mvp/exec-state/reports/WS-10.3-report.md
+new file mode 100644
+index 0000000..1603f85
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.3-report.md
+@@ -0,0 +1,109 @@
++# WS-10.3: crisis event content, and a publisher that reports its outcome and retries
++
++Covers MVP-167; supports MVP-067 and MVP-069 (WS-10.5 closes them) and MVP-357. Base tree `d2a49495e5d6f4b83f1288911d0ab42ccdbbac0f` (on top of the held WS-10.2 commit); the head tree is `WS-10.3:head` in `snapshots.log`.
++
++## Files
++
++- `services/orchestrator_service/src/events.py`: `session_uuid`, `build_crisis_detected_event`, `publish_crisis_event`, `CrisisPublishOutcome`, `CrisisPublishRetrier` (with an extra `flush`); the four keyword fields of `EventFactory.crisis_detected`; the CRISIS branch of `to_kafka_event`; `solace_events.schemas` imported at module top.
++- `services/orchestrator_service/src/langgraph/graph_builder.py`: only `_maybe_emit_crisis_event` (accepted ruling).
++- `tests/build/test_import_roots.py`: the WS-10 xfail marker is gone (dispatch override).
++- New: `services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py` (48 cases), `services/orchestrator_service/tests/test_mvp_357_event_contracts.py` (2 cases).
++- Set-up only, no assertion changed: `tests/integration/test_orchestrator_crisis_emit.py`, `services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py` (keyword payload).
++
++## RED (base code)
++
++- The two new files: `ImportError` at collection (2 errors). With the missing names stubbed from outside the repo: 50 failed. `test_mvp_167_incomplete_crisis_payload_is_not_fabricated` fails on an assertion: the old converter returned an event with layer 1, confidence 0.9 and `notify_on_call_clinician`.
++- `test_import_roots.py` without the marker: 1 failed (`[WS-10]`), 13 passed.
++- The two existing files with the new payload: 7 failed, 9 passed.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the two new files | 50 passed |
++| `services/orchestrator_service/tests` | 439 passed, 1 xfailed (was there before) |
++| `tests/build/test_import_roots.py` + `test_orchestrator_crisis_emit.py` + `test_mvp_014_event_bridge_plane.py` | 30 passed |
++| `tests/integration` | 344 passed, 46 failed: all 46 are the known `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis` cases of WS-10.2 |
++| `tests/contracts` | 9 passed |
++
++## Rulings (proposed)
++
++1. A pending entry keeps the higher level: a raise replaces the turn's entry and is due at once, also when the queue is full; anything else adds nothing (integrator correction) - otherwise an outage would send HIGH for a turn that became CRITICAL - cost if wrong: one comparison.
++2. `_maybe_emit_crisis_event` sends the full payload: layer 3 and confidence 0.6 for a detection without a label (the WS-10.5 defaults), a new UUID for a turn id that is no UUID, the mapped session id - otherwise the "never fabricate" rule drops live pages - cost if wrong: about ten lines that WS-10.5 replaces.
++3. A missing or non-UUID user id sends no event and logs CRITICAL with the turn id (before: a missing user id became a random UUID) - IF-06 "never fabricated" - cost if wrong: such a turn does not page; the log is the only trace.
++4. A cancelled `publish_crisis_event` hands the event to the retrier, counts one failure, and re-raises the cancellation - otherwise a client that leaves takes the page with it - cost if wrong: a duplicate with the same event id, which the consumer drops.
++5. An out-of-range layer or confidence is limited, NaN becomes 0, an unknown level becomes HIGH - a bad number must not lose a page - cost if wrong: an imprecise number on an alert.
++6. Retries run at most 4 at a time, not one after another - one hung attempt (10 s) must not hold up the other pages - cost if wrong: one constant.
++7. The graph's log line is now `orchestrator_crisis_event_sent_to_bus`; `orchestrator_crisis_event_emitted` is written only after `publish` returned (MVP-069). The failure log carries `error_type`, not the message - cost if wrong: a log name.
++8. The contract test uses a neutral marker text instead of the brief's phrase (phrases are cited by id only) - cost if wrong: none, the assertion is the same.
++
++## Hand-offs
++
++- WS-10.5: run `CrisisPublishRetrier.run()` as a background task and register `flush` (4 s, inside the 5 s of a shutdown closer) so that it runs before the event plane stops, after `run()` is cancelled. The queue is in memory: a crash loses it.
++- WS-10.5: give a second event of a turn the union of the categories. The retrier keeps one whole event per turn and does not merge, so an equal-level event with other categories is not kept.
++- WS-10.5: until then the live path has no retry. It still goes through the EventBus and the bridge, which logs a failed capture and drops the event.
++- WS-10.4: set `detection_layer`, `confidence` and `categories` in the safety agent; without them the page says `imminent_danger`, layer 3, 0.6.
++- WS-06: the comment in `ServiceEventPlane.publish` about the orchestrator's other import root is out of date.
++
++## Not verified
++
++- No real Postgres or Kafka run (the brief asks for none). The retrier was tested against fake planes; the real plane (mock broker, in-memory outbox) was tested through the bridge.
++- Nothing in production code calls `publish_crisis_event` or the retrier yet (WS-10.5).
++
++## Fix round 1
++
++Files: `services/orchestrator_service/src/events.py`, `services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py` (48 to 62 cases). All three findings are closed. Where this section and the text above differ, this section is right. Fix round 2 corrects ruling 9 and the WS-06.F1 hand-off.
++
++- **CRITICAL-1 (an attempt was not bounded).** `_publish_within` runs each publish as its own task and waits with `asyncio.wait`. At the timeout, or when the caller is cancelled, it cancels the publish, counts it and leaves it behind; a set keeps the reference and its error is consumed. `run()` starts a `run_once` at every interval and does not wait for the one before. A page has one attempt at a time, and the limit of 4 now holds over all passes.
++- **Same defect in `publish_crisis_event`.** The first publish had no bound, and a cancelled call reached the retrier only after the clean-up of the publish. It uses the same helper now: given up after 10 s, handed over at once.
++- **SPEC-1 (lost pages were not counted).** Every publish that is given up is counted once: by timeout, by a cancelled `run()` or `flush()`, or because something else cancelled the publish. An error that the plane raised is still not counted twice. `flush` starts all entries at once, without the limit of 4.
++- **CRITICAL-2 (the list of lost turns was not written).** `flush` returns at `timeout_seconds` whatever the attempts do, and writes the list in a `finally`, so also when it is cancelled.
++
++**RED** (on the round-0 code): 12 failed, 49 passed. One more case (a plane that is `None`) was red against the first draft of this fix, not against round 0. Two new cases are guards: that one, and the no-double-count one.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_mvp_167_crisis_event_contract.py` | 62 passed, 7 runs in a row |
++| `services/orchestrator_service/tests` | 453 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all 46 are the known WS-10.2 cases |
++| `tests/contracts` | 9 passed |
++| `tests/build/test_import_roots.py` | 14 passed |
++
++The reviewers' scripts: `hang.py` (real outbox store, postgres:16-alpine behind the proxy) now prints `published 2 pending 0` for `run` (was `published 0 pending 2`), and `flush(1 s)` returns and names the lost turn. `loop.py`: `cancelled False`, with the abandoned log. `flush.py`: `pending 6 attempted 6 counted 6`.
++
++**Rulings (proposed)**
++
++9. (replaces 6) At most 4 retries at a time over all passes; an attempt that is given up frees its slot although its clean-up may still hold a connection - otherwise four silent connections stop all retries while the pool still has good ones - cost: the limit does not cap the connections that are held. Each given-up attempt can keep one silent connection until TCP gives up. If the whole pool is silent, every page waits for about 15 minutes, also when the database is reachable again (corrected in fix round 2).
++10. The first publish is given up after 10 s (`_FIRST_PUBLISH_TIMEOUT_SECONDS`), which the brief does not state - otherwise a silent connection keeps the page away from the retrier for about 15 minutes - cost if wrong: one constant; a publish that was only slow gives a duplicate with the same event id, which the consumer drops.
++11. `flush` attempts all entries at once, also when there are more than the pool has connections - the 4 seconds are the last chance - cost if wrong: a burst on the pool at shutdown.
++
++**Hand-offs**
++
++- WS-10.5: `run()` now ends at once when cancelled; the order (cancel `run()`, then `flush`, then the plane) stays as above.
++- WS-10.5: until it lands, the live path (EventBus and bridge) calls `plane.publish` without a bound.
++- WS-06.F1: a hard dependency of WS-10.5 (corrected in fix round 2). A publish that is left behind holds its connection until the store bounds the release. This can use up the pool, and may hold up the closing of the pool or the event loop at shutdown.
++
++## Fix round 2
++
++Files: `services/orchestrator_service/src/events.py` (one comment and one docstring, no code), and this report.
++
++- **R1-CRITICAL-1 (the comment and the hand-off promised too much).** The finding is right. The comment on `_MAX_CONCURRENT_ATTEMPTS` now says that the limit is on running attempts and not on connections, and what happens when the whole pool is silent. The docstring of `_publish_within` says that the pool does not get the connection back until the clean-up ends. Ruling 9 and the WS-06.F1 hand-off of fix round 1 are corrected in place.
++
++**Remaining limit.** When every pooled connection is silent, queued pages and the first publish of new crisis turns can wait for about 15 minutes, although a new connection to the database would work. The pages stay queued in memory and each failed attempt is logged and counted, but a restart in that time loses what `flush` cannot send. Only the store can fix this (WS-06.F1).
++
++**RED:** none. The finding is about wording and asks for no code change, so there is no test that fails before and passes after. Instead, the reviewer's `fullpool.py` (pool of 5, all silent, postgres:16-alpine, 1 s attempts) was run on this code and confirms the limit: `published 0 pending 2`, `idle in pool 0 size 5`, `a new connection works: 1`.
++
++**Hand-off (replaces the one of fix round 1)**
++
++- WS-10.5: add WS-06.F1 as a hard dependency; WS-10.5 must not go live before WS-06.F1 is done. The tracker and the schedule are the controller's to change. WS-06.F1 can use `fullpool.py` as a test case: with a bounded release, both pages must be published.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 453 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all 46 are the known WS-10.2 cases |
++| `tests/contracts` | 9 passed |
++| `tests/build/test_import_roots.py` | 14 passed |
+diff --git a/services/orchestrator_service/src/events.py b/services/orchestrator_service/src/events.py
+index 07b145b..3d8e0f9 100644
+--- a/services/orchestrator_service/src/events.py
++++ b/services/orchestrator_service/src/events.py
+@@ -5,15 +5,32 @@ Domain events for orchestrator lifecycle and agent coordination.
+ from __future__ import annotations
+ import asyncio
+ import inspect
++from collections.abc import Iterable
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
++from decimal import Decimal
+ from enum import Enum
+-from typing import Any, Awaitable, Callable, Union
+-from uuid import UUID, uuid4
++from time import monotonic
++from typing import Any, Awaitable, Callable, Literal, Union
++from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+ import structlog
++from solace_clinical import CATEGORIES, level_rank
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import (
++    CrisisDetectedEvent as KafkaCrisisDetected,
++    ErrorOccurredEvent as KafkaErrorOccurred,
++    EventMetadata as KafkaMetadata,
++    MessageReceivedEvent as KafkaMessageReceived,
++    ResponseGeneratedEvent as KafkaResponseGenerated,
++    SessionEndedEvent as KafkaSessionEnded,
++    SessionStartedEvent as KafkaSessionStarted,
++)
++from solace_events.service_plane import ServiceEventPlane, record_publish_failure
+ 
+ logger = structlog.get_logger(__name__)
+ 
++SERVICE_NAME = "orchestrator-service"
++
+ 
+ class EventType(str, Enum):
+     """Types of orchestrator events."""
+@@ -134,10 +151,30 @@ class EventFactory:
+         )
+ 
+     @staticmethod
+-    def crisis_detected(session_id: UUID, user_id: UUID, risk_level: str, crisis_type: str | None) -> OrchestratorEvent:
++    def crisis_detected(
++        session_id: UUID,
++        user_id: UUID,
++        risk_level: str,
++        crisis_type: str | None,
++        *,
++        categories: Iterable[str] | None = None,
++        detection_layer: int | None = None,
++        confidence: float | None = None,
++        turn_id: UUID | None = None,
++    ) -> OrchestratorEvent:
++        """A crisis. Without all four keyword fields it stays internal: ``to_kafka_event`` makes none of them up."""
+         return OrchestratorEvent(
+             event_id=uuid4(), event_type=EventType.CRISIS_DETECTED, timestamp=datetime.now(timezone.utc),
+-            session_id=session_id, user_id=user_id, payload={"risk_level": risk_level, "crisis_type": crisis_type},
++            session_id=session_id, user_id=user_id,
++            payload={
++                "risk_level": risk_level,
++                "crisis_type": crisis_type,
++                "categories": None if categories is None else list(categories),
++                "detection_layer": detection_layer,
++                "confidence": confidence,
++                "turn_id": None if turn_id is None else str(turn_id),
++            },
++            correlation_id=turn_id,
+         )
+ 
+     @staticmethod
+@@ -155,31 +192,74 @@ class EventFactory:
+         )
+ 
+ 
++def session_uuid(raw: str) -> UUID:
++    """The UUID of a client session id (IF-06): a UUID string is itself, any other id is mapped."""
++    try:
++        return UUID(raw)
++    except ValueError:
++        return uuid5(NAMESPACE_URL, "solace:session:" + raw)
++
++
++def _crisis_level(level: CrisisLevel | str) -> CrisisLevel:
++    """Read a level or one of its aliases. A value that names no level counts as HIGH: it must not lose the page."""
++    try:
++        return CrisisLevel.from_string(level)
++    except (ValueError, AttributeError):
++        logger.error("crisis_event_level_unreadable", assumed=CrisisLevel.HIGH.value)
++        return CrisisLevel.HIGH
++
++
++def _confidence(value: float) -> Decimal:
++    """``value`` limited to 0..1; NaN counts as 0."""
++    confidence = Decimal(str(value))
++    return Decimal(0) if confidence.is_nan() else min(max(confidence, Decimal(0)), Decimal(1))
++
++
++def build_crisis_detected_event(
++    *,
++    user_id: str | UUID,
++    session_id: str,
++    turn_id: UUID,
++    level: CrisisLevel | str,
++    categories: Iterable[str],
++    detection_layer: int,
++    confidence: float,
++) -> KafkaCrisisDetected:
++    """The ``safety.crisis.detected`` event of one turn (IF-06), which pages a clinician.
++
++    ``trigger_indicators`` holds category codes only, never message text; a crisis without a known category is
++    ``imminent_danger`` (D-05). A layer or confidence out of range is limited, so that it does not lose the page.
++
++    Raises:
++        ValueError: ``user_id`` is not a UUID. A made-up user would send the clinician to nobody.
++    """
++    codes = sorted({code for code in categories if isinstance(code, str) and code in CATEGORIES})
++    return KafkaCrisisDetected(
++        user_id=UUID(str(user_id)),
++        session_id=session_uuid(session_id),
++        metadata=KafkaMetadata(correlation_id=turn_id, source_service=SERVICE_NAME),
++        crisis_level=_crisis_level(level),
++        trigger_indicators=codes or ["imminent_danger"],
++        detection_layer=min(max(detection_layer, 1), 4),
++        confidence=_confidence(confidence),
++        escalation_action="page_on_call",
++        requires_human_review=True,
++    )
++
++
++_REQUIRED_CRISIS_FIELDS = ("categories", "detection_layer", "confidence", "turn_id")
++
++
+ def to_kafka_event(event: OrchestratorEvent) -> Any:
+     """Convert local orchestrator event to canonical Kafka event for inter-service messaging.
+ 
+     Maps session lifecycle and error events to canonical schemas.
+-    Returns None for internal-only events or if solace_events is not available.
++    Returns None for internal-only events, and for a crisis event without its real fields.
+     """
+-    try:
+-        from src.solace_events.schemas import (
+-            EventMetadata as KafkaMetadata,
+-            SessionStartedEvent as KafkaSessionStarted,
+-            SessionEndedEvent as KafkaSessionEnded,
+-            MessageReceivedEvent as KafkaMessageReceived,
+-            ResponseGeneratedEvent as KafkaResponseGenerated,
+-            ErrorOccurredEvent as KafkaErrorOccurred,
+-            CrisisDetectedEvent as KafkaCrisisDetected,
+-            CrisisLevel as KafkaCrisisLevel,
+-        )
+-    except ImportError:
+-        logger.debug("solace_events_not_available_for_bridge")
+-        return None
+-
+     meta = KafkaMetadata(
+         event_id=event.event_id, timestamp=event.timestamp,
+         correlation_id=event.correlation_id or event.event_id,
+-        source_service="orchestrator-service",
++        source_service=SERVICE_NAME,
+     )
+     base: dict[str, Any] = {"user_id": event.user_id, "session_id": event.session_id, "metadata": meta}
+ 
+@@ -221,26 +301,229 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
+     if event.event_type == EventType.CRISIS_DETECTED:
+         # M1-gate R2 (P0): forward orchestrator-detected crises onto the shared
+         # safety.crisis.detected topic so the notification consumer alerts a clinician.
+-        from decimal import Decimal
+-        risk = str(event.payload.get("risk_level", "HIGH")).upper()
+-        valid = {level.value for level in KafkaCrisisLevel}
+-        level = KafkaCrisisLevel(risk) if risk in valid else KafkaCrisisLevel.HIGH
+-        indicators = event.payload.get("trigger_indicators") or (
+-            [event.payload["crisis_type"]] if event.payload.get("crisis_type") else []
+-        )
+-        return KafkaCrisisDetected(
+-            **base,
+-            crisis_level=level,
+-            trigger_indicators=indicators,
+-            detection_layer=1,
+-            confidence=Decimal("0.9"),
+-            escalation_action="notify_on_call_clinician",
+-            requires_human_review=True,
++        missing = [name for name in _REQUIRED_CRISIS_FIELDS if event.payload.get(name) is None]
++        if missing:
++            logger.error("crisis_event_incomplete", event_id=str(event.event_id), missing=missing)
++            return None
++        crisis = build_crisis_detected_event(
++            user_id=event.user_id,
++            session_id=str(event.session_id),
++            turn_id=UUID(str(event.payload["turn_id"])),
++            level=event.payload.get("risk_level"),
++            categories=event.payload["categories"],
++            detection_layer=event.payload["detection_layer"],
++            confidence=event.payload["confidence"],
+         )
++        same_event = {"event_id": event.event_id, "timestamp": event.timestamp}
++        return crisis.model_copy(update={"metadata": crisis.metadata.model_copy(update=same_event)})
+ 
+     return None
+ 
+ 
++@dataclass(frozen=True)
++class CrisisPublishOutcome:
++    """What became of one crisis publish. ``error_code`` is the exception type, never its message."""
++    status: Literal["published", "failed"]
++    event_id: UUID | None
++    error_code: str | None
++
++
++def _turn_ids(event: KafkaCrisisDetected) -> dict[str, str]:
++    """The log fields with which an operator finds the turn and the user."""
++    return {
++        "event_id": str(event.metadata.event_id),
++        "correlation_id": str(event.metadata.correlation_id),
++        "user_id": str(event.user_id),
++        "session_id": str(event.session_id),
++    }
++
++
++# How long the first publish may take before the retrier gets the page; the same as the default of a retry.
++_FIRST_PUBLISH_TIMEOUT_SECONDS = 10.0
++
++# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
++_publishes: set[asyncio.Task[UUID]] = set()
++
++
++def _publish_ended(task: asyncio.Task[UUID]) -> None:
++    _publishes.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
++
++
++async def _publish_within(plane: ServiceEventPlane, event: KafkaCrisisDetected, timeout_seconds: float) -> str | None:
++    """Publish ``event``; return None, or the type name of the error.
++
++    At the timeout, or when the caller is cancelled, the publish is cancelled, counted as a failure and left behind.
++    Its clean-up is not awaited: on a silent database connection that takes until TCP gives up, about 15 minutes, and
++    the pool does not get the connection back before that.
++    """
++    async def publish() -> UUID:
++        return await plane.publish(event)
++
++    task = asyncio.create_task(publish())
++    _publishes.add(task)
++    task.add_done_callback(_publish_ended)
++    try:
++        await asyncio.wait({task}, timeout=timeout_seconds)
++    finally:
++        if task.cancelled() or not task.done():
++            task.cancel()
++            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
++    if not task.done():
++        return TimeoutError.__name__
++    if task.cancelled():
++        return asyncio.CancelledError.__name__
++    error = task.exception()
++    return None if error is None else type(error).__name__
++
++
++async def publish_crisis_event(
++    plane: ServiceEventPlane, event: KafkaCrisisDetected, *, retrier: CrisisPublishRetrier | None = None
++) -> CrisisPublishOutcome:
++    """Capture a crisis event in the outbox and report the outcome. A failure goes to ``retrier`` and is not raised.
++
++    A publish that hangs is given up and counts as a failure. A cancelled call also goes to ``retrier``, and the
++    cancellation then propagates. Either may have captured the event, but a duplicate has the same ``event_id``, so
++    the consumer drops it.
++    """
++    error_type: str | None = asyncio.CancelledError.__name__
++    try:
++        error_type = await _publish_within(plane, event, _FIRST_PUBLISH_TIMEOUT_SECONDS)
++    finally:
++        if error_type is not None:
++            logger.critical("orchestrator_crisis_event_publish_failed", error_type=error_type, **_turn_ids(event))
++            if retrier is not None:
++                retrier.submit(event)
++    if error_type is not None:
++        return CrisisPublishOutcome(status="failed", event_id=None, error_code=error_type)
++    logger.info("orchestrator_crisis_event_emitted", **_turn_ids(event))
++    return CrisisPublishOutcome(status="published", event_id=event.metadata.event_id, error_code=None)
++
++
++@dataclass
++class _PendingPublish:
++    """A crisis event that waits for its next attempt, on the monotonic clock."""
++    event: KafkaCrisisDetected
++    next_attempt_at: float
++    backoff: float
++    attempt: asyncio.Task[bool] | None = None  # the last one of run_once
++
++
++class CrisisPublishRetrier:
++    """Publishes the crisis events whose first publish failed again, until the outbox takes them (crisis-review F2).
++
++    One entry per turn, in memory only: call ``flush`` before the event plane stops. Every attempt sends the same
++    event object, so a late duplicate has the ``event_id`` that the consumer already knows. ``record_publish_failure``
++    counts an attempt that is given up; the plane counts one that fails.
++    """
++
++    # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but on a
++    # silent connection it keeps that connection. When every pooled connection is silent, the attempts use up the pool,
++    # and the pages wait until TCP gives up (about 15 minutes), until WS-06.F1 bounds the release in the outbox store.
++    _MAX_CONCURRENT_ATTEMPTS = 4
++
++    def __init__(
++        self,
++        plane: ServiceEventPlane,
++        *,
++        max_pending: int = 10_000,
++        base_backoff_seconds: float = 1.0,
++        max_backoff_seconds: float = 60.0,
++        attempt_timeout_seconds: float = 10.0,
++    ) -> None:
++        self._plane = plane
++        self._max_pending = max_pending
++        self._base_backoff = base_backoff_seconds
++        self._max_backoff = max_backoff_seconds
++        self._attempt_timeout = attempt_timeout_seconds
++        self._pending: dict[UUID, _PendingPublish] = {}
++        self._slots = asyncio.Semaphore(self._MAX_CONCURRENT_ATTEMPTS)
++
++    def submit(self, event: KafkaCrisisDetected) -> bool:
++        """Queue ``event``, due at once. False when the queue is full and the event was not taken.
++
++        A turn has one entry, which keeps the higher level: a raise replaces it, anything else adds nothing.
++        """
++        turn_id = event.metadata.correlation_id
++        known = self._pending.get(turn_id)
++        if known is not None and level_rank(event.crisis_level) <= level_rank(known.event.crisis_level):
++            return True
++        if known is None and len(self._pending) >= self._max_pending:
++            logger.critical("orchestrator_crisis_publish_retry_full", pending=len(self._pending), **_turn_ids(event))
++            return False
++        self._pending[turn_id] = _PendingPublish(event, monotonic(), min(self._base_backoff, self._max_backoff))
++        return True
++
++    def pending(self) -> int:
++        """How many turns still wait for their page to be captured."""
++        return len(self._pending)
++
++    async def run_once(self) -> int:
++        """Attempt every due entry once, but none that is being attempted already; return how many were published."""
++        now = monotonic()
++        due = [entry for entry in self._pending.values()
++               if entry.next_attempt_at <= now and (entry.attempt is None or entry.attempt.done())]
++        for entry in due:
++            entry.attempt = asyncio.create_task(self._attempt_in_slot(entry))
++        return sum(await asyncio.gather(*(entry.attempt for entry in due)))
++
++    async def run(self, *, interval_seconds: float = 1.0) -> None:
++        """Start a ``run_once`` at every interval until cancelled. None waits for the slow attempts of another."""
++        passes: set[asyncio.Task[None]] = set()
++        try:
++            while True:
++                started = asyncio.create_task(self._run_pass())
++                passes.add(started)
++                started.add_done_callback(passes.discard)
++                await asyncio.sleep(interval_seconds)
++        finally:
++            unfinished = list(passes)
++            for task in unfinished:
++                task.cancel()
++            await asyncio.gather(*unfinished, return_exceptions=True)
++
++    async def _run_pass(self) -> None:
++        try:
++            await self.run_once()
++        except Exception as e:
++            logger.critical("orchestrator_crisis_publish_retry_error", error_type=type(e).__name__)
++
++    async def flush(self, *, timeout_seconds: float = 4.0) -> int:
++        """A last attempt at every entry, due or not, for shutdown; return how many are still pending.
++
++        The attempts run all at once, and none takes longer than ``timeout_seconds``. What is pending after that is
++        lost with the process, so each entry is logged with its turn and user, also when this call is cancelled. The
++        default timeout is within the 5 seconds that the runtime gives a shutdown closer.
++        """
++        limit = min(timeout_seconds, self._attempt_timeout)
++        try:
++            await asyncio.gather(*(self._attempt(entry, limit) for entry in list(self._pending.values())))
++        finally:
++            for entry in self._pending.values():
++                logger.critical("orchestrator_crisis_publish_retry_abandoned", **_turn_ids(entry.event))
++        return self.pending()
++
++    async def _attempt_in_slot(self, entry: _PendingPublish) -> bool:
++        async with self._slots:
++            if self._pending.get(entry.event.metadata.correlation_id) is not entry:
++                return False  # replaced by a higher level, or published by flush, while it waited
++            return await self._attempt(entry, self._attempt_timeout)
++
++    async def _attempt(self, entry: _PendingPublish, timeout_seconds: float) -> bool:
++        error_type = await _publish_within(self._plane, entry.event, timeout_seconds)
++        if error_type is not None:
++            entry.next_attempt_at = monotonic() + entry.backoff
++            entry.backoff = min(entry.backoff * 2, self._max_backoff)
++            logger.error("orchestrator_crisis_publish_retry_failed", error_type=error_type, **_turn_ids(entry.event))
++            return False
++        turn_id = entry.event.metadata.correlation_id
++        if self._pending.get(turn_id) is entry:  # a higher level may have replaced it during the attempt
++            del self._pending[turn_id]
++        logger.info("orchestrator_crisis_event_emitted", retried=True, **_turn_ids(entry.event))
++        return True
++
++
+ SyncHandler = Callable[[OrchestratorEvent], None]
+ AsyncHandler = Callable[[OrchestratorEvent], Awaitable[None]]
+ EventHandler = Union[SyncHandler, AsyncHandler]
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 0cfb027..219fb14 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -592,23 +592,31 @@ class OrchestratorGraphBuilder:
+             return
+         try:
+             from uuid import UUID, uuid4
+-            from ..events import EventFactory, get_event_bus
+-            user_id = result.get("user_id")
+-            session_id = result.get("session_id")
++            from ..events import EventFactory, get_event_bus, session_uuid
++            try:
++                turn_id = UUID(str(result.get("turn_id")))
++            except ValueError:
++                turn_id = uuid4()
++            crisis_type, layer, confidence = (flags.get(key) for key in ("crisis_type", "detection_layer", "confidence"))
+             event = EventFactory.crisis_detected(
+-                session_id=UUID(str(session_id)) if session_id else uuid4(),
+-                user_id=UUID(str(user_id)) if user_id else uuid4(),
++                session_id=session_uuid(str(result.get("session_id") or turn_id)),
++                user_id=UUID(str(result.get("user_id"))),
+                 risk_level=str(flags.get("risk_level", "HIGH")),
+-                crisis_type=flags.get("crisis_type"),
++                crisis_type=crisis_type,
++                # crisis_type names one category; the page needs all of them (a threat to someone else, abuse)
++                categories=flags.get("categories") or ([crisis_type] if crisis_type else []),
++                # A detection without a label is not the local screen's: IF-06 layer 3, as in WS-10.5.
++                detection_layer=3 if layer is None else layer,
++                confidence=0.6 if confidence is None else confidence,
++                turn_id=turn_id,
+             )
+-            # crisis_type names one category; the page needs all of them (a threat to someone else, abuse)
+-            if categories := flags.get("categories"):
+-                event.payload["trigger_indicators"] = list(categories)
+             await get_event_bus().publish(event)
+-            logger.info("orchestrator_crisis_event_emitted", risk_level=str(flags.get("risk_level")))
++            # Not "emitted": the bus does not say whether the bridge captured the event.
++            logger.info("orchestrator_crisis_event_sent_to_bus", risk_level=str(flags.get("risk_level")))
+         except Exception as e:
+             # Never let escalation-emit failure crash the user-facing crisis response.
+-            logger.error("crisis_event_emit_failed", error=str(e))
++            logger.critical("crisis_event_emit_failed", error_type=type(e).__name__, turn_id=str(result.get("turn_id")),
++                            user_id=str(result.get("user_id")))
+ 
+     def invoke_sync(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
+         """
+diff --git a/services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py b/services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py
+index 3547d87..f0a1c28 100644
+--- a/services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py
++++ b/services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py
+@@ -38,7 +38,8 @@ def _clean_process_state(monkeypatch):
+ 
+ def _event():
+     return EventFactory.crisis_detected(
+-        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation")
++        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation",
++        categories=["suicidal_ideation"], detection_layer=1, confidence=1.0, turn_id=uuid4())
+ 
+ 
+ async def _initialize(bus=None):
+diff --git a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+new file mode 100644
+index 0000000..452abcc
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+@@ -0,0 +1,658 @@
++"""MVP-167 (supports MVP-067/MVP-069): crisis events carry real fields and report the publish outcome."""
++from __future__ import annotations
++
++import asyncio
++from decimal import Decimal
++from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import events as events_module
++from services.orchestrator_service.src.events import (
++    CrisisPublishRetrier,
++    EventFactory,
++    EventType,
++    build_crisis_detected_event,
++    get_event_bus,
++    publish_crisis_event,
++    session_uuid,
++    to_kafka_event,
++)
++from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from solace_events.errors import EventPublishError
++from solace_events.schemas import CrisisDetectedEvent
++
++USER = UUID("8a3f0d4e-0000-4000-8000-000000000001")
++TURN = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++OTHER_TURN = UUID("4b6f1c2a-0000-4000-8000-0000000000ff")
++DETAIL = "synthetic detail that must not be logged"
++
++
++class FakePlane:
++    def __init__(self, exc=None):
++        self.events, self.exc = [], exc
++
++    async def publish(self, event, *, conn=None):
++        if self.exc:
++            raise self.exc
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class FlakyPlane(FakePlane):
++    """Fails ``failures`` times, then works."""
++
++    def __init__(self, failures):
++        super().__init__()
++        self.failures = failures
++
++    async def publish(self, event, *, conn=None):
++        if self.failures:
++            self.failures -= 1
++            raise EventPublishError("outbox down")
++        return await super().publish(event, conn=conn)
++
++
++class GatedPlane(FakePlane):
++    """Holds every publish until ``gate`` is set."""
++
++    def __init__(self):
++        super().__init__()
++        self.gate, self.entered = asyncio.Event(), asyncio.Event()
++
++    async def publish(self, event, *, conn=None):
++        self.entered.set()
++        await self.gate.wait()
++        return await super().publish(event, conn=conn)
++
++
++class StuckPlane(FakePlane):
++    """The first ``stuck`` publishes hang and ignore their cancellation until the ``with`` block ends.
++
++    asyncpg does the same on a silent connection: the release waits for the cancelled query until TCP gives up.
++    """
++
++    def __init__(self, stuck=1):
++        super().__init__()
++        self.stuck, self.attempts, self.released = stuck, [], asyncio.Event()
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc_info):
++        self.released.set()
++
++    async def publish(self, event, *, conn=None):
++        self.attempts.append(event)
++        if len(self.attempts) > self.stuck:
++            return await super().publish(event, conn=conn)
++        while not self.released.is_set():
++            try:
++                await self.released.wait()
++            except asyncio.CancelledError:
++                pass
++        raise EventPublishError("released")
++
++
++def _event(**kw):
++    base = dict(user_id=str(USER), session_id="s1", turn_id=TURN, level="HIGH",
++                categories=["self_harm"], detection_layer=1, confidence=1.0)
++    return build_crisis_detected_event(**{**base, **kw})
++
++
++def _named(logs, name):
++    return [entry for entry in logs if entry["event"] == name]
++
++
++def _events(count):
++    return [_event(turn_id=uuid4()) for _ in range(count)]
++
++
++async def _until(condition, seconds=2.0):
++    """Wait until ``condition()`` holds, and fail if it does not in time."""
++    for _ in range(int(seconds / 0.01)):
++        if condition():
++            return
++        await asyncio.sleep(0.01)
++    pytest.fail("the condition did not come true in time")
++
++
++async def _returns_within(coro, seconds=1.0):
++    """The result of ``coro``. ``wait_for`` would itself wait for a publish that ignores its cancellation."""
++    task = asyncio.create_task(coro)
++    done, _ = await asyncio.wait({task}, timeout=seconds)
++    assert done, f"did not return within {seconds} s"
++    return task.result()
++
++
++async def _cancel(task, seconds=1.0):
++    task.cancel()
++    done, _ = await asyncio.wait({task}, timeout=seconds)
++    assert done and task.cancelled(), "the cancellation did not come through in time"
++
++
++@pytest.fixture
++def given_up(monkeypatch):
++    """The services that ``record_publish_failure`` was called for."""
++    calls: list[str] = []
++    monkeypatch.setattr(events_module, "record_publish_failure", calls.append)
++    return calls
++
++
++# --- content -------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_167_incomplete_crisis_payload_is_not_fabricated():
++    with capture_logs() as logs:
++        assert to_kafka_event(EventFactory.crisis_detected(uuid4(), USER, "HIGH", "self_harm")) is None
++    [entry] = _named(logs, "crisis_event_incomplete")
++    assert entry["log_level"] == "error"
++    assert entry["missing"] == ["categories", "detection_layer", "confidence", "turn_id"]
++
++
++@pytest.mark.parametrize("missing", ["categories", "detection_layer", "confidence", "turn_id"])
++def test_mvp_167_each_field_is_required(missing):
++    full = dict(categories=["self_harm"], detection_layer=3, confidence=0.0, turn_id=TURN)
++    assert to_kafka_event(EventFactory.crisis_detected(uuid4(), USER, "HIGH", None, **full)) is not None
++    assert to_kafka_event(EventFactory.crisis_detected(uuid4(), USER, "HIGH", None, **{**full, missing: None})) is None
++
++
++def test_mvp_167_kafka_event_carries_categories_layer_confidence_and_turn():
++    ev = EventFactory.crisis_detected(uuid4(), USER, "HIGH", None, categories=["self_harm"],
++                                      detection_layer=3, confidence=0.62, turn_id=TURN)
++    k = to_kafka_event(ev)
++    assert isinstance(k, CrisisDetectedEvent)
++    assert k.event_type == "safety.crisis.detected"
++    assert k.trigger_indicators == ["self_harm"]
++    assert (k.detection_layer, k.confidence) == (3, Decimal("0.62"))
++    assert k.metadata.correlation_id == TURN and k.metadata.source_service == "orchestrator-service"
++    assert k.escalation_action == "page_on_call" and k.requires_human_review is True
++    assert (k.metadata.event_id, k.metadata.timestamp) == (ev.event_id, ev.timestamp)
++    assert (k.user_id, k.session_id) == (USER, ev.session_id)
++
++
++def test_mvp_067_session_uuid_maps_client_ids():
++    assert session_uuid("session-abc") == uuid5(NAMESPACE_URL, "solace:session:session-abc")
++    assert session_uuid(str(USER)) == USER
++    assert _event(session_id="session-abc").session_id == session_uuid("session-abc")
++
++
++@pytest.mark.parametrize("user_id", ["user-1", "", None])
++def test_mvp_067_user_id_is_never_fabricated(user_id):
++    with pytest.raises(ValueError):
++        _event(user_id=user_id)
++
++
++def test_mvp_167_categories_are_lexicon_codes_only():
++    assert _event(categories=["suicide_plan", "free text from the user"]).trigger_indicators == ["suicide_plan"]
++    assert _event(categories=["self_harm", "abuse_disclosure", "self_harm"]).trigger_indicators == [
++        "abuse_disclosure", "self_harm"]
++    assert _event(categories=[]).trigger_indicators == ["imminent_danger"]
++
++
++@pytest.mark.parametrize("level,expected", [
++    ("CRITICAL", "CRITICAL"), ("high", "HIGH"), ("imminent", "CRITICAL"), ("red", "HIGH"),
++    ("not a level", "HIGH"), (None, "HIGH"),
++])
++def test_mvp_167_an_alias_is_mapped_and_an_unknown_level_pages_as_high(level, expected):
++    assert _event(level=level).crisis_level == expected
++
++
++@pytest.mark.parametrize("given,layer", [(0, 1), (1, 1), (4, 4), (9, 4)])
++def test_mvp_167_a_layer_out_of_range_does_not_lose_the_page(given, layer):
++    assert _event(detection_layer=given).detection_layer == layer
++
++
++@pytest.mark.parametrize("given,confidence", [
++    (-0.5, "0"), (0.0, "0"), (0.95, "0.95"), (1.7, "1"), (float("nan"), "0"), (float("inf"), "1")])
++def test_mvp_167_a_confidence_out_of_range_does_not_lose_the_page(given, confidence):
++    assert _event(confidence=given).confidence == Decimal(confidence)
++
++
++# --- the live path, until WS-10.5 replaces it ----------------------------------------------------------------------
++
++
++async def _graph_crisis_events(**overrides):
++    """The bus events of a benign message whose turn already carries HIGH flags."""
++    received = []
++    bus = get_event_bus()
++    bus.subscribe(EventType.CRISIS_DETECTED, received.append)
++    state = create_initial_state(USER, "client-session-7", "I had a nice walk in the park today", turn_id=TURN)
++    flags = {**state["safety_flags"], "risk_level": "HIGH", **overrides.pop("flags", {})}
++    state.update(safety_flags=flags, **overrides)
++    try:
++        await OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False)).invoke(state)
++    finally:
++        bus.unsubscribe(EventType.CRISIS_DETECTED, received.append)
++    return received
++
++
++@pytest.mark.asyncio
++async def test_mvp_167_the_graph_sends_the_full_payload():
++    [event] = await _graph_crisis_events(flags={
++        "categories": ["abuse_disclosure", "self_harm"], "detection_layer": 2, "confidence": 0.7})
++    k = to_kafka_event(event)
++    assert (k.crisis_level, k.trigger_indicators) == ("HIGH", ["abuse_disclosure", "self_harm"])
++    assert (k.detection_layer, k.confidence) == (2, Decimal("0.7"))
++    assert (k.user_id, k.session_id, k.metadata.correlation_id) == (USER, session_uuid("client-session-7"), TURN)
++
++
++@pytest.mark.asyncio
++async def test_mvp_167_a_crisis_without_a_detection_label_still_pages():
++    """The safety agent sets no label until WS-10.4; IF-06 layer 3 is a detection that is not the local screen."""
++    [event] = await _graph_crisis_events(flags={"crisis_type": "safety_service_detection"})
++    k = to_kafka_event(event)
++    assert (k.trigger_indicators, k.detection_layer, k.confidence) == (["imminent_danger"], 3, Decimal("0.6"))
++
++
++@pytest.mark.asyncio
++async def test_mvp_167_a_turn_id_that_is_no_uuid_does_not_lose_the_page():
++    [event] = await _graph_crisis_events(turn_id="turn-1")
++    assert to_kafka_event(event) is not None
++
++
++@pytest.mark.asyncio
++async def test_mvp_067_the_graph_never_makes_up_a_user():
++    with capture_logs() as logs:
++        assert await _graph_crisis_events(user_id="user-1") == []
++    [entry] = _named(logs, "crisis_event_emit_failed")
++    assert (entry["log_level"], entry["error_type"], entry["turn_id"]) == ("critical", "ValueError", str(TURN))
++
++
++# --- publish_crisis_event ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_failed_publish_is_reported_and_never_logged_as_emitted():
++    with capture_logs() as logs:
++        out = await publish_crisis_event(FakePlane(exc=EventPublishError("outbox down")), _event())
++    assert (out.status, out.event_id, out.error_code) == ("failed", None, "EventPublishError")
++    assert not _named(logs, "orchestrator_crisis_event_emitted")
++    [failed] = _named(logs, "orchestrator_crisis_event_publish_failed")
++    assert failed["log_level"] == "critical"
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_any_exception_is_reported_by_type_only():
++    with capture_logs() as logs:
++        out = await publish_crisis_event(FakePlane(exc=RuntimeError(DETAIL)), _event())
++    assert (out.status, out.error_code) == ("failed", "RuntimeError")
++    assert DETAIL not in str(logs)
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_successful_publish_logs_ids():
++    plane = FakePlane()
++    ev = _event()
++    with capture_logs() as logs:
++        out = await publish_crisis_event(plane, ev)
++    assert out.status == "published" and out.event_id == ev.metadata.event_id and plane.events == [ev]
++    [emitted] = _named(logs, "orchestrator_crisis_event_emitted")
++    assert emitted["event_id"] == str(ev.metadata.event_id) and emitted["correlation_id"] == str(TURN)
++    assert (emitted["user_id"], emitted["session_id"]) == (str(USER), str(session_uuid("s1")))
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_failure_log_names_the_turn_and_the_user():
++    ev = _event()
++    with capture_logs() as logs:
++        await publish_crisis_event(FakePlane(exc=EventPublishError("outbox down")), ev)
++    [failed] = _named(logs, "orchestrator_crisis_event_publish_failed")
++    assert (failed["correlation_id"], failed["user_id"], failed["error_type"]) == (
++        str(TURN), str(USER), "EventPublishError")
++    assert failed["event_id"] == str(ev.metadata.event_id)
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_cancelled_publish_goes_to_the_retrier(given_up):
++    """The client went away or the service stops: the page must not go with it."""
++    plane = GatedPlane()
++    retrier = CrisisPublishRetrier(plane)
++    task = asyncio.create_task(publish_crisis_event(plane, _event(), retrier=retrier))
++    await plane.entered.wait()
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert retrier.pending() == 1 and given_up == ["orchestrator-service"]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_cancelled_publish_that_does_not_let_go_still_goes_to_the_retrier(given_up):
++    with StuckPlane() as plane:
++        retrier = CrisisPublishRetrier(plane)
++        task = asyncio.create_task(publish_crisis_event(plane, _event(), retrier=retrier))
++        await _until(lambda: plane.attempts)
++        await _cancel(task)
++        assert retrier.pending() == 1 and given_up == ["orchestrator-service"]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_first_publish_that_hangs_is_given_up_and_goes_to_the_retrier(given_up, monkeypatch):
++    monkeypatch.setattr(events_module, "_FIRST_PUBLISH_TIMEOUT_SECONDS", 0.05, raising=False)
++    with StuckPlane() as plane, capture_logs() as logs:
++        retrier, ev = CrisisPublishRetrier(plane), _event()
++        out = await _returns_within(publish_crisis_event(plane, ev, retrier=retrier))
++        assert (out.status, out.event_id, out.error_code) == ("failed", None, "TimeoutError")
++        assert given_up == ["orchestrator-service"]
++        assert await retrier.run_once() == 1 and plane.events == [ev]
++    [failed] = _named(logs, "orchestrator_crisis_event_publish_failed")
++    assert (failed["log_level"], failed["error_type"]) == ("critical", "TimeoutError")
++
++
++# --- CrisisPublishRetrier ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_failed_publish_is_retried_until_the_outbox_accepts_it(given_up):
++    plane = FlakyPlane(failures=2)
++    retrier = CrisisPublishRetrier(plane, base_backoff_seconds=0.0)
++    ev = _event()
++    assert (await publish_crisis_event(plane, ev, retrier=retrier)).status == "failed"
++    assert retrier.pending() == 1
++    with capture_logs() as logs:
++        assert [await retrier.run_once() for _ in range(2)] == [0, 1]
++    assert plane.events == [ev] and plane.events[0] is ev and retrier.pending() == 0
++    [emitted] = _named(logs, "orchestrator_crisis_event_emitted")
++    assert emitted["retried"] is True and emitted["correlation_id"] == str(TURN)
++    assert given_up == []  # the plane counted these itself
++
++
++def test_crisis_review_f2_one_pending_entry_per_turn_and_a_bounded_queue():
++    retrier = CrisisPublishRetrier(FakePlane(), max_pending=1)
++    assert retrier.submit(_event()) is True and retrier.submit(_event()) is True and retrier.pending() == 1
++    with capture_logs() as logs:
++        assert retrier.submit(_event(turn_id=OTHER_TURN)) is False
++    [full] = _named(logs, "orchestrator_crisis_publish_retry_full")
++    assert (full["log_level"], full["correlation_id"], full["user_id"]) == ("critical", str(OTHER_TURN), str(USER))
++    assert retrier.pending() == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("levels,kept", [(("HIGH", "CRITICAL"), 1), (("CRITICAL", "HIGH"), 0), (("HIGH", "HIGH"), 0)])
++async def test_crisis_review_f2_the_pending_entry_of_a_turn_keeps_the_higher_level(levels, kept):
++    """Also when the queue is full: a raise takes the place of the turn's own entry."""
++    plane = FakePlane()
++    retrier = CrisisPublishRetrier(plane, max_pending=1)
++    submitted = [_event(level=level) for level in levels]
++    assert [retrier.submit(event) for event in submitted] == [True, True]
++    assert retrier.pending() == 1 and await retrier.run_once() == 1
++    assert plane.events == [submitted[kept]]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_raise_during_an_attempt_is_not_dropped_with_it():
++    plane = GatedPlane()
++    retrier = CrisisPublishRetrier(plane)
++    high, critical = _event(level="HIGH"), _event(level="CRITICAL")
++    retrier.submit(high)
++    attempt = asyncio.create_task(retrier.run_once())
++    await plane.entered.wait()
++    retrier.submit(critical)
++    plane.gate.set()
++    assert await attempt == 1 and retrier.pending() == 1
++    assert await retrier.run_once() == 1
++    assert plane.events == [high, critical] and retrier.pending() == 0
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_backoff_doubles_up_to_the_cap(monkeypatch):
++    clock, attempts = [100.0], []
++    monkeypatch.setattr(events_module, "monotonic", lambda: clock[0])
++
++    class DownPlane(FakePlane):
++        async def publish(self, event, *, conn=None):
++            attempts.append(clock[0])
++            raise EventPublishError("outbox down")
++
++    retrier = CrisisPublishRetrier(DownPlane(), base_backoff_seconds=1.0, max_backoff_seconds=4.0)
++    retrier.submit(_event())
++    for _ in range(31):
++        await retrier.run_once()
++        clock[0] += 0.5
++    assert attempts == [100.0, 101.0, 103.0, 107.0, 111.0, 115.0]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_hung_attempt_is_given_up_counted_and_kept(given_up):
++    retrier = CrisisPublishRetrier(GatedPlane(), attempt_timeout_seconds=0.02)
++    retrier.submit(_event())
++    assert await asyncio.wait_for(retrier.run_once(), 2) == 0
++    assert retrier.pending() == 1 and given_up == ["orchestrator-service"]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_one_hung_attempt_does_not_hold_up_another_page():
++    class OneHangs(FakePlane):
++        async def publish(self, event, *, conn=None):
++            if event.metadata.correlation_id == TURN:
++                await asyncio.Event().wait()
++            return await super().publish(event, conn=conn)
++
++    plane = OneHangs()
++    retrier = CrisisPublishRetrier(plane, attempt_timeout_seconds=30.0)
++    retrier.submit(_event())
++    retrier.submit(_event(turn_id=OTHER_TURN))
++    task = asyncio.create_task(retrier.run_once())
++    try:
++        for _ in range(100):
++            if plane.events:
++                break
++            await asyncio.sleep(0.01)
++        assert [e.metadata.correlation_id for e in plane.events] == [OTHER_TURN]
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++    assert retrier.pending() == 1
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_run_survives_an_error_and_stops_on_cancel(monkeypatch):
++    plane = FakePlane()
++    retrier = CrisisPublishRetrier(plane)
++    run_once, calls = retrier.run_once, []
++
++    async def broken_first():
++        calls.append(1)
++        if len(calls) == 1:
++            raise RuntimeError(DETAIL)
++        return await run_once()
++
++    monkeypatch.setattr(retrier, "run_once", broken_first)
++    retrier.submit(_event())
++    with capture_logs() as logs:
++        task = asyncio.create_task(retrier.run(interval_seconds=0.01))
++        for _ in range(100):
++            if plane.events:
++                break
++            await asyncio.sleep(0.01)
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    assert len(plane.events) == 1 and DETAIL not in str(logs)
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_flush_sends_what_is_not_due_yet():
++    plane = FlakyPlane(failures=1)
++    retrier = CrisisPublishRetrier(plane, base_backoff_seconds=60.0)
++    retrier.submit(_event())
++    assert await retrier.run_once() == 0 and await retrier.run_once() == 0
++    assert await retrier.flush() == 0
++    assert len(plane.events) == 1 and retrier.pending() == 0
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_flush_is_bounded_and_names_every_lost_turn():
++    retrier = CrisisPublishRetrier(GatedPlane())
++    retrier.submit(_event())
++    with capture_logs() as logs:
++        assert await asyncio.wait_for(retrier.flush(timeout_seconds=0.02), 2) == 1
++    [lost] = _named(logs, "orchestrator_crisis_publish_retry_abandoned")
++    assert (lost["log_level"], lost["correlation_id"], lost["user_id"]) == ("critical", str(TURN), str(USER))
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_an_attempt_that_ignores_its_cancellation_is_still_bounded(given_up):
++    with StuckPlane() as plane:
++        retrier, ev = CrisisPublishRetrier(plane, base_backoff_seconds=0.0, attempt_timeout_seconds=0.05), _event()
++        retrier.submit(ev)
++        assert await _returns_within(retrier.run_once()) == 0
++        assert retrier.pending() == 1 and given_up == ["orchestrator-service"]
++        assert await _returns_within(retrier.run_once()) == 1
++        assert plane.events == [ev] and plane.attempts[0] is plane.attempts[1]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_run_sends_the_pages_that_come_during_a_stuck_attempt(given_up):
++    """And the stuck page itself, on its next attempt."""
++    with StuckPlane() as plane:
++        retrier = CrisisPublishRetrier(plane, base_backoff_seconds=0.01, attempt_timeout_seconds=0.2)
++        stuck, later = _event(), _event(turn_id=OTHER_TURN)
++        retrier.submit(stuck)
++        task = asyncio.create_task(retrier.run(interval_seconds=0.01))
++        await _until(lambda: plane.attempts)
++        retrier.submit(later)
++        await _until(lambda: plane.events)
++        assert plane.events == [later] and given_up == []  # it did not wait for the stuck attempt to time out
++        await _until(lambda: len(plane.events) == 2)
++        assert plane.events == [later, stuck] and given_up == ["orchestrator-service"] and retrier.pending() == 0
++        await _cancel(task)
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_run_retries_a_failed_page_while_another_attempt_is_slow():
++    class OneHangsOneFlaky(FlakyPlane):
++        async def publish(self, event, *, conn=None):
++            if event.metadata.correlation_id == TURN:
++                await asyncio.Event().wait()
++            return await super().publish(event, conn=conn)
++
++    plane = OneHangsOneFlaky(failures=2)
++    retrier = CrisisPublishRetrier(plane, base_backoff_seconds=0.01, attempt_timeout_seconds=30.0)
++    retrier.submit(_event())
++    retrier.submit(_event(turn_id=OTHER_TURN))
++    task = asyncio.create_task(retrier.run(interval_seconds=0.01))
++    await _until(lambda: plane.events)
++    await _cancel(task)
++    assert retrier.pending() == 1
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_run_has_one_attempt_per_page_and_four_at_a_time():
++    class CountingPlane(GatedPlane):
++        started = 0
++
++        async def publish(self, event, *, conn=None):
++            self.started += 1
++            return await super().publish(event, conn=conn)
++
++    plane = CountingPlane()
++    retrier = CrisisPublishRetrier(plane)
++    for event in _events(3):
++        retrier.submit(event)
++    task = asyncio.create_task(retrier.run(interval_seconds=0.01))
++    await asyncio.sleep(0.1)
++    assert plane.started == 3
++    for event in _events(3):
++        retrier.submit(event)
++    await asyncio.sleep(0.1)
++    assert plane.started == 4
++    plane.gate.set()
++    await _until(lambda: retrier.pending() == 0)
++    assert plane.started == len(plane.events) == 6
++    await _cancel(task)
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_raise_replaces_an_entry_that_still_waits_for_its_turn():
++    plane = GatedPlane()
++    retrier = CrisisPublishRetrier(plane)
++    first, critical = _events(4), _event(level="CRITICAL")
++    for event in [*first, _event(level="HIGH")]:
++        retrier.submit(event)
++    run = asyncio.create_task(retrier.run_once())
++    await plane.entered.wait()
++    retrier.submit(critical)
++    plane.gate.set()
++    assert await run == 4 and await retrier.run_once() == 1
++    assert plane.events == [*first, critical]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_run_cancelled_during_an_attempt_counts_it_and_keeps_the_page(given_up):
++    with StuckPlane() as plane:
++        retrier, ev = CrisisPublishRetrier(plane), _event()
++        retrier.submit(ev)
++        task = asyncio.create_task(retrier.run())
++        await _until(lambda: plane.attempts)
++        await _cancel(task)
++        assert retrier.pending() == 1 and given_up == ["orchestrator-service"]
++        assert await retrier.flush() == 0 and plane.events == [ev]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("make_plane", [GatedPlane, lambda: StuckPlane(stuck=6)], ids=["hangs", "ignores_cancel"])
++async def test_crisis_review_f2_flush_attempts_counts_and_names_every_page_it_loses(given_up, make_plane):
++    """More pages than run() attempts at a time."""
++    plane, attempted = make_plane(), []
++    publish = plane.publish
++
++    async def recorded(event, *, conn=None):
++        attempted.append(event)
++        return await publish(event, conn=conn)
++
++    plane.publish = recorded
++    retrier, events = CrisisPublishRetrier(plane), _events(6)
++    for event in events:
++        retrier.submit(event)
++    try:
++        with capture_logs() as logs:
++            assert await _returns_within(retrier.flush(timeout_seconds=0.05)) == 6
++    finally:
++        (plane.released if isinstance(plane, StuckPlane) else plane.gate).set()
++    assert attempted == events and given_up == ["orchestrator-service"] * 6
++    lost = _named(logs, "orchestrator_crisis_publish_retry_abandoned")
++    assert [entry["correlation_id"] for entry in lost] == [str(e.metadata.correlation_id) for e in events]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_cancelled_flush_still_counts_and_names_every_lost_turn(given_up):
++    """The runtime cancels a shutdown closer that takes more than 5 seconds."""
++    with StuckPlane(stuck=2) as plane, capture_logs() as logs:
++        retrier, events = CrisisPublishRetrier(plane), _events(2)
++        for event in events:
++            retrier.submit(event)
++        task = asyncio.create_task(retrier.flush())
++        await _until(lambda: len(plane.attempts) == 2)
++        await _cancel(task)
++        lost = _named(logs, "orchestrator_crisis_publish_retry_abandoned")
++        assert [entry["correlation_id"] for entry in lost] == [str(e.metadata.correlation_id) for e in events]
++        assert given_up == ["orchestrator-service"] * 2
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_flush_does_not_count_a_failure_that_the_plane_counted(given_up):
++    retrier = CrisisPublishRetrier(FakePlane(exc=EventPublishError("outbox down")))
++    retrier.submit(_event())
++    assert await retrier.flush() == 1 and given_up == []
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_publish_cancelled_from_inside_is_a_failure_not_a_stop(given_up):
++    """Something else cancelled the publish: the retrier goes on, and the page stays."""
++    plane = FakePlane(exc=asyncio.CancelledError())
++    retrier, ev = CrisisPublishRetrier(plane, base_backoff_seconds=0.0), _event()
++    assert (await publish_crisis_event(plane, ev, retrier=retrier)).error_code == "CancelledError"
++    assert await retrier.run_once() == 0 and given_up == ["orchestrator-service"] * 2
++    plane.exc = None
++    assert await retrier.run_once() == 1 and plane.events == [ev]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_a_plane_that_cannot_be_called_is_a_failure_too():
++    """``publish`` raises before there is anything to await."""
++    retrier = CrisisPublishRetrier(None)
++    assert (await publish_crisis_event(None, _event(), retrier=retrier)).status == "failed"
++    assert await retrier.run_once() == 0 and await retrier.flush() == 1
+diff --git a/services/orchestrator_service/tests/test_mvp_357_event_contracts.py b/services/orchestrator_service/tests/test_mvp_357_event_contracts.py
+new file mode 100644
+index 0000000..33fdd9d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_357_event_contracts.py
+@@ -0,0 +1,35 @@
++"""Supports MVP-357 (WS-05): the orchestrator's real crisis event satisfies its notification event contract and carries no message text."""
++from __future__ import annotations
++
++import json
++import pathlib
++from uuid import UUID
++
++import pytest
++
++from services.orchestrator_service.src.events import build_crisis_detected_event
++from solace_testing.contracts import load_event_contracts, verify_event_producer
++
++REPO = pathlib.Path(__file__).resolve().parents[3]
++PAIR_DIR = REPO / "tests/contracts/events/orchestrator__notification"
++TEXT = "synthetic message text that must not leave the service"
++
++
++def _event():
++    return build_crisis_detected_event(user_id="8a3f0d4e-0000-4000-8000-000000000001", session_id="client-session-7",
++                                       turn_id=UUID("4b6f1c2a-0000-4000-8000-000000000002"), level="HIGH",
++                                       categories=["suicidal_ideation", TEXT], detection_layer=1, confidence=1.0)
++
++
++@pytest.mark.contract
++def test_mvp_357_orchestrator_crisis_event_matches_the_notification_contract():
++    contracts = [c for c in load_event_contracts(REPO / "tests/contracts/events")
++                 if c.producer.removesuffix("-service") == "orchestrator"]
++    assert PAIR_DIR.is_dir() and [c.event_type for c in contracts] == ["safety.crisis.detected"]
++    assert verify_event_producer(contracts[0], _event()) == []
++
++
++@pytest.mark.contract
++def test_mvp_357_crisis_event_payload_carries_no_message_text_or_raw_session_id():
++    payload = json.dumps(_event().to_dict())
++    assert TEXT not in payload and "client-session-7" not in payload
+diff --git a/tests/build/test_import_roots.py b/tests/build/test_import_roots.py
+index 5dfa278..3ac9982 100644
+--- a/tests/build/test_import_roots.py
++++ b/tests/build/test_import_roots.py
+@@ -74,9 +74,7 @@ def test_mvp_270_scanner_detects_every_form() -> None:
+     assert not _scan_source("from solace_events.config import X")
+ 
+ 
+-@pytest.mark.parametrize("owner", [
+-    pytest.param(o, marks=pytest.mark.xfail(strict=True, reason="WS-10.3 (W1 phase B) rewrites the import; marker removed by Ruling"))
+-    if o == "WS-10" else o for o in sorted(OWNERS)])
++@pytest.mark.parametrize("owner", sorted(OWNERS))
+ def test_mvp_270_no_src_root_imports(owner: str) -> None:
+     found = {f: h for f, h in _violations().items() if f in OWNERS[owner]}
+     assert found == {}
+diff --git a/tests/integration/test_orchestrator_crisis_emit.py b/tests/integration/test_orchestrator_crisis_emit.py
+index 21cc94a..e1db018 100644
+--- a/tests/integration/test_orchestrator_crisis_emit.py
++++ b/tests/integration/test_orchestrator_crisis_emit.py
+@@ -31,7 +31,8 @@ from services.orchestrator_service.src.langgraph.state_schema import create_init
+ 
+ def test_to_kafka_event_maps_crisis_detected_to_safety_topic() -> None:
+     ev = EventFactory.crisis_detected(
+-        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation"
++        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation",
++        categories=["suicidal_ideation"], detection_layer=1, confidence=1.0, turn_id=uuid4(),
+     )
+     kafka = to_kafka_event(ev)
+     assert kafka is not None, "CRISIS_DETECTED must convert to a Kafka event, not None"

@@ -969,3 +969,7 @@
 - 2026-12-23T05:49:50 start WS-06.14 (cloud lane in a worktree)
 - 2026-12-23T05:49:50 start WS-10.3 (cloud lane in a worktree)
 - 2026-12-23T05:49:50 Ruling: WS-10.3 is built on top of the held WS-10.2 (its worktree has that patch as a local, unpushed commit), because both edit graph_builder.py; they land in that order after WS-12.3 - cost if wrong: one merge by hand.
+- 2026-12-23T06:35:41 WS-10.3 is built and reviewed (tree 31d2053, saved as pending/WS-10.3.patch on top of WS-10.2.patch) but NOT landed: it is stacked on WS-10.2, which waits for WS-12.3 batch 4.
+- 2026-12-23T06:35:41 Ruling: WS-10.5 has WS-06.F1 as a hard dependency - with every pooled connection silent, queued crisis pages wait about 15 minutes until TCP gives up - cost if wrong: WS-10.5 waits for a small task.
+- 2026-12-23T06:35:41 start WS-10.4 (stacked on the held WS-10.2 and WS-10.3)
+- 2026-12-23T06:35:42 start WS-06.F1 (cloud lane in a worktree)
