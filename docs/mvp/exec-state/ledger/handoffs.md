@@ -472,3 +472,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.5) WS-17.10 before WS-17.11: the in-process HybridSearchEngine keeps the text of indexed records after an erasure. WS-17.10 removes it.
 - [ ] (controller) WS-17.F1: write the brief and run it after WS-17.6 (Redis working memory encrypted; W2 barrier item)
 - [ ] (controller) W2 landing: WS-17.5 and WS-17.6 land together, never 17.5 alone (reads would return envelopes)
+- [ ] (from WS-18.4) WS-18.5: must follow directly. A repository read failure, including PHIDecryptError, must raise and never become an empty profile.
+- [ ] (from WS-18.4) WS-18.5: _get_cached_profile logs error=str(e). The codec's text is safe, but a ValueError from OceanScores quotes a score; log the exception class only.
+- [ ] (from WS-18.4) WS-18.12: save_profile does not check the erasure tombstone, so a late write after an erasure stores a new profile. delete_user_data is now one transaction, so the tombstone can be written inside it.
+- [ ] (from WS-18.4) WS-09.15: the personality ADOPTERS conditions are met (solace_security.phi_codec import, active_key_id, no legacy encryptor name).
+- [ ] (from WS-18.4) WS-18.5: the database lock orders the writes for one user but does not merge them. Two detections that each read the old profile still overwrite each other, so the per-user lock around read, apply and persist is still needed.
+- [ ] (controller) W2 landing: WS-18.4 and WS-18.5 land together (a read failure must not overwrite a stored profile)

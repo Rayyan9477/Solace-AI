@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 189 | 8 | 20 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 188 | 8 | 21 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 15 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 16 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 3 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -277,13 +277,13 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-15.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-157-risk-aware-fallback-replies-and-visible-llm-degradation) | Risk-aware fallback replies and visible LLM degradation | high | safety-critical | Opus | no | WS-15.6 | MVP-098, MVP-200 | `todo` |  |
 | [WS-15.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-158-therapy-repositories-match-the-migrated-schema-run-under-rls-and-encrypt-phi) | Therapy repositories match the migrated schema, run under RLS and encrypt PHI | high | security-critical | Opus | yes | - | MVP-096 | `in-progress` | stacked on held patches |
 | [WS-16.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-168-session-rows-and-records-persist-against-the-migrated-schema-encrypted-under-rls-with-the-diagnosiscompleted-outbox-row-in-the-same-transaction) | Session rows and records persist against the migrated schema, encrypted, under RLS, with the `diagnosis.completed` outbox row in the same transaction | medium | security-critical | Opus | yes | WS-16.7 | MVP-128, MVP-253 | `todo` |  |
-| [WS-18.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-184-personality-profiles-persist-on-the-migrated-schema-encrypted-through-the-phi-codec-under-rls) | Personality profiles persist on the migrated schema, encrypted through the PHI codec, under RLS | high | security-critical | Opus | yes | - | MVP-080 | `in-progress` | stacked on held patches |
+| [WS-18.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-184-personality-profiles-persist-on-the-migrated-schema-encrypted-through-the-phi-codec-under-rls) | Personality profiles persist on the migrated schema, encrypted through the PHI codec, under RLS | high | security-critical | Opus | yes | - | MVP-080 | `review` | built and reviewed clean, tree 8fd0aff; held patch until the W1 barrier |
 | [WS-08.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-085-refresh-checks-the-token-type-first-re-reads-the-account-and-keeps-an-active-session-alive) | Refresh checks the token type first, re-reads the account and keeps an active session alive | medium | security-critical | Opus | no | WS-08.4 | MVP-214, MVP-228, MVP-330 | `todo` |  |
 | [WS-11.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-118-pooled-agent-transport-per-hop-timeout-no-unsafe-retries-correlation-headers-on-every-hop) | Pooled agent transport: per-hop timeout, no unsafe retries, correlation headers on every hop | medium | standard | Sonnet | no | WS-11.7 | MVP-159, MVP-162, MVP-293, MVP-356 | `todo` |  |
 | [WS-15.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-159-durable-treatment-plans-cas-rebase-on-a-missing-key-and-risk-persisted-at-session-end) | Durable treatment plans, CAS rebase on a missing key and risk persisted at session end | medium | standard | Opus | yes | WS-15.7, WS-15.8 | MVP-190, MVP-192, MVP-196 | `todo` |  |
 | [WS-16.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-169-encrypted-capped-diagnosis-session-blobs-in-redis) | Encrypted, capped diagnosis session blobs in Redis | low | security-critical | Opus | no | WS-16.8 | MVP-252 | `todo` |  |
 | [WS-17.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-174-the-memory-api-authorizes-the-callers-own-uuid-http-level-tests) | The memory API authorizes the caller's own UUID; HTTP-level tests | high | security-critical | Opus | no | - | MVP-059 | `review` | built and reviewed clean, tree ab29137; held patch until the W1 barrier |
-| [WS-18.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-185-persist-first-then-cache-a-failed-durable-write-changes-nothing-and-is-reported) | Persist first, then cache: a failed durable write changes nothing and is reported | low | standard | Sonnet | no | WS-18.4 | MVP-304 | `todo` |  |
+| [WS-18.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-185-persist-first-then-cache-a-failed-durable-write-changes-nothing-and-is-reported) | Persist first, then cache: a failed durable write changes nothing and is reported | low | standard | Sonnet | no | WS-18.4 | MVP-304 | `in-progress` | stacked on held patches |
 | [WS-08.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-086-atomic-refresh-rotation-with-a-30-second-grace-for-an-exact-retry-reuse-after-the-grace-revokes-only-that-session) | Atomic refresh rotation with a 30-second grace for an exact retry; reuse after the grace revokes only that session | medium | security-critical | Opus | yes | WS-08.5 | MVP-224 | `todo` |  |
 | [WS-11.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-119-therapy-provider-contract-and-session-lifecycle) | Therapy provider contract and session lifecycle | blocker | safety-critical | Opus | no | WS-11.7, WS-11.8 | MVP-022, MVP-078 | `todo` |  |
 | [WS-15.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1510-memory-context-through-the-if-11-contract-with-forwarded-obo-headers-and-a-per-message-cache) | Memory context through the IF-11 contract with forwarded obo headers and a per-message cache | medium | security-critical | Opus | no | WS-15.9 | MVP-194, MVP-325 | `todo` |  |
