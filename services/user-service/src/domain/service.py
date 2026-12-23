@@ -89,6 +89,17 @@ def _is_reachable_host(url: str) -> bool:
     return not (address.is_loopback or address.is_unspecified)
 
 
+def _is_encrypted_or_unroutable(url: str) -> bool:
+    """Whether a link on ``url`` keeps its one-time token off the network in clear text.
+
+    True for https, and for http on a ``.invalid`` host: that name never resolves (RFC 2606), and the strict
+    end-to-end profile links to one.
+    """
+    parts = urlsplit(url)
+    host = (parts.hostname or "").rstrip(".")
+    return parts.scheme == "https" or (parts.scheme == "http" and host.endswith(".invalid"))
+
+
 class ServiceIntegrationSettings(BaseSettings):
     """Configuration for inter-service communication."""
 
@@ -121,7 +132,7 @@ class ServiceIntegrationSettings(BaseSettings):
 
     def validate_for_environment(self, environment: str) -> None:
         """
-        Refuse a link base nobody outside this host can open, in a strict environment.
+        Refuse a link base that nobody outside this host can open, or that is not https, in a strict environment.
 
         Strict is ``environment`` or the bare ``ENVIRONMENT`` being staging or production (D-14).
 
@@ -134,6 +145,8 @@ class ServiceIntegrationSettings(BaseSettings):
             raise ValueError(
                 "USER_SERVICE_FRONTEND_URL must be an absolute URL whose host is not localhost or a loopback address"
             )
+        if not _is_encrypted_or_unroutable(self.frontend_url):
+            raise ValueError("USER_SERVICE_FRONTEND_URL must be an https URL")
 
 
 # --- Result Types ---

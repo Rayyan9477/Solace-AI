@@ -271,6 +271,31 @@ def test_mvp_035_strict_rejects_every_unusable_link_host(monkeypatch, url) -> No
     assert not url or url not in str(refused.value)
 
 
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize("url", ["http://app.example.test", "HTTP://app.example.test", "http://203.0.113.7",
+                                 "ftp://app.example.test", "//app.example.test", "http://invalid.example.test",
+                                 "http://app.notinvalid", "http://e2e.invalid@app.example.test", "ftp://app.e2e.invalid"])
+def test_mvp_035_strict_refuses_a_link_base_without_https(monkeypatch, env, url) -> None:
+    """The link carries a one-time token that sets a password or verifies an account: never in clear text."""
+    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", url)
+    with pytest.raises(ValueError, match="USER_SERVICE_FRONTEND_URL.*https") as refused:
+        ServiceIntegrationSettings().validate_for_environment(env)
+    assert url not in str(refused.value)
+
+
+@pytest.mark.parametrize("url", ["https://app.example.test", "HTTPS://app.example.test:8443/base",
+                                 "http://app.e2e.invalid", "http://app.e2e.INVALID.", "https://app.e2e.invalid"])
+def test_mvp_035_strict_accepts_https_and_the_unroutable_invalid_hosts(monkeypatch, url) -> None:
+    """The strict E2E profile links to http://app.e2e.invalid; RFC 2606 keeps ``.invalid`` off every network."""
+    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", url)
+    ServiceIntegrationSettings().validate_for_environment("production")
+
+
+def test_mvp_035_development_still_links_over_http(monkeypatch) -> None:
+    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "http://app.example.test")
+    ServiceIntegrationSettings().validate_for_environment("development")
+
+
 def test_mvp_035_link_guard_follows_the_bare_environment_too(monkeypatch) -> None:
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "http://localhost:3000")
     ServiceIntegrationSettings().validate_for_environment("development")

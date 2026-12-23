@@ -289,7 +289,7 @@ async def _log_in(stack: LoginStack, how: str, monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.parametrize("how", ["user", "clinician"])
 async def test_mvp_039_a_rate_limited_login_waits_for_the_window_and_tries_again(how, no_sleep, monkeypatch) -> None:
-    # every client of the stack shares one login bucket (20 a minute until WS-14.7), which is not what a crisis test tests
+    # every client of the stack shares one login bucket, which is not what a crisis test tests
     stack = LoginStack((429, {"Retry-After": "17"}), (200, {}))
     assert (await _log_in(stack, how, monkeypatch)).access_token == "synthetic"
     assert no_sleep == [17.0] and stack.logins == 2

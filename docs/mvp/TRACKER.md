@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 217 | 3 | 4 | 1 | 109 | 0 | 0 | 334 |
+| Tasks | 217 | 2 | 4 | 1 | 110 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 31 / 34 | 11 / 35 | 8 | 0 |
+| W1 | 31 / 34 | 12 / 35 | 7 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -39,13 +39,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-11 | 1 / 21 |
 | WS-12 | 7 / 19 |
 | WS-13 | 8 / 19 |
-| WS-14 | 8 / 22 |
+| WS-14 | 9 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 98 of 351 covered entries fixed (all their tasks done); 26 partly done.
+**Register entries:** 99 of 351 covered entries fixed (all their tasks done); 25 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -224,7 +224,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-12.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1211-service-permissions-on-every-safety-endpoint) | Service permissions on every safety endpoint | low | security-critical | Sonnet | no | WS-12.10 | MVP-309 | `todo` |  |
 | [WS-12.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1218-optional-ml-libraries-stay-off-unless-explicitly-enabled-so-tests-take-the-images-path) | Optional ML libraries stay off unless explicitly enabled, so tests take the image's path | high | safety-critical | Sonnet | no | - | MVP-086 | `done` | tree a4f218b; 1 fix round(s); safety 586 passed with only B-1 red, integration 297 passed |
 | [WS-13.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1312-send-endpoints-service-permission-502-on-failed-delivery-recorded-attempts-and-address-free-logs) | Send endpoints: service permission, 502 on failed delivery, recorded attempts and address-free logs | medium | security-critical | Opus | no | WS-13.11 | MVP-150, MVP-157 | `todo` |  |
-| [WS-14.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-147-retire-the-private-rate-limiter-once-the-runtime-installs-the-shared-one) | Retire the private rate limiter once the runtime installs the shared one | high | security-critical | Opus | no | - | MVP-107 | `in-progress` | cloud lane 2026-12-23 (worktree) |
+| [WS-14.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-147-retire-the-private-rate-limiter-once-the-runtime-installs-the-shared-one) | Retire the private rate limiter once the runtime installs the shared one | high | security-critical | Opus | no | - | MVP-107 | `done` | tree 13f1d0e; 3 fix round(s); user-service 627, solace_testing 413, bootstrap 383, deploy 229, integration 297 passed |
 | [WS-14.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-149-clinician-provisioning-cli-and-the-one-time-account-setup-link) | Clinician provisioning CLI and the one-time account-setup link | high | security-critical | Opus | yes | WS-14.6, WS-14.8 | MVP-105 | `done` | tree f2e25dd; 2 fix round(s); user-service 515, realinfra accounts 32, solace_testing 317 passed; crisis E2E 8 xfailed at the new hops on a dev stack (lane run) |
 
 ### W1 Phase not scheduled yet: 1 tasks

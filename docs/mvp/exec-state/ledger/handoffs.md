@@ -94,7 +94,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.5) WS-12, WS-14, WS-06.8: publish(conn=) now refuses a connection without an open transaction. Use ConnectionPoolManager.transaction(), or acquire() plus conn.transaction(), publish inside the block, and let EventPublishError leave the block.
 - [ ] (from WS-06.5) WS-06.4, WS-06.6, WS-06.8, WS-12, WS-14: any test fake passed as conn needs is_in_transaction(). No signature or public name changed in this round.
 - [x] (from WS-07.7) WS-04.6: call install_rate_limiting(app, spec) between adding RequestBodyLimitMiddleware and RequestContextMiddleware. It keeps itself inside CORS and uses app.state.runtime.redis, but it does not correct its position relative to the request context.
-- [ ] (from WS-07.7) WS-14.7: delete user-service's _register_rate_limiting; only then does login answer 503 on a Redis outage.
+- [x] (from WS-07.7) WS-14.7: delete user-service's _register_rate_limiting; only then does login answer 503 on a Redis outage.
 - [ ] (from WS-07.7) WS-04.7: add an alert rule on solace_rate_limit_backend_errors_total{service} (D-26).
 - [ ] (from WS-07.7) WS-05.21 / env contract: RATE_LIMIT_OVERRIDES_JSON has no row in deploy/env/env-contract.yaml. Unknown route names or limits below 1 stop the boot.
 - [ ] (from WS-07.7) WS-11.3: when the orchestrator adopts install_rate_limiting, drop the old event name rate_limiter_backend_error and ORCHESTRATOR_TRUSTED_PROXY_HOPS, and update test_mvp_016_runtime_adoption.py.
@@ -234,7 +234,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-03.19) WS-03.20: DENIED_NAMES covers environment names only, not AWS credentials files or volume mounts.
 - [ ] (from WS-03.19) WS-04.7: once docker-compose.observability.yml lands, the strict guards in tests/deploy/test_d04_llm_provider_env.py render it too, so its containers may not receive static AWS credentials, dev-only LLM names or LLM provider settings. Re-run tests/deploy after merging both lanes.
 - [ ] (from WS-05.21) WS-04.7 and any later compose fragment: do not rely on `!reset null` for an environment key in the third or a later file; it is ignored without an error. Keep docker-compose.prod.yml second.
-- [ ] (from WS-05.21) WS-14.7 and WS-04.6: the auth rate-limit overrides start to work only when user-service drops its private limiter for the shared one.
+- [x] (from WS-05.21) WS-14.7 and WS-04.6: the auth rate-limit overrides start to work only when user-service drops its private limiter for the shared one.
 - [ ] (from WS-05.21) WS-13.12: POST /api/v1/notifications/email must accept the user-service token. Verification mail does not arrive on a live stack, so keep the verify_email_via_sql shortcut until it does.
 - [x] (from WS-05.21) WS-05.9 (edits the generator): stale text in scripts/test/gen_e2e_env.py (it says the overlay pins LLM_ANTHROPIC_API_KEY empty, and it still generates an unused LLM_PORTKEY_API_KEY), in the env-contract.yaml note on LLM_PORTKEY_GATEWAY_URL, and in the header of scripts/test/e2e_stack.ps1.
 - [x] (from WS-05.21) WS-06.14: notification and analytics log Kafka errors at start-up (group coordinator not available; in one run solace.safety was missing from the cluster metadata). The services were ready and the smoke passed.
@@ -306,7 +306,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.8) WS-11.5: the orchestrator refuses the WebSocket handshake with 403 (2 entries at ws_connect).
 - [ ] (from WS-05.8) WS-06.8 and WS-11.3: a service booted without Kafka must answer /ready 503 within 60 s and recover by itself once Kafka returns; the orchestrator's /ready must include the broker.
 - [ ] (from WS-05.8) WS-11.3: with Postgres paused, the orchestrator's /ready did not answer within 5 s (safety answered 503).
-- [ ] (from WS-05.8) WS-14.7: when the overlay's login limit applies, check that the e2e log has no e2e_login_rate_limited line. The harness now waits out a login 429, so a limit that is too tight only shows as slow tests.
+- [x] (from WS-05.8) WS-14.7: when the overlay's login limit applies, check that the e2e log has no e2e_login_rate_limited line. The harness now waits out a login 429, so a limit that is too tight only shows as slow tests.
 - [ ] (from WS-05.8) WS-05.22 and the W1 barrier: once green, the fault suite holds pages for 30 to 120 s per case, so plan for a longer run.
 - [ ] (from WS-05.8) WS-11.4: 21 manifest entries are now pinned at chat HTTP 422, not 20. Move each to the newly observed hop; the new one (test_agents_down_are_reported_on_a_normal_turn) stays at target wave 2.
 - [ ] (from WS-05.8) WS-11.13: remove the manifest entry of test_agents_down_are_reported_on_a_normal_turn when the test is green.
@@ -355,7 +355,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.10) Owner of any Kafka ACLs: every service needs Describe on the group solace-group-notifications and on the topic solace.safety.
 - [ ] (from WS-06.10) Dev databases already past slot 010 must be recreated to get the new ix_event_outbox_claimable.
 - [ ] (from WS-06.10) Owner of the outbox stores: bound the release (not the acquire) of a pool connection in the remaining PostgresOutboxStore, PostgresDLQStore and PostgresIdempotencyStore methods, so that a silent connection cannot hang the poller, the reaper or a publish for about 15 minutes.
-- [ ] (from WS-04.6) WS-14.7: run it straight after this task; until then user-service counts each login twice.
+- [x] (from WS-04.6) WS-14.7: run it straight after this task; until then user-service counts each login twice.
 - [ ] (from WS-04.6) WS-13.8: register the crisis consumer's plane task after register_safety_handlers, then register plane.stop again after it, or the cancel cuts off a page in hand. It also replaces the consumer that keeps notification from booting or recovering without Kafka.
 - [ ] (from WS-04.6) WS-11.3: delete the line that removes the runtime's limiter together with _register_rate_limiting.
 - [ ] (from WS-04.6) WS-03.15: SAFETY_KAFKA_BOOTSTRAP_SERVERS, SAFETY_KAFKA_USE_MOCK, THERAPY_KAFKA_USE_MOCK and, for publishing, KAFKA_USE_MOCK have no effect on a plane that the runtime started.
@@ -368,3 +368,5 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-06.14) WS-01.12: request R-01.4(b) is met. Topics are created at plane start and TOPIC_CONFIGS is the single registry.
 - [x] (from WS-06.14) Bookkeeper: the 12 tests/solace_infrastructure/kafka/test_topics.py cases can leave the known-red list in CLAUDE.md.
 - [ ] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
+- [ ] (from WS-14.7) Next E2E stack run (WS-05.22 or the controller): rebuild the user-service image first (solace/user-service:dev predates this change), then check that the e2e log has no e2e_login_rate_limited line.
+- [ ] (from WS-14.7) WS-07.5: token revocation is left out of this task because D13 waits for the owner.

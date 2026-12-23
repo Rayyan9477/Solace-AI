@@ -83,7 +83,7 @@ def _constant_time_dummy_verify(password_service: PasswordService, password: str
 
 
 # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
-# The per-IP gateway bucket (user-service main._register_rate_limiting) does NOT stop a
+# The per-IP limit (solace_security.rate_limit, route auth-resend, 5 a minute) does NOT stop a
 # distributed bomb aimed at ONE victim address — an attacker rotating source IPs can still
 # flood a single inbox. This bounds how many verification emails a single ADDRESS can
 # trigger within a rolling window, regardless of source IP. It is deliberately in-process

@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI
 import structlog
 
 from solace_infrastructure.runtime import (
@@ -178,7 +178,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
 
     Raises:
         StartupDependencyError: in a strict environment when ``runtime.redis`` is None or
-            ``USER_SERVICE_FRONTEND_URL`` is a local address.
+            ``USER_SERVICE_FRONTEND_URL`` is a local address or not https.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
         RuntimeError: when ``FERNET_TOKEN_KEY`` or ``FERNET_FIELD_KEY`` is unset.
     """
@@ -328,99 +328,9 @@ ROUTERS: list[tuple[APIRouter, str]] = [
 ]
 
 
-def _rate_limiting_disabled() -> bool:
-    """Disable rate limiting only under a test harness — never in a strict environment.
-
-    Strict (staging/production, by USER_SERVICE_ENV OR the bare ENVIRONMENT) ALWAYS enforces
-    (and fails loud below). Outside strict, a test context is detected from EITHER the service
-    env (USER_SERVICE_ENV) OR the process env (ENVIRONMENT, which the pytest harness sets),
-    accepting any value that starts with "test".
-    """
-    service_env = os.getenv("USER_SERVICE_ENV", "development")
-    if _is_strict(service_env):
-        return False
-    candidates = (service_env, os.getenv("ENVIRONMENT", ""))
-    return any(str(v).lower().startswith("test") for v in candidates)
-
-
-def _register_rate_limiting(app: FastAPI, redis_url: str) -> None:
-    """P1-7 / P2-4: wire per-IP rate limiting, with tight buckets on the auth routes.
-
-    Mirrors the orchestrator's _register_rate_limiting: disabled only under a test harness
-    (so the shared sliding-window counter cannot bleed across tests), enforced everywhere
-    else, and FAIL-LOUD in a strict environment if it cannot be configured. The user-service
-    auth endpoints (/auth/login, /auth/resend-verification) had NO rate limiting, leaving
-    password-spray and email-bomb surfaces unbounded — these get their own tight per-IP
-    policies below.
-    """
-    if _rate_limiting_disabled():
-        return
-
-    fail_loud = _is_strict(SPEC.environment)
-    try:
-        from infrastructure.api_gateway.rate_limiting import (
-            create_solace_rate_limiter,
-            RateLimitPolicy,
-            RateLimitScope,
-            RateLimitWindow,
-        )
-        from solace_security.rate_limit import RateLimitMiddleware, client_ip
-
-        # Shared async Redis client so multi-instance limits are enforced in Redis, not
-        # per-process memory. create_solace_rate_limiter fails loud in production if None.
-        rl_redis = None
-        try:
-            import redis.asyncio as _redis
-
-            rl_redis = _redis.from_url(redis_url, decode_responses=True)
-        except Exception:  # noqa: BLE001 - strict fail-loud below handles None
-            rl_redis = None
-
-        limiter = create_solace_rate_limiter(redis_client=rl_redis)
-        # Tight per-IP auth policies (P2-4). auth-login (20/min) already ships in the shared
-        # factory; add a tighter resend-verification bucket to bound email bombing.
-        limiter.add_policy(
-            RateLimitPolicy(
-                name="auth-resend-per-ip",
-                limit=5,
-                window=RateLimitWindow.MINUTE,
-                scope=RateLimitScope.IP,
-                route_name="auth-resend",
-                tags=["solace", "auth"],
-            )
-        )
-
-        def _route_resolver(request: Request) -> str | None:
-            path = request.url.path
-            if path.endswith("/auth/login"):
-                return "auth-login"
-            if path.endswith("/auth/resend-verification"):
-                return "auth-resend"
-            return None
-
-        def _principal(request: Request) -> str:
-            # Unauthenticated auth routes are the target surface; key on client IP.
-            return f"ip:{client_ip(request)}"
-
-        app.add_middleware(
-            RateLimitMiddleware,
-            limiter=limiter,
-            service_name="user-service",
-            principal_resolver=_principal,
-            route_resolver=_route_resolver,
-        )
-        logger.info("rate_limiting_enabled", service="user-service")
-    except Exception as e:
-        if fail_loud:
-            raise RuntimeError(f"Rate limiting is required in strict environments: {e}") from e
-        logger.warning("rate_limiting_not_configured", error=str(e))
-
-
 def create_app() -> FastAPI:
     """Build a fresh user-service app on the shared IF-01 runtime."""
-    app = create_service_app(SPEC, lifespan=lifespan, routers=ROUTERS, title="Solace-AI User Service")
-    _register_rate_limiting(app, os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
-    return app
+    return create_service_app(SPEC, lifespan=lifespan, routers=ROUTERS, title="Solace-AI User Service")
 
 
 # Create application instance

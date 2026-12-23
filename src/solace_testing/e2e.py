@@ -914,8 +914,8 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
 def _login(stack: Stack, email: str, password: str) -> str:
     """Log in through the auth site and return the access token.
 
-    Behind the edge every client of a stack has the same address, so one login bucket (20 a minute until WS-14.7
-    applies the overlay's limit). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
+    Behind the edge every client of a stack has the same address, so one login bucket (the limit
+    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
     other answer than 200 fails at once.
     """
     for attempt in range(1, LOGIN_ATTEMPTS + 1):
