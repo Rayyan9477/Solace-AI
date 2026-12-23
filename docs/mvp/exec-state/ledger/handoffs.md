@@ -461,3 +461,14 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.9) WS-03 (R-18-02): retire CONSUMER_KAFKA_ENABLED and CONSUMER_KAFKA_BOOTSTRAP_SERVERS; the retired-name check will also flag analytics src/config.py.
 - [ ] (from WS-18.9) WS-18.10/18.13: the REST path process_event still logs the whole event on failure.
 - [ ] (from WS-18.9) WS-03.15: retire CONSUMER_GROUP_ID for analytics-service, together with CONSUMER_KAFKA_ENABLED and CONSUMER_KAFKA_BOOTSTRAP_SERVERS.
+- [ ] (from WS-17.5) WS-17.6: decrypt with MEMORY_PHI_FIELDS. record_metadata is a JSON string that holds the envelope of its JSON text. A fact's category and source_session_id are inside that metadata, and its session_id column is NULL.
+- [ ] (from WS-17.5) WS-17.7: is_safety_critical is written from the record. Facts go through store_user_fact, which leaves it false.
+- [ ] (from WS-17.5) WS-17.11: domain/erasure.py still names the third count 'facts'; it is now memory_user_profiles (the file was not declared here). Also look at the race between an erasure and a message being stored.
+- [ ] (from WS-17.5) WS-17.2 probe W172-REP-1 (handoffs.md line 83): the WS-17.5 part is done; do not tick the whole line.
+- [ ] (from WS-17.5) Strict refuses rows stored in clear text. There is no real data yet in memory_records or session_summaries, and the old writers could not insert into either table.
+- [ ] (from WS-17.5) WS-17.11: a second purge is not enough. Keep _erase_user under the per-user gate, and make purge_user_state and the user.deleted consumer take the same gate.
+- [ ] (from WS-17.5) WS-17.11: its plan expects 500 'User data erasure incomplete' from DELETE. The route now answers 503 'Memory store unavailable', so its test must follow, or a ruling must change it back.
+- [ ] (from WS-17.5) WS-17.11: a message sent after an erasure, even with the old session id, is stored as new data. Only a mark on the deleted user can refuse it.
+- [ ] (from WS-17.5) WS-17.10 before WS-17.11: the in-process HybridSearchEngine keeps the text of indexed records after an erasure. WS-17.10 removes it.
+- [ ] (controller) WS-17.F1: write the brief and run it after WS-17.6 (Redis working memory encrypted; W2 barrier item)
+- [ ] (controller) W2 landing: WS-17.5 and WS-17.6 land together, never 17.5 alone (reads would return envelopes)

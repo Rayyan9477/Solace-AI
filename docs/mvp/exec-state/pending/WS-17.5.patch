@@ -1,0 +1,2241 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.5-report.md b/docs/mvp/exec-state/reports/WS-17.5-report.md
+new file mode 100644
+index 0000000..26546e7
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.5-report.md
+@@ -0,0 +1,123 @@
++# WS-17.5 report: memory writes match slot 018, go through the PHI codec, and fail loudly
++
++Status: DONE_WITH_CONCERNS (the interim read gap, first concern). Base tree `7aa4d49069830b473dfd0fcd35358a5e33c414aa`; the head tree is in `snapshots/snapshots.log` (label `WS-17.5:head`). Early W2 lane, held until W1 closes.
++
++## Files
++- `services/memory_service/src/infrastructure/postgres_repo.py`: `memory_records` and `session_summaries` mirror the migrated columns with no Python defaults; required `codec`; `MEMORY_PHI_FIELDS` drives the encryption (`table.column`, owner = `user_id`) and `encryption_key_id`; the summary is an upsert on `session_id`; a fact is a `memory_records` row. `delete_user_data` drops `user_facts` and adds `memory_user_profiles`. `store_therapeutic_event` raises `NotImplementedError`.
++- `services/memory_service/src/domain/service.py`: durable write first, cache second. A failure logs `memory_persist_failed` (`tier`, `error_type`) and raises `MemoryPersistenceError`.
++- `services/memory_service/src/domain/models.py`, `api.py` (503 on every route), `schemas.py` (`content_type` at most 30), `main.py` (strict refuses to start; otherwise one `memory_persistence_disabled` warning).
++- Tests: `test_mvp_060_write_path.py` (new, 40 cases), `tests/realinfra/memory-service/test_mvp_060_memory_write_path.py` (new, 9 cases), `conftest.py` (`FakeCodec`, `fake_codec`). `test_infrastructure.py` and `test_mvp_if03_repo_shared_pool.py` only pass the codec.
++
++## RED (before any source change)
++- Unit file: **40 failed**. No exception raised and the record cached, `unexpected keyword argument 'codec'`, 201 instead of 503, no `solace_security.phi_codec` import, no `StartupDependencyError`.
++- Real Postgres file: **9 failed**. The row is `None`; `column "metadata" of relation "memory_records" does not exist`; `null value in column "updated_at" of relation "session_summaries"`.
++- Two test corrections after RED, with no assertion removed: the real-infra type map called VARCHAR by the wrong name (`KeyError: 'STRING'`), and the unit sample sentence gave a fact that the pipeline itself classes as `general`.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_060_write_path.py` | 40 passed |
++| `services/memory_service/tests` (includes it) | 749 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 23 passed (9 new, 14 of WS-17.3) |
++| `tests/integration/test_session_lifecycle.py`; `test_phi_encryption_activation.py` | 9; 8 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/contracts`; `test_mvp_038_lint_gate.py`; `test_import_roots.py` | 9; 4; 13 passed, 1 xfailed |
++
++- Ruff: no new finding in the changed files, and the two new test files are clean.
++- Mutation check on a copy (since deleted), unit file only: 36 of 38 killed. Survivors: the text of the fixed message, and the 503 wrapper on `/status`, which touches no store.
++- The real-infra session test runs start, four messages, summary, facts and `apply_batch_decay` on the migrated schema. That is the first real-Postgres run of the decay statement.
++
++## Proposed rulings
++1. `delete_user_data` is fixed here (readiness ruling) - this task starts storing real rows - cost if wrong: two lines that WS-17.11 rewrites.
++2. `store_therapeutic_event` refuses before any SQL (readiness ruling) - no caller, and it would write clear text - cost if wrong: one method to restore.
++3. A failed batch decay in `consolidate` is a 503 too - the brief says any durable failure - cost if wrong: a session cannot close while its decay fails. (Corrected in fix round 1: the decay now runs first, so a retry stores nothing twice.)
++4. The summary and the facts are cached only after all of them are stored - so a retry does not fill the cache twice - cost if wrong: none seen.
++5. A fact keeps the retention category of the pipeline and the id of its cached copy - before, `permanent` was dropped on the way to the store - cost if wrong: one dictionary key.
++6. RLS keeps running as the caller, not as `request.user_id`. The WS-17.3 hand-off asks for the opposite; the readiness file (WS-17.4 ruling) forbids it, because it would open every user to every clinician - cost if wrong: staff access to memory does not work until WS-17.12.
++
++## Concerns
++1. **Do not release this without WS-17.6.** The read methods are unchanged, as the brief orders. From the code (not run): `/session/start` returns the stored summary as an `enc:v1:` envelope and `/profile` shows a cut envelope. `/retrieve` fails on `row["record_id"]` and falls back to the in-process cache, so nothing survives a restart. No clear text leaks.
++2. A failure in the middle of `consolidate` is not atomic: the retry replaces the summary but stores the already written facts again (accepted in the readiness file; no id is derived from the text).
++3. Redis still holds the last 20 messages in clear text for up to 4 hours (no owner, see "Work no task owns" in the readiness file). With Weaviate on, it holds clear text too.
++4. Closed in fix round 1 for one process (it was: a message in flight during an erasure survived it).
++
++## Hand-offs
++- WS-17.6: decrypt with `MEMORY_PHI_FIELDS`; `record_metadata` is a JSON string that holds the envelope of its JSON text. A fact's category and source session are in that metadata; its `session_id` column is NULL.
++- WS-17.7: `is_safety_critical` is written from the record. Facts go through `store_user_fact`, which leaves it false.
++- WS-17.11: `domain/erasure.py` still says "facts" for the third count, which is now `memory_user_profiles`; the file was not declared here. See also concern 4.
++- WS-17.2 probe W172-REP-1: the 17.5 part is done.
++- Rows already stored in clear text would be refused in strict. There is no real data yet in `memory_records` or `session_summaries`, and the old writers could not insert into either table.
++
++## Not verified
++- The live stack, a container start and a real obo call; `mypy`.
++- Staff access to another user's memory over HTTP on real Postgres (the RLS refusal is tested at the repository).
++
++## Fix round 1
++Base tree `5ac1717342277d9d9747304b66bf76ed61e20f9f`; head under the label `WS-17.5:fix1-head`. All seven findings are closed.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | The routes map `ErasureIncomplete` to the same 503. A new test drives the five writing cases (message, session end, consolidate twice, erase) through the real service with a failing repository; the stubbed erase case is gone. |
++| SPEC-2 | The consolidation test compares content, importance and metadata of each fact with its cached copy, and the summary text. The real-infra session test decrypts the stored facts. |
++| SPEC-3 | The summary unit test fixes `duration_minutes` and `session_date` and asserts the exact set of replaced columns. The erasure counts are asserted in both files; the second-summary real-infra test checks every replaced value. |
++| MINOR-1, DB-1 | The decay runs before the summary and fact writes. The exemption in the test is gone, and it asserts that a repeat multiplies nothing. |
++| MINOR-2 | One gate per user in `MemoryService`: a write holds it until every store and cache is filled, an erasure waits for it, and a write that waited behind a completed erasure stores nothing. It covers `add_message`, `store_memory`, `consolidate`, `end_session` and `start_session`, with Postgres, Redis and Weaviate. |
++| DB-2 | `consolidate` passes `duration_minutes` from `started_at` (0 without a session state). |
++
++**RED** (tests first, unchanged source): 17 failed, 44 passed. `ErasureIncomplete` unhandled; `KeyError: 'duration_minutes'`; a cached fact after a failed decay; rows, vectors, Redis items and sessions left after an erasure; `KeyError` in `end_session` when the erasure had removed the session. SPEC-2 and SPEC-3 guard behaviour that was already right, so their RED is by mutation.
++
++**Mutations** on a copy (deleted): 18 of 18 killed by the unit file, among them every mutation the findings name. Four of them (erasure counts, replaced columns, duration, fact text) were also run one by one against the real-infra file: each fails one test.
++
++| Suite | Result |
++|---|---|
++| `test_mvp_060_write_path.py` | 61 passed |
++| `services/memory_service/tests` (includes it) | 770 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 23 passed |
++| `test_session_lifecycle.py`; `test_phi_encryption_activation.py`; `test_service_conformance.py` | 9; 8; 21 passed |
++
++Ruff: no new finding in the changed files.
++
++**Proposed rulings**
++7. A failed erasure answers 503 `Memory store unavailable` - the brief asks it for any durable failure - cost if wrong: one line. The WS-17.11 plan says 500 `User data erasure incomplete`.
++8. The decay runs first - its failure then leaves nothing behind - cost if wrong: when a later write fails, the repeat decays the user's memories once more (the batch decay compounds on every call, as before).
++9. A write overtaken by an erasure answers success with `stored` or `working_memory_updated` false, not an error - an error would invite a retry that stores the text again - cost if wrong: a client that ignores the flag does not learn that the text is gone.
++10. The writes of one user run one at a time - it is the simplest gate that an erasure can wait for - cost if wrong: with Weaviate on, a slow embedding call (10 s at most) delays that user's next write and their erasure; other users are not affected.
++
++**Hand-off to WS-17.11**
++- A second purge is not needed inside one process, and it would not be enough: keep `_erase_user` under the gate, and make `purge_user_state` and the `user.deleted` consumer take the same gate.
++- The gate is per process. With two replicas, a write in flight in the other one still survives an erasure, and that replica keeps its caches until it handles `user.deleted`.
++- A message sent after the erasure, even with the old session id, is stored as new data. Only a mark on the deleted user can refuse it.
++- The in-process `HybridSearchEngine` keeps the text of records it has indexed, also after an erasure. WS-17.10 removes it; it must land before WS-17.11.
++- Ruling 7 changes the expected status of its DELETE test.
++
++**Not verified:** several replicas, and the gate against a real Redis or Weaviate.
++
++## Fix round 2
++Base tree `4136f913dc6dbd394ede95cd0b8138095917d6c8`; head under the label `WS-17.5:fix2-head`. Both findings are closed. They name one defect: `start_session` took the gate but ignored its flag, so the MINOR-2 row of fix round 1 claimed too much for that call.
++
++**Change** (`service.py`, `start_session` only)
++- A start that waited behind a completed erasure still opens a session and returns its id, but the session keeps nothing that the caller sent. That covers `initial_context` and also `session_type`, which the findings do not name: it is free text of any length in the request.
++- The previous-summary read and `_load_user_profile` now run under the user's gate (not under the lock shared by all users). An erasure can no longer complete between them, so it leaves no profile entry behind.
++
++**Tests** (`test_mvp_060_write_path.py`)
++- The waiting-write test has a `start_session` case. The only thing left may be the new session, with the default type, empty metadata and no messages; the other four cases still require that nothing is left.
++- The write-in-flight test has a `start_session` case held in `get_user_summaries`, and every case now asserts that no profile entry remains.
++- The failed-erasure test also starts a session and asserts that it keeps its type and context.
++
++**RED** (tests first, unchanged source): 2 failed, 61 passed. The session held the marker as type and context; the erased user was in `_user_profiles`.
++
++**Mutations** on a copy (deleted): 5 of 6 killed (flag ignored, values never kept, type kept, context kept, summary read and profile load outside the gate). The survivor moves only the profile load out of the gate. It is equivalent: nothing is awaited between the release and the load, so no erasure can run there.
++
++| Suite | Result |
++|---|---|
++| `test_mvp_060_write_path.py` | 63 passed |
++| `services/memory_service/tests` (includes it) | 772 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 23 passed |
++| `test_session_lifecycle.py`; `test_phi_encryption_activation.py`; `test_service_conformance.py` | 9; 8; 21 passed |
++
++Ruff: `service.py` has 13 findings, as at the lane's HEAD; the test file is clean.
++
++**Proposed ruling**
++11. A start overtaken by an erasure answers with a normal session id and drops the type and context without saying so - the response has no field for it, and nothing reads either value back - cost if wrong: a client that relies on the context must send it again.
++
++**Not verified:** the same as in fix round 1.
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index 9287d0a..8caa330 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -3,11 +3,14 @@ Solace-AI Memory Service API - Memory CRUD and query endpoints.
+ Provides endpoints for 5-tier memory operations, context assembly, and consolidation.
+ """
+ from __future__ import annotations
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from typing import Any
+ from uuid import UUID
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ import structlog
+ 
++from .domain.models import MemoryPersistenceError
+ from .domain.service import MemoryService
+ from .schemas import (
+     MemoryTier, RetentionCategory, MemoryRecordDTO,
+@@ -21,6 +24,7 @@ from .schemas import (
+     UserProfileRequest, UserProfileResponse,
+ )
+ 
++from solace_infrastructure.gdpr import ErasureIncomplete
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+@@ -74,6 +78,16 @@ def _require_session_owner(memory_service: MemoryService, subject_user_id: UUID,
+         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+ 
+ 
++@contextmanager
++def _store_unavailable_as_503() -> Iterator[None]:
++    """Answer 503 when a store failed, also during an erasure; the caller learns nothing about the cause."""
++    try:
++        yield
++    except (MemoryPersistenceError, ErasureIncomplete):
++        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++                            detail="Memory store unavailable") from None
++
++
+ @router.post("/store", response_model=StoreMemoryResponse, status_code=status.HTTP_201_CREATED)
+ async def store_memory(
+     request: StoreMemoryRequest,
+@@ -84,12 +98,13 @@ async def store_memory(
+     _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("store_memory_requested", user_id=str(request.user_id), tier=request.tier.value,
+                 authenticated_user=str(current_user.user_id))
+-    result = await memory_service.store_memory(
+-        user_id=request.user_id, session_id=request.session_id, content=request.content,
+-        content_type=request.content_type, tier=request.tier.value,
+-        retention_category=request.retention_category.value,
+-        importance_score=request.importance_score, metadata=request.metadata,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.store_memory(
++            user_id=request.user_id, session_id=request.session_id, content=request.content,
++            content_type=request.content_type, tier=request.tier.value,
++            retention_category=request.retention_category.value,
++            importance_score=request.importance_score, metadata=request.metadata,
++        )
+     return StoreMemoryResponse(
+         record_id=result.record_id, user_id=request.user_id,
+         tier=MemoryTier(result.tier), stored=result.stored,
+@@ -108,12 +123,13 @@ async def retrieve_memories(
+     logger.info("retrieve_memories_requested", user_id=str(request.user_id),
+                 query_present=request.query is not None, query_length=len(request.query or ""),
+                 authenticated_user=str(current_user.user_id))
+-    result = await memory_service.retrieve_memories(
+-        user_id=request.user_id, session_id=request.session_id,
+-        tiers=[t.value for t in request.tiers] if request.tiers else None,
+-        query=request.query, limit=request.limit,
+-        min_importance=request.min_importance, time_range_hours=request.time_range_hours,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.retrieve_memories(
++            user_id=request.user_id, session_id=request.session_id,
++            tiers=[t.value for t in request.tiers] if request.tiers else None,
++            query=request.query, limit=request.limit,
++            min_importance=request.min_importance, time_range_hours=request.time_range_hours,
++        )
+     records = [MemoryRecordDTO(
+         record_id=r.record_id, user_id=r.user_id, session_id=r.session_id,
+         tier=MemoryTier(r.tier), content=r.content, content_type=r.content_type,
+@@ -137,13 +153,14 @@ async def assemble_context(
+     _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("context_assembly_requested", user_id=str(request.user_id),
+                 token_budget=request.token_budget, authenticated_user=str(current_user.user_id))
+-    result = await memory_service.assemble_context(
+-        user_id=request.user_id, session_id=request.session_id,
+-        current_message=request.current_message, token_budget=request.token_budget,
+-        include_safety=request.include_safety_context,
+-        include_therapeutic=request.include_therapeutic_context,
+-        retrieval_query=request.retrieval_query, priority_topics=request.priority_topics,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.assemble_context(
++            user_id=request.user_id, session_id=request.session_id,
++            current_message=request.current_message, token_budget=request.token_budget,
++            include_safety=request.include_safety_context,
++            include_therapeutic=request.include_therapeutic_context,
++            retrieval_query=request.retrieval_query, priority_topics=request.priority_topics,
++        )
+     return ContextAssemblyResponse(
+         context_id=result.context_id, user_id=request.user_id,
+         assembled_context=result.assembled_context, total_tokens=result.total_tokens,
+@@ -162,10 +179,11 @@ async def start_session(
+     _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+     logger.info("session_start_requested", user_id=str(request.user_id),
+                 authenticated_user=str(current_user.user_id))
+-    result = await memory_service.start_session(
+-        user_id=request.user_id, session_type=request.session_type,
+-        initial_context=request.initial_context,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.start_session(
++            user_id=request.user_id, session_type=request.session_type,
++            initial_context=request.initial_context,
++        )
+     return SessionStartResponse(
+         session_id=result.session_id, user_id=request.user_id,
+         session_number=result.session_number,
+@@ -185,11 +203,12 @@ async def end_session(
+     _require_session_owner(memory_service, request.user_id, request.session_id)
+     logger.info("session_end_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+-    result = await memory_service.end_session(
+-        user_id=request.user_id, session_id=request.session_id,
+-        trigger_consolidation=request.trigger_consolidation,
+-        include_summary=request.include_summary,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.end_session(
++            user_id=request.user_id, session_id=request.session_id,
++            trigger_consolidation=request.trigger_consolidation,
++            include_summary=request.include_summary,
++        )
+     return SessionEndResponse(
+         session_id=request.session_id, user_id=request.user_id,
+         message_count=result.message_count, duration_minutes=result.duration_minutes,
+@@ -210,12 +229,13 @@ async def add_message(
+     logger.info("add_message_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), role=request.role,
+                 authenticated_user=str(current_user.user_id))
+-    result = await memory_service.add_message(
+-        user_id=request.user_id, session_id=request.session_id,
+-        role=request.role, content=request.content,
+-        emotion_detected=request.emotion_detected,
+-        importance_override=request.importance_override, metadata=request.metadata,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.add_message(
++            user_id=request.user_id, session_id=request.session_id,
++            role=request.role, content=request.content,
++            emotion_detected=request.emotion_detected,
++            importance_override=request.importance_override, metadata=request.metadata,
++        )
+     return AddMessageResponse(
+         message_id=result.message_id, session_id=request.session_id,
+         stored_to_tier=MemoryTier(result.stored_to_tier),
+@@ -235,11 +255,12 @@ async def trigger_consolidation(
+     _require_session_owner(memory_service, request.user_id, request.session_id)
+     logger.info("consolidation_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+-    result = await memory_service.consolidate(
+-        user_id=request.user_id, session_id=request.session_id,
+-        extract_facts=request.extract_facts, generate_summary=request.generate_summary,
+-        update_knowledge_graph=request.update_knowledge_graph, apply_decay=request.apply_decay,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.consolidate(
++            user_id=request.user_id, session_id=request.session_id,
++            extract_facts=request.extract_facts, generate_summary=request.generate_summary,
++            update_knowledge_graph=request.update_knowledge_graph, apply_decay=request.apply_decay,
++        )
+     return ConsolidationResponse(
+         consolidation_id=result.consolidation_id, session_id=request.session_id,
+         summary_generated=result.summary_generated, facts_extracted=result.facts_extracted,
+@@ -261,10 +282,11 @@ async def get_user_profile(
+     """Get user profile from memory."""
+     _authorize(current_user, user_id, staff_roles=_STAFF_ROLES)
+     logger.info("user_profile_requested", user_id=str(user_id), authenticated_user=str(current_user.user_id))
+-    result = await memory_service.get_user_profile(
+-        user_id=user_id, include_knowledge_graph=include_knowledge_graph,
+-        include_session_history=include_session_history, session_limit=session_limit,
+-    )
++    with _store_unavailable_as_503():
++        result = await memory_service.get_user_profile(
++            user_id=user_id, include_knowledge_graph=include_knowledge_graph,
++            include_session_history=include_session_history, session_limit=session_limit,
++        )
+     return UserProfileResponse(
+         user_id=user_id, total_sessions=result.total_sessions,
+         first_session_date=result.first_session_date,
+@@ -285,7 +307,8 @@ async def get_service_status(
+     REV-09: gated behind service auth (no unauthenticated operational leak); the calling
+     service must be granted ``service:read:memory``.
+     """
+-    return await memory_service.get_status()
++    with _store_unavailable_as_503():
++        return await memory_service.get_status()
+ 
+ 
+ @router.delete("/user/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+@@ -299,5 +322,6 @@ async def delete_user_data(
+     _authorize(current_user, user_id, staff_roles=(Role.ADMIN.value,))
+     logger.info("user_data_deletion_requested", user_id=str(user_id),
+                 authenticated_user=str(current_user.user_id))
+-    await memory_service.delete_user_data(user_id=user_id)
++    with _store_unavailable_as_503():
++        await memory_service.delete_user_data(user_id=user_id)
+     return Response(status_code=status.HTTP_204_NO_CONTENT)
+diff --git a/services/memory_service/src/domain/models.py b/services/memory_service/src/domain/models.py
+index 3b97bbb..60278b1 100644
+--- a/services/memory_service/src/domain/models.py
++++ b/services/memory_service/src/domain/models.py
+@@ -25,6 +25,13 @@ class MemoryServiceSettings(BaseSettings):
+     model_config = SettingsConfigDict(env_prefix="MEMORY_SERVICE_", env_file=".env", extra="ignore")
+ 
+ 
++class MemoryPersistenceError(RuntimeError):
++    """The durable memory store failed. The message is fixed; the original is only the ``__cause__``."""
++
++    def __init__(self) -> None:
++        super().__init__("the durable memory store failed")
++
++
+ @dataclass
+ class MemoryRecord:
+     """Internal memory record representation."""
+@@ -42,6 +49,7 @@ class MemoryRecord:
+     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+     accessed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+     retention_strength: Decimal = Decimal("1.0")
++    is_safety_critical: bool = False
+ 
+ 
+ @dataclass
+diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
+index 9b2d3b3..736744a 100644
+--- a/services/memory_service/src/domain/service.py
++++ b/services/memory_service/src/domain/service.py
+@@ -5,10 +5,13 @@ Coordinates 5-tier memory hierarchy, context assembly, and consolidation.
+ from __future__ import annotations
+ import asyncio
+ import time
++from collections.abc import AsyncIterator, Iterator
++from contextlib import asynccontextmanager, contextmanager
+ from datetime import datetime, timezone, timedelta
+ from decimal import Decimal
+ from typing import Any, TYPE_CHECKING
+ from uuid import UUID, uuid4
++from weakref import WeakValueDictionary
+ import math
+ import os
+ import structlog
+@@ -18,7 +21,7 @@ from .models import (
+     MemoryServiceSettings, MemoryRecord, SessionState,
+     StoreMemoryResult, RetrieveMemoryResult, ContextAssemblyResult,
+     SessionStartResult, SessionEndResult, AddMessageResult,
+-    ConsolidationResult, UserProfileResult,
++    ConsolidationResult, UserProfileResult, MemoryPersistenceError,
+ )
+ from .erasure import build_user_data_erasure
+ from services.shared import ServiceBase
+@@ -34,6 +37,29 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ 
++@contextmanager
++def _durable_write(tier: str) -> Iterator[None]:
++    """Turn any failure of a repository write into ``MemoryPersistenceError``.
++
++    Only the exception's type is logged: its text can quote what was being written.
++    """
++    try:
++        yield
++    except Exception as exc:
++        logger.error("memory_persist_failed", tier=tier, error_type=type(exc).__name__)
++        raise MemoryPersistenceError from exc
++
++
++class _UserGate:
++    """Keeps the writes and the erasure of one user apart: one at a time, in the order they came."""
++
++    __slots__ = ("lock", "erasures", "__weakref__")
++
++    def __init__(self) -> None:
++        self.lock = asyncio.Lock()
++        self.erasures = 0  # completed ones; a write that sees it change was sent before the erasure
++
++
+ class MemoryService(ServiceBase):
+     """Main memory service orchestrating 5-tier memory hierarchy.
+ 
+@@ -78,6 +104,8 @@ class MemoryService(ServiceBase):
+         self._user_session_counts: dict[UUID, int] = {}
+         self._user_profiles: dict[UUID, dict[str, Any]] = {}
+         self._tier_lock = asyncio.Lock()
++        # A gate lives only as long as a call holds it, so no trace of an erased user stays here
++        self._user_gates: WeakValueDictionary[UUID, _UserGate] = WeakValueDictionary()
+         self._initialized = False
+         self._stats = {"total_stores": 0, "total_retrieves": 0, "total_assemblies": 0,
+                       "sessions_started": 0, "sessions_ended": 0, "consolidations": 0}
+@@ -122,6 +150,22 @@ class MemoryService(ServiceBase):
+                 pass
+         self._initialized = False
+ 
++    def _user_gate(self, user_id: UUID) -> _UserGate:
++        """The gate shared by every call in flight for this user; keep the gate, not only its lock."""
++        return self._user_gates.setdefault(user_id, _UserGate())
++
++    @asynccontextmanager
++    async def _writing(self, user_id: UUID) -> AsyncIterator[bool]:
++        """Hold off the erasure of this user until a write has filled every store and cache.
++
++        Yields False when an erasure completed while the write was waiting: what it carries was
++        sent before that, so the caller stores nothing.
++        """
++        gate = self._user_gate(user_id)
++        erasures = gate.erasures
++        async with gate.lock:
++            yield gate.erasures == erasures
++
+     async def _generate_embedding(self, text: str) -> list[float] | None:
+         """Generate text embedding via OpenAI API. Returns None if unavailable."""
+         api_key = os.environ.get("OPENAI_API_KEY")
+@@ -144,7 +188,11 @@ class MemoryService(ServiceBase):
+     async def store_memory(self, user_id: UUID, session_id: UUID | None, content: str,
+                            content_type: str, tier: str, retention_category: str,
+                            importance_score: Decimal, metadata: dict[str, Any]) -> StoreMemoryResult:
+-        """Store a memory record to the specified tier."""
++        """Store a memory record to the specified tier.
++
++        Raises ``MemoryPersistenceError``, with nothing cached, when the durable store fails.
++        ``stored`` is False when the user was erased before the record could be written.
++        """
+         start_time = time.perf_counter()
+         self._stats["total_stores"] += 1
+         # Safety override: crisis content is always permanent
+@@ -157,34 +205,35 @@ class MemoryService(ServiceBase):
+             content_type=content_type, retention_category=retention_category,
+             importance_score=importance_score, metadata=metadata,
+         )
+-        # In-memory cache for active session access
+-        self._store_to_tier(record, tier)
+-        # Persist tiers 3-5 to postgres
+-        if self._postgres_repo and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic"):
+-            try:
+-                await self._postgres_repo.store_memory_record(record)
+-            except Exception:
+-                logger.exception("postgres_store_failed", record_id=str(record.record_id), tier=tier)
+-        # Index in Weaviate for vector search (tiers 3-5 only — persistent memories)
+-        if self._weaviate_repo and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic"):
+-            try:
+-                from ..infrastructure.weaviate_repo import VectorRecord, CollectionName
+-                _tier_to_collection = {
+-                    "tier_3_session": CollectionName.CONVERSATION_MEMORY.value,
+-                    "tier_4_episodic": CollectionName.SESSION_SUMMARY.value,
+-                    "tier_5_semantic": CollectionName.USER_FACT.value,
+-                }
+-                embedding = await self._generate_embedding(content)
+-                vector_record = VectorRecord(
+-                    record_id=record.record_id, user_id=user_id,
+-                    session_id=session_id, content=content,
+-                    collection=_tier_to_collection.get(tier, CollectionName.CONVERSATION_MEMORY.value),
+-                    importance=float(importance_score), metadata=metadata,
+-                    embedding=embedding or [],
+-                )
+-                await self._weaviate_repo.store_vector(vector_record)
+-            except Exception:
+-                logger.debug("weaviate_index_failed", record_id=str(record.record_id))
++        async with self._writing(user_id) as current:
++            if not current:
++                return StoreMemoryResult(record_id=record.record_id, tier=tier, stored=False)
++            # Persist tiers 3-5 to postgres first
++            if self._postgres_repo and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic"):
++                with _durable_write(tier):
++                    await self._postgres_repo.store_memory_record(record)
++            # In-memory cache for active session access
++            self._store_to_tier(record, tier)
++            # Index in Weaviate for vector search (tiers 3-5 only — persistent memories)
++            if self._weaviate_repo and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic"):
++                try:
++                    from ..infrastructure.weaviate_repo import VectorRecord, CollectionName
++                    _tier_to_collection = {
++                        "tier_3_session": CollectionName.CONVERSATION_MEMORY.value,
++                        "tier_4_episodic": CollectionName.SESSION_SUMMARY.value,
++                        "tier_5_semantic": CollectionName.USER_FACT.value,
++                    }
++                    embedding = await self._generate_embedding(content)
++                    vector_record = VectorRecord(
++                        record_id=record.record_id, user_id=user_id,
++                        session_id=session_id, content=content,
++                        collection=_tier_to_collection.get(tier, CollectionName.CONVERSATION_MEMORY.value),
++                        importance=float(importance_score), metadata=metadata,
++                        embedding=embedding or [],
++                    )
++                    await self._weaviate_repo.store_vector(vector_record)
++                except Exception:
++                    logger.debug("weaviate_index_failed", record_id=str(record.record_id))
+         storage_time_ms = int((time.perf_counter() - start_time) * 1000)
+         logger.debug("memory_stored", user_id=str(user_id), tier=tier, time_ms=storage_time_ms)
+         return StoreMemoryResult(record_id=record.record_id, tier=tier, stored=True,
+@@ -294,27 +343,31 @@ class MemoryService(ServiceBase):
+ 
+     async def start_session(self, user_id: UUID, session_type: str,
+                             initial_context: dict[str, Any]) -> SessionStartResult:
+-        """Start a new session for user."""
++        """Start a new session for user.
++
++        When the user was erased before it could begin, the session opens without the caller's type
++        and context: both were sent before the erasure.
++        """
+         self._stats["sessions_started"] += 1
+-        async with self._tier_lock:
+-            # Recover session count from Postgres on first session for this user
+-            if user_id not in self._user_session_counts and self._postgres_repo:
+-                try:
+-                    max_num = await self._postgres_repo.get_max_session_number(user_id)
+-                    self._user_session_counts[user_id] = max_num or 0
+-                except Exception:
+-                    logger.exception("postgres_session_count_recovery_failed", user_id=str(user_id))
+-            session_number = self._user_session_counts.get(user_id, 0) + 1
+-            self._user_session_counts[user_id] = session_number
+-            session = SessionState(
+-                user_id=user_id, session_number=session_number,
+-                session_type=session_type, metadata=initial_context,
+-            )
+-            self._active_sessions[session.session_id] = session
+-            self._tier_2_working[user_id] = []
+-            self._tier_3_session.setdefault(user_id, [])
+-        previous_summary = await self._get_previous_session_summary(user_id)
+-        self._load_user_profile(user_id)
++        async with self._writing(user_id) as current:
++            async with self._tier_lock:
++                # Recover session count from Postgres on first session for this user
++                if user_id not in self._user_session_counts and self._postgres_repo:
++                    try:
++                        max_num = await self._postgres_repo.get_max_session_number(user_id)
++                        self._user_session_counts[user_id] = max_num or 0
++                    except Exception:
++                        logger.exception("postgres_session_count_recovery_failed", user_id=str(user_id))
++                session_number = self._user_session_counts.get(user_id, 0) + 1
++                self._user_session_counts[user_id] = session_number
++                session = SessionState(user_id=user_id, session_number=session_number)
++                if current:
++                    session.session_type, session.metadata = session_type, initial_context
++                self._active_sessions[session.session_id] = session
++                self._tier_2_working[user_id] = []
++                self._tier_3_session.setdefault(user_id, [])
++            previous_summary = await self._get_previous_session_summary(user_id)
++            self._load_user_profile(user_id)
+         logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id),
+                     session_number=session_number)
+         return SessionStartResult(
+@@ -330,8 +383,7 @@ class MemoryService(ServiceBase):
+         if not session:
+             return SessionEndResult(message_count=0, duration_minutes=0)
+         message_count = len(session.messages)
+-        duration = datetime.now(timezone.utc) - session.started_at
+-        duration_minutes = int(duration.total_seconds() / 60)
++        duration_minutes = self._duration_minutes(session)
+         summary = None
+         key_topics: list[str] = []
+         consolidation_triggered = False
+@@ -343,7 +395,7 @@ class MemoryService(ServiceBase):
+             await self.consolidate(user_id, session_id, True, True, True, self._settings.enable_decay)
+             consolidation_triggered = True
+         async with self._tier_lock:
+-            del self._active_sessions[session_id]
++            self._active_sessions.pop(session_id, None)  # an erasure may have removed it already
+             # Only remove records belonging to this session, not all user records
+             if user_id in self._tier_2_working:
+                 self._tier_2_working[user_id] = [
+@@ -364,10 +416,19 @@ class MemoryService(ServiceBase):
+             summary=summary, consolidation_triggered=consolidation_triggered, key_topics=key_topics,
+         )
+ 
++    @staticmethod
++    def _duration_minutes(session: SessionState) -> int:
++        """Whole minutes since the session started."""
++        return int((datetime.now(timezone.utc) - session.started_at).total_seconds() / 60)
++
+     async def add_message(self, user_id: UUID, session_id: UUID, role: str, content: str,
+                           emotion_detected: str | None, importance_override: Decimal | None,
+                           metadata: dict[str, Any]) -> AddMessageResult:
+-        """Add a message to the current session."""
++        """Add a message to the current session.
++
++        Raises ``MemoryPersistenceError``, with nothing cached, when the durable store fails.
++        ``working_memory_updated`` is False when the user was erased before the message could be written.
++        """
+         start_time = time.perf_counter()
+         importance = importance_override if importance_override is not None else self._calculate_importance(content, role)
+         retention_category = "medium_term"
+@@ -382,48 +443,50 @@ class MemoryService(ServiceBase):
+             retention_category=retention_category,
+             metadata={"role": role, "emotion": emotion_detected, **metadata},
+         )
+-        tier_list = self._tier_3_session.setdefault(user_id, [])
+-        tier_list.append(record)
+-        # Evict oldest records if over limit
+-        max_records = self._settings.max_tier_records_per_user
+-        if len(tier_list) > max_records:
+-            self._tier_3_session[user_id] = tier_list[-max_records:]
+-        self._update_working_memory(user_id, record)
+-        session = self._active_sessions.get(session_id)
+-        if session:
+-            session.messages.append(record)
+-        # Persist to postgres
+-        if self._postgres_repo:
+-            try:
+-                await self._postgres_repo.store_memory_record(record)
+-            except Exception:
+-                logger.exception("postgres_add_message_failed", record_id=str(record.record_id))
+-        # Write-through to Redis for T2 working memory and T3 session memory
+-        if self._redis:
+-            try:
+-                from ..infrastructure.redis_cache import CachedWorkingMemory, CachedSessionState
+-                # T2: cache working memory items to Redis
+-                working_items = [
+-                    {"record_id": str(r.record_id), "content": r.content,
+-                     "role": r.metadata.get("role", "user"), "importance": float(r.importance_score)}
+-                    for r in self._tier_2_working.get(user_id, [])
+-                ]
+-                wm = CachedWorkingMemory(
+-                    user_id=user_id, session_id=session_id,
+-                    items=working_items, total_tokens=len(working_items) * 50,
+-                )
+-                await self._redis.set_working_memory(wm)
+-                # T3: update session state in Redis
+-                if session:
+-                    session_state = CachedSessionState(
+-                        session_id=session_id, user_id=user_id,
+-                        session_number=session.session_number,
+-                        message_count=len(session.messages),
+-                        started_at=session.started_at,
++        async with self._writing(user_id) as current:
++            if not current:
++                return AddMessageResult(message_id=record.record_id, stored_to_tier=record.tier,
++                                        working_memory_updated=False)
++            # Persist to postgres first
++            if self._postgres_repo:
++                with _durable_write(record.tier):
++                    await self._postgres_repo.store_memory_record(record)
++            tier_list = self._tier_3_session.setdefault(user_id, [])
++            tier_list.append(record)
++            # Evict oldest records if over limit
++            max_records = self._settings.max_tier_records_per_user
++            if len(tier_list) > max_records:
++                self._tier_3_session[user_id] = tier_list[-max_records:]
++            self._update_working_memory(user_id, record)
++            session = self._active_sessions.get(session_id)
++            if session:
++                session.messages.append(record)
++            # Write-through to Redis for T2 working memory and T3 session memory
++            if self._redis:
++                try:
++                    from ..infrastructure.redis_cache import CachedWorkingMemory, CachedSessionState
++                    # T2: cache working memory items to Redis
++                    working_items = [
++                        {"record_id": str(r.record_id), "content": r.content,
++                         "role": r.metadata.get("role", "user"), "importance": float(r.importance_score)}
++                        for r in self._tier_2_working.get(user_id, [])
++                    ]
++                    wm = CachedWorkingMemory(
++                        user_id=user_id, session_id=session_id,
++                        items=working_items, total_tokens=len(working_items) * 50,
+                     )
+-                    await self._redis.set_session_state(session_state)
+-            except Exception:
+-                logger.debug("redis_cache_write_failed", record_id=str(record.record_id))
++                    await self._redis.set_working_memory(wm)
++                    # T3: update session state in Redis
++                    if session:
++                        session_state = CachedSessionState(
++                            session_id=session_id, user_id=user_id,
++                            session_number=session.session_number,
++                            message_count=len(session.messages),
++                            started_at=session.started_at,
++                        )
++                        await self._redis.set_session_state(session_state)
++                except Exception:
++                    logger.debug("redis_cache_write_failed", record_id=str(record.record_id))
+         storage_time_ms = int((time.perf_counter() - start_time) * 1000)
+         return AddMessageResult(
+             message_id=record.record_id, stored_to_tier="tier_3_session",
+@@ -433,63 +496,81 @@ class MemoryService(ServiceBase):
+     async def consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
+                           generate_summary: bool, update_knowledge_graph: bool,
+                           apply_decay: bool) -> ConsolidationResult:
+-        """Trigger memory consolidation pipeline."""
+-        start_time = time.perf_counter()
++        """Trigger memory consolidation pipeline.
++
++        Raises ``MemoryPersistenceError`` when a durable write fails; the summary and the facts are
++        cached only once all of them are stored. The writes are separate transactions: repeating the
++        call decays the memories again and replaces the summary, but stores again the facts that were
++        already written. Does nothing when the user was erased before it could begin.
++        """
+         self._stats["consolidations"] += 1
+-        if not self._consolidation_pipeline:
+-            return ConsolidationResult(consolidation_time_ms=0)
++        async with self._writing(user_id) as current:
++            if not current or not self._consolidation_pipeline:
++                return ConsolidationResult(consolidation_time_ms=0)
++            return await self._consolidate(user_id, session_id, extract_facts, generate_summary,
++                                           update_knowledge_graph, apply_decay)
++
++    async def _consolidate(self, user_id: UUID, session_id: UUID, extract_facts: bool,
++                           generate_summary: bool, update_knowledge_graph: bool,
++                           apply_decay: bool) -> ConsolidationResult:
++        """The consolidation itself; the caller holds the user's gate."""
++        start_time = time.perf_counter()
+         session_records = [r for r in self._tier_3_session.get(user_id, []) if r.session_id == session_id]
+         result = await self._consolidation_pipeline.consolidate(
+             user_id=user_id, session_id=session_id, records=session_records,
+             extract_facts=extract_facts, generate_summary=generate_summary,
+             update_knowledge_graph=update_knowledge_graph, apply_decay=apply_decay,
+         )
++        # The decay comes first: when it fails, nothing is stored yet that a repeat would store again
++        if apply_decay:
++            decayed, archived = await self._apply_decay_model(user_id)
++            result.memories_decayed = decayed
++            result.memories_archived = archived
++        summary_record = None
+         if result.summary_generated:
+             summary_record = MemoryRecord(
+                 user_id=user_id, session_id=session_id, tier="tier_4_episodic",
+                 content=result.summary_generated, content_type="session_summary",
+                 retention_category="long_term", importance_score=Decimal("0.8"),
+             )
+-            self._tier_4_episodic.setdefault(user_id, []).append(summary_record)
+             # Persist summary to postgres
+             if self._postgres_repo:
+-                try:
+-                    session_state = self._active_sessions.get(session_id)
++                session_state = self._active_sessions.get(session_id)
++                with _durable_write(summary_record.tier):
+                     await self._postgres_repo.store_session_summary({
+                         "session_id": session_id,
+                         "user_id": user_id,
+                         "session_number": session_state.session_number if session_state else 1,
+                         "summary_text": result.summary_generated,
+-                        "key_topics": getattr(result, "key_topics", []),
+                         "message_count": len(session_state.messages) if session_state else 0,
++                        "duration_minutes": self._duration_minutes(session_state) if session_state else 0,
+                         "session_date": datetime.now(timezone.utc),
+                     })
+-                except Exception:
+-                    logger.exception("postgres_store_summary_failed", session_id=str(session_id))
++        fact_records = []
+         for fact in result.extracted_facts:
+             fact_record = MemoryRecord(
+                 user_id=user_id, tier="tier_5_semantic", content=fact["content"],
+                 content_type="fact", retention_category=fact.get("retention", "long_term"),
+                 importance_score=Decimal(str(fact.get("importance", 0.7))), metadata=fact.get("metadata", {}),
+             )
+-            self._tier_5_semantic.setdefault(user_id, []).append(fact_record)
+             # Persist fact to postgres
+             if self._postgres_repo:
+-                try:
++                with _durable_write(fact_record.tier):
+                     await self._postgres_repo.store_user_fact({
++                        "fact_id": fact_record.record_id,
+                         "user_id": user_id,
+-                        "category": fact.get("category", "general"),
+-                        "content": fact["content"],
+-                        "importance": Decimal(str(fact.get("importance", 0.7))),
++                        "category": fact.get("fact_type", "general"),
++                        "content": fact_record.content,
++                        "importance": fact_record.importance_score,
++                        "retention": fact_record.retention_category,
+                         "source_session_id": session_id,
+-                        "metadata": fact.get("metadata", {}),
++                        "metadata": fact_record.metadata,
+                     })
+-                except Exception:
+-                    logger.exception("postgres_store_fact_failed", user_id=str(user_id))
+-        if apply_decay:
+-            decayed, archived = await self._apply_decay_model(user_id)
+-            result.memories_decayed = decayed
+-            result.memories_archived = archived
++            fact_records.append(fact_record)
++        if summary_record:
++            self._tier_4_episodic.setdefault(user_id, []).append(summary_record)
++        if fact_records:
++            self._tier_5_semantic.setdefault(user_id, []).extend(fact_records)
+         consolidation_time_ms = int((time.perf_counter() - start_time) * 1000)
+         logger.info("consolidation_completed", user_id=str(user_id), session_id=str(session_id),
+                     facts=result.facts_extracted, time_ms=consolidation_time_ms)
+@@ -559,7 +640,17 @@ class MemoryService(ServiceBase):
+         complete. In-memory tier caches are cleared only **after** the durable
+         stores have been fully purged. Preserves the existing contract (returns
+         ``None``; the DELETE endpoint maps that to HTTP 204).
++
++        It waits for the user's writes in flight and holds off new ones, so that none of
++        them fills a store or a cache again behind the erasure.
+         """
++        gate = self._user_gate(user_id)
++        async with gate.lock:
++            await self._erase_user(user_id)
++            gate.erasures += 1
++
++    async def _erase_user(self, user_id: UUID) -> None:
++        """The erasure itself; the caller holds the user's gate."""
+         # 1. Delete from all durable stores under the fail-loud contract. Wiring
+         #    Redis in here (previously never called) is part of REV-17.
+         erasure = build_user_data_erasure(
+@@ -773,12 +864,10 @@ class MemoryService(ServiceBase):
+         archived = 0
+         # Apply exponential batch decay in postgres
+         if self._postgres_repo:
+-            try:
++            with _durable_write("decay"):
+                 decayed = await self._postgres_repo.apply_batch_decay(
+                     user_id, decay_factor=Decimal("0.05"), exclude_permanent=True,
+                 )
+-            except Exception:
+-                logger.exception("postgres_decay_failed", user_id=str(user_id))
+         # Also apply to in-memory cache
+         for tier_storage in [self._tier_3_session, self._tier_4_episodic]:
+             records = tier_storage.get(user_id, [])
+diff --git a/services/memory_service/src/infrastructure/postgres_repo.py b/services/memory_service/src/infrastructure/postgres_repo.py
+index abe0237..a048607 100644
+--- a/services/memory_service/src/infrastructure/postgres_repo.py
++++ b/services/memory_service/src/infrastructure/postgres_repo.py
+@@ -2,10 +2,14 @@
+ Solace-AI Memory Service - PostgreSQL Repository.
+ Async repository for structured memory storage: SQLAlchemy Core statements run on the
+ service's shared ConnectionPoolManager pool (IF-03).
++
++The columns in ``MEMORY_PHI_FIELDS`` are encrypted by the injected PHI codec (IF-13) before a
++value reaches a statement, each bound to its ``table.column`` and to the row's ``user_id``.
+ """
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import re
+ import time
+ from collections.abc import AsyncIterator
+@@ -22,6 +26,8 @@ from sqlalchemy import (
+     Boolean,
+     Column,
+     DateTime,
++    Float,
++    Integer,
+     MetaData,
+     Numeric,
+     String,
+@@ -35,56 +41,71 @@ from sqlalchemy import (
+     select,
+     update,
+ )
++from sqlalchemy.dialects.postgresql import JSONB
+ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
++from sqlalchemy.dialects.postgresql import insert as pg_insert
+ from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+ from sqlalchemy.sql.dml import Insert
+ from sqlalchemy.sql.selectable import Select
+ 
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.phi_codec import PHICodec
+ 
+ from ..domain.decay_manager import (
+     NEVER_DECAY_CATEGORIES,
+     category_decay_rates,
+ )
++from ..domain.models import MemoryRecord
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ metadata = MetaData()
+ 
++# Both tables mirror the migrated columns this service uses and set no value by themselves: a
++# column that a write forgets fails in Postgres instead of being filled in here.
+ memory_records = Table(
+     "memory_records", metadata,
+-    Column("id", PG_UUID(as_uuid=True), primary_key=True, default=uuid4),
+-    Column("user_id", PG_UUID(as_uuid=True), nullable=False, index=True),
+-    Column("session_id", PG_UUID(as_uuid=True), nullable=True, index=True),
+-    Column("tier", String(50), nullable=False, index=True),
++    Column("id", PG_UUID(as_uuid=True), primary_key=True),
++    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
++    Column("session_id", PG_UUID(as_uuid=True), nullable=True),
++    Column("tier", String(30), nullable=False),
+     Column("content", Text, nullable=False),
+-    Column("content_type", String(50), default="message"),
+-    Column("retention_category", String(50), default="medium_term"),
+-    Column("importance_score", Numeric(5, 4), default=Decimal("0.5")),
+-    Column("emotional_valence", Numeric(5, 4), nullable=True),
+-    Column("retention_strength", Numeric(5, 4), default=Decimal("1.0")),
+-    Column("metadata", JSON, default=dict),
+-    Column("created_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
+-    Column("accessed_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
+-    Column("is_archived", Boolean, default=False),
++    Column("content_type", String(30), nullable=False),
++    Column("retention_category", String(20), nullable=False),
++    Column("importance_score", Float, nullable=False),
++    Column("emotional_valence", Float, nullable=True),
++    Column("record_metadata", JSONB, nullable=False),
++    Column("retention_strength", Float, nullable=False),
++    Column("accessed_at", DateTime(timezone=True), nullable=False),
++    Column("is_archived", Boolean, nullable=False),
++    Column("is_safety_critical", Boolean, nullable=False),
++    Column("created_at", DateTime(timezone=True), nullable=False),
++    Column("updated_at", DateTime(timezone=True), nullable=False),
++    Column("encryption_key_id", String(64), nullable=False),
+ )
+ 
+ session_summaries = Table(
+     "session_summaries", metadata,
+-    Column("id", PG_UUID(as_uuid=True), primary_key=True, default=uuid4),
++    Column("id", PG_UUID(as_uuid=True), primary_key=True),
++    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
+     Column("session_id", PG_UUID(as_uuid=True), nullable=False, unique=True),
+-    Column("user_id", PG_UUID(as_uuid=True), nullable=False, index=True),
+-    Column("session_number", Numeric, default=1),
++    Column("session_number", Integer, nullable=False),
+     Column("summary_text", Text, nullable=False),
+-    Column("key_topics", JSON, default=list),
+-    Column("emotional_arc", JSON, default=list),
+-    Column("techniques_used", JSON, default=list),
+-    Column("key_insights", JSON, default=list),
+-    Column("message_count", Numeric, default=0),
+-    Column("duration_minutes", Numeric, default=0),
+-    Column("session_date", DateTime(timezone=True)),
+-    Column("created_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
+-    Column("retention_strength", Numeric(5, 4), default=Decimal("1.0")),
++    Column("key_topics", JSONB, nullable=False),
++    Column("message_count", Integer, nullable=False),
++    Column("duration_minutes", Integer, nullable=False),
++    Column("session_date", DateTime(timezone=True), nullable=False),
++    Column("retention_strength", Float, nullable=False),
++    Column("created_at", DateTime(timezone=True), nullable=False),
++    Column("updated_at", DateTime(timezone=True), nullable=False),
++    Column("encryption_key_id", String(64), nullable=False),
++)
++
++# Only erased here: nothing in this service writes it yet.
++memory_user_profiles = Table(
++    "memory_user_profiles", metadata,
++    Column("id", PG_UUID(as_uuid=True), primary_key=True),
++    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
+ )
+ 
+ user_facts = Table(
+@@ -125,6 +146,12 @@ therapeutic_events = Table(
+ )
+ 
+ 
++# The encrypted columns of each table. ``record_metadata`` holds the envelope of its JSON text.
++MEMORY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
++    "memory_records": ("content", "record_metadata"),
++    "session_summaries": ("summary_text",),
++}
++
+ _DIALECT = PGDialect_asyncpg()
+ 
+ 
+@@ -226,6 +253,17 @@ class _CoreSession:
+         return _CoreResult([], _rowcount(status))
+ 
+ 
++class FieldCodec(Protocol):
++    """The part of ``PHICodec`` the repository uses. ``field`` is always ``table.column``."""
++
++    @property
++    def active_key_id(self) -> str: ...
++
++    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None: ...
++
++    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None: ...
++
++
+ class MemoryRecordProtocol(Protocol):
+     """Protocol for memory record data."""
+     record_id: UUID
+@@ -236,14 +274,19 @@ class MemoryRecordProtocol(Protocol):
+     content_type: str
+     retention_category: str
+     importance_score: Decimal
++    emotional_valence: Decimal | None
+     metadata: dict[str, Any]
+     created_at: datetime
++    accessed_at: datetime
++    retention_strength: Decimal
++    is_safety_critical: bool
+ 
+ 
+ class PostgresRepository:
+     """Async PostgreSQL repository for memory storage."""
+ 
+-    def __init__(self, *, pool_name: str = "default") -> None:
++    def __init__(self, *, codec: PHICodec | FieldCodec, pool_name: str = "default") -> None:
++        self._codec = codec
+         # IF-03: no private engine. Every statement runs on the service's one shared
+         # ConnectionPoolManager pool (solace_app, verify-full TLS in strict), which the
+         # runtime opens and closes and which sets/resets app.current_user_id per acquire.
+@@ -272,20 +315,34 @@ class PostgresRepository:
+         """No-op: the runtime owns and closes the shared pool."""
+         logger.info("postgres_repository_released", pool=self._pool_name)
+ 
++    def _sealed(self, table: Table, row: dict[str, Any]) -> dict[str, Any]:
++        """``row`` with the PHI columns of ``table`` encrypted for its owner, and the key id set."""
++        sealed = {
++            column: self._codec.encrypt(row[column], field=f"{table.name}.{column}", owner_id=row["user_id"])
++            for column in MEMORY_PHI_FIELDS[table.name]
++        }
++        return {**row, **sealed, "encryption_key_id": self._codec.active_key_id}
++
+     async def store_memory_record(self, record: MemoryRecordProtocol) -> UUID:
+         """Store a memory record."""
+         start = time.perf_counter()
+         self._stats["inserts"] += 1
++        valence = record.emotional_valence
++        row = self._sealed(memory_records, {
++            "id": record.record_id, "user_id": record.user_id,
++            "session_id": record.session_id, "tier": record.tier,
++            "content": record.content, "content_type": record.content_type,
++            "retention_category": record.retention_category,
++            "importance_score": float(record.importance_score),
++            "emotional_valence": None if valence is None else float(valence),
++            "record_metadata": json.dumps(record.metadata, default=str),
++            "retention_strength": float(record.retention_strength),
++            "is_archived": False, "is_safety_critical": record.is_safety_critical,
++            "created_at": record.created_at, "accessed_at": record.accessed_at,
++            "updated_at": datetime.now(UTC),
++        })
+         async with self.session() as session:
+-            stmt = insert(memory_records).values(
+-                id=record.record_id, user_id=record.user_id,
+-                session_id=record.session_id, tier=record.tier,
+-                content=record.content, content_type=record.content_type,
+-                retention_category=record.retention_category,
+-                importance_score=record.importance_score,
+-                metadata=record.metadata, created_at=record.created_at,
+-            )
+-            await session.execute(stmt)
++            await session.execute(insert(memory_records).values(**row))
+         logger.debug("memory_record_stored", record_id=str(record.record_id),
+                      time_ms=int((time.perf_counter() - start) * 1000))
+         return record.record_id
+@@ -366,13 +423,32 @@ class PostgresRepository:
+             return result.rowcount > 0
+ 
+     async def store_session_summary(self, summary_data: dict[str, Any]) -> UUID:
+-        """Store a session summary."""
++        """Store the summary of a session, replacing the one it already has.
++
++        A replaced row keeps its own ``id`` and ``created_at``; the returned id is then not its id.
++        ``key_topics`` is stored empty (minimum necessary: nothing reads it). A session id that
++        belongs to another user is refused by row level security.
++        """
+         self._stats["inserts"] += 1
+         summary_id = summary_data.get("summary_id", uuid4())
++        now = datetime.now(UTC)
++        stmt = pg_insert(session_summaries).values(**self._sealed(session_summaries, {
++            "id": summary_id, "user_id": summary_data["user_id"],
++            "session_id": summary_data["session_id"],
++            "session_number": summary_data["session_number"],
++            "summary_text": summary_data["summary_text"], "key_topics": [],
++            "message_count": summary_data.get("message_count", 0),
++            "duration_minutes": summary_data.get("duration_minutes", 0),
++            "session_date": summary_data.get("session_date") or now,
++            "retention_strength": 1.0, "created_at": now, "updated_at": now,
++        }))
++        stmt = stmt.on_conflict_do_update(
++            index_elements=[session_summaries.c.session_id],
++            set_={name: stmt.excluded[name] for name in (
++                "session_number", "summary_text", "key_topics", "message_count", "duration_minutes",
++                "session_date", "retention_strength", "updated_at", "encryption_key_id")},
++        )
+         async with self.session() as session:
+-            stmt = insert(session_summaries).values(id=summary_id, **{
+-                k: v for k, v in summary_data.items() if k != "summary_id"
+-            })
+             await session.execute(stmt)
+         logger.debug("session_summary_stored", summary_id=str(summary_id))
+         return summary_id
+@@ -387,14 +463,22 @@ class PostgresRepository:
+             return [dict(row._mapping) for row in result.fetchall()]
+ 
+     async def store_user_fact(self, fact_data: dict[str, Any]) -> UUID:
+-        """Store a user fact."""
+-        self._stats["inserts"] += 1
+-        fact_id = fact_data.get("fact_id", uuid4())
+-        async with self.session() as session:
+-            stmt = insert(user_facts).values(id=fact_id, **{
+-                k: v for k, v in fact_data.items() if k != "fact_id"
+-            })
+-            await session.execute(stmt)
++        """Store a user fact as a semantic ``memory_records`` row (D-01: there is no facts table).
++
++        The category and the source session are part of the encrypted metadata.
++        """
++        source_session_id = fact_data.get("source_session_id")
++        fact_id = await self.store_memory_record(MemoryRecord(
++            record_id=fact_data.get("fact_id", uuid4()), user_id=fact_data["user_id"],
++            tier="tier_5_semantic", content=fact_data["content"], content_type="fact",
++            retention_category=fact_data.get("retention", "long_term"),
++            importance_score=fact_data.get("importance", Decimal("0.7")),
++            metadata={
++                **(fact_data.get("metadata") or {}),
++                "category": fact_data.get("category", "general"),
++                "source_session_id": None if source_session_id is None else str(source_session_id),
++            },
++        ))
+         logger.debug("user_fact_stored", fact_id=str(fact_id))
+         return fact_id
+ 
+@@ -413,16 +497,8 @@ class PostgresRepository:
+             return [dict(row._mapping) for row in result.fetchall()]
+ 
+     async def store_therapeutic_event(self, event_data: dict[str, Any]) -> UUID:
+-        """Store a therapeutic event."""
+-        self._stats["inserts"] += 1
+-        event_id = event_data.get("event_id", uuid4())
+-        async with self.session() as session:
+-            stmt = insert(therapeutic_events).values(id=event_id, **{
+-                k: v for k, v in event_data.items() if k != "event_id"
+-            })
+-            await session.execute(stmt)
+-        logger.debug("therapeutic_event_stored", event_id=str(event_id))
+-        return event_id
++        """Refused: it has no caller and would store the title and description in clear text."""
++        raise NotImplementedError("therapeutic events are not written by the memory service")
+ 
+     async def get_user_events(self, user_id: UUID, event_type: str | None = None,
+                                start_date: datetime | None = None,
+@@ -509,11 +585,14 @@ class PostgresRepository:
+             return int(row) if row is not None else None
+ 
+     async def delete_user_data(self, user_id: UUID) -> tuple[int, int, int, int]:
+-        """Delete all data for a user (GDPR compliance)."""
++        """Delete all data for a user (GDPR compliance).
++
++        Returns the rows removed as (records, summaries, profiles, events); facts are records.
++        """
+         async with self.session() as session:
+             r1 = await session.execute(delete(memory_records).where(memory_records.c.user_id == user_id))
+             r2 = await session.execute(delete(session_summaries).where(session_summaries.c.user_id == user_id))
+-            r3 = await session.execute(delete(user_facts).where(user_facts.c.user_id == user_id))
++            r3 = await session.execute(delete(memory_user_profiles).where(memory_user_profiles.c.user_id == user_id))
+             r4 = await session.execute(delete(therapeutic_events).where(therapeutic_events.c.user_id == user_id))
+         logger.info("user_data_deleted", user_id=str(user_id))
+         return r1.rowcount, r2.rowcount, r3.rowcount, r4.rowcount
+diff --git a/services/memory_service/src/main.py b/services/memory_service/src/main.py
+index 40bb36d..d531957 100644
+--- a/services/memory_service/src/main.py
++++ b/services/memory_service/src/main.py
+@@ -80,9 +80,14 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+     """Compose the memory service from the runtime's clients (the only composition seam).
+ 
+     Redis comes from ``runtime.redis`` (the runtime closes it). Weaviate is built only when
+-    ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence is built only when the runtime has a
+-    Postgres pool.
++    ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence needs both the runtime's pool and its PHI
++    codec: without them a strict service refuses to start, and any other keeps memory in process.
+     """
++    unavailable = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec))
++                   if part is None]
++    if unavailable and (is_strict_environment(settings.environment) or is_strict_environment()):
++        raise StartupDependencyError(unavailable[0], "memory-service requires Postgres and the PHI codec")
++
+     from .domain.consolidation import ConsolidationPipeline, ConsolidationSettings
+     from .domain.context_assembler import ContextAssembler, ContextAssemblerSettings
+     from .domain.decay_manager import DecayManager
+@@ -111,10 +116,12 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+         logger.info("weaviate_disabled", hint="keyword/BM25 retrieval only (D-04)")
+ 
+     postgres_repo = None
+-    if runtime.pg_pool is not None:
++    if not unavailable:
+         from .infrastructure.postgres_repo import PostgresRepository
+-        postgres_repo = PostgresRepository()
++        postgres_repo = PostgresRepository(codec=runtime.phi_codec)
+         logger.info("postgres_repository_created")
++    else:
++        logger.warning("memory_persistence_disabled", missing=unavailable)
+ 
+     return MemoryService(
+         settings=MemoryServiceSettings(),
+diff --git a/services/memory_service/src/schemas.py b/services/memory_service/src/schemas.py
+index 4f8138f..bd6a03f 100644
+--- a/services/memory_service/src/schemas.py
++++ b/services/memory_service/src/schemas.py
+@@ -48,7 +48,7 @@ class StoreMemoryRequest(BaseModel):
+     user_id: UUID = Field(..., description="User identifier")
+     session_id: UUID | None = Field(default=None, description="Session identifier")
+     content: str = Field(..., min_length=1, max_length=50000, description="Content to store")
+-    content_type: str = Field(default="message", description="Type of content")
++    content_type: str = Field(default="message", max_length=30, description="Type of content")
+     tier: MemoryTier = Field(default=MemoryTier.SESSION_MEMORY, description="Target tier")
+     retention_category: RetentionCategory = Field(default=RetentionCategory.MEDIUM_TERM)
+     importance_score: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)
+diff --git a/services/memory_service/tests/conftest.py b/services/memory_service/tests/conftest.py
+index 166255d..d38a776 100644
+--- a/services/memory_service/tests/conftest.py
++++ b/services/memory_service/tests/conftest.py
+@@ -1,4 +1,4 @@
+-"""Shared fixtures for memory-service tests (WS-17.2, WS-17.4).
++"""Shared fixtures for memory-service tests (WS-17.2, WS-17.4, WS-17.5).
+ 
+ ``recording_cpm`` replaces the shared ConnectionPoolManager's ``acquire`` /
+ ``transaction`` / ``close_pool`` / ``close_all_pools`` with recorders, so the
+@@ -6,12 +6,16 @@ repository can be exercised without a real Postgres.
+ 
+ ``memory_service_inmem`` is a real ``MemoryService`` with no stores, and ``memory_api`` serves
+ it over HTTP to a chosen principal.
++
++``fake_codec`` stands in for the PHI codec: reversible, and bound to field and owner like the real one.
+ """
+ from __future__ import annotations
+ 
++import base64
+ from collections.abc import AsyncIterator, Callable
+ from contextlib import asynccontextmanager
+ from typing import Any
++from uuid import UUID
+ 
+ import pytest
+ from fastapi import FastAPI
+@@ -25,6 +29,32 @@ from solace_security.auth import TokenType
+ from solace_security.middleware import AuthenticatedUser, get_current_user
+ 
+ 
++class FakeCodec:
++    """A ``FieldCodec`` without cryptography; ``decrypt`` refuses another field or owner."""
++
++    active_key_id = "fake-k1"
++    _prefix = f"enc:v1:{active_key_id}:"
++
++    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        if value is None:
++            return None
++        return self._prefix + base64.urlsafe_b64encode(f"{field}|{owner_id}|{value}".encode()).decode()
++
++    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        if value is None:
++            return None
++        sealed = base64.urlsafe_b64decode(value.removeprefix(self._prefix)).decode()
++        bound_field, bound_owner, plaintext = sealed.split("|", 2)
++        if (bound_field, bound_owner) != (field, str(owner_id)):
++            raise ValueError("AAD mismatch")
++        return plaintext
++
++
++@pytest.fixture
++def fake_codec() -> FakeCodec:
++    return FakeCodec()
++
++
+ class RecordingConnection:
+     """Stand-in for an asyncpg connection that records every call."""
+ 
+diff --git a/services/memory_service/tests/test_infrastructure.py b/services/memory_service/tests/test_infrastructure.py
+index 8e31d5f..62f5bac 100644
+--- a/services/memory_service/tests/test_infrastructure.py
++++ b/services/memory_service/tests/test_infrastructure.py
+@@ -31,12 +31,12 @@ from services.memory_service.src.infrastructure.rag_pipeline import (
+ class TestPostgresRepository:
+     """Tests for PostgreSQL repository."""
+ 
+-    def test_repository_initialization(self) -> None:
+-        repo = PostgresRepository()
++    def test_repository_initialization(self, fake_codec) -> None:
++        repo = PostgresRepository(codec=fake_codec)
+         assert repo._stats["inserts"] == 0
+ 
+-    def test_statistics_tracking(self) -> None:
+-        repo = PostgresRepository()
++    def test_statistics_tracking(self, fake_codec) -> None:
++        repo = PostgresRepository(codec=fake_codec)
+         stats = repo.get_statistics()
+         assert "inserts" in stats
+         assert "queries" in stats
+diff --git a/services/memory_service/tests/test_mvp_060_write_path.py b/services/memory_service/tests/test_mvp_060_write_path.py
+new file mode 100644
+index 0000000..1a58409
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_060_write_path.py
+@@ -0,0 +1,668 @@
++"""MVP-060: memory writes reach the migrated schema, encrypted, or fail loudly (WS-17.5)."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import json
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.memory_service.src import main as memory_main
++from services.memory_service.src.domain.consolidation import ConsolidationPipeline
++from services.memory_service.src.domain.models import MemoryRecord, MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.infrastructure import postgres_repo
++from services.memory_service.src.infrastructure.postgres_repo import PostgresRepository
++from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_infrastructure.runtime import StartupDependencyError
++
++MARKER = "SYNTHETIC-PHI-MARKER"
++STORE_ERROR = f"write rejected: {MARKER}"
++WRITES = ("store_memory_record", "store_session_summary", "store_user_fact", "apply_batch_decay",
++          "delete_user_data")
++
++
++class _FailingRepo:
++    async def initialize(self) -> None: ...
++    async def close(self) -> None: ...
++    async def store_memory_record(self, record) -> None:
++        raise RuntimeError(STORE_ERROR)
++
++
++class _RecordingRepo:
++    """Records every write; the write named by ``fail_on`` raises instead."""
++
++    def __init__(self) -> None:
++        self.fail_on: str | None = None
++        self.written: dict[str, list] = {name: [] for name in WRITES}
++
++    def _write(self, name: str, value) -> None:
++        if name == self.fail_on:
++            raise RuntimeError(STORE_ERROR)
++        self.written[name].append(value)
++
++    async def get_max_session_number(self, user_id) -> int | None:
++        return None
++
++    async def get_user_summaries(self, user_id, limit=10) -> list:
++        return []
++
++    async def store_memory_record(self, record) -> None:
++        self._write("store_memory_record", record)
++
++    async def store_session_summary(self, summary) -> None:
++        self._write("store_session_summary", summary)
++
++    async def store_user_fact(self, fact) -> None:
++        self._write("store_user_fact", fact)
++
++    async def apply_batch_decay(self, user_id, decay_factor, exclude_permanent=True) -> int:
++        self._write("apply_batch_decay", user_id)
++        return 0
++
++    async def delete_user_data(self, user_id) -> tuple[int, int, int, int]:
++        self._write("delete_user_data", user_id)
++        return 0, 0, 0, 0
++
++
++class _RecordingRedis:
++    def __init__(self) -> None:
++        self.working: list = []
++
++    async def set_working_memory(self, working_memory) -> None:
++        self.working.append(working_memory)
++
++    async def set_session_state(self, state) -> None: ...
++
++
++class _GatedStores:
++    """Postgres, Redis and Weaviate in one: what each holds, and one call that waits at ``gate``.
++
++    A gated write waits before it stores; a gated erasure waits after its rows are gone.
++    """
++
++    def __init__(self, gated: str) -> None:
++        self.gated = gated
++        self.entered, self.gate = asyncio.Event(), asyncio.Event()
++        self.held: list[tuple[object, str]] = []
++        self.erasure_fails = False
++
++    async def _pass(self, name: str) -> None:
++        if name == self.gated and not self.gate.is_set():
++            self.entered.set()
++            await self.gate.wait()
++
++    async def _store(self, name: str, user_id) -> None:
++        await self._pass(name)
++        self.held.append((user_id, name))
++
++    async def _erase(self, name: str, user_id) -> None:
++        if self.erasure_fails:
++            await self._pass(name)
++            raise RuntimeError(STORE_ERROR)
++        self.held = [entry for entry in self.held if entry[0] != user_id]
++        await self._pass(name)
++
++    async def get_max_session_number(self, user_id) -> int | None:
++        await self._pass("get_max_session_number")
++        return 7
++
++    async def get_user_summaries(self, user_id, limit=10) -> list:
++        await self._pass("get_user_summaries")
++        return []
++
++    async def store_memory_record(self, record) -> None:
++        await self._store("store_memory_record", record.user_id)
++
++    async def store_session_summary(self, summary) -> None:
++        await self._store("store_session_summary", summary["user_id"])
++
++    async def store_user_fact(self, fact) -> None:
++        await self._store("store_user_fact", fact["user_id"])
++
++    async def apply_batch_decay(self, user_id, decay_factor, exclude_permanent=True) -> int:
++        await self._pass("apply_batch_decay")
++        return 0
++
++    async def set_working_memory(self, working_memory) -> None:
++        if working_memory.items:
++            await self._store("set_working_memory", working_memory.user_id)
++
++    async def set_session_state(self, state) -> None: ...
++
++    async def store_vector(self, record) -> None:
++        await self._store("store_vector", record.user_id)
++
++    async def delete_user_data(self, user_id):
++        await self._erase("delete_user_data", user_id)
++        return _Counts((0, 0, 0, 0))
++
++    async def delete_user_cache(self, user_id) -> int:
++        await self._erase("delete_user_cache", user_id)
++        return 0
++
++
++class _Counts(tuple):
++    """The four counts of the repository, and also the one count of the vector store."""
++
++    def __int__(self) -> int:
++        return sum(self)
++
++
++def _settings(**overrides) -> MemoryServiceSettings:
++    return MemoryServiceSettings(**{"enable_auto_consolidation": False, "enable_decay": False, **overrides})
++
++
++def _store_kwargs(user_id):
++    return {"user_id": user_id, "session_id": None, "content": "synthetic", "content_type": "message",
++            "tier": "tier_3_session", "retention_category": "medium_term",
++            "importance_score": Decimal("0.5"), "metadata": {}}
++
++
++def _message_kwargs(user_id, session_id, content="i enjoy synthetic gardening"):
++    return {"user_id": user_id, "session_id": session_id, "role": "user", "content": content,
++            "emotion_detected": None, "importance_override": None, "metadata": {}}
++
++
++async def _session_with_messages(repo) -> tuple[MemoryService, dict]:
++    """A consolidating service with one session of four messages, one of which yields facts."""
++    service = MemoryService(settings=_settings(enable_auto_consolidation=True, enable_decay=True),
++                            consolidation_pipeline=ConsolidationPipeline(), postgres_repo=repo)
++    user_id = uuid4()
++    session_id = (await service.start_session(user_id, "therapeutic", {})).session_id
++    for text in ("i enjoy synthetic gardening", "synthetic two", "synthetic three", "synthetic four"):
++        await service.add_message(**_message_kwargs(user_id, session_id, text))
++    return service, {"user_id": user_id, "session_id": session_id}
++
++
++async def _gated_session(monkeypatch, gated: str) -> tuple[MemoryService, _GatedStores, dict]:
++    """The same session, on stores of which one call waits from now on."""
++    monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # no embedding call
++    stores = _GatedStores("")
++    service, session = await _session_with_messages(stores)
++    service._redis, service._weaviate_repo = stores, stores
++    stores.gated = gated
++    return service, stores, session
++
++
++def _start(service: MemoryService, method: str, session: dict) -> asyncio.Task:
++    """Start one of the writing operations of ``service`` on ``session``."""
++    kwargs = {
++        "add_message": _message_kwargs(session["user_id"], session["session_id"]),
++        "store_memory": {**_store_kwargs(session["user_id"]), "session_id": session["session_id"]},
++        "start_session": {"user_id": session["user_id"], "session_type": MARKER, "initial_context": {"note": MARKER}},
++        "consolidate": {**session, "extract_facts": True, "generate_summary": True,
++                        "update_knowledge_graph": False, "apply_decay": True},
++        "end_session": {**session, "trigger_consolidation": True, "include_summary": False},
++    }[method]
++    return asyncio.create_task(getattr(service, method)(**kwargs))
++
++
++def _kept_in_process(service: MemoryService, user_id) -> dict[str, list]:
++    """Everything the process still holds for the user, by tier."""
++    kept = {name: getattr(service, name).get(user_id, []) for name in (
++        "_tier_2_working", "_tier_3_session", "_tier_4_episodic", "_tier_5_semantic")}
++    kept["sessions"] = [s for s in service._active_sessions.values() if s.user_id == user_id]
++    return {name: held for name, held in kept.items() if held}
++
++
++async def _settle() -> None:
++    """Let every task that can run do so."""
++    for _ in range(50):
++        await asyncio.sleep(0)
++
++
++# --- the service: durable first, and a failure is raised -------------------------------------
++
++
++async def test_mvp_060_write_failure_is_raised_and_not_cached() -> None:
++    service = MemoryService(settings=_settings(), postgres_repo=_FailingRepo())
++    user_id = uuid4()
++    with pytest.raises(Exception) as exc_info:
++        await service.store_memory(**_store_kwargs(user_id))
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert service._tier_3_session.get(user_id, []) == []
++
++
++async def test_mvp_060_the_failure_and_its_log_line_carry_no_store_text() -> None:
++    service = MemoryService(settings=_settings(), postgres_repo=_FailingRepo())
++    with capture_logs() as logs, pytest.raises(RuntimeError) as exc_info:
++        await service.store_memory(**_store_kwargs(uuid4()))
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert MARKER not in str(exc_info.value)
++    assert str(exc_info.value.__cause__) == STORE_ERROR
++    assert [entry for entry in logs if entry["log_level"] == "error"] == [
++        {"event": "memory_persist_failed", "log_level": "error",
++         "tier": "tier_3_session", "error_type": "RuntimeError"}]
++    assert MARKER not in repr(logs)
++
++
++async def test_mvp_060_a_message_that_was_not_stored_reaches_no_cache() -> None:
++    repo, redis = _RecordingRepo(), _RecordingRedis()
++    service = MemoryService(settings=_settings(), postgres_repo=repo, redis_cache=redis)
++    user_id = uuid4()
++    session_id = (await service.start_session(user_id, "therapeutic", {})).session_id
++    repo.fail_on = "store_memory_record"
++    with pytest.raises(Exception) as exc_info:
++        await service.add_message(**_message_kwargs(user_id, session_id))
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert service._tier_3_session[user_id] == []
++    assert service._tier_2_working[user_id] == []
++    assert service._active_sessions[session_id].messages == []
++    assert redis.working == []
++
++    repo.fail_on = None
++    result = await service.add_message(**_message_kwargs(user_id, session_id))
++    assert [r.record_id for r in repo.written["store_memory_record"]] == [result.message_id]
++    assert [r.record_id for r in service._tier_3_session[user_id]] == [result.message_id]
++    assert [r.record_id for r in service._active_sessions[session_id].messages] == [result.message_id]
++    assert len(redis.working[0].items) == 1
++
++
++@pytest.mark.parametrize("failing", ["store_session_summary", "store_user_fact", "apply_batch_decay"])
++async def test_mvp_060_a_failed_consolidation_write_is_raised_and_can_be_repeated(failing) -> None:
++    repo = _RecordingRepo()
++    service, session = await _session_with_messages(repo)
++    end = {**session, "trigger_consolidation": True, "include_summary": False}
++    repo.fail_on = failing
++    with capture_logs() as logs, pytest.raises(Exception) as exc_info:
++        await service.end_session(**end)
++    assert type(exc_info.value).__name__ == "MemoryPersistenceError"
++    assert MARKER not in repr(logs)
++    assert session["session_id"] in service._active_sessions  # still open: the caller can repeat the call
++    assert service._tier_4_episodic.get(session["user_id"], []) == []
++    assert service._tier_5_semantic.get(session["user_id"], []) == []
++
++    repo.fail_on = None
++    assert (await service.end_session(**end)).consolidation_triggered is True
++    assert session["session_id"] not in service._active_sessions
++    # The repeat multiplied nothing: each fact is stored and cached once.
++    facts = [f["content"] for f in repo.written["store_user_fact"]]
++    assert facts and len(facts) == len(set(facts))
++    assert [r.content for r in service._tier_5_semantic[session["user_id"]]] == facts
++    assert len(service._tier_4_episodic[session["user_id"]]) == 1
++
++
++async def test_mvp_060_consolidation_stores_the_facts_it_caches(monkeypatch) -> None:
++    repo = _RecordingRepo()
++    service, session = await _session_with_messages(repo)
++    # The pipeline gives its facts no metadata yet, so the test adds some.
++    pipeline, as_dict = service._consolidation_pipeline, service._consolidation_pipeline._fact_to_dict
++    monkeypatch.setattr(pipeline, "_fact_to_dict", lambda fact: {
++        **as_dict(fact), "importance": 0.65, "metadata": {"seen": 2}})
++    service._active_sessions[session["session_id"]].started_at -= timedelta(minutes=45, seconds=30)
++    await service.consolidate(**session, extract_facts=True, generate_summary=True,
++                              update_knowledge_graph=False, apply_decay=False)
++    [summary] = repo.written["store_session_summary"]
++    assert (summary["session_number"], summary["message_count"], summary["duration_minutes"]) == (1, 4, 45)
++    assert [summary["summary_text"]] == [r.content for r in service._tier_4_episodic[session["user_id"]]]
++    facts = repo.written["store_user_fact"]
++    cached = service._tier_5_semantic[session["user_id"]]
++    assert facts and [f["fact_id"] for f in facts] == [r.record_id for r in cached]
++    assert "general" not in {f["category"] for f in facts}  # the pipeline's fact_type
++    assert [f["retention"] for f in facts] == [r.retention_category for r in cached]
++    assert {f["source_session_id"] for f in facts} == {session["session_id"]}
++    assert [(f["content"], f["importance"], f["metadata"]) for f in facts] == [
++        (r.content, r.importance_score, r.metadata) for r in cached]
++    assert any("synthetic gardening" in f["content"] for f in facts)
++    assert {(f["importance"], f["metadata"]["seen"]) for f in facts} == {(Decimal("0.65"), 2)}
++
++
++async def test_mvp_060_a_summary_without_a_session_state_has_no_duration() -> None:
++    repo = _RecordingRepo()
++    service, session = await _session_with_messages(repo)
++    del service._active_sessions[session["session_id"]]
++    await service.consolidate(**session, extract_facts=False, generate_summary=True,
++                              update_knowledge_graph=False, apply_decay=False)
++    assert [s["duration_minutes"] for s in repo.written["store_session_summary"]] == [0]
++
++
++# --- the service: a write and an erasure of the same user --------------------------------------
++
++
++@pytest.mark.parametrize(("method", "gated"), [
++    ("add_message", "store_memory_record"), ("add_message", "set_working_memory"),
++    ("store_memory", "store_memory_record"), ("store_memory", "store_vector"),
++    ("consolidate", "apply_batch_decay"), ("consolidate", "store_session_summary"),
++    ("consolidate", "store_user_fact"), ("end_session", "store_user_fact"),
++    ("start_session", "get_max_session_number"), ("start_session", "get_user_summaries")])
++async def test_mvp_060_an_erasure_leaves_nothing_of_a_write_in_flight(monkeypatch, method, gated) -> None:
++    service, stores, session = await _gated_session(monkeypatch, gated)
++    user_id = session["user_id"]
++    service._user_session_counts.clear()  # start_session asks the store again
++    writer = _start(service, method, session)
++    await asyncio.wait_for(stores.entered.wait(), 5)
++    erasure = asyncio.create_task(service.delete_user_data(user_id))
++    await _settle()
++    stores.gate.set()
++    await asyncio.wait_for(asyncio.gather(writer, erasure), 5)
++    assert stores.held == []
++    assert _kept_in_process(service, user_id) == {}
++    assert user_id not in service._user_session_counts
++    assert user_id not in service._user_profiles
++
++
++@pytest.mark.parametrize("method", ["add_message", "store_memory", "consolidate", "end_session", "start_session"])
++async def test_mvp_060_a_write_that_was_waiting_for_an_erasure_stores_nothing(monkeypatch, method) -> None:
++    """Its text was sent before the erasure completed, so it is erased with the rest."""
++    service, stores, session = await _gated_session(monkeypatch, "delete_user_cache")
++    erasure = asyncio.create_task(service.delete_user_data(session["user_id"]))
++    await asyncio.wait_for(stores.entered.wait(), 5)
++    writer = _start(service, method, session)
++    await _settle()
++    stores.gate.set()
++    await asyncio.wait_for(asyncio.gather(writer, erasure), 5)
++    assert stores.held == []
++    result = writer.result()
++    kept = _kept_in_process(service, session["user_id"])
++    # The one thing left is the session that a start has to open; it holds nothing the caller sent.
++    opened = [(result.session_id, "therapeutic", {}, [])] if method == "start_session" else []
++    assert [(s.session_id, s.session_type, s.metadata, s.messages) for s in kept.pop("sessions", [])] == opened
++    assert kept == {}
++    assert getattr(result, "stored", False) is False
++    assert getattr(result, "working_memory_updated", False) is False
++
++
++async def test_mvp_060_a_write_that_was_waiting_for_a_failed_erasure_is_stored(monkeypatch) -> None:
++    service, stores, session = await _gated_session(monkeypatch, "delete_user_cache")
++    stores.erasure_fails = True
++    erasure = asyncio.create_task(service.delete_user_data(session["user_id"]))
++    await asyncio.wait_for(stores.entered.wait(), 5)
++    writer, starter = _start(service, "add_message", session), _start(service, "start_session", session)
++    await _settle()
++    stores.gate.set()
++    with pytest.raises(ErasureIncomplete):
++        await erasure
++    result, started = await asyncio.wait_for(asyncio.gather(writer, starter), 5)
++    opened = service._active_sessions[started.session_id]
++    assert (opened.session_type, opened.metadata) == (MARKER, {"note": MARKER})
++    assert result.working_memory_updated is True
++    assert service._tier_3_session[session["user_id"]][-1].record_id == result.message_id
++
++
++async def test_mvp_060_an_erasure_holds_up_nobody_else_and_not_the_next_write(monkeypatch) -> None:
++    service, stores, session = await _gated_session(monkeypatch, "delete_user_cache")
++    other = {"user_id": uuid4(), "session_id": uuid4()}
++    erasure = asyncio.create_task(service.delete_user_data(session["user_id"]))
++    await asyncio.wait_for(stores.entered.wait(), 5)
++    await asyncio.wait_for(_start(service, "add_message", other), 5)  # the erasure is still waiting
++    assert not erasure.done()
++    stores.gate.set()
++    await asyncio.wait_for(erasure, 5)
++    assert list(_kept_in_process(service, other["user_id"])) == ["_tier_2_working", "_tier_3_session"]
++    result = await _start(service, "add_message", session)  # sent after the erasure: new data
++    assert [r.record_id for r in service._tier_3_session[session["user_id"]]] == [result.message_id]
++    assert len(service._user_gates) == 0  # nothing about the users outlives the calls
++
++
++# --- the API: 503 on every route ---------------------------------------------------------------
++
++
++def test_mvp_060_api_returns_503_on_a_failed_durable_write(memory_api, memory_service_inmem) -> None:
++    memory_service_inmem._postgres_repo = _FailingRepo()
++    user_id = str(uuid4())
++    response = memory_api(user_id).post("/api/v1/memory/store", json={"user_id": user_id, "content": "synthetic"})
++    assert response.status_code == 503
++    assert response.json() == {"detail": "Memory store unavailable"}
++
++
++ROUTES = [
++    ("store_memory", "POST", "/store", {"content": "synthetic"}),
++    ("retrieve_memories", "POST", "/retrieve", {}),
++    ("assemble_context", "POST", "/context", {}),
++    ("start_session", "POST", "/session/start", {}),
++    ("end_session", "POST", "/session/end", {"session_id": str(uuid4())}),
++    ("add_message", "POST", "/session/message",
++     {"session_id": str(uuid4()), "role": "user", "content": "synthetic"}),
++    ("consolidate", "POST", "/consolidate", {"session_id": str(uuid4())}),
++    ("get_user_profile", "GET", "/profile/{user_id}", None),
++]
++
++
++@pytest.mark.parametrize(("method", "verb", "path", "body"), ROUTES, ids=[r[0] for r in ROUTES])
++def test_mvp_060_every_user_route_maps_the_failure_to_503(
++        memory_api, memory_service_inmem, monkeypatch, method, verb, path, body) -> None:
++    from services.memory_service.src.domain.models import MemoryPersistenceError
++
++    async def _unavailable(**_kwargs):
++        raise MemoryPersistenceError from RuntimeError(STORE_ERROR)
++
++    monkeypatch.setattr(memory_service_inmem, method, _unavailable)
++    user_id = str(uuid4())
++    response = memory_api(user_id).request(
++        verb, "/api/v1/memory" + path.format(user_id=user_id),
++        json=None if body is None else {"user_id": user_id, **body})
++    assert (response.status_code, response.json()) == (503, {"detail": "Memory store unavailable"})
++
++
++@pytest.mark.parametrize(("failing", "verb", "path", "body"), [
++    ("store_memory_record", "POST", "/session/message", {"role": "user", "content": "synthetic"}),
++    ("store_user_fact", "POST", "/session/end", {}),
++    ("store_session_summary", "POST", "/consolidate", {}),
++    ("apply_batch_decay", "POST", "/consolidate", {}),
++    ("delete_user_data", "DELETE", "/user/{user_id}", None),
++])
++def test_mvp_060_every_writing_route_answers_503_when_the_repository_fails(
++        memory_api, memory_service_inmem, failing, verb, path, body) -> None:
++    """The real service method, not a stub: the failure it raises is one the route knows."""
++    repo = _RecordingRepo()
++    memory_service_inmem._postgres_repo = repo
++    memory_service_inmem._consolidation_pipeline = ConsolidationPipeline()
++    memory_service_inmem._settings = _settings(enable_auto_consolidation=True, enable_decay=True)
++    user_id = str(uuid4())
++    client = memory_api(user_id)
++    base = "/api/v1/memory"
++    session_id = client.post(f"{base}/session/start", json={"user_id": user_id}).json()["session_id"]
++    for text in ("i enjoy synthetic gardening", "synthetic two", "synthetic three", "synthetic four"):
++        assert client.post(f"{base}/session/message", json={
++            "user_id": user_id, "session_id": session_id, "role": "user", "content": text}).status_code == 201
++    repo.fail_on = failing
++    response = client.request(
++        verb, base + path.format(user_id=user_id),
++        json=None if body is None else {"user_id": user_id, "session_id": session_id, **body})
++    assert (response.status_code, response.json()) == (503, {"detail": "Memory store unavailable"})
++
++
++def test_mvp_060_a_content_type_longer_than_its_column_is_a_client_error(memory_api) -> None:
++    user_id = str(uuid4())
++    client = memory_api(user_id)
++
++    def _store(content_type: str) -> int:
++        return client.post("/api/v1/memory/store", json={
++            "user_id": user_id, "content": "synthetic", "content_type": content_type}).status_code
++
++    assert (_store("x" * 30), _store("x" * 31)) == (201, 422)
++
++
++# --- the repository: the migrated columns, through the codec -----------------------------------
++
++
++def _insert_values(sql: str, args: tuple) -> dict:
++    columns = [c.strip() for c in sql.split("(", 1)[1].split(")", 1)[0].split(",")]
++    return dict(zip(columns, args, strict=True))
++
++
++def _metadata(codec, values: dict, user_id) -> dict:
++    assert isinstance(values["record_metadata"], str)  # the pool's JSONB codec makes it a JSON string
++    return json.loads(codec.decrypt(values["record_metadata"], field="memory_records.record_metadata",
++                                    owner_id=user_id))
++
++
++async def test_mvp_060_insert_uses_migrated_columns_and_the_codec(recording_cpm, fake_codec) -> None:
++    user_id = uuid4()
++    record = MemoryRecord(user_id=user_id, session_id=uuid4(), content="synthetic sadness note",
++                          metadata={"role": "user"})
++    await PostgresRepository(codec=fake_codec).store_memory_record(record)
++    values = _insert_values(*recording_cpm.connection.executed[0])
++    assert "metadata" not in values
++    assert values["encryption_key_id"] == "fake-k1"
++    assert {"updated_at", "accessed_at", "is_safety_critical"} <= set(values)
++    assert fake_codec.decrypt(values["content"], field="memory_records.content", owner_id=user_id) == "synthetic sadness note"
++    assert _metadata(fake_codec, values, user_id) == {"role": "user"}
++
++
++@pytest.mark.parametrize("safety_critical", [False, True])
++async def test_mvp_060_insert_keeps_every_attribute_of_the_record(
++        recording_cpm, fake_codec, safety_critical) -> None:
++    record = MemoryRecord(
++        user_id=uuid4(), session_id=uuid4(), tier="tier_4_episodic", content="synthetic", content_type="note",
++        retention_category="permanent", importance_score=Decimal("0.9"), emotional_valence=Decimal("-0.25"),
++        metadata={"at": datetime(2026, 1, 1, tzinfo=UTC)}, retention_strength=Decimal("0.75"),
++        is_safety_critical=safety_critical)
++    await PostgresRepository(codec=fake_codec).store_memory_record(record)
++    values = _insert_values(*recording_cpm.connection.executed[0])
++    assert _metadata(fake_codec, values, record.user_id) == {"at": "2026-01-01 00:00:00+00:00"}
++    expected = {
++        "id": record.record_id, "user_id": record.user_id, "session_id": record.session_id,
++        "tier": "tier_4_episodic", "content_type": "note", "retention_category": "permanent",
++        "importance_score": 0.9, "emotional_valence": -0.25, "retention_strength": 0.75,
++        "is_safety_critical": safety_critical, "created_at": record.created_at,
++        "accessed_at": record.accessed_at, "encryption_key_id": "fake-k1"}
++    assert {name: values[name] for name in expected} == expected
++
++
++async def test_mvp_060_summary_is_an_encrypted_upsert_on_the_session(recording_cpm, fake_codec) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    session_date = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
++    await PostgresRepository(codec=fake_codec).store_session_summary({
++        "session_id": session_id, "user_id": user_id, "session_number": 3, "message_count": 4,
++        "duration_minutes": 45, "session_date": session_date,
++        "summary_text": "synthetic summary", "key_topics": [MARKER]})
++    sql, args = recording_cpm.connection.executed[0]
++    values = _insert_values(sql, args)
++    assert fake_codec.decrypt(values["summary_text"], field="session_summaries.summary_text",
++                              owner_id=user_id) == "synthetic summary"
++    assert (values["session_id"], values["session_number"], values["message_count"]) == (session_id, 3, 4)
++    assert values["encryption_key_id"] == "fake-k1"
++    assert values["key_topics"] == [] and MARKER not in repr(args)  # nothing reads them, so none are kept
++    assert (values["duration_minutes"], values["session_date"]) == (45, session_date)
++    assert values["retention_strength"] == 1.0
++    assert None not in (values["created_at"], values["updated_at"])
++    assert sql.startswith("INSERT INTO session_summaries")
++    updated = sql.split("ON CONFLICT (session_id) DO UPDATE SET ", 1)[1]
++    # Every column of the new summary replaces the old one; the row keeps its identity.
++    replaced = set(values) - {"id", "user_id", "session_id", "created_at"}
++    assert {part.strip() for part in updated.split(",")} == {f"{name} = excluded.{name}" for name in replaced}
++    assert set(values) == set(postgres_repo.session_summaries.c.keys())
++
++
++async def test_mvp_060_a_summary_without_a_date_is_dated_now(recording_cpm, fake_codec) -> None:
++    before = datetime.now(UTC)
++    await PostgresRepository(codec=fake_codec).store_session_summary({
++        "session_id": uuid4(), "user_id": uuid4(), "session_number": 1, "summary_text": "synthetic"})
++    assert before <= _insert_values(*recording_cpm.connection.executed[0])["session_date"] <= datetime.now(UTC)
++
++
++@pytest.mark.parametrize(("extra", "retention"), [({}, "long_term"), ({"retention": "permanent"}, "permanent")])
++async def test_mvp_060_a_fact_is_an_encrypted_memory_record(recording_cpm, fake_codec, extra, retention) -> None:
++    user_id, session_id, fact_id = uuid4(), uuid4(), uuid4()
++    stored = await PostgresRepository(codec=fake_codec).store_user_fact({
++        "fact_id": fact_id, "user_id": user_id, "category": MARKER, "content": f"{MARKER} fact",
++        "importance": Decimal("0.7"), "source_session_id": session_id, "metadata": {"seen": 2}, **extra})
++    sql, args = recording_cpm.connection.executed[0]
++    values = _insert_values(sql, args)
++    assert sql.startswith("INSERT INTO memory_records")
++    assert (stored, values["id"]) == (fact_id, fact_id)
++    assert (values["tier"], values["content_type"]) == ("tier_5_semantic", "fact")
++    assert (values["retention_category"], values["importance_score"]) == (retention, 0.7)
++    assert fake_codec.decrypt(values["content"], field="memory_records.content", owner_id=user_id) == f"{MARKER} fact"
++    assert _metadata(fake_codec, values, user_id) == {
++        "seen": 2, "category": MARKER, "source_session_id": str(session_id)}
++    assert MARKER not in repr(args)
++
++
++async def test_mvp_060_therapeutic_events_are_refused_before_any_sql(recording_cpm, fake_codec) -> None:
++    with pytest.raises(NotImplementedError):
++        await PostgresRepository(codec=fake_codec).store_therapeutic_event({"user_id": uuid4(), "title": MARKER})
++    assert recording_cpm.connection.executed == []
++
++
++async def test_mvp_060_erasure_covers_the_tables_that_exist(recording_cpm, fake_codec, monkeypatch) -> None:
++    user_id = uuid4()
++    record, statuses = recording_cpm.connection.execute, iter(["DELETE 5", "DELETE 2", "DELETE 1", "DELETE 3"])
++
++    async def _execute(sql, *args) -> str:
++        await record(sql, *args)
++        return next(statuses)
++
++    monkeypatch.setattr(recording_cpm.connection, "execute", _execute)
++    counts = await PostgresRepository(codec=fake_codec).delete_user_data(user_id)
++    executed = recording_cpm.connection.executed
++    assert [sql.split(" WHERE ")[0].strip() for sql, _ in executed] == [
++        "DELETE FROM memory_records", "DELETE FROM session_summaries",
++        "DELETE FROM memory_user_profiles", "DELETE FROM therapeutic_events"]
++    assert [args for _, args in executed] == [(user_id,)] * 4
++    assert counts == (5, 2, 1, 3)  # what the erasure audit reports
++
++
++@pytest.mark.parametrize("table", ["memory_records", "session_summaries"])
++def test_mvp_060_the_tables_set_no_value_by_themselves(table) -> None:
++    columns = getattr(postgres_repo, table).c
++    assert [c.name for c in columns if c.default is not None] == []
++
++
++LEGACY = {"configure_phi_encryption", "get_phi_encryptor", "FieldEncryptor", "create_field_encryptor"}
++
++
++def test_cr10_repository_adopts_the_if13_codec_and_no_legacy_encryptor() -> None:
++    src = Path(__file__).resolve().parents[1] / "src"
++    repo_tree = ast.parse((src / "infrastructure" / "postgres_repo.py").read_text(encoding="utf-8"))
++    assert "solace_security.phi_codec" in {n.module for n in ast.walk(repo_tree) if isinstance(n, ast.ImportFrom)}
++    offenders = []
++    for path in src.rglob("*.py"):
++        tree = ast.parse(path.read_text(encoding="utf-8"))
++        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
++        names |= {getattr(n.func, "id", None) or getattr(n.func, "attr", None) for n in ast.walk(tree) if isinstance(n, ast.Call)}
++        if names & LEGACY:
++            offenders.append(path.name)
++    assert offenders == []
++
++
++# --- the composition: no durable storage is a refusal in strict, a warning elsewhere ------------
++
++
++def _build(environment: str, *, pg_pool=None, phi_codec=None) -> MemoryService:
++    runtime = SimpleNamespace(pg_pool=pg_pool, redis=None, phi_codec=phi_codec, event_plane=None)
++    return memory_main.build_memory_service(
++        runtime, memory_main.SETTINGS.model_copy(update={"environment": environment}))
++
++
++def test_mvp_060_strict_build_without_the_codec_fails_instead_of_dropping_durability() -> None:
++    with pytest.raises(StartupDependencyError):
++        _build("staging", pg_pool=object())
++
++
++@pytest.mark.parametrize(("own", "bare"), [("staging", "test"), ("production", "test"), ("development", "staging")])
++@pytest.mark.parametrize("missing", ["postgres", "phi_codec"])
++def test_mvp_060_strict_names_the_missing_component(monkeypatch, fake_codec, own, bare, missing) -> None:
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    parts = {"pg_pool": None if missing == "postgres" else object(),
++             "phi_codec": None if missing == "phi_codec" else fake_codec}
++    with pytest.raises(StartupDependencyError) as exc_info:
++        _build(own, **parts)
++    assert exc_info.value.component == missing
++
++
++@pytest.mark.parametrize("missing", ["postgres", "phi_codec"])
++def test_mvp_060_dev_without_a_component_runs_in_memory_and_says_so(fake_codec, missing) -> None:
++    parts = {"pg_pool": None if missing == "postgres" else object(),
++             "phi_codec": None if missing == "phi_codec" else fake_codec}
++    with capture_logs() as logs:
++        service = _build("development", **parts)
++    assert service._postgres_repo is None
++    assert [e for e in logs if e["event"] == "memory_persistence_disabled"] == [
++        {"event": "memory_persistence_disabled", "log_level": "warning", "missing": [missing]}]
++
++
++@pytest.mark.parametrize("environment", ["development", "staging"])
++def test_mvp_060_the_repository_gets_the_runtime_codec(fake_codec, environment) -> None:
++    with capture_logs() as logs:
++        service = _build(environment, pg_pool=object(), phi_codec=fake_codec)
++    assert service._postgres_repo._codec is fake_codec
++    assert "memory_persistence_disabled" not in {e["event"] for e in logs}
+diff --git a/services/memory_service/tests/test_mvp_if03_repo_shared_pool.py b/services/memory_service/tests/test_mvp_if03_repo_shared_pool.py
+index 3736da5..c20e1dc 100644
+--- a/services/memory_service/tests/test_mvp_if03_repo_shared_pool.py
++++ b/services/memory_service/tests/test_mvp_if03_repo_shared_pool.py
+@@ -16,25 +16,25 @@ def test_if03_repository_builds_no_private_engine() -> None:
+     assert "async_sessionmaker" not in source
+ 
+ 
+-async def test_if03_writes_run_in_a_connection_pool_manager_transaction(recording_cpm) -> None:
++async def test_if03_writes_run_in_a_connection_pool_manager_transaction(recording_cpm, fake_codec) -> None:
+     record = MemoryRecord(user_id=uuid4(), session_id=uuid4(), content="synthetic note",
+                           importance_score=Decimal("0.5"))
+-    await PostgresRepository().store_memory_record(record)
++    await PostgresRepository(codec=fake_codec).store_memory_record(record)
+     assert recording_cpm.pool_names == ["default"]
+     sql, args = recording_cpm.connection.executed[0]
+     assert sql.startswith("INSERT INTO memory_records")
+     assert "$1" in sql and record.record_id in args
+ 
+ 
+-async def test_if03_initialize_probes_and_close_leaves_the_runtime_pool_open(recording_cpm) -> None:
+-    repo = PostgresRepository()
++async def test_if03_initialize_probes_and_close_leaves_the_runtime_pool_open(recording_cpm, fake_codec) -> None:
++    repo = PostgresRepository(codec=fake_codec)
+     await repo.initialize()
+     await repo.close()
+     assert recording_cpm.connection.fetched[0][0] == "SELECT 1"
+     assert recording_cpm.closed == []
+ 
+ 
+-async def test_if03_bind_errors_never_carry_bound_values(recording_cpm) -> None:
++async def test_if03_bind_errors_never_carry_bound_values(recording_cpm, fake_codec) -> None:
+     """W172-SEC-1: asyncpg's DataError embeds repr(value)[:40]; the repository must not surface it."""
+     import asyncpg
+ 
+@@ -48,7 +48,7 @@ async def test_if03_bind_errors_never_carry_bound_values(recording_cpm) -> None:
+     recording_cpm.connection.execute = _raise_data_error
+     record = MemoryRecord(user_id=uuid4(), session_id=uuid4(), content=marker)
+     try:
+-        await PostgresRepository().store_memory_record(record)
++        await PostgresRepository(codec=fake_codec).store_memory_record(record)
+     except Exception as exc:  # the whole chain is inspected below
+         raised = exc
+     else:
+diff --git a/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py b/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py
+new file mode 100644
+index 0000000..aeaeab2
+--- /dev/null
++++ b/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py
+@@ -0,0 +1,209 @@
++"""MVP-060 on the migrated schema as solace_app under RLS (WS-17.5)."""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++
++from services.memory_service.src import main as memory_main
++from services.memory_service.src.domain.models import MemoryRecord
++from services.memory_service.src.infrastructure import postgres_repo
++from solace_common.request_context import acting_as_user
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++TABLES = ("memory_records", "session_summaries", "therapeutic_events", "memory_user_profiles")
++
++
++def _service(phi_codec):
++    runtime = SimpleNamespace(pg_pool=object(), redis=None, phi_codec=phi_codec, event_plane=None)
++    return memory_main.build_memory_service(runtime, memory_main.SETTINGS)
++
++
++async def _rows(conn, table: str, user_id) -> int:
++    return await conn.fetchval(f"SELECT count(*) FROM {table} WHERE user_id = $1", user_id)  # noqa: S608
++
++
++async def test_mvp_060_store_persists_a_ciphertext_row(cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    service = _service(phi_codec)
++    with acting_as_user(str(user_id)):
++        result = await service.store_memory(
++            user_id=user_id, session_id=uuid4(), content="synthetic worry about exams", content_type="message",
++            tier="tier_3_session", retention_category="medium_term", importance_score=Decimal("0.5"),
++            metadata={"role": "user"})
++    row = await superuser_conn.fetchrow(
++        "SELECT content, record_metadata::text AS meta, encryption_key_id, is_safety_critical "
++        "FROM memory_records WHERE id = $1", result.record_id)
++    assert row is not None
++    assert row["content"].startswith("enc:v1:") and "exams" not in row["content"]
++    assert row["meta"].startswith('"enc:v1:')
++    assert row["encryption_key_id"] == phi_codec.active_key_id
++    assert row["is_safety_critical"] is False
++    assert phi_codec.decrypt(row["content"], field="memory_records.content",
++                             owner_id=user_id) == "synthetic worry about exams"
++    assert json.loads(phi_codec.decrypt(json.loads(row["meta"]), field="memory_records.record_metadata",
++                                        owner_id=user_id)) == {"role": "user"}
++
++
++async def test_mvp_060_summary_and_fact_land_in_migrated_tables(cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    repo = _service(phi_codec)._postgres_repo
++    session_id = uuid4()
++    with acting_as_user(str(user_id)):
++        await repo.store_session_summary({"session_id": session_id, "user_id": user_id, "session_number": 1,
++                                          "summary_text": "synthetic summary", "message_count": 4})
++        await repo.store_user_fact({"user_id": user_id, "category": "general", "content": "synthetic fact",
++                                    "importance": Decimal("0.7"), "source_session_id": session_id})
++    assert await superuser_conn.fetchval("SELECT count(*) FROM session_summaries WHERE user_id = $1", user_id) == 1
++    assert await superuser_conn.fetchval(
++        "SELECT count(*) FROM memory_records WHERE user_id = $1 AND tier = 'tier_5_semantic' "
++        "AND content_type = 'fact'", user_id) == 1
++
++
++async def test_mvp_060_rls_rejects_a_write_for_another_user(cpm_default, seed_users, phi_codec) -> None:
++    owner, intruder = await seed_users(2)
++    repo = _service(phi_codec)._postgres_repo
++    with acting_as_user(str(intruder)):
++        with pytest.raises(Exception) as exc_info:
++            await repo.store_memory_record(MemoryRecord(user_id=owner, content="synthetic"))
++    assert "row-level security" in str(exc_info.value)
++
++
++async def test_mvp_060_a_session_is_stored_from_first_message_to_consolidation(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    """Every write of the service, the decay included, runs on the migrated schema."""
++    (user_id,) = await seed_users(1)
++    service = _service(phi_codec)
++    with acting_as_user(user_id):
++        session_id = (await service.start_session(user_id, "therapeutic", {})).session_id
++        for text in ("i work as a synthetic gardener", "synthetic two", "synthetic three", "synthetic four"):
++            await service.add_message(user_id=user_id, session_id=session_id, role="user", content=text,
++                                      emotion_detected=None, importance_override=None, metadata={})
++        service._active_sessions[session_id].started_at -= timedelta(minutes=45, seconds=30)
++        ended = await service.end_session(user_id, session_id, trigger_consolidation=True, include_summary=False)
++    assert ended.consolidation_triggered is True
++    summary = await superuser_conn.fetchrow("SELECT * FROM session_summaries WHERE session_id = $1", session_id)
++    assert (summary["user_id"], summary["message_count"], summary["key_topics"]) == (user_id, 4, [])
++    assert summary["duration_minutes"] == ended.duration_minutes == 45
++    assert phi_codec.decrypt(summary["summary_text"], field="session_summaries.summary_text",
++                             owner_id=user_id).startswith("Session with 4 exchanges.")
++    rows = await superuser_conn.fetch("SELECT * FROM memory_records WHERE user_id = $1", user_id)
++    kinds = [(row["tier"], row["content_type"]) for row in rows]
++    assert kinds.count(("tier_3_session", "message")) == 4
++    assert kinds.count(("tier_5_semantic", "fact")) >= 1
++    cached = {r.record_id: r for r in service._tier_5_semantic[user_id]}
++    stored = {row["id"]: row for row in rows if row["content_type"] == "fact"}
++    assert cached.keys() == stored.keys()
++    for fact_id, fact in cached.items():
++        row = stored[fact_id]
++        assert phi_codec.decrypt(row["content"], field="memory_records.content", owner_id=user_id) == fact.content
++        assert (row["importance_score"], row["retention_category"]) == (
++            float(fact.importance_score), fact.retention_category)
++        # The pool's JSONB codec is not on the superuser connection: the envelope is quoted there or not.
++        envelope = row["record_metadata"].strip('"')
++        meta = json.loads(phi_codec.decrypt(envelope, field="memory_records.record_metadata", owner_id=user_id))
++        assert meta["source_session_id"] == str(session_id)
++        assert fact.metadata.items() <= meta.items()
++    assert "gardener" not in repr([dict(row) for row in rows]) + repr(dict(summary))
++    # The decay ran over the messages: medium_term, a moment old.
++    assert all(0.99 < row["retention_strength"] < 1.0 for row in rows if row["content_type"] == "message")
++
++
++async def test_mvp_060_a_second_summary_replaces_the_text_of_the_first(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    repo = _service(phi_codec)._postgres_repo
++    summary = {"session_id": uuid4(), "user_id": user_id, "session_number": 1, "message_count": 4,
++               "duration_minutes": 10, "session_date": datetime(2026, 1, 1, tzinfo=UTC),
++               "summary_text": "synthetic first"}
++    later = {"session_number": 2, "message_count": 9, "duration_minutes": 45,
++             "session_date": datetime(2026, 1, 2, tzinfo=UTC)}
++    query = "SELECT * FROM session_summaries WHERE user_id = $1"
++    with acting_as_user(user_id):
++        await repo.store_session_summary(summary)
++        [first] = await superuser_conn.fetch(query, user_id)
++        await superuser_conn.execute(
++            "UPDATE session_summaries SET retention_strength = 0.5 WHERE user_id = $1", user_id)
++        await repo.store_session_summary({**summary, **later, "summary_text": "synthetic second"})
++    [second] = await superuser_conn.fetch(query, user_id)
++    assert (second["id"], second["created_at"]) == (first["id"], first["created_at"])
++    assert second["updated_at"] > first["updated_at"]
++    assert {name: first[name] for name in later} == {name: summary[name] for name in later}
++    assert {name: second[name] for name in later} == later
++    assert second["retention_strength"] == 1.0
++    assert phi_codec.decrypt(second["summary_text"], field="session_summaries.summary_text",
++                             owner_id=user_id) == "synthetic second"
++
++
++async def test_mvp_060_a_summary_never_replaces_another_users_session(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    owner, intruder = await seed_users(2)
++    repo = _service(phi_codec)._postgres_repo
++    summary = {"session_id": uuid4(), "session_number": 1, "summary_text": "synthetic", "message_count": 4}
++    with acting_as_user(owner):
++        await repo.store_session_summary({**summary, "user_id": owner})
++    query = "SELECT * FROM session_summaries WHERE session_id = $1"
++    before = await superuser_conn.fetch(query, summary["session_id"])
++    with acting_as_user(intruder), pytest.raises(Exception, match="row-level security"):
++        await repo.store_session_summary({**summary, "user_id": intruder})
++    assert await superuser_conn.fetch(query, summary["session_id"]) == before
++
++
++@pytest.mark.parametrize("table", ["memory_records", "session_summaries"])
++async def test_mvp_060_the_table_objects_match_the_migrated_columns(superuser_conn, table) -> None:
++    """Every mapped column exists with that type, and no column without a default is left out."""
++    migrated = {row["column_name"]: row for row in await superuser_conn.fetch(
++        "SELECT column_name, data_type, character_maximum_length AS length, is_nullable, column_default "
++        "FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1", table)}
++    mapped = getattr(postgres_repo, table).c
++    types = {"UUID": "uuid", "STRING": "character varying", "TEXT": "text", "FLOAT": "double precision",
++             "INTEGER": "integer", "BOOLEAN": "boolean", "JSONB": "jsonb", "DATETIME": "timestamp with time zone"}
++    for column in mapped:
++        real = migrated[column.name]
++        assert types[column.type.__visit_name__.upper()] == real["data_type"], column.name
++        assert getattr(column.type, "length", None) == real["length"], column.name
++        assert column.nullable == (real["is_nullable"] == "YES"), column.name
++    required = {name for name, row in migrated.items()
++                if row["is_nullable"] == "NO" and row["column_default"] is None}
++    assert required <= set(mapped.keys())
++
++
++async def test_mvp_060_erasure_removes_every_row_of_one_user_only(
++        cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch) -> None:
++    target, other = await seed_users(2)
++    service = _service(phi_codec)
++    now = datetime.now(UTC)
++    for user_id in (target, other):
++        with acting_as_user(user_id):
++            await service.store_memory(
++                user_id=user_id, session_id=uuid4(), content="synthetic", content_type="message",
++                tier="tier_3_session", retention_category="medium_term", importance_score=Decimal("0.5"),
++                metadata={})
++            await service._postgres_repo.store_session_summary({
++                "session_id": uuid4(), "user_id": user_id, "session_number": 1, "summary_text": "synthetic"})
++        # Nothing in the service writes these two tables yet.
++        await superuser_conn.execute(
++            "INSERT INTO memory_user_profiles (id, user_id, created_at, updated_at, encryption_key_id) "
++            "VALUES ($1, $2, $3, $3, 'test-k1')", uuid4(), user_id, now)
++        await superuser_conn.execute(
++            "INSERT INTO therapeutic_events (id, user_id, created_at, updated_at, encryption_key_id, event_type, "
++            "title, description, occurred_at, ingested_at) "
++            "VALUES ($1, $2, $3, $3, 'test-k1', 'synthetic', 'enc:v1:synthetic', 'enc:v1:synthetic', $3, $3)",
++            uuid4(), user_id, now)
++    erase, counts = service._postgres_repo.delete_user_data, []
++
++    async def _counted(user_id):
++        counts.append(await erase(user_id))
++        return counts[-1]
++
++    monkeypatch.setattr(service._postgres_repo, "delete_user_data", _counted)
++    with acting_as_user(other):  # the erasure acts as the target, whoever asked for it
++        await service.delete_user_data(target)
++    assert counts == [(1, 1, 1, 1)]
++    assert [await _rows(superuser_conn, table, target) for table in TABLES] == [0, 0, 0, 0]
++    assert [await _rows(superuser_conn, table, other) for table in TABLES] == [1, 1, 1, 1]
