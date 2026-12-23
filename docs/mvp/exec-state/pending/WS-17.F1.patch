@@ -1,0 +1,940 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.F1-report.md b/docs/mvp/exec-state/reports/WS-17.F1-report.md
+new file mode 100644
+index 0000000..e9c0154
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.F1-report.md
+@@ -0,0 +1,48 @@
++# WS-17.F1 report: the chat text that memory-service keeps in Redis is encrypted
++
++Status: DONE. Base tree `23c91eb835ab0d4b31c1c2d1575dd4579484d785`; the head tree is in `snapshots/snapshots.log` (label `WS-17.F1:head`). Early W2 lane on top of WS-17.6, held until W1 closes.
++
++## Files
++- `services/memory_service/src/infrastructure/redis_cache.py`: `RedisCache(..., codec=None)`.
++  - Working-memory items, session topics and metadata, and cached context are stored as `enc:v1:` envelopes, bound to a `redis_*` field name and to the user.
++  - Clear entries are deleted and read as a miss. `PHIDecryptError` leaves every method that reads these entries. Without a codec no text is written or served.
++  - Their error logs hold `error_type` only.
++- `services/memory_service/src/domain/service.py`: in `retrieve_memories`, a `PHIDecryptError` from Redis goes through `_durable_read("redis_working_memory")` (WS-17.6) and becomes `MemoryPersistenceError`, so `/retrieve` answers 503.
++- `services/memory_service/src/main.py`: `codec=runtime.phi_codec`.
++- New tests: `services/memory_service/tests/test_ws17_f1_redis_encrypted.py` (94 cases), `tests/realinfra/memory-service/test_ws17_f1_redis_encrypted.py` (1). No existing test was changed.
++
++## RED
++- Before any source change: 56 failed, 38 errors, all on the missing `codec` argument. That proves little, so I made the constructor accept and ignore `codec` and ran again.
++- Unit file: **91 failed, 3 passed**. The 3 guard behaviour that was already right (two round trips, no warning when there is a codec).
++- Real Redis: **1 failed**, with the message text visible in the raw working-memory value.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_ws17_f1_redis_encrypted.py` (unit) | 94 passed |
++| `services/memory_service/tests` (includes it) | 924 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 38 passed (1 new) |
++| `test_session_lifecycle.py`; `test_phi_encryption_activation.py`; `test_service_conformance.py` | 9; 8; 21 passed |
++| `test_mvp_038_lint_gate.py`; `test_import_roots.py` | 4; 13 passed, 1 xfailed |
++
++- Mutations on a copy (deleted), unit file only: 41 of 44 killed at first. The 3 survivors removed the "no codec" check of a set method: nothing was written, but only because an error was caught. The test now also asserts no error log and no counted write, and kills all 3.
++- Ruff: the new test files are clean. The sources have only findings of kinds they already had.
++
++## Proposed rulings (beyond those of the brief, which are accepted)
++1. A session or working-memory value that is not JSON, or not an object, is dropped like an old clear entry - it holds no envelope, and it could be clear text - cost if wrong: one cache entry.
++2. `get_active_session` no longer calls `get_session_state`; both use a private reader - the owner must be the user who was asked for, and the public method keeps its signature - cost if wrong: one helper.
++
++## Concerns
++- Only the text is authenticated. The clear fields (ids, times, counts) can be changed by someone who can write to Redis, as before.
++- A clear entry is deleted after it was read. A message written between the two is dropped from Redis too, until the next message; the process copy still answers.
++- After an encrypt or Redis fault the previous encrypted entry stays, so another process reads the list without the newest message, as today.
++- Seen, not changed: `add_message` caches the user's whole working list under each session's key, and `retrieve_memories` does not apply `time_range_hours` to items read from Redis.
++
++## Hand-offs
++- Tick "(controller) WS-17.F1".
++- WS-03 (rotation runbook): Redis values carry a key id for up to 24 h. Keep a retired pair at least that long, or `/retrieve` of the live sessions answers 503.
++- First real deployment: start on an empty Redis (snapshots and append-only files could hold old clear text).
++- WS-17.7, WS-17.9, WS-17.11: `get_working_memory`, `get_session_state`, `get_active_session`, `get_cached_context`, `add_session_topic` and `increment_session_message_count` can raise `PHIDecryptError`. A new caller must not turn it into a miss.
++
++## Not verified
++- The live stack, `mypy` (not installed in the venv), and `tests/build` as a whole (two gates ran).
+diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
+index 6346a58..12b2dc9 100644
+--- a/services/memory_service/src/domain/service.py
++++ b/services/memory_service/src/domain/service.py
+@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
+ import math
+ import os
+ import structlog
++from solace_security.phi_codec import PHIDecryptError
+ from solace_security.production_guards import is_strict_environment
+ 
+ from .models import (
+@@ -261,7 +262,7 @@ class MemoryService(ServiceBase):
+         """Retrieve memories based on query and filters.
+ 
+         With a durable store, tiers 3-5 come from it alone and ``MemoryPersistenceError`` is raised
+-        when it cannot be read.
++        when it cannot be read. It is also raised when the working memory in Redis does not decrypt.
+         """
+         start_time = time.perf_counter()
+         self._stats["total_retrieves"] += 1
+@@ -290,6 +291,10 @@ class MemoryService(ServiceBase):
+                             if record.importance_score >= min_importance:
+                                 all_records.append(record)
+                         continue  # Redis had data, skip in-memory fallback
++                except PHIDecryptError:
++                    # A key or tamper fault, not a miss: the in-memory copy would hide it
++                    with _durable_read("redis_working_memory"):
++                        raise
+                 except Exception:
+                     logger.debug("redis_working_memory_read_failed", user_id=str(user_id))
+ 
+diff --git a/services/memory_service/src/infrastructure/redis_cache.py b/services/memory_service/src/infrastructure/redis_cache.py
+index f8c733c..65bd39a 100644
+--- a/services/memory_service/src/infrastructure/redis_cache.py
++++ b/services/memory_service/src/infrastructure/redis_cache.py
+@@ -1,20 +1,35 @@
+ """
+ Solace-AI Memory Service - Redis Cache.
+ Redis-based cache for working memory, session state, and fast access patterns.
++
++Text is encrypted with the PHI codec, bound to its kind and its user (WS-17.F1). Without a codec no
++text is written or served. An entry that holds clear text is dropped, never served; one that does not
++decrypt raises ``PHIDecryptError``, which callers must not take for a miss.
+ """
+ from __future__ import annotations
+ import json
+ import time
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ from uuid import UUID
+ from pydantic import Field, SecretStr
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
++from solace_security.phi_codec import PHIDecryptError
++
++if TYPE_CHECKING:
++    from .postgres_repo import FieldCodec
++
+ logger = structlog.get_logger(__name__)
+ 
++# What a value is bound to, next to its user: no database column has these names
++_WORKING_FIELD = "redis_working_memory.items"
++_SESSION_FIELD = "redis_session_state.detail"
++_CONTEXT_FIELD = "redis_context.text"
++_ENVELOPE_PREFIX = "enc:v1:"
++
+ 
+ class RedisSettings(BaseSettings):
+     """Redis connection configuration."""
+@@ -87,10 +102,14 @@ class CachedSessionState:
+ class RedisCache:
+     """Redis cache for working memory and session state."""
+ 
+-    def __init__(self, settings: RedisSettings | None = None, *, client: Any = None) -> None:
++    def __init__(self, settings: RedisSettings | None = None, *, client: Any = None,
++                 codec: FieldCodec | None = None) -> None:
+         self._settings = settings or RedisSettings()
+         self._client: Any = client
+         self._injected = client is not None
++        self._codec = codec
++        if codec is None:
++            logger.warning("redis_cache_without_phi_codec", hint="no text is cached")
+         self._initialized = False
+         self._stats = {"hits": 0, "misses": 0, "sets": 0, "deletes": 0}
+ 
+@@ -144,34 +163,65 @@ class RedisCache:
+     def _key(self, *parts: str) -> str:
+         return self._settings.key_prefix + ":".join(parts)
+ 
++    @staticmethod
++    def _is_envelope(value: Any) -> bool:
++        """Checked before every decrypt: outside strict the codec returns clear text as it is."""
++        return isinstance(value, str) and value.startswith(_ENVELOPE_PREFIX)
++
++    async def _drop_clear_entry(self, key: str) -> None:
++        """Delete an entry without an envelope, best effort: it is a miss either way."""
++        try:
++            await self._client.delete(key)
++        except Exception as e:
++            logger.warning("clear_entry_delete_failed", error_type=type(e).__name__)
++
++    async def _get_blob(self, key: str, sealed_name: str) -> dict[str, Any] | None:
++        """The JSON object at ``key``, when it holds an envelope under ``sealed_name``."""
++        data = await self._client.get(key)
++        if data:
++            try:
++                blob = json.loads(data)
++            except ValueError:
++                blob = None
++            if isinstance(blob, dict) and self._is_envelope(blob.get(sealed_name)):
++                return blob
++            await self._drop_clear_entry(key)
++        self._stats["misses"] += 1
++        return None
++
+     async def set_working_memory(self, memory: CachedWorkingMemory) -> bool:
+         """Store working memory state."""
+-        if not self._initialized:
++        if not self._initialized or self._codec is None:
+             return False
+         self._stats["sets"] += 1
+         try:
+             key = self._key("working", str(memory.user_id), str(memory.session_id))
+             memory.updated_at = datetime.now(timezone.utc)
+-            await self._client.setex(key, self._settings.working_memory_ttl, json.dumps(memory.to_dict()))
++            blob = memory.to_dict()
++            blob["items_enc"] = self._codec.encrypt(
++                json.dumps(blob.pop("items")), field=_WORKING_FIELD, owner_id=memory.user_id)
++            await self._client.setex(key, self._settings.working_memory_ttl, json.dumps(blob))
+             return True
+         except Exception as e:
+-            logger.error("working_memory_cache_failed", error=str(e))
++            logger.error("working_memory_cache_failed", error_type=type(e).__name__)
+             return False
+ 
+     async def get_working_memory(self, user_id: UUID, session_id: UUID) -> CachedWorkingMemory | None:
+-        """Get working memory state."""
+-        if not self._initialized:
++        """Get working memory state. Raises ``PHIDecryptError`` when it cannot be read."""
++        if not self._initialized or self._codec is None:
+             return None
+         try:
+-            key = self._key("working", str(user_id), str(session_id))
+-            data = await self._client.get(key)
+-            if data:
+-                self._stats["hits"] += 1
+-                return CachedWorkingMemory.from_dict(json.loads(data))
+-            self._stats["misses"] += 1
+-            return None
++            blob = await self._get_blob(self._key("working", str(user_id), str(session_id)), "items_enc")
++            if blob is None:
++                return None
++            blob["items"] = json.loads(
++                self._codec.decrypt(blob["items_enc"], field=_WORKING_FIELD, owner_id=user_id))
++            self._stats["hits"] += 1
++            return CachedWorkingMemory.from_dict(blob)
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("working_memory_get_failed", error=str(e))
++            logger.error("working_memory_get_failed", error_type=type(e).__name__)
+             return None
+ 
+     async def delete_working_memory(self, user_id: UUID, session_id: UUID) -> bool:
+@@ -188,44 +238,57 @@ class RedisCache:
+ 
+     async def set_session_state(self, state: CachedSessionState) -> bool:
+         """Store session state."""
+-        if not self._initialized:
++        if not self._initialized or self._codec is None:
+             return False
+         self._stats["sets"] += 1
+         try:
+             key = self._key("session", str(state.session_id))
+             user_key = self._key("user_session", str(state.user_id))
+             state.last_activity = datetime.now(timezone.utc)
+-            await self._client.setex(key, self._settings.session_ttl, json.dumps(state.to_dict()))
++            blob = state.to_dict()
++            detail = {name: blob.pop(name) for name in ("topics_detected", "metadata")}
++            blob["detail_enc"] = self._codec.encrypt(
++                json.dumps(detail), field=_SESSION_FIELD, owner_id=state.user_id)
++            await self._client.setex(key, self._settings.session_ttl, json.dumps(blob))
+             await self._client.setex(user_key, self._settings.session_ttl, str(state.session_id))
+             return True
+         except Exception as e:
+-            logger.error("session_state_cache_failed", error=str(e))
++            logger.error("session_state_cache_failed", error_type=type(e).__name__)
+             return False
+ 
++    async def _read_session(self, session_id: UUID, user_id: UUID | None = None) -> CachedSessionState | None:
++        """Session state, which must be ``user_id``'s when one is given."""
++        blob = await self._get_blob(self._key("session", str(session_id)), "detail_enc")
++        if blob is None:
++            return None
++        detail = json.loads(self._codec.decrypt(
++            blob["detail_enc"], field=_SESSION_FIELD, owner_id=user_id or blob["user_id"]))
++        self._stats["hits"] += 1
++        return CachedSessionState.from_dict(blob | detail)
++
+     async def get_session_state(self, session_id: UUID) -> CachedSessionState | None:
+-        """Get session state."""
+-        if not self._initialized:
++        """Get session state. Raises ``PHIDecryptError`` when it cannot be read."""
++        if not self._initialized or self._codec is None:
+             return None
+         try:
+-            data = await self._client.get(self._key("session", str(session_id)))
+-            if data:
+-                self._stats["hits"] += 1
+-                return CachedSessionState.from_dict(json.loads(data))
+-            self._stats["misses"] += 1
+-            return None
++            return await self._read_session(session_id)
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("session_state_get_failed", error=str(e))
++            logger.error("session_state_get_failed", error_type=type(e).__name__)
+             return None
+ 
+     async def get_active_session(self, user_id: UUID) -> CachedSessionState | None:
+-        """Get active session for a user."""
+-        if not self._initialized:
++        """Get active session for a user. Raises ``PHIDecryptError`` when it cannot be read."""
++        if not self._initialized or self._codec is None:
+             return None
+         try:
+             session_id_str = await self._client.get(self._key("user_session", str(user_id)))
+-            return await self.get_session_state(UUID(session_id_str)) if session_id_str else None
++            return await self._read_session(UUID(session_id_str), user_id) if session_id_str else None
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("active_session_get_failed", error=str(e))
++            logger.error("active_session_get_failed", error_type=type(e).__name__)
+             return None
+ 
+     async def delete_session_state(self, session_id: UUID, user_id: UUID) -> bool:
+@@ -242,29 +305,36 @@ class RedisCache:
+ 
+     async def cache_context(self, user_id: UUID, context_key: str, context: str, ttl: int | None = None) -> bool:
+         """Cache assembled context for reuse."""
+-        if not self._initialized:
++        if not self._initialized or self._codec is None:
+             return False
+         self._stats["sets"] += 1
+         try:
+-            await self._client.setex(self._key("context", str(user_id), context_key), ttl or self._settings.cache_ttl, context)
++            sealed = self._codec.encrypt(context, field=_CONTEXT_FIELD, owner_id=user_id)
++            await self._client.setex(self._key("context", str(user_id), context_key), ttl or self._settings.cache_ttl, sealed)
+             return True
+         except Exception as e:
+-            logger.error("context_cache_failed", error=str(e))
++            logger.error("context_cache_failed", error_type=type(e).__name__)
+             return False
+ 
+     async def get_cached_context(self, user_id: UUID, context_key: str) -> str | None:
+-        """Get cached context."""
+-        if not self._initialized:
++        """Get cached context. Raises ``PHIDecryptError`` when it cannot be read."""
++        if not self._initialized or self._codec is None:
+             return None
+         try:
+-            data = await self._client.get(self._key("context", str(user_id), context_key))
+-            if data:
++            key = self._key("context", str(user_id), context_key)
++            data = await self._client.get(key)
++            if self._is_envelope(data):
++                context = self._codec.decrypt(data, field=_CONTEXT_FIELD, owner_id=user_id)
+                 self._stats["hits"] += 1
+-                return data
++                return context
++            if data:
++                await self._drop_clear_entry(key)
+             self._stats["misses"] += 1
+             return None
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("context_get_failed", error=str(e))
++            logger.error("context_get_failed", error_type=type(e).__name__)
+             return None
+ 
+     async def cache_embedding(self, content_hash: str, embedding: list[float], ttl: int = 3600) -> bool:
+@@ -306,8 +376,10 @@ class RedisCache:
+                 await self.set_session_state(state)
+                 return state.message_count
+             return 0
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("message_count_increment_failed", error=str(e))
++            logger.error("message_count_increment_failed", error_type=type(e).__name__)
+             return 0
+ 
+     async def add_session_topic(self, session_id: UUID, topic: str) -> bool:
+@@ -321,8 +393,10 @@ class RedisCache:
+                 await self.set_session_state(state)
+                 return True
+             return False
++        except PHIDecryptError:
++            raise
+         except Exception as e:
+-            logger.error("topic_add_failed", error=str(e))
++            logger.error("topic_add_failed", error_type=type(e).__name__)
+             return False
+ 
+     async def get_user_session_count(self, user_id: UUID) -> int:
+diff --git a/services/memory_service/src/main.py b/services/memory_service/src/main.py
+index d531957..6c32593 100644
+--- a/services/memory_service/src/main.py
++++ b/services/memory_service/src/main.py
+@@ -104,7 +104,7 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+     redis_cache = None
+     if runtime.redis is not None:
+         from .infrastructure.redis_cache import RedisCache, RedisSettings
+-        redis_cache = RedisCache(RedisSettings(), client=runtime.redis)
++        redis_cache = RedisCache(RedisSettings(), client=runtime.redis, codec=runtime.phi_codec)
+ 
+     weaviate_repo = None
+     from .infrastructure.weaviate_repo import WeaviateRepository, WeaviateSettings
+diff --git a/services/memory_service/tests/test_ws17_f1_redis_encrypted.py b/services/memory_service/tests/test_ws17_f1_redis_encrypted.py
+new file mode 100644
+index 0000000..75ceb40
+--- /dev/null
++++ b/services/memory_service/tests/test_ws17_f1_redis_encrypted.py
+@@ -0,0 +1,491 @@
++"""WS-17.F1: the chat text that memory-service keeps in Redis is encrypted with the PHI codec."""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime
++from decimal import Decimal
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from fakeredis import FakeServer
++from fakeredis.aioredis import FakeRedis
++from structlog.testing import capture_logs
++
++from services.memory_service.src import main as memory_main
++from services.memory_service.src.domain.models import MemoryPersistenceError, MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.infrastructure.redis_cache import (
++    CachedSessionState,
++    CachedWorkingMemory,
++    RedisCache,
++    RedisSettings,
++)
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
++TEXT = "SYNTHETIC-PHI-MARKER"
++PREFIX = "solace:memory:"
++KEYS = {"test-k1": b"\x11" * 32}
++NOW = datetime(2026, 10, 2, tzinfo=UTC).isoformat()
++
++
++def _codec(*, strict: bool = True, key_id: str = "test-k1", keys: dict[str, bytes] | None = None) -> PHICodec:
++    return PHICodec(active_key_id=key_id, keys=keys or KEYS, search_salt=b"synthetic-salt-0123456789",
++                    allow_plaintext=not strict)
++
++
++class _NoEncrypt:
++    """A codec that cannot encrypt; its error quotes the value, as a careless one could."""
++
++    active_key_id = "test-k1"
++
++    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        raise RuntimeError(f"cannot encrypt {value}")
++
++    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
++        raise AssertionError("nothing was written")
++
++
++@pytest.fixture
++def client() -> FakeRedis:
++    return FakeRedis(server=FakeServer(), decode_responses=True)
++
++
++@pytest.fixture
++async def cache(client: FakeRedis) -> RedisCache:
++    return await _cache(client, _codec())
++
++
++async def _cache(client: Any, codec: Any) -> RedisCache:
++    cache = RedisCache(RedisSettings(key_prefix=PREFIX), client=client, codec=codec)
++    await cache.initialize()
++    return cache
++
++
++def _service(cache: RedisCache) -> MemoryService:
++    return MemoryService(MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False),
++                         redis_cache=cache)
++
++
++async def _say(service: MemoryService, user_id: UUID, session_id: UUID, text: str = TEXT):
++    return await service.add_message(user_id=user_id, session_id=session_id, role="user", content=text,
++                                     emotion_detected=None, importance_override=None, metadata={})
++
++
++async def _heard(service: MemoryService, user_id: UUID, session_id: UUID) -> list[str]:
++    result = await service.retrieve_memories(
++        user_id=user_id, session_id=session_id, tiers=["tier_2_working"], query=None, limit=20,
++        min_importance=Decimal("0"), time_range_hours=None)
++    return [record.content for record in result.records]
++
++
++async def _raw(client: FakeRedis) -> dict[str, str]:
++    return {key: await client.get(key) for key in await client.keys("*")}
++
++
++def _memory(user_id: UUID, session_id: UUID, text: str = TEXT) -> CachedWorkingMemory:
++    return CachedWorkingMemory(user_id=user_id, session_id=session_id, items=[{"content": text}], total_tokens=50)
++
++
++def _state(user_id: UUID, session_id: UUID) -> CachedSessionState:
++    return CachedSessionState(session_id=session_id, user_id=user_id, message_count=3,
++                              topics_detected=[TEXT], metadata={"note": TEXT})
++
++
++def _working_key(user_id: UUID, session_id: UUID) -> str:
++    return f"{PREFIX}working:{user_id}:{session_id}"
++
++
++async def _fill(cache: RedisCache, user_id: UUID, session_id: UUID) -> None:
++    assert await cache.set_working_memory(_memory(user_id, session_id))
++    assert await cache.set_session_state(_state(user_id, session_id))
++    assert await cache.cache_context(user_id, "ctx", TEXT)
++
++
++# Each kind of entry that holds text: its key, the method that reads it, and the entry as the old code wrote it
++KINDS = ["working", "session", "active_session", "context"]
++
++
++def _key(kind: str, user_id: UUID, session_id: UUID) -> str:
++    return {"working": _working_key(user_id, session_id),
++            "session": f"{PREFIX}session:{session_id}",
++            "active_session": f"{PREFIX}session:{session_id}",
++            "context": f"{PREFIX}context:{user_id}:ctx"}[kind]
++
++
++async def _read(cache: RedisCache, kind: str, user_id: UUID, session_id: UUID) -> Any:
++    if kind == "working":
++        return await cache.get_working_memory(user_id, session_id)
++    if kind == "session":
++        return await cache.get_session_state(session_id)
++    if kind == "active_session":
++        return await cache.get_active_session(user_id)
++    return await cache.get_cached_context(user_id, "ctx")
++
++
++async def _write_old(client: FakeRedis, kind: str, user_id: UUID, session_id: UUID) -> None:
++    old = {"working": json.dumps(_memory(user_id, session_id).to_dict()), "context": TEXT}.get(
++        kind, json.dumps(_state(user_id, session_id).to_dict()))
++    await client.set(_key(kind, user_id, session_id), old)
++    if kind == "active_session":
++        await client.set(f"{PREFIX}user_session:{user_id}", str(session_id))
++
++
++async def _reseal(client: FakeRedis, kind: str, user_id: UUID, session_id: UUID, change: Any) -> None:
++    """Put ``change(envelope)`` in place of the envelope of an entry."""
++    key = _key(kind, user_id, session_id)
++    raw = await client.get(key)
++    if kind != "context":
++        name = "items_enc" if kind == "working" else "detail_enc"
++        blob = json.loads(raw)
++        raw = json.dumps(blob | {name: change(blob[name])})
++    else:
++        raw = change(raw)
++    await client.set(key, raw)
++
++
++# --- what is stored ----------------------------------------------------------------------------
++
++
++async def test_ws17_f1_no_redis_value_holds_the_message(client, cache) -> None:
++    user_id = uuid4()
++    service = _service(cache)
++    session_id = (await service.start_session(user_id, "therapy", {})).session_id
++    await _say(service, user_id, session_id)
++    raw = await _raw(client)
++    assert set(raw) == {_working_key(user_id, session_id), f"{PREFIX}session:{session_id}",
++                        f"{PREFIX}user_session:{user_id}"}
++    assert TEXT not in str(raw)
++    working = json.loads(raw[_working_key(user_id, session_id)])
++    assert working["items_enc"].startswith("enc:v1:test-k1:")
++    assert "items" not in working
++    assert (working["user_id"], working["session_id"]) == (str(user_id), str(session_id))
++    assert (working["total_tokens"], working["max_tokens"]) == (50, 8000)
++    assert {"created_at", "updated_at"} <= set(working)
++
++
++async def test_ws17_f1_another_process_reads_the_message_back(cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await _say(_service(cache), user_id, session_id)
++    assert await _heard(_service(cache), user_id, session_id) == [TEXT]
++
++
++async def test_ws17_f1_session_and_context_round_trip_and_are_not_clear(client, cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    state = _state(user_id, session_id)
++    assert await cache.set_session_state(state)
++    assert await cache.cache_context(user_id, "ctx", TEXT)
++    assert await cache.get_session_state(session_id) == state
++    assert await cache.get_active_session(user_id) == state
++    assert await cache.get_cached_context(user_id, "ctx") == TEXT
++    raw = await _raw(client)
++    assert TEXT not in str(raw)
++    blob = json.loads(raw[f"{PREFIX}session:{session_id}"])
++    assert blob["detail_enc"].startswith("enc:v1:test-k1:")
++    assert not {"topics_detected", "metadata"} & set(blob)
++    assert blob["user_id"] == str(user_id)  # erasure finds the blob by it
++
++
++async def test_ws17_f1_working_memory_round_trips_whole(cache) -> None:
++    memory = _memory(uuid4(), uuid4(), text="synthétique \u2028 \U0001f642")
++    assert await cache.set_working_memory(memory)
++    assert await cache.get_working_memory(memory.user_id, memory.session_id) == memory
++
++
++async def test_ws17_f1_every_kind_has_its_own_field_name(client, cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await _fill(cache, user_id, session_id)
++    raw, codec = await _raw(client), _codec()
++    items = codec.decrypt(json.loads(raw[_key("working", user_id, session_id)])["items_enc"],
++                          field="redis_working_memory.items", owner_id=user_id)
++    detail = codec.decrypt(json.loads(raw[_key("session", user_id, session_id)])["detail_enc"],
++                           field="redis_session_state.detail", owner_id=user_id)
++    assert json.loads(items) == [{"content": TEXT}]
++    assert json.loads(detail) == {"topics_detected": [TEXT], "metadata": {"note": TEXT}}
++    assert codec.decrypt(raw[_key("context", user_id, session_id)],
++                         field="redis_context.text", owner_id=user_id) == TEXT
++
++
++async def test_ws17_f1_a_topic_and_a_count_are_added_to_an_encrypted_session(client, cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await cache.set_session_state(_state(user_id, session_id))
++    assert await cache.add_session_topic(session_id, f"{TEXT}-2") is True
++    assert await cache.increment_session_message_count(session_id) == 4
++    state = await cache.get_session_state(session_id)
++    assert (state.topics_detected, state.message_count) == ([TEXT, f"{TEXT}-2"], 4)
++    assert TEXT not in str(await _raw(client))
++
++
++# --- a value that cannot be read ---------------------------------------------------------------
++
++
++def _flip(envelope: str) -> str:
++    return envelope[:-10] + ("A" if envelope[-10] != "A" else "B") + envelope[-9:]
++
++
++UNREADABLE = {
++    "changed": _flip,
++    "unknown_key_id": lambda envelope: envelope.replace("test-k1", "test-k0"),
++    "malformed": lambda envelope: "enc:v1:nothing",
++}
++
++
++@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lax"])
++@pytest.mark.parametrize("change", UNREADABLE.values(), ids=UNREADABLE)
++@pytest.mark.parametrize("kind", KINDS)
++async def test_ws17_f1_an_unreadable_value_raises_and_stays(client, kind, change, strict) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    cache = await _cache(client, _codec(strict=strict))
++    await _fill(cache, user_id, session_id)
++    await _reseal(client, kind, user_id, session_id, change)
++    before = await _raw(client)
++    with pytest.raises(PHIDecryptError):
++        await _read(cache, kind, user_id, session_id)
++    assert await _raw(client) == before
++
++
++@pytest.mark.parametrize("kind", ["working", "context"])
++async def test_ws17_f1_a_value_under_another_users_key_does_not_decrypt(client, cache, kind) -> None:
++    user_a, user_b, session_id = uuid4(), uuid4(), uuid4()
++    await _fill(cache, user_a, session_id)
++    await client.copy(_key(kind, user_a, session_id), _key(kind, user_b, session_id))
++    with pytest.raises(PHIDecryptError):
++        await _read(cache, kind, user_b, session_id)
++
++
++async def test_ws17_f1_another_users_session_does_not_decrypt(client, cache) -> None:
++    user_a, user_b, session_id = uuid4(), uuid4(), uuid4()
++    await cache.set_session_state(_state(user_a, session_id))
++    # B's pointer leads to A's session: the owner is the user who was asked for, not the one in the blob
++    await client.set(f"{PREFIX}user_session:{user_b}", str(session_id))
++    with pytest.raises(PHIDecryptError):
++        await cache.get_active_session(user_b)
++    # A session read by its id alone is bound to the user in its blob
++    key = _key("session", user_a, session_id)
++    await client.set(key, json.dumps(json.loads(await client.get(key)) | {"user_id": str(user_b)}))
++    with pytest.raises(PHIDecryptError):
++        await cache.get_session_state(session_id)
++
++
++async def test_ws17_f1_an_unreadable_session_is_not_written_over(client, cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await cache.set_session_state(_state(user_id, session_id))
++    await _reseal(client, "session", user_id, session_id, _flip)
++    before = await _raw(client)
++    with pytest.raises(PHIDecryptError):
++        await cache.add_session_topic(session_id, "synthetic")
++    with pytest.raises(PHIDecryptError):
++        await cache.increment_session_message_count(session_id)
++    assert await _raw(client) == before
++
++
++@pytest.mark.parametrize("change", UNREADABLE.values(), ids=UNREADABLE)
++async def test_ws17_f1_the_route_answers_503_until_the_next_message(
++        client, cache, memory_api, memory_service_inmem, change) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    memory_service_inmem._redis = cache
++    await _say(memory_service_inmem, user_id, session_id)
++    await _reseal(client, "working", user_id, session_id, change)
++    with capture_logs() as logs, pytest.raises(MemoryPersistenceError) as raised:
++        await _heard(memory_service_inmem, user_id, session_id)  # the in-process copy is there
++    assert isinstance(raised.value.__cause__, PHIDecryptError)
++    [failure] = [entry for entry in logs if entry["event"] == "memory_read_failed"]
++    assert failure == {"event": "memory_read_failed", "log_level": "error", "source": "redis_working_memory",
++                       "error_type": "PHIDecryptError"}
++
++    request = {"user_id": str(user_id), "session_id": str(session_id), "tiers": ["tier_2_working"]}
++    transport = httpx.ASGITransport(app=memory_api(str(user_id)).app)
++    async with httpx.AsyncClient(transport=transport, base_url="http://memory") as http:
++        refused = await http.post("/api/v1/memory/retrieve", json=request)
++        await _say(memory_service_inmem, user_id, session_id, "synthetic next")
++        answered = await http.post("/api/v1/memory/retrieve", json=request)
++    assert (refused.status_code, refused.json()) == (503, {"detail": "Memory store unavailable"})
++    assert answered.status_code == 200
++    assert {record["content"] for record in answered.json()["records"]} == {TEXT, "synthetic next"}
++
++
++# --- entries written before the change ---------------------------------------------------------
++
++
++@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lax"])
++@pytest.mark.parametrize("kind", KINDS)
++async def test_ws17_f1_an_old_clear_entry_is_dropped(client, kind, strict) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    cache = await _cache(client, _codec(strict=strict))
++    await _write_old(client, kind, user_id, session_id)
++    assert await _read(cache, kind, user_id, session_id) is None
++    assert await client.exists(_key(kind, user_id, session_id)) == 0
++    assert (cache.get_statistics()["hits"], cache.get_statistics()["misses"]) == (0, 1)
++
++
++@pytest.mark.parametrize("kind", KINDS)
++async def test_ws17_f1_an_old_entry_that_cannot_be_deleted_is_still_a_miss(client, cache, monkeypatch, kind) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await _write_old(client, kind, user_id, session_id)
++
++    async def _refuse(*keys: str) -> int:
++        raise ConnectionError(TEXT)
++
++    monkeypatch.setattr(client, "delete", _refuse)
++    with capture_logs() as logs:
++        assert await _read(cache, kind, user_id, session_id) is None
++    assert cache.get_statistics()["misses"] == 1
++    assert TEXT not in str(logs)
++
++
++@pytest.mark.parametrize("value", [None, 7, [TEXT], TEXT, ""], ids=["null", "number", "list", "clear", "blank"])
++@pytest.mark.parametrize("kind", ["working", "session"])
++@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lax"])
++async def test_ws17_f1_a_blob_without_an_envelope_is_dropped(client, kind, value, strict) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    cache = await _cache(client, _codec(strict=strict))
++    await _fill(cache, user_id, session_id)
++    await _reseal(client, kind, user_id, session_id, lambda envelope: value)
++    assert await _read(cache, kind, user_id, session_id) is None
++    assert await client.exists(_key(kind, user_id, session_id)) == 0
++
++
++@pytest.mark.parametrize("raw", ["[]", '"text"', "null", f"{TEXT} {{"], ids=["list", "string", "null", "no-json"])
++@pytest.mark.parametrize("kind", ["working", "session"])
++async def test_ws17_f1_a_value_that_is_no_blob_is_dropped(client, cache, kind, raw) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    await client.set(_key(kind, user_id, session_id), raw)
++    assert await _read(cache, kind, user_id, session_id) is None
++    assert await client.exists(_key(kind, user_id, session_id)) == 0
++
++
++async def test_ws17_f1_after_an_old_entry_the_in_process_copy_answers(client, cache) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    service = _service(cache)
++    await _say(service, user_id, session_id, "synthetic in process")
++    await _write_old(client, "working", user_id, session_id)
++    assert await _heard(service, user_id, session_id) == ["synthetic in process"]
++
++
++# --- no codec, and faults ----------------------------------------------------------------------
++
++
++async def test_ws17_f1_without_a_codec_nothing_is_written(client) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    with capture_logs() as logs:
++        cache = await _cache(client, None)
++        assert await cache.set_working_memory(_memory(user_id, session_id)) is False
++        assert await cache.set_session_state(_state(user_id, session_id)) is False
++        assert await cache.cache_context(user_id, "ctx", TEXT) is False
++    # One warning at construction; a write that is not even tried is no error
++    assert [entry["event"] for entry in logs if entry["log_level"] in ("warning", "error")] == [
++        "redis_cache_without_phi_codec"]
++    assert cache.get_statistics()["sets"] == 0
++    service = _service(cache)
++    await _say(service, user_id, session_id)
++    assert await _raw(client) == {}
++    assert await _heard(service, user_id, session_id) == [TEXT]  # from the process
++
++
++@pytest.mark.parametrize("old", [True, False], ids=["clear", "encrypted"])
++@pytest.mark.parametrize("kind", KINDS)
++async def test_ws17_f1_without_a_codec_a_read_misses_and_leaves_the_entry(client, cache, kind, old) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    if old:
++        await _write_old(client, kind, user_id, session_id)
++    else:
++        await _fill(cache, user_id, session_id)
++    before = await _raw(client)
++    blind = await _cache(client, None)
++    assert await _read(blind, kind, user_id, session_id) is None
++    assert await _raw(client) == before
++
++
++async def test_ws17_f1_a_codec_is_no_reason_to_warn(client) -> None:
++    with capture_logs() as logs:
++        await _cache(client, _codec())
++    assert [entry for entry in logs if entry["log_level"] == "warning"] == []
++
++
++async def test_ws17_f1_a_redis_fault_does_not_fail_a_message(client, cache, monkeypatch) -> None:
++    user_id, session_id = uuid4(), uuid4()
++    service = _service(cache)
++
++    async def _down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(f"lost while sending {TEXT}")
++
++    monkeypatch.setattr(client, "setex", _down)
++    monkeypatch.setattr(client, "get", _down)
++    with capture_logs() as logs:
++        assert (await _say(service, user_id, session_id)).working_memory_updated is True
++        assert await _heard(service, user_id, session_id) == [TEXT]  # from the process
++    assert TEXT not in str(logs)
++
++
++async def test_ws17_f1_an_encrypt_fault_writes_nothing_and_does_not_fail_a_message(client) -> None:
++    user_id = uuid4()
++    cache = await _cache(client, _NoEncrypt())
++    service = _service(cache)
++    with capture_logs() as logs:
++        session_id = (await service.start_session(user_id, "therapy", {})).session_id
++        assert (await _say(service, user_id, session_id)).working_memory_updated is True
++        assert await cache.cache_context(user_id, "ctx", TEXT) is False
++    assert await _raw(client) == {}
++    assert TEXT not in str(logs)
++    assert {entry["error_type"] for entry in logs if entry["log_level"] == "error"} == {"RuntimeError"}
++
++
++async def test_ws17_f1_no_log_line_holds_the_text(client, cache, monkeypatch) -> None:
++    user_id, session_id = uuid4(), uuid4()
++
++    async def _broken(*args: Any, **kwargs: Any) -> None:
++        raise RuntimeError(TEXT)
++
++    with capture_logs() as logs:
++        await _fill(cache, user_id, session_id)
++        for name in ("get", "setex"):
++            monkeypatch.setattr(client, name, _broken)
++        assert await cache.set_working_memory(_memory(user_id, session_id)) is False
++        assert await cache.set_session_state(_state(user_id, session_id)) is False
++        assert await cache.cache_context(user_id, "ctx", TEXT) is False
++        for kind in KINDS:
++            assert await _read(cache, kind, user_id, session_id) is None
++        monkeypatch.setattr(cache, "get_session_state", _broken)
++        assert await cache.add_session_topic(session_id, TEXT) is False
++        assert await cache.increment_session_message_count(session_id) == 0
++    failures = [entry for entry in logs if entry["log_level"] == "error"]
++    assert len(failures) == 9
++    assert {entry["error_type"] for entry in failures} == {"RuntimeError"}
++    assert not any("error" in entry for entry in failures)
++    assert TEXT not in str(logs)
++
++
++# --- erasure and composition -------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("with_codec", [True, False], ids=["codec", "no_codec"])
++async def test_ws17_f1_erasure_removes_old_new_and_unreadable_entries(client, cache, with_codec) -> None:
++    user_id, other = uuid4(), uuid4()
++    old, new, unreadable, theirs = (uuid4() for _ in range(4))
++    for session_id in (unreadable, new):  # the pointer names only the last: the others are found by their blob
++        await _fill(cache, user_id, session_id)
++    for kind in ("working", "session"):
++        await _reseal(client, kind, user_id, unreadable, _flip)
++        await _write_old(client, kind, user_id, old)
++    await _fill(cache, other, theirs)
++    await _write_old(client, "working", other, old)
++    expected = {key: value for key, value in (await _raw(client)).items()
++                if str(other) in key or key.endswith(str(theirs))}
++    assert len(expected) == 5
++
++    eraser = cache if with_codec else await _cache(client, None)
++    assert await eraser.delete_user_cache(user_id) == 8
++    assert await _raw(client) == expected
++
++
++async def test_ws17_f1_the_service_hands_the_runtime_codec_to_the_cache(client) -> None:
++    codec = _codec(key_id="runtime-k9", keys={"runtime-k9": b"\x22" * 32})
++    runtime = SimpleNamespace(pg_pool=object(), redis=client, phi_codec=codec, event_plane=None)
++    cache = memory_main.build_memory_service(runtime, memory_main.SETTINGS)._redis
++    await cache.initialize()
++    user_id = uuid4()
++    assert await cache.cache_context(user_id, "ctx", TEXT)
++    [stored] = (await _raw(client)).values()
++    assert codec.decrypt(stored, field="redis_context.text", owner_id=user_id) == TEXT
+diff --git a/tests/realinfra/memory-service/test_ws17_f1_redis_encrypted.py b/tests/realinfra/memory-service/test_ws17_f1_redis_encrypted.py
+new file mode 100644
+index 0000000..f0bfbbc
+--- /dev/null
++++ b/tests/realinfra/memory-service/test_ws17_f1_redis_encrypted.py
+@@ -0,0 +1,58 @@
++"""WS-17.F1 on a real Redis: working memory is stored encrypted and read back by another process."""
++from __future__ import annotations
++
++import json
++from collections.abc import AsyncIterator
++from decimal import Decimal
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++import redis.asyncio
++
++from services.memory_service.src.domain.models import MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.infrastructure.redis_cache import RedisCache, RedisSettings
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++TEXT = "SYNTHETIC-PHI-MARKER"
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def client(redis_url: str) -> AsyncIterator[redis.asyncio.Redis]:
++    connection = redis.asyncio.Redis.from_url(redis_url, decode_responses=True)
++    try:
++        yield connection
++    finally:
++        await connection.aclose()
++
++
++async def _service(client, phi_codec) -> MemoryService:
++    cache = RedisCache(RedisSettings(key_prefix="solace:memory:"), client=client, codec=phi_codec)
++    await cache.initialize()
++    return MemoryService(MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False),
++                         redis_cache=cache)
++
++
++async def test_ws17_f1_real_redis_holds_no_clear_text(client, phi_codec) -> None:
++    user_id = uuid4()
++    writer = await _service(client, phi_codec)
++    session_id = (await writer.start_session(user_id, "therapy", {})).session_id
++    try:
++        await writer.add_message(user_id=user_id, session_id=session_id, role="user", content=TEXT,
++                                 emotion_detected=None, importance_override=None, metadata={})
++        raw = {key: await client.get(key) for key in await client.keys("solace:memory:*")}
++        key = f"solace:memory:working:{user_id}:{session_id}"
++        assert TEXT not in str(raw)
++        assert json.loads(raw[key])["items_enc"].startswith("enc:v1:test-k1:")
++        assert 0 < await client.ttl(key) <= 14400
++
++        reader = await _service(client, phi_codec)  # empty process memory, as after a restart
++        result = await reader.retrieve_memories(
++            user_id=user_id, session_id=session_id, tiers=["tier_2_working"], query=None, limit=20,
++            min_importance=Decimal("0"), time_range_hours=None)
++        assert [record.content for record in result.records] == [TEXT]
++    finally:
++        await writer.delete_user_data(user_id)
++    assert [key for key in await client.keys("*") if str(user_id) in key or str(session_id) in key] == []

@@ -13,13 +13,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 182 | 8 | 27 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 181 | 9 | 27 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
 | W1 | 32 / 34 | 17 / 35 | 11 | 0 |
-| W2 | 0 / 16 | 1 / 61 | 21 | 0 |
+| W2 | 0 / 16 | 1 / 61 | 22 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 4 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
 | W5 | 0 / 7 | 0 / 25 | 0 | 0 |
@@ -262,7 +262,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-16.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-163-screen-every-diagnosis-message-with-the-shared-lexicon-before-any-llm-call-and-keep-the-flags-when-reasoning-times-out) | Screen every diagnosis message with the shared lexicon before any LLM call and keep the flags when reasoning times out | high | safety-critical | Opus | no | - | MVP-046, MVP-047 | `todo` |  |
 | [WS-16.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-164-self-harm-symptoms-and-llm-reported-ideation-raise-the-turns-risk-and-llm-failures-are-visible) | Self-harm symptoms and LLM-reported ideation raise the turn's risk, and LLM failures are visible | high | safety-critical | Opus | no | WS-16.3 | MVP-049 | `todo` |  |
-| [WS-08.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-081-lockout-state-machine-an-expired-lock-resets-the-counter-and-a-lock-is-checked-before-verification-state) | Lockout state machine: an expired lock resets the counter and a lock is checked before verification state | medium | security-critical | Opus | no | - | MVP-215, MVP-219 | `todo` |  |
+| [WS-08.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-081-lockout-state-machine-an-expired-lock-resets-the-counter-and-a-lock-is-checked-before-verification-state) | Lockout state machine: an expired lock resets the counter and a lock is checked before verification state | medium | security-critical | Opus | no | - | MVP-215, MVP-219 | `in-progress` | early W2 task |
 | [WS-15.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-154-screen-every-therapy-message-with-the-shared-lexicon-before-any-memory-or-llm-io) | Screen every therapy message with the shared lexicon before any memory or LLM I/O | medium | safety-critical | Opus | no | - | MVP-195, MVP-321 | `todo` |  |
 | [WS-16.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-165-publish-at-most-one-categories-only-safetycrisisdetected-per-turn-with-the-turn-id-from-assess-and-extract-symptoms) | Publish at most one categories-only `safety.crisis.detected` per turn, with the turn id, from `/assess` and `/extract-symptoms` | medium | safety-critical | Opus | no | WS-16.4 | MVP-121, MVP-253, MVP-260, MVP-262 | `todo` |  |
 | [WS-08.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-082-login-refuses-unverified-accounts-in-every-strict-environment-and-never-lets-a-lock-through-verify-email-takes-the-emailed-token) | Login refuses unverified accounts in every strict environment and never lets a lock through; verify-email takes the emailed token | medium | security-critical | Opus | no | WS-08.1 | MVP-213, MVP-219 | `todo` |  |

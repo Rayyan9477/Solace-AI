@@ -470,7 +470,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.5) WS-17.11: its plan expects 500 'User data erasure incomplete' from DELETE. The route now answers 503 'Memory store unavailable', so its test must follow, or a ruling must change it back.
 - [ ] (from WS-17.5) WS-17.11: a message sent after an erasure, even with the old session id, is stored as new data. Only a mark on the deleted user can refuse it.
 - [ ] (from WS-17.5) WS-17.10 before WS-17.11: the in-process HybridSearchEngine keeps the text of indexed records after an erasure. WS-17.10 removes it.
-- [ ] (controller) WS-17.F1: write the brief and run it after WS-17.6 (Redis working memory encrypted; W2 barrier item)
+- [x] (controller) WS-17.F1: write the brief and run it after WS-17.6 (Redis working memory encrypted; W2 barrier item)
 - [ ] (controller) W2 landing: WS-17.5 and WS-17.6 land together, never 17.5 alone (reads would return envelopes)
 - [ ] (from WS-18.4) WS-18.5: must follow directly. A repository read failure, including PHIDecryptError, must raise and never become an empty profile.
 - [ ] (from WS-18.4) WS-18.5: _get_cached_profile logs error=str(e). The codec's text is safe, but a ValueError from OceanScores quotes a score; log the exception class only.
@@ -504,3 +504,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.11) WS-18.18 (retention), corrects the round 0 text: events older than the 1000 kept minute windows of a metric are lost. If newer events came first, the late record is refused (records_dropped, logged by metric name). In an oldest-first replay, the Kafka order, newer windows evict the older ones (records_evicted, not logged). total_records minus records_evicted is what the store holds. This includes crisis counts on the staff dashboard.
 - [ ] (from WS-18.6) WS-18.15: TextBasedDetector returns a 0.5 placeholder on a LIWC failure; neutral scores for short text still reach the profile; overall_confidence still averages RoBERTa's 0.25 although its weight is 0.
 - [ ] (from WS-18.6) WS-11.11 (orchestrator): assessment_source can now be liwc_features or llm_zero_shot for a default request; an unknown value must not raise in the client (readiness ruling 2).
+- [ ] (from WS-17.F1) Tick '(controller) WS-17.F1' in handoffs.md.
+- [ ] (from WS-17.F1) WS-03 (rotation runbook): Redis values carry a key id for up to 24 h. Keep a retired key pair at least that long, or /retrieve of live sessions answers 503.
+- [ ] (from WS-17.F1) First real deployment: start on an empty Redis, because snapshots and append-only files could hold old clear text.
+- [ ] (from WS-17.F1) WS-17.7, WS-17.9, WS-17.11: get_working_memory, get_session_state, get_active_session, get_cached_context, add_session_topic and increment_session_message_count can raise PHIDecryptError. A new caller must not turn it into a miss.
