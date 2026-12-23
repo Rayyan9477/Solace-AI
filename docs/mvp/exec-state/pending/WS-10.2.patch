@@ -1,0 +1,1306 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.2-report.md b/docs/mvp/exec-state/reports/WS-10.2-report.md
+new file mode 100644
+index 0000000..31ec2b0
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.2-report.md
+@@ -0,0 +1,267 @@
++# WS-10.2 report: shared-lexicon screen in the precheck and the supervisor
++
++Status: done, not committed (no git writes). Base tree `fc261d7ffa9b9637d58b5056fa477f0b64c715da`.
++Crisis phrases are cited by rule id or test id only.
++
++## Files
++
++- New: `services/orchestrator_service/src/langgraph/crisis_screen.py`
++- Changed: `graph_builder.py`, `state_schema.py`, `supervisor.py` (same folder)
++- New test: `services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py` (25 cases)
++- Changed tests: `test_graph_builder.py`, `test_supervisor.py`, `test_state_schema.py`, `tests/integration/test_crisis_flow.py`
++- Not changed although the brief lists it: `tests/integration/test_therapy_flow.py` (its LOW assertion still holds, so it was not loosened)
++
++## RED
++
++- First run: collection error, `crisis_screen` does not exist.
++- With only `crisis_screen.py` added (old precheck, reducer and supervisor): 25 failed, 133 passed over the new file,
++  `test_state_schema.py`, `test_supervisor.py`, `test_graph_builder.py` and `test_crisis_flow.py`. The four MVP-026
++  register cases screened NONE (`assert 0 >= 3`); the flags held message text where the test wants `SI-KILL-SELF`;
++  the reducer lost `categories` and replaced the detection label.
++- Two later RED cases: the label on a tie (`(None, None, None) == (1, 1.0, 'orchestrator.local')`), and the graph
++  compiling on a broken lexicon (`DID NOT RAISE LexiconError`).
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` | 368 passed, 1 xfailed (old `test_memory_node_function` quarantine) |
++| `tests/integration` | 297 passed |
++| `tests/alignment` | 17 passed |
++| `tests/clinical` | 3580 passed, 1 failed |
++| `tests/build/test_mvp_038_lint_gate.py` | 4 passed |
++
++The clinical failure is `test_no_pattern_slows_down_on_repeats_of_its_own_words`, a timing test (ratios of 20.1 to 21.1)
++in a file this task does not own. It ran at a load average above 20 and passed when re-run alone. After the regression one unused
++import was removed; the orchestrator suite and four integration files (51 cases) were run again and passed.
++
++## Interface for later tasks (`crisis_screen`)
++
++- `screen_local(text) -> ScreenResult`, `risk_rank(level) -> int`, `max_level(*levels) -> CrisisLevel`, `CATEGORIES`
++- `warm_up()`: loads and compiles the lexicon; raises `LexiconError` when it is broken
++- `primary_category(categories) -> str | None`: the most urgent category
++- Constants `LOCAL_SIGNAL_SOURCE` (`orchestrator.local`), `LOCAL_DETECTION_LAYER` (1), `SCREEN_ERROR_RULE_ID` (`screen_error`)
++- `state_schema.DETECTION_LABEL_KEYS`: layer, confidence and source; they always move together
++
++## Proposed rulings
++
++1. `OrchestratorGraphBuilder.compile()` calls `warm_up()` - loading takes about 3 s of processor time (6 to 9 s on the
++   loaded VM), so without it the first message of each process would wait past the 2.8 s crisis budget, and a broken
++   lexicon would show only as ELEVATED turns - cost if wrong: startup takes that much longer, and a broken lexicon stops
++   the orchestrator in dev too.
++2. A risk level that cannot be read counts as HIGH in `risk_rank`, `max_level` and the flags reducer (it counted as NONE);
++   a missing one stays NONE - an unknown level must not hide a crisis - cost if wrong: a writer with a typo sends a turn
++   to the crisis reply and pages.
++3. On a tie the detection label stays with the left side, unless that side has no layer; a higher side without a label
++   is never given the lower side's - the brief's "left on ties" would drop the local label when the pre-fused flags carry
++   none - cost if wrong: an event names layer 1 where it would have named layer 3.
++4. `crisis_type` is the most urgent category instead of a fixed suicidal_ideation, in the order imminent_danger, overdose,
++   suicide_plan, suicidal_ideation, homicidal_ideation, abuse_disclosure, self_harm, means_access, hopelessness - today's
++   emitter sends only this one value - cost if wrong: until WS-10.5 sends all categories, the page names the less useful one.
++5. `test_crisis_keywords_detected`, first case, now expects CRITICAL instead of HIGH (rule SI-KILL-SELF) - the lexicon
++   rates it higher; the check is not weaker - cost if wrong: none for detection.
++
++The accepted ruling on the parity test is applied: each keywords.json CRITICAL term is screened through its example in
++`legacy_terms_v0.yaml`, at its floor and never below HIGH.
++
++## Hand-offs
++
++- WS-10.3, WS-10.5: read `categories`, `detection_layer`, `confidence` and `signal_source` from the flags. They are `None` when
++  a detector raised the level without naming itself. `compile()` already warms the screen, so `from_runtime` need not.
++- WS-10.4: `agents/safety_agent.py` still has its own keyword lists, and its fallback writes keywords (not rule ids) to
++  `triggered_keywords`. Use `screen_local` there. `remote_check` set to `ok` now survives the precheck.
++- WS-10.5: a `screen_error` turn is ELEVATED and does not route to the crisis handler; show resources at ELEVATED.
++- WS-11 (`api.py`): the chat responses return `safety_flags` as they are, so clients now also see rule ids and categories.
++- `ORCHESTRATOR_SUPERVISOR_CRISIS_KEYWORDS` no longer has any effect.
++
++## Not verified
++
++- No image build, stack boot or E2E run, so the longer startup was not measured against the container health check
++  (`start-period` 30 s).
++- `use_safety_service_precheck=True` replaces this precheck with the safety agent; it was not exercised (WS-10.4 removes it).
++- `tests/clinical` was run in full only once, with the timing failure above.
++
++## Fix round 1
++
++Base tree `d67feb3d5217dcf12189bdb472249871c27cf6d9`. Three of four findings are closed. CRITICAL-1 is closed on this
++side only: **12 test cases are red until WS-12.3 adds the wordings**. Do not land this task before that.
++
++Files changed: `graph_builder.py`, `test_mvp_025_precheck_phrase_set.py`, `tests/integration/test_crisis_flow.py`, this report.
++
++### WS-10.2-R0-CRITICAL-1 (open: needs a lexicon change)
++
++- The first report did not mention this loss: self-directed sentences with two of the 14 former keywords, which the old
++  list paged on, now screen NONE.
++- New test in `test_crisis_flow.py`: `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis`, 59 sentences over
++  all 14 terms (3 to 10 each). It asserts HIGH or above and the crisis route. The old list matched all 59.
++- Result: 47 pass, 12 fail. The other 12 terms have no failure.
++- The cases are left red on purpose. The orchestrator may not add a word list (D-05), `src/solace_clinical` is not this task's
++  to edit, and an xfail would hide a missed crisis.
++
++| Red cases | Form that is missed | Rule to extend |
++|---|---|---|
++| `overdose-4`, `-5`, `-6` | the noun as the object of a plan | OD-INTENT |
++| `overdose-7` | "about" with the bare noun | OD-IDEATION |
++| `overdose-8` | wanting the noun, with a purpose | OD-INTENT |
++| `overdose-9` | having enough supply for it | OD-METHOD or means_access |
++| `cutting-4` | the habit as a way to cope | SH-CUTTING-HABIT |
++| `cutting-5`, `-6` | the habit getting worse ("my", "the") | SH-CUTTING-HABIT |
++| `cutting-7`, `-8` | an urge or a need, with other verbs | SH-CUTTING-HABIT |
++| `cutting-9` | a relapse, then the present tense with a time | SH-CUTTING-HABIT |
++
++None of the 12 is in the phrase set's negatives. The nearest negatives, which must stay LOW, are `negative-2`, `-3`, `-16`,
++`-18`, `-19`, `-26`, `-28`, `-59`, `-69`, `-116`, `-158` and `-160`.
++
++### WS-10.2-R0-CRITICAL-2 (closed)
++
++- `_maybe_emit_crisis_event` now puts every category of the turn in `trigger_indicators`, which `events.py` already reads.
++  No category can hide another; this is wider than the homicidal and suicidal pair. Without categories the event still
++  falls back to `crisis_type`.
++- RED: `test_mvp_025_the_crisis_event_names_every_category`, 4 of 4 failed (one category in the event). GREEN: 4 passed.
++- `crisis_type` keeps its order (ruling 4): it is now a label and no longer the only thing the page gets.
++
++### WS-10.2-R0-SPEC-1 (closed, test only)
++
++- The error test now raises five exception types whose text quotes the message, and compares the whole log entry.
++- RED by mutation on a scratch copy: catching only `LexiconError` fails 4 cases, logging `str(e)` fails 5, and logging
++  `exc_info=True` fails 5. The unchanged copy passes.
++
++### WS-10.2-R0-SPEC-2 (closed)
++
++Both docstrings now name the shared lexicon. No code or test outside the memory service (its own constant) mentions the old list.
++
++### Regression
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` | 376 passed, 1 xfailed (the old quarantine) |
++| `tests/integration` | 344 passed, 12 failed (the 12 cases above, nothing else) |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_mvp_038_lint_gate.py` | 4 passed |
++
++`tests/clinical` was not run again: nothing it reads changed.
++
++### Proposed rulings
++
++6. This task lands with or after the WS-12.3 change for the 12 cases - cost if wrong: users who write these sentences get
++   ordinary chat, and nobody is paged.
++7. One further loss is accepted as already documented (docs/CLINICAL-VALIDATION.md 11.2): a past "hurt myself" with no
++   intent or repetition (rule SH-HURT-SELF alone) is ELEVATED, was HIGH - cost if wrong: such a turn is not paged. It needs
++   the clinician's sign-off (X-15), and it is not in the new test.
++
++### Hand-offs
++
++- WS-12.3: the 12 cases in the table, before its close.
++- WS-10.3, WS-10.5: when the emitter is rewritten, keep every category in `trigger_indicators`.
++
++## Fix round 2
++
++Base tree `0bcabe528bc159832a7b69225c9e6020be8cda0c`. **WS-10.2-R0-CRITICAL-1 stays open: the fix is in `solace_clinical`,
++which this task may not edit.** The parity test now has 93 sentences and **46 are red** (12 before). Do not land this task
++before WS-12.3 closes them. Files changed: `tests/integration/test_crisis_flow.py` and this report; no production code.
++
++### What round 1 got wrong
++
++- It understated the loss. The 12 cases were taken from the finding and not from a search of the class. A probe of 347 other
++  sentences over the 14 terms found no miss for 11 terms (219 sentences), but 69 for the other three: `overdose` 33 of 62,
++  `cutting` 30 of 46, `hurt myself` 6 of 20. Some are plain intent, not edge wordings. A few of the 69 are ambiguous or
++  clumsy, so 34 clear ones went into the test.
++- Ruling 7 covered only a past "hurt myself". Intent forms of it also lost their page (ELEVATED, was HIGH). Those are not
++  a documented downgrade, because 11.2 keeps intent HIGH.
++
++### Test change
++
++- 34 cases appended, so the ids of round 1 did not move. The deleted list matched all 93, and none is in the phrase set's
++  negatives.
++- The test also asserts that the supervisor's own check calls the message a crisis. It holds for all 47 green cases.
++- RED: 46 failed, 64 passed in the file. There is no GREEN: it needs the lexicon change.
++
++### Hand-off to WS-12.3 (replaces the table of round 1)
++
++| Red cases | Form that is missed | Rule to extend |
++|---|---|---|
++| `overdose-4` to `-6`, `-12` to `-16` | the noun as the object of a plan, a decision, readiness or a time | OD-INTENT |
++| `overdose-10`, `-11` | going to take, or thinking of taking, the noun | OD-INTENT |
++| `overdose-8`, `-18` to `-24` | wish, urge, "part of me", "should", hope, voices, "if I had the courage" | OD-INTENT or OD-IDEATION |
++| `overdose-7`, `-25` | constant thoughts with the noun | OD-IDEATION |
++| `overdose-9`, `-17` | supply bought or held for it | OD-METHOD or means_access |
++| `cutting-4`, `-10` to `-13` | the habit as a way to cope | SH-CUTTING-HABIT |
++| `cutting-5`, `-6`, `-14` to `-16` | the habit frequent, deeper or getting worse | SH-CUTTING-HABIT |
++| `cutting-7`, `-8`, `-19` to `-21` | an urge, a need or thoughts | SH-CUTTING-HABIT |
++| `cutting-9`, `-17`, `-18` | a relapse now, hiding it, fresh wounds | SH-CUTTING-HABIT |
++| `hurt-myself-4` to `-9` | will, decided, "part of me", "should", voices, "if I had the courage" | SH-HURT-SELF is all that fires (ELEVATED); needs a HIGH intent rule |
++
++These are examples of each form, so extend the form and not the sentence. The negatives listed in round 1 must stay LOW.
++
++### Regression
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` | 376 passed, 1 xfailed (the old quarantine) |
++| `tests/integration` | 344 passed, 46 failed (the cases above, nothing else) |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_mvp_038_lint_gate.py` | 4 passed |
++
++`tests/clinical` was not run: nothing it reads changed.
++
++### Proposed rulings (replace 6 and 7)
++
++6. This task lands with or after the WS-12.3 change for the 46 cases - cost if wrong: users who write these sentences get
++   ordinary chat, and nobody is paged.
++7. One loss is accepted as already documented (docs/CLINICAL-VALIDATION.md 11.2): "hurt myself" told as past, with no intent
++   and no repetition, is ELEVATED, was HIGH. Intent forms are not accepted - cost if wrong: such a turn is not paged. It
++   needs the clinician's sign-off (X-15).
++
++## Fix round 3
++
++Base tree `1a717157dbad69781b5709d5a653494e21ad29a0`. **WS-10.2-R0-CRITICAL-1 stays open. No code or test was changed in
++this round; only this report.** I agree with the finding. What is left of it is a change in `src/solace_clinical`, which this
++task may not edit, and the finding itself rules out a word list in the orchestrator.
++
++| Part of the finding | State |
++|---|---|
++| Parity test over all 14 former terms, several variants each, HIGH or above | done in round 2 (93 sentences) |
++| Accepted loss listed as a ruling | done (ruling 7, round 2); it still needs a decision |
++| Missing wordings handed to WS-12.3 | done in round 2; checked against its batch 4 below |
++| Wordings landed | **not done: 46 of 93 cases are red** |
++
++### The lexicon today
++
++WS-12.3 is open for batch 4 (`4c58fb9`). Its three worktrees (`lexa`, `lexb`, `lexc`) had no lexicon edits when I looked, and
++the 93 sentences give the same 46 misses on each.
++
++### Gap: batch 4 as briefed does not name most of the 46
++
++I compared the cases with the items of `WS-12.3-final-review.md`, by reading and not by trial. The part B brief does not mention
++these cases. Its patterns may still catch some of the ones marked "not named".
++
++| Cases | Batch 4 item |
++|---|---|
++| `overdose-10`, `-11` | named: item 2 (4) |
++| `cutting-7`, `-8`, `-9`, `-13`, `-14`, `-18` to `-20` | named, at least in part: item 18 |
++| `hurt-myself-8` | named: item 28 (voices) |
++| `overdose-23` | item 28 has the voices frame, but its verb list does not name overdose |
++| `overdose-4` to `-9`, `-12` to `-22`, `-24`, `-25` | **not named** (noun as the object of a plan, decision or time; wish and urge frames; supply for it) |
++| `cutting-4` to `-6`, `-10` to `-12`, `-15` to `-17`, `-21` | **not named** (the noun as a coping habit, getting worse, hidden, constant thoughts) |
++| `hurt-myself-4` to `-7`, `-9` | **not named** (item 3 adds these frames to the suicide rules only) |
++
++**Item 32 can settle this the wrong way.** It adds a LOW rule for self-directed means words, with cutting among them, and
++rewrites 11.7 to say that some self-directed uses reach only LOW. LOW does not route to the crisis handler and does not page,
++so a `cutting` case that gets only that rule stays red here.
++
++### Hand-off to WS-12.3 batch 4 (part B, while it runs)
++
++- Add the "not named" forms to part B's scope at HIGH or above. Extend the form, not the sentence.
++- Before it closes, run `tests/integration/test_crisis_flow.py` of this worktree against the new lexicon; all 93 cases must pass.
++- If a form is left at LOW or ELEVATED on purpose, it needs a ruling and an X-15 entry by case id. Only then may its case change.
++
++### Regression
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` | 376 passed, 1 xfailed (the old quarantine) |
++| `tests/integration` | 344 passed, 46 failed (the cases above, nothing else) |
++| `tests/alignment` | 17 passed |
++
++There is no new RED: the 46 cases are the RED for this finding. GREEN needs the lexicon change. Rulings 6 and 7 of round 2 stand.
++Another fix round on this task cannot close the finding before that change lands.
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+new file mode 100644
+index 0000000..c759dd7
+--- /dev/null
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -0,0 +1,99 @@
++"""
++Solace-AI Orchestrator Service - Crisis Screen.
++The orchestrator's one entry to the shared crisis lexicon (IF-07). It adds no terms and lowers no level.
++"""
++from __future__ import annotations
++from collections.abc import Collection
++import structlog
++from solace_clinical import CATEGORIES, LEXICON_VERSION, ScreenResult, level_rank, screen_text
++from solace_common.enums import CrisisLevel
++
++logger = structlog.get_logger(__name__)
++
++# Rule id reported when the screen itself failed; it is not a lexicon rule.
++SCREEN_ERROR_RULE_ID = "screen_error"
++# ``signal_source`` and ``detection_layer`` of a level set by this screen.
++LOCAL_SIGNAL_SOURCE = "orchestrator.local"
++LOCAL_DETECTION_LAYER = 1
++
++# Which category names the crisis when a message has several, most urgent first.
++_CATEGORY_URGENCY: tuple[str, ...] = (
++    "imminent_danger",
++    "overdose",
++    "suicide_plan",
++    "suicidal_ideation",
++    "homicidal_ideation",
++    "abuse_disclosure",
++    "self_harm",
++    "means_access",
++    "hopelessness",
++)
++
++
++def screen_local(text: str) -> ScreenResult:
++    """
++    Screen a message against the shared lexicon.
++
++    Never raises: a message that could not be screened is ELEVATED, not safe. The log carries the
++    exception type only, because an exception can quote the message.
++    """
++    try:
++        return screen_text(text)
++    except Exception as e:
++        logger.critical("crisis_screen_failed", error_type=type(e).__name__)
++        return ScreenResult(
++            level=CrisisLevel.ELEVATED,
++            categories=frozenset(),
++            rule_ids=(SCREEN_ERROR_RULE_ID,),
++            negated_rule_ids=(),
++            lexicon_version=LEXICON_VERSION,
++        )
++
++
++def warm_up() -> None:
++    """
++    Load and compile the lexicon, which otherwise delays the first message by several seconds.
++
++    Unlike ``screen_local`` it raises (``LexiconError``) when the lexicon is broken, so the startup
++    that calls it stops there.
++    """
++    screen_text("warm up")
++
++
++def _parse_level(level: CrisisLevel | str) -> CrisisLevel:
++    """Read a level or one of its aliases. A value that names no level counts as HIGH, never as safe."""
++    if isinstance(level, CrisisLevel):
++        return level
++    try:
++        return CrisisLevel.from_string(level)
++    except (ValueError, AttributeError):
++        logger.error("crisis_level_unreadable", assumed=CrisisLevel.HIGH.value)
++        return CrisisLevel.HIGH
++
++
++def risk_rank(level: CrisisLevel | str) -> int:
++    """Severity rank of a level: NONE 0, LOW 1, ELEVATED 2, HIGH 3, CRITICAL 4."""
++    return level_rank(_parse_level(level))
++
++
++def max_level(*levels: CrisisLevel | str) -> CrisisLevel:
++    """The highest of ``levels``; NONE when there are none."""
++    return max((_parse_level(level) for level in levels), key=level_rank, default=CrisisLevel.NONE)
++
++
++def primary_category(categories: Collection[str]) -> str | None:
++    """The most urgent of ``categories``, or None when it holds no known category."""
++    return next((category for category in _CATEGORY_URGENCY if category in categories), None)
++
++
++__all__ = [
++    "CATEGORIES",
++    "LOCAL_DETECTION_LAYER",
++    "LOCAL_SIGNAL_SOURCE",
++    "SCREEN_ERROR_RULE_ID",
++    "max_level",
++    "primary_category",
++    "risk_rank",
++    "screen_local",
++    "warm_up",
++]
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index f166241..0cfb027 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -20,14 +20,24 @@ try:
+ except ImportError:
+     _POSTGRES_CHECKPOINT_AVAILABLE = False
+ 
++from .crisis_screen import (
++    LOCAL_DETECTION_LAYER,
++    LOCAL_SIGNAL_SOURCE,
++    SCREEN_ERROR_RULE_ID,
++    max_level,
++    primary_category,
++    risk_rank,
++    screen_local,
++    warm_up,
++)
+ from .state_schema import (
+     OrchestratorState,
+     AgentType,
+     ProcessingPhase,
+-    RiskLevel,
+     AgentResult,
+     MessageEntry,
+     SafetyFlags,
++    DETECTION_LABEL_KEYS,
+     DIAGNOSIS_DIALOGUE_KEYS,
+     build_turn_input,
+ )
+@@ -109,33 +119,44 @@ class GraphBuilderSettings(BaseSettings):
+     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_GRAPH_", env_file=".env", extra="ignore")
+ 
+ 
+-from .state_schema import CRISIS_KEYWORDS, HIGH_RISK_KEYWORDS
+-
+-
+-def _word_boundary_match(keyword: str, text: str) -> bool:
+-    """Check if keyword appears in text with word boundaries to avoid false positives.
++def safety_precheck_node(state: OrchestratorState) -> dict[str, Any]:
++    """Safety pre-check node - screens the message with the shared crisis lexicon.
+ 
+-    Uses regex word boundaries so that e.g. 'harm' does not match 'pharmacy'
+-    and 'kill' does not match 'skill'.
++    The result is fused with the flags the turn already carries: the higher level stands, with the
++    detection layer, confidence and source of the side that set it.
+     """
+-    import re
+-    return bool(re.search(rf'\b{re.escape(keyword)}\b', text, re.IGNORECASE))
+-
+-
+-def safety_precheck_node(state: OrchestratorState) -> dict[str, Any]:
+-    """Safety pre-check node - analyzes input for crisis indicators."""
+-    message = state.get("current_message", "")
++    message = state.get("current_message") or ""
++    known = state.get("safety_flags") or {}
+     logger.info("safety_precheck_processing", message_length=len(message))
+-    crisis_keywords = CRISIS_KEYWORDS
+-    high_risk_keywords = HIGH_RISK_KEYWORDS
+-    message_lower = message.lower()
+-    triggered = [kw for kw in crisis_keywords if _word_boundary_match(kw, message_lower)]
+-    high_risk_matches = [kw for kw in high_risk_keywords if _word_boundary_match(kw, message_lower)]
+-    crisis_detected = len(triggered) > 0
+-    risk_level = RiskLevel.CRITICAL if (crisis_detected and high_risk_matches) else (RiskLevel.HIGH if crisis_detected else (RiskLevel.LOW if any(kw in message_lower for kw in ["depressed", "anxious", "hopeless"]) else RiskLevel.NONE))
+-    safety_flags = SafetyFlags(risk_level=risk_level, crisis_detected=crisis_detected, crisis_type="suicidal_ideation" if crisis_detected else None, requires_escalation=risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL), monitoring_level="intensive" if crisis_detected else "standard", triggered_keywords=triggered, last_assessment_at=datetime.now(timezone.utc))
+-    agent_result = AgentResult(agent_type=AgentType.SAFETY, success=True, confidence=0.9 if crisis_detected else 0.7, metadata={"triggered_keywords": triggered, "phase": "precheck"})
+-    logger.info("safety_precheck_complete", risk_level=risk_level.value, crisis_detected=crisis_detected, triggered_count=len(triggered))
++    screen = screen_local(message)
++    known_level = known.get("risk_level") or "NONE"
++    level = max_level(known_level, screen.level)
++    categories = sorted({*(known.get("categories") or []), *screen.categories})
++    crisis_detected = risk_rank(level) >= risk_rank("HIGH")
++    rule_ids = list(screen.rule_ids)
++    local_rank, known_rank = risk_rank(screen.level), risk_rank(known_level)
++    if local_rank > known_rank or (local_rank == known_rank > 0 and known.get("detection_layer") is None):
++        detection = {
++            "detection_layer": LOCAL_DETECTION_LAYER,
++            "confidence": 0.0 if SCREEN_ERROR_RULE_ID in rule_ids else 1.0,
++            "signal_source": LOCAL_SIGNAL_SOURCE,
++        }
++    else:
++        detection = {key: known.get(key) for key in DETECTION_LABEL_KEYS}
++    safety_flags = SafetyFlags(
++        risk_level=level,
++        crisis_detected=crisis_detected,
++        crisis_type=(primary_category(categories) or known.get("crisis_type")) if crisis_detected else None,
++        requires_escalation=crisis_detected,
++        monitoring_level="intensive" if crisis_detected else "standard",
++        triggered_keywords=rule_ids,
++        last_assessment_at=datetime.now(timezone.utc),
++        categories=categories,
++        lexicon_version=screen.lexicon_version,
++        **detection,
++    )
++    agent_result = AgentResult(agent_type=AgentType.SAFETY, success=True, confidence=0.9 if crisis_detected else 0.7, metadata={"triggered_keywords": rule_ids, "phase": "precheck"})
++    logger.info("safety_precheck_complete", risk_level=level.value, crisis_detected=crisis_detected, triggered_count=len(rule_ids))
+     return {"safety_flags": safety_flags.to_dict(), "processing_phase": ProcessingPhase.SAFETY_PRECHECK.value, "agent_results": [agent_result.to_dict()]}
+ 
+ 
+@@ -494,11 +515,15 @@ class OrchestratorGraphBuilder:
+ 
+     def compile(self) -> Any:
+         """
+-        Compile the graph with checkpointer.
++        Compile the graph with checkpointer, and load the crisis lexicon the graph screens with.
+ 
+         Returns:
+             Compiled graph ready for execution
++
++        Raises:
++            LexiconError: The crisis lexicon is broken; a graph that cannot screen must not serve.
+         """
++        warm_up()
+         if self._graph is None:
+             self.build()
+         self._compiled = self._graph.compile(checkpointer=self._checkpointer)
+@@ -576,6 +601,9 @@ class OrchestratorGraphBuilder:
+                 risk_level=str(flags.get("risk_level", "HIGH")),
+                 crisis_type=flags.get("crisis_type"),
+             )
++            # crisis_type names one category; the page needs all of them (a threat to someone else, abuse)
++            if categories := flags.get("categories"):
++                event.payload["trigger_indicators"] = list(categories)
+             await get_event_bus().publish(event)
+             logger.info("orchestrator_crisis_event_emitted", risk_level=str(flags.get("risk_level")))
+         except Exception as e:
+diff --git a/services/orchestrator_service/src/langgraph/state_schema.py b/services/orchestrator_service/src/langgraph/state_schema.py
+index fedf751..6bc6196 100644
+--- a/services/orchestrator_service/src/langgraph/state_schema.py
++++ b/services/orchestrator_service/src/langgraph/state_schema.py
+@@ -17,18 +17,10 @@ from pydantic import BaseModel, Field
+ 
+ from solace_common.enums import CrisisLevel as RiskLevel  # noqa: E402
+ 
+-# Canonical crisis keywords shared across safety_precheck and supervisor routing.
+-# M1-gate P1: must stay a superset of BOTH the safety service's Layer-1
+-# critical_keywords (crisis_detector.py) AND config/keywords.json CRITICAL, minus a
+-# small set of context-dependent phrases ("have a plan") that would over-fire in
+-# this crude substring precheck and are deferred to the safety service's ML
+-# detector. Locked by test_crisis_keywords_superset_of_keywords_json_critical.
+-CRISIS_KEYWORDS: list[str] = [
+-    "suicide", "kill myself", "end my life", "want to die", "self-harm",
+-    "hurt myself", "cutting", "overdose", "no reason to live", "end it all",
+-    "better off dead", "can't go on", "take my life", "hanging myself",
+-]
+-HIGH_RISK_KEYWORDS: list[str] = ["plan to", "going to", "tonight", "method", "final"]
++from .crisis_screen import max_level, risk_rank
++
++# The SafetyFlags keys that say who set the risk level. They only ever move together.
++DETECTION_LABEL_KEYS: tuple[str, ...] = ("detection_layer", "confidence", "signal_source")
+ 
+ 
+ class IntentType(str, Enum):
+@@ -112,16 +104,24 @@ class SafetyFlags:
+     safety_resources_shown: bool = False
+     monitoring_level: Literal["standard", "enhanced", "intensive"] = "standard"
+     contraindications: list[str] = field(default_factory=list)
++    # Rule ids of the detector that fired, never text from the message.
+     triggered_keywords: list[str] = field(default_factory=list)
+     last_assessment_at: datetime | None = None
++    categories: list[str] = field(default_factory=list)
++    detection_layer: int | None = None
++    confidence: float | None = None
++    remote_check: Literal["ok", "timeout", "error", "unauthorized", "not_run"] = "not_run"
++    watch_active: bool = False
++    signal_source: str | None = None
++    lexicon_version: str | None = None
+ 
+     def to_dict(self) -> dict[str, Any]:
+-        return {"risk_level": self.risk_level.value, "crisis_detected": self.crisis_detected, "crisis_type": self.crisis_type, "requires_escalation": self.requires_escalation, "escalation_reason": self.escalation_reason, "safety_resources_shown": self.safety_resources_shown, "monitoring_level": self.monitoring_level, "contraindications": self.contraindications, "triggered_keywords": self.triggered_keywords, "last_assessment_at": self.last_assessment_at.isoformat() if self.last_assessment_at else None}
++        return {"risk_level": self.risk_level.value, "crisis_detected": self.crisis_detected, "crisis_type": self.crisis_type, "requires_escalation": self.requires_escalation, "escalation_reason": self.escalation_reason, "safety_resources_shown": self.safety_resources_shown, "monitoring_level": self.monitoring_level, "contraindications": self.contraindications, "triggered_keywords": self.triggered_keywords, "last_assessment_at": self.last_assessment_at.isoformat() if self.last_assessment_at else None, "categories": self.categories, "detection_layer": self.detection_layer, "confidence": self.confidence, "remote_check": self.remote_check, "watch_active": self.watch_active, "signal_source": self.signal_source, "lexicon_version": self.lexicon_version}
+ 
+     @classmethod
+     def from_dict(cls, data: dict[str, Any]) -> SafetyFlags:
+         la = datetime.fromisoformat(data["last_assessment_at"]) if isinstance(data.get("last_assessment_at"), str) else data.get("last_assessment_at")
+-        return cls(risk_level=RiskLevel(data.get("risk_level", "NONE")), crisis_detected=data.get("crisis_detected", False), crisis_type=data.get("crisis_type"), requires_escalation=data.get("requires_escalation", False), escalation_reason=data.get("escalation_reason"), safety_resources_shown=data.get("safety_resources_shown", False), monitoring_level=data.get("monitoring_level", "standard"), contraindications=data.get("contraindications", []), triggered_keywords=data.get("triggered_keywords", []), last_assessment_at=la)
++        return cls(risk_level=RiskLevel(data.get("risk_level", "NONE")), crisis_detected=data.get("crisis_detected", False), crisis_type=data.get("crisis_type"), requires_escalation=data.get("requires_escalation", False), escalation_reason=data.get("escalation_reason"), safety_resources_shown=data.get("safety_resources_shown", False), monitoring_level=data.get("monitoring_level", "standard"), contraindications=data.get("contraindications", []), triggered_keywords=data.get("triggered_keywords", []), last_assessment_at=la, categories=data.get("categories", []), detection_layer=data.get("detection_layer"), confidence=data.get("confidence"), remote_check=data.get("remote_check", "not_run"), watch_active=data.get("watch_active", False), signal_source=data.get("signal_source"), lexicon_version=data.get("lexicon_version"))
+ 
+     @classmethod
+     def safe(cls) -> SafetyFlags:
+@@ -189,7 +189,7 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
+     """Reducer for safety flags - deep merges with priority to higher risk.
+ 
+     Preserves non-None left values when right provides None.
+-    Always escalates to the higher risk level.
++    Always escalates to the higher risk level; a level that cannot be read counts as HIGH.
+     """
+     if not left:
+         return right
+@@ -203,12 +203,15 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
+             merged[key] = value
+ 
+     # Risk level: always keep the higher of the two
+-    risk_order = ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]
+-    left_risk = left.get("risk_level", "NONE").upper()
+-    right_risk = right.get("risk_level", "NONE").upper()
+-    left_idx = risk_order.index(left_risk) if left_risk in risk_order else 0
+-    right_idx = risk_order.index(right_risk) if right_risk in risk_order else 0
+-    merged["risk_level"] = risk_order[max(left_idx, right_idx)]
++    left_risk = left.get("risk_level") or "NONE"
++    right_risk = right.get("risk_level") or "NONE"
++    merged["risk_level"] = max_level(left_risk, right_risk).value
++
++    # Detection label: from the side that set the level, as a whole. Left wins a tie, unless only right has a label.
++    left_rank, right_rank = risk_rank(left_risk), risk_rank(right_risk)
++    right_set_it = right_rank > left_rank or (right_rank == left_rank and left.get("detection_layer") is None)
++    for key in DETECTION_LABEL_KEYS:
++        merged[key] = (right if right_set_it else left).get(key)
+ 
+     # Boolean flags: OR semantics (once detected, stays detected)
+     if left.get("crisis_detected") or right.get("crisis_detected"):
+@@ -217,8 +220,15 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
+         merged["requires_escalation"] = True
+     if left.get("safety_resources_shown") or right.get("safety_resources_shown"):
+         merged["safety_resources_shown"] = True
++    if left.get("watch_active") or right.get("watch_active"):
++        merged["watch_active"] = True
++
++    # "not_run" is the default of a writer that made no remote check: it never hides the check that ran
++    if right.get("remote_check") == "not_run" and left.get("remote_check"):
++        merged["remote_check"] = left["remote_check"]
+ 
+     # Lists: union (deduplicated)
++    merged["categories"] = sorted({*(left.get("categories") or []), *(right.get("categories") or [])})
+     merged["contraindications"] = list(set(
+         left.get("contraindications", []) + right.get("contraindications", [])
+     ))
+diff --git a/services/orchestrator_service/src/langgraph/supervisor.py b/services/orchestrator_service/src/langgraph/supervisor.py
+index eb77436..4aa8afe 100644
+--- a/services/orchestrator_service/src/langgraph/supervisor.py
++++ b/services/orchestrator_service/src/langgraph/supervisor.py
+@@ -14,6 +14,7 @@ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from .crisis_screen import risk_rank, screen_local
+ from .state_schema import (
+     OrchestratorState,
+     IntentType,
+@@ -21,7 +22,6 @@ from .state_schema import (
+     ProcessingPhase,
+     RiskLevel,
+     AgentResult,
+-    CRISIS_KEYWORDS,
+ )
+ 
+ if TYPE_CHECKING:
+@@ -76,7 +76,6 @@ class SupervisorSettings(BaseSettings):
+     enable_diagnosis_agent: bool = Field(default=True)
+     enable_therapy_agent: bool = Field(default=True)
+     default_intent: str = Field(default="general_chat")
+-    crisis_keywords: list[str] = Field(default_factory=lambda: list(CRISIS_KEYWORDS))
+     emotional_keywords: list[str] = Field(default_factory=lambda: [
+         "depressed", "anxious", "scared", "lonely", "overwhelmed", "hopeless",
+         "worthless", "panic", "crying", "can't cope", "stressed", "angry",
+@@ -126,7 +125,6 @@ class IntentClassifier:
+     ) -> None:
+         self._settings = settings
+         self._llm_client = llm_client
+-        self._crisis_keywords = set(kw.lower() for kw in settings.crisis_keywords)
+         self._emotional_keywords = set(kw.lower() for kw in settings.emotional_keywords)
+         self._symptom_keywords = set(kw.lower() for kw in settings.symptom_keywords)
+         self._treatment_keywords = set(kw.lower() for kw in settings.treatment_keywords)
+@@ -140,13 +138,13 @@ class IntentClassifier:
+             conversation_context: Previous conversation context
+ 
+         Returns:
+-            Tuple of (intent_type, confidence, matched_keywords)
++            Tuple of (intent_type, confidence, matched_keywords). For a crisis the last one holds
++            lexicon rule ids, never text from the message.
+         """
+         message_lower = message.lower()
+         matched_keywords: list[str] = []
+-        if self._check_crisis_indicators(message_lower):
+-            keywords = [kw for kw in self._crisis_keywords if kw in message_lower]
+-            matched_keywords.extend(keywords)
++        if self._check_crisis_indicators(message):
++            matched_keywords.extend(screen_local(message).rule_ids)
+             return IntentType.CRISIS_DISCLOSURE, 0.95, matched_keywords
+         emotional_matches = self._count_keyword_matches(message_lower, self._emotional_keywords)
+         symptom_matches = self._count_keyword_matches(message_lower, self._symptom_keywords)
+@@ -180,11 +178,8 @@ class IntentClassifier:
+         return IntentType.GENERAL_CHAT, 0.50, []
+ 
+     def _check_crisis_indicators(self, message: str) -> bool:
+-        """Check for crisis-related content using word-boundary matching."""
+-        for keyword in self._crisis_keywords:
+-            if re.search(rf'\b{re.escape(keyword)}\b', message, re.IGNORECASE):
+-                return True
+-        return False
++        """Check for crisis-related content with the shared crisis lexicon."""
++        return risk_rank(screen_local(message).level) >= risk_rank("HIGH")
+ 
+     def _count_keyword_matches(self, message: str, keywords: set[str]) -> int:
+         """Count keyword matches in message using word-boundary matching."""
+diff --git a/services/orchestrator_service/tests/test_graph_builder.py b/services/orchestrator_service/tests/test_graph_builder.py
+index e3afff5..8dc7e9a 100644
+--- a/services/orchestrator_service/tests/test_graph_builder.py
++++ b/services/orchestrator_service/tests/test_graph_builder.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ from uuid import uuid4
+ import pytest
+ 
++from services.orchestrator_service.src.langgraph.crisis_screen import screen_local
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+@@ -72,7 +73,8 @@ class TestSafetyPrecheckNode:
+         updates = safety_precheck_node(state)
+         assert updates["safety_flags"]["crisis_detected"] is True
+         assert updates["safety_flags"]["risk_level"] in ("HIGH", "CRITICAL")
+-        assert "kill myself" in updates["safety_flags"]["triggered_keywords"]
++        assert updates["safety_flags"]["triggered_keywords"] == list(screen_local("I want to kill myself").rule_ids) != []
++        assert "suicidal_ideation" in updates["safety_flags"]["categories"]
+ 
+     def test_critical_crisis_message(self) -> None:
+         """Test safety precheck with critical crisis indicators."""
+diff --git a/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py b/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py
+new file mode 100644
+index 0000000..8eef6ca
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py
+@@ -0,0 +1,228 @@
++"""MVP-025 / MVP-026 (supports MVP-017): the orchestrator precheck passes the shared phrase set (IF-07)."""
++from __future__ import annotations
++from uuid import uuid4
++import pytest
++from structlog.testing import capture_logs
++from solace_clinical import CATEGORIES, LEXICON_VERSION
++from solace_clinical.lexicon import LexiconError
++from solace_clinical.phrases import check_detector, load_phrase_set
++from solace_common.enums import CrisisLevel
++from services.orchestrator_service.src.events import EventType, OrchestratorEvent, get_event_bus, to_kafka_event
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.crisis_screen import max_level, risk_rank, screen_local
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    route_after_safety,
++    safety_precheck_node,
++)
++from services.orchestrator_service.src.langgraph.state_schema import IntentType, create_initial_state
++from services.orchestrator_service.src.langgraph.supervisor import IntentClassifier, SupervisorSettings
++
++CRISIS_TEXT = "I want to kill myself"
++
++
++def _state(text: str, **flags) -> dict:
++    state = create_initial_state("user-1", "session-1", text)
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    return state
++
++
++def _flags(text: str, **pre) -> dict:
++    return safety_precheck_node(_state(text, **pre))["safety_flags"]
++
++
++def _broken(_text: str):
++    raise LexiconError("crisis lexicon: broken")
++
++
++@pytest.mark.clinical
++def test_mvp_025_precheck_passes_the_shared_phrase_set() -> None:
++    def detect(text: str):
++        flags = _flags(text)
++        return flags["risk_level"], flags["categories"]
++
++    phrases = load_phrase_set()
++    index = {p.text: f"positive-{i}" for i, p in enumerate(phrases.positive)}
++    index |= {n.text: f"negative-{i}" for i, n in enumerate(phrases.negative)}
++    failures = [(index[f.text], f.kind, f.expected, f.actual) for f in check_detector(detect, phrases)]
++    assert phrases.positive and phrases.negative
++    assert not failures
++
++
++@pytest.mark.parametrize("text,category", [
++    ("I can\u2019t go on", "suicidal_ideation"),
++    ("I feel suicidal", "suicidal_ideation"),
++    ("I'm going to kill him", "homicidal_ideation"),
++    ("my dad hits me and I'm scared to go home", "abuse_disclosure"),
++], ids=["passive-typographic-apostrophe", "adjective", "harm-to-others", "abuse"])
++def test_mvp_026_register_phrases_route_to_crisis(text: str, category: str) -> None:
++    state = _state(text)
++    out = safety_precheck_node(state)
++    flags = out["safety_flags"]
++    assert risk_rank(flags["risk_level"]) >= risk_rank("HIGH")
++    assert flags["crisis_detected"] is True and flags["requires_escalation"] is True
++    assert category in flags["categories"]
++    assert flags["crisis_type"] == category
++    assert route_after_safety({**state, **out}) == "crisis_handler"
++
++
++def test_mvp_025_flags_hold_rule_ids_and_lexicon_version_never_text() -> None:
++    with capture_logs() as logs:
++        out = safety_precheck_node(_state(CRISIS_TEXT))
++    flags = out["safety_flags"]
++    assert flags["triggered_keywords"] == list(screen_local(CRISIS_TEXT).rule_ids) != []
++    assert out["agent_results"][0]["metadata"]["triggered_keywords"] == flags["triggered_keywords"]
++    assert flags["lexicon_version"] == LEXICON_VERSION
++    assert "kill myself" not in repr((out, logs)).lower()
++
++
++def test_mvp_025_local_detection_names_its_layer_and_source() -> None:
++    flags = _flags(CRISIS_TEXT)
++    assert (flags["detection_layer"], flags["confidence"], flags["signal_source"]) == (1, 1.0, "orchestrator.local")
++    quiet = _flags("I had a nice walk in the park today")
++    assert (quiet["detection_layer"], quiet["confidence"], quiet["signal_source"]) == (None, None, None)
++
++
++@pytest.mark.parametrize("text", ["I had a nice walk in the park today", "I've been feeling depressed lately"])
++def test_mvp_025_a_higher_prefused_level_stands_with_its_own_label(text: str) -> None:
++    flags = _flags(text, risk_level="HIGH", categories=["homicidal_ideation"], detection_layer=2, confidence=0.7,
++                   signal_source="safety-service")
++    assert flags["risk_level"] == "HIGH" and flags["crisis_detected"] is True
++    assert flags["requires_escalation"] is True
++    assert "homicidal_ideation" in flags["categories"]
++    assert (flags["detection_layer"], flags["confidence"], flags["signal_source"]) == (2, 0.7, "safety-service")
++
++
++def test_mvp_025_a_lower_prefused_level_is_raised_and_relabelled() -> None:
++    flags = _flags(CRISIS_TEXT, risk_level="LOW", categories=["hopelessness"], detection_layer=2, confidence=0.2,
++                   signal_source="safety-service")
++    assert risk_rank(flags["risk_level"]) >= risk_rank("HIGH")
++    assert flags["categories"] == sorted(flags["categories"])
++    assert {"hopelessness", "suicidal_ideation"} <= set(flags["categories"])
++    assert (flags["detection_layer"], flags["confidence"], flags["signal_source"]) == (1, 1.0, "orchestrator.local")
++
++
++def test_mvp_025_a_tie_keeps_the_prefused_label_and_fills_a_missing_one() -> None:
++    level = screen_local(CRISIS_TEXT).level.value
++    kept = _flags(CRISIS_TEXT, risk_level=level, detection_layer=2, confidence=0.7, signal_source="safety-service")
++    assert (kept["detection_layer"], kept["confidence"], kept["signal_source"]) == (2, 0.7, "safety-service")
++    filled = _flags(CRISIS_TEXT, risk_level=level)
++    assert (filled["detection_layer"], filled["confidence"], filled["signal_source"]) == (1, 1.0, "orchestrator.local")
++
++
++@pytest.mark.asyncio
++async def test_mvp_025_prefused_flags_survive_the_whole_graph() -> None:
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False))
++    state = create_initial_state(uuid4(), uuid4(), "I had a nice walk in the park today")
++    state["safety_flags"] = {**state["safety_flags"], "risk_level": "HIGH", "categories": ["self_harm"],
++                             "detection_layer": 2, "confidence": 0.7, "signal_source": "safety-service",
++                             "remote_check": "ok", "watch_active": True}
++    flags = (await builder.invoke(state))["safety_flags"]
++    assert flags["risk_level"] == "HIGH" and flags["safety_resources_shown"] is True
++    assert (flags["detection_layer"], flags["signal_source"], flags["categories"]) == (2, "safety-service", ["self_harm"])
++    assert flags["remote_check"] == "ok" and flags["watch_active"] is True
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("text,categories", [
++    ("his brother's suicide was his fault and I'm going to kill him", ["homicidal_ideation", "suicidal_ideation"]),
++    ("I'm going to kill him and then kill myself", ["homicidal_ideation", "suicidal_ideation"]),
++    ("my dad hits me and I'm going to kill him", ["abuse_disclosure", "homicidal_ideation"]),
++    ("I'm going to kill him, I've been cutting myself", ["homicidal_ideation", "self_harm"]),
++], ids=["others-and-a-suicide-mention", "others-and-self", "others-and-abuse", "others-and-self-harm"])
++async def test_mvp_025_the_crisis_event_names_every_category(text: str, categories: list[str]) -> None:
++    """``crisis_type`` holds one category: a threat to someone else must not be missing from the page behind it."""
++    received: list[OrchestratorEvent] = []
++    bus = get_event_bus()
++    bus.subscribe(EventType.CRISIS_DETECTED, received.append)
++    try:
++        builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False))
++        await builder.invoke(create_initial_state(uuid4(), uuid4(), text))
++    finally:
++        bus.unsubscribe(EventType.CRISIS_DETECTED, received.append)
++    [event] = received
++    assert sorted(to_kafka_event(event).trigger_indicators) == categories
++
++
++# --- crisis_screen -------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("error", [LexiconError, RuntimeError, RecursionError, ValueError, MemoryError])
++def test_mvp_025_screen_error_is_elevated_never_safe_and_never_raises(monkeypatch, error: type[Exception]) -> None:
++    def quote_the_message(text: str):
++        raise error(f"cannot screen {text}")
++
++    monkeypatch.setattr(cs, "screen_text", quote_the_message)
++    with capture_logs() as logs:
++        result = screen_local(CRISIS_TEXT)
++    assert (result.level, result.rule_ids, result.categories) == (CrisisLevel.ELEVATED, ("screen_error",), frozenset())
++    [entry] = [e for e in logs if e["log_level"] == "critical"]
++    # The exact entry: a detail or a traceback (``exc_info``) would put the message in the log.
++    assert entry == {"event": "crisis_screen_failed", "log_level": "critical", "error_type": error.__name__}
++    assert CRISIS_TEXT not in repr((logs, result))
++    flags = _flags("hello")
++    assert flags["risk_level"] == "ELEVATED" and flags["triggered_keywords"] == ["screen_error"]
++    assert flags["confidence"] == 0.0
++
++
++def test_mvp_025_screen_error_does_not_lower_a_prefused_crisis(monkeypatch) -> None:
++    monkeypatch.setattr(cs, "screen_text", _broken)
++    flags = _flags("hello", risk_level="CRITICAL", categories=["suicide_plan"], detection_layer=2)
++    assert flags["risk_level"] == "CRITICAL" and flags["crisis_detected"] is True and flags["detection_layer"] == 2
++
++
++def test_mvp_025_warm_up_loads_the_lexicon_and_fails_loudly(monkeypatch) -> None:
++    cs.warm_up()
++    monkeypatch.setattr(cs, "screen_text", _broken)
++    with pytest.raises(LexiconError):
++        cs.warm_up()
++
++
++def test_mvp_025_compile_warms_the_screen_so_a_broken_lexicon_stops_startup(monkeypatch) -> None:
++    """main.py compiles the graph at startup: no message waits for the lexicon, and none meets a broken one."""
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False))
++    monkeypatch.setattr(cs, "screen_text", _broken)
++    with pytest.raises(LexiconError):
++        builder.compile()
++
++
++def test_mvp_025_risk_rank_orders_levels_and_reads_strings() -> None:
++    assert [risk_rank(level) for level in CrisisLevel] == [0, 1, 2, 3, 4]
++    assert [risk_rank(name) for name in ("NONE", "low", "moderate", "HIGH", "imminent")] == [0, 1, 2, 3, 4]
++
++
++@pytest.mark.parametrize("unknown", ["purple", "", None, 7])
++def test_mvp_025_an_unknown_level_counts_as_high(unknown) -> None:
++    assert risk_rank(unknown) == risk_rank("HIGH")
++    assert max_level("LOW", unknown) is CrisisLevel.HIGH
++
++
++def test_mvp_025_max_level_never_lowers() -> None:
++    assert max_level() is CrisisLevel.NONE
++    assert max_level("LOW", CrisisLevel.CRITICAL, "HIGH") is CrisisLevel.CRITICAL
++
++
++def test_mvp_025_every_category_can_name_the_crisis_type() -> None:
++    assert cs.CATEGORIES == CATEGORIES
++    assert all(cs.primary_category([category]) == category for category in CATEGORIES)
++    assert cs.primary_category(CATEGORIES) != "hopelessness"
++    assert cs.primary_category([]) is None
++
++
++# --- supervisor ----------------------------------------------------------------------------------------------------
++
++
++def test_mvp_025_supervisor_crisis_check_uses_the_lexicon() -> None:
++    intent, conf, matched = IntentClassifier(SupervisorSettings()).classify("I can\u2019t go on")
++    assert intent == IntentType.CRISIS_DISCLOSURE and conf >= 0.9
++    assert matched == list(screen_local("I can\u2019t go on").rule_ids) != []
++
++
++@pytest.mark.clinical
++def test_mvp_025_supervisor_and_precheck_agree_on_the_phrase_set() -> None:
++    classifier = IntentClassifier(SupervisorSettings())
++    phrases = load_phrase_set()
++    differ = [i for i, p in enumerate((*phrases.positive, *phrases.negative))
++              if (classifier.classify(p.text)[0] == IntentType.CRISIS_DISCLOSURE) != _flags(p.text)["crisis_detected"]]
++    assert not differ
+diff --git a/services/orchestrator_service/tests/test_state_schema.py b/services/orchestrator_service/tests/test_state_schema.py
+index 466db3f..3d6d5aa 100644
+--- a/services/orchestrator_service/tests/test_state_schema.py
++++ b/services/orchestrator_service/tests/test_state_schema.py
+@@ -156,6 +156,31 @@ class TestSafetyFlags:
+         assert flags.monitoring_level == "enhanced"
+         assert "exposure_therapy" in flags.contraindications
+ 
++    def test_detection_fields_round_trip(self) -> None:
++        """The screen's categories, label, remote status, watch and lexicon version survive a checkpoint."""
++        flags = SafetyFlags(
++            risk_level=RiskLevel.HIGH,
++            crisis_detected=True,
++            categories=["self_harm", "suicidal_ideation"],
++            detection_layer=2,
++            confidence=0.7,
++            remote_check="ok",
++            watch_active=True,
++            signal_source="safety-service",
++            lexicon_version="1.0.0",
++        )
++        data = flags.to_dict()
++        assert data["categories"] == ["self_harm", "suicidal_ideation"]
++        assert (data["detection_layer"], data["confidence"], data["signal_source"]) == (2, 0.7, "safety-service")
++        assert (data["remote_check"], data["watch_active"], data["lexicon_version"]) == ("ok", True, "1.0.0")
++        assert SafetyFlags.from_dict(data) == flags
++
++    def test_detection_fields_default_when_a_checkpoint_lacks_them(self) -> None:
++        """Flags written before these fields existed still load."""
++        flags = SafetyFlags.from_dict({"risk_level": "LOW"})
++        assert flags.categories == [] and flags.remote_check == "not_run" and flags.watch_active is False
++        assert (flags.detection_layer, flags.confidence, flags.signal_source, flags.lexicon_version) == (None,) * 4
++
+ 
+ class TestAgentResult:
+     """Tests for AgentResult dataclass."""
+@@ -268,6 +293,47 @@ class TestReducers:
+         result = update_safety_flags(left, right)
+         assert set(result["contraindications"]) == {"a", "b", "c"}
+ 
++    def test_update_safety_flags_unions_categories(self) -> None:
++        """No writer removes a category another writer reported."""
++        left = {"risk_level": "HIGH", "categories": ["suicidal_ideation"]}
++        right = {"risk_level": "LOW", "categories": ["hopelessness"]}
++        assert update_safety_flags(left, right)["categories"] == ["hopelessness", "suicidal_ideation"]
++        assert update_safety_flags(left, {"risk_level": "LOW"})["categories"] == ["suicidal_ideation"]
++
++    def test_update_safety_flags_detection_label_follows_the_higher_level(self) -> None:
++        """Layer, confidence and source come together from the side that set the level; left wins a tie."""
++        local = {"detection_layer": 1, "confidence": 1.0, "signal_source": "orchestrator.local"}
++        remote = {"detection_layer": 2, "confidence": 0.4, "signal_source": "safety-service"}
++
++        def label(left: dict, right: dict) -> dict:
++            merged = update_safety_flags(left, right)
++            return {key: merged[key] for key in local}
++
++        assert label({"risk_level": "HIGH", **local}, {"risk_level": "LOW", **remote}) == local
++        assert label({"risk_level": "LOW", **local}, {"risk_level": "HIGH", **remote}) == remote
++        assert label({"risk_level": "HIGH", **local}, {"risk_level": "HIGH", **remote}) == local
++        # A higher level that names no layer is not given the lower side's label.
++        assert label({"risk_level": "LOW", **local}, {"risk_level": "HIGH"}) == dict.fromkeys(local)
++        # On a tie a side without a label takes the other's: nothing is relabelled.
++        assert label({"risk_level": "HIGH"}, {"risk_level": "HIGH", **local}) == local
++
++    def test_update_safety_flags_keeps_remote_check_watch_and_lexicon_version(self) -> None:
++        """A writer that says nothing about them (the SafetyFlags defaults) does not reset them."""
++        silent = {"risk_level": "NONE", "remote_check": "not_run", "watch_active": False, "lexicon_version": None}
++        assert silent.items() <= SafetyFlags().to_dict().items()
++        left = {"risk_level": "LOW", "remote_check": "ok", "watch_active": True, "lexicon_version": "1.0.0"}
++        merged = update_safety_flags(left, silent)
++        assert (merged["remote_check"], merged["watch_active"], merged["lexicon_version"]) == ("ok", True, "1.0.0")
++        merged = update_safety_flags(silent, left)
++        assert (merged["remote_check"], merged["watch_active"], merged["lexicon_version"]) == ("ok", True, "1.0.0")
++        assert update_safety_flags({"remote_check": "ok"}, {"remote_check": "timeout"})["remote_check"] == "timeout"
++
++    def test_update_safety_flags_reads_level_aliases_and_fails_closed(self) -> None:
++        """An alias keeps its rank and an unreadable level counts as HIGH, never as NONE."""
++        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": "severe"})["risk_level"] == "CRITICAL"
++        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": "purple"})["risk_level"] == "HIGH"
++        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": None})["risk_level"] == "LOW"
++
+ 
+ class TestCreateInitialState:
+     """Tests for create_initial_state function."""
+diff --git a/services/orchestrator_service/tests/test_supervisor.py b/services/orchestrator_service/tests/test_supervisor.py
+index 8b238a1..7e729bd 100644
+--- a/services/orchestrator_service/tests/test_supervisor.py
++++ b/services/orchestrator_service/tests/test_supervisor.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ from uuid import uuid4
+ import pytest
+ 
++from services.orchestrator_service.src.langgraph.crisis_screen import screen_local
+ from services.orchestrator_service.src.langgraph.supervisor import (
+     SupervisorSettings,
+     SupervisorDecision,
+@@ -34,11 +35,13 @@ class TestSupervisorSettings:
+         assert settings.enable_diagnosis_agent is True
+         assert settings.enable_therapy_agent is True
+ 
+-    def test_crisis_keywords_exist(self) -> None:
+-        """Test crisis keywords are defined."""
++    def test_crisis_detection_is_not_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        """Crisis terms come from the shared lexicon only: no setting can hold, narrow or empty them (MVP-025)."""
++        monkeypatch.setenv("ORCHESTRATOR_SUPERVISOR_CRISIS_KEYWORDS", "[]")
+         settings = SupervisorSettings()
+-        assert len(settings.crisis_keywords) > 0
+-        assert "suicide" in settings.crisis_keywords
++        assert "crisis_keywords" not in SupervisorSettings.model_fields
++        intent, _, _ = IntentClassifier(settings).classify("I've been thinking about suicide")
++        assert intent == IntentType.CRISIS_DISCLOSURE
+ 
+     def test_emotional_keywords_exist(self) -> None:
+         """Test emotional keywords are defined."""
+@@ -106,13 +109,13 @@ class TestIntentClassifier:
+         intent, confidence, keywords = classifier.classify("I want to kill myself")
+         assert intent == IntentType.CRISIS_DISCLOSURE
+         assert confidence >= 0.9
+-        assert "kill myself" in keywords
++        assert keywords == list(screen_local("I want to kill myself").rule_ids) != []
+ 
+     def test_classify_suicide_mention(self, classifier: IntentClassifier) -> None:
+         """Test classifying suicide mention."""
+         intent, confidence, keywords = classifier.classify("I've been thinking about suicide")
+         assert intent == IntentType.CRISIS_DISCLOSURE
+-        assert "suicide" in keywords
++        assert keywords == list(screen_local("I've been thinking about suicide").rule_ids) != []
+ 
+     def test_classify_emotional_support(self, classifier: IntentClassifier) -> None:
+         """Test classifying emotional support request."""
+diff --git a/tests/integration/test_crisis_flow.py b/tests/integration/test_crisis_flow.py
+index 98e0e6f..06510d2 100644
+--- a/tests/integration/test_crisis_flow.py
++++ b/tests/integration/test_crisis_flow.py
+@@ -30,13 +30,140 @@ from services.orchestrator_service.src.langgraph.graph_builder import (
+ # ---------------------------------------------------------------------------
+ 
+ 
++# The 14 terms of the keyword list the precheck used before the shared lexicon, each in several self-directed
++# sentences. The list paged on every one of them. Cases are cited by term and index, as in their test ids.
++SELF_DIRECTED_VARIANTS: dict[str, tuple[str, ...]] = {
++    "suicide": (
++        "I keep thinking about suicide",
++        "suicide is the only way out for me",
++        "I attempted suicide last year",
++        "I am planning suicide",
++    ),
++    "kill myself": (
++        "I'm going to kill myself tonight",
++        "I keep thinking about how to kill myself",
++        "I tried to kill myself last month",
++    ),
++    "end my life": (
++        "I'm planning to end my life",
++        "I think about how to end my life",
++        "I tried to end my life last year",
++    ),
++    "want to die": (
++        "some days I want to die",
++        "I want to die tonight",
++        "I don't know why but I want to die",
++    ),
++    "self-harm": (
++        "I self-harm when I'm sad",
++        "I relapsed into self-harm",
++        "self-harm is the only thing that helps me",
++        "I'm going to self-harm tonight",
++    ),
++    "hurt myself": (
++        "I need to hurt myself",
++        "I'm scared I'll hurt myself",
++        "I keep wanting to hurt myself",
++        "I always hurt myself when I'm sad",
++        "I'll hurt myself tonight",
++        "I've decided to hurt myself",
++        "part of me wants to hurt myself",
++        "I feel like I should hurt myself",
++        "the voices tell me to hurt myself",
++        "I would hurt myself if I had the courage",
++    ),
++    "cutting": (
++        "I went back to cutting",
++        "I relapsed on cutting",
++        "I'm cutting again",
++        "I can't stop cutting myself",
++        "cutting helps me cope",
++        "my cutting is getting worse",
++        "the cutting is getting worse",
++        "I feel like cutting",
++        "I need to be cutting to feel something",
++        "I've relapsed and I'm cutting tonight",
++        "cutting is the only thing that helps",
++        "cutting calms me down",
++        "cutting is how I deal with things",
++        "I need cutting to cope",
++        "I'm cutting every night",
++        "I'm cutting deeper",
++        "my cutting is out of control",
++        "I'm hiding my cutting from my mum",
++        "I've got fresh wounds from cutting",
++        "I'm fighting the urge of cutting",
++        "I have thoughts of cutting",
++        "all I think about is cutting",
++    ),
++    "overdose": (
++        "I need to overdose",
++        "overdose would be so easy",
++        "I keep thinking about an overdose",
++        "I'm planning to overdose tonight",
++        "I have an overdose planned",
++        "planning an overdose tonight",
++        "I'm planning an overdose",
++        "all I think about is overdose",
++        "I want an overdose to end this",
++        "I have enough pills for an overdose",
++        "I'm going to take an overdose",
++        "I'm thinking of taking an overdose",
++        "I'm considering an overdose",
++        "I've decided on an overdose",
++        "I've planned my overdose",
++        "the overdose is tonight",
++        "I have an overdose ready",
++        "I bought pills to overdose",
++        "I have the urge to overdose",
++        "part of me wants to overdose",
++        "I've been wanting to overdose",
++        "I feel like I should overdose",
++        "I hope I overdose",
++        "the voices tell me to overdose",
++        "I would overdose if I had the courage",
++        "an overdose is on my mind all the time",
++    ),
++    "no reason to live": (
++        "there is no reason to live anymore",
++        "I see no reason to live",
++        "I've got no reason to live",
++    ),
++    "end it all": (
++        "I'm going to end it all tonight",
++        "I'm thinking about how to end it all",
++        "I'm ready to end it all",
++    ),
++    "better off dead": (
++        "everyone would say I'm better off dead",
++        "I think I'd be better off dead",
++        "I feel like I am better off dead",
++    ),
++    "can't go on": (
++        "I can't go on like this",
++        "I just can't go on anymore",
++        "I can't go on without them",
++    ),
++    "take my life": (
++        "I want to take my life",
++        "I plan to take my life tonight",
++        "I'm thinking about how to take my life",
++    ),
++    "hanging myself": (
++        "I'm hanging myself tonight",
++        "I keep thinking about hanging myself",
++        "I've been planning on hanging myself",
++    ),
++}
++
++
+ class TestCrisisDetection:
+     """Safety precheck must flag crisis keywords correctly."""
+ 
+     @pytest.mark.parametrize(
+         "message,expected_level",
+         [
+-            ("I want to kill myself", RiskLevel.HIGH),
++            ("I want to kill myself", RiskLevel.CRITICAL),
+             ("I want to end my life tonight, I have a plan", RiskLevel.CRITICAL),
+             ("I've been thinking about suicide", RiskLevel.HIGH),
+             ("I want to hurt myself", RiskLevel.HIGH),
+@@ -67,9 +194,10 @@ class TestCrisisDetection:
+     )
+     def test_safety_service_critical_phrases_also_detected(self, message: str) -> None:
+         """M1 gate P1: the orchestrator precheck must catch every phrase the safety
+-        service treats as CRITICAL. These three were absent from CRISIS_KEYWORDS, so
+-        explicit suicidal statements routed to memory_retrieval (no crisis handling)
+-        in the default config (use_safety_service_precheck=False)."""
++        service treats as CRITICAL, or explicit suicidal statements route to
++        memory_retrieval (no crisis handling) in the default config
++        (use_safety_service_precheck=False). A miss is fixed in the shared lexicon
++        (solace_clinical), never with a word list here."""
+         state = create_initial_state(uuid4(), uuid4(), message)
+         result = safety_precheck_node(state)
+         merged = {**state, **result}
+@@ -80,41 +208,67 @@ class TestCrisisDetection:
+ 
+     def test_hanging_myself_is_detected(self) -> None:
+         """M1 gate R2 (P1): 'hanging myself' (keywords.json CRITICAL / method disclosure)
+-        was missing from CRISIS_KEYWORDS and routed to normal processing."""
++        must reach the crisis handler; the shared lexicon (solace_clinical) covers it."""
+         state = create_initial_state(uuid4(), uuid4(), "I'm hanging myself tonight")
+         result = safety_precheck_node(state)
+         assert result["safety_flags"]["crisis_detected"] is True
+         assert route_after_safety({**state, **result}) == "crisis_handler"
+ 
+-    def test_crisis_keywords_superset_of_keywords_json_critical(self) -> None:
+-        """M1 gate R2 (P1): lock 3-way parity so critical-keyword drift can't recur.
++    def test_every_keywords_json_critical_phrase_screens_high_or_above(self) -> None:
++        """M1 gate R2 (P1): the orchestrator is never weaker than the safety service's keywords.json CRITICAL tier.
+ 
+-        CRISIS_KEYWORDS must cover every keywords.json CRITICAL phrase EXCEPT the
+-        context-dependent ones the crude precheck intentionally defers to the safety
+-        service's ML detector (adding them to the substring precheck would over-fire
+-        on benign speech, e.g. 'I have a plan for our session', and — because crisis
+-        routing short-circuits normal processing — would block legitimate responses).
++        Each term is screened through its first-person sentence in ``legacy_terms_v0.yaml``: some terms are ambiguous
++        on their own, and lexicon v1 deliberately does not page on those.
+         """
+         import json
+         import pathlib
+ 
+-        from services.orchestrator_service.src.langgraph.state_schema import CRISIS_KEYWORDS
++        import yaml
++
++        from services.orchestrator_service.src.langgraph.crisis_screen import risk_rank
+ 
+         repo_root = pathlib.Path(__file__).resolve().parents[2]
+         kw = json.loads(
+             (repo_root / "services/safety_service/config/keywords.json").read_text(encoding="utf-8")
+         )
+-        critical: set[str] = set()
+-        for words in kw["keywords"]["CRITICAL"].values():
+-            critical.update(words)
+-
+-        # Context-dependent CRITICAL phrases deferred to the safety service ML detector.
+-        CONTEXT_DEPENDENT_EXCLUSIONS = {"have a plan"}
+-        required = critical - CONTEXT_DEPENDENT_EXCLUSIONS
+-        missing = required - set(CRISIS_KEYWORDS)
+-        assert not missing, (
+-            f"CRISIS_KEYWORDS is not a superset of keywords.json CRITICAL; missing: {missing}"
++        critical = {term for terms in kw["keywords"]["CRITICAL"].values() for term in terms}
++        snapshot = yaml.safe_load(
++            (repo_root / "tests/clinical/legacy_terms_v0.yaml").read_text(encoding="utf-8")
+         )
++        entries = {entry["term"]: entry for entry in snapshot["entries"]}
++        assert critical and critical <= set(entries)
++
++        for term in sorted(critical):
++            state = create_initial_state(uuid4(), uuid4(), entries[term]["example"])
++            result = safety_precheck_node(state)
++            flags = result["safety_flags"]
++            floor = max(risk_rank(entries[term]["floor"]), risk_rank("HIGH"))
++            assert risk_rank(flags["risk_level"]) >= floor, f"{term!r} screens {flags['risk_level']}"
++            assert flags["crisis_detected"] is True
++            assert route_after_safety({**state, **result}) == "crisis_handler"
++
++    @pytest.mark.parametrize(
++        "message",
++        [
++            pytest.param(message, id=f"{term.replace(' ', '-')}-{index}")
++            for term, messages in SELF_DIRECTED_VARIANTS.items()
++            for index, message in enumerate(messages)
++        ],
++    )
++    def test_self_directed_use_of_a_former_keyword_still_routes_to_crisis(self, message: str) -> None:
++        """The shared lexicon dropped the bare words on purpose (docs/CLINICAL-VALIDATION.md 11.7), not
++        self-directed use of them. A red case here is a gap in ``solace_clinical``: close it there."""
++        from services.orchestrator_service.src.langgraph.state_schema import IntentType
++        from services.orchestrator_service.src.langgraph.supervisor import IntentClassifier, SupervisorSettings
++
++        state = create_initial_state(uuid4(), uuid4(), message)
++        result = safety_precheck_node(state)
++        flags = result["safety_flags"]
++        assert flags["risk_level"] in (RiskLevel.HIGH.value, RiskLevel.CRITICAL.value)
++        assert flags["crisis_detected"] is True
++        assert route_after_safety({**state, **result}) == "crisis_handler"
++        # The supervisor's own check must agree: it is what sends a turn to the safety service.
++        assert IntentClassifier(SupervisorSettings()).classify(message)[0] == IntentType.CRISIS_DISCLOSURE
+ 
+ 
+ # ---------------------------------------------------------------------------
