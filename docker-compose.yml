@@ -240,7 +240,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # WS-03.F3: in every profile. A broker that creates a topic by itself gives it one partition for good when a
+      # producer or consumer comes before ensure_topics (solace.safety needs 4). Topics come from TOPIC_CONFIGS only.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       # MVP-045: without it the broker starts with -Xmx1G, more than its strict limit; 512m heap plus
       # JVM overhead fits the strict 1g limit.
       KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"

@@ -385,3 +385,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.7) WS-04.8: call get_phi_codec(strict=spec_is_strict(spec)). The PHIConfigError text names variables or settings fields, never values, and is safe to log.
 - [ ] (from WS-09.7) All adopters (WS-10.10, 14.10, 15.8, 16.8, 16.9, 17.5, 18.4, 08.x): field is always table.column, so prefer encrypt/decrypt over the row helpers. Never turn a PHIDecryptError into an empty result. Strict refuses existing plaintext rows, so state that for your table.
 - [ ] (from WS-09.7) WS-03 (runbook, D-07): ENCRYPTION_SEARCH_HASH_SALT never rotates; a new value breaks every search hash.
+- [ ] (from WS-03.F3) WS-18.9: the same for analytics-service.
+- [ ] (from WS-03.F3) WS-05: ComposeProject (tests/deploy/conftest.py) should pass SOLACE_IMAGE_TAG through so a lane does not retag :dev.
+- [ ] (from WS-03.F3) WS-01.12: the planned test_mvp_269_strict_overlay_disables_topic_auto_create reads only docker-compose.prod.yml, which sets nothing; it must read the merged strict render.
+- [ ] (from WS-03.F3) WS-06 (src/solace_events/service_plane.py): _ensure_topics ends for good after its first success. When the lag sample reports a missing registry topic (TopicNotFound), run ensure_topics again, so that no service restart is needed.
+- [ ] (from WS-03.F3) Owner of src/solace_testing/e2e.py: kafka_lag runs kafka-consumer-groups in the kafka container with the broker's 512m heap; pass a small KAFKA_HEAP_OPTS.
+- [ ] (from WS-03.F3) Memory service owner: topic_prefix in services/memory_service/src/config.py and MEMORY_DLQ_TOPIC in services/memory_service/src/events.py are unused.

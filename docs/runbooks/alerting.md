@@ -88,6 +88,29 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 - **Whether a failure is new, right after Prometheus itself was down.** Without 5 minutes of history every failure counter above 0 looks new, so its alert fires for 1 hour. Treat it as a real failure that happened before or during the gap.
 - **A failure within seconds of a service restart.** A counter that restarts and returns to the same value between two scrapes shows no change.
 
+## A Kafka topic is missing
+
+Kafka never creates a topic by itself (`KAFKA_AUTO_CREATE_TOPICS_ENABLE` is `"false"` in every profile). Each service that has an event plane creates the missing topics when it starts, and does not look again while it runs. If a topic goes away later, for example because the volume of the broker was replaced, it stays away until a service restarts.
+
+**How it looks.** Kafka is healthy. A service that sends events to the topic logs `outbox_publish_failed_will_retry` with `error_type=TimeoutError`, which does not name the cause. If the topic is `solace.safety`, services also log `event_metrics_sample_failed` with `error_type=TopicNotFound`, and crisis events do not reach notification-service. The events are kept meanwhile.
+
+1. Which topics exist? The list must hold `solace.safety`:
+
+   ```bash
+   docker compose exec -e KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' kafka kafka-topics --bootstrap-server localhost:9092 --list
+   ```
+
+2. If one is missing, restart one service that has an event plane. It creates every missing topic with its configured partitions: `docker compose restart analytics-service`. This service is not needed to answer a person in crisis. If its log still shows `kafka_topics_not_ensured`, Kafka refuses it: check the broker.
+3. List the topics again, and check that the backlog goes down: `solace_outbox_oldest_pending_seconds`.
+
+**A topic with too few partitions.** The warning `kafka_topic_has_too_few_partitions` names the topic, and in `expected_partitions` how many it needs. No service alters a topic that exists: add the partitions by hand.
+
+```bash
+docker compose exec -e KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' kafka kafka-topics --bootstrap-server localhost:9092 --alter --topic <name> --partitions <n>
+```
+
+Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the heap size of the broker, and the two do not fit the memory limit of the container.
+
 ## CrisisAlertDeliveryFailed
 
 **Meaning.** Within about the last hour, notification-service tried to page a clinician about a crisis and failed on the channel in the mail, or had no clinician to page. A person may still be waiting, also when the failures have stopped. Metric: `solace_crisis_alert_delivery_total{outcome="failed"}`.
@@ -111,7 +134,8 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 
 1. `docker compose ps kafka` and the Kafka log: is the broker healthy, and is its disk full?
 2. The log of the service in the mail: look for publish errors.
-3. Do all services have a backlog (broker problem), or only one (that service)?
+3. Kafka is healthy, but the log shows `TimeoutError` as the publish error, or `event_metrics_sample_failed` with `error_type=TopicNotFound`? Then the topic is probably missing, and no service creates it again until one restarts: go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
+4. Do all services have a backlog (broker problem), or only one (that service)?
 
 **Escalate** to the on-call clinical lead after 5 minutes if safety-service or orchestrator-service is affected. Never delete rows from `event_outbox`.
 
@@ -149,7 +173,7 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 2. The log of the consuming service around the time of the mail shows the event type and the error.
 3. Fix the cause, then have the message replayed or its work done by hand.
 
-A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. For `outbox:safety-service` and `outbox:orchestrator-service`, assume an undelivered crisis page too.
+A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. For `outbox:safety-service` and `outbox:orchestrator-service`, assume an undelivered crisis page too. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
 
 **Escalate** to the on-call clinical lead at once for `solace-group-notifications` and those two, otherwise to the owner of the service. Never delete the row: it is the only copy of what was missed.
 
@@ -174,7 +198,7 @@ A group `outbox:<service>` is not a consumer: that service could not send the ev
 **First checks**
 
 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="CrisisEventPublishFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
-2. Kafka: `docker compose ps kafka` and its log.
+2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
 
@@ -196,7 +220,7 @@ A group `outbox:<service>` is not a consumer: that service could not send the ev
 **First checks**
 
 1. Is the exporting service up? If `ServiceNotReady` fires for it, work on that first.
-2. If it is up, look for the metric in its `/metrics` answer. If it is absent, the last deploy renamed or dropped it: roll back, or fix the rule and the service together. For `solace_consumer_lag`, first search the service logs for `event_metrics_sample_failed` with `error_type=TopicNotFound`: Kafka has no topic `solace.safety`, so crisis events do not reach notification-service. Create the topic.
+2. If it is up, look for the metric in its `/metrics` answer. If it is absent, the last deploy renamed or dropped it: roll back, or fix the rule and the service together. For `solace_consumer_lag`, first search the service logs for `event_metrics_sample_failed` with `error_type=TopicNotFound`: Kafka has no topic `solace.safety`, so crisis events do not reach notification-service. Go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
 3. Until the metric is back, check by hand what the blind alert watches: open crisis cases, or the notification and safety logs.
 
 **Escalate** to the on-call clinical lead if crisis cases cannot be watched by hand, and to the owner of the exporting service.
