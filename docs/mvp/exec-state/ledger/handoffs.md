@@ -630,3 +630,19 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.15) Owner of src/solace_infrastructure/gdpr/erasure.py: erasure_store_failed logs str(error) for every service, and in the user service the erasure_complete line now comes before the last step (anonymize).
 - [ ] (from WS-14.15) WS-14.16 (replaces the earlier race item): erasing the stores again inside finalize is not enough. (1) finalize locks the users row first (FOR NO KEY UPDATE), erases user_preferences (with the RLS user set) and account_tokens again, then anonymises, all in one transaction. (2) The preferences and account token inserts read the live row in the same statement (INSERT ... SELECT ... FROM users WHERE id = $n AND deleted_at IS NULL FOR SHARE), because the foreign key's own lock does not wait for anonymize. assign_patient_to_clinician and the consent insert have the same short window.
 - [ ] (from WS-14.15) WS-14.17: keep the live-account check in record_consent when that method is rewritten.
+- [ ] (from WS-16.F2) WS-12.3 (lexicon): SI-END-IT-INTENT gives a false CRITICAL on an ordinary sentence (see concerns).
+- [ ] (from WS-16.F2) WS-16.5: /extract-symptoms returns the indicators but still raises no event, and returns none when no extractor is configured (main.py always configures one). The event quote and the step 1 summary that it planned to clean are already done here.
+- [ ] (from WS-16.F2) WS-16.3: an exception in steps 2 to 4 of a crisis turn still ends in a 500 after the event went out, and the session does not record the crisis; a crisis message sent to another user's session is refused before the screen; the reply text of a crisis turn is unchanged.
+- [ ] (from WS-16.F2) WS-16.10: decide whether temporal_info may keep matched fragments of the message.
+- [ ] (from WS-16.F2) WS-13.8: an unclassified crisis arrives with empty trigger_indicators and reads 'none reported'; it should read as not classified.
+- [ ] (from WS-16.F2) WS-16.20: use a closed list for LLM symptom names, and stop logging error=str(e) for a failed LLM call in services/diagnosis_service/src/domain/differential.py (two places, not a declared file).
+- [ ] (from WS-16.F2) WS-16.3: a Redis failure while the session loads, before the screen, ends in a 500 without a flag.
+- [ ] (from WS-16.F2) WS-16.10: temporal_info values are now closed, lower-case values and can be attached to symptoms. The earlier hand-off about ruling 6 is withdrawn.
+- [ ] (from WS-16.F2) WS-16.3: bound the Redis calls of a turn, and stop a repeated message from raising its flag events again.
+- [ ] (from WS-16.F2) Orchestrator: docker-compose.yml sets ORCHESTRATOR_AGENT_TIMEOUT_SECONDS to 8, which no code reads yet. Once it is read, it is shorter than the diagnosis service's 10 s reasoning chain.
+- [ ] (from WS-08.2) WS-08.4: api_deps.py no longer has detail=str(e); auth.py and jwt_service.py still put str(e) in logs or results.
+- [ ] (from WS-08.2) WS-08.5: use api_deps.in_strict_environment() for can_refresh, and replace the 'Token has been revoked' text match in refresh_token with an exception type.
+- [ ] (from WS-08.2) WS-11.15: document INVALID_CREDENTIALS (401), EMAIL_NOT_VERIFIED (403), INVALID_VERIFICATION_TOKEN (400) and VERIFICATION_UNAVAILABLE (503).
+- [ ] (from WS-08.2) WS-14: UserService.verify_email should answer VERIFICATION_FAILED when no token store is wired, and success when only the event publish fails after the commit.
+- [ ] (from WS-08.2) WS-08.5 or WS-14: in login, a store failure in replace_password_hash should not turn a right password into a 500.
+- [ ] (from WS-08.2) WS-11.15: document that an empty, over-long or not encodable login field is a 422 VALIDATION_ERROR.

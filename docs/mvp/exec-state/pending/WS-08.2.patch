@@ -1,0 +1,1043 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.2-report.md b/docs/mvp/exec-state/reports/WS-08.2-report.md
+new file mode 100644
+index 0000000..cb41385
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.2-report.md
+@@ -0,0 +1,108 @@
++# WS-08.2 report: login verification gate and emailed-token verify-email (MVP-213, MVP-219)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree `7108962da2b239c02fad68b3d1527d20a08210d0`.
++
++## What changed
++
++- `services/user-service/src/api_auth.py`
++  - `login`: unknown account, then blocked for any reason but verification, then the password (all 401
++    `INVALID_CREDENTIALS`, one shared answer), then the strict verification gate (403 `EMAIL_NOT_VERIFIED`). The gate is
++    before the rehash, the login record and the session, so it writes nothing.
++  - `verify_email`: body `{token, user_id?}` or the legacy query; the body wins, field by field. A failed store is 503
++    `VERIFICATION_UNAVAILABLE`, any other failure 400 `INVALID_VERIFICATION_TOKEN`, no token 422.
++  - No exception text in answers or logs. The refresh reuse check compares the whole message (see ruling 3).
++- `services/user-service/src/api_deps.py`: `in_strict_environment()` (`USER_SERVICE_ENV` or the bare `ENVIRONMENT`),
++  `token_error_message()`, used by `get_current_user`. `TokenResponse` was already here.
++- New `services/user-service/tests/identity_testkit.py` and `services/user-service/tests/test_mvp_213_login_verification_gate.py`.
++- `services/user-service/tests/test_ws14_f2_column_updates.py` and its `_pg` twin: `NO_LOGIN` and `_login` read
++  `detail["code"]`; no assertion removed.
++- `test_api.py`: no edit needed. `snapshots.log`: written by the checkpoint tool.
++
++## RED (before the change)
++
++`19 failed, 3 passed`. Staging and `USER_SERVICE_ENV`-only: 200 with tokens. Production: 401 instead of 403. Locked pending
++account and wrong password: `UNAUTHORIZED` instead of `INVALID_CREDENTIALS`. Body-only verify-email: 422. Forged
++refresh token: the victim's sessions fell from 1 to 0. The 3 that passed are regressions: the development login, the
++422 cases, "Token has expired".
++Since WS-08.1 a locked pending account already gets no tokens, so its RED is only the code.
++
++After the first implementation the log test failed once (`ValidationError` instead of `RuntimeError`): the test patched
++`KeyManager`, but `AuthSettings()` fails first. The test now patches `AuthSettings`. The long query token in the 422 test
++also got a `user_id`, so that it tests the length.
++
++## GREEN and regression
++
++- New file: `22 passed`.
++- `services/user-service/tests`: `756 passed`.
++- `tests/realinfra/accounts-roster-consent-erasure` with `SOLACE_REQUIRE_REALINFRA=1`: `129 passed`.
++- `tests/bootstrap/test_service_conformance.py`: `21 passed`.
++- 13 mutants on a copy (each environment name ignored, `email_verified` ignored, lock let through, gate before the password,
++  503 as 400, query wins, body id ignored, loose or no reuse match, message quotes the token, no length bounds): each fails
++  at least one test; the unchanged copy passes.
++- Ruff: no new kind of finding in the source files; the two new files are clean. mypy is not installed.
++
++## Proposed rulings
++
++1. An ACTIVE account whose address is not verified is refused in strict too - no code path creates one, and the gate should
++   fail closed; the verify link still works for it - cost if wrong: one condition.
++2. `api_deps.py` `detail=str(e)` is fixed here, not in WS-08.4 - the controller note names it and it shares the helper -
++   cost if wrong: none for 08.4, which edits another branch of the same function.
++3. The refresh reuse check matches exactly `Token has been revoked` instead of any text with "revoke" - an unsigned token
++   with `alg: "revoke..."` made `Unsupported algorithm: revoke...`, so anyone who knew a user id could end that user's
++   sessions - cost if wrong: if that message in `jwt_service.py` changes, reuse is not detected (two tests fail).
++4. Every token error but expiry reads "Invalid token" (also a bad header, a wrong type, a revoked token) - the text can
++   quote the token - cost if wrong: clients lose a hint until WS-08.5 adds its codes.
++
++## Hand-offs
++
++- WS-08.4: `api_deps.py` no longer has `str(e)`; `auth.py` and `jwt_service.py` still do.
++- WS-08.5: use `api_deps.in_strict_environment()` for `can_refresh`; replace the message match with an exception type.
++- WS-11.15: document `INVALID_CREDENTIALS`, `EMAIL_NOT_VERIFIED`, `INVALID_VERIFICATION_TOKEN`, `VERIFICATION_UNAVAILABLE`.
++- WS-14 (`domain/service.py` `verify_email`): without a token store it answers `INVALID_TOKEN`, so the user reads a 400, not a
++  503; and if the event publish fails after the commit it answers `VERIFICATION_FAILED`, so the user reads a 503 although
++  the address is verified (login then works).
++
++## Not verified
++
++- No full stack or E2E run. `src/solace_testing/e2e.py` still uses the query form, which stays supported.
++
++## Fix round 1
++
++Review `WS-08.2-R0`: 5 findings, all closed. Changed: `api_auth.py`, `identity_testkit.py`, the `test_mvp_213` file and the
++`_pg` f2 file (one new test there; no assertion removed).
++
++- SPEC-1 (`the_gate_writes_nothing` could not fail): the test compares with a copy read before the request. For the
++  class, `seed_user` in the test kit now returns a copy, so no later WS-08 test can compare a stored row with itself.
++- SPEC-2: new test, `ALREADY_VERIFIED` is 400 `INVALID_VERIFICATION_TOKEN`.
++- SPEC-3: the gate test runs both halves: ACTIVE with an unverified address, and PENDING_VERIFICATION with a verified one.
++- IMPORTANT-1 (a lone surrogate in the password told accounts apart): `LoginRequest.password` is 1 to 1024 characters and
++  `email` 1 to 255, so such a value is a 422 before the account lookup. Tested for active, pending, locked, suspended,
++  inactive and unknown addresses: same status and same body.
++- MINOR-1 (the 403 confirmed the password of an account locked meanwhile): before the 403 the gate reads the account again,
++  without a write. Locked, suspended, deleted or a store that fails: 401 `INVALID_CREDENTIALS`. The store case is there
++  because a wrong password is also a 401 when the store fails.
++
++RED:
++
++- Current code, IMPORTANT-1 and MINOR-1: `13 failed, 24 passed` in the `test_mvp_213` file (surrogate: 400 for some accounts and
++  401 for others; account changed or store failed: 403).
++- SPEC-1 to SPEC-3 are test gaps in correct code, so their RED is a mutant on a copy: gate after the rehash, gate after the
++  login record, 503 for all but `INVALID_TOKEN`, each half of the gate condition removed. Each fails exactly the test
++  meant for it. 6 more mutants of the new code (no length bound, no second read, and its branches) fail too; the
++  unchanged copy passes.
++- Postgres, on a copy without the second read: `3 failed, 1 passed` (locked, suspended, erased answer 403).
++
++GREEN: `test_mvp_213` file `37 passed`; `services/user-service/tests` `771 passed`; `tests/realinfra/accounts-roster-consent-erasure` with
++`SOLACE_REQUIRE_REALINFRA=1` `133 passed`; `tests/bootstrap/test_service_conformance.py` `21 passed`. Ruff: 11 findings in
++`api_auth.py`, the same number as at the base; the test files are clean.
++
++Proposed ruling 5: an empty, over-long or not encodable login field is a 422, no longer a 401 - the answer is the same for every
++address and nothing is looked up or counted - cost if wrong: two field bounds.
++
++Open points:
++
++- The second read does not make the check atomic: a right guess that reads before the fifth failure is written still gets
++  the 403. That is the limit WS-08.1 has for verified accounts, whose success is also accepted until the lock is written.
++- Not fixed, older than this task: when the password needs a new hash, `replace_password_hash` can raise if the store
++  fails, and the login is then a 500 where a wrong password is a 401. It needs a failing store and an old hash. For WS-08.5
++  or WS-14.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 53c7e81..f054196 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -14,10 +14,11 @@ Architecture Layer: Presentation
+ from __future__ import annotations
+ 
+ import time
+-from typing import Any
++from typing import Annotated, Any
+ from uuid import UUID
+ 
+-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
++from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
++from fastapi.exceptions import RequestValidationError
+ from pydantic import BaseModel, Field, field_validator
+ import structlog
+ 
+@@ -41,6 +42,8 @@ from .api_deps import (
+     get_session_manager,
+     get_user_repository,
+     get_user_service,
++    in_strict_environment,
++    token_error_message,
+     user_to_response,
+ )
+ from .oauth import oauth_router
+@@ -82,6 +85,31 @@ def _constant_time_dummy_verify(password_service: PasswordService, password: str
+         pass
+ 
+ 
++# The reason ``User.can_login`` gives for an account that only lacks a verified address.
++_VERIFICATION_REQUIRED = "Email verification required"
++
++
++def _invalid_credentials() -> HTTPException:
++    """The one answer to a refused login, whatever the reason: it must not tell the reasons apart."""
++    return HTTPException(
++        status_code=status.HTTP_401_UNAUTHORIZED,
++        detail={"code": "INVALID_CREDENTIALS", "message": "Invalid email or password"},
++    )
++
++
++async def _blocked_since_read(user_repository: UserRepository, user_id: UUID) -> bool:
++    """Whether the account was locked, stopped or deleted since the login read it; if the store fails, assume so."""
++    try:
++        user = await user_repository.get_by_id(user_id)
++    except Exception as e:
++        logger.error("login_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
++        return True
++    if user is None:
++        return True
++    can_login, error = user.can_login()
++    return not can_login and error != _VERIFICATION_REQUIRED
++
++
+ # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
+ # The per-IP limit (solace_security.rate_limit, route auth-resend, 5 a minute) does NOT stop a
+ # distributed bomb aimed at ONE victim address — an attacker rotating source IPs can still
+@@ -153,9 +181,19 @@ class RegisterRequest(BaseModel):
+ 
+ 
+ class LoginRequest(BaseModel):
+-    """User login request."""
+-    email: str = Field(..., description="User email")
+-    password: str = Field(..., description="Password")
++    """User login request.
++
++    The lengths also refuse a lone surrogate, which the password hasher cannot take. It must fail here, before the
++    account is looked up: later, only an account that exists would answer with an error.
++    """
++    email: str = Field(..., min_length=1, max_length=255, description="User email")
++    password: str = Field(..., min_length=1, max_length=1024, description="Password")
++
++
++class VerifyEmailRequest(BaseModel):
++    """The token of the emailed link; the user ID is optional because the token already names its user."""
++    token: str = Field(..., min_length=1, max_length=512, description="Verification token")
++    user_id: UUID | None = Field(default=None, description="User ID, when the link carries it")
+ 
+ 
+ class ResendVerificationRequest(BaseModel):
+@@ -264,6 +302,11 @@ async def login(
+     Authenticate user and return JWT tokens.
+ 
+     Verifies credentials and returns access/refresh token pair.
++
++    Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
++    password: all 401 INVALID_CREDENTIALS. An unverified address is then a 403 EMAIL_NOT_VERIFIED in staging and
++    production. It comes after the password, so that only the account's owner learns it, and only if the account is
++    still not blocked.
+     """
+     # Find user by email
+     user = await user_repository.get_by_email(request_data.email.lower())
+@@ -271,39 +314,39 @@ async def login(
+         # P2-11: equalize timing with the wrong-password path (see helper) so a missing
+         # account is indistinguishable from a wrong password by response latency.
+         _constant_time_dummy_verify(password_service, request_data.password)
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail="Invalid email or password",
+-        )
++        raise _invalid_credentials()
+ 
+     # Check if user can login
+     can_login, error = user.can_login()
+-    if not can_login:
+-        import os
+-        is_production = os.getenv("ENVIRONMENT", "").lower() == "production"
+-        if error == "Email verification required" and not is_production:
+-            logger.warning("login_without_verification", user_id=str(user.user_id),
+-                           hint="Allowed in non-production only")
+-        else:
+-            # P2-11: a blocked account (suspended / unverified-in-prod / locked) must not
+-            # short-circuit before the password hasher — otherwise its response is
+-            # measurably faster than a wrong-password attempt on an ACTIVE account, leaking
+-            # account state by timing. Burn an equalizing dummy verify before the 401.
+-            _constant_time_dummy_verify(password_service, request_data.password)
+-            logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
+-            raise HTTPException(
+-                status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="Invalid email or password",
+-            )
++    if not can_login and error != _VERIFICATION_REQUIRED:
++        # P2-11: a blocked account (suspended / locked / inactive) must not short-circuit
++        # before the password hasher — otherwise its response is measurably faster than a
++        # wrong-password attempt on an ACTIVE account, leaking account state by timing.
++        # Burn an equalizing dummy verify before the 401.
++        _constant_time_dummy_verify(password_service, request_data.password)
++        logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
++        raise _invalid_credentials()
+ 
+     # Verify password
+     result = password_service.verify_password(request_data.password, user.password_hash)
+     if not result.is_valid:
+         await user_service.record_login_attempt(user.user_id, success=False)
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail="Invalid email or password",
+-        )
++        raise _invalid_credentials()
++
++    # Before anything is written: a refused login leaves no new hash, no reset counter and no session.
++    if not can_login or not user.email_verified:
++        if in_strict_environment():
++            # The 403 confirms the password, so parallel guesses must not get it past the lock they caused.
++            if await _blocked_since_read(user_repository, user.user_id):
++                logger.warning("login_refused_account_changed", user_id=str(user.user_id))
++                raise _invalid_credentials()
++            logger.warning("login_blocked", user_id=str(user.user_id), reason=_VERIFICATION_REQUIRED)
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail={"code": "EMAIL_NOT_VERIFIED", "message": "Verify your email address before you log in"},
++            )
++        logger.warning("login_without_verification", user_id=str(user.user_id),
++                       hint="Allowed outside staging and production only")
+ 
+     # Update password hash if migration needed
+     if result.needs_rehash and result.new_hash:
+@@ -316,10 +359,7 @@ async def login(
+     # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
+     # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
+     if not await user_service.record_login_attempt(user.user_id, success=True):
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail="Invalid email or password",
+-        )
++        raise _invalid_credentials()
+ 
+     # Create session
+     session = await session_manager.create_session(
+@@ -372,7 +412,7 @@ async def refresh_token(
+             expected_type=TokenType.REFRESH,
+         )
+     except TokenExpiredError as e:
+-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+     except TokenInvalidError as e:
+         # P2-2 refresh-token reuse detection: verify_token raises this "revoked" error
+         # only AFTER the signature + type checks pass, so a "revoked" message here means a
+@@ -380,8 +420,9 @@ async def refresh_token(
+         # is being REPLAYED. Treat it as a stolen-token signal and revoke the whole family
+         # (all of the user's sessions). A forged/garbage token fails signature first and
+         # raises a different message, so this cannot be abused to revoke a victim's
+-        # sessions with an unsigned token bearing their id.
+-        if "revoke" in str(e).lower():
++        # sessions with an unsigned token bearing their id. The whole text is compared:
++        # other messages quote the unsigned header, so a part of one could be forged.
++        if str(e) == "Token has been revoked":
+             claims = jwt_service.decode_token_unsafe(request_data.refresh_token) or {}
+             uid = claims.get("user_id")
+             if uid:
+@@ -389,8 +430,8 @@ async def refresh_token(
+                     await session_manager.revoke_all_user_sessions(UUID(uid))
+                     logger.warning("refresh_token_reuse_detected_family_revoked", user_id=uid)
+                 except Exception as revoke_err:
+-                    logger.warning("refresh_family_revoke_failed", error=str(revoke_err))
+-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
++                    logger.warning("refresh_family_revoke_failed", error_type=type(revoke_err).__name__)
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+ 
+     try:
+         # Verify user still has at least one active session
+@@ -431,7 +472,7 @@ async def refresh_token(
+     except (TokenExpiredError, TokenInvalidError) as e:
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail=str(e),
++            detail=token_error_message(e),
+         )
+ 
+ 
+@@ -460,7 +501,7 @@ async def logout(
+             token = jwt_service.extract_token_from_header(authorization)
+             await jwt_service.revoke_token(token)
+         except Exception as e:
+-            logger.warning("logout_token_blacklist_failed", error=str(e))
++            logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
+     logger.info("user_logged_out", user_id=str(current_user.user_id))
+     return None
+ 
+@@ -487,7 +528,7 @@ async def revoke_token(
+         # W142-SEC-1: no app-level token-error handler exists (IF-01), so map it here.
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail=str(e),
++            detail=token_error_message(e),
+             headers={"WWW-Authenticate": "Bearer"},
+         )
+     revoked = await jwt_service.revoke_token(token)
+@@ -575,20 +616,39 @@ async def delete_current_user(
+     tags=["Authentication"],
+ )
+ async def verify_email(
+-    user_id: UUID,
+-    token: str,
++    request_data: VerifyEmailRequest | None = None,
++    user_id: UUID | None = None,
++    token: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+     user_service: UserService = Depends(get_user_service),
+ ) -> None:
+-    """Verify user email address."""
++    """Verify user email address.
++
++    Takes the token of the emailed link in a JSON body, or in the legacy ``?user_id=&token=`` query. The body wins.
++    """
++    if request_data is not None:
++        token = request_data.token
++        user_id = request_data.user_id or user_id
++    if token is None:
++        raise RequestValidationError([{"type": "missing", "loc": ("body", "token"), "msg": "Field required"}])
++
+     result = await user_service.verify_email(user_id, token)
+ 
+     if not result.success:
++        if result.error_code == "VERIFICATION_FAILED":
++            # The store failed, so the link may still be good: calling it bad would lock the user out.
++            raise HTTPException(
++                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++                detail={"code": "VERIFICATION_UNAVAILABLE", "message": "Email verification is unavailable, try again later"},
++            )
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+-            detail=result.error or "Failed to verify email",
++            detail={
++                "code": "INVALID_VERIFICATION_TOKEN",
++                "message": "This verification link is invalid, expired or already used",
++            },
+         )
+ 
+-    logger.info("email_verified", user_id=str(user_id))
++    logger.info("email_verified", user_id=str(user_id) if user_id else None)
+ 
+ 
+ @router.post(
+@@ -655,7 +715,7 @@ async def jwks() -> dict[str, Any]:
+     try:
+         return KeyManager.from_settings(AuthSettings()).jwks()
+     except Exception as e:  # never let key config take down the endpoint
+-        logger.warning("jwks_unavailable", error=str(e))
++        logger.warning("jwks_unavailable", error_type=type(e).__name__)
+         return {"keys": []}
+ 
+ 
+diff --git a/services/user-service/src/api_deps.py b/services/user-service/src/api_deps.py
+index c1156b6..69729d2 100644
+--- a/services/user-service/src/api_deps.py
++++ b/services/user-service/src/api_deps.py
+@@ -10,6 +10,7 @@ Architecture Layer: Presentation
+ """
+ from __future__ import annotations
+ 
++import os
+ from datetime import datetime
+ from typing import Annotated
+ from uuid import UUID
+@@ -17,9 +18,12 @@ from uuid import UUID
+ from fastapi import Header, HTTPException, Request, status
+ from pydantic import BaseModel, Field
+ 
++from solace_infrastructure.runtime import is_strict_environment
++
+ from .domain.entities import User
+ from .domain.service import UserService
+ from .infrastructure.jwt_service import (
++    JWTError,
+     JWTService,
+     TokenPayload,
+     TokenType,
+@@ -55,6 +59,16 @@ class UserResponse(BaseModel):
+     last_login: datetime | None = Field(default=None, description="Last login")
+ 
+ 
++def in_strict_environment() -> bool:
++    """Strict when the service's own ``USER_SERVICE_ENV`` OR the bare ``ENVIRONMENT`` is staging or production (D-14)."""
++    return is_strict_environment(os.environ.get("USER_SERVICE_ENV") or "") or is_strict_environment()
++
++
++def token_error_message(error: JWTError) -> str:
++    """What a caller may read about a refused token. The error's own text can quote the token's header."""
++    return "Token has expired" if isinstance(error, TokenExpiredError) else "Invalid token"
++
++
+ # --- Dependencies ---
+ 
+ 
+@@ -145,7 +159,7 @@ async def get_current_user(
+     except (TokenExpiredError, TokenInvalidError) as e:
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail=str(e),
++            detail=token_error_message(e),
+             headers={"WWW-Authenticate": "Bearer"},
+         )
+ 
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+new file mode 100644
+index 0000000..bc50fb4
+--- /dev/null
++++ b/services/user-service/tests/identity_testkit.py
+@@ -0,0 +1,100 @@
++"""WS-08 identity test kit: the user-service identity stack in process (helper module, holds no tests)."""
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from typing import Any
++
++import httpx
++import jwt
++from fastapi import FastAPI
++from fixtures import (
++    InMemoryAccountTokenRepository,
++    InMemoryConsentRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++
++from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
++from src.api_auth import auth_router
++from src.auth import SessionConfig, SessionManager
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
++from src.infrastructure.password_service import PasswordConfig, PasswordService
++
++SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
++PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
++FAST_PASSWORDS = PasswordConfig(argon2_time_cost=1, argon2_memory_cost=8192)
++BASE_URL = "https://auth.example"
++
++
++class IdentityTestState(SimpleNamespace):
++    def increment_stat(self, name: str) -> None:
++        self.stats[name] = self.stats.get(name, 0) + 1
++
++
++def build_identity_state(**overrides: Any) -> IdentityTestState:
++    blacklist = overrides.pop("token_blacklist", None) or InMemoryTokenBlacklist()
++    passwords = overrides.pop("password_service", None) or PasswordService(FAST_PASSWORDS)
++    users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
++    account_tokens = InMemoryAccountTokenRepository()
++    state = IdentityTestState(
++        stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
++        jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
++        user_repository=users, preferences_repository=prefs, consent_repository=consents,
++        account_token_repository=account_tokens,
++        user_service=UserService(user_repository=users, preferences_repository=prefs,
++                                 consent_repository=consents, password_service=passwords,
++                                 account_token_repository=account_tokens),
++        session_manager=SessionManager(SessionConfig(secret_key=SECRET)),
++        oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
++    )
++    for name, value in overrides.items():
++        setattr(state, name, value)
++    return state
++
++
++def build_identity_app(state: IdentityTestState | None = None, **overrides: Any) -> tuple[FastAPI, IdentityTestState]:
++    """The identity routes behind the edge runtime app. A strict ``ENVIRONMENT`` also needs ``CORS_ALLOWED_ORIGINS``."""
++    state = state or build_identity_state(**overrides)
++
++    @asynccontextmanager
++    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++        yield
++
++    spec = ServiceRuntimeSpec(service_name="user-service", environment="test", edge=True)
++    # auth_router carries /api/v1 and the OAuth routes itself; main.ROUTERS mounts it the same way.
++    app = create_service_app(spec, lifespan=lifespan, routers=[(auth_router, "")], title="identity-test")
++    app.state.service = state
++    return app, state
++
++
++def client_for(app: FastAPI, *, base_url: str = BASE_URL) -> httpx.AsyncClient:
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base_url)
++
++
++async def seed_user(state: IdentityTestState, *, email: str = "alice@example.com", password: str = PASSWORD,
++                    role: UserRole = UserRole.USER, status: AccountStatus = AccountStatus.ACTIVE,
++                    verified: bool = True, **fields: Any) -> User:
++    """Store a user and return a copy: the store changes its own row in place, so that row always equals itself."""
++    user = User(email=email, password_hash=state.password_service.hash_password(password), display_name="Test User",
++                role=role, status=status, email_verified=verified, **fields)
++    return (await state.user_repository.save(user)).model_copy()
++
++
++async def login(client: httpx.AsyncClient, *, email: str = "alice@example.com", password: str = PASSWORD,
++                headers: dict[str, str] | None = None) -> dict[str, Any]:
++    response = await client.post("/api/v1/auth/login", json={"email": email, "password": password}, headers=headers)
++    assert response.status_code == 200, response.text
++    return response.json()
++
++
++def claims(token: str) -> dict[str, Any]:
++    return jwt.decode(token, options={"verify_signature": False})
++
++
++def bearer(token: str) -> dict[str, str]:
++    return {"Authorization": f"Bearer {token}"}
+diff --git a/services/user-service/tests/test_mvp_213_login_verification_gate.py b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+new file mode 100644
+index 0000000..1586a88
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+@@ -0,0 +1,410 @@
++"""MVP-213 / MVP-219: strict environments refuse unverified logins, and a lock always holds.
++
++Also the emailed-link form of verify-email, and that no identity answer or log carries exception text."""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import uuid4
++
++import jwt
++import pytest
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    client_for,
++    login,
++    seed_user,
++)
++from structlog.testing import capture_logs
++
++from src.domain.value_objects import AccountStatus
++from src.infrastructure.jwt_service import TokenType
++from src.infrastructure.password_service import PasswordConfig, PasswordService
++
++LOGIN = "/api/v1/auth/login"
++VERIFY = "/api/v1/auth/verify-email"
++REFRESH = "/api/v1/auth/refresh"
++PENDING = {"email": "pending@example.com", "status": AccountStatus.PENDING_VERIFICATION, "verified": False}
++RIGHT = {"email": "pending@example.com", "password": PASSWORD}
++STRICT = [("staging", None), ("production", None), ("development", "staging"), ("development", "production")]
++
++
++@pytest.fixture
++def environment(monkeypatch):
++    """Set the bare ENVIRONMENT and the service's own; a strict app also needs its CORS origins."""
++
++    def set_to(bare: str, own: str | None = None) -> None:
++        monkeypatch.setenv("ENVIRONMENT", bare)
++        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
++        if own is None:
++            monkeypatch.delenv("USER_SERVICE_ENV", raising=False)
++        else:
++            monkeypatch.setenv("USER_SERVICE_ENV", own)
++
++    return set_to
++
++
++def _future() -> datetime:
++    return datetime.now(UTC) + timedelta(minutes=20)
++
++
++# --- The verification gate ---
++
++
++@pytest.mark.parametrize(("bare", "own"), STRICT)
++async def test_mvp_213_unverified_account_cannot_log_in_in_strict_envs(environment, bare, own):
++    environment(bare, own)
++    app, state = build_identity_app()
++    await seed_user(state, **PENDING)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 403
++    assert r.json()["error"]["code"] == "EMAIL_NOT_VERIFIED"
++    assert "access_token" not in r.text
++
++
++async def test_mvp_213_the_gate_writes_nothing(environment):
++    environment("staging")
++    seeded = build_identity_state()
++    user = await seed_user(seeded, **PENDING, login_attempts=2)
++    # Another argon2 cost, so that a login that got past the gate would also migrate the hash.
++    app, state = build_identity_app(
++        user_repository=seeded.user_repository, user_service=seeded.user_service,
++        password_service=PasswordService(PasswordConfig(argon2_time_cost=2, argon2_memory_cost=8192)))
++    before = await state.user_repository.get_by_id(user.user_id)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 403
++    assert await state.user_repository.get_by_id(user.user_id) == before
++    assert await state.session_manager.get_user_sessions(user.user_id) == [] and state.stats == {}
++
++
++@pytest.mark.parametrize(("status", "verified"), [
++    (AccountStatus.ACTIVE, False), (AccountStatus.PENDING_VERIFICATION, True)])
++async def test_mvp_213_either_sign_of_a_missing_verification_is_enough_to_refuse(environment, status, verified):
++    environment("production")
++    app, state = build_identity_app()
++    await seed_user(state, email="pending@example.com", status=status, verified=verified)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 403 and r.json()["error"]["code"] == "EMAIL_NOT_VERIFIED"
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++async def test_mvp_213_wrong_password_on_unverified_account_is_a_counted_401(environment, env):
++    environment(env)
++    app, state = build_identity_app()
++    user = await seed_user(state, **PENDING)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json={"email": "pending@example.com", "password": "Wrong-Horse-1"})
++    assert r.status_code == 401 and r.json()["error"]["code"] == "INVALID_CREDENTIALS"
++    assert (await state.user_repository.get_by_id(user.user_id)).login_attempts == 1
++
++
++async def test_mvp_213_development_keeps_unverified_login_for_local_work(environment):
++    environment("development")
++    app, state = build_identity_app()
++    await seed_user(state, **PENDING)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 200 and r.json()["access_token"]
++
++
++@pytest.mark.parametrize("env", ["development", "production"])
++async def test_mvp_219_locked_pending_account_gets_no_tokens_with_the_right_password(environment, env):
++    environment(env)
++    app, state = build_identity_app()
++    await seed_user(state, **PENDING, login_attempts=5, locked_until=_future())
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 401 and r.json()["error"]["code"] == "INVALID_CREDENTIALS"
++    assert "access_token" not in r.text
++
++
++def _lock(user) -> None:
++    user.login_attempts, user.locked_until = 5, _future()
++
++
++def _suspend(user) -> None:
++    user.status = AccountStatus.SUSPENDED
++
++
++@pytest.mark.parametrize("change", [_lock, _suspend, lambda user: user.soft_delete()],
++                         ids=["locked", "suspended", "deleted"])
++async def test_mvp_213_the_gate_does_not_confirm_the_password_of_an_account_blocked_meanwhile(
++        environment, monkeypatch, change):
++    """Parallel guesses read the account before the lock; the 403 would still tell which one was right."""
++    environment("staging")
++    app, state = build_identity_app()
++    user = await seed_user(state, **PENDING)
++    read, stored, after = state.user_repository.get_by_email, state.user_repository._users[user.user_id], []
++
++    async def read_then_change(email):
++        found = await read(email)
++        change(stored)
++        after.append(stored.model_copy())
++        return found
++
++    monkeypatch.setattr(state.user_repository, "get_by_email", read_then_change)
++    async with client_for(app) as c:
++        r = await c.post(LOGIN, json=RIGHT)
++    assert r.status_code == 401 and r.json()["error"]["code"] == "INVALID_CREDENTIALS"
++    assert [stored] == after
++
++
++async def test_mvp_213_the_gate_does_not_confirm_the_password_when_the_store_fails(environment, monkeypatch):
++    """A wrong password is a 401 when the store fails, so the right one is too."""
++    environment("staging")
++    app, state = build_identity_app()
++    await seed_user(state, **PENDING)
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("synthetic-secret")
++
++    for name in ("get_by_id", "record_login_failure"):
++        monkeypatch.setattr(state.user_repository, name, broken)
++    # get_by_email of the in-memory store goes through get_by_id.
++    found = next(iter(state.user_repository._users.values())).model_copy()
++
++    async def get_by_email(email):
++        return found
++
++    monkeypatch.setattr(state.user_repository, "get_by_email", get_by_email)
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            answers = [await c.post(LOGIN, json=RIGHT | {"password": p}) for p in (PASSWORD, "Wrong-Horse-1")]
++    assert [(r.status_code, r.json()["error"]["code"]) for r in answers] == [(401, "INVALID_CREDENTIALS")] * 2
++    assert "synthetic-secret" not in repr(logs)
++
++
++@pytest.mark.parametrize("env", ["development", "production"])
++async def test_mvp_213_every_refused_login_gives_the_same_answer(environment, env):
++    """Unknown, wrong password and blocked accounts cannot be told apart; only the request id differs."""
++    environment(env)
++    app, state = build_identity_app()
++    await seed_user(state, email="good@example.com")
++    await seed_user(state, email="locked@example.com", login_attempts=5, locked_until=_future())
++    await seed_user(state, email="suspended@example.com", status=AccountStatus.SUSPENDED, verified=False)
++    await seed_user(state, email="inactive@example.com", status=AccountStatus.INACTIVE)
++    attempts = [("nobody@example.com", PASSWORD), ("good@example.com", "Wrong-Horse-1"), ("locked@example.com", PASSWORD),
++                ("suspended@example.com", PASSWORD), ("inactive@example.com", PASSWORD)]
++    async with client_for(app) as c:
++        answers = [await c.post(LOGIN, json={"email": email, "password": password}) for email, password in attempts]
++    for r in answers:
++        error = r.json()["error"]
++        assert (r.status_code, error["code"], error["message"]) == (
++            401, "INVALID_CREDENTIALS", "Invalid email or password")
++
++
++@pytest.mark.parametrize("env", ["development", "production"])
++@pytest.mark.parametrize("password", ["\ud800", "Correct-Horse-9\udfff", "", "p" * 1025],
++                         ids=["surrogate", "right-and-surrogate", "empty", "long"])
++async def test_mvp_213_an_unusable_password_gives_the_same_answer_for_every_address(environment, env, password):
++    """The hasher cannot take a lone surrogate: it must be refused before the account is looked up."""
++    environment(env)
++    app, state = build_identity_app()
++    await seed_user(state, email="good@example.com")
++    await seed_user(state, **PENDING)
++    await seed_user(state, email="locked@example.com", login_attempts=5, locked_until=_future())
++    await seed_user(state, email="suspended@example.com", status=AccountStatus.SUSPENDED)
++    await seed_user(state, email="inactive@example.com", status=AccountStatus.INACTIVE)
++    addresses = [user.email for user in state.user_repository._users.values()] + ["nobody@example.com"]
++    async with client_for(app) as c:
++        answers = [await _post_login(c, email, password) for email in addresses]
++    bodies = [{k: v for k, v in r.json()["error"].items() if k != "request_id"} for r in answers]
++    assert [r.status_code for r in answers] == [422] * 6 and bodies == [bodies[0]] * 6
++    assert bodies[0]["code"] == "VALIDATION_ERROR"
++
++
++async def test_mvp_213_an_unusable_address_reaches_no_store(monkeypatch):
++    app, state = build_identity_app()
++
++    async def get_by_email(email):
++        raise AssertionError("not reached")
++
++    monkeypatch.setattr(state.user_repository, "get_by_email", get_by_email)
++    async with client_for(app) as c:
++        answers = [await _post_login(c, email, PASSWORD) for email in ("\ud800@example.com", "", "e" * 256)]
++    assert [(r.status_code, r.json()["error"]["code"]) for r in answers] == [(422, "VALIDATION_ERROR")] * 3
++
++
++async def _post_login(client, email: str, password: str):
++    """Escaped JSON, because httpx cannot send a lone surrogate as UTF-8."""
++    body = json.dumps({"email": email, "password": password})
++    return await client.post(LOGIN, content=body, headers={"Content-Type": "application/json"})
++
++
++# --- verify-email ---
++
++
++async def test_mvp_213_verify_email_accepts_the_token_from_the_emailed_link():
++    app, state = build_identity_app()
++    uid = uuid4()
++    seen: list[tuple] = []
++
++    async def verify_email(user_id, token):  # spy with WS-14.6's signature verify_email(user_id: UUID | None, token)
++        seen.append((user_id, token))
++        return SimpleNamespace(success=token == "tok-123", error="internal detail", error_code="INVALID_TOKEN")
++
++    state.user_service.verify_email = verify_email
++    async with client_for(app) as c:
++        ok = await c.post(VERIFY, json={"token": "tok-123"})
++        bad = await c.post(VERIFY, json={"token": "tok-999"})
++        with_id = await c.post(VERIFY, json={"token": "tok-123", "user_id": str(uid)})
++        legacy = await c.post(VERIFY, params={"user_id": str(uid), "token": "tok-123"})
++    assert (ok.status_code, with_id.status_code, legacy.status_code) == (204, 204, 204)
++    assert seen == [(None, "tok-123"), (None, "tok-999"), (uid, "tok-123"), (uid, "tok-123")]
++    assert bad.status_code == 400 and bad.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
++    assert "internal detail" not in bad.text
++
++
++async def test_mvp_213_the_body_wins_over_the_query():
++    app, state = build_identity_app()
++    body_id, query_id = uuid4(), uuid4()
++    seen: list[tuple] = []
++
++    async def verify_email(user_id, token):
++        seen.append((user_id, token))
++        return SimpleNamespace(success=True, error=None, error_code=None)
++
++    state.user_service.verify_email = verify_email
++    query = {"user_id": str(query_id), "token": "from-query"}
++    async with client_for(app) as c:
++        await c.post(VERIFY, json={"token": "from-body", "user_id": str(body_id)}, params=query)
++        await c.post(VERIFY, json={"token": "from-body"}, params=query)
++    assert seen == [(body_id, "from-body"), (query_id, "from-body")]
++
++
++async def test_mvp_213_verify_email_without_a_usable_token_is_a_422_that_reaches_no_store():
++    app, state = build_identity_app()
++
++    async def verify_email(user_id, token):
++        raise AssertionError("not reached")
++
++    state.user_service.verify_email = verify_email
++    long = "t" * 513
++    async with client_for(app) as c:
++        answers = [
++            await c.post(VERIFY),
++            await c.post(VERIFY, json={}),
++            await c.post(VERIFY, params={"user_id": str(uuid4())}),
++            await c.post(VERIFY, json={"token": ""}),
++            await c.post(VERIFY, json={"token": long}),
++            await c.post(VERIFY, params={"user_id": str(uuid4()), "token": long}),
++            await c.post(VERIFY, json={"token": "tok-123", "user_id": "not-a-uuid"}),
++        ]
++    assert [(r.status_code, r.json()["error"]["code"]) for r in answers] == [(422, "VALIDATION_ERROR")] * 7
++    assert all(long not in r.text for r in answers)
++
++
++async def test_mvp_213_an_already_verified_address_is_a_400_not_a_failing_store():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        r = await c.post(VERIFY, json={"token": "tok-123", "user_id": str(user.user_id)})
++    assert (await state.user_service.verify_email(user.user_id, "tok-123")).error_code == "ALREADY_VERIFIED"
++    assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
++
++
++async def test_mvp_213_a_failing_store_does_not_call_the_link_bad():
++    app, state = build_identity_app()
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("synthetic store failure")
++
++    state.account_token_repository.complete_email_verification = broken
++    async with client_for(app) as c:
++        r = await c.post(VERIFY, json={"token": "tok-123"})
++    assert r.status_code == 503 and r.json()["error"]["code"] == "VERIFICATION_UNAVAILABLE"
++    assert "synthetic" not in r.text
++
++
++async def test_mvp_213_the_emailed_token_opens_the_strict_gate(environment):
++    environment("staging")
++    app, state = build_identity_app()
++    user = await seed_user(state, **PENDING)
++    token = await state.account_token_repository.issue(user.user_id, "email_verification", timedelta(hours=1))
++    async with client_for(app) as c:
++        assert (await c.post(LOGIN, json=RIGHT)).status_code == 403
++        assert (await c.post(VERIFY, json={"token": token})).status_code == 204
++        assert (await login(c, email="pending@example.com"))["access_token"]
++        again = await c.post(VERIFY, json={"token": token})
++    assert again.status_code == 400 and again.json()["error"]["code"] == "INVALID_VERIFICATION_TOKEN"
++
++
++# --- No exception text in answers or logs ---
++
++
++def _token_with_alg(alg: str, user_id: object) -> str:
++    """An unsigned token whose header names ``alg``: anyone can write one."""
++    claims = {"user_id": str(user_id), "type": TokenType.REFRESH.value, "jti": "j-1"}
++    signed = jwt.encode(claims, SECRET, algorithm="HS256")
++    header = jwt.utils.base64url_encode(f'{{"alg": "{alg}", "typ": "JWT"}}'.encode()).decode()
++    return ".".join([header, *signed.split(".")[1:]])
++
++
++async def test_mvp_213_token_errors_never_quote_the_token():
++    app, _ = build_identity_app()
++    forged = _token_with_alg("attacker-text", uuid4())
++    async with client_for(app) as c:
++        refresh = await c.post(REFRESH, json={"refresh_token": forged})
++        me = await c.post("/api/v1/auth/logout", headers=bearer(forged))
++        header = await c.post("/api/v1/auth/revoke-token", headers={"Authorization": "attacker-text"})
++    assert [r.status_code for r in (refresh, me, header)] == [401, 401, 401]
++    assert all("attacker-text" not in r.text for r in (refresh, me, header))
++    assert me.headers["WWW-Authenticate"] == header.headers["WWW-Authenticate"] == "Bearer"
++
++
++async def test_mvp_213_an_expired_token_is_still_reported_as_expired():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    state.jwt_service.config.access_token_expire_minutes = -1
++    state.jwt_service.config.refresh_token_expire_days = -1
++    pair = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++    async with client_for(app) as c:
++        refresh = await c.post(REFRESH, json={"refresh_token": pair.refresh_token})
++        me = await c.post("/api/v1/auth/logout", headers=bearer(pair.access_token))
++    assert [(r.status_code, r.json()["error"]["message"]) for r in (refresh, me)] == [(401, "Token has expired")] * 2
++
++
++async def test_mvp_213_a_forged_token_cannot_end_another_users_sessions():
++    """The reuse check must not match on text the caller controls."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        await login(c)
++        r = await c.post(REFRESH, json={"refresh_token": _token_with_alg("revoke", user.user_id)})
++    assert r.status_code == 401
++    assert len(await state.session_manager.get_user_sessions(user.user_id)) == 1
++
++
++async def test_mvp_213_identity_logs_carry_the_error_type_only(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("synthetic-secret")
++
++    def broken_settings(*args, **kwargs):
++        raise RuntimeError("synthetic-secret")
++
++    async with client_for(app) as c:
++        first, second = await login(c), await login(c)
++        await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})
++        with capture_logs() as logs:
++            monkeypatch.setattr(state.session_manager, "revoke_all_user_sessions", broken)
++            assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 401
++            monkeypatch.undo()
++            monkeypatch.setattr(state.jwt_service, "revoke_token", broken)
++            assert (await c.post("/api/v1/auth/logout", headers=bearer(second["access_token"]))).status_code == 204
++            monkeypatch.setattr("solace_security.auth.AuthSettings", broken_settings)
++            assert (await c.get("/.well-known/jwks.json")).json() == {"keys": []}
++    events = {entry["event"]: entry for entry in logs}
++    for name in ("refresh_family_revoke_failed", "logout_token_blacklist_failed", "jwks_unavailable"):
++        assert events[name]["error_type"] == "RuntimeError"
++    assert "synthetic-secret" not in repr(logs)
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index 0819856..b3b3677 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -160,13 +160,13 @@ async def _login(env) -> str:
+                     user_repository=env.users, user_service=env.svc, session_manager=env.sessions)
+     except HTTPException as error:
+         assert env.sessions.created == []
+-        return f"{error.status_code}:{error.detail}"
++        return f"{error.status_code}:{error.detail['code']}"
+     return "ok"
+ 
+ 
+ ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
+ VERIFIED = {"email_verified", "email_verification_token", "status", "updated_at"}
+-NO_LOGIN = "401:Invalid email or password"
++NO_LOGIN = "401:INVALID_CREDENTIALS"
+ # caller: (what it writes, its answers, what it still writes when the account is suspended in between)
+ CALLERS = {
+     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index acd8dca..2a27889 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -144,7 +144,7 @@ async def _login(env) -> str:
+             user_repository=env.users, user_service=env.svc, session_manager=env.seen)
+     except HTTPException as error:
+         assert env.seen.sessions == []
+-        return f"{error.status_code}:{error.detail}"
++        return f"{error.status_code}:{error.detail['code']}"
+     return "ok"
+ 
+ 
+@@ -155,7 +155,7 @@ async def _erasure(env) -> str:
+ 
+ ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
+ VERIFIED = {"email_verified", "email_verification_token", "status", "updated_at"}
+-NO_LOGIN = "401:Invalid email or password"
++NO_LOGIN = "401:INVALID_CREDENTIALS"
+ # caller: (what it writes, its answers, what it still writes when the account is suspended in between)
+ CALLERS = {
+     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
+@@ -252,6 +252,29 @@ async def test_ws14_f2_a_good_login_that_cannot_be_recorded_is_refused(env, monk
+     assert [e["error_type"] for e in logs if e["event"] == "login_attempt_record_failed"] == ["DatabaseError"]
+ 
+ 
++@pytest.mark.parametrize(("columns", "expected"), [
++    ("timezone = 'UTC'", "403:EMAIL_NOT_VERIFIED"),
++    ("login_attempts = 5, locked_until = now() + interval '30 minutes'", NO_LOGIN),
++    (CHANGES["suspended"], NO_LOGIN),
++    (CHANGES["erased"], NO_LOGIN),
++], ids=["usable", "locked", "suspended", "erased"])
++async def test_mvp_213_the_strict_gate_reads_the_account_again_and_writes_nothing(
++        env, monkeypatch, columns, expected) -> None:
++    await _pending(env)
++    read, between = env.users.get_by_email, []
++
++    async def read_then_change(email: str):
++        user = await read(email)
++        await env.change(columns)
++        between.append(await env.row())
++        return user
++
++    monkeypatch.setattr(env.users, "get_by_email", read_then_change)
++    monkeypatch.setenv("USER_SERVICE_ENV", "staging")
++    assert await _login(env) == expected
++    assert [await env.row()] == between and env.seen.sessions == []
++
++
+ async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None:
+     changes = [env.svc.change_password(env.uid, PASSWORD, f"{NEW}-{i}") for i in range(2)]
+     _, results = await _during(env, "timezone = 'UTC'", *changes)
