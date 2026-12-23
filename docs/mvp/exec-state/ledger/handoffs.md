@@ -403,3 +403,4 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.8) WS-12.12 and the WS-03 runbook: do not rotate ENCRYPTION_MASTER_KEY before rows written by the legacy FieldEncryptor are moved to the codec or confirmed absent.
 - [ ] (from WS-09.8) WS-03 (rotation runbook, D-07): the codec now refuses to build when ENCRYPTION_RETIRED_KEYS_JSON repeats a master key under another id, so a key id cannot be renamed without a new key. The runbook must still warn about the two mistakes the code cannot see: a wrong old key, and a new key under the old active id.
 - [ ] (controller) WS-11.3: tests/test_trusted_proxy_hops.py of the orchestrator fails when it runs alone (3 cases need CORS_ALLOWED_ORIGINS from an earlier test); it is deleted by WS-11.3. The strict xfail-by-order case test_memory_node_function depends on test order too.
+- [ ] X-06 legal review: a crisis message from a user without consent pages a clinician (WS-11.20).
