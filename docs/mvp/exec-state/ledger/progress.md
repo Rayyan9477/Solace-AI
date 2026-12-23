@@ -925,3 +925,16 @@
 - 2026-12-23T04:24:35 Ruling: WS-06.9 and WS-06.10 run at the same time - 06.9 edits the seven service bridges, 06.10 only src/solace_events; the publish-failure counter lives in the plane and the publisher, never in a bridge - cost if wrong: one merge by hand.
 - 2026-12-23T04:24:35 start WS-06.9 (cloud lane in a worktree)
 - 2026-12-23T04:24:35 start WS-06.10 (cloud lane in a worktree)
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 \n1234567 and \u2066123 are an escape and a short number, not a licence number - the brief wants the value read as it is without the escape - a lower-case licence number after a real backslash becomes readable.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 \nj@example.com is shown as j@example.com is in plain text - the masker always shows the first letter - an address with a one-letter local part after an escape is readable; it was masked before by accident.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 %12 before digits is a percent sign when the digits from there are a value (LIKE '%123-45-6789%') - it fails closed - in rare cases the mask also covers the %20 before a value.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 Nine joined digits after an escaped or encoded plus sign that follows a digit (1.4.2\u002b324296223) stay readable - it is a build number and the F2 comparison requires it - a joined SSN written there stays readable.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 00, a country code and nine digits or more are masked when the first gap stands within five digits, or when joined and the length fits the code - PHI fails closed - zero-padded ids of that shape lose their values.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 =100+200+3000 is masked - httpx writes 555 867 5309 that way - a sum of three, three and four digits after '=' loses its values.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 In form text, '+' before eight digits or more is read as a plus sign, except after %2B - call%20+442079460123 must be masked - lag+=+66002489 loses a value.
+- 2026-12-23T04:45:44 Ruling: WS-09.F3 SSN, card, date and MRN separators are also read escaped or encoded, beyond the brief's phones and emails - httpx writes 04/17/1990 as 04%2F17%2F1990 - a little more pattern to maintain.
+- 2026-12-23T04:45:45 Ruling: WS-09.F3 %201.2.3.4 is hidden whole, with the 20 - it can also be 201.2.3.4 after a percent sign, so it fails closed - the escape is lost before an address whose first number has one digit.
+- 2026-12-23T04:45:45 Ruling: WS-09.F3 %22jane@example.com keeps %22 - it is an encoded quote far more often than an address that starts with 22 - after a raw percent sign such an address shows two characters more.
+- 2026-12-23T04:45:45 Ruling: WS-09.F3 A word outside ASCII that is glued to an address is masked with it - it cannot be told from the local part - Chinese or Japanese text without a space before an address is lost back to the last delimiter.
+- 2026-12-23T04:45:45 Ruling: WS-09.F3 100\u20133000 and 867\u20115309 stay readable, as 100-3000 and 867-5309 do - the old licence pattern hid the second group by accident - a seven-digit local number is shown, as in plain text.
+- 2026-12-23T04:45:45 Task WS-09.F3: complete (c0e2008; 1 fix round(s), outcome clean; solace_security 3746, bootstrap and phi codec 407 passed)

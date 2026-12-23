@@ -294,9 +294,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-04.7) WS-05.9: ALERTMANAGER_SMTP_REQUIRE_TLS=false works only with a plain compose name such as mailpit:1025 and without a login. CrisisMetricMissing mails reach the ops mailbox until the metrics exist, so match on the alert name.
 - [ ] (from WS-04.7) WS-05.9: a counter alert now shows up as two alerts with the same alertname (one labelled failing="now"). Match on the name, not on a count of one.
 - [ ] Owner or WS-03.8: nothing outside the stack watches Prometheus, Alertmanager or the mail relay. An external dead-man's switch would close that gap before go-live (from WS-04.7).
-- [ ] (from WS-09.F2) Owner of solace_security/phi_protection.py (no task assigned): decide whether URL-encoded '%2B' numbers, the '00' prefix and non-US national formats need masking.
-- [ ] (from WS-09.F2) The other PHI patterns have the same blind spot in escaped text because they start with \b: an SSN or a national US number (no '+') right after an escape such as \n, \t, \xa0 or \u2066 in repr or JSON text stays wholly or partly readable. Checked: mask_phi(r'x\n123-45-6789') comes back unchanged. This was so before the task and is outside its brief; it needs an owner.
-- [ ] (from WS-09.F2) URL-encoded numbers ('%2B442079460123') in logged URLs are not masked (open since the first round).
+- [x] (from WS-09.F2) Owner of solace_security/phi_protection.py (no task assigned): decide whether URL-encoded '%2B' numbers, the '00' prefix and non-US national formats need masking.
+- [x] (from WS-09.F2) The other PHI patterns have the same blind spot in escaped text because they start with \b: an SSN or a national US number (no '+') right after an escape such as \n, \t, \xa0 or \u2066 in repr or JSON text stays wholly or partly readable. Checked: mask_phi(r'x\n123-45-6789') comes back unchanged. This was so before the task and is outside its brief; it needs an owner.
+- [x] (from WS-09.F2) URL-encoded numbers ('%2B442079460123') in logged URLs are not masked (open since the first round).
 - [ ] (from WS-09.F2) Phone digits that are themselves written as escapes (for example \uff14\uff14 in JSON text inside a log line) stay readable. Raw full-width, Arabic and Urdu digits after a plus are masked.
 - [ ] (from WS-09.F2) '+ 45-12345678' (a spaced plus and a single dash) stays readable, and '+ 44-2079460123' still shows the 44. Both were so before this round and are outside the four findings.
 - [ ] (from WS-09.F2) Unchanged from before this round and still readable: `+ 45.12345678` (reads as a decimal) and `+ 29012345` (a spaced plus and eight joined digits).
@@ -324,3 +324,11 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.8) WS-13.8: the CR-2 line (handoffs.md:65) is met on the plane's side. plane.readiness() returns 'consumer <group> cut off from the broker' about 30 s into an outage, also without any event.
 - [ ] (from WS-06.8) WS-06.10: readiness now shows an idle outage, so the lag sampler no longer has to. New: broker_silent_seconds() on both adapter base classes (default 0.0), EventPublisher and EventConsumer.
 - [ ] (from WS-06.8) New readiness detail for the producer: 'kafka producer cut off from the broker', after 'kafka sends failing' in the order.
+- [ ] (from WS-09.F3) card=4111+1111+1111+1111 (a card with spaces in a form-encoded URL) stays readable: it cannot be told from a sum of four numbers.
+- [ ] (from WS-09.F3) ?mrn=12345678 and MRN=12345678 stay readable, as before this task: '=' is not a separator of the MRN pattern.
+- [ ] (from WS-09.F3) Raw typographic dashes in a US number without a country code (555 U+2011 867 U+2011 5309) stay readable, as before.
+- [ ] (from WS-09.F3) tel00442079460123 (00 glued to a letter) stays readable.
+- [ ] (from WS-09.F3) Forms nothing here writes are recorded only: &#43;, %u002B, %40 encoded more than three times, %2E in a domain, U+FF20 as the at sign.
+- [ ] (from WS-09.F3) 04-17-1990 with ASCII hyphens stays readable, as before: the MM/DD pattern takes only a slash or a typographic dash.
+- [ ] (from WS-09.F3) An address whose domain has letters outside ASCII (jane@b\u00fccher.example) stays readable, raw or escaped, as before.
+- [ ] (from WS-09.F3) 555 - 867 - 5309 with blanks around each dash and no country code stays readable, as before.
