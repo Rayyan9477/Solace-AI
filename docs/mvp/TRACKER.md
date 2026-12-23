@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 163 | 6 | 48 | 1 | 116 | 0 | 0 | 334 |
+| Tasks | 163 | 5 | 49 | 1 | 116 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -368,7 +368,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-08.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0812-google-accounts-link-only-by-verified-google-subject-an-existing-password-account-links-only-after-proving-its-password) | Google accounts link only by verified Google subject; an existing password account links only after proving its password | high | security-critical | Opus | yes | WS-08.11 | MVP-102 | `todo` |  |
 | [WS-11.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-1118-userdeleted-erases-the-users-threads-and-checkpoints) | user.deleted erases the user's threads and checkpoints | high | security-critical | Opus | yes | WS-11.17 | MVP-071 | `todo` |  |
 | [WS-14.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1417-consent-gate-inputs-required-versioned-consents-the-cns-claim-revocation-ends-sessions-consent_changed-events) | Consent gate inputs: required versioned consents, the cns claim, revocation ends sessions, consent_changed events | high | security-critical | Opus | no | WS-14.16 | MVP-100 | `todo` |  |
-| [WS-17.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1710-per-user-bm25-ranking-with-no-process-wide-index) | Per-user BM25 ranking with no process-wide index | low | security-critical | Opus | no | - | MVP-278, MVP-280, MVP-281, MVP-282 | `in-progress` | stacked on held patches |
+| [WS-17.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1710-per-user-bm25-ranking-with-no-process-wide-index) | Per-user BM25 ranking with no process-wide index | low | security-critical | Opus | no | - | MVP-278, MVP-280, MVP-281, MVP-282 | `review` | built and reviewed clean, tree 03ade53; held patch until the W1 and W2 barriers |
 | [WS-08.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0813-access-tokens-carry-the-consent-claim-cns-re-read-at-every-issuance-revoking-all-of-a-users-sessions-also-revokes-each-sid-in-the-shared-blacklist) | Access tokens carry the consent claim `cns`, re-read at every issuance; revoking all of a user's sessions also revokes each sid in the shared blacklist | high | security-critical | Sonnet | no | WS-08.12, WS-14.17 | MVP-100 | `todo` |  |
 | [WS-11.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-1119-websocket-reconnect-recovery-history-not-an-in-memory-replay-buffer) | WebSocket reconnect recovery: history, not an in-memory replay buffer | low | standard | Sonnet | no | WS-11.18 | MVP-294 | `todo` |  |
 | [WS-15.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1513-erase-every-therapy-store-on-userdeleted-including-in-process-state) | Erase every therapy store on `user.deleted`, including in-process state | high | security-critical | Opus | yes | - | MVP-097, MVP-198 | `todo` |  |

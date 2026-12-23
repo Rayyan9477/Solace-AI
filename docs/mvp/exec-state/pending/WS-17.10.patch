@@ -1,0 +1,852 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.10-report.md b/docs/mvp/exec-state/reports/WS-17.10-report.md
+new file mode 100644
+index 0000000..4010d2d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.10-report.md
+@@ -0,0 +1,119 @@
++# WS-17.10 report: a query ranks only the caller's records, and no index stays in the process
++
++Status: DONE. Base tree `2a0df4f9f19b73b915f052fa9593e8c6cc99eb22`; the head tree is in `snapshots/snapshots.log` (label `WS-17.10:head`). Early W3 lane, held until W1 and W2 close.
++
++## Files
++- `services/memory_service/src/infrastructure/hybrid_search.py`: new `rank_bm25`, which builds one `BM25Index` per call and skips texts without a word. `BM25Index` now passes `k1` and `b` to `bm25s`, prints no progress bars, and logs `error_type` instead of the exception text.
++- `services/memory_service/src/domain/service.py`: `_semantic_filter(records, query)` ranks the caller's candidates, returns each record once, and uses the substring match only when the ranking is empty. With a query, `retrieve_memories` keeps that order; without one it sorts by importance and time as before. The Weaviate read and the `search_engine` parameter are gone.
++- `services/memory_service/src/main.py`: builds no search engine.
++- `services/memory_service/tests/test_mvp_280_per_user_ranking.py`: new, 24 cases.
++- Setup only: `services/memory_service/tests/test_mvp_061_read_path.py` and `tests/realinfra/memory-service/test_mvp_061_memory_read_path.py`. Both reached into the removed engine. See "Changed tests".
++
++`HybridSearchEngine` stays, because `test_infrastructure.py` tests it. Nothing in the service builds it any more.
++
++## RED (before any source change)
++- New file: **20 failed, 4 passed**. Only the exact substring was found; 3 records became 1 behind a Weaviate hit (`assert 1 == 3`); the same record came twice from two tiers; `build_memory_service` left a `HybridSearchEngine` on the service; `no attribute 'rank_bm25'`.
++- One of the 4 that passed (relevance before importance) passed for the wrong reason, a substring hit. I changed its query and it then failed on the old code (`[] == [...]`). The other 3 guard behaviour that was already right (sort without a query, newest first on a tie, twice).
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_280_per_user_ranking.py` | 24 passed |
++| `services/memory_service/tests` (includes it) | 948 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 38 passed |
++| `test_session_lifecycle.py`; `test_service_conformance.py`; `test_phi_encryption_activation.py` | 9; 21; 8 passed |
++| `tests/contracts`; `test_mvp_038_lint_gate.py`; `test_import_roots.py` | 9; 4; 13 passed, 1 xfailed |
++
++- Mutations on a copy (deleted), new file plus `test_mvp_061_read_path.py`: 20 of 21 killed at first. The survivor (case-sensitive substring match) is killed since one query of the new file is in capitals.
++- Ruff: the test files are clean; the three sources have the same number of findings as before (11, 5, 2).
++
++## Changed tests
++- The two older files now watch every `BM25Index` and every indexed text through weak references. That proves the text is freed after the call; before, they looked inside the engine object.
++- Unit file: the assertion lines are unchanged. The failing-search case used the same row twice; it now uses two rows, because a record is returned once. The parameter `index_document` is now `add_document`.
++- Real-infra file: three assertions read `fresh._search_engine`, which no longer exists. They are **rewritten**, not kept word for word: one search ran while the text was there, and the text is gone after the query and after the erasure.
++
++## Brief corrected (readiness file)
++The brief's three texts for `test_mvp_278` cannot pass when ranked by score; the readiness file's texts are used. The readiness file says no other test needs an edit; two did (above). `plan/W3-order.md` does not exist in this tree.
++
++## Proposed rulings
++1. With a query, relevance decides and importance does not (readiness file) - otherwise every safety record comes first for every query - cost if wrong: one sort key.
++2. Equal scores, and all substring matches, come newest first - the order must not depend on the store or on `bm25s` - cost if wrong: one sort key.
++3. When a record is in two tiers, the copy of the deeper tier is returned - the Redis copy has no safety flag, metadata or date - cost if wrong: one sort key.
++4. An unexpected failure of the ranking still falls back to the substring match and logs `hybrid_search_failed_using_fallback` with `error_type` - WS-17.6 pinned it, and an answer is safer than a 500 - cost if wrong: one `except`.
++
++## Concerns
++- With a query and a full `limit`, an important record with a weak match can now be cut off, by ruling 1. The crisis history has its own section (WS-17.9).
++- `HYBRID_SEARCH_*` variables no longer change retrieval: `k1` and `b` are the defaults of `rank_bm25`. No file in the repository sets them.
++
++## Hand-offs
++- Tick in `handoffs.md`: lines 472, 497 and 500 (the index holds no text after a call; `weaviate_search_failed` is gone with its branch).
++- WS-17.16: BM25 has no stemming ("sleep" does not find "sleeping"), and the substring match runs only when the ranking is empty.
++- No owner: without a query, `/retrieve` still returns a record twice when it is in tier 2 and tier 3.
++- No owner: `WeaviateRepository.search_by_keyword` has no caller in the service any more, and `HybridSearchEngine` none outside its tests.
++
++## Not verified
++- The live stack, reads with a real Redis or Weaviate, `mypy`, and `tests/build` as a whole (only the two source gates above).
++
++## Fix round 1
++
++All three findings are closed. Files: `hybrid_search.py`, `test_mvp_280_per_user_ranking.py`, `test_mvp_061_read_path.py`.
++
++- **SPEC-1 (substring only when the ranking is empty):** new case `a_substring_match_is_not_added_to_a_ranking`. The code was already right, so the RED is the reviewer's mutant (union of substring matches and scores): the old tests pass on it (82), the new ones fail.
++- **SPEC-2 (self-check that could not fail):** the watcher now counts the indexed texts alive at each search, and the test bodies assert `[30]` and `[1]` outside the service call. RED: with a `rank_bm25` that fills the index without `add_document`, 3 of the old tests fail and 8 of the new ones.
++- **MINOR-1 (common words count as matches):** `rank_bm25` drops common English words from the query when another word remains. If only common words remain, the query is used as it is. RED before the change: 6 failed, 29 passed; both cases of the finding are among them. The words are a constant in the file: the short list in `bm25s` misses "about" and "my", and the long one misses "something" and holds "down", which is a mood in this product.
++
++| Suite | Result |
++|---|---|
++| `test_mvp_280_per_user_ranking.py`; `test_mvp_061_read_path.py` | 35; 58 passed |
++| `services/memory_service/tests` (includes both) | 959 passed |
++| `test_session_lifecycle.py`; `test_service_conformance.py` | 9; 21 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 38 passed |
++
++Mutations on a copy (deleted): 6 of 6 killed; the old tests let 5 of them through. Ruff: test files clean, `hybrid_search.py` unchanged at 5 findings.
++
++**Proposed ruling 5:** common English words are dropped from a query that has any other word - a client sends whole chat messages, and filler outranked the one word that mattered - cost if wrong: one constant.
++
++**Hand-off to WS-17.16 (next to the stemming note):** the list is English only (D-29), so filler in another language still matches. Words such as "tell" or "remember" are not in it. Corrected in fix round 2: "not", "no", "nothing" and "without" now count, but a contracted negation is still dropped. "I can't cope" with limit 1 returns "i cope" before "i can't cope with any of this".
++
++## Fix round 2
++
++R1-MINOR-1 is closed. Files: `hybrid_search.py` (the word list and its comment only), `test_mvp_280_per_user_ranking.py`.
++
++- **Change:** the seven words of the finding left `_COMMON_WORDS`: "not", "no", "nothing", "myself", "over", "will", "without". So did the words that meet the same test: "nor", the other "-self" words, "anyone", "anything", "everyone", "everything", "someone", "up", "out", "may".
++- **Why the extra words:** each was the only link to a record in the same way: "did he hurt himself" and "hurting himself", "does everyone hate me" and "everyone hates me", "did someone touch me" and "someone touched me", "give up" and "giving up".
++- **RED:** 33 failed, 38 passed. The three cases of the finding are among them.
++- **GREEN:** 71 passed. A test for each word fails when that word goes back into the list. No older assertion changed.
++
++| Suite | Result |
++|---|---|
++| `services/memory_service/tests` (includes the file) | 995 passed |
++| `test_session_lifecycle.py`; `test_service_conformance.py` | 9; 21 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 38 passed |
++
++Ruff: the test file is clean, `hybrid_search.py` unchanged at 5 findings.
++
++**Ruling 5, amended:** a word stays in the query when it can be the only link to a record, even if it is often filler - a lost record gives no sign, an extra match only costs a place - cost if wrong: one constant.
++
++**Concerns**
++- These words now also match as filler: "woke up" in a message matches "giving up". Such a match can use up a place when `limit` is small.
++- Contracted negations stay dropped ("don't" is split into "don"; "can't" into "can", which cannot be told from "can"). A round 1 case pins that "I don't know" must not match "i don't mind". So a record whose only link is the contraction is not returned, and the order can favour the opposite, as in the corrected hand-off above. That belongs with the stemming work of WS-17.16.
++
++## Fix round 3
++
++R2-MINOR-1 is closed. Files: `hybrid_search.py` (the word list and its comment only), `test_mvp_280_per_user_ranking.py`.
++
++- **Change:** "something" left `_COMMON_WORDS`. I then checked every other word in the list against the same rule and took out two more: "again" ("did i cut again" and "cutting again") and "through" ("what did i go through" and "what i went through"). The previous round had missed both.
++- **RED:** 6 failed, 71 passed: a query case and a per-word case for each of the three words. **GREEN:** 77 passed. No older assertion changed; "Is there something about insomnia in the notes?" still returns nothing.
++
++| Suite | Result |
++|---|---|
++| `services/memory_service/tests` (includes the file) | 1001 passed |
++| `test_session_lifecycle.py`; `test_service_conformance.py` | 9; 21 passed |
++
++Ruff: the test file is clean, `hybrid_search.py` unchanged at 5 findings. `tests/realinfra/memory-service` was not run again in this round.
++
++**Ruling 5, final wording (replaces the amended one):** a word stays in the query when it can carry the meaning by itself: negations, "myself" and the like, "someone", "something" and the like, "again", and the small words of "give up" or "go through". Pronouns, question words, auxiliaries, articles, "some", "any", the other prepositions and adverbs such as "now" are dropped - a match on them would tell nothing, because they can be in almost any record - cost if wrong: one constant.
++
++**Concerns**
++- The amended ruling 5 promised too much. A dropped word can still be the only link: "am i scared of him" does not find "he scares me, i hide from him", and "how do i move on" does not find "moving on from it". The comment above the list now says so. Stemming (WS-17.16) is the real fix.
++- "something", "again" and "through" now also match as filler, for example "something" in "tell me something nice". Such a match can use up a place when `limit` is small.
+diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
+index 12b2dc9..144356f 100644
+--- a/services/memory_service/src/domain/service.py
++++ b/services/memory_service/src/domain/service.py
+@@ -25,6 +25,7 @@ from .models import (
+     ConsolidationResult, UserProfileResult, MemoryPersistenceError,
+ )
+ from .erasure import build_user_data_erasure
++from ..infrastructure.hybrid_search import rank_bm25
+ from services.shared import ServiceBase
+ 
+ if TYPE_CHECKING:
+@@ -97,7 +98,6 @@ class MemoryService(ServiceBase):
+                  context_assembler: ContextAssembler | None = None,
+                  consolidation_pipeline: ConsolidationPipeline | None = None,
+                  postgres_repo: PostgresRepository | None = None,
+-                 search_engine: Any | None = None,
+                  weaviate_repo: WeaviateRepository | None = None,
+                  redis_cache: RedisCache | None = None,
+                  decay_manager: DecayManager | None = None) -> None:
+@@ -105,7 +105,6 @@ class MemoryService(ServiceBase):
+         self._context_assembler = context_assembler
+         self._consolidation_pipeline = consolidation_pipeline
+         self._postgres_repo = postgres_repo
+-        self._search_engine = search_engine
+         self._weaviate_repo = weaviate_repo
+         self._redis = redis_cache
+         self._decay_manager = decay_manager
+@@ -322,8 +321,11 @@ class MemoryService(ServiceBase):
+                                 all_records.append(record)
+ 
+         if query:
+-            all_records = await self._semantic_filter(all_records, query, user_id=user_id)
+-        all_records = sorted(all_records, key=lambda r: (r.importance_score, r.created_at), reverse=True)[:limit]
++            # Relevance decides here, not importance: safety records would come first for every query
++            all_records = self._semantic_filter(all_records, query)
++        else:
++            all_records = sorted(all_records, key=lambda r: (r.importance_score, r.created_at), reverse=True)
++        all_records = all_records[:limit]
+         retrieval_time_ms = int((time.perf_counter() - start_time) * 1000)
+         return RetrieveMemoryResult(
+             records=all_records, total_found=len(all_records),
+@@ -810,41 +812,23 @@ class MemoryService(ServiceBase):
+         except OverflowError:
+             return None
+ 
+-    async def _semantic_filter(self, records: list[MemoryRecord], query: str,
+-                                user_id: UUID | None = None) -> list[MemoryRecord]:
+-        """Filter records using Weaviate vector search, in-memory BM25, or substring fallback."""
+-        # Tier 1: Weaviate keyword search (no embedding needed)
+-        if self._weaviate_repo and user_id:
+-            try:
+-                weaviate_results = await self._weaviate_repo.search_by_keyword(
+-                    keyword=query, user_id=user_id, limit=len(records),
+-                )
+-                if weaviate_results:
+-                    ranked_ids = {str(r.record_id) for r in weaviate_results if r.score > 0}
+-                    filtered = [r for r in records if str(r.record_id) in ranked_ids]
+-                    if filtered:
+-                        return filtered
+-            except Exception as e:
+-                logger.warning("weaviate_search_failed", error=str(e))
+-
+-        # Tier 2: In-memory hybrid search engine
+-        if self._search_engine is not None:
+-            try:
+-                # All users share the engine and no erasure reaches it, so it holds the text only for
+-                # this search. Do not await before the clear: another call would see or lose text.
+-                try:
+-                    for record in records:
+-                        self._search_engine.index_document(record.record_id, record.content)
+-                    results = self._search_engine.search(query, limit=len(records))
+-                finally:
+-                    self._search_engine.clear()
+-                ranked_ids = {r.doc_id for r in results if r.score > 0}
+-                return [r for r in records if r.record_id in ranked_ids]
+-            except Exception as e:
+-                logger.warning("hybrid_search_failed_using_fallback", error_type=type(e).__name__)
++    @staticmethod
++    def _semantic_filter(records: list[MemoryRecord], query: str) -> list[MemoryRecord]:
++        """The caller's records that match the query, each once: the best match first, then the newest.
+ 
+-        # Tier 3: Substring fallback
+-        return [r for r in records if query.lower() in r.content.lower()]
++        They are ranked with BM25; only when that finds nothing does a substring match decide.
++        """
++        # A record can be in two tiers. The deeper tier has the full copy: Redis keeps no safety flag
++        by_id = {r.record_id: r for r in sorted(records, key=lambda r: r.tier)}
++        scores: dict[UUID, float] = {}
++        try:
++            scores = dict(rank_bm25([(r.record_id, r.content) for r in by_id.values()], query, limit=len(by_id)))
++        except Exception as e:
++            logger.warning("hybrid_search_failed_using_fallback", error_type=type(e).__name__)
++        if not scores:
++            scores = {r.record_id: 0.0 for r in by_id.values() if query.lower() in r.content.lower()}
++        return sorted((by_id[record_id] for record_id in scores),
++                      key=lambda r: (scores[r.record_id], r.created_at), reverse=True)
+ 
+     async def _get_previous_session_summary(self, user_id: UUID) -> str | None:
+         """Get summary from previous session: from the durable store alone when there is one."""
+diff --git a/services/memory_service/src/infrastructure/hybrid_search.py b/services/memory_service/src/infrastructure/hybrid_search.py
+index 87e5b9e..4030746 100644
+--- a/services/memory_service/src/infrastructure/hybrid_search.py
++++ b/services/memory_service/src/infrastructure/hybrid_search.py
+@@ -7,6 +7,7 @@ import math
+ import re
+ import time
+ from collections import Counter
++from collections.abc import Sequence
+ from dataclasses import dataclass, field
+ from typing import Any, Callable
+ from uuid import UUID
+@@ -16,6 +17,27 @@ import structlog
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# English words that say nothing about what a query is about, as SearchDocument splits them ("don't" is "don").
++# Left out, because in this product they can be the subject: "down", "off", "up", "out", "over" and "through" ("feeling
++# down", "giving up", "what i went through"), the negations "no", "not", "nor", "nothing" and "without", "myself" and
++# the like ("hurting myself"), "someone", "something", "anything", "everyone" and the like ("something happened"),
++# "again" ("cutting again"), and the names "will" and "may". There is no stemming, so such a word can be the only link
++# between "hurt myself" and "hurting myself". A match too many costs less than a loss. The words below can be the only
++# link too ("him", "on", "now"), but they are in so many records that a match on them would tell nothing.
++_COMMON_WORDS = frozenset("""
++    an the and or but if then than so as because while until
++    me my mine we us our ours you your yours he him his she her hers
++    it its they them their theirs this that these those there here
++    some any
++    who whom whose what which when where why how
++    am is are was were be been being do does did doing done have has had having
++    can could would shall should might must
++    of in on at to from by for with about into onto under during before after between
++    only also too very just really ever once now
++    ve ll re ain aren isn wasn weren don doesn didn hasn haven hadn couldn won wouldn shouldn mustn needn
++    im ive dont doesnt didnt cant wont isnt wasnt
++""".split())
++
+ 
+ class HybridSearchSettings(BaseSettings):
+     """Hybrid search configuration."""
+@@ -84,8 +106,8 @@ class BM25Index:
+             import bm25s
+             self._doc_id_list = list(self._documents.keys())
+             corpus_tokens = [self._documents[doc_id].tokens for doc_id in self._doc_id_list]
+-            self._retriever = bm25s.BM25()
+-            self._retriever.index(corpus_tokens)
++            self._retriever = bm25s.BM25(k1=self.k1, b=self.b)
++            self._retriever.index(corpus_tokens, show_progress=False)
+             self._index_dirty = False
+         except ImportError:
+             logger.warning("bm25s_not_installed_using_fallback")
+@@ -115,14 +137,15 @@ class BM25Index:
+         try:
+             import bm25s
+             query_tokens_arr = bm25s.tokenize([query], stemmer=None, stopwords=None, show_progress=False)
+-            results, scores = self._retriever.retrieve(query_tokens_arr, k=min(limit, len(self._doc_id_list)))
++            results, scores = self._retriever.retrieve(
++                query_tokens_arr, k=min(limit, len(self._doc_id_list)), show_progress=False)
+             output: list[tuple[UUID, float]] = []
+             for idx, score in zip(results[0], scores[0]):
+                 if idx < len(self._doc_id_list) and score > 0:
+                     output.append((self._doc_id_list[idx], float(score)))
+             return output
+         except Exception as e:
+-            logger.error("bm25s_search_failed", error=str(e))
++            logger.error("bm25s_search_failed", error_type=type(e).__name__)
+             return self._fallback_search(query_tokens, limit)
+ 
+     def _fallback_search(self, query_tokens: list[str], limit: int) -> list[tuple[UUID, float]]:
+@@ -161,6 +184,24 @@ class BM25Index:
+         self._index_dirty = True
+ 
+ 
++def rank_bm25(documents: Sequence[tuple[UUID, str]], query: str, *, limit: int,
++              k1: float = 1.5, b: float = 0.75) -> list[tuple[UUID, float]]:
++    """Rank one caller's documents against the query: the matches with their scores, best first.
++
++    The index is built for this call and dropped with it, so no text stays in the process and no
++    other user's documents can change a score. Common words count only in a query that has no other
++    word: a query can be a whole message, and its "it was the" would match almost every document.
++    """
++    words = SearchDocument._tokenize(query)
++    query = " ".join([w for w in words if w not in _COMMON_WORDS] or words)
++    index = BM25Index(k1=k1, b=b)
++    for doc_id, content in documents:
++        doc = SearchDocument(doc_id=doc_id, content=content)
++        if doc.tokens:  # bm25s refuses a corpus without any word
++            index.add_document(doc)
++    return index.search(query, limit=limit)
++
++
+ class SemanticSearcher:
+     """Semantic vector search using cosine similarity."""
+ 
+diff --git a/services/memory_service/src/main.py b/services/memory_service/src/main.py
+index 6c32593..67ce17f 100644
+--- a/services/memory_service/src/main.py
++++ b/services/memory_service/src/main.py
+@@ -92,14 +92,11 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+     from .domain.context_assembler import ContextAssembler, ContextAssemblerSettings
+     from .domain.decay_manager import DecayManager
+     from .domain.service import MemoryServiceSettings
+-    from .infrastructure.hybrid_search import HybridSearchEngine, HybridSearchSettings
+ 
+     # Shared DecayManager instance for consistent decay across service and consolidation
+     decay_manager = DecayManager()
+     context_assembler = ContextAssembler(ContextAssemblerSettings())
+     consolidation_pipeline = ConsolidationPipeline(ConsolidationSettings(), decay_manager=decay_manager)
+-    # Hybrid BM25 + semantic search engine for memory retrieval
+-    search_engine = HybridSearchEngine(HybridSearchSettings())
+ 
+     redis_cache = None
+     if runtime.redis is not None:
+@@ -128,7 +125,6 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+         context_assembler=context_assembler,
+         consolidation_pipeline=consolidation_pipeline,
+         postgres_repo=postgres_repo,
+-        search_engine=search_engine,
+         weaviate_repo=weaviate_repo,
+         redis_cache=redis_cache,
+         decay_manager=decay_manager,
+diff --git a/services/memory_service/tests/test_mvp_061_read_path.py b/services/memory_service/tests/test_mvp_061_read_path.py
+index 6f5f4dc..9b4c594 100644
+--- a/services/memory_service/tests/test_mvp_061_read_path.py
++++ b/services/memory_service/tests/test_mvp_061_read_path.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import weakref
+ from datetime import UTC, datetime, timedelta
+ from decimal import Decimal
+ from uuid import uuid4
+@@ -12,7 +13,7 @@ from structlog.testing import capture_logs
+ 
+ from services.memory_service.src.domain.models import MemoryRecord, MemoryServiceSettings
+ from services.memory_service.src.domain.service import MemoryService
+-from services.memory_service.src.infrastructure.hybrid_search import HybridSearchEngine
++from services.memory_service.src.infrastructure import hybrid_search
+ from services.memory_service.src.infrastructure.postgres_repo import PostgresRepository
+ 
+ SETTINGS = MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False)
+@@ -154,51 +155,83 @@ async def test_mvp_283_a_query_ranks_more_candidates_than_it_returns(query, limi
+     assert len(result.records) == limit
+ 
+ 
+-# --- the service: the search index, shared by all users, holds text only while it is searched -----
++# --- the service: a search index holds text only while it is searched -----------------------------
+ 
+ 
+-def _index_text(engine: HybridSearchEngine) -> list:
+-    """Everything the engine still knows of the texts it was given."""
+-    return [*engine._bm25._documents.values(), *engine._semantic._documents.values(),
+-            *([] if engine._bm25._retriever is None else [engine._bm25._retriever.vocab_dict])]
++class _WatchedIndexes:
++    """Sees every index the service builds and every text put in one, and keeps none of them alive."""
+ 
++    def __init__(self, monkeypatch) -> None:
++        self._seen: list[weakref.ref] = []
++        self._searches = 0
++        self.texts_alive: list[int] = []  # at each search; the service catches an assert made there
++        watch = self
+ 
+-def _searching_service(repo=None) -> tuple[MemoryService, HybridSearchEngine]:
+-    engine = HybridSearchEngine()
+-    return MemoryService(settings=SETTINGS, postgres_repo=repo, search_engine=engine), engine
++        class _Index(hybrid_search.BM25Index):
++            def __init__(self, **options) -> None:
++                super().__init__(**options)
++                watch._seen.append(weakref.ref(self))
++
++            def add_document(self, doc) -> None:
++                watch._seen.append(weakref.ref(doc))
++                super().add_document(doc)
++
++            def search(self, query, limit=20):
++                watch._searches += 1
++                watch.texts_alive.append(
++                    sum(isinstance(seen, hybrid_search.SearchDocument) for seen in _index_text(watch)))
++                return super().search(query, limit)
++
++        self.index_class = _Index
++        monkeypatch.setattr(hybrid_search, "BM25Index", _Index)
++
++    def get_statistics(self) -> dict[str, int]:
++        return {"searches": self._searches}
++
++
++def _index_text(engine: _WatchedIndexes) -> list:
++    """Every index and every indexed text that is still in the process."""
++    return [seen() for seen in engine._seen if seen() is not None]
++
++
++def _searching_service(monkeypatch, repo=None) -> tuple[MemoryService, _WatchedIndexes]:
++    return MemoryService(settings=SETTINGS, postgres_repo=repo), _WatchedIndexes(monkeypatch)
+ 
+ 
+ # "sister" is ranked, "absent" matches nothing
+ @pytest.mark.parametrize(("query", "found"), [("sister", 20), ("absent", 0)])
+ @pytest.mark.parametrize("durable", [True, False], ids=["store", "process"])
+-async def test_mvp_061_no_text_stays_in_the_search_index(durable, query, found) -> None:
++async def test_mvp_061_no_text_stays_in_the_search_index(monkeypatch, durable, query, found) -> None:
+     user_id = uuid4()
+     texts = [f"synthetic note {i} about my sister" for i in range(30)]
+-    service, engine = _searching_service(_RecordingRepo(records=[_row(content=t) for t in texts]) if durable else None)
++    service, engine = _searching_service(
++        monkeypatch, _RecordingRepo(records=[_row(content=t) for t in texts]) if durable else None)
+     for text in () if durable else texts:
+         service._store_to_tier(MemoryRecord(user_id=user_id, tier="tier_3_session", content=text), "tier_3_session")
+     result = await service.retrieve_memories(**_retrieve(user_id, query=query))
+     assert len(result.records) == found
+     assert engine.get_statistics()["searches"] == 1  # the index was used
++    assert engine.texts_alive == [30]  # and the watch saw every text in it
+     assert _index_text(engine) == []
+ 
+ 
+-@pytest.mark.parametrize("broken", ["index_document", "search"])
++@pytest.mark.parametrize("broken", ["add_document", "search"])
+ async def test_mvp_061_no_text_stays_when_the_search_fails(monkeypatch, broken) -> None:
+-    service, engine = _searching_service(_RecordingRepo(records=[_row(content=f"sister {MARKER}")] * 2))
+-    real_index, indexed = engine.index_document, []
++    service, engine = _searching_service(
++        monkeypatch, _RecordingRepo(records=[_row(content=f"sister {MARKER}") for _ in range(2)]))
++    real_index, indexed = engine.index_class.add_document, []
+ 
+-    def _index(doc_id, content):
+-        if broken == "index_document" and indexed:
++    def _index(self, doc):
++        if broken == "add_document" and indexed:
+             raise RuntimeError(f"index failed: {MARKER}")
+-        indexed.append(doc_id)
+-        real_index(doc_id, content)
++        indexed.append(doc.doc_id)
++        real_index(self, doc)
+ 
+-    def _search(query, limit):
++    def _search(self, query, limit):
+         raise RuntimeError(f"search failed: {MARKER}")
+ 
+-    monkeypatch.setattr(engine, "index_document", _index)
+-    monkeypatch.setattr(engine, "search", _search)
++    monkeypatch.setattr(engine.index_class, "add_document", _index)
++    monkeypatch.setattr(engine.index_class, "search", _search)
+     with capture_logs() as logs:
+         result = await service.retrieve_memories(**_retrieve(query="sister"))
+     assert len(result.records) == 2 and indexed  # the substring match answers
+@@ -207,7 +240,7 @@ async def test_mvp_061_no_text_stays_when_the_search_fails(monkeypatch, broken)
+     assert [e["error_type"] for e in logs if e["event"] == "hybrid_search_failed_using_fallback"] == ["RuntimeError"]
+ 
+ 
+-async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure() -> None:
++async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure(monkeypatch) -> None:
+     reading, erased = asyncio.Event(), asyncio.Event()
+ 
+     class _SlowRepo(_RecordingRepo):
+@@ -220,13 +253,14 @@ async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure() -> No
+             return {}
+ 
+     user_id = uuid4()
+-    service, engine = _searching_service(_SlowRepo(records=[_row(content="my sister")]))
++    service, engine = _searching_service(monkeypatch, _SlowRepo(records=[_row(content="my sister")]))
+     read = asyncio.create_task(service.retrieve_memories(**_retrieve(user_id, query="sister")))
+     await reading.wait()
+     await service.delete_user_data(user_id)
+     erased.set()
+     await read
+     assert engine.get_statistics()["searches"] == 1
++    assert engine.texts_alive == [1]
+     assert _index_text(engine) == []
+ 
+ 
+diff --git a/services/memory_service/tests/test_mvp_280_per_user_ranking.py b/services/memory_service/tests/test_mvp_280_per_user_ranking.py
+new file mode 100644
+index 0000000..d8a3219
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_280_per_user_ranking.py
+@@ -0,0 +1,295 @@
++"""MVP-278/280/281/282: ranking is per user and leaves no shared index behind (WS-17.10)."""
++from __future__ import annotations
++
++import inspect
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.memory_service.src import main as memory_main
++from services.memory_service.src.domain.models import MemoryRecord, MemoryServiceSettings
++from services.memory_service.src.domain.service import MemoryService
++from services.memory_service.src.infrastructure import hybrid_search
++from services.memory_service.src.infrastructure.hybrid_search import BM25Index, HybridSearchEngine
++from services.memory_service.src.infrastructure.weaviate_repo import SearchResult as VectorHit
++
++SESSION = uuid4()
++SETTINGS = MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False)
++MARKER = "SYNTHETIC-PHI-MARKER"
++
++
++def _service():
++    runtime = SimpleNamespace(pg_pool=None, redis=None, phi_codec=None, event_plane=None)
++    return memory_main.build_memory_service(runtime, memory_main.SETTINGS)
++
++
++async def _say(service, user_id, text, importance="0.5"):
++    await service.add_message(user_id=user_id, session_id=SESSION, role="user", content=text,
++                              emotion_detected=None, importance_override=Decimal(importance), metadata={})
++
++
++async def _query(service, user_id, text, *, tiers=("tier_3_session",), limit=10):
++    result = await service.retrieve_memories(user_id=user_id, session_id=None, tiers=tiers and list(tiers),
++                                             query=text, limit=limit, min_importance=Decimal("0"),
++                                             time_range_hours=None)
++    return [r.content for r in result.records]
++
++
++def _held_indexes(service):
++    return [value for value in vars(service).values() if isinstance(value, HybridSearchEngine | BM25Index)]
++
++
++# --- MVP-278: the query ranks -------------------------------------------------------------------
++
++
++async def test_mvp_278_query_is_ranked_not_substring_filtered() -> None:
++    service, user_id = _service(), uuid4()
++    # The best match is also the oldest, so the order cannot come from the time
++    for text in ("panic attacks and more panic attacks", "attacks of panic at night", "synthetic grocery list"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, "panic attacks") == [
++        "panic attacks and more panic attacks", "attacks of panic at night"]
++
++
++async def test_mvp_278_relevance_decides_before_importance() -> None:
++    service, user_id = _service(), uuid4()
++    await _say(service, user_id, "panic attacks and more panic attacks", importance="0.1")
++    await _say(service, user_id, "attacks of panic at night", importance="1.0")
++    assert await _query(service, user_id, "attacks panic", limit=1) == ["panic attacks and more panic attacks"]
++
++
++async def test_mvp_278_without_a_query_importance_still_decides() -> None:
++    service, user_id = _service(), uuid4()
++    await _say(service, user_id, "important", importance="0.9")
++    await _say(service, user_id, "newer", importance="0.1")
++    assert await _query(service, user_id, None) == ["important", "newer"]
++
++
++# "sister" is ranked and "SIST" is only a substring
++@pytest.mark.parametrize("query", ["sister", "SIST"])
++async def test_mvp_278_equal_matches_come_newest_first(query) -> None:
++    service, user_id, now = MemoryService(settings=SETTINGS), uuid4(), datetime.now(UTC)
++    for age in (3, 1, 2):
++        service._store_to_tier(MemoryRecord(user_id=user_id, tier="tier_3_session", content=f"my sister {age}x",
++                                            created_at=now - timedelta(hours=age)), "tier_3_session")
++    assert await _query(service, user_id, query, limit=2) == ["my sister 1x", "my sister 2x"]
++
++
++async def test_mvp_278_a_substring_match_is_not_added_to_a_ranking() -> None:
++    service, user_id = _service(), uuid4()
++    for text in ("cannot sleep", "sleeping badly"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, "sleep") == ["cannot sleep"]
++    assert await _query(service, user_id, "sleepi") == ["sleeping badly"]  # the ranking finds nothing
++
++
++# The therapy service sends the user's whole message as the query
++@pytest.mark.parametrize(("query", "expected"), [
++    ("when did i start to take my medication and how was it", ["my medication makes me dizzy"]),
++    ("Is there something about insomnia in the notes?", []),
++    ("I don't know what's wrong, I'm dizzy and it's my fault", ["my medication makes me dizzy"]),
++    ("was it in the spring", ["i am going to see my mum in the spring"])])
++async def test_mvp_278_common_words_of_a_message_match_nothing(query, expected) -> None:
++    service, user_id = _service(), uuid4()
++    for text in ("my medication makes me dizzy", "i had to do it for my sister and she was glad",
++                 "we went to the park and it was fine", "i am going to see my mum in the spring",
++                 "it was a long day at the office", "i don't mind, it's fine"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, query, tiers=None, limit=3) == expected
++
++
++# There is no stemming, so "hurt" does not find "hurting": the small word is the only link between the two
++@pytest.mark.parametrize(("query", "record"), [
++    ("did i ever hurt myself", "i keep hurting myself when it gets bad"),
++    ("did he hurt himself", "my brother was hurting himself again"),
++    ("i feel nothing", "there is nothing left for me"),
++    ("do i feel anything", "it is weeks since feeling anything"),
++    ("does everyone hate me", "everyone hates me"),
++    ("did someone touch me", "someone touched me at the party"),
++    ("did something happen to me", "something happened to me at the party"),
++    ("did i cut again", "i was cutting again last night"),
++    ("what did i go through", "i cannot talk about what i went through"),
++    ("would they cope without me", "coping is easier for them without me"),
++    ("did i say i give up", "i am close to giving up"),
++    ("i wish it was over", "i want all of it to be over"),
++    ("what did will say", "will shouted at me")])
++async def test_mvp_278_a_small_word_that_carries_the_meaning_finds_its_record(query, record) -> None:
++    service, user_id = _service(), uuid4()
++    for text in (record, "my medication makes me dizzy", "it was a long day at the office"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, query, tiers=None) == [record]
++
++
++async def test_mvp_278_a_negated_query_finds_the_same_words_before_the_opposite() -> None:
++    service, user_id = _service(), uuid4()
++    for text in ("i am not taking my pills", "taking pills on time", "it was a long day at the office"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, "i am not taking my pills", tiers=None, limit=1) == [
++        "i am not taking my pills"]
++
++
++async def test_mvp_278_text_without_a_word_is_matched_as_a_substring() -> None:
++    service, user_id = _service(), uuid4()
++    for text in ("...", "!!!", "why!!!"):
++        await _say(service, user_id, text)
++    with capture_logs() as logs:
++        assert await _query(service, user_id, "!!!") == ["why!!!", "!!!"]
++        assert await _query(service, user_id, "sleep") == []
++    assert [e for e in logs if e["event"] == "hybrid_search_failed_using_fallback"] == []
++
++
++async def test_mvp_278_a_record_held_in_two_tiers_is_returned_once() -> None:
++    service, user_id = _service(), uuid4()
++    for text in ("cannot sleep", "slept well"):
++        await _say(service, user_id, text)
++    assert await _query(service, user_id, "sleep", tiers=None) == ["cannot sleep"]
++    assert await _query(service, user_id, "slee", tiers=None) == ["cannot sleep"]
++
++
++@pytest.mark.parametrize("tiers", [["tier_2_working", "tier_3_session"], ["tier_3_session", "tier_2_working"]])
++async def test_mvp_278_the_fuller_copy_of_a_record_is_returned(tiers) -> None:
++    """The Redis copy has no safety flag, no metadata and no date of its own."""
++    user_id = uuid4()
++    stored = MemoryRecord(user_id=user_id, session_id=SESSION, tier="tier_3_session", content="cannot sleep",
++                          metadata={"seen": 2}, is_safety_critical=True)
++
++    class _Redis:
++        async def get_working_memory(self, user_id, session_id):
++            return SimpleNamespace(items=[{"record_id": str(stored.record_id), "content": stored.content}])
++
++    service = MemoryService(settings=SETTINGS, redis_cache=_Redis())
++    service._store_to_tier(stored, "tier_3_session")
++    result = await service.retrieve_memories(user_id=user_id, session_id=SESSION, tiers=tiers, query="sleep",
++                                             limit=10, min_importance=Decimal("0"), time_range_hours=None)
++    assert result.records == [stored]
++
++
++# --- MVP-280/281: no index is shared or kept ------------------------------------------------------
++
++
++async def test_mvp_280_another_users_documents_never_enter_an_index(monkeypatch) -> None:
++    service, a, b = _service(), uuid4(), uuid4()
++    for i in range(30):
++        await _say(service, b, f"panic attacks again {i}")
++    await _say(service, a, "my panic attacks are back")
++    await _query(service, b, "panic attacks")
++    indexed, add_document = [], BM25Index.add_document
++    monkeypatch.setattr(BM25Index, "add_document",
++                        lambda self, doc: (indexed.append(doc.content), add_document(self, doc))[1])
++    assert await _query(service, a, "panic attacks") == ["my panic attacks are back"]
++    assert indexed == ["my panic attacks are back"]
++    assert _held_indexes(service) == []
++
++
++async def test_mvp_281_erasure_leaves_no_indexed_text() -> None:
++    service, user_id = _service(), uuid4()
++    await _say(service, user_id, "boss yelled at me again")
++    assert await _query(service, user_id, "boss yelled") == ["boss yelled at me again"]
++    await service.delete_user_data(user_id=user_id)
++    assert _held_indexes(service) == []
++    assert await _query(service, user_id, "boss yelled") == []
++
++
++def test_mvp_281_the_service_takes_no_search_engine() -> None:
++    assert "search_engine" not in inspect.signature(MemoryService).parameters
++
++
++# --- MVP-282: Weaviate is not on the read path (D-04) ---------------------------------------------
++
++
++async def test_mvp_282_a_weaviate_hit_does_not_hide_other_matches() -> None:
++    class _Weaviate:
++        def __init__(self) -> None:
++            self.first_id = None
++            self.searches = 0
++
++        async def search_by_keyword(self, keyword, user_id, limit=20, **kwargs):
++            self.searches += 1
++            return [VectorHit(record_id=self.first_id, content="", score=1.0, distance=0.0)]
++
++    weaviate = _Weaviate()
++    service = MemoryService(settings=SETTINGS, weaviate_repo=weaviate)
++    user_id = uuid4()
++    for text in ("sleep was bad", "cannot sleep before exams", "sleep schedule ideas"):
++        await _say(service, user_id, text)
++    weaviate.first_id = service._tier_3_session[user_id][0].record_id
++    assert len(await _query(service, user_id, "sleep")) == 3
++    assert weaviate.searches == 0
++
++
++# --- rank_bm25 ------------------------------------------------------------------------------------
++
++
++def _rank(texts, query, **options):
++    """The positions of the ranked texts, best first."""
++    ids = [uuid4() for _ in texts]
++    ranking = hybrid_search.rank_bm25(list(zip(ids, texts, strict=False)), query, **{"limit": len(texts), **options})
++    assert all(score > 0 for _, score in ranking)
++    assert [score for _, score in ranking] == sorted((score for _, score in ranking), reverse=True)
++    return [ids.index(doc_id) for doc_id, _ in ranking]
++
++
++def test_mvp_278_rank_bm25_orders_by_score_and_limits() -> None:
++    texts = ["synthetic grocery list", "attacks of panic at night", "panic attacks and more panic attacks"]
++    assert _rank(texts, "panic attacks") == [2, 1]
++    assert _rank(texts, "panic attacks", limit=1) == [2]
++
++
++@pytest.mark.parametrize(("texts", "query", "expected"), [
++    ([], "sleep", []), (["cannot sleep"], "", []), (["cannot sleep"], "!!!", []), (["cannot sleep"], "absent", []),
++    (["...", ""], "sleep", []), (["...", "cannot sleep", ""], "sleep", [1])])
++def test_mvp_278_rank_bm25_skips_what_has_no_words(texts, query, expected) -> None:
++    assert _rank(texts, query) == expected
++
++
++@pytest.mark.parametrize("fallback", [False, True], ids=["bm25s", "fallback"])
++@pytest.mark.parametrize(("query", "expected"), [
++    ("was it the panic", [1]),
++    ("What was it?", [0]),  # only common words: they are all there is to search for
++    ("feeling down", [2])])  # "down" is a mood here, not a common word
++def test_mvp_278_common_words_count_only_when_the_query_has_no_other(monkeypatch, fallback, query, expected) -> None:
++    if fallback:
++        monkeypatch.setattr(BM25Index, "_rebuild_index", lambda self: None)
++    assert _rank(["it was fine", "panic today", "so down lately"], query) == expected
++
++
++@pytest.mark.parametrize("word", """
++    no nor not nothing without myself yourself himself herself itself ourselves yourselves themselves
++    anyone anything everyone everything someone something down off out over through up again may will""".split())
++def test_mvp_278_a_word_that_carries_the_meaning_counts_next_to_another_word(word) -> None:
++    assert _rank(["it was fine", f"it was {word}"], f"it was {word} absent") == [1]
++
++
++@pytest.mark.parametrize("fallback", [False, True], ids=["bm25s", "fallback"])
++def test_mvp_278_k1_and_b_reach_the_ranking(monkeypatch, fallback) -> None:
++    if fallback:
++        monkeypatch.setattr(BM25Index, "_rebuild_index", lambda self: None)
++    short_once, long_twice = "panic today", "panic and panic " + "filler words here " * 10
++    texts = [short_once, long_twice, "synthetic grocery list"]
++    assert _rank(texts, "panic", b=1.0) == [0, 1]  # the length counts in full
++    assert _rank(texts, "panic", b=0.0) == [1, 0]  # only the number of matches counts
++    ids = [uuid4(), uuid4()]
++    ranking = hybrid_search.rank_bm25(list(zip(ids, texts, strict=False)), "panic", limit=2, k1=0.0)
++    assert ranking[0][1] == pytest.approx(ranking[1][1])  # neither counts
++
++
++def test_mvp_278_ranking_prints_no_progress_bars(capfd) -> None:
++    assert _rank(["cannot sleep", "sleep again"], "sleep")
++    assert capfd.readouterr() == ("", "")
++
++
++def test_mvp_278_a_failing_search_logs_no_text(monkeypatch) -> None:
++    import bm25s
++
++    def _fail(*args, **kwargs):
++        raise RuntimeError(MARKER)
++
++    monkeypatch.setattr(bm25s.BM25, "retrieve", _fail)
++    with capture_logs() as logs:
++        assert _rank(["grocery list", "cannot sleep"], "sleep") == [1]  # the built-in BM25 answers
++    assert [(e["event"], e.get("error_type")) for e in logs] == [("bm25s_search_failed", "RuntimeError")]
++    assert MARKER not in repr(logs)
+diff --git a/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+index a66862f..b8f0529 100644
+--- a/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
++++ b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+@@ -1,6 +1,7 @@
+ """MVP-061/MVP-283/MVP-149 against the migrated schema (WS-17.6)."""
+ from __future__ import annotations
+ 
++import weakref
+ from datetime import UTC, datetime, timedelta
+ from decimal import Decimal
+ from types import SimpleNamespace
+@@ -10,6 +11,7 @@ import pytest
+ 
+ from services.memory_service.src import main as memory_main
+ from services.memory_service.src.domain.models import MemoryRecord
++from services.memory_service.src.infrastructure.hybrid_search import BM25Index
+ from solace_common.request_context import acting_as_user
+ 
+ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+@@ -99,16 +101,29 @@ async def test_mvp_283_the_longest_time_ranges_reach_the_store(cpm_default, seed
+             assert record.content == "synthetic note"
+ 
+ 
+-async def test_mvp_061_a_query_leaves_no_text_in_the_process(cpm_default, seed_users, phi_codec) -> None:
++async def test_mvp_061_a_query_leaves_no_text_in_the_process(
++        monkeypatch, cpm_default, seed_users, phi_codec) -> None:
+     (user_id,) = await seed_users(1)
++    indexed, searches, add_document, search = [], [], BM25Index.add_document, BM25Index.search
++
++    def _add_document(self, doc):  # sees each indexed text without keeping it alive
++        indexed.append(weakref.ref(doc))
++        add_document(self, doc)
++
++    def _search(self, query, limit=20):
++        searches.append([doc() for doc in indexed].count(None))
++        return search(self, query, limit)
++
++    monkeypatch.setattr(BM25Index, "add_document", _add_document)
++    monkeypatch.setattr(BM25Index, "search", _search)
+     with acting_as_user(user_id):
+         await _store(_service(phi_codec), user_id, uuid4(), "synthetic note about my sister")
+-        fresh = _service(phi_codec)  # the composed service, with its real search engine
++        fresh = _service(phi_codec)  # the composed service, with its real ranking
+         assert len(await _retrieve(fresh, user_id, query="sister")) == 1
+-        assert fresh._search_engine.get_statistics()["searches"] == 1
+-        assert fresh._search_engine._bm25._documents == {}
++        assert searches == [0]  # one search, with the text still there
++        assert [doc() for doc in indexed] == [None]
+         await fresh.delete_user_data(user_id)
+-        assert fresh._search_engine._bm25._documents == {}
++        assert [doc() for doc in indexed] == [None]
+         assert await _retrieve(fresh, user_id, query="sister") == []
+ 
+ 

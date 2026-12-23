@@ -594,3 +594,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.13) WS-04.8: phi_codec_config_refused is named in the rule, so its reason stays readable.
 - [ ] (from WS-09.13) No owner yet: one-letter e-mail local parts are not masked by PHIMasker.
 - [ ] (from WS-09.13) WS-09.14: _redact_mapping in runtime/logging.py and _mapping in phi_protection.py now number masked keys with a counter per name; keep that when blank_uuids is added to _safe_key and _key.
+- [ ] (from WS-17.10) WS-17.16: BM25 has no stemming ('sleep' does not find 'sleeping'), and the substring match runs only when the ranking is empty.
+- [ ] (from WS-17.10) No owner: without a query, /retrieve still returns a record twice when it is in tier 2 and tier 3.
+- [ ] (from WS-17.10) No owner: WeaviateRepository.search_by_keyword has no caller in the memory service any more, and HybridSearchEngine has none outside its tests.
+- [ ] (from WS-17.10) WS-17.16, next to the stemming note: the common-word list in hybrid_search.py is English only (D-29), so filler in another language still matches; words such as 'tell' or 'remember' are not in the list; negations are dropped.
+- [ ] (from WS-17.10) WS-17.16 (next to the stemming note): handle contracted negations in the tokenizer or the ranking. The common-word list is English only (D-29).
+- [ ] (from WS-17.10) WS-17.16: stemming is the real fix for records whose only link to the query is a dropped word ("scared of him" / "he scares me", "move on" / "moving on").
