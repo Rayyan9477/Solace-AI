@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from solace_infrastructure.runtime.bootstrap import ServiceRuntime
 
     from .domain.alert_settings import AlertSettings
+    from .domain.channels import ChannelRegistry
     from .domain.crisis_paging import CrisisPager, Notifier, Roster
     from .domain.monitoring import RiskDigest
     from .domain.service import NotificationService
@@ -233,6 +234,8 @@ SPEC = ServiceRuntimeSpec(
 SAFETY_CONSUMER_CHECK = "safety_consumer"
 # The readiness check that reports a delivery-event bridge that failed to start (outside strict).
 EVENT_BRIDGE_CHECK = "event_bridge"
+# The readiness check that reports whether the email channel, which carries the crisis alerts, is configured.
+CHANNELS_CHECK = "channels"
 
 
 def _is_strict(settings: Any) -> bool:
@@ -264,6 +267,20 @@ async def _start_event_bridge(runtime: "ServiceRuntime", initialize: Any) -> Any
         logger.warning("notification_event_bridge_unavailable", error_type=type(exc).__name__)
         runtime.register_readiness_check(EVENT_BRIDGE_CHECK, _event_bridge_unavailable, critical=True)
         return None
+
+
+async def _channels_check(registry: "ChannelRegistry") -> tuple[bool, str]:
+    """Readiness check: an email channel is registered and available.
+
+    This says the channel is configured. It does not probe the relay, so a relay outage does not show here; the
+    delivery alerts are the outage signal.
+    """
+    from .domain.channels import ChannelType
+
+    email = registry.get_channel(ChannelType.EMAIL)
+    if email is not None and email.is_available:
+        return True, "email"
+    return False, "email unavailable"
 
 
 def build_stores(runtime: "ServiceRuntime") -> "tuple[CrisisAlertRepository, DeliveryRepository]":
@@ -407,6 +424,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         alert_settings.validate_for(SPEC.environment)
         notification_service = _create_notification_service(SETTINGS, environment=SETTINGS.service.env)
         app.state.notification_service = notification_service
+        # Not critical: a channel problem must never take the service that consumes the crisis events out of readiness.
+        runtime.register_readiness_check(
+            CHANNELS_CHECK, partial(_channels_check, notification_service.channel_registry), critical=False)
         episodes, deliveries = build_stores(runtime)
 
         # Kafka event bridge for notification delivery events, through the durable outbox on

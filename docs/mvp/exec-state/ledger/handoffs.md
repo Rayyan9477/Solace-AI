@@ -369,13 +369,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-06.14) Bookkeeper: the 12 tests/solace_infrastructure/kafka/test_topics.py cases can leave the known-red list in CLAUDE.md.
 - [ ] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
 - [ ] (from WS-14.7) Next E2E stack run (WS-05.22 or the controller): rebuild the user-service image first (solace/user-service:dev predates this change), then check that the e2e log has no e2e_login_rate_limited line.
-- [ ] (from WS-14.7) WS-07.5: token revocation is left out of this task because D13 waits for the owner.
+- [x] (from WS-14.7) WS-07.5: token revocation is left out of this task because D13 waits for the owner.
 - [x] (from WS-13.8) WS-13.10: put into the crisis runbook that the first boot with the new group reads all retained safety events and can page again for old crises.
 - [ ] (from WS-13.8) WS-13.13: handle_safety_event exists; add the contract tests. A crisis event without codes shows 'not classified (open the patient record)'.
 - [ ] (from WS-13.8) WS-13.17: restore SMS for CRITICAL pages; the old SMS and push fan-out is gone.
 - [ ] (from WS-13.8) WS-03.15: retire KAFKA_ENABLED, KAFKA_USE_MOCK, KAFKA_CONSUMER_GROUP_ID and NOTIFICATION_USER_SERVICE_URL for notification.
 - [ ] (from WS-13.8) WS-05: once the chat accepts the IF-12 body, expect the hops clinician_page and fallback_page to pass.
-- [ ] Owner question for the W2 entry: accept the provisional crisis values as built so that the 23 gated W2 tasks can start (plan/W2-order.md section 6, question 1).
+- [x] Owner question for the W2 entry: accept the provisional crisis values as built so that the 23 gated W2 tasks can start (plan/W2-order.md section 6, question 1).
 - [ ] Unowned before WS-15.5 and WS-16.5: move CrisisPublishRetrier from the orchestrator (WS-10.3) to src/solace_events so that therapy and diagnosis retry a failed crisis publish. Needs a small WS-06 task.
 - [ ] (from WS-13.9) WS-05: in tests/e2e/test_crisis_alert_e2e.py::_acknowledge, post the hidden 'level' field of the form. With that, hop ack_link is expected to pass at the W1 barrier.
 - [x] (from WS-13.9) WS-13.10: the runbook should say that a confirmation can be refused after a rise, that the clinician list is not reachable through Caddy, and that a link lasts 24 h.

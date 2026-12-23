@@ -19,6 +19,7 @@ from fastapi import FastAPI
 import src.main as main
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime import bootstrap
+from src.domain.channels import ChannelRegistry
 from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository, PostgresCrisisAlertRepository
 from src.infrastructure.delivery_repository import PostgresDeliveryRepository
 
@@ -86,7 +87,7 @@ async def _boot(monkeypatch, runtime: _FakeRuntime) -> SimpleNamespace:
 
     def _create(settings, *, environment: str):
         assert (settings, environment) == (main.SETTINGS, main.SETTINGS.service.env)
-        return object()
+        return SimpleNamespace(channel_registry=ChannelRegistry())
 
     async def _bridge(runtime, initialize):
         return None

@@ -1,5 +1,7 @@
 # W2 order, shared files and open points (2026-12-23)
 
+**Update 2026-12-23:** the owner accepted the provisional crisis values and decided D13 (ledger). Gate R-33 is open for building; the gated tasks wait only for their code dependencies.
+
 Written by the W2 scheduler from the eight scout sections in this folder, the briefs, the held patches and the running lanes, against `35ab2e2`.
 Read a task's section before you dispatch it. Where this file and a section differ, this file wins; a recorded Ruling in `ledger/progress.md` wins over both.
 A proposed ruling is only a proposal until the controller ledgers it. "Gate R-33" is the clinical gate of section 6, question 1.

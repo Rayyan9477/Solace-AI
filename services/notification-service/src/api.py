@@ -96,9 +96,8 @@ crisis_router = APIRouter(prefix="/api/v1/notifications/crisis-alerts", tags=["c
 # Far above any real number of open crises: the list is newest first, so a low limit would hide the oldest ones.
 CRISIS_ALERT_LIST_LIMIT = 1000
 
-# Singleton registries to avoid per-request instantiation
+# Singleton registry to avoid per-request instantiation
 _template_registry = None
-_channel_registry = None
 
 
 def _get_template_registry():
@@ -107,14 +106,6 @@ def _get_template_registry():
         from .domain import TemplateRegistry
         _template_registry = TemplateRegistry()
     return _template_registry
-
-
-def _get_channel_registry():
-    global _channel_registry
-    if _channel_registry is None:
-        from .domain import ChannelRegistry
-        _channel_registry = ChannelRegistry()
-    return _channel_registry
 
 
 class SendNotificationRequest(BaseModel):
@@ -428,8 +419,7 @@ async def list_channels(
     if Role.ADMIN not in current_user.roles:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required to view channel configuration")
     from .domain import ChannelStatus
-    registry = _get_channel_registry()
-    channels = registry.list_channels()
+    channels = service.channel_registry.list_channels()
 
     return [
         ChannelInfo(
@@ -445,9 +435,8 @@ async def list_channels(
 async def health_check(
     service: NotificationService = Depends(_get_notification_service),
 ) -> HealthResponse:
-    """Check health of notification service and channels."""
-    registry = _get_channel_registry()
-    channel_health = await registry.health_check_all()
+    """Report the channels the service holds. A channel's health is its configuration: nothing probes the relay."""
+    channel_health = await service.channel_registry.health_check_all()
 
     overall_status = "healthy" if any(channel_health.values()) else "unhealthy"
 

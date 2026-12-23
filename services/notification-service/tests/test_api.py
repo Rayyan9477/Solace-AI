@@ -13,14 +13,20 @@ from src.domain.service import (
     NotificationResult,
     NotificationStatus,
     NotificationRecipient,
+    create_notification_service,
 )
 from src.domain.templates import TemplateType, TemplateRegistry
-from src.domain.channels import ChannelType
+from src.domain.channels import ChannelType, EmailConfig
 
 from solace_security.middleware import get_current_user, get_current_service, AuthenticatedUser, AuthenticatedService
 from solace_security.auth import TokenType
 
 from src import api as _notification_api
+
+
+def _email_only_service():
+    """The real service on the registry the lifespan composes by default: the email channel only."""
+    return create_notification_service(email_config=EmailConfig(smtp_host="smtp.test.invalid"))
 
 
 @pytest.mark.integration
@@ -186,6 +192,7 @@ class TestChannelEndpoints:
             service_name="test-service",
             permissions=["notifications:read", "notifications:write"],
         )
+        app.state.notification_service = _email_only_service()
         return app
 
     @pytest.fixture
@@ -193,7 +200,6 @@ class TestChannelEndpoints:
         """Create test client."""
         return TestClient(app)
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_list_channels(self, client):
         """Test listing all channels."""
         response = client.get("/api/v1/notifications/channels")
@@ -223,6 +229,7 @@ class TestHealthEndpoint:
             service_name="test-service",
             permissions=["notifications:read", "notifications:write"],
         )
+        app.state.notification_service = _email_only_service()
         return app
 
     @pytest.fixture
@@ -230,7 +237,6 @@ class TestHealthEndpoint:
         """Create test client."""
         return TestClient(app)
 
-    @pytest.mark.skip(reason="Integration test - requires full app setup")
     def test_notification_health(self, client):
         """Test notification service health check."""
         response = client.get("/api/v1/notifications/health")
