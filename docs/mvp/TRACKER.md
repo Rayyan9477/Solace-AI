@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 224 | 3 | 2 | 1 | 104 | 0 | 0 | 334 |
+| Tasks | 223 | 3 | 2 | 1 | 105 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 26 / 34 | 11 / 35 | 6 | 0 |
+| W1 | 27 / 34 | 11 / 35 | 6 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -31,7 +31,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-03 | 8 / 21 |
 | WS-04 | 9 / 17 |
 | WS-05 | 11 / 23 |
-| WS-06 | 8 / 14 |
+| WS-06 | 9 / 14 |
 | WS-07 | 6 / 12 |
 | WS-08 | 0 / 21 |
 | WS-09 | 7 / 19 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 93 of 351 covered entries fixed (all their tasks done); 28 partly done.
+**Register entries:** 96 of 351 covered entries fixed (all their tasks done); 27 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -159,7 +159,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `done` | tree 2c9463b; 3 fix round(s); solace_events 496, realinfra event-plane 47, notification 549, analytics 198 passed, safety only B-1 red |
 | [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `done` | tree b94436f; 2 fix round(s); solace_events 632, realinfra event-plane 56, notification 549, therapy 526, analytics 198 passed, safety only B-1 red |
 | [WS-09.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-093-generate-raises-llmunavailableerror-and-the-fallback-path-returns-llmresult) | generate() raises LLMUnavailableError and the fallback path returns LLMResult | medium | standard | Sonnet | no | - | MVP-139 | `done` | 4a5a0ac; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.3-report.md; review PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
-| [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `in-progress` | cloud lane 2026-12-23 (worktree) |
+| [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `done` | tree f80cccf; 1 fix round(s); seven service suites, integration 297, solace_events 632, realinfra event-plane 56 passed; safety only B-1 red |
 | [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `done` | ffae041; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.18-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 3 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-122-solace_clinical-core-normalization-max-only-fusion-and-versioned-crisis-resources) | solace_clinical core: normalization, max-only fusion and versioned crisis resources | blocker | safety-critical | Opus | no | - | MVP-030 | `done` | 86ed747; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-12.2-report.md; review PASS/APPROVED, PASS/APPROVED; 3 raised, 3 confirmed, 2 fix round(s), 0 parked |
 | [WS-03.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-036-notification-delivery-env-contract-the-crisis-acknowledgement-route-and-the-w1w2-env-sync) | Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync | high | safety-critical | Opus | yes | - | MVP-042 | `done` | tree ad5b8cc; 3 fix round(s); tests/deploy with real infra 241, scripts and alignment 299, config, security and e2e helpers 600 passed |
@@ -173,7 +173,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-12.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-123-crisis-lexicon-v1-screen_text-the-200-phrase-set-and-the-clinical-record) | Crisis lexicon v1, screen_text, the 200+ phrase set and the clinical record | high | safety-critical | Opus | no | WS-12.2 | MVP-084, MVP-086, MVP-178, MVP-182 | `fixing` | fix round 3: S1-S2 committed (6c1ea6b); S3, S4, S5 and the S1 re-review run in the cloud session |
 | [WS-12.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-124-slot-014-escalation-decision-columns-one-auto-decision-per-turn) | Slot 014 escalation decision columns (one auto decision per turn) | high | safety-critical | Opus | yes | - | MVP-081, MVP-088, MVP-177, MVP-181 | `done` | tree c55f111; 0 fix round(s); migrations 141, realinfra slot 014 5 passed |
 | [WS-03.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0319-llm-provider-env-contract-bedrock-only-in-strict-the-fake-llm-endpoint-only-in-dev-and-test-no-static-aws-keys) | LLM provider env contract: Bedrock only in strict, the fake-LLM endpoint only in dev and test, no static AWS keys | high | security-critical | Opus | no | WS-03.6, WS-09.18 | support | `done` | tree 65813f6; 1 fix round(s); tests/deploy with real infra 252, config, scripts and e2e helpers 630 passed |
-| [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `todo` |  |
+| [WS-04.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-046-wire-service-tokens-the-event-plane-and-rate-limiting-into-the-bootstrap) | Wire service tokens, the event plane and rate limiting into the bootstrap | low | security-critical | Opus | yes | - | MVP-332 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-04.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-047-alertmanager-and-the-crisis-path-alert-rules-promtool-tested) | Alertmanager and the crisis-path alert rules, promtool-tested | high | safety-critical | Opus | yes | WS-03.6 | MVP-036 | `done` | tree 7ab75e2; 3 fix round(s); alert rules with promtool and amtool 52, tests/deploy with real infra 252, bootstrap 337 passed |
 | [WS-05.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0520-testsintegration-stewardship-the-llm-timeout-test-follows-if-15-and-code-owner-edits-are-sanctioned) | tests/integration stewardship: the LLM timeout test follows IF-15, and code-owner edits are sanctioned | medium | standard | Sonnet | no | WS-09.3 | MVP-139 | `done` | fb5ef41; report D:\Repo\Contextual-Chatbot\docs\mvp\exec-state\reports\WS-05.20-report.md; review CHANGES_REQUESTED; 1 raised, 1 confirmed, 1 fix round(s), 0 parked |
 | [WS-05.22](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0522-deployed-configuration-phrase-set-recall-e2e-written-red) | Deployed-configuration phrase-set recall E2E written red | high | safety-critical | Opus | yes | WS-05.21, WS-05.8, WS-12.3 | MVP-039 | `todo` |  |
