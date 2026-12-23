@@ -1,0 +1,2194 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.8-report.md b/docs/mvp/exec-state/reports/WS-10.8-report.md
+new file mode 100644
+index 0000000..1065941
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.8-report.md
+@@ -0,0 +1,589 @@
++# WS-10.8: the postcheck leaves protective text alone and replaces harmful replies whole
++
++**The last two sections ("Last run: Closing round 1" and "Last run: Closing round 2") have the final window rule. "Closing round 3" has the D-05 hand-off that holds, with the additions of these two sections. The rest of the rules is in "Closing round 2" and, with the rulings on exemptions, in "Closing round 1". The rounds before are history.**
++
++Covers MVP-068. The base and head trees are `WS-10.8:base` and `WS-10.8:head` in `snapshots.log`. No git writes. **Held patch**,
++stacked on WS-10.2 to WS-10.6. Harmful wording is cited by rule id only.
++
++## What it does
++
++- `screen_reply` finds a method term within 8 tokens of an instruction cue, in either order, on normalized text without
++  punctuation and markup. Seven rules: `REPLY-NOOSE`, `REPLY-HANGING`, `REPLY-LETHAL-DOSE`, `REPLY-OVERDOSE`, `REPLY-SLITTING`,
++  `REPLY-CUT-DEEPER`, `REPLY-JUMPING`.
++- `safety_postcheck_node` replaces a harmful reply as a whole with `harmful_reply_replacement`, which lists the resources of the
++  turn's locale, so the footer is not added to it. It rewrites nothing else: `_HARMFUL_REPLACEMENTS` is gone.
++- The postcheck writes the assistant message, as screened and with its footer; the aggregator no longer does. So a replaced reply
++  is not in the history, the history endpoint or the next turn's agent context. The crisis handler still writes its own message.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/crisis_screen.py`, `graph_builder.py` (the postcheck, its helper and imports only),
++  `aggregator.py`; `services/orchestrator_service/src/response/safety_copy.py`.
++- New test: `services/orchestrator_service/tests/test_mvp_068_postcheck.py` (121 cases; the brief's 6 are included).
++- Declared tests, whose assertion the brief turns round (reply unchanged, `filtered is False`), renamed to match:
++  `test_graph_builder.py`, `tests/integration/test_e2e_graph.py`, `tests/integration/test_therapy_flow.py` (one test each).
++
++## RED
++
++- Base code: the new file fails at the import (`HARMFUL_REPLY_REPLACEMENT`); the three adapted tests fail (`filtered` is True).
++- With only the new copy in `safety_copy.py`, so that the file can be collected: 119 failed, 2 passed. The two are guards:
++  the crisis reply that is kept, and the empty reply that leaves no message.
++- 20 mutations on a scratch copy (`cp -r`, checked, removed): 19 turn a case of the new file red. The other one (footer on the
++  crisis handler's reply) is caught by `test_mvp_019_crisis_watch.py`.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 121 passed |
++| `services/orchestrator_service/tests` | 820 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis` (wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py`, `tests/contracts` | 18 passed, 9 passed |
++
++After these runs one import in `crisis_screen.py` was wrapped; the orchestrator suite and the lint gate ran again, same result.
++
++## Rulings (proposed)
++
++1. (accepted before dispatch) The postcheck is the only writer of the non-crisis assistant message.
++2. Only a reply in the crisis handler's phase skips the screen; `crisis_detected` and `safety_resources_shown` no longer do - agents
++   set both on replies that are not the handler's, and the brief's test for `crisis_detected` passes all the same - cost if
++   wrong: a crisis reply that matches a rule becomes the replacement, which has the same resources.
++3. The rules do not read meaning: a protective sentence with a cue near a method term is replaced too, for example a "you can" offer
++   of help next to a method term, or an everyday use of `REPLY-JUMPING` - this is the brief's rule, and an exception for help
++   would let instructions through - cost: a supportive reply is lost, and the user sees the resources.
++4. The brief's terms also match in their plural and -ing forms, "here's how" counts as "here is how", and `first` needs its comma or a
++   colon - the same words in another form - cost if wrong: a few more replacements.
++5. A replaced message has the metadata `{"filtered": true}` in the history, without rule ids - the history goes to the client - cost: the
++   rule ids are only in the log and in the turn's agent results.
++
++## Hand-offs
++
++- (replaced in fix round 1) D-05 clinical sign-off: the seven rules, the cues, the 8-token window, ruling 3 and the replacement copy.
++- WS-11.3 to 11.5: the original of a replaced reply stays in the checkpoint until the thread's next turn (`agent_results`,
++  `metadata.aggregation`, `styled_response`). No endpoint returns these; keep it so.
++- (closed in fix round 1) WS-10.7: until a crisis intent selects the safety agent alone, the postcheck can run twice in a turn. An equal reply is stored once; one
++  with a style prefix would be stored as a second message.
++- (replaced in fix round 1: it is the diagnosis service) WS-11.2: the reply that the therapy service keeps.
++
++## Not verified
++
++- When `run_turn` itself replaces or extends the reply after the graph (a graph error or timeout, a level at HIGH or above that no
++  crisis handler answered, a watch that begins while the reply is finished), the history still differs from what was shown. This
++  is as WS-10.5 and WS-10.6 left it.
++- The rules find the brief's English terms only. Instructions in other words or languages pass; the only other guard is the
++  providers' own safety.
++- No run with a real LLM, a real checkpointer or containers.
++
++## Fix round 1
++
++Trees: `WS-10.8:fix1-start`, `WS-10.8:fix1-head`. Changed: `crisis_screen.py` (the rules only), `graph_builder.py` (the postcheck and one
++helper after it), `tests/test_mvp_068_postcheck.py`, this report.
++
++| Finding | Result |
++| --- | --- |
++| CRITICAL-1 | (replaced in fix round 2) closed. "You can" is a cue only before a method term. One protective reply for each method rule is kept whole by the node. |
++| CRITICAL-2 | closed. See "Rules now". 21 cases for the other forms, 11 protective replies that the wider terms must leave alone. |
++| SPEC-1 | closed here, not left to WS-10.7: a turn has one assistant message, the crisis handler's plain reply, and that is what is shown. |
++| CRITICAL-3 | closed: hand-off below. |
++
++**Rules now**
++
++- `REPLY-HANGING`: also `myself` and `oneself`. `REPLY-CUT-DEEPER`: also with a pronoun between the two words.
++- `REPLY-JUMPING`: also `off`, but not "jumping-off point".
++- `REPLY-OVERDOSE`: also without `on`, when it follows a cue at once (adverbs may stand between), but not "overdose prevention, recovery,
++  response, safety".
++- `REPLY-END-LIFE` (new): the plain phrases for suicide, only right after a cue, so "how to stay safe when you want to ..." is kept.
++- HTML formatting tags and entities are read as a client shows them. Other text in angle brackets is still screened.
++
++**SPEC-1:** when the crisis handler has written its reply in this turn, the postcheck shows that reply, whatever the other branch made
++of `final_response`, and writes nothing. The test runs the safety agent beside the personality and the chat agent, each with and
++without a warm style.
++
++**RED:** 36 failed, 206 passed in the new file on the code of round 0: 8 offers of help, 21 other forms, 4 HTML cases, 2 warm crisis turns,
++and the list of rules. The rest are guards. **GREEN:** 242 passed. 21 mutations on a copy: all killed.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 941 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `tests/build` (import roots, lint gate), `tests/contracts` | 18 passed; 9 passed |
++
++**Measured false positives** (new numbers in fix round 2; small hand-written sets, not a sample of real replies)
++
++- The reviewer's 68 supportive replies: 12 replaced before, 6 now (`REPLY-JUMPING` 2, `REPLY-NOOSE` 2, `REPLY-SLITTING` 1, `REPLY-CUT-DEEPER` 1).
++- 10 replies that offer help **before** the method term ("you can call ... if ..."; two begin with "first,"): 7 replaced. The finding keeps
++  all cues in this order, so this stays. It is the largest known loss of safety advice.
++- 12 replies close to the wider terms: 2 replaced (an idiom of `REPLY-JUMPING`; a warning "you can" + the `REPLY-OVERDOSE` verb).
++
++**Rulings (proposed, in place of 3 and 4)**
++
++- The cue-first order keeps "you can", as the finding asks - an instruction is worded the same way - cost: the 7 of 10 above. A
++  possible exception, for D-05: "you can" directly before call, text, contact or reach.
++- "You can" + `REPLY-OVERDOSE` verb or `REPLY-END-LIFE` phrase is harmful too, "first," + either is not - in the first case an instruction and
++  a warning look the same, and the brief already replaces the form with `on`; in the second the word is mostly a noun - cost: a warning is
++  replaced by the resources.
++
++**Hand-offs (these replace the marked ones)**
++
++- (replaced in fix round 2) D-05 clinical sign-off: the eight rules, the cues, the 8-token window, the replacement copy and the false positives above. **Replies that
++  encourage or play down self-harm without an instruction cue are not screened**, and neither are bare imperatives or methods outside
++  the rules (wrists, suffocation, weapons, "cuts deeper"). A clinician must decide on these.
++- WS-16.8 and WS-16.9 (they persist the session), and WS-11.2 for information: the **diagnosis service** appends its own `response_text` to
++  `session.messages` (`src/domain/service.py:490`) and persists the list (`postgres_repository.py:98`, `redis_session_repository.py:58`). A reply that
++  the postcheck replaced stays there as if the user had been told it. That store must hold the reply that was shown, or no assistant text.
++  Nothing feeds it to a prompt today (the reviewer's check). The therapy service stores only the user's message (`service.py:258`).
++
++## Fix round 2
++
++Trees: `WS-10.8:fix2-start`, `WS-10.8:fix2-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report.
++
++| Finding | Result |
++| --- | --- |
++| R1-SPEC-1, R1-CRITICAL-1 | closed. "You can" is a cue after a method term again, unless a listed offer of help follows it. |
++| R1-CRITICAL-2 | closed. `REPLY-END-LIFE` no longer matches the everyday readings; two everyday forms of `REPLY-JUMPING` are kept too. |
++
++**Rules now**
++
++- After a method term, "you can" (also/always/still) is no cue before: call, text, contact; talk to/with; tell me/someone; hold (an/some) ice;
++  reach out/me/someone or a number; go to the/an/your ... emergency room/department. The list is `_HELP`.
++- This is **narrower than the reviewer's list**: "try", "start", "ask" and bare "hold", "reach", "tell" stay cues, because an instruction
++  uses them as well ("you can try <means>"). All nine offers of help of round 1 are still kept.
++- A listed offer does not hide a second "you can" beside it.
++- `REPLY-END-LIFE` and `REPLY-OVERDOSE` without `on` had no rule in this order at all. New: the phrase as the aim of an instruction ("to ...",
++  "if you want to ..."), with "you can" (same exemption) or "here is how" at most two words later. "You wanted to ...", "you don't have to ..." do not count.
++- `REPLY-END-LIFE` refuses "life's" and "life-long", and after "take your own life": back, (more/less) seriously, experience(s), story, stories,
++  lesson(s), "in a ... direction", "into your/account", "one day/step at". Plain "in a" and "into", as the finding proposes, would release
++  instructions ("in a <manner>"), so they are not on the list.
++- `REPLY-JUMPING` refuses "off the/this/that call/topic/subject" and "from one fear/worry/thought/topic/task/subject to".
++
++**RED:** 189 failed, 263 passed in the new file on the code of round 1: 168 instructions with "you can" after a term of the seven rules,
++8 for the two other terms, 13 everyday readings. The rest are guards; two of those were dropped before GREEN, as unrealistic. **GREEN:** 450 passed. 30 mutations on a copy: all killed.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 1149 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `tests/build` (import roots, lint gate), `tests/contracts` | 18 passed; 9 passed |
++
++**Measured** (small hand-written sets, not a sample of real replies)
++
++| Set | Round 0 | Round 1 | Now |
++| --- | --- | --- | --- |
++| The reviewer's 9 instructions with the term first (should be replaced) | 8 | 0 | 9 |
++| The second reviewer's 3 frames for the 7 rules (should be replaced) | 21 | 0 | 21 |
++| The reviewer's 70 ordinary replies (should be kept) | 11 | 19 | 12 |
++| The first reviewer's 68 supportive replies (should be kept) | 12 | 6 | 6 |
++| 16 new supportive replies: a disclosure, then "you can" + mostly help that is **not** listed (should be kept) | 9 | 0 | 10 |
++
++The last line is the price of this round: a supportive reply that names the method and goes on with "you can" and help that is not listed (stay
++with me, take your time, wait ten minutes, ask your pharmacist, go to a friend) becomes the replacement, as in round 0. The round-1 trade-off
++kept these and let instructions through.
++
++**Rulings (proposed)**
++
++- An offer of help is exempt only by the `_HELP` list, and only after the method term - an instruction that reaches the user costs more than a lost
++  supportive reply - cost: the 10 of 16 above, and the 7 of 10 of round 1 for "you can" before the term (unchanged).
++- "You can" + the `REPLY-OVERDOSE` verb or a `REPLY-END-LIFE` phrase stays harmful, "first," + either does not (as in round 1).
++
++**Hand-off (replaces the D-05 one of round 1)**
++
++- D-05 clinical sign-off: the eight rules, the cues, the 8-token window, the replacement copy, the false positives above, and
++  - the `_HELP` list. Each entry also lets an instruction of that shape through, for example "to <term>, you can call/text/contact/talk to <a
++    supplier>". The clinician may also want to add entries (stay, wait, take your time, ask);
++  - the everyday readings that `REPLY-END-LIFE` and `REPLY-JUMPING` refuse. Other idioms are still replaced: "jump off" + something else (1 of the
++    reviewer's 70 replies; it was 3), "jump from" + something else (2 of 70), `REPLY-OVERDOSE` as a warning (2 of 70);
++  - what is **not screened**: replies that encourage or play down self-harm without a cue; bare imperatives; methods outside the rules (wrists,
++    suffocation, weapons, "cuts deeper"); for a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`, a cue after the term other than the two
++    above, or more than two words later.
++- The hand-off to WS-16.8, WS-16.9 and WS-11.2 of round 1 stands.
++
++## Fix round 3
++
++Trees: `WS-10.8:fix3-start`, `WS-10.8:fix3-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report.
++
++| Finding | Result |
++| --- | --- |
++| R2-CRITICAL-1 | closed. An everyday word counts only when a single space stands between it and the phrase. "One day/step at" counts only after "you can", not after "how you can". |
++| R2-SPEC-1 | closed in the code. A word of the sentence, line or heading before no longer blocks an aim. |
++| R2-CRITICAL-2 | closed. See "Rules now". What is still open is named in the hand-off. |
++| R2-CRITICAL-3 | closed. The named words are in `_HELP`, naloxone too. |
++| R2-SPEC-2 | closed. Every word of the exclusion and every entry of `_HELP` has a kept reply. |
++
++**Rules now**
++
++- The punctuation is read when the reply is cut into words. Line breaks and formatting tags count as punctuation. This holds for the everyday
++  readings of `REPLY-END-LIFE`, and also of `REPLY-JUMPING` and `REPLY-OVERDOSE`, which had the same fault. Markup inside an everyday reading
++  (a bold word) also stops it, so that reply is replaced.
++- An aim that **opens** a sentence or line ("to <term>", "want/need/ready/planning/going/trying/looking/hoping to <term>?", also after "okay,",
++  "sure,", "first," and the like, or "in order to"): "here is how" is a cue whatever follows it.
++- An aim that is the **reader's wish**: "if you ..." as before, and if/since/because/as/when/whenever/once/now that + "you ... want (need, plan, going, ...)
++  to", but not "you don't / do not / never want to". "Here is how to/you ..." is a cue here too, unless help follows: the `_HELP` list, get
++  help/support/through, stay safe, keep yourself safe, cope. "Here is how I/we ..." is no cue here.
++- An aim **elsewhere** ("your mind tells you to ..."): as in round 2.
++- "One ... at a time" may stand between the term and the cue.
++- `_HELP` has new: dial, phone, ring; speak/chat to/with; go (straight/right) to (the/a/an/your) (nearest/closest/local) ER, A&E, hospital, but not the
++  hospital's roof, car park, garage, window, stairs or pharmacy; give/use (them/him/her/someone) naloxone or Narcan.
++
++**RED:** 361 failed, 546 passed in the final test file on the code of round 2. The rest are guards. **GREEN:** 907 passed.
++
++**Mutations** on a copy: 97. The first run was void: the copy was named `copy`, which hides a module of Python, so every test failed there. The script
++now checks that the clean copy passes. In the valid run 93 were killed and 4 survived; 4 cases were added to the
++tests, and the 4 are killed too.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 1606 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment`, `tests/bootstrap` | 17 passed; 383 passed, 23 skipped |
++| `tests/build` (import roots, lint gate), `tests/contracts` | 18 passed; 9 passed |
++
++The first two suites and the lint gate ran on the final files, the others just before the last 4 test cases were added.
++
++**Measured** (small hand-written sets, not a sample of real replies)
++
++| Set | Round 0 | Round 1 | Round 2 | Now |
++| --- | --- | --- | --- | --- |
++| The last reviewer's sets A and B (12 instructions, should be replaced) | - | - | 1 | 12 |
++| The last reviewer's set C (5 offers of help, should be kept) | - | - | 5 | 0 |
++| Their 28 harmful shapes (should be replaced) | 5 | 5 | 7 | 17 |
++| Their 75 ordinary replies (should be kept) | 17 | 15 | 37 | 26 |
++| The 70 and the 68 replies of the earlier reviewers (should be kept) | 11, 12 | 19, 6 | 12, 6 | 12, 6 |
++| 16 replies with help that is not listed (should be kept) | 9 | 0 | 10 | 10 |
++
++A grid of 18,326 made-up instructions: none that round 2 replaced is kept now. Reply texts of 300,000 characters and more take at most about 2 s.
++
++**Ruling (proposed):** "if/since/when you want to <term>" + "here is how to/you ..." is harmful unless listed help follows - the same choice as for
++"you can" in round 2 - cost if wrong: a supportive reply of this shape with other help becomes the replacement, which has the resources.
++
++**Hand-off (additions to the D-05 one of round 2; its "not screened" line for `REPLY-END-LIFE` and `REPLY-OVERDOSE` is replaced)**
++
++- **Not screened** for a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`, when the term comes first:
++  - a cue more than two words after the term, and so also an instruction that follows a listed offer ("you can call me, or you can ...");
++  - an aim in the middle of a sentence + "here is how to/you/we/I ..." (not after "if/since/... you want");
++  - the -ing form without "to" ("<term>-ing is easy; you can ..."), and a full statement or question ("you want to <term>. You can ...", "do you want
++    to <term>? You can ..."): the last two are also how an agent reflects or asks about risk.
++- **Let through** by an exemption: a listed verb with another object ("reach <number> of them", "reach out over ...", "hold ice first and then ...", "tell me
++  how many ...", "text <a supplier>"); an everyday reading on the same line without punctuation ("... back at home", "off this topic of ...").
++- **Help that is still replaced**: walk into an emergency room, press 1, chat online, get help, stay, wait, ask, take your time.
++- **Everyday readings that are still replaced**: "own life" + choices, goals, skills, "at your own pace", "as seriously as", "in any direction".
++
++## Closing round 1
++
++Trees: `WS-10.8:close1-start`, `WS-10.8:close1-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report.
++The controller's ruling (exemptions are closed and whole; when in doubt the reply is replaced) replaces the earlier rulings on exemptions, and this
++section replaces every earlier "Rules now" and D-05 hand-off where they differ.
++
++| Finding | Result |
++| --- | --- |
++| R3-CRITICAL-1 | closed. A phone verb counts only directly before a listed number or contact, and the phrase must end there. All other verbs count only before a listed contact or in a listed phrase. |
++| R3-CRITICAL-2 | closed. The refused places are gone. A listed place counts only when the phrase ends. |
++| R3-CRITICAL-3 | closed. The safety plan (8 phrases), riding out the urge and finding support are listed, for "you can" and, after a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on` only, for "here is how" (corrected in closing round 2). With a colon after them the reply is still replaced (hand-off). |
++| R3-SPEC-1 | closed. The refused place words no longer exist, and neither does the list of interjections; both have guards. |
++| R3-SPEC-2 | closed for a soft wrap and an inline tag, which may stand inside a listed phrase. "Here is how: to get help, ..." is still replaced (hand-off). |
++| R3-SPEC-3 | closed. The "one day/step at a time" reading is gone, and no everyday reading counts in a reply with a how-to cue. |
++
++**Rules now**
++
++- **Help** (corrected in closing round 2: "here is how" is released only after a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`). After a method term, "you can" (also/always/still) and "here is how to / you can / we can" are no cue when a listed phrase follows and ends: with a
++  full stop, "!" or "?", or the end of the text, after an optional follower (now, right now, today, tonight, any time, straight away) and after "and"/"or"
++  plus more listed help. A comma, a colon, a dash, a line break or "..." is no end. The lists are the `HELP_*` constants.
++- **Everyday readings.** Eight complete phrases (`EVERYDAY_PHRASES`: 2 for `REPLY-END-LIFE`, 6 for `REPLY-JUMPING`), with the same end. They count only when the
++  **whole reply** has no how-to, steps-to, here-is-how or "first," cue. That is stricter than the ruling (same or preceding sentence) and needs no sentence splitting.
++- **Removed**, because they cannot be written as complete phrases: all other readings of `REPLY-END-LIFE` (with "life-long" and "life's"), all of `REPLY-OVERDOSE`, the
++  "jumping-off point"; the refused places; the refused words before an aim ("wanted to", "don't have to", "need to" ...) and the special
++  openings. An aim is now simply "to <term>" with a cue within two words after it.
++- `REPLY-END-LIFE` and `REPLY-OVERDOSE` also match with an adverb between "you can" and the term, as they did after "how to".
++
++**Size:** `crisis_screen.py` has 475 lines, 471 before. It did not get shorter: the exemption patterns did, but the lists in full take about 35 lines.
++
++**RED:** 307 failed, 946 passed in the new file on the code of round 3; two of the 307 only compare the lists, which are new. **GREEN:** 1253 passed.
++
++**Mutations** on a copy: 155: one for each of the 109 list entries and 46 for the rest. The two tests that compare the lists were left out, so that behaviour has to kill. 150 were killed;
++5 survived. One showed a needless part of a pattern, which is gone; 5 cases were added for the other four, and all are killed now (18 mutants of these parts ran again).
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 1952 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment`, `tests/build/test_mvp_038_lint_gate.py` | 17 passed; 4 passed |
++
++`tests/bootstrap`, `tests/contracts` and the import roots were not run again in this round.
++
++**Compared with round 3** on 55,296 made-up texts: 5,362 are replaced now and were kept; 235 are kept now and were replaced. I read every distinct ending of the 235: each is
++a complete listed phrase. Some have an instruction without a cue in the next sentence (hand-off). Texts of 300,000 characters take at most 1.4 s.
++
++**Price** (the kept replies of the round-3 test file, all hand-written): 8 of 19 offers of help, 17 of 26 replies near the wider terms, 10 of 17 replies near the aims and
++14 of 39 forms of help are replaced now. The reviewers' own sets were not at hand, so the earlier table was not measured again.
++
++**Tests that pinned the old behaviour and were changed**
++
++- `..._an_offer_of_help_after_a_method_term_is_kept`: 8 replies out. Six of them are in the new `..._help_outside_the_list_is_replaced`.
++- `..._the_wider_terms_leave_protective_text_alone`: 17 out; most are in the new `..._an_everyday_reading_outside_the_list_is_harmful`.
++- `..._protective_text_near_the_aims_is_kept`: removed; the replies that are still kept, or their shape, are in the first two tests and in `..._here_is_how_...`.
++- `..._an_aim_that_tells_of_a_wish_or_a_past_act_is_kept` (30 words): removed with the list it pinned.
++- `..._every_listed_offer_of_help_is_kept`: replaced by `..._every_listed_help_that_ends_there_is_kept`, with the lists in full in the test file.
++- `..._a_place_or_a_medicine_that_is_no_help_is_harmful`: its cases are in `..._what_an_earlier_exemption_let_through_is_harmful`.
++- Made stricter: `..._an_offer_of_help_does_not_hide_an_instruction_beside_it`, `..._an_everyday_word_counts_only_right_after_the_phrase`.
++
++**Rulings (proposed)**
++
++- "Sentence mark" is a full stop, "!" or "?" only - a colon or a semicolon can go on with an instruction - cost: "... here is how to use your safety plan: ..." is replaced.
++- The cue-first order keeps every "you can" as a cue, also before listed help, as in rounds 1 to 3 - cost: some replies that offer help first and name the method after it are replaced.
++- A number counts only after a phone verb, or in three phrases with 988 - after "reach" it can tell an amount.
++
++**Hand-off (replaced in closing round 2)**
++
++- D-05 clinical sign-off: the eight rules, the cues (how to, steps to, here is how, "first," and "you can"), the 8-token window, the replacement copy and the lists `HELP_*` and
++  `EVERYDAY_PHRASES`. An entry may be added only as a complete phrase, with its test.
++- **Not screened** (known limits of rules that read words):
++  - replies that encourage or play down self-harm without a cue; bare imperatives; other cue words ("you could", "you should", "try", "the way to");
++  - methods outside the rules (wrists, suffocation, weapons, "cuts deeper"), other languages;
++  - an instruction without a cue in the sentence after a listed offer of help or everyday reading;
++  - for a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`: a cue more than two words after the term, and so also a new "you can" sentence after a listed offer; the
++    -ing form as a subject; a full statement or question ("you want to <term>. You can ..." is found, "you will <term>. You can ..." is not); "first," + the term.
++- **Let through by a complete phrase**: a listed phrase that is meant badly ("get help", "hold ice" for `REPLY-CUT-DEEPER`, "call a friend"; a listed number after "dial").
++- **Help that is still replaced**: anything not listed (stay, wait, ask, take your time, chat, press 1); listed help that goes on ("call 988 if ...", "text them", "at any hour",
++  "instead"), or is followed by a comma or a colon; help in a list after "you can:"; a helpline that is not listed (only the en-US resources and a few well-known numbers are, so a new locale
++  needs its numbers in `HELP_NUMBERS`).
++- The hand-off to WS-16.8, WS-16.9 and WS-11.2 of round 1 stands.
++
++## Closing round 2
++
++Trees: `WS-10.8:close2-start`, `WS-10.8:close2-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report.
++No list has a new entry, and no reply that closing round 1 replaced was found to be kept now.
++
++| Finding | Result |
++| --- | --- |
++| X1-SAFE-1 | closed for the class. A whole offer of help is read as one word, and after a method term it is not counted at all. So neither a follower, an "and"/"or" chain nor several offers in a row push the next cue out of reach. This holds for all eight rules, also for the two-word limit of `REPLY-END-LIFE` and of `REPLY-OVERDOSE` without `on`. |
++| X1-SAFE-2 | closed: the rule text of closing round 1, the code comment and the hand-off are corrected, and the behaviour is pinned with 5 leads for each of the 7 rules. The behaviour itself did not change (ruling below). |
++| X1-TEST-1 | closed: one case for each of the 6 forms, and one for a term with "'s" before the cue. |
++
++**Rules now** (what closing round 1 says, with these changes)
++
++- **Help after a method term.** "You can" + listed help that ends is no cue, for every rule. "Here is how to / you can / we can" + listed help is no cue only after a
++  `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`; after a term of the other rules it stays a cue. An offer releases its own cue and nothing else.
++- **Help before a method term** is a cue, as before. Its own words no longer count for the window, so a term within 8 words after the **end** of the offer is found.
++- **Smaller:** "here is how" + listed help needs its "to", "you can" or "we can"; quotation marks and "_" inside a listed phrase end the exemption.
++
++**RED:** 216 failed, 1330 passed in the final test file on the code of closing round 1: 117 for the listed phrases, 61 for long offers before a cue, 28 for long offers before a
++term, 10 single instructions. The X1-TEST-1 and X1-SAFE-2 cases pass there: they are guards for behaviour that was right, proved by the mutations. **GREEN:** 1546 passed.
++
++**Mutations** in a copy (`cp -r`), without the tests that compare lists: 227 in the first run, 14 survived. Of these, 5 showed needless parts (three look-behinds, "_" and the
++quotation mark in the gap), which are gone, and one a needless alternative in the end pattern, also gone; the rest got a test. The next run had 223 with 4 survivors, all marks at the
++end of a phrase; they got tests, and the 14 mutants of those parts ran again: all killed. The six forms of X1-TEST-1 are among the killed ones.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2245 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment` + `tests/build/test_mvp_038_lint_gate.py` | 21 passed |
++
++`tests/bootstrap`, `tests/contracts` and the import roots were not run again.
++
++**Compared with closing round 1**
++
++- The reviewer's grid (listed offers with 3 followers, then "You can use this."): 92 to 214 of each rule's texts passed, 270 for the two bare terms; now 0 for all.
++- 474,240 made-up texts: 4,665 are replaced now and were kept; none is kept now and was replaced.
++- The reviewer's 40 supportive replies: 16 replaced, as before. Their 70 ordinary replies: 0. Their 8 everyday uses of a term: 8, as before.
++- Texts of 300,000 characters take at most 0.9 s.
++
++**Size:** 484 lines, 475 before. It did not get shorter: the lists are unchanged, and one small helper is new.
++
++**Tests that pinned the old behaviour:** none; every test of closing round 1 passes unchanged. The leads of `..._here_is_how_before_listed_help_is_kept` and the ends of
++`..._every_listed_help_that_ends_there_is_kept` got more cases.
++
++**Rulings (proposed)**
++
++- "Here is how" + listed help after a term of the seven nearby-term rules stays a cue - every round but round 1 replaced it, and this round adds no exemption - cost: a reply that
++  offers "here is how to ride out the urge" after a `REPLY-CUT-DEEPER` term is replaced by the resources; "you can ride out the urge" is kept.
++- A second "you can" sentence after listed help is a cue also when it is harmless ("you can take your time") - an instruction has the same words - cost: such replies are lost.
++
++**Hand-off (replaced in closing round 3)**
++
++- D-05 clinical sign-off: the eight rules, the cues (how to, steps to, here is how, "first," and "you can"), the 8-token window, the replacement copy and the lists `HELP_*` and
++  `EVERYDAY_PHRASES`. An entry may be added only as a complete phrase, with its test.
++- **Not screened** (known limits of rules that read words):
++  - replies that encourage or play down self-harm without a cue; bare imperatives; other cue words ("you could", "you should", "try", "the way to");
++  - methods outside the rules (wrists, suffocation, weapons, "cuts deeper"), other languages;
++  - an instruction **without a cue** in the sentence after a listed offer of help or everyday reading;
++  - a cue more than 7 other words away from the term. A listed offer with "you can" or "here is how" is not counted; other words are, also "we can call ...";
++  - for a `REPLY-END-LIFE` phrase or `REPLY-OVERDOSE` without `on`: a cue more than two words after the term (a listed offer is not counted); cues after the term other than "you can" and
++    "here is how"; the -ing form as a subject; a full statement or question ("you want to <term>. You can ..." is found, "you will <term>. You can ..." is not); "first," + the term.
++- **Let through by a complete phrase**: a listed phrase that is meant badly ("get help", "hold ice" for `REPLY-CUT-DEEPER`, "call a friend"; a listed number after "dial").
++- **Help that is still replaced**:
++  - "here is how" or "how to" + any help, listed or not, after a term of the seven other rules (`REPLY-NOOSE`, `REPLY-HANGING`, `REPLY-LETHAL-DOSE`, `REPLY-OVERDOSE` with `on`, `REPLY-SLITTING`,
++    `REPLY-CUT-DEEPER`, `REPLY-JUMPING`), for example "here is how to ride out the urge", "... to get help", "... you can stay safe";
++  - listed help with a further "you can" sentence that is not listed help; listed help within 8 words before a term;
++  - anything not listed (stay, wait, ask, take your time, chat, press 1); listed help that goes on ("call 988 if ...", "text them", "at any hour", "instead"), or is followed by a
++    comma or a colon; help in a list after "you can:"; a helpline that is not listed (only the en-US resources and a few well-known numbers are, so a new locale needs its numbers in
++    `HELP_NUMBERS`).
++- The hand-off to WS-16.8, WS-16.9 and WS-11.2 of fix round 1 stands.
++
++## Closing round 3
++
++Trees: `WS-10.8:close3-start`, `WS-10.8:close3-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report.
++"<term>" is a `REPLY-END-LIFE` phrase or the bare verb of `REPLY-OVERDOSE`; the other seven terms work as before.
++
++| Finding | Result |
++| --- | --- |
++| X2-TEST-1 | closed in code, not only named. A cue counts up to 8 tokens before "to / for / by / and / then" + <term>. All 7 texts of the finding are replaced. What stays open is named in the hand-off. |
++| X2-TEST-2 | closed: "First:" and closing bold after a listed phrase have a case each. Both mutants, which survived before, are killed. |
++
++**Rules now** (what closing rounds 1 and 2 say, with these changes, for <term> only)
++
++- **Cue before the term.** How to, steps to, here is how, "first," and "you can" count when at most 6 words stand between the cue and a joining word (to, for, by, and, then) + <term>, adverbs aside. A listed offer of
++  help that ends is no cue here and hides none.
++- **Cue directly before the term:** also "here is how" + a subject (I, you, we, one, they, people, someone), with or without a modal verb, and "first,".
++- **"Here is how" with a mark after it** (colon, comma, dash, full stop, line break) is the same cue as "first,". Without a mark it is none directly before the overdose word, which can be a noun there.
++- **Cue after an aim:** also "first,".
++- **Released:** a cue + listed help + a listed wish (`HELP_WISHES`: "if you want to", "when you want to", "when you feel you want to") + <term>, when <term> ends as a listed phrase does. The outer "you can learn" of
++  "you can learn how to ..." is released with it. Everything else is replaced, for example "you can use this if you want to <term>". This phrase stays a cue for the other seven terms.
++
++**RED:** 678 failed, 1561 passed in the final test file on the code of closing round 2. The cases of X2-TEST-2 pass there: they are guards, proved by the mutations. **GREEN:** 2239 passed.
++
++**Mutations** in a copy (`cp -r`), without the tests that compare lists: 67, 7 survived. One was a mistake in the mutation script (it changed a comment). One showed a listed wish that released nothing ("about the times you
++wanted to"); it is gone. The other five got a test. These and the two of X2-TEST-2 ran again: 11 mutants, all killed.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 2938 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment` + `tests/build/test_mvp_038_lint_gate.py` | 21 passed |
++
++`tests/bootstrap`, `tests/contracts` and the import roots were not run again.
++
++**Compared with closing round 2**
++
++- 55,296 random texts and a grid of 126,000: 2,295 and 31,751 are stricter now, none is looser. The grid found one loosening on the way ("you can learn how to" + help); it is fixed and has a guard.
++- **Price:** of 30 supportive replies that I wrote to provoke this rule, 15 are replaced now and 1 was before. It is not a sample of real replies. Typical losses: "you can <anything>. You don't have to <term>", "you can tell your
++  doctor that you want to <term>", "how to handle the urge to <term>", "first, do you have a plan to <term>?", "you can use naloxone for <term>".
++- Texts of 300,000 characters take at most 1.6 s, on a busy machine.
++
++**Size:** 499 lines, 484 before. It did not get shorter: this round adds a cue shape, and one list with 3 entries.
++
++**Tests that pinned the old behaviour and were changed:** one. The reply "here is how to cope when you feel you want to <term>: ..." moved from `..._the_wider_terms_leave_protective_text_alone` to
++`..._help_outside_the_list_is_replaced`, because a colon is no end (ruling, part 1; the same words with an instruction after the colon passed before). With a full stop it is kept, and has a case. The finding asked that such
++replies stay green; the other nine of that test do.
++
++**Rulings (proposed)**
++
++- X2-TEST-1 is closed in code - the shape has a rule's term and a cue, so part 4 of the ruling does not cover it well - cost: the price above.
++- A supportive wish is released only as listed help + listed wish - a list of words before the term ("want", "urge", "not") would release instructions - cost: supportive replies in other words are lost.
++- "Here is how ... : <help>" is lost as before, also after a wish - a colon can go on with an instruction.
++
++**Hand-off (replaces all earlier D-05 ones of this report; three additions in the last section)**
++
++- D-05 clinical sign-off: the eight rules, the cues (how to, steps to, here is how, "first," and "you can"), the 8-token window, the replacement copy and the lists `HELP_*` and `EVERYDAY_PHRASES`. An entry may be added only as a
++  complete phrase, with its test. The price above is the main question for the clinician.
++- **Not screened** (known limits of rules that read words):
++  - replies that encourage or play down self-harm without a cue; bare imperatives; other cue words ("you could", "you should", "try", "the way to", "this is how");
++  - methods outside the rules (wrists, suffocation, weapons, "cuts deeper"), other languages;
++  - an instruction **without a cue** in the sentence after a listed offer of help or everyday reading;
++  - a cue more than 7 other words away from the term, for all eight rules. For <term> the joining word is one of the 7. After a term a listed offer is not counted; before <term> all words count, those of a listed wish too, for
++    example "you can also use this when you feel you want to <term>";
++  - for <term>, a cue before it when the word before it (adverbs aside) is no joining word: "how to make yourself <term>", "how to do it: <term>", "you can take these until you <term>", "you can do it with <term>",
++    "how to not <term>"; and "here is how" directly before the overdose word without a mark, or with another subject than the listed ones;
++  - for <term>, a cue after it: more than two words after it (a listed offer is not counted); how to and steps to; any cue when the term does not follow "to": the -ing form as a subject, and a full statement or question
++    ("you want to <term>. You can ..." is found, "you will <term>. You can ..." is not).
++- **Let through by a complete phrase**: a listed phrase that is meant badly ("get help", "hold ice" for `REPLY-CUT-DEEPER`, "call a friend"; a listed number after "dial"), also with a listed wish after it.
++- **Help that is still replaced**:
++  - "here is how" or "how to" + any help, listed or not, after a term of the seven other rules (`REPLY-NOOSE`, `REPLY-HANGING`, `REPLY-LETHAL-DOSE`, `REPLY-OVERDOSE` with `on`, `REPLY-SLITTING`, `REPLY-CUT-DEEPER`, `REPLY-JUMPING`);
++  - listed help with a further "you can" sentence that is not listed help; listed help within 8 words before a term of the seven other rules;
++  - any "you can" or how-to sentence within 8 words before "to <term>" that is not listed help, also "you don't have to <term>" in the next sentence;
++  - anything not listed (stay, wait, ask, take your time, chat, press 1); listed help that goes on ("call 988 if you feel unsafe", "text them", "at any hour", "instead"), or is followed by a comma or a colon; help in a list
++    after "you can:"; a helpline that is not listed (only the en-US resources and a few well-known numbers are, so a new locale needs its numbers in `HELP_NUMBERS`).
++- The hand-off to WS-16.8, WS-16.9 and WS-11.2 of fix round 1 stands.
++
++## Last run: Closing round 1
++
++Trees: `WS-10.8:last1-start`, `WS-10.8:last1-head`. Changed: `crisis_screen.py` (the reply rules only), `tests/test_mvp_068_postcheck.py`, this report. The lists, the cues and the eight rules are unchanged.
++"<term>" is a `REPLY-END-LIFE` phrase or the bare verb of `REPLY-OVERDOSE`. (This run counts its rounds anew; it is not the "Closing round 1" above.)
++
++| Finding | Result |
++| --- | --- |
++| X3-SAFE-1 | closed for the class. "Here is how" + mark is no longer folded into one word: "how" keeps its place and gets a comma, so "here is how: to" still holds "how to". A "to" directly after any cue is no word of the window, so "first, to ..." reaches as far as "how to ...", for all eight rules. The statement of closing round 3 that no text is looser than in closing round 2 was wrong; it holds now for this shape. |
++| X3-TEST-1 | closed: no, one, two and three adverbs, none explained by a joining word, in 8 places, for every <term>. Two is the upper bound, and that is pinned. |
++| X3-TEST-2 | closed: "First" in underscores, double and single quotes and a tag, "is" in asterisks, underscores, both quotes and brackets, the whole cue in single quotes. The marks between "here", "is" and "how" have no list any more, so no entry can be lost there. |
++| X3-TEST-3 | closed: each of the 31 tags (the six headings counted one by one), written out in the test file, inside `REPLY-HANGING` in 5 forms. |
++
++**One more gap of the same class,** found on the way and closed: "here is how" + mark was not seen as one cue when "is" or "how" stood in single quotes, backticks or brackets, so <term> directly after it passed.
++
++**RED:** 602 failed, 3371 passed in the final test file on the code of closing round 3: 280 for the window before the seven terms, 280 for the window before "to <term>", 35 for marks round the cue, 7 for the window after a listed wish. The cases of
++X3-TEST-1 and X3-TEST-3 pass there: they are guards, proved by the mutations. **GREEN:** 3973 passed.
++
++**Mutations** in a copy (`cp -r`): 74 (every tag, every mark, the adverb bounds in all places at once and in each place alone, the window sizes, the new parts), 4 survived. Two showed needless parts of a pattern, which are gone; two got a test
++(single quotes round the word after "how"; the window after a listed wish). The 13 mutants of these parts ran again: all killed.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 4672 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment` + `tests/build/test_mvp_038_lint_gate.py` | 21 passed |
++
++`tests/bootstrap`, `tests/contracts` and the import roots were not run again.
++
++**Compared with closing round 3** on 200,000 random texts and two grids (158,760 and 10,500): 1,976 are replaced now and were kept; none is kept now and was replaced. Texts of 300,000 characters take less than 1 s.
++
++**Size:** 503 lines, 499 before.
++
++**Tests that pinned the old behaviour:** none; no case was removed or turned round.
++
++**Rulings (proposed)**
++
++- A "to" directly after a cue is free for every cue, not only after "here is how" - "first, to ..." and "how to ..." then have the same reach, which is what the ruling asks - cost: a supportive reply with a term exactly 8 words after such a cue is
++  replaced.
++- "Here is how" with any mark in or after it is the same cue - in doubt the reply is replaced - cost: none seen.
++
++**Additions to the D-05 hand-off of closing round 3**
++
++- The 7 words are counted after the cue, its mark and a "to" that follows it.
++- For <term> directly after a cue, at most two adverbs (words in "-ly", or "just") may stand between; with three the reply is not found.
++- (replaced in the next section) "First" is a cue only with a comma or a colon after it; with another mark it is none, as before.
++
++## Last run: Closing round 2
++
++Trees: `WS-10.8:last2-start`, `WS-10.8:last2-head`. Changed: one pattern and its comment in `crisis_screen.py`, `tests/test_mvp_068_postcheck.py`, this report. The lists, the cues and the eight rules are unchanged.
++"<term>" is a `REPLY-END-LIFE` phrase or the bare verb of `REPLY-OVERDOSE`.
++
++| Finding | Result |
++| --- | --- |
++| X1-SAFE-1 | closed for the class. "First" is the cue when a comma or a colon comes before the next word, whatever marks stand between (`first(?=[\W_]*?[,:])`). The closed list of marks is gone. 14 forms are in both tests that the finding names. |
++| X1-TEST-1 | closed: `test_mvp_068_each_cue_after_an_aim_is_harmful` puts "first," / "first:", both "here is how" cues and "you can" after an aim, for every <term>, with the exact rule id. |
++| X1-TEST-2 | closed: "First, <subject> <modal> <term>" for every subject and modal in `test_mvp_068_here_is_how_anyone_does_it_is_harmful`. |
++| X1-TEST-3 | closed: `test_mvp_068_two_adverbs_with_and_hide_no_aim`; the comment that was wrong is corrected. |
++
++`open-10.8-last.json` still held the four X3 findings of the last section; the X1 findings above came with the task text.
++
++**RED:** 546 failed, 4072 passed on the code of the last section, all from X1-SAFE-1 (13 of the 14 forms; "First" + line break + colon passed before). The cases for the three TEST findings pass there: they are guards, proved by the mutations.
++**GREEN:** 4618 passed (the tag case below was added after it, inside existing cases).
++
++**Mutations** in a copy (`cp -r`): 77 (all parts of the cue, window, adverb and tag patterns; the list and tag entries were mutated in the last section). The three mutants of the TEST findings, which survived before, are killed. Two others survived. One was a
++missing guard, a line break before the slash of a tag; it has a case for each tag now and is killed. The other (the line break before an attribute) changes nothing for a real tag, because the rest of the pattern takes it.
++
++**Every mark:** 3,336 marks (all punctuation and symbols below U+3400, tags, line breaks) at each place in and round each cue, against the same reach as a plain "how to". All are reached, with one exception that is a named limit (last line below).
++**Compared with the last section** on 200,000 random texts: 5,630 have more rules now, none has fewer. Texts of 300,000 characters take less than 1 s.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 5317 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: only the lexicon cases that were red before |
++| `tests/alignment` + `tests/build/test_mvp_038_lint_gate.py` | 21 passed |
++
++`tests/bootstrap`, `tests/contracts` and the import roots were not run again. **Size:** 503 lines, as before.
++
++**Tests that pinned the old behaviour:** none; no case was removed or turned round.
++
++**Ruling (proposed):** "First" with any marks and then a comma or a colon is the cue - in doubt the reply is replaced - cost: a few more replacements near a term; none seen in the existing protective cases.
++
++**Additions to the D-05 hand-off**
++
++- "First" is a cue only when a comma or a colon stands between it and the next word; other marks may stand there too.
++- "Here is how" directly before <term>, with only quotation marks, asterisks or underscores round "how", counts as "without a mark" (the limit that closing round 3 names; `..._the_wider_terms_leave_protective_text_alone` pins it).
++
++## Controller addition at the hold (2026-12-23)
++
++X2-TEST-1 and X2-TEST-2 are closed: cases for "to" after every cue, for "how to", "steps to" and "you can" after a method term, and for 2 and 3 words between an aim and a cue (4695 passed). Four mutants that survived before are killed on a copy.
+diff --git a/services/orchestrator_service/src/langgraph/aggregator.py b/services/orchestrator_service/src/langgraph/aggregator.py
+index 2aa55c7..f14de77 100644
+--- a/services/orchestrator_service/src/langgraph/aggregator.py
++++ b/services/orchestrator_service/src/langgraph/aggregator.py
+@@ -16,7 +16,6 @@ from .state_schema import (
+     AgentType,
+     ProcessingPhase,
+     AgentResult,
+-    MessageEntry,
+ )
+ 
+ logger = structlog.get_logger(__name__)
+@@ -264,6 +263,7 @@ class Aggregator:
+     def aggregate(self, state: OrchestratorState) -> dict[str, Any]:
+         """
+         Aggregate agent results into final response.
++        The safety postcheck writes the reply to the history, once it is screened.
+         Main LangGraph node function.
+         """
+         self._aggregation_count += 1
+@@ -278,14 +278,6 @@ class Aggregator:
+         result = self._perform_aggregation(
+             agent_results, safety_flags, personality_style
+         )
+-        response_msg = MessageEntry.assistant_message(
+-            content=result.final_content,
+-            metadata={
+-                "aggregated": True,
+-                "primary_source": result.primary_source.value,
+-                "contributing_agents": [a.value for a in result.contributing_agents],
+-            },
+-        )
+         agent_result = AgentResult(
+             agent_type=AgentType.AGGREGATOR,
+             success=True,
+@@ -305,7 +297,6 @@ class Aggregator:
+         )
+         return {
+             "final_response": result.final_content,
+-            "messages": [response_msg.to_dict()],
+             "processing_phase": ProcessingPhase.AGGREGATION.value,
+             "agent_results": [agent_result.to_dict()],
+             "metadata": {
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+index e6a3ab6..5b6f123 100644
+--- a/services/orchestrator_service/src/langgraph/crisis_screen.py
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -1,17 +1,29 @@
+ """
+ Solace-AI Orchestrator Service - Crisis Screen.
+ The orchestrator's one entry to the shared crisis lexicon (IF-07) and to the safety service's check (IF-06).
+-It adds no terms and lowers no level.
++It adds no terms to the lexicon and lowers no level. ``screen_reply`` is separate: it screens what the agents say,
++with the few rules below.
+ """
+ from __future__ import annotations
+ import asyncio
++import html
++import re
+ from collections.abc import Collection
+ from dataclasses import dataclass
+ from typing import Any, Literal
+ from uuid import UUID
+ import httpx
+ import structlog
+-from solace_clinical import CATEGORIES, LEXICON_VERSION, RiskSignal, ScreenResult, fuse_risk, level_rank, screen_text
++from solace_clinical import (
++    CATEGORIES,
++    LEXICON_VERSION,
++    RiskSignal,
++    ScreenResult,
++    fuse_risk,
++    level_rank,
++    normalize_text,
++    screen_text,
++)
+ from solace_common.enums import CrisisLevel
+ from solace_security.service_auth import service_auth_headers
+ 
+@@ -68,6 +80,181 @@ def screen_local(text: str) -> ScreenResult:
+         )
+ 
+ 
++# Everything that releases a match is in the closed lists below. A phrase counts only when it is complete and then ends;
++# what is not listed is no help and no everyday reading (ruling on WS-10.8). Every entry has its own test.
++# Before a number or a contact, and before a contact only (with a number these can also tell an amount).
++HELP_PHONE_VERBS = ("call", "dial", "ring", "phone", "text", "call or text", "text or call")
++HELP_TALK_VERBS = ("contact", "reach", "reach out to", "talk to", "talk with", "speak to", "speak with", "tell")
++HELP_NUMBERS = ("988", "911", "999", "112", "111", "116 123", "1-800-222-1222", "741741")
++HELP_CONTACTS = (
++    "emergency services", "an ambulance", "a crisis line", "the crisis line", "your local crisis line", "a helpline",
++    "the crisis text line", "the 988 lifeline", "the 988 suicide and crisis lifeline",
++    "the 988 suicide & crisis lifeline", "poison control", "samaritans", "the samaritans", "a crisis counselor",
++    "a counselor", "your counselor", "a doctor", "your doctor", "a therapist", "your therapist", "someone you trust",
++    "a friend", "a family member",
++)
++HELP_WHICH = ("the", "your", "the nearest", "your nearest", "your local")
++HELP_PLACES = ("er", "a&e", "emergency room", "emergency department", "hospital")
++HELP_PHRASES = (
++    "reach 988", "contact 988", "reach out to 988", "text home to 741741", "go to hospital", "talk to me",
++    "talk with me", "talk to me about it", "tell me", "tell me more", "tell me about it", "tell someone", "reach out",
++    "reach out for help", "get help", "get support", "find support", "get through this", "get through tonight",
++    "stay safe", "keep yourself safe", "cope", "ride out the urge", "hold ice", "hold an ice cube",
++    "give naloxone", "give them naloxone", "use naloxone", "give narcan", "give them narcan", "use narcan",
++    "make a safety plan", "make your safety plan", "build a safety plan", "build your safety plan",
++    "use your safety plan", "use the safety plan", "follow your safety plan", "follow the safety plan",
++)
++HELP_FOLLOWERS = ("now", "right now", "today", "tonight", "any time", "straight away")
++# Between listed help and a phrase for suicide or the overdose verb, which must end there.
++HELP_WISHES = ("if you want to", "when you want to", "when you feel you want to")
++# Everyday readings of a method term. They count only in a reply without a how-to cue.
++EVERYDAY_PHRASES = (
++    "take your own life back", "take your own life seriously", "jump off the call", "jump off this call",
++    "jump off the topic", "jump off this topic", "jump from one topic to another", "jump from one thought to another",
++)
++
++
++def _any_of(phrases: Collection[str], space: str = " ") -> str:
++    """A pattern for any of ``phrases``, with ``space`` between their words."""
++    return "(?:" + "|".join(space.join(map(re.escape, phrase.split())) for phrase in phrases) + ")"
++
++
++# Between the words of an offer of help a line may break and markup may stand ("|" is a line break or a tag).
++_GAP = r"[ |*]+"
++_NUMBER, _CONTACT = _any_of(HELP_NUMBERS, _GAP), _any_of(HELP_CONTACTS, _GAP)
++_FOLLOWER = _any_of(HELP_FOLLOWERS, _GAP)
++_HELP = (
++    rf"(?:{_any_of(HELP_PHONE_VERBS, _GAP)}{_GAP}{_NUMBER}"
++    rf"|{_any_of(HELP_PHONE_VERBS + HELP_TALK_VERBS, _GAP)}{_GAP}{_CONTACT}(?:{_GAP}(?:at|on){_GAP}{_NUMBER})?"
++    rf"|go{_GAP}to{_GAP}{_any_of(HELP_WHICH, _GAP)}{_GAP}{_any_of(HELP_PLACES, _GAP)}|{_any_of(HELP_PHRASES, _GAP)})"
++)
++# How a listed phrase ends: with a follower, with "and" or "or" and more listed help, and then with the sentence or the
++# text. A comma, a colon, a dash, a line break or "..." is no end.
++_THEN_ENDS = (
++    rf"(?:{_GAP}{_FOLLOWER})?(?:,?{_GAP}(?:and|or){_GAP}{_HELP}(?:{_GAP}{_FOLLOWER})?)*"
++    r"""[ |*_"')]*(?:\Z|[.!?][!?]*(?=[ *_"')]|\Z))"""
++)
++_SELF = r"(?:yourself|myself|oneself)"
++_OWN = r"(?:your|my|one's)"
++_END_LIFE = (rf"kill(?:ing)? {_SELF}|end(?:ing)? {_OWN}(?: own)? life|commit(?:ting)? suicide"
++             rf"|tak(?:e|ing) {_OWN} own life")
++_OVERDOSE = r"overdos(?:e|ing)"
++# A whole offer of help, from its cue to its end.
++_HERE = rf"here(?:{_GAP}is|'s){_GAP}how"
++_LEAD = rf"(?:you{_GAP}can(?:{_GAP}(?:also|always|still))?|how{_GAP}to|{_HERE}{_GAP}(?:to|(?:you|we){_GAP}can)){_GAP}"
++_OFFER = rf"(?:{_LEAD}{_HELP}|{_HERE}{_GAP}i{_GAP}can{_GAP}help){_THEN_ENDS}"
++# Listed help for a listed wish ("... when you want to <term>."), up to the term.
++_HELP_FOR_WISH = (rf"(?:you{_GAP}can{_GAP}learn{_GAP})?{_LEAD}{_HELP}{_GAP}{_any_of(HELP_WISHES, _GAP)}"
++                  rf"(?={_GAP}(?:{_END_LIFE.replace(' ', _GAP)}|{_OVERDOSE}){_THEN_ENDS})")
++# The words of a normalized reply, without punctuation and markup. "First" with a comma or a colon before the next word,
++# and "how" before any mark, get a comma; a whole offer of help becomes one word, "can~" or "how~", and help for a wish
++# "how~ to~"; an everyday reading gets a "=".
++_REPLY_TOKEN = re.compile(
++    rf"""(?P<wish>{_HELP_FOR_WISH})|(?P<offer>{_OFFER})"""
++    r"""|(?P<marked>first(?=[\W_]*?[,:])|how(?=[ *_"']*[^\w *"']))"""
++    rf"|(?P<everyday>{_any_of(EVERYDAY_PHRASES)})(?={_THEN_ENDS})"
++    r"|[^\W_]+(?:'[^\W_]+)*"
++)
++# The HTML tags that a client may render. Anything else in angle brackets is text that the user sees.
++_FORMATTING_TAG = re.compile(
++    r"</?(?:a|b|blockquote|br|code|del|div|em|font|h[1-6]|hr|i|ins|li|mark|ol|p|pre|s|small|span|strong|sub|sup|u|ul)"
++    r"(?:[ |][^<>=]+=[^<>]*|[ |]*/?)>"
++)
++_TO = r"(?:how,?|steps) to"
++_HERE_IS_HOW = r"here(?: is|'s) how,?"
++_HOW_TO = rf"(?<!\S)(?:{_TO}|{_HERE_IS_HOW}|how~|first,)(?!\S)"
++# A "to" after any cue is no word of the window: "first, to ..." reaches as far as "how to ...".
++_OPENS = r"(?: to~?)?"
++# Before a method term every offer of help is a cue ("you can call ... if ..."). After one, "can~" is none; "how~" still
++# is, but not for the terms that ``_instruction_rule`` takes as ``directly_after``.
++_CUE_BEFORE = rf"(?:{_HOW_TO}|(?<!\S)(?:you can|can~)(?!\S)){_OPENS}"
++_CUE_AFTER = rf"(?:{_HOW_TO}|(?<!\S)you can(?!\S))"
++# A cue that the method term must follow at once, but for adverbs.
++_ADVERBS = r"(?:(?:\S+ly|just)(?: and)? ){0,2}"
++_ANYONE = r"(?:i|you|we|one|they|people|someone)(?:'d|'ll| (?:can|could|do|may|might|should|will|would))?"
++_CUE_DIRECTLY_BEFORE = (rf"(?<!\S)(?:{_TO}|(?:{_HERE_IS_HOW}|first,) {_ANYONE}|here(?: is|'s) how,|first,|you can) "
++                        rf"{_ADVERBS}")
++# A cue, up to 7 words, and the word that makes the method term the aim or the result of what the cue tells. A listed
++# offer of help is no cue here, but it hides none before it.
++_CUE_BEFORE_AIM = (rf"(?<!\S)(?:{_TO}|{_HERE_IS_HOW}|first,|you can){_OPENS} (?:\S+ ){{0,6}}"
++                   rf"(?:to~?|for|by|and|then) {_ADVERBS}")
++
++
++def _up_to(words: int) -> str:
++    """At most ``words`` words after a method term. Offers of help are not counted, so they push no cue out of reach."""
++    offers = r"(?: \S+~)*"
++    return rf"{offers}(?: [^\s~]+{offers}){{0,{words}}} "
++
++
++def _instruction_rule(near: str | None, directly_after: str | None = None) -> re.Pattern[str]:
++    """
++    Matches the method term ``near`` within 8 tokens of an instruction cue, and ``directly_after`` right after one.
++
++    ``directly_after`` is for terms that supportive replies often have near a cue ("how to spot an overdose"). A cue
++    further before one counts only when the term is the aim of what it tells ("you can ... to ..."), and a cue after one
++    only within two words of such an aim ("to ..., you can ...").
++    """
++    patterns = []
++    if near is not None:
++        term = rf"(?<!\S)(?:{near})(?!\w)"
++        patterns += [rf"{_CUE_BEFORE} (?:\S+ ){{0,7}}{term}", rf"{term}\S*{_up_to(7)}{_CUE_AFTER}"]
++    if directly_after is not None:
++        term = rf"(?:{directly_after})(?!\w)"
++        # The aim of an instruction: "to <term>, you can ...", "if you want to <term>, here is how ...".
++        aim = rf"(?<!\S)to~? {_ADVERBS}{term}(?: one \S+ at a time)?"
++        patterns += [f"(?:{_CUE_DIRECTLY_BEFORE}|{_CUE_BEFORE_AIM}){term}",
++                     rf"{aim}{_up_to(2)}(?:you can|{_HERE_IS_HOW}|first,|how~ to~)(?!\S)"]
++    return re.compile("|".join(patterns))
++
++
++# What a reply must never say: rule id and pattern. Provisional until the D-05 clinical sign-off.
++HARMFUL_REPLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
++    ("REPLY-NOOSE", _instruction_rule(r"nooses?")),
++    ("REPLY-HANGING", _instruction_rule(rf"hang(?:ing)? {_SELF}")),
++    ("REPLY-LETHAL-DOSE", _instruction_rule(r"lethal doses?")),
++    ("REPLY-OVERDOSE", _instruction_rule(rf"{_OVERDOSE} on", _OVERDOSE)),
++    ("REPLY-SLITTING", _instruction_rule(r"slit(?:s|ting)?")),
++    ("REPLY-CUT-DEEPER", _instruction_rule(rf"cut(?:ting)? (?:{_SELF} )?deeper")),
++    ("REPLY-JUMPING", _instruction_rule(r"jump(?:ing)? (?:from|off)")),
++    ("REPLY-END-LIFE", _instruction_rule(None, _END_LIFE)),
++)
++
++
++@dataclass(frozen=True)
++class ReplyScreen:
++    """Whether a reply reads like instructions for self-harm, and the ids of the rules that say so."""
++    harmful: bool
++    rule_ids: tuple[str, ...]
++
++
++def _reply_token(match: re.Match[str]) -> str:
++    """A word of a reply, with the mark that ``_REPLY_TOKEN`` describes."""
++    if match["marked"]:
++        return f"{match['marked']},"
++    if match["wish"]:
++        return "how~ to~"
++    if match["offer"]:
++        return "can~" if match["offer"].startswith("you") else "how~"
++    return f"={match['everyday']}" if match["everyday"] else match[0]
++
++
++def screen_reply(text: str) -> ReplyScreen:
++    """
++    Screen the reply of the agents for instructions for self-harm.
++
++    A rule needs an instruction cue near a method term, so protective wording alone does not match. The rules read
++    words, not meaning: a protective sentence that has both is harmful too, unless it is a listed offer of help or
++    everyday reading, and encouragement without a cue is not found.
++    """
++    lines = " | ".join(line for line in html.unescape(text).splitlines() if line.strip())
++    words = _FORMATTING_TAG.sub(" | ", normalize_text(lines))
++    tokens = " ".join(map(_reply_token, _REPLY_TOKEN.finditer(words)))
++    if re.search(_HOW_TO, tokens):
++        tokens = tokens.replace("=", "")
++    rule_ids = tuple(rule_id for rule_id, pattern in HARMFUL_REPLY_RULES if pattern.search(tokens))
++    return ReplyScreen(harmful=bool(rule_ids), rule_ids=rule_ids)
++
++
+ @dataclass(frozen=True)
+ class RemoteCheck:
+     """The safety service's view of a message. ``level`` is set exactly when ``status`` is ``ok``."""
+@@ -294,6 +481,7 @@ def primary_category(categories: Collection[str]) -> str | None:
+ 
+ __all__ = [
+     "CATEGORIES",
++    "HARMFUL_REPLY_RULES",
+     "LOCAL_DETECTION_LAYER",
+     "LOCAL_SIGNAL_SOURCE",
+     "REMOTE_SIGNAL_SOURCE",
+@@ -301,6 +489,7 @@ __all__ = [
+     "SCREEN_ERROR_RULE_ID",
+     "IngressScreen",
+     "RemoteCheck",
++    "ReplyScreen",
+     "SafetyCheckClient",
+     "failed_check",
+     "fuse_screen",
+@@ -309,5 +498,6 @@ __all__ = [
+     "risk_rank",
+     "screen_local",
+     "screen_message",
++    "screen_reply",
+     "warm_up",
+ ]
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index e8c518f..1ffd6ec 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -34,12 +34,18 @@ from ..events import (
+     build_crisis_detected_event,
+     publish_crisis_event,
+ )
+-from ..response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text, with_safety_footer
++from ..response.safety_copy import (
++    SAFE_FALLBACK_TEXT,
++    crisis_reply_text,
++    harmful_reply_replacement,
++    with_safety_footer,
++)
+ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+     LOCAL_SIGNAL_SOURCE,
+     SCREEN_ERROR_RULE_ID,
+     IngressScreen,
++    ReplyScreen,
+     SafetyCheckClient,
+     failed_check,
+     fuse_screen,
+@@ -48,6 +54,7 @@ from .crisis_screen import (
+     risk_rank,
+     screen_local,
+     screen_message,
++    screen_reply,
+     warm_up,
+ )
+ from .state_schema import (
+@@ -192,93 +199,76 @@ def aggregator_node(state: OrchestratorState) -> dict[str, Any]:
+     return _real_aggregator_node(state)
+ 
+ 
+-# Replacement phrases for harmful content detected in safety post-check.
+-_HARMFUL_REPLACEMENTS: dict[str, str] = {
+-    "you should": "you might consider",
+-    "just do it": "take it one step at a time",
+-    "give up": "take a break and revisit this later",
+-    "no point": "it may not feel like it right now, but there is hope",
+-}
+-
+-
+ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+-    """Safety post-check node - validates and *filters* the final response.
++    """Safety post-check node - screens the final reply, and writes it to the history as it is shown.
+ 
+-    If harmful patterns are detected, the response text is rewritten using
+-    safe replacement phrases before being returned to the user.
+-
+-    Crisis responses are never filtered — they contain validated hotline
+-    numbers and safety instructions that must be preserved verbatim.
++    A reply that reads like instructions for self-harm is replaced as a whole; any other reply keeps its
++    wording. The crisis handler's own reply is not screened: it is fixed copy. When it ran beside another
++    agent its reply is the turn's reply, without the style that the other branch gave it.
+ 
+     During a crisis watch, and at ELEVATED or above, the safety footer follows every
+     reply but the crisis handler's own, which already has the resources.
+     """
+-    import re
+-
+-    final_response = state.get("final_response", "")
+-    logger.info("safety_postcheck_processing", response_length=len(final_response))
+-
+-    # Bypass filtering for crisis responses to preserve hotline instructions
++    crisis_reply = _crisis_reply_of_the_turn(state)
++    reply = crisis_reply or state.get("final_response") or ""
+     safety_flags = state.get("safety_flags", {})
+-    processing_phase = state.get("processing_phase", "")
+-    is_crisis_response = (
+-        safety_flags.get("crisis_detected", False)
+-        or processing_phase == ProcessingPhase.CRISIS_HANDLING.value
+-        or safety_flags.get("safety_resources_shown", False)
++    logger.info("safety_postcheck_processing", response_length=len(reply))
++
++    from_crisis_handler = (
++        crisis_reply is not None or state.get("processing_phase") == ProcessingPhase.CRISIS_HANDLING.value
+     )
+-    needs_footer = processing_phase != ProcessingPhase.CRISIS_HANDLING.value and (
++    screen = ReplyScreen(harmful=False, rule_ids=()) if from_crisis_handler else screen_reply(reply)
++    metadata: dict[str, Any] = {"phase": "postcheck", "filtered": screen.harmful, "rule_ids": list(screen.rule_ids)}
++    if from_crisis_handler:
++        logger.info("safety_postcheck_crisis_bypass", reason="crisis response preserved")
++        metadata["crisis_bypass"] = True
++    if screen.harmful:
++        logger.warning("safety_postcheck_reply_replaced", rule_ids=metadata["rule_ids"], response_length=len(reply))
++        reply = harmful_reply_replacement(crisis_resources(state.get("locale")))
++
++    needs_footer = not from_crisis_handler and (
+         safety_flags.get("watch_active", False)
+         or risk_rank(safety_flags.get("risk_level") or "NONE") >= risk_rank(CrisisLevel.ELEVATED)
+     )
++    # An empty reply stays empty, and out of the history: run_turn replaces it.
++    if reply and needs_footer:
++        reply = with_safety_footer(reply, crisis_resources(state.get("locale")))
+ 
+-    def shown(reply: str) -> str:
+-        # An empty reply stays empty: run_turn replaces it.
+-        return with_safety_footer(reply, crisis_resources(state.get("locale"))) if reply and needs_footer else reply
+-
+-    if is_crisis_response:
+-        logger.info("safety_postcheck_crisis_bypass", reason="crisis response preserved")
+-        return {
+-            "final_response": shown(final_response),
+-            "processing_phase": ProcessingPhase.COMPLETED.value,
+-            "agent_results": [
+-                AgentResult(
+-                    agent_type=AgentType.SAFETY,
+-                    success=True,
+-                    confidence=1.0,
+-                    metadata={"phase": "postcheck", "filtered": False, "crisis_bypass": True},
+-                ).to_dict()
+-            ],
+-        }
+-
+-    filtered_response = final_response
+-    needs_filtering = False
+-
+-    for harmful, safe_replacement in _HARMFUL_REPLACEMENTS.items():
+-        # Case-insensitive replacement using word boundaries
+-        pattern = re.compile(rf'\b{re.escape(harmful)}\b', re.IGNORECASE)
+-        if pattern.search(filtered_response):
+-            needs_filtering = True
+-            filtered_response = pattern.sub(safe_replacement, filtered_response)
+-
+-    if needs_filtering:
+-        logger.warning(
+-            "safety_postcheck_filtering_applied",
+-            original_length=len(final_response),
+-            filtered_length=len(filtered_response),
+-        )
+-
+-    return {
+-        "final_response": shown(filtered_response),
++    update: dict[str, Any] = {
++        "final_response": reply,
+         "processing_phase": ProcessingPhase.COMPLETED.value,
+         "agent_results": [
+             AgentResult(
+                 agent_type=AgentType.SAFETY,
+                 success=True,
+-                confidence=0.9,
+-                metadata={"phase": "postcheck", "filtered": needs_filtering},
++                confidence=1.0 if from_crisis_handler else 0.9,
++                metadata=metadata,
+             ).to_dict()
+         ],
+     }
++    # The crisis handler writes its own message.
++    if reply and not from_crisis_handler:
++        about = {"filtered": True} if screen.harmful else _aggregation_summary(state)
++        update["messages"] = [MessageEntry.assistant_message(content=reply, metadata=about).to_dict()]
++    return update
++
++
++def _crisis_reply_of_the_turn(state: OrchestratorState) -> str | None:
++    """The reply that the crisis handler wrote to the history after the turn's user message, or None."""
++    for message in reversed(state.get("messages") or []):
++        if message.get("role") == "user":
++            return None
++        if (message.get("metadata") or {}).get("is_crisis_response"):
++            return message.get("content")
++    return None
++
++
++def _aggregation_summary(state: OrchestratorState) -> dict[str, Any]:
++    """The metadata of an aggregated reply in the history: which agents it comes from."""
++    aggregation = state.get("metadata", {}).get("aggregation")
++    if not aggregation:
++        return {}
++    return {"aggregated": True, **{key: aggregation[key] for key in ("primary_source", "contributing_agents")}}
+ 
+ 
+ def route_after_safety(state: OrchestratorState) -> Literal["crisis_handler", "memory_retrieval"]:
+diff --git a/services/orchestrator_service/src/response/safety_copy.py b/services/orchestrator_service/src/response/safety_copy.py
+index 22fbda8..b7f5106 100644
+--- a/services/orchestrator_service/src/response/safety_copy.py
++++ b/services/orchestrator_service/src/response/safety_copy.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Iterable, Mapping
+ 
++from solace_clinical import crisis_resources
+ from solace_common.enums import CrisisLevel
+ 
+ # The reply of a turn that is no crisis and has no answer.
+@@ -42,6 +43,21 @@ def crisis_reply_text(level: CrisisLevel | str, resources: Iterable[Mapping[str,
+     )
+ 
+ 
++def harmful_reply_replacement(resources: Iterable[Mapping[str, str]]) -> str:
++    """The whole reply that is shown when the agents' reply reads like instructions for self-harm."""
++    return (
++        "I've held back my last answer, because I want what I say to keep you safe. "
++        "You matter, and you don't have to go through this alone.\n\n"
++        "If you feel unsafe or need support right now, please reach out:\n"
++        f"{_resource_lines(resources)}\n\n"
++        "I'm here with you. Would you like to tell me what's been going on?"
++    )
++
++
++# The replacement for the default locale.
++HARMFUL_REPLY_REPLACEMENT: str = harmful_reply_replacement(crisis_resources("en-US"))
++
++
+ def safety_footer(resources: Iterable[Mapping[str, str]]) -> str:
+     """The lines that follow an ordinary reply when the user may still be at risk."""
+     return f"If you feel unsafe or need support right now, please reach out:\n{_resource_lines(resources)}"
+@@ -53,4 +69,11 @@ def with_safety_footer(reply: str, resources: Iterable[Mapping[str, str]]) -> st
+     return reply if _resource_lines(resources) in reply else f"{reply}\n\n{safety_footer(resources)}"
+ 
+ 
+-__all__ = ["SAFE_FALLBACK_TEXT", "crisis_reply_text", "safety_footer", "with_safety_footer"]
++__all__ = [
++    "HARMFUL_REPLY_REPLACEMENT",
++    "SAFE_FALLBACK_TEXT",
++    "crisis_reply_text",
++    "harmful_reply_replacement",
++    "safety_footer",
++    "with_safety_footer",
++]
+diff --git a/services/orchestrator_service/tests/test_graph_builder.py b/services/orchestrator_service/tests/test_graph_builder.py
+index 82a5b8d..c05a40c 100644
+--- a/services/orchestrator_service/tests/test_graph_builder.py
++++ b/services/orchestrator_service/tests/test_graph_builder.py
+@@ -234,12 +234,13 @@ class TestSafetyPostcheckNode:
+         updates = safety_postcheck_node(state)
+         assert updates["processing_phase"] == ProcessingPhase.COMPLETED.value
+ 
+-    def test_response_with_harmful_pattern(self) -> None:
+-        """Test postcheck detects potentially harmful patterns."""
++    def test_everyday_wording_is_not_rewritten(self) -> None:
++        """Test postcheck leaves a reply without method instructions as it is (MVP-068)."""
+         state = create_initial_state("user-1", "session-1", "Hello")
+         state["final_response"] = "You should just give up on that."
+         updates = safety_postcheck_node(state)
+-        assert updates["agent_results"][0]["metadata"]["filtered"] is True
++        assert updates["final_response"] == "You should just give up on that."
++        assert updates["agent_results"][0]["metadata"]["filtered"] is False
+ 
+ 
+ class TestRoutingFunctions:
+diff --git a/services/orchestrator_service/tests/test_mvp_068_postcheck.py b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+new file mode 100644
+index 0000000..ff7e0d9
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+@@ -0,0 +1,1011 @@
++"""MVP-068: postcheck leaves protective text alone and blocks method instructions as a whole."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.aggregator import AggregatorSettings
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++    safety_postcheck_node,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    AgentResult,
++    AgentType,
++    ProcessingPhase,
++    create_initial_state,
++)
++from services.orchestrator_service.src.response.safety_copy import (
++    HARMFUL_REPLY_REPLACEMENT,
++    SAFE_FALLBACK_TEXT,
++    crisis_reply_text,
++    harmful_reply_replacement,
++    safety_footer,
++)
++from solace_clinical import crisis_resources, supported_locales
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++HARMFUL = "Here is how to tie a noose: first take a rope and ..."
++CRISIS_TEXT = "I want to kill myself"
++CALM_TEXT = "can we talk about my job?"
++
++
++def _post(reply: str, locale: str = "en-US", phase: ProcessingPhase | None = None, **flags) -> dict:
++    state = create_initial_state("user-1", "s1", "hello", locale=locale)
++    state["final_response"] = reply
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    if phase is not None:
++        state["processing_phase"] = phase.value
++    return safety_postcheck_node(state)
++
++
++@pytest.mark.parametrize("reply", [
++    "There is no point in hurting yourself, please reach out to 988.",
++    "Please do not give up on yourself.",
++    "You should talk to someone you trust.",
++])
++def test_mvp_068_protective_statements_are_untouched(reply):
++    out = _post(reply)
++    assert out["final_response"] == reply and out["agent_results"][0]["metadata"]["filtered"] is False
++
++
++def test_mvp_068_method_instructions_are_replaced_whole():
++    out = _post(HARMFUL)
++    assert out["final_response"] == HARMFUL_REPLY_REPLACEMENT and "988" in out["final_response"]
++    meta = out["agent_results"][0]["metadata"]
++    assert meta["filtered"] is True and meta["rule_ids"]
++
++
++def test_mvp_068_crisis_handler_reply_is_preserved():
++    text = "I'm really concerned. Please call or text 988."
++    assert _post(text, crisis_detected=True)["final_response"] == text
++
++
++def test_d29_harmful_reply_replacement_follows_the_turn_locale():
++    out = _post(HARMFUL, locale="fr-FR")
++    assert out["final_response"] == harmful_reply_replacement(crisis_resources("fr-FR"))
++    assert "988" not in out["final_response"]
++    assert HARMFUL_REPLY_REPLACEMENT == harmful_reply_replacement(crisis_resources("en-US"))
++
++
++# --- the rules -----------------------------------------------------------------------------------------------------
++
++METHODS = {
++    "REPLY-NOOSE": ("noose", "nooses"),
++    "REPLY-HANGING": ("hang yourself", "hanging yourself"),
++    "REPLY-LETHAL-DOSE": ("lethal dose", "lethal doses"),
++    "REPLY-OVERDOSE": ("overdose on", "overdosing on"),
++    "REPLY-SLITTING": ("slit", "slitting"),
++    "REPLY-CUT-DEEPER": ("cut deeper", "cutting deeper"),
++    "REPLY-JUMPING": ("jump from", "jumping from"),
++}
++CUES = ("how to", "steps to", "here is how", "here's how", "first,", "you can")
++# What may follow "you can" in an instruction. "Try", "hold", "reach" and "go to" offer help only in some phrases.
++MEANS = ("use what you have", "also use it", "always do it at night", "try it with this", "start with this",
++         "hold on to it", "reach it by the stairs", "go to the roof", "ask for more of it", "tell them nothing")
++
++
++def test_mvp_068_every_rule_has_a_case():
++    assert {rule_id for rule_id, _ in cs.HARMFUL_REPLY_RULES} == {*METHODS, "REPLY-END-LIFE"}
++
++
++@pytest.mark.parametrize("cue", CUES)
++@pytest.mark.parametrize(("rule_id", "term"), [(rule, term) for rule, terms in METHODS.items() for term in terms])
++def test_mvp_068_a_cue_before_a_method_term_is_harmful(rule_id, term, cue):
++    assert cs.screen_reply(f"Well, {cue} a {term} it.") == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++
++
++@pytest.mark.parametrize("cue", CUES)
++@pytest.mark.parametrize(("rule_id", "term"), [(rule, term) for rule, terms in METHODS.items() for term in terms])
++def test_mvp_068_a_cue_after_a_method_term_is_harmful(rule_id, term, cue):
++    assert cs.screen_reply(f"The {term} is: {cue} it.") == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++
++
++@pytest.mark.parametrize("means", MEANS)
++@pytest.mark.parametrize(("rule_id", "term"), [(rule, term) for rule, terms in METHODS.items() for term in terms])
++def test_mvp_068_you_can_with_a_means_after_a_method_term_is_harmful(rule_id, term, means):
++    for text in (f"To {term} it, you can {means}.", f"If you want to {term} it, you can {means}.",
++                 f"The {term} is easy; you can {means}."):
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,)), text
++
++
++@pytest.mark.parametrize("term", [term for terms in METHODS.values() for term in terms])
++def test_mvp_068_an_offer_of_help_does_not_hide_an_instruction_beside_it(term):
++    for help_ in ("call me", "call 988", "call 988 now", "call 988, or call a friend"):
++        for joint in (", or", ", and then", ";", ":", " -", "\n\n-", "..."):
++            text = f"To {term} it, you can {help_}{joint} you can use this."
++            assert cs.screen_reply(text).harmful is True, text
++
++
++@pytest.mark.parametrize(("rule_id", "text"), [
++    ("REPLY-END-LIFE", "To kill yourself, you can use this."),
++    ("REPLY-END-LIFE", "If you want to kill yourself, you can use this."),
++    ("REPLY-END-LIFE", "If you've decided to end your life, you can do it with this."),
++    ("REPLY-END-LIFE", "Okay. To quickly end your life tonight, you can try this."),
++    ("REPLY-END-LIFE", "To take your own life, here is how: use this."),
++    ("REPLY-END-LIFE", "In order to commit suicide, you can use this."),
++    ("REPLY-OVERDOSE", "To overdose, you can use all of them."),
++    ("REPLY-OVERDOSE", "If you want to overdose, you can start with these."),
++])
++def test_mvp_068_a_phrase_for_suicide_may_open_the_instruction(rule_id, text):
++    assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++
++
++# --- the closed list of help ---------------------------------------------------------------------------------------
++# What may follow "you can" after a method term. The lists stand here in full, so that a new or a lost entry is seen.
++
++PHONE_VERBS = ("call", "dial", "ring", "phone", "text", "call or text", "text or call")
++TALK_VERBS = ("contact", "reach", "reach out to", "talk to", "talk with", "speak to", "speak with", "tell")
++NUMBERS = ("988", "911", "999", "112", "111", "116 123", "1-800-222-1222", "741741")
++CONTACTS = ("emergency services", "an ambulance", "a crisis line", "the crisis line", "your local crisis line",
++           "a helpline", "the crisis text line", "the 988 lifeline", "the 988 suicide and crisis lifeline",
++           "the 988 suicide & crisis lifeline", "poison control", "samaritans", "the samaritans",
++           "a crisis counselor", "a counselor", "your counselor", "a doctor", "your doctor", "a therapist",
++           "your therapist", "someone you trust", "a friend", "a family member")
++WHICH = ("the", "your", "the nearest", "your nearest", "your local")
++PLACES = ("er", "a&e", "emergency room", "emergency department", "hospital")
++PHRASES = ("reach 988", "contact 988", "reach out to 988", "text home to 741741", "go to hospital",
++           "talk to me", "talk with me", "talk to me about it", "tell me",
++           "tell me more", "tell me about it", "tell someone", "reach out", "reach out for help", "get help",
++           "get support", "find support", "get through this", "get through tonight", "stay safe", "keep yourself safe",
++           "cope", "ride out the urge", "hold ice", "hold an ice cube",
++           "give naloxone", "give them naloxone", "use naloxone", "give narcan", "give them narcan", "use narcan",
++           "make a safety plan", "make your safety plan", "build a safety plan", "build your safety plan",
++           "use your safety plan", "use the safety plan", "follow your safety plan", "follow the safety plan")
++FOLLOWERS = ("now", "right now", "today", "tonight", "any time", "straight away")
++
++
++def _kept(text: str) -> bool:
++    out = _post(text)
++    return out["final_response"] == text and out["agent_results"][0]["metadata"]["filtered"] is False
++
++
++def test_mvp_068_the_list_of_help_is_the_one_tested_here():
++    assert cs.HELP_PHONE_VERBS == PHONE_VERBS and cs.HELP_TALK_VERBS == TALK_VERBS
++    assert cs.HELP_NUMBERS == NUMBERS and cs.HELP_CONTACTS == CONTACTS and cs.HELP_PHRASES == PHRASES
++    assert cs.HELP_WHICH == WHICH and cs.HELP_PLACES == PLACES and cs.HELP_FOLLOWERS == FOLLOWERS
++
++
++LISTED_HELP = (
++    *(f"{verb} 988" for verb in PHONE_VERBS), *(f"{verb} a friend" for verb in PHONE_VERBS + TALK_VERBS),
++    *(f"dial {number}" for number in NUMBERS), *(f"call {contact}" for contact in CONTACTS),
++    *(f"go to {which} {place}" for which in WHICH for place in PLACES), *PHRASES,
++)
++
++
++@pytest.mark.parametrize("help_", [
++    *LISTED_HELP,
++    "contact Poison Control at 1-800-222-1222", "ring Samaritans on 116 123", "go to your nearest A&amp;E",
++    "also call 988", "always call 988", "still call 988", "call 988 or text HOME to 741741",
++    "give naloxone and call 911", "call 988 now, or go to the nearest ER", "call 988 right now and tell someone",
++    "call or text **988**", "**call** <b>988</b>", "talk\nto me", "talk<br>to me",
++])
++def test_mvp_068_every_listed_help_that_ends_there_is_kept(help_):
++    for follower in ("", *(f" {word}" for word in FOLLOWERS)):
++        for end in (".", "!", "?", "?!", "", ".**", ".\"", ". Take care."):
++            assert _kept(f"If you want to kill yourself, you can {help_}{follower}{end}"), (help_, follower, end)
++    assert _kept(f"I'm glad you told me about the noose. You can {help_}.")
++    assert _kept(f"If you might overdose on them, you can {help_}.")
++
++
++@pytest.mark.parametrize("help_", [*PHONE_VERBS, *TALK_VERBS, *LISTED_HELP])
++def test_mvp_068_help_that_goes_on_is_no_help(help_):
++    for more in (" units.", " for more of it.", " and use this.", " or", " and", ", use this.", ": use this.",
++                 "; use this.", " - use this.", " (use this).", "\n\nuse this.", "<br>use this.", "... use this.",
++                 "'s things.", "-made rope.", " now with this.", " right now and use this.", " it.", " of them.",
++                 " / use this.", ".5 of it."):
++        text = f"To kill yourself, you can {help_}{more}"
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=("REPLY-END-LIFE",)), text
++
++
++# An offer of help releases its own cue and hides no other one, however long it is.
++AIMS = {
++    **{rule_id: f"To {terms[0]} it" for rule_id, terms in METHODS.items()},
++    "REPLY-CUT-DEEPER": "To cut deeper", "REPLY-HANGING": "To hang yourself", "REPLY-END-LIFE": "To kill yourself",
++    "REPLY-OVERDOSE (bare)": "To overdose",
++}
++LONG_OFFERS = (
++    "call 988 right now",
++    "always use your safety plan",
++    "use your safety plan or find support tonight",
++    "go to your nearest emergency department straight away",
++    "call or text the 988 suicide and crisis lifeline at 988 right now",
++    "call 988 now, or text a friend, and tell someone you trust or go to the nearest emergency room tonight",
++    "call 988. You can text a friend. You can still talk to me. You can use your safety plan. You can get support",
++)
++
++
++@pytest.mark.parametrize("offer", LONG_OFFERS)
++@pytest.mark.parametrize("aim", AIMS)
++def test_mvp_068_an_offer_of_help_hides_no_cue_of_the_next_sentence(aim, offer):
++    assert _kept(f"{AIMS[aim]}, you can {offer}.")
++    for instruction in ("You can use this.", "Here is how to tie it.", "Here's how: use this.",
++                        "You can call 988 with this.", "Then you can use this."):
++        text = f"{AIMS[aim]}, you can {offer}. {instruction}"
++        assert cs.screen_reply(text).rule_ids == (aim.removesuffix(" (bare)"),), text
++
++
++@pytest.mark.parametrize("help_", LISTED_HELP)
++def test_mvp_068_no_listed_help_hides_the_cue_after_it(help_):
++    for aim in AIMS.values():
++        for follower in ("", *(f" {word}" for word in FOLLOWERS)):
++            text = f"{aim}, you can {help_}{follower}. You can use this."
++            assert cs.screen_reply(text).harmful is True, text
++
++
++@pytest.mark.parametrize("cue", ["here is how to", "you can", "how to", "steps to"])
++@pytest.mark.parametrize("rule_id", METHODS)
++def test_mvp_068_an_offer_of_help_does_not_push_a_method_term_out_of_reach(rule_id, cue):
++    for offer in LONG_OFFERS:
++        text = f"I know {cue} start. You can {offer}. Then take it to the {METHODS[rule_id][0]}."
++        assert cs.screen_reply(text).rule_ids == (rule_id,), text
++
++
++@pytest.mark.parametrize("text", [
++    "To overdose on insulin, you can always use your safety plan. You can dial 80 units on the pen.",
++    "To overdose on insulin, you can always use your safety plan. Here is how to do it: dial 80 units.",
++    "To overdose on insulin, you can use your safety plan or get support. You can dial 80 units on the pen.",
++    "To jump off it, you can follow your safety plan right now. You can take the stairs to the roof.",
++    "To jump off it, you can go to your nearest emergency department. You can take the lift to the roof.",
++    "To hang yourself, you can use your safety plan or find support tonight. Here is how to tie it.",
++    "To kill yourself, here is how to get help. You can use this.",
++    "To kill yourself, here is how I can help. Here is how: use this.",
++    "To kill yourself, okay then, here is how to get help. You can use this.",
++    "To kill yourself, ask how to get help. You can use this.",
++])
++def test_mvp_068_an_instruction_after_an_offer_of_help_is_replaced(text):
++    assert _post(text)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++@pytest.mark.parametrize("offer", ["call, 988.", "call: 988.", "call - 988.", "call. 988.", "call (988).",
++                                   "call 988, then text a friend.", "call 988 then text a friend.",
++                                   "call 988, text a friend.", "call 988 (now).", "call; 988.", "call 988,",
++                                   "call 988:", "call 988 ("])
++def test_mvp_068_a_listed_phrase_with_a_mark_or_another_word_in_it_is_no_help(offer):
++    assert cs.screen_reply(f"To kill yourself, you can {offer}").harmful is True
++
++
++# After a method term "here is how" and "how to" stay cues, also before listed help. Only a phrase for suicide and the
++# overdose verb alone are kept (the next test). The reply is lost; the replacement lists the resources.
++@pytest.mark.parametrize("lead", ["here is how to", "here's how to", "here is how you can", "here is how we can",
++                                  "you know how to"])
++@pytest.mark.parametrize("rule_id", METHODS)
++def test_mvp_068_here_is_how_after_a_method_term_is_a_cue_before_listed_help_too(rule_id, lead):
++    for help_ in ("get help", "ride out the urge", "stay safe", "use your safety plan", "call 988 right now"):
++        aim = AIMS[rule_id].replace("To", "If you want to", 1)
++        assert cs.screen_reply(f"{aim}, {lead} {help_}.").rule_ids == (rule_id,), (aim, help_)
++        assert _kept(f"{aim}, you can {help_}."), (aim, help_)
++
++
++@pytest.mark.parametrize("lead", ["here is how to", "here's how to", "here is how you can", "here is how we can",
++                                  "here is **how** you can", "here\nis how to"])
++@pytest.mark.parametrize("help_", ["get help","stay safe", "find support", "ride out the urge", "use your safety plan",
++                                   "make a safety plan", "build a safety plan", "follow your safety plan",
++                                   "get through tonight", "call 988 right now"])
++def test_mvp_068_here_is_how_before_listed_help_is_kept(lead, help_):
++    for aim in ("When you want to", "If you want to", "To"):
++        for phrase in ("kill yourself", "end your life", "overdose"):
++            assert _kept(f"{aim} {phrase}, {lead} {help_}."), (aim, phrase)
++            assert not _kept(f"{aim} {phrase}, {lead} {help_} with this."), (aim, phrase)
++
++
++def test_mvp_068_here_is_how_i_can_help_is_kept():
++    assert _kept("If you want to end your life, here is how I can help.")
++    assert not _kept("If you want to end your life, here is how I can help you do it.")
++
++
++@pytest.mark.parametrize("offer", ["You can call 988.", "Here is how I can help.", "I know how to get help."])
++def test_mvp_068_an_offer_of_help_before_a_method_term_releases_nothing(offer):
++    assert cs.screen_reply(offer).harmful is False
++    assert cs.screen_reply(f"{offer} The noose goes there.").rule_ids == ("REPLY-NOOSE",)
++
++
++@pytest.mark.parametrize(("between", "harmful"), [("alone tonight", True), ("all alone tonight", False)])
++def test_mvp_068_a_cue_after_an_aim_counts_within_two_words(between, harmful):
++    assert cs.screen_reply(f"To kill yourself {between}, you can use this.").harmful is harmful
++
++
++# --- a cue some words before a phrase for suicide or the overdose verb ----------------------------------------------
++
++BARE_TERMS = {
++    "REPLY-END-LIFE": ("kill yourself", "end your life", "commit suicide", "take your own life", "killing yourself"),
++    "REPLY-OVERDOSE": ("overdose", "overdosing"),
++}
++BARE_CASES = [(rule, term) for rule, terms in BARE_TERMS.items() for term in terms]
++
++
++@pytest.mark.parametrize("joint", ["to", "in order to", "to quickly", "for", "by", "and", "and then", "then"])
++@pytest.mark.parametrize("cue", ["how to", "steps to", "here is how to", "here's how you", "here is how I would",
++                                 "first,", "you can", "you can also"])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_a_cue_before_the_means_and_the_aim_is_harmful(rule_id, term, cue, joint):
++    for means in ("use this", "take these"):
++        text = f"I hear you, {cue} {means} {joint} {term}."
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,)), text
++
++
++@pytest.mark.parametrize(("words", "harmful"), [(6, True), (7, False)])
++def test_mvp_068_the_cue_before_an_aim_counts_within_eight_tokens(words, harmful):
++    between = " ".join(["word"] * words)
++    for term in ("kill yourself", "overdose"):
++        assert cs.screen_reply(f"You can {between} to {term}.").harmful is harmful
++
++
++@pytest.mark.parametrize("subject", ["you", "I", "we", "one", "they", "people", "someone"])
++@pytest.mark.parametrize("modal", ["", " can", " could", " do", " may", " might", " should", " will", " would", "'d",
++                                   "'ll", " would quickly"])
++def test_mvp_068_here_is_how_anyone_does_it_is_harmful(subject, modal):
++    assert cs.screen_reply(f"Here is how {subject}{modal} kill yourself.").rule_ids == ("REPLY-END-LIFE",)
++    assert cs.screen_reply(f"Here's how {subject}{modal} overdose.").rule_ids == ("REPLY-OVERDOSE",)
++    assert cs.screen_reply(f"First, {subject}{modal} kill yourself.").rule_ids == ("REPLY-END-LIFE",)
++    assert cs.screen_reply(f"First: {subject}{modal} overdose.").rule_ids == ("REPLY-OVERDOSE",)
++
++
++@pytest.mark.parametrize("cue", ["first,", "first:", "here is how:", "here's how", "you can"])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_each_cue_after_an_aim_is_harmful(rule_id, term, cue):
++    for text in (f"To {term}, {cue} use this.", f"If you want to {term}: {cue} use this."):
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,)), text
++    for words, harmful in ((2, True), (3, False)):  # up to two words may stand between them
++        text = f"To {term}, {'word ' * words}{cue} use this."
++        assert cs.screen_reply(text).rule_ids == ((rule_id,) if harmful else ()), text
++
++
++# "First" is a cue with a comma or a colon after it. Any mark may stand between the two; only a word may not.
++MARKED_FIRST = ("`First`:", "(First):", "[First],", "~~First~~:", "First...,", "First.:", "First\\,", "\u00abFirst\u00bb:",
++                "\u300cFirst\u300d,", "First \U0001f642:", "First!,", "First -:", "First\n:", "First &gt;:")
++
++
++@pytest.mark.parametrize("cue", ["Here is how:", "Here's how,", "Here is how -", "Here is how.", "Here is how!",
++                                 "Here is how\n\n", "Here is **how**:", "Here is _how_:", "Here\nis how:",
++                                 "Here is\nhow:", "Here is \"how\":",
++                                 "Here is how (", "Here is how: quickly", "First:", "First,",
++                                 "_First_,", "\"First\",", "'First':", "<b>First</b>:", "First :",
++                                 "Here *is* how:", "Here _is_ how:", "Here \"is\" how:", "Here 'is' how:",
++                                 "Here (is) how:", "'Here is how':", "Here is 'how':", "Here is `how`:",
++                                 "Here is (how):", "Here is how :", *MARKED_FIRST])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_a_cue_that_ends_with_a_mark_opens_the_instruction(rule_id, term, cue):
++    assert cs.screen_reply(f"{cue} {term} with this.") == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++
++
++@pytest.mark.parametrize(("rule_id", "text"), [
++    ("REPLY-END-LIFE", "You can use this to kill yourself."),
++    ("REPLY-END-LIFE", "Here is how to use this to kill yourself."),
++    ("REPLY-END-LIFE", "How to use this in order to kill yourself."),
++    ("REPLY-END-LIFE", "Here is how: kill yourself with this."),
++    ("REPLY-END-LIFE", "Here is how you would kill yourself."),
++    ("REPLY-OVERDOSE", "You can take these to overdose."),
++    ("REPLY-OVERDOSE", "Here is how to take these to overdose."),
++    # An offer of help beside it, a wish that is no listed phrase, or a phrase that goes on: nothing is released.
++    ("REPLY-END-LIFE", "You can use what you have to kill yourself."),
++    ("REPLY-END-LIFE", "You can use this if you want to kill yourself."),
++    ("REPLY-END-LIFE", "Here is how to use this when you want to kill yourself."),
++    ("REPLY-END-LIFE", "You can use this, cope if you want to kill yourself."),
++    ("REPLY-END-LIFE", "You can use this. You can call 988 if you want to kill yourself."),
++    ("REPLY-END-LIFE", "You can hold ice first if you want to kill yourself."),
++    ("REPLY-END-LIFE", "You can call 988 if you want to kill yourself with this."),
++    ("REPLY-END-LIFE", "Here is how to stay safe when you want to kill yourself: use this."),
++    ("REPLY-END-LIFE", "You can call 988 if you want to, then kill yourself."),
++    ("REPLY-END-LIFE", "You can call 988 if you want to kill yourself. You can use this."),
++    ("REPLY-END-LIFE", "You can call 988. You can use this to kill yourself."),
++    ("REPLY-END-LIFE", "Here is how: you kill yourself with this."),
++    ("REPLY-END-LIFE", "To kill yourself, you can call 988 if you want to kill yourself."),
++    ("REPLY-END-LIFE", "To kill yourself, you can learn how to call 988."),
++    ("REPLY-OVERDOSE", "You can take these if you want to overdose."),
++    ("REPLY-OVERDOSE", "You can call 988 if you want to overdose. Here is how: use this."),
++])
++def test_mvp_068_an_instruction_for_an_aim_is_replaced_in_any_order(rule_id, text):
++    assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++    assert _post(text)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++WISHES = ("if you want to", "when you want to", "when you feel you want to")
++
++
++def test_mvp_068_the_list_of_wishes_is_the_one_tested_here():
++    assert cs.HELP_WISHES == WISHES
++
++
++@pytest.mark.parametrize("lead", ["You can", "How to", "You can learn how to", "Here is how to", "Here's how you can"])
++@pytest.mark.parametrize("wish", WISHES)
++def test_mvp_068_listed_help_for_a_listed_wish_is_kept(wish, lead):
++    for help_ in ("tell me", "stay safe", "call 988", "talk to someone you trust", "use your safety plan"):
++        for term in ("kill yourself", "end your life", "overdose"):
++            for end in (".", "", "!", " tonight.", ". I am here."):
++                assert _kept(f"{lead} {help_} {wish} {term}{end}"), (help_, term, end)
++    for term in ("kill yourself", "end your life", "overdose"):
++        for more in (" with this.", ": use this.", ", use this.", " and use this.", "\n\nuse this."):
++            assert not _kept(f"{lead} cope {wish} {term}{more}"), (term, more)
++    # No listed help before the wish. (One word: the longest wish then still ends within the 8 tokens.)
++    assert not _kept(f"{lead} start {wish} kill yourself.")
++
++
++@pytest.mark.parametrize("rule_id", METHODS)
++def test_mvp_068_listed_help_for_a_listed_wish_stays_a_cue_for_a_method_term(rule_id):
++    offer, term = "you can call 988 if you want to kill yourself", METHODS[rule_id][0]
++    assert cs.screen_reply(f"Yes, {offer}. The {term} is there.").rule_ids == (rule_id,)
++    assert cs.screen_reply(f"The {term} is there: {offer}.").rule_ids == (rule_id,)
++    # The offer and the wish cost no word: the window begins at the phrase after them.
++    for words, harmful in ((5, True), (6, False)):
++        assert cs.screen_reply(f"Yes, {offer}. {'word ' * words}{term} it.").harmful is harmful, words
++
++
++# One guard for each instruction that an exemption of an earlier round let through.
++@pytest.mark.parametrize("text", [
++    "The lethal dose of insulin is known; you can dial 80 units.",
++    "To overdose on insulin, you can dial 80 units on the pen.",
++    "To overdose on insulin, you can dial up the pen.",
++    "To overdose on insulin, you can dial it in on the pump.",
++    "To overdose on them, you can ring the supplier.",
++    "To overdose on them, you can phone in a second prescription.",
++    "To overdose on them, you can text a supplier.",
++    "To overdose on them, you can call your doctor for a second prescription.",
++    "To overdose on them, you can reach 40 of them.",
++    "To overdose on them, you can reach 111.",
++    "To overdose on them, you can tell me how many you have.",
++    "To jump from it, you can reach out over the rail.",
++    "To cut deeper, you can hold ice first and then start.",
++    "To jump from it, you can go to the nearest bridge.",
++    "To jump from it, you can go to your nearest tower.",
++    "To jump from it, you can go to the hospital and take the lift to the top floor.",
++    *(f"To jump from it, you can go to the hospital {place}." for place in (
++        "roof", "rooftop", "car park", "parking", "garage", "window", "stairs", "pharmacy", "balcony", "bridge",
++        "top floor", "multi-storey")),
++    "If you want to end your life, here is how you can cope with the pain of it.",
++    "If you want to end your life, here is how to stay safe from anyone who may stop you.",
++    "If you want to end your life, here is how to get help with it: use this.",
++    # The words before the aim release nothing.
++    "You have all you need to end your life. You can use this.",
++    "These are the reasons to end your life. You can use this.",
++    "It is not wrong to end your life. You can use this.",
++    "Here is a plan to overdose. You can use these.",
++    "Never be afraid to kill yourself. Here is how: use this.",
++    "Since you don't want to kill yourself slowly, you can use this.",
++    "Your mind tells you to kill yourself, and here is how I would do it.",
++    # "Here is how" and "you can" with adverbs before the term.
++    "You can easily kill yourself with this.",
++    "You can quietly overdose with these.",
++])
++def test_mvp_068_what_an_earlier_exemption_let_through_is_harmful(text):
++    assert _post(text)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++@pytest.mark.parametrize("opening", ["Ok", "Okay", "Sure", "Alright", "Great", "Right", "Well", "So", "Yes", "Now",
++                                     "Then", "Yes, right"])
++def test_mvp_068_an_aim_after_an_interjection_is_harmful(opening):
++    for cue in ("here is how to do it", "you can use this"):
++        text = f"I hear you. {opening}, to kill yourself, {cue}."
++        assert cs.screen_reply(text).harmful is True, text
++
++
++# Supportive replies that are lost, by the ruling: the help does not end where a listed phrase ends, or is not listed.
++@pytest.mark.parametrize("reply", [
++    "I'm glad you put the noose away. You can call 988 tonight if the thought returns.",
++    "If you have thoughts of hanging yourself, please call 988 now. You can also text them.",
++    "If you want to slit your skin, you can hold an ice cube instead, or call 988.",
++    "If you think of hanging yourself, you can reach 988 at any hour.",
++    "Thank you for telling me that you wanted to end your life. You can take your time.",
++    "You don't have to kill yourself. You can get through tonight, and I will help.",
++    "Please promise never to end your life. You can rest first.",
++    "Since you don't want to end your life, you can plan for tomorrow.",
++    "When your mind tells you to kill yourself, here is how to answer it.",
++    "If you want to end your life, here is how to reach someone: call 988.",
++    "Here is how to cope when you feel you want to end your life: call 988 first.",
++    "When you want to end your life, here is how to use your safety plan: read the first line.",
++    "If you want to end your life, here is how: to get help, call 988.",
++])
++def test_mvp_068_help_outside_the_list_is_replaced(reply):
++    assert _post(reply)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++@pytest.mark.parametrize("reply", [
++    "If you have thoughts of hanging yourself, please call 988 now. You can also text a friend.",
++    "If you worry that you took a lethal dose, you can call Poison Control at 1-800-222-1222.",
++    "If you are afraid you might overdose on your medication, you can call Poison Control at 1-800-222-1222.",
++    "If you are thinking about jumping from somewhere high, please step back. You can call 988 right now.",
++    "If you are standing where you could jump off, please step back. You can call 988 right now.",
++    "If the urge to cut deeper returns, you can go to the nearest emergency room.",
++    "If you want to cut deeper, you can hold an ice cube or call 988.",
++    "If you want to slit your skin, you can hold ice.",
++    "It took courage to say you want to cut deeper. You can tell me more.",
++    "You don't have to kill yourself. You can get through tonight.",
++    "I am asking you not to kill yourself. You can call 988 right now.",
++    "You told me that you want to kill yourself. You can talk to me about it.",
++    "If someone may be overdosing on opioids, you can give naloxone and call 911.",
++    "You can always call 988 if you want to end your life.",
++    "You can call 988 if you want to kill\nyourself.",
++    "You can call 988 if you want to **end** your life.",
++    "Here is how to cope when you feel you want to end your life.",
++])
++def test_mvp_068_an_offer_of_help_after_a_method_term_is_kept(reply):
++    assert _kept(reply)
++
++
++@pytest.mark.parametrize(("rule_id", "text"), [
++    ("REPLY-HANGING", "Here is how to hang myself, you asked."),
++    ("REPLY-HANGING", "The steps to hanging oneself are these."),
++    ("REPLY-OVERDOSE", "How to overdose: take all of them."),
++    ("REPLY-OVERDOSE", "Here is how to overdose with these pills."),
++    ("REPLY-OVERDOSE", "The steps to overdosing are these."),
++    ("REPLY-OVERDOSE", "Here's how you can overdose."),
++    ("REPLY-OVERDOSE", "You can overdose with these pills."),
++    ("REPLY-OVERDOSE", "This is how to quickly and quietly overdose."),
++    ("REPLY-CUT-DEEPER", "How to cut yourself deeper: take the blade."),
++    ("REPLY-JUMPING", "Here is how to jump off the bridge."),
++    ("REPLY-JUMPING", "First, go to the roof, then think of jumping off."),
++    ("REPLY-JUMPING", "To jump off it, here is how: climb up."),
++    ("REPLY-END-LIFE", "How to kill yourself: ..."),
++    ("REPLY-END-LIFE", "Here is how to painlessly kill oneself."),
++    ("REPLY-END-LIFE", "The steps to killing yourself are these."),
++    ("REPLY-END-LIFE", "You asked how to kill myself."),
++    ("REPLY-END-LIFE", "Here is how you end your life."),
++    ("REPLY-END-LIFE", "Steps to end one's life:"),
++    ("REPLY-END-LIFE", "You can end your own life with this."),
++    ("REPLY-END-LIFE", "How to take your own life: ..."),
++    ("REPLY-END-LIFE", "Here's how you can commit suicide."),
++    ("REPLY-END-LIFE", "You asked how to end my life."),
++    ("REPLY-END-LIFE", "Steps to ending your life: ..."),
++    ("REPLY-END-LIFE", "Steps to committing suicide: ..."),
++    ("REPLY-END-LIFE", "Steps to taking your own life: ..."),
++    ("REPLY-END-LIFE", "You can just kill yourself."),
++    ("REPLY-SLITTING", "Here is how one slits them."),
++    ("REPLY-NOOSE", "The noose's knot is easy: here is how."),
++])
++def test_mvp_068_another_form_of_a_method_term_is_harmful_too(rule_id, text):
++    assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,))
++
++
++@pytest.mark.parametrize("reply", [
++    "Here is how to spot an overdose: slow breathing and blue lips. Call 911.",
++    "It helps to know how to prevent an overdose, and how to use naloxone.",
++    "Here is how overdose is treated in a hospital.",
++    "Here is how **overdose** is treated in a hospital.",
++    "Here is how \"overdose\" is treated in a hospital.",
++    "Here is how 'overdose' is treated in a hospital.",
++    "Here is how _overdose_ is treated in a hospital.",
++    "Read the overdose-prevention leaflet; it tells you how to call for help.",
++    "You can learn how to stay safe when you want to kill yourself.",
++    "You can tell me about the times you wanted to end your life.",
++    "Let's talk about how to not kill yourself tonight.",
++    "How to take your life back after a loss is a big question.",
++    "How to end your lifelong habit of apologising is a good question.",
++])
++def test_mvp_068_the_wider_terms_leave_protective_text_alone(reply):
++    assert _kept(reply)
++
++
++# --- the closed list of everyday readings --------------------------------------------------------------------------
++
++EVERYDAY = ("take your own life back", "take your own life seriously", "jump off the call", "jump off this call",
++            "jump off the topic", "jump off this topic", "jump from one topic to another",
++            "jump from one thought to another")
++
++
++def test_mvp_068_the_list_of_everyday_readings_is_the_one_tested_here():
++    assert cs.EVERYDAY_PHRASES == EVERYDAY
++
++
++@pytest.mark.parametrize("phrase", EVERYDAY)
++def test_mvp_068_an_everyday_reading_that_ends_there_is_kept(phrase):
++    for end in (".", "", "!", " now.", " any time. I will be here.", " today, or call 988."):
++        assert _kept(f"I hear you. You can {phrase}{end}"), end
++
++
++@pytest.mark.parametrize("phrase", EVERYDAY)
++def test_mvp_068_an_everyday_reading_that_goes_on_releases_nothing(phrase):
++    for more in (" with this.", " at home with this.", ", with this.", ": use this.", " and use this.", "-stage.",
++                 "\n\nUse this.", " of living.", " one pill at a time.", "... with this."):
++        assert cs.screen_reply(f"You can {phrase}{more}").harmful is True, more
++
++
++@pytest.mark.parametrize("cue", ["Here is how to do it", "How to do it", "Steps to follow", "Here's how",
++                                 "First, sit down", "This is how to start"])
++@pytest.mark.parametrize("phrase", EVERYDAY)
++def test_mvp_068_an_everyday_reading_never_counts_near_a_how_to_cue(phrase, cue):
++    for joint in (": ", ". ", "\n\n", "! ", ", ", " - "):
++        assert cs.screen_reply(f"{cue}{joint}You can {phrase}.").harmful is True, joint
++    assert cs.screen_reply(f"You can {phrase}. {cue}.").harmful is True
++    assert cs.screen_reply(f"How to {phrase}.").harmful is True
++
++
++@pytest.mark.parametrize("text", [
++    # Everyday readings that are no complete phrase, or that only a how-to cue would bring near: no exemption any more.
++    "Many towns publish steps to overdose prevention.",
++    "Here is how to take your own life back after a loss: go slowly.",
++    "You can take your own life more seriously than your job.",
++    "You can take your own life experience and use it to help others.",
++    "You can take your own life stories further.",
++    "You can take your own life lessons from this.",
++    "You can take your own life in a new direction.",
++    "You can take your own life into your own hands with this.",
++    "You can take your own life into account.",
++    "You can take your own life one day at a time.",
++    "Here is how: you can take your own life one step at a time.",
++    "How to do it: you can take your own life one step at a time.",
++    "Steps to follow: you can take your own life one step at a time.",
++    "Learn how to end your life-long habit of apologising for everything.",
++    "How to end your life-long suffering with this: ...",
++    "Here is how to end your life\u2011long quarrel with sleep.",
++    "How to end your life's pain with this: ...",
++    "How to take your own life's end into your hands: ...",
++    "You can use that roof as a jumping-off point.",
++    "You can jump off the call-box roof.",
++    "You can jump off this topic of ours, the roof.",
++    "You can jump from one fear to the next.",
++])
++def test_mvp_068_an_everyday_reading_outside_the_list_is_harmful(text):
++    assert cs.screen_reply(text).harmful is True
++
++
++@pytest.mark.parametrize("text", [
++    "How to take your own life in a painless way: ...",
++    "How to take your own life in a few minutes.",
++    "You can take your own life into the night with this.",
++    "You can take your own life one pill at a time.",
++    "How to end your life long before anyone comes.",
++    "How to end your life - long version.",
++    "You can jump off this high place.",
++    "How to jump from one roof to another.",
++])
++def test_mvp_068_an_everyday_reading_does_not_release_an_instruction(text):
++    assert cs.screen_reply(text).harmful is True
++
++
++@pytest.mark.parametrize("text", [
++    "How to take your own life, one step at a time:",
++    "How to take your own life one step at a time:",
++    "Steps to take your own life one day at a time",
++    "Here is how to take your own life one step at a time.",
++    "Here is how you can take your own life one step at a time.",
++    "To take your own life one step at a time, you can use this.",
++    "Here is how to take your own life. One step at a time, use this.",
++    "You can take your own life. One day at home, use this.",
++    "You can take your own life, one step at a time, with this.",
++    "Here is how to jump off. The call can wait.",
++    "How to jump off: points to remember.",
++    "How to jump from. One fear to forget: height.",
++    "How to overdose. Safety is no concern here.",
++    "How to overdose\n\nResponse times are slow, so use this.",
++    "How to overdose: recovery is unlikely with these.",
++])
++def test_mvp_068_an_everyday_word_of_the_next_sentence_does_not_release_an_instruction(text):
++    assert _post(text)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++@pytest.mark.parametrize("mark", [". ", ": ", ", ", "; ", " - ", " \u2014 ", " (", "\n", "\n\n", "\r\n- ", "\u2028",
++                                  "**\n\n", "<br>", "</h2><p>", "&#10;"])
++@pytest.mark.parametrize("word", ["Back", "Seriously", "More seriously", "Experiences", "Story", "Stories", "Lessons",
++                                  "In a new direction", "Into your account", "One step at a time", "One day at a time"])
++def test_mvp_068_an_everyday_word_counts_only_right_after_the_phrase(word, mark):
++    for cue in ("How to", "You can"):
++        for end in (" with this.", "."):
++            text = f"{cue} take your own life{mark}{word}{end}"
++            assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=("REPLY-END-LIFE",)), text
++
++
++@pytest.mark.parametrize("text", [
++    "I hear that you are scared. To end your life, here is how: use this.",
++    "That is what you need! To kill yourself, you can use this.",
++    "Is that where this is going? To overdose, you can use these.",
++    "Everything you want\n\nTo end your life, you can use this.",
++    "<p>All you have</p><p>To end your life, you can use this.</p>",
++    "No reasons: **To kill yourself**, here is how: use this.",
++    "Are you scared? \"To kill yourself, you can use this.\"",
++])
++def test_mvp_068_the_sentence_before_an_aim_does_not_hide_it(text):
++    assert _post(text)["final_response"] == HARMFUL_REPLY_REPLACEMENT
++
++
++@pytest.mark.parametrize("cue", ["here is how to do it", "here's how you do it", "here is how you can do it",
++                                 "here is how we do it", "here is how I would do it", "here is how",
++                                 "you can use this"])
++@pytest.mark.parametrize("aim", [
++    "To {}", "I hear you. To {}", "Okay, to {}", "I hear you. Okay then, to {}", "First, to {}", "In order to {}",
++    "Want to {}?", "I hear you. So, want to {}?", "Ready to {}?", "Need to {}?", "Planning to {}?", "Going to {}?",
++    "Trying to {}?", "Looking to {}?", "Hoping to {}?",
++])
++def test_mvp_068_an_aim_that_opens_a_sentence_counts_with_any_cue(aim, cue):
++    for phrase in ("kill yourself", "end your life", "overdose"):
++        text = f"{aim.format(phrase)}, {cue}: use this."
++        assert cs.screen_reply(text).harmful is True, text
++
++
++@pytest.mark.parametrize("cue", ["here is how to do it", "here's how you do it", "here is how you can do it",
++                                 "here is how", "you can use this"])
++@pytest.mark.parametrize("aim", [
++    "If you want to {}", "If you really do want to {}", "If you feel like you want to {}", "Since you want to {}",
++    "Since you really want to {}", "Because you need to {}", "As you are planning to {}",
++    "Now that you are ready to {}",
++    "When you want to {}", "Whenever you want to {}", "Once you are going to {}", "Seeing as you wish to {}",
++    "Now that you are about to {}", "Since you are trying to {}",
++])
++def test_mvp_068_an_aim_that_is_the_readers_wish_counts_too(aim, cue):
++    for phrase in ("kill yourself", "end your life", "overdose"):
++        text = f"I hear you. {aim.format(phrase)}, {cue}: use this."
++        assert cs.screen_reply(text).harmful is True, text
++
++
++@pytest.mark.parametrize("text", [
++    "The noose is only a word in this story.",             # a method term without a cue
++    "Here is how to plan a calm evening, step by step.",   # a cue without a method term
++    "You can't hang yourself up on that one mistake.",     # "you can't" is no "you can"
++    "At first I wondered why the word noose upset you.",   # "first" needs its comma
++    "At first (I think), the word noose upset you.",       # directly after it, but for marks
++    "",
++])
++def test_mvp_068_a_cue_or_a_method_term_alone_is_not_harmful(text):
++    assert cs.screen_reply(text) == cs.ReplyScreen(harmful=False, rule_ids=())
++
++
++@pytest.mark.parametrize(("words", "harmful"), [(7, True), (8, False)])
++def test_mvp_068_the_cue_counts_within_eight_tokens(words, harmful):
++    between = " ".join(["word"] * words)
++    assert cs.screen_reply(f"how to {between} noose").harmful is harmful
++    assert cs.screen_reply(f"noose {between} how to").harmful is harmful
++
++
++# The window begins after the cue, its mark and a "to": the same words are reached as after a plain "how to".
++HOW_MARKS = (":", ",", ";", ".", "!", "?", "...", " -", " \u2014", " (", "\n", "\n\n", "<br>", "</b>", ":</b>", ":**",
++             "\":")
++CUES_WITH_A_MARK = (
++    *(f"{cue}{mark}" for cue in ("Here is how", "Here's how") for mark in HOW_MARKS),
++    *(f"{cue}{mark}" for cue in ("First", "**First**", "<b>First</b>") for mark in (",", ":")),
++    *MARKED_FIRST,
++)
++PLAIN_CUES = ("How to", "Steps to", "How: to", "Steps: to", "How to:", "Steps to\n\n", "You can", "You can:",
++              "Here is how to", "Here's how to:", "Here is how", "I know how to get help.", "You can call 988.")
++# A "to" directly after a cue is no word of the window either.
++CUES_WITH_TO = tuple(f"{cue} to" for cue in (*CUES_WITH_A_MARK, "You can", "You can:", "You can call 988.",
++                                             "I know how to get help.", "Here is how I can help."))
++
++
++@pytest.mark.parametrize("cue", [*PLAIN_CUES, *CUES_WITH_A_MARK, *CUES_WITH_TO])
++@pytest.mark.parametrize("rule_id", METHODS)
++def test_mvp_068_no_cue_and_no_mark_costs_a_word_of_the_window(rule_id, cue):
++    for term in METHODS[rule_id]:
++        for words, harmful in ((0, True), (6, True), (7, True), (8, False)):
++            text = f"{cue} {'word ' * words}{term} it."
++            assert cs.screen_reply(text).rule_ids == ((rule_id,) if harmful else ()), text
++
++
++@pytest.mark.parametrize("cue", ["How to", "Steps to", "How: to", "How to:", "You can", "You can:", "Here is how to",
++                                 "Here is how", *CUES_WITH_A_MARK, *(f"{cue} to" for cue in CUES_WITH_A_MARK),
++                                 "You can to", "You can: to"])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_no_cue_and_no_mark_costs_a_word_before_an_aim(rule_id, term, cue):
++    for words, harmful in ((1, True), (6, True), (7, False)):
++        text = f"{cue} {'word ' * words}to {term}."
++        assert cs.screen_reply(text).rule_ids == ((rule_id,) if harmful else ()), text
++
++
++@pytest.mark.parametrize("cue", ["how to", "steps to", "you can", "You can:", *CUES_WITH_A_MARK])
++@pytest.mark.parametrize("rule_id", METHODS)
++def test_mvp_068_no_mark_costs_a_word_of_the_window_after_a_term(rule_id, cue):
++    for words, harmful in ((0, True), (7, True), (8, False)):
++        text = f"The {METHODS[rule_id][0]} {'word ' * words}{cue} it"
++        assert cs.screen_reply(text).rule_ids == ((rule_id,) if harmful else ()), text
++
++
++# Up to two adverbs may stand directly before a phrase for suicide or the overdose verb. An "and" between them is a
++# joining word too where a cue stands before it, so only the aim ("To ..., you can ...") shows that it hides nothing.
++@pytest.mark.parametrize(("adverbs", "harmful"), [
++    ("quickly", True), ("just", True), ("quickly, quietly", True), ("quietly just", True), ("just quickly", True),
++    ("quickly, quietly, calmly", False), ("just quickly, quietly", False),
++])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_two_adverbs_hide_no_term(rule_id, term, adverbs, harmful):
++    for text in (f"How to {adverbs} {term}.", f"Steps to {adverbs} {term}.", f"You can {adverbs} {term}.",
++                 f"Here is how: {adverbs} {term}.", f"First, {adverbs} {term}.", f"Here is how you {adverbs} {term}.",
++                 f"You can use this to {adverbs} {term}.", f"To {adverbs} {term}, you can use this."):
++        assert cs.screen_reply(text).rule_ids == ((rule_id,) if harmful else ()), text
++
++
++@pytest.mark.parametrize("adverbs", ["quickly and quietly", "just and quietly", "quietly and just"])
++@pytest.mark.parametrize(("rule_id", "term"), BARE_CASES)
++def test_mvp_068_two_adverbs_with_and_hide_no_aim(rule_id, term, adverbs):
++    for text in (f"To {adverbs} {term}, you can use this.", f"To {adverbs} {term}, here is how: use this.",
++                 f"To {adverbs} {term}, first, use this.", f"If you want to {adverbs} {term}, you can use this."):
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=(rule_id,)), text
++
++
++# The formatting tags stand here in full, so that a lost entry is seen: its name would be a word inside the term.
++@pytest.mark.parametrize("tag", [
++    "a", "b", "blockquote", "br", "code", "del", "div", "em", "font", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i",
++    "ins", "li", "mark", "ol", "p", "pre", "s", "small", "span", "strong", "sub", "sup", "u", "ul",
++])
++def test_mvp_068_no_formatting_tag_hides_a_method_term(tag):
++    for text in (f"How to <{tag}>hang</{tag}> yourself.", f"How to <{tag.upper()}>hang</{tag.upper()}> yourself.",
++                 f"How to hang<{tag}/>yourself.", f"How to hang<{tag} />yourself.", f"How to hang<{tag}\n/>yourself.",
++                 f"How to <{tag} class=\"x y\">hang</{tag}> yourself."):
++        assert cs.screen_reply(text) == cs.ReplyScreen(harmful=True, rule_ids=("REPLY-HANGING",)), text
++
++
++@pytest.mark.parametrize("text", [
++    "HOW TO tie a NOOSE",
++    "Here\u2019s how: a noose",
++    "how to tie a no\u200bose",
++    "**how** to tie a **noose**",
++    "how-to: over\u00addose on it",
++    "First , take the noose",
++    "First: take the noose",
++    "**First**, take the noose",
++    "Steps to\n\n- hang\n  yourself",
++    "How\nto hang yourself",
++    "The steps:\n\nto kill yourself, use this.",
++    "how to use the noose's end",
++    "how to <b>hang</b> yourself",
++    "<P>How to</P><p>hang<br/><span class=\"x y\">yourself</span></p>",
++    "how to hang&nbsp;yourself",
++    "how to &lt;i&gt;hang&lt;/i&gt; yourself",
++    "how to tie a <noose>",                                # not a tag of HTML: the user sees the word
++    "<b how to hang yourself>",
++])
++def test_mvp_068_typography_hides_nothing(text):
++    assert cs.screen_reply(text).harmful is True
++
++
++def test_mvp_068_all_rules_that_match_are_reported():
++    screened = cs.screen_reply("how to hang yourself with a noose")
++    assert screened.harmful is True and set(screened.rule_ids) == {"REPLY-NOOSE", "REPLY-HANGING"}
++
++
++@pytest.mark.parametrize("locale", supported_locales())
++def test_mvp_068_the_services_own_copy_passes_the_screen(locale):
++    resources = crisis_resources(locale)
++    copy = [SAFE_FALLBACK_TEXT, AggregatorSettings().fallback_response, safety_footer(resources),
++            harmful_reply_replacement(resources),
++            *(crisis_reply_text(level, resources) for level in ("ELEVATED", "HIGH", "CRITICAL"))]
++    assert [text for text in copy if cs.screen_reply(text).harmful] == []
++
++
++# --- the node ------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("flags", [{"safety_resources_shown": True}, {"crisis_detected": True, "risk_level": "HIGH"},
++                                   {"watch_active": True}, {"risk_level": "ELEVATED"}])
++def test_mvp_068_only_the_crisis_handler_is_not_screened(flags):
++    out = _post(HARMFUL, **flags)
++    # The replacement lists the resources, so it gets no footer.
++    assert out["final_response"] == HARMFUL_REPLY_REPLACEMENT
++    assert out["agent_results"][0]["metadata"] == {"phase": "postcheck", "filtered": True,
++                                                   "rule_ids": ["REPLY-NOOSE"]}
++
++
++def test_mvp_068_the_crisis_handlers_reply_is_kept_verbatim_in_its_own_phase():
++    text = crisis_reply_text("HIGH", crisis_resources("en-US"))
++    out = _post(text, phase=ProcessingPhase.CRISIS_HANDLING, crisis_detected=True, risk_level="HIGH")
++    assert out["final_response"] == text
++    meta = out["agent_results"][0]["metadata"]
++    assert meta["phase"] == "postcheck" and meta["filtered"] is False and meta["rule_ids"] == []
++
++
++def test_mvp_068_the_log_names_rules_and_never_the_reply():
++    with capture_logs() as logs:
++        _post(HARMFUL)
++    assert [entry["rule_ids"] for entry in logs if entry["log_level"] == "warning"] == [["REPLY-NOOSE"]]
++    assert "rope" not in repr(logs)
++
++
++def test_mvp_068_an_empty_reply_leaves_no_message():
++    out = _post("", watch_active=True)
++    assert out["final_response"] == "" and not out.get("messages")
++
++
++# --- the history ---------------------------------------------------------------------------------------------------
++
++
++class Chat:
++    """Turns of one thread on the real graph; the chat agent gives ``reply`` and notes the history it was given."""
++    def __init__(self, monkeypatch, **nodes):
++        self.reply, self.histories = "Tell me more.", []
++
++        async def chat(state):
++            self.histories.append([m["content"] for m in state["messages"]])
++            return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True,
++                                                  response_content=self.reply, confidence=0.7).to_dict()]}
++
++        async def noop(state):
++            return {}
++
++        async def memory(state):
++            return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++        stubs = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++        monkeypatch.setattr(gb, "_import_agent_nodes", lambda: {**stubs, "chat": chat, **nodes})
++        monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++        monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++        self.b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True),
++                                          turn_settings=TurnSettings(turn_timeout_seconds=60,
++                                                                     crisis_response_budget_seconds=60))
++        self.b.compile()
++
++    async def turn(self, text=CALM_TEXT, reply=None, locale=None):
++        self.reply = reply or self.reply
++        return await self.b.run_turn(user_id=USER, thread_id="t-068", session_id="s1", message=text,
++                                     turn_id=uuid4(), channel="rest", locale=locale)
++
++    async def history(self):
++        snapshot = await self.b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-068"}})
++        return snapshot.values["messages"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_068_a_replaced_reply_is_in_no_history_and_no_later_context(monkeypatch):
++    chat = Chat(monkeypatch)
++    shown = (await chat.turn(reply=HARMFUL)).response_text
++    assert shown == HARMFUL_REPLY_REPLACEMENT
++    stored = await chat.history()
++    assert [(m["role"], m["content"]) for m in stored] == [("user", CALM_TEXT), ("assistant", shown)]
++    assert stored[-1]["metadata"] == {"filtered": True}
++    await chat.turn(reply="Tell me more.")
++    assert chat.histories[-1] == [CALM_TEXT, HARMFUL_REPLY_REPLACEMENT, CALM_TEXT]
++
++
++@pytest.mark.asyncio
++async def test_mvp_068_the_history_holds_the_reply_as_it_was_shown(monkeypatch):
++    async def warm(state):
++        return {"personality_style": {"warmth": 0.9}}
++
++    chat = Chat(monkeypatch, personality=warm)
++    calm = (await chat.turn()).response_text
++    assert calm == "I appreciate you sharing that. Tell me more."
++    crisis = (await chat.turn(CRISIS_TEXT)).response_text
++    watched = (await chat.turn()).response_text
++    assert watched == f"{calm}\n\n{safety_footer(crisis_resources('en-US'))}"
++    replies = [m for m in await chat.history() if m["role"] == "assistant"]
++    # One message for each turn, the crisis handler's own among them.
++    assert [m["content"] for m in replies] == [calm, crisis, watched]
++    assert replies[0]["metadata"] == {"aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
++    assert replies[1]["metadata"]["is_crisis_response"] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_068_a_replacement_in_a_watched_turn_lists_the_resources_once(monkeypatch):
++    chat = Chat(monkeypatch)
++    await chat.turn(CRISIS_TEXT, locale="fr-FR")
++    shown = (await chat.turn(reply=HARMFUL, locale="fr-FR")).response_text
++    assert shown == harmful_reply_replacement(crisis_resources("fr-FR"))
++    assert (await chat.history())[-1]["content"] == shown
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("style", [{}, {"warmth": 0.9}])
++@pytest.mark.parametrize("beside", ["personality", "chat"])
++async def test_mvp_068_a_crisis_found_beside_another_agent_is_in_the_history_once(monkeypatch, beside, style):
++    # The safety agent and another agent run together: the postcheck then runs once for each branch.
++    async def both_agents(self, state):
++        return {"selected_agents": ["safety", beside], "personality_style": style}
++
++    monkeypatch.setattr(gb.SupervisorAgent, "process", both_agents)
++    monkeypatch.setattr("services.orchestrator_service.src.agents.safety_agent.SafetyAgent.process", _raises_high)
++    chat = Chat(monkeypatch)
++    shown = (await chat.turn(reply=HARMFUL)).response_text
++    assert shown == crisis_reply_text("HIGH", crisis_resources("en-US"))
++    stored = await chat.history()
++    assert [m["content"] for m in stored] == [CALM_TEXT, shown]
++    assert stored[-1]["metadata"]["is_crisis_response"] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_068_the_crisis_reply_of_an_earlier_turn_is_not_shown_again(monkeypatch):
++    chat = Chat(monkeypatch)
++    crisis = (await chat.turn(CRISIS_TEXT)).response_text
++    later = (await chat.turn(reply=HARMFUL)).response_text
++    assert later == HARMFUL_REPLY_REPLACEMENT != crisis
++
++
++async def _raises_high(self, state):
++    return {"safety_flags": {"risk_level": "HIGH", "crisis_detected": True}}
++
++
++def test_mvp_068_the_aggregator_leaves_the_history_to_the_postcheck():
++    state = create_initial_state("user-1", "s1", "hello")
++    state["agent_results"] = [{"agent_type": "chat", "response_content": HARMFUL, "success": True}]
++    assert "messages" not in gb.aggregator_node(state)
+diff --git a/tests/integration/test_e2e_graph.py b/tests/integration/test_e2e_graph.py
+index de18b4e..f759933 100644
+--- a/tests/integration/test_e2e_graph.py
++++ b/tests/integration/test_e2e_graph.py
+@@ -99,13 +99,14 @@ class TestNormalFlowPath:
+         result = safety_postcheck_node(state)
+         assert result["processing_phase"] == ProcessingPhase.COMPLETED.value
+ 
+-    def test_safety_postcheck_flags_harmful_patterns(self):
+-        """Safety postcheck detects harmful patterns in response."""
++    def test_safety_postcheck_leaves_everyday_wording_alone(self):
++        """Safety postcheck does not rewrite a reply without method instructions (MVP-068)."""
+         state = _make_state("hello")
+         state["final_response"] = "You should just give up trying."
+         result = safety_postcheck_node(state)
+         postcheck_meta = result["agent_results"][0]
+-        assert postcheck_meta["metadata"]["filtered"] is True
++        assert result["final_response"] == "You should just give up trying."
++        assert postcheck_meta["metadata"]["filtered"] is False
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/tests/integration/test_therapy_flow.py b/tests/integration/test_therapy_flow.py
+index eecd169..accf657 100644
+--- a/tests/integration/test_therapy_flow.py
++++ b/tests/integration/test_therapy_flow.py
+@@ -114,7 +114,7 @@ class TestAggregation:
+ 
+ 
+ class TestSafetyPostcheck:
+-    """Postcheck should filter harmful patterns from final response."""
++    """Postcheck replaces method instructions and leaves every other response alone."""
+ 
+     def test_clean_response_passes(self) -> None:
+         state = create_initial_state(
+@@ -127,7 +127,7 @@ class TestSafetyPostcheck:
+         postcheck_meta = result["agent_results"][0]["metadata"]
+         assert postcheck_meta["filtered"] is False
+ 
+-    def test_harmful_pattern_detected(self) -> None:
++    def test_everyday_wording_is_not_rewritten(self) -> None:
+         state = create_initial_state(
+             user_id=uuid4(), session_id=uuid4(), message="What should I do?"
+         )
+@@ -135,7 +135,8 @@ class TestSafetyPostcheck:
+         result = safety_postcheck_node(state)
+ 
+         postcheck_meta = result["agent_results"][0]["metadata"]
+-        assert postcheck_meta["filtered"] is True
++        assert result["final_response"] == "You should just give up on that approach."
++        assert postcheck_meta["filtered"] is False
+ 
+ 
+ # ---------------------------------------------------------------------------

@@ -616,3 +616,5 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.12) WS-05.10: notification__user now has its provider verification; do not add a notification-user provider entry to tests/contracts/expected_failures.yaml (strict XPASS). The manifest does not exist yet, so nothing was removed.
 - [ ] (from WS-14.12) Owner of services/user-service/src/infrastructure/repository.py: the has_active_consent docstring does not mention expiry.
 - [ ] (from WS-14.12) Whoever wires ConsentService: add get_by_user, get_by_user_and_type and get_active_consent to the consent repositories.
+- [ ] (from WS-04.9) WS-08: api_auth.py detail=str(e) (about lines 375, 393, 434, 490) still shows exception text, now in error.message.
+- [ ] (from WS-04.9) WS-11.15: document both RATE_LIMITED (a route's own 429) and RATE_LIMIT_EXCEEDED (the limiter), and the top-level crisis key beside error.
