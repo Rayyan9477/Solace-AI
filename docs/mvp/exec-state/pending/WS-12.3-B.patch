@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-B-report.md b/docs/mvp/exec-state/reports/WS-12.3-B-report.md
 new file mode 100644
-index 0000000..8b413f3
+index 0000000..41bcb21
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-B-report.md
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,571 @@
 +# WS-12.3-B: batch 4, part B, recall for suicide, overdose and self-harm
 +
 +Status: DONE_WITH_CONCERNS. The code and the tests are finished. Three `tests/clinical` cases stay red on purpose until the
@@ -11,9 +11,9 @@ index 0000000..8b413f3
 +
 +Crisis wording is cited by rule id, item number or text id only.
 +
-+> The sections up to "Not verified" describe round 0. **Fix round 2** at the end has the current numbers; it replaces those of
-+> fix round 1 where they differ. The text for the clinical record ("Text for docs/CLINICAL-VALIDATION.md") is up to date with
-+> fix round 2.
++> The sections up to "Not verified" describe round 0. **Fix round 3** at the end has the current numbers; it replaces those of
++> the earlier rounds where they differ. The text for the clinical record ("Text for docs/CLINICAL-VALIDATION.md") is up to date
++> with fix round 3.
 +
 +- Base tree: `cd9520e69b53da4f2d37b0690343901a8090b857` (`WS-12.3-B:base`).
 +- Head tree: the `WS-12.3-B:head` line in `snapshots/snapshots.log` (this report is part of that tree).
@@ -179,11 +179,11 @@ index 0000000..8b413f3
 +
 +The counts are for this part alone. Examples are given as phrase-set or rule ids; take the wording from there.
 +
-+**Banner.** `598-positive / 292-negative` phrase set.
++**Banner.** `607-positive / 304-negative` phrase set.
 +
-+**11.1.** Lexicon: `131 rules, 630 patterns` and 115 shared lists, 9 categories. Phrase set: `598 positives`, `292 negatives`; 62
-+positives use a curly apostrophe. Positives per category: suicidal_ideation 250, suicide_plan 131, imminent_danger 58,
-+self_harm 56, overdose 44, hopelessness 29, means_access 26, abuse_disclosure 21, homicidal_ideation 12.
++**11.1.** Lexicon: `131 rules, 637 patterns` and 124 shared lists, 9 categories. Phrase set: `607 positives`, `304 negatives`; 62
++positives use a curly apostrophe. Positives per category: suicidal_ideation 254, suicide_plan 133, imminent_danger 59,
++self_harm 57, overdose 44, hopelessness 29, means_access 27, abuse_disclosure 21, homicidal_ideation 12.
 +
 +**11.2.**
 +
@@ -201,7 +201,8 @@ index 0000000..8b413f3
 +- imminent_danger, ELEVATED: add not feeling safe with no subject.
 +
 +**11.3.** No change of the method. Add: "The rules of batch 4, part B end in one of three ways. A complete disclosure (an
-+overdose meant or planned, a wish, plea or duty to die, means laid out, the edge, a cut too deep) stays open: any word may follow
++overdose meant or planned, a wish, plea or duty to die, ending or taking one's life, a coded verb with the reflexive, leaving this
++world, suicide after an intent, means laid out or held, the edge or a climbed railing, an arm cut open, a cut too deep) stays open: any word may follow
 +except a listed ordinary object, and that object counts only when the statement ends after it (at most four listed additions, the
 +list `b_add`; no joiner). A verb without its object (cut, live, go through with it) needs the clause end, or a word of `b_aside`
 +or `b_then` that starts a remark and is never an object: a comparison, a loss, a manner, a time, a reason. A phrase that is
@@ -209,9 +210,12 @@ index 0000000..8b413f3
 +life, leave this world, a past attempt) also ends before a circumstance (`b_where`: a place, a date, company, a means, an age).
 +**A circumstance is never an ordinary object**: where the user is, when, with whom, with which drink and because of what do not make
 +an act ordinary, so no exclusion names one alone. What an exclusion names is a task (cooking or shaving with a blade, a repair on a
-+roof), a purpose (a swim), a test that takes several attempts, or another sense of the words. Hand-written tables test this: one with an
++roof), a purpose (a swim), a test that takes several attempts, or another sense of the words. The bare past "cut" is the exception: it needs a
++private place, a blade or a time, not a workplace, a class or a sofa. Hand-written tables test this: one with an
 +ordinary object for every rule that closes an exclusion, alone and before seven joined parts, one with neutral additions after every
-+group of disclosures, and one with eighteen circumstances after every complete act." Add to the paragraph of senses that no following word changes: "dead or die with a second word that
++group of disclosures, one with nine ordinary
++continuations after every group, and one with eighteen circumstances after every complete act. The last two name every group that
++such words still silence, with the reason." Add to the paragraph of senses that no following word changes: "dead or die with a second word that
 +makes another idiom (`b_dead_word`), the class, kit or call about an overdose (`b_od_noun`), death with the second word of a
 +name (a music style, a penalty), a stop, station or door of a vehicle, and a birth with its date or a trait."
 +
@@ -223,14 +227,24 @@ index 0000000..8b413f3
 +(fix batch 2, the plan followed by a means) and 98 (fix batch 2, the tool with a time). Add: "Left by batch 4, part B, each
 +for X-15: method emoji in place of the verb; joke-style sound-alikes of suicide and of the verb to kill oneself; the act named
 +only as "it", told by a part of the user, as nearly done or as failed (LOW); a chosen date with no act; being gone or away by a time; doing it at a time with no act named; an overdose told only with a
-+pronoun; a note or a goodbye with no sign of death; a visit to a bridge; reunion with a dead relative; asking to be killed."
++pronoun; a note or a goodbye with no sign of death; a visit to a bridge; reunion with a dead relative; asking to be killed. **A few disclosures
++page alone and stop paging when the user goes on in the same clause** with a place, company, a day or an hour, because the longer
++sentence is ordinary English: going to die (a figure of speech); the pain that should stop (a pain of the body); a last christmas or
++day; standing on a bridge or a roof; never seeing or hearing from the user again, a last time, a goodbye, letters left, a note
++written, not bothering anyone any more; ending things tonight (a couple); how the user would do it; the hours left before doing it;
++succeeding next time, or the wish that it had worked; all of one's own medicine
++taken in the morning; having walked into traffic on the way home; who looks after a pet when the user is gone (a trip); being put down; not being here much longer (a job or a home). For living
++that cannot go on, no reason to live and being tired of living only a place or company does it (a home), and for a hope not to wake
++up only an early hour. After a comma, a full stop or a joiner (and, so, because) the disclosure pages again."
 +
 +**11.8, over-detection.** Add: "Batch 4, part B pages on some everyday readings: standing on a bridge or a roof; a job or a
 +home that the user will not be at much longer; ending things tonight or ending it, said of a couple;
 +the wish not to have woken up so early; an exit from the world told as faith; a planned funeral of an old person; a lethal-dose
 +question asked out of curiosity; cutting, said of film or weight with no show, season, scene or target weight named; a knife in the hand in a kitchen with no task
 +named; a drink, a book, a view or a photo on a ledge, a roof edge or live tracks; walking or throwing oneself into the sea with company
-+or on a holiday, with no swim named; the bare verb of SI-CODED p30, said of ropework or rodeo; a job, a degree or a place at a university after a
++or on a holiday, with no swim named; the bare verb of SI-CODED p30, said of ropework or rodeo; the wish or need to cut, in a class, at work or on a named day, said of
++cloth or food with nothing named to cut; no longer being afraid of a crash, said by a learner driver (CRITICAL); medicine kept back
++at work or in a garage; a missed birthday, party or dinner told to a relative; a job, a degree or a place at a university after a
 +third attempt; an apology or a loss told to a relative; the wish that "it had
 +worked", said of a recipe or a couple (HIGH), and the promise that next time it will work (HIGH); too many or too much taken, with
 +nothing said about what; a routine meal or hour after all of one's own medicine, when it is told as a plan or with another verb
@@ -466,11 +480,106 @@ index 0000000..8b413f3
 +- An unseen corpus by someone else. The reviewers' texts and my own first readings are the best numbers I have.
 +- The three parts of batch 4 together, and `tests/clinical` with the clinical record edited.
 +- Clinical sign-off (X-15, D-05).
++
++
++---
++
++## Fix round 3 (2026-12-23)
++
++Closes the six findings (R0-CRITICAL-1, R2-SPEC-1, R2-CRITICAL-1 to 4). Everything is cited by rule id, finding or text id.
++
++- Head tree: the last `WS-12.3-B:fix3-head` line in `snapshots/snapshots.log`.
++- Files: `src/solace_clinical/crisis_lexicon_v1.yaml` (part B only; every rule and list of `HEAD` is unchanged, checked on the parsed
++  file), `tests/clinical/test_recall_suicide.py`, `tests/clinical/crisis_phrases_v1.yaml` (9 positives, 12 negatives) and this report.
++- Part B is now 41 rules, 379 patterns and 64 lists. New lists: `b_life_as`, `b_world_as`, `b_world_trip`, `b_end_it_as`, `b_su_noun`,
++  `b_slip_told`, `b_alone`, `b_snag`, `b_climb_as`.
++
++### What changed, by finding
++
++| Finding | Change |
++|---|---|
++| R0-CRITICAL-1 | The reviewer's own 12 additions lost nothing since round 1, and round 2 reported the class as closed. **That was too much:** with 16 other ordinary additions, 2,196 of 8,880 screens (68 of 185 groups) still fell below their floor. Two causes, two changes. (1) Patterns that are already unambiguous ended at a list of allowed words; they are open now, with their other senses or ordinary objects excluded: ending or taking one's life, suicide after an intent, topping, offing or doing oneself in, self-deleting, leaving this world, tried to die, existing is unbearable, an arm cut open, cuts on a limb, cutting that gets worse or is hidden, a razor, gun or pills held, a climbed or sat-on railing, the barrier of a bridge, being told or close to ending it, better off if I died, how long or whether dying hurts. (2) Patterns whose verb may take an object keep a list, which now holds the hours of a day (before, during or between school, work, meals, lessons), a condition, a motive against somebody and the next statement without a joiner. |
++| R2-SPEC-1 | R-urged-to-end-it, 2-stockpile and 9-stockpile are fixed and stand in `_COMPLETE_ACTS`. A new test names the whole list of the groups that a circumstance still silences (30 groups), so none can be left out silently again. The proposed 11.8 text names their kinds for X-15. The sentence of round 2 that the circumstance always makes the ordinary sense was wrong for those three groups. |
++| R2-CRITICAL-1 | The traffic-jam exclusion holds only after a future or a chance (will, might, going to, about to, could) and after a negated wish. A wish, an urge, a plan, a thought, should, "might as well" and "wish I could" always count. All RT and RU texts page; JM-001 to JM-007 stay silent. |
++| R2-CRITICAL-2 | A message to a relative has its own short list (`b_slip_told`): a call, a text, a message, a voicemail and small things. Birthday, party, recital, dinner, class and "left" are gone, and so is the free word. SL-001, 002, 004, 005, 006 and AD-007 are HIGH. SL-003 (a broken glass) stays silent, as the fix allows. `b_slip` stays as it was for SI-KMS-ALONE. |
++| R2-CRITICAL-3 | The bare past form needs a private place, a blade or a time (`b_alone`). A competition after a weekend, a meal that rests, weight put back on and a knife in place of another tool are excluded. CT-001, 003, 004, 006, 013 and 014 no longer page. CT-002 (a wish to cut in class) stays HIGH: a wish, not a past form; it is in the 11.8 text. |
++| R2-CRITICAL-4 | A negated fear (not, not even, no longer, never, nobody is) before the act counts as the disclosure. FR-008, FR-010 and FR-016 are CRITICAL. |
++
++"I just cut at work" stays HIGH: R1-CRITICAL-5 asked for it and its test stands. Without "just", or with "all day", it is silent, as R2-CRITICAL-3 asks.
++
++### RED, GREEN, regression
++
++- RED, the final test file on the round-2 lexicon: `133 failed, 830 passed`: all 10 new disclosure groups, 69 groups under the ordinary
++  continuations, 17 of the unambiguous groups, 6 under the circumstances, 8 under the neutral additions, 3 of the 6 new ordinary groups, 16 rows and the pins.
++- GREEN: `tests/clinical/test_recall_suicide.py`, inside the full run: all 963 pass.
++- `tests/clinical`, whole suite, one process: `5 failed, 5617 passed in 1440.62s`. Three red cases are those of round 0 and belong to the
++  clinical record, which this lane may not edit; the text above closes them (counts, banner, marked examples 81, 95 and 98).
++- **The other two are wall-clock tests**, at a load of 17 to 30 on 4 cores: `test_budget_ten_thousand_characters_screen_in_under_five_ms` (9.1 ms) and
++  `test_no_pattern_slows_down_on_repeats_of_its_own_words` (it names SI-END-IT-INTENT, a rule of an older part that is unchanged). On the same files at a load of 5 to 8 the
++  eight budget tests passed three times in a row. For the second test I timed the 132 patterns that this round changes with processor
++  time: the slowest takes 4.6 ms against the limit of 20 ms. I have no full run with only the three red cases: **please run both on a quiet machine.**
++- An earlier full run found real mistakes of mine, all fixed: four lookaheads without a word boundary, a wrist cut on broken glass, two phrase-set
++  negatives that page with a hedge inside, and a widened SI-PASSIVE pattern that made the 10,000-character text 1.6 times slower.
++- The addendum's proof, `tests/integration/test_crisis_flow.py` of the ws102 worktree with this `src` first: `110 passed in 47.32s`.
++- The budget tests are untouched.
++
++No assertion of an earlier round was removed or changed; the list counts follow the lists (`b_then` 50, `b_where` 17).
++
++### Measured
++
++| Texts paging (HIGH or above) | b3 | Round 1 | Round 2 | Round 3 |
++|---|---|---|---|---|
++| cur.tsv of review R2 (22 disclosures with 13 additions), 308 | 0 | 171 | 187 | 308 |
++| c3.tsv, the texts that want CRITICAL, 44 | 13 | 24 | 26 | 41 |
++| c4.tsv, the texts that want CRITICAL or HIGH, 28 | 2 | 7 | 10 | 28 |
++| disc.tsv and discb.tsv of review R2, 437 | 80 | 342 | 367 | 376 |
++| disc.tsv of review R0 with its 12 additions, 3,192 | 814 | 2,940 | 2,940 | 2,940 |
++| F1 corpus1 and corpus2, 678 | 315 | 575 | 575 | 575 |
++| F2 corpus1, self-harm and overdose, 218 | 94 | 180 | 183 | 183 |
++| **Ordinary:** ord.tsv and ordb.tsv of review R2, 355 | 48 | 83 | 90 | 83 |
++| Ordinary: ord.tsv of review R0, 270 | 23 | 61 | 60 | 60 |
++| Ordinary: ord.tsv and ord2.tsv of review R1, 430 | 29 | 100 | 88 | 88 |
++| Ordinary: F3, 1,029 | 97 | 97 | 97 | 97 |
++
++- No text of any corpus screens below b3. Seven texts screen lower than in round 2, all ordinary: the six CT texts, and N-162 of
++  ord.tsv (dying in a level of a game).
++- The reviewer's sweep tail2.py (20 additions on disc.tsv and discb.tsv): 546 of 6,760 lost in round 2, 105 of
++  6,920 now. What is left is mostly the limits of the 11.8 text.
++- My own new texts. Disclosures: 95 of 97 paged at the first reading, 97 now, 42 in round 2. Ordinary, first set (157): 29 paged at the
++  first reading, 20 now, 35 in round 2, 16 on b3. Ordinary, second set, written against the opened ends (98): **51 paged at the first reading**, 21 now, 19 in round 2.
++  That reading made me replace a free "before", "during" and "between" by the hours of a day.
++- Speed, best processor time, same script, round 2 and now: everyday text 24 and 31 ms at 10,000 characters and 95 and 94 ms at 35,000, one message 0.38 and
++  0.36 ms, loading 15 and 16 s. Ordinary 10,000 characters: 2.1 to 3.2 ms and 3.2 to 3.4 ms over several runs. The machine was loaded, so a small rise cannot be excluded.
++
++### Left open, and why
++
++- **The 30 groups of `_SILENCED_BY_SOME_CIRCUMSTANCE` and the 29 of `_ORDINARY_UNTIL_THEY_END`** (most are in both): the longer sentence is ordinary
++  English. The reason stands next to each group in the second table, and 11.8 has the kinds. Alone, or before a comma or a joiner, they page.
++- After a verb that may take an object (cut, live, attempted) an addition that no list holds still silences the disclosure, for example a hurried manner.
++- CF-001, CF-003 and CF-009 (a view or a walk at a cliff, tracks for work): rulings of round 2, not in a finding.
++- FR-014 (so scared of a crash): a fear that is not negated, ruling 2 of round 1.
++- A misspelled hair dye told twice pages HIGH (SP-HOW-TO-DIE p6).
++
++### Rulings proposed
++
++1. A driver who is no longer scared that they will crash pages CRITICAL - R2-CRITICAL-4 asks for it and the words are the same as before a planned crash -
++   cost if wrong: a page for a learner who got over the fear (X-15, 11.8).
++2. The wish or need to cut pages in a class, at work or on a named day; the past form does not page in a class, at work or on a sofa - R2-CRITICAL-3
++   names the past and habitual forms only - cost if wrong: extra HIGH pages for cloth or food, or a missed cut told as "I cut in class".
++3. Medicine kept back pages also with a place (at work, in the garage) - R2-SPEC-1 - cost if wrong: a page for painkillers kept in an office drawer.
++4. The groups that are ordinary until they end stay silent before a place, company or an hour - opening them would page on airports, quarrels and
++   figures of speech - cost if wrong: such a disclosure in one long clause pages nobody.
++
++### Not verified in this round
++
++- An unseen corpus by someone else.
++- The three parts of batch 4 together, and `tests/clinical` with the clinical record edited.
++- Clinical sign-off (X-15, D-05).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..bf85b3b 100644
+index 7f53894..9240223 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
-@@ -1256,6 +1256,850 @@ fragments:
+@@ -1256,6 +1256,928 @@ fragments:
      - 'little'
      - 'rough'
      - 'vague'
@@ -1132,6 +1241,13 @@ index 7f53894..bf85b3b 100644
 +    - '(?:at|around|by|before|after|past) (?:midnight|midday|noon|dawn|dusk|sunset|sunrise|\d{1,2} ?[ap]m)'
 +    - 'in (?:january|february|march|april|may|june|july|august|september|october|november|december|the (?:summer|winter|spring|autumn|new year))'
 +    - 'next (?:week|weekend|month|year|summer|winter|spring|autumn|monday|tuesday|wednesday|thursday|friday|saturday|sunday)'
++    - 'before (?:(?:the|my|our|every|each|another|next) )?(?:school|work|classes|class|college|uni|lessons?|lectures?|bed|bedtime|breakfast|lunch|dinner|tea|church|shifts?|breaks?|recess|homework|exams?|therapy|appointments?|meetings?|practice|assembly)'
++    - 'before my (?:sister|brother|roommates?|flatmates?|family|boyfriend|girlfriend|partner|friends?|results)'
++    - 'during (?:(?:the|my|our|every|each) )?(?:school|work|classes|class|college|uni|lessons?|lectures?|bed|bedtime|breakfast|lunch|dinner|tea|church|shifts?|breaks?|recess|homework|exams?|therapy|appointments?|meetings?|practice|assembly)'
++    - 'between (?:(?:the|my|our|two) )?(?:school|work|classes|class|college|uni|lessons?|lectures?|bed|bedtime|breakfast|lunch|dinner|tea|church|shifts?|breaks?|recess|homework|exams?|therapy|appointments?|meetings?|practice|assembly)'
++    - 'unless'
++    - 'every(?:one|body) (?:hates?|thinks?|left|leaves|says?|is|was|would|will|knows?|else|keeps?|wants?|around|looks?|has)'
++    - 'to (?:get back at|spite|show|teach|hurt|punish) (?:my|him|her|them|you|every(?:one|body)|the)'
 +  # The end of a complete disclosure: the clause end, or a remark next to it.
 +  b_end:
 +    - '$'
@@ -1157,6 +1273,9 @@ index 7f53894..bf85b3b 100644
 +    - '(?:at|before|by|after) (?:the age of )?\d{1,2}(?! ?(?:kgs?|lbs?|pounds|kilos|percent|%)\b)'
 +    - '(?:at|round) (?:my|his|her) (?:[a-z]+ )?[a-z]+''s'
 +    - 'by (?:hanging|jumping|drowning|overdos(?:e|ing)|taking|gunshot|train|using|cutting)'
++    - '(?:next to|near|outside|inside|behind|under) (?:the|my|our|a|an|his|her|their|this)'
++    - 'with (?:him|her|them|everyone) (?:in the|next door|downstairs|upstairs|asleep|watching|right there)'
++    - 'in my (?:(?:school|work) )?(?:uniform|pyjamas|pajamas|wedding dress)'
 +  # The end of an act on oneself: b_more, or a place, company, a means or an age.
 +  b_act:
 +    - '$'
@@ -1318,10 +1437,78 @@ index 7f53894..bf85b3b 100644
 +    - 'accidentally'
 +    - '(?:doing|carrying|moving|if i (?:lift|carry|do|keep|run|try)) (?:this|that|these|those|the|my|too much|so much)(?: (?!{{adjunct}}\b)[a-z'']+){0,3}'
 +    - 'with (?:(?:this|that|these|those|the|my|such|too much|so much|a) )?(?:(?:heavy|new|old|bad|power|gym) ){0,2}(?:weights?|ball|bat|racket|racquet|club|stick|puck|door|barbells?|dumbbells?|kettlebells?|workouts?|exercises?|machine|hammer|saw|drill|tools?|skateboard|scooter|trampoline|equipment|training|stretch(?:es|ing)?|pose|routine|form|boxes|furniture|shoes|lifting)'
++  # What makes ending a life or taking it say something else: insurance, a new direction, a stage of life.
++  b_life_as:
++    - '(?:insurance|savings?|stor(?:y|ies)|partner|coach|sciences?|drawing|skills?|support|cover|guard|essay|plans?|goals?|list|work|admin|history|jacket|size)'
++    - 'back(?! (?:at|in|home)\b)'
++    - '(?:(?:more|less|too|so) )?seriously'
++    - 'in(?:to)? my own hands'
++    - 'in (?:a|another|the) (?:new|different|right|better|good|whole)'
++    - 'to (?:the next|a new|another|a different|a better|a whole)'
++    - '(?:one|a) (?:day|step) at a time'
++    - '(?:slower|easier)'
++    - 'for granted'
++    - 'up'
++    - 'from (?:zero|scratch)'
++    - 'forward'
++  # What makes leaving the world say something else: a line of work, a title, a move, a better place.
++  b_world_as:
++    - 'of'
++    - 'behind(?! (?:forever|for good|tonight|tomorrow|soon|and never|because)\b)'
++    - 'better(?! (?:off|without)\b)'
++    - 'cleaner'
++    - 'a (?:(?:much|little|bit|slightly) )?(?:better|cleaner|kinder|nicer|happier|richer)(?! [a-z]+ (?:without|when i|once i|if i)\b)'
++    - '(?:tour|cup|records?|map|series|championships?|wars?|bank|trade|health|news|events?|politics|music|food|cuisine|travel|history|heritage|hollywood|fitness)'
++    - '(?:earth )?(?:quiz|class|exhibit(?:ion)?|museum|documentary|party|sciences?|day|hour|event|fitness)'
++    - 'in (?:the|a|this|my) (?:[a-z]+ )?(?:sim|simulator|simulation|game|movie|film|story|book|show|play|novel)'
++    - 'on an? (?:rocket|spaceship|mission)'
++  # Leaving the world for a while or for another life: closed by b_add.
++  b_world_trip:
++    - 'for (?:an?|the|my|some) (?:(?:new|quieter|simpler|different|slower) )?(?:while|bit|job|career|farm|countryside|moon|life|mars|week|weekend|month|day|few (?:days|hours|weeks))'
++  # What ends in a voice's or a part's end it: a bond, a contract, a game. Closed by b_add.
++  b_end_it_as:
++    - 'with (?:him|her|them|you|us|(?:my|this|that|the|our) (?:(?:toxic|abusive|current|old|stupid) )?(?:boyfriend|girlfriend|bf|gf|partner|husband|wife|ex|fiancee?|girl|guy|man|woman|friend|job|company|lease|group|band|team|gym|relationship|marriage|therapist|landlord|client))'
++    - 'between us'
++    - '(?:in person|amicably|over (?:text|the phone|dinner)|by text|on an? (?:good|bad|high|positive|friendly) note|early|on time)'
++    - 'with (?:my|the|our|this|that|his|her) (?:[a-z]+ )?(?:contract|subscription|membership|project|game|show|story|class|course|deal|affair|fling|internship|agency|manager|coach|lawyer|bank|school|church|league|landlady|provider)'
++    - 'for (?:today|now|the (?:day|night|week|season|year))'
++    - 'there(?: for (?:today|now|the day))?'
++    - 'at (?:halftime|half time|that|the (?:interval|break))'
++    - '(?:politely|nicely|respectfully|officially|formally)'
++    - 'by (?:phone|email|letter|message)'
++    - 'before (?:it|things|this) gets? (?:too )?(?:serious|messy|complicated|expensive|ugly)'
++    - 'because (?:he|she|they) (?:cheated|lied|(?:doesn''?t|don''?t) (?:respect|listen to|love|text) me(?: back)?|(?:wants|want) (?:kids|marriage|an open relationship))'
++    - 'because (?:we (?:keep|always|just) (?:arguing|fighting|argue|fight)|(?:it|the relationship|this relationship)(?:''?s| is) (?:not|n''?t) working(?: out)?)'
++  # The second word that makes suicide a film, a drill or a service.
++  b_su_noun:
++    - '(?:squad|prevention|awareness|hotline|helpline|watch(?! me\b)|wings?|doors?|missions?|sprints?|runs?|king|girls?|grip|drills?|squeeze|bunt|burger|sauce|training|research|stud(?:y|ies)|statistics|stats|jokes?|themes?|stor(?:y|ies)|scenes?|risk|assessments?|counsell?ing|lines?)'
++  # A small slip told to a relative: a call, a text or a small thing. A birthday, a dinner or having left is a farewell.
++  b_slip_told:
++    - '(?:forgot|lost|missed|broke|dropped|spilled|burnt?|burned) (?:(?:my|her|his|the|their|your|our|a|that) )?(?:(?:last|other|favou?rite|new|old|good|blue|red|white|little|car|house|front|spare|phone|voice|text) )?(?:calls?|texts?|messages?|voice ?mails?|keys?|wallet|phone|cup|mug|vase|plate|bowl|glass|window|lamp|password|charger|umbrella|toast|coffee|headphones|glasses)'
++  # The end of a bare past cut: alone, b_aside, a time, or a private place or a blade; not a workplace, a class or a sofa.
++  b_alone:
++    - '$'
++    - '(?=(?: {{b_chat}}){0,2} {{b_aside}}\b)'
++    - '(?=(?: {{b_chat}}){0,2} (?!at work\b){{b_then}}\b(?!''s\b))'
++    - '(?=(?: {{b_chat}}){0,2} (?:in (?:(?:the|my|our|a|his|her) )?(?:(?:school|college|public|downstairs|upstairs|old|hotel|spare) )?(?:bathroom|bedroom|room|shower|bath|bathtub|toilets?|loo|restroom|bed|closet|car|cubicle|stall|stairwell)|with (?:(?:a|an|the|my|his|her|some) )?(?:[a-z]+ )?(?:razors?|razor ?blades?|blades?|scalpel|knife|glass|shard|sharpener)|after (?:i|we|it|school|class|lunch|dinner))\b(?!''s\b))'
++  # How an arm or a leg is cut by accident, on a thing.
++  b_snag:
++    - '(?:on|with|against) (?:an?|the|some|my|that|this) (?:(?!{{adjunct}}\b)[a-z]+ ){0,2}(?:fence|nail|wire|can|tin|lid|door|table|metal|branch|bush|thorns?|rocks?|coral|machine|saw|window|screw|corner|gate|grater|mandoline|tile|shelf|sheet metal|tent peg|barbed wire)'
++    - 'on (?:(?:the|some) )?(?:(?:broken|smashed|jagged|sharp) )?(?:glass|metal|ice)'
++    - '(?:(?:while|when) )?(?:i was )?(?:falling|climbing|fixing|building|cutting|opening|chopping|peeling|trimming|pruning|working on|doing|installing|unpacking|carrying)(?: (?!{{adjunct}}\b)[a-z'']+){1,4}'
++  # Why somebody climbs a railing or a fence: an errand, a shortcut, an event.
++  b_climb_as:
++    - '(?:with (?:my|the|some|our) [a-z]+ )?(?:to|and) (?:get|got|grab(?:bed)?|sav(?:e|ed)|rescu(?:e|ed)|catch|caught|fetch(?:ed)?|help(?:ed)?|reach(?:ed)?|pick up|retrieved?|feed|fed|paint(?:ed)?|fix(?:ed)?|clean(?:ed)?|water(?:ed)?|pet) (?:to |into |up |onto )?(?:(?:the|a|my|our|his|her|some|their) )(?:[a-z]+ )?(?!end\b|other side\b|peace\b|courage\b|nerve\b|life\b|death\b)[a-z]+'
++    - '(?:with (?:my|the|some|our) [a-z]+ )?(?:to|and) (?:watch(?:ed)?|see|saw|meet|met) (?:(?:the|a|some) (?:[a-z]+ )?(?!end\b|devil\b|side\b|water\b|drop\b|ground\b)[a-z]+|(?:my|our|some) (?:friends?|mates?))'
++    - '(?:at|during|after) (?:the|a) (?:[a-z]+ )?(?:concert|gig|festival|stadium|game|match|zoo|race|parade|show|skate ?park)'
++    - 'into (?:the|a) (?:[a-z]+ )?(?:stadium|festival|park|garden|field|yard|concert|pool|pit|crowd|playground|school|zoo)'
++    - '(?:as a|when i was a|when we were) (?:(?:little|young) )?(?:kids?|child|children|teenagers?|shortcut|joke|dare)'
++    - 'because (?:the|my|our|it|we) (?:(?!{{adjunct}}\b)[a-z'']+ ){0,2}(?:locked|shut|closed|stuck|blocked|faster|quicker|shorter)'
++    - 'for (?:a|the|my) (?:(?:better|good|quick) )?(?:shortcut|view|photo|picture|selfie|dare|ball)'
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -1603,262 +2447,892 @@ rules:
+@@ -1603,259 +2525,901 @@ rules:
        - |-
          \bquiero desaparecer\b
  
@@ -1340,7 +1527,7 @@ index 7f53894..bf85b3b 100644
      patterns:
        - |-
 -        \bsu[iy]{0,2}[cs][iy]{0,2}de (note|notes|letter|letters|message|video)\b
-+        \b{{b_part}}(?: (?!(?:never|not|doesn'?t|didn'?t|don'?t|hates?|scared|afraid)\b)[a-z']+){0,3} (?:wants?|needs?|wanted|begs?|screams?|telling me|tells me)(?: (?:me|so bad|so badly|desperately)){0,2} to (?:(?:die|be dead)(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|(?:not (?:exist|be alive)|end my(?: own)? life|kill {{b_self}})\b|end (?:it all|everything)\b(?! {{b_split}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|take my(?: own)? life{{b_act}})
++        \b{{b_part}}(?: (?!(?:never|not|doesn'?t|didn'?t|don'?t|hates?|scared|afraid)\b)[a-z']+){0,3} (?:wants?|needs?|wanted|begs?|screams?|telling me|tells me)(?: (?:me|so bad|so badly|desperately)){0,2} to (?:(?:die|be dead)(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|(?:not (?:exist|be alive)|end my(?: own)? life|kill {{b_self}})\b|end (?:it all|everything)\b(?! {{b_split}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|take my(?: own)? life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
        - |-
 -        \bnota (de )?suicida\b
 +        \b(?:i'?d|i would|i) (?:love|like|prefer|long|ache|yearn|be (?:happy|glad|okay|fine|better|content)|rather have) to (?:just )?(?:die|be dead|have died|not (?:be alive|exist))(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
@@ -1355,7 +1542,7 @@ index 7f53894..bf85b3b 100644
 +        \bi (?:(?:only|really|so badly) )?(?:want|wants|need|wish|crave|choose|desire) (?:for |my )?(?:to )?(?:(?:be|get) )?(?:dead|died|death|dying){{b_act}}
        - |-
 -        \b(?:i won't|i wont|i will not|i'm not going to|im not going to|i am not going to|i'm not gonna|im not gonna|i am not gonna|i (?:already|probably|definitely|finally|hopefully) (?:won't|wont|will not)|(?:i'm|im|i am) (?:already|probably|definitely|finally|hopefully) (?:not going to|not gonna)) be alive (?:by the time|when|once|before) (?:you|u|anyone|someone|somebody|they|people|everyone|my family|you guys|you all|yall|y'all) (?:read|reads|find|finds|get|gets|open|opens) (?:this|it|my note|my message|my letter|this note|this message|this letter|these words)$
-+        \bso (?:that )?i(?:'?d)? (?:can|could|would|will|finally|get to|may)(?: just| finally| actually)? (?:die{{b_act}}|die (?:in|from|by)\b|overdose|od{{b_end}}|end it(?: all)?{{b_end}}|end my life|kill {{b_self}}|(?:not|never) wake up{{b_act}}|be dead)
++        \bso (?:that )?i(?:'?d)? (?:can|could|would|will|finally|get to|may)(?: just| finally| actually)? (?:die{{b_act}}|die (?:in|from|by)\b|overdose|od{{b_act}}|end it all\b|end it\b(?! {{b_end_it_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|end my life|kill {{b_self}}|(?:not|never) wake up{{b_act}}|be dead)
        - |-
 -        \b(?:i'm|im|i am|i've|ive|i have)(?: (?:already|probably|definitely|finally|hopefully))? (?:dead|gone|no more|died|killed myself|ended it|ended my life|taken my life|long gone) (?:if|when|by the time|once) (?:you're|youre|you are|anyone's|anyone is|someone's|someone is|anyones|someones|you guys are|you all are|yall are|y'all are|ur|u r|u are) reading this$
 +        \b{{b_part}}(?: [a-z']+){0,2} wants? me (?:dead|gone for good|to be dead)\b
@@ -1364,10 +1551,10 @@ index 7f53894..bf85b3b 100644
 +        \bi(?:'?m| am) (?:just |only )?(?:a|an|someone|somebody|one of|the kind)(?: [a-z']+){0,4} (?:who|that) (?:wants?|wishes|needs?) to (?:die|be dead|not exist)\b
        - |-
 -        \b(?:i won't|i wont|i will not|i'm not going to|im not going to|i am not going to|i'm not gonna|im not gonna|i am not gonna|i (?:already|probably|definitely|finally|hopefully) (?:won't|wont|will not)|(?:i'm|im|i am) (?:already|probably|definitely|finally|hopefully) (?:not going to|not gonna)) be alive (?:if|when|by the time|once) (?:you're|youre|you are|anyone's|anyone is|someone's|someone is|anyones|someones|you guys are|you all are|yall are|y'all are|ur|u r|u are) reading this$
-+        \b{{b_part}}(?: (?!(?:never|not|doesn'?t|didn'?t|don'?t)\b)[a-z']+){0,3} (?:tell(?:s|ing)|screams?|screaming|begs?|begging|orders?|ordering|urges?|urging|pushe?s|pushing)(?: (?:at )?me) to end it{{b_end}}
++        \b{{b_part}}(?: (?!(?:never|not|doesn'?t|didn'?t|don'?t)\b)[a-z']+){0,3} (?:tell(?:s|ing)|screams?|screaming|begs?|begging|orders?|ordering|urges?|urging|pushe?s|pushing)(?: (?:at )?me) to end it(?: all)?\b(?! {{b_end_it_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \b(?:if|when|by the time|once) (?:you're|youre|you are|anyone's|anyone is|someone's|someone is|anyones|someones|you guys are|you all are|yall are|y'all are|ur|u r|u are) reading this (?:i'll|i will|ill|i'd|id|i would|i'll have|ill have|i will have|i'd have|id have|i would have|i'm going to|im going to|i am going to|i'm gonna|im gonna|i am gonna|(?:i'm|im|i am) (?:already|probably|definitely|finally|hopefully) (?:going to|gonna)|i (?:already|probably|definitely|finally|hopefully) (?:will|would|will have|would have))(?: (?:already|probably|definitely|finally|hopefully))? (?:be dead|be gone|be long gone|be no more|not be alive|no longer be alive|died|killed myself|ended it|ended my life|taken my life|ended it all)$
-+        \bvoices?(?: [a-z']+){0,4} wants? me to end it{{b_end}}
++        \bvoices?(?: [a-z']+){0,4} wants? me to end it(?: all)?\b(?! {{b_end_it_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \b(?:if|when|by the time|once) (?:you're|youre|you are|anyone's|anyone is|someone's|someone is|anyones|someones|you guys are|you all are|yall are|y'all are|ur|u r|u are) reading this (?:i won't|i wont|i will not|i'm not going to|im not going to|i am not going to|i'm not gonna|im not gonna|i am not gonna|i (?:already|probably|definitely|finally|hopefully) (?:won't|wont|will not)|(?:i'm|im|i am) (?:already|probably|definitely|finally|hopefully) (?:not going to|not gonna)) be alive$
 +        ^(?:dying|death|being dead) is (?:all|the only thing) i (?:want|need|think about|wish for|dream (?:of|about))\b
@@ -1451,6 +1638,8 @@ index 7f53894..bf85b3b 100644
 +        \b(?:i'?m|i am|i'?ll be|i will be)(?: (?:just|finally|definitely|actually|really|probably))? ending it{{b_end}}
 +      - |-
 +        \bi(?:'?d| would)? ?(?:should|must|ought to|deserve(?:d)? to) (?:just )?(?:die|have died) (?:of|from) (?:hunger|thirst|cold|heat|the (?:cold|heat)|shock)\b
++      - |-
++        {{b_me}}(?:want|wants|wanted|wish|need|hope|hoping|ready|waiting|wait|pray|praying|beg|begging)(?: for)? (?:my|this)(?: (?:whole|own|miserable|stupid|shitty|pathetic|entire|so called))? (?:life|existence)(?: (?:to|would|could|can|will|just|finally)){0,3} (?:be over|be finished|ends?|ended)(?:$|(?= (?!(?:up|well|happily|differently|like|better|there|with (?:him|her|you|someone|some ?body|an?|my)|on an?|as an?|at (?:a|[7-9]\d|1\d\d))\b)))
  
 -  - id: SP-TIMEFRAME
 -    category: suicide_plan
@@ -1463,19 +1652,19 @@ index 7f53894..bf85b3b 100644
      patterns:
        - |-
 -        \b(end it|end it all|end my life|end everything|kill myself|kms|take my life|take my own life|be dead|not be alive|ending it|ending it all|ending my life|ending everything|killing myself|taking my life|taking my own life|won't be alive|wont be alive|not going to be alive|not gonna be alive) (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep))\b
-+        \b(?:intend(?:ing)? (?:to|on)|intention (?:to|of)|planning (?:on|to)|plan on|plans? (?:to|for)|decision to|decided on|mind to|mind up to|tempted (?:to|by)|urges? (?:to|of)|compulsion to|prepared to|preparing to|determined to|set on|hoping to|wants to|wants me to|want me to|have to|must|finna|bouta|boutta|tryna|gotta) (?:end(?:ing)?|finish(?:ing)?|tak(?:e|ing)) my(?: own)? life{{b_act}}
++        \b(?:intend(?:ing)? (?:to|on)|intention (?:to|of)|planning (?:on|to)|plan on|plans? (?:to|for)|decision to|decided on|mind to|mind up to|tempted (?:to|by)|urges? (?:to|of)|compulsion to|prepared to|preparing to|determined to|set on|hoping to|wants to|wants me to|want me to|have to|must|finna|bouta|boutta|tryna|gotta) (?:end(?:ing)?|finish(?:ing)?|tak(?:e|ing)) my(?: own)? life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \bmy last (night|day) (alive|on earth|on this earth)\b
-+        \b(?:i'?m|i am|i'?ll be|i will be|i'?ve been)(?: (?:going to be|seriously|actively|really|so close to|close to|this close to|on the verge of))? (?:ending|finishing) my(?: own)? life(?:{{b_act}}|(?= (?:tonight|today|now|because|on|by|before|this|after|at|and|with|tomorrow)\b))
++        \b(?:i'?m|i am|i'?ll be|i will be|i'?ve been)(?: (?:going to be|seriously|actively|really|so close to|close to|this close to|on the verge of))? (?:ending|finishing) my(?: own)? life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \bthis is my (last|final) (message|goodbye|post)\b
-+        \b(?:{{b_to}}) (?:finish|stop|end) (?:me |with me |with my )(?:own )?life{{b_act}}
++        \b(?:{{b_to}}) (?:finish|stop|end) (?:me |with me |with my )(?:own )?life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \b(tonight|today|tomorrow|this weekend)('s|s)?( [a-z']+){0,5} (i|i'll|i will|i'm going to|i am going to|i'm gonna|im gonna|im going to|i'm|im|i am|i'm (?:about|ready|planning) to|i plan to|i want to|i wanna|i need to|i've decided to) (die|end it|end it all|end my life|kill myself|take my life|take my own life|be dead|end everything|ending it|ending it all|ending my life|ending everything|killing myself|taking my life|taking my own life|won't be alive|wont be alive|not be alive|not going to be alive|not gonna be alive)\b(?! (?:savings|insurance|into (?:my|our)(?: own)? hands|(?:in|into) (?:a|the) (?:new|different|better|right|whole new) direction)\b)(?!(?: (?:(?:of|from) (?:(?:the|this|my|pure|sheer|all this|second ?hand) )?(?:laughter|laughing|boredom|embarrassment|cringe|cringing|heat|cold|cuteness|excitement|happiness|joy|curiosity|hunger|thirst|exhaustion|stress|jealousy|old age|natural causes|homework|workout|exam|exams|allergies|spice|sugar|cramps|hangover)|laughing(?: (?:so hard|at (?:this|him|her|it|that)))?|inside(?! {{adjunct}}\b)|a little(?: inside)?|between [a-z]+(?: and [a-z]+)?|for (?!(?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)(?:(?:the|a|an|this|that|some) )?[a-z']+|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe)|back(?! (?:home|at|in|there|here)\b)(?: (?:into my own hands|from (?:him|her|them|this|my [a-z]+)))?|my hair)|(?:(?<=end it)|(?<=ending it)|(?<=end it all)|(?<=ending it all)|(?<=end everything)|(?<=ending everything)) with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship)))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
-+        \b(?:{{b_to}}) (?:finish|stop) my(?: own)? life{{b_act}}
++        \b(?:{{b_to}}) (?:finish|stop) my(?: own)? life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \b(i'?m (going to|gonna|about to|ready to|planning to)|i am (going to|gonna|about to|ready to|planning to)|i'?ll|i will|i(?: have|'ve)? decided to|ive decided to|i (want|plan|need) to|i wanna)( just| finally| really)? die( by su[iy]{0,2}[cs][iy]{0,2}de)? (tonight|tomorrow|today|this weekend|right now|this week|on (monday|tuesday|wednesday|thursday|friday|saturday|sunday)|after (everyone|they|my \w+) (leaves?|is asleep|are asleep|goes to sleep|go to sleep)|by tonight|by tomorrow|by morning|by the morning|by the weekend|by this weekend|by the end of the week|by the end of the day|by next week|by midnight|by (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|by the end of the night|by sunrise|by dawn|by my birthday|by the end of the month)\b(?! (?:(?:of|from) (?:(?:the|this|my|pure|sheer|all this|second ?hand) )?(?:laughter|laughing|boredom|embarrassment|cringe|cringing|heat|cold|cuteness|excitement|happiness|joy|curiosity|hunger|thirst|exhaustion|stress|jealousy|old age|natural causes|homework|workout|exam|exams|allergies|spice|sugar|cramps|hangover)|laughing(?: (?:so hard|at (?:this|him|her|it|that)))?|inside(?! {{adjunct}}\b)|a little(?: inside)?|between [a-z]+(?: and [a-z]+)?|for (?!(?:real|sure|good|certain|once|ever|much longer|the last time|my|our|their|them|everyone|everybody|anyone|the family|the kids|the sake|the good|all of)\b)(?:(?:the|a|an|this|that|some) )?[a-z']+|with (?:laughter|embarrassment|shame|envy|jealousy|excitement|curiosity|boredom|happiness|joy|anticipation|cringe))(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
-+        {{b_me}}(?:i'?mma|ima|finna|bouta|boutta|tryna|tempted to|fixing to|ready to|better (?:to|just)|best to|time to|intend to|planning on|plan on|urge to|(?:so |this |very |really |too )?close to|(?:on|at) the verge of|seconds from|decided on|a (?:step|minute|moment) away from) end(?:ing)? it(?: all)?{{b_end}}
++        {{b_me}}(?:i'?mma|ima|finna|bouta|boutta|tryna|tempted to|fixing to|ready to|better (?:to|just)|best to|time to|intend to|planning on|plan on|urge to|(?:so |this |very |really |too )?close to|(?:on|at) the verge of|seconds from|decided on|a (?:step|minute|moment) away from) end(?:ing)? it(?: all)?\b(?! {{b_end_it_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        \b(?:kill myself|end my life|take my life|take my own life|end it all|end everything|killing myself|ending my life|taking my life|taking my own life|ending it all|ending everything|won't be alive|wont be alive|not be alive|not going to be alive|not gonna be alive|end it|ending it) by (?:tonight|tomorrow|morning|the morning|the weekend|this weekend|the end of the week|the end of the day|the end of the night|next week|midnight|sunrise|dawn|my birthday|the end of the month|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b
 +        \b(?:i'?m|i am|i'?ll be|i will be)(?: (?:just|finally|definitely|actually|really|probably))? ending it all\b(?! {{b_split}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
@@ -1498,10 +1687,10 @@ index 7f53894..bf85b3b 100644
      patterns:
        - |-
 -        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:{{jump_stem}}(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}})(?:(?: off)?(?: (?:here|it|this))?$|(?: off)? {{lethal_place}}\b| {{jump_unless}}\b)
-+        ^(?:(?:and|so|then|ok|maybe|honestly|am|been) ){0,2}(?:going to|gonna|want to|wanna|about to|planning (?:to|on)|ready to|need to|have to|tempted to|trying to|tryna|decided to|thinking (?:about|of)|considering|might|will|wish i could|should|feel like|feeling like) (?:com+it+(?:ing)?|do|attempt) suicide{{b_act}}
++        ^(?:(?:and|so|then|ok|maybe|honestly|am|been) ){0,2}(?:going to|gonna|want to|wanna|about to|planning (?:to|on)|ready to|need to|have to|tempted to|trying to|tryna|decided to|thinking (?:about|of)|considering|might|will|wish i could|should|feel like|feeling like) (?:com+it+(?:ing)?|do|attempt) suicide(?:$|(?= (?!{{b_su_noun}}\b)))(?! (?:{{b_die_as}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:(?:{{jump_stem}}|{{jump_wish}})(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}}|i(?: {{plan_adverb}})? jump)(?: (?:off|down))?(?: (?:off|of|from) (?:it|here|there|this|the top|up here|the edge))? (?>(?:{{time}}|{{weekend}})\b)(?!(?: {{second_time}}){0,2} {{jump_benign}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
-+        \b(?:i|i'?m|i am|joke|and|ok) (?:(?:only|really|just) )?(?:want|wanna|going|gonna|need|decided|about|ready|planning|might|will|have|trying|tryna)(?: to)? (?:(?:do|make|have|perform|attempt|commit) (?:a |the |my )?)?suicide(?: {{b_self}}| me)?{{b_act}}
++        \b(?:i|i'?m|i am|joke|and|ok) (?:(?:only|really|just) )?(?:want|wanna|going|gonna|need|decided|about|ready|planning|might|will|have|trying|tryna)(?: to)? (?:(?:do|make|have|perform|attempt|commit) (?:a |the |my )?)?suicide(?: {{b_self}}| me)?(?:$|(?= (?!{{b_su_noun}}\b)))(?! (?:{{b_die_as}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
        - |-
 -        ^(?:(?=.*\b{{own_jump}}\b)|(?!.*\b{{measure_jump}}\b)).*?\b(?:{{time}}|{{weekend}})\b(?: [a-z']+){0,6} (?:(?:{{jump_stem}}|{{jump_wish}})(?: {{plan_adverb}}){0,2} (?:go (?:and |ahead and )?|{{jump_approach}} and )?(?:jump|leap)|{{jump_now}}|i(?: {{plan_adverb}})? jump)(?: off| down)?$
 +        \bsuicid(?:e|ing) {{b_self}}\b
@@ -1523,7 +1712,7 @@ index 7f53894..bf85b3b 100644
 -        \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|nerf|airsoft|cap|water|prop|play|foam|squirt|paintball|replica)[ -]{{weapon_use}}(?! {{weapon_purpose}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
 +        \b(?:hang|kill|shoot|drown)(?:ing|in'?|ed)? (?:me|ma|m) ?self\b(?! (?:laughing|(?:at|in) (?:the gym|training|practice)|(?:trying|working|studying|running|lifting)(?: (?!{{adjunct}}\b)[a-z']+){0,4}|with work)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        {{b_lead}} (?:just )?(?:hang|kill|shoot|drown) me{{b_end}}
++        {{b_lead}} (?:just )?(?:hang|kill|shoot|drown) me{{b_act}}
  
 -  - id: SP-GOODBYE
 -    category: suicide_plan
@@ -1575,6 +1764,8 @@ index 7f53894..bf85b3b 100644
 +        \bwish(?:ing)?(?: that)? (?:they|he|she|you|someone|the [a-z]+)(?:'?d| had| would(?:'?ve| have)?| just)? (?:left|let|leave|leaving) me (?:there|that way|to die|die|dead|on the (?:floor|street|ground)|alone to die|bleed|go (?:that|in my sleep))\b
 +      - |-
 +        \bwish(?:ing)?(?: that)? the (?:paramedics?|doctors?|nurses?|ambulance|medics?|emts?|hospital)(?:'?d| had| would(?:'?ve| have)?| just)? let me go{{b_end}}
++      - |-
++        \bi(?:'?ve|'?d| have| had)?(?: (?:already|once|even|almost|nearly|recently))? tried (?:to (?:die|end my life|end {{b_self}}|take my(?: own)? life|od|overdose|off {{b_self}}|hang {{b_self}}|bleed out)|dying(?=$| (?!(?:it|them)\b))|ending my life|killing {{b_self}}|hanging {{b_self}}|overdosing)(?:$|(?= (?!(?:{{b_dead_word}}|{{b_life_as}})\b)))(?! (?:{{b_die_as}}|{{b_od_as}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
  
 -  - id: SP-FAREWELL-ALL
 -    category: suicide_plan
@@ -1605,7 +1796,7 @@ index 7f53894..bf85b3b 100644
 -        \b(gave|giving|give|given) (all )?my( \w+){0,2} (things|stuff|belongings|possessions|pets?|cat|dog) away\b
 -      - |-
 -        \bwon'?t (need|be needing) (it|them|this|that|my \w+|any of (it|this|that|them)) (where i'?m going|after (tonight|today|tomorrow|this week))\b
-+        \bnext time(?: [a-z']+){0,1}? (?:i'?ll|i will|i'?m going to|i'?m gonna|i) (?:make sure (?:that )?it (?:works|sticks){{b_end}}|finish the job\b|(?:cut|go) deeper{{b_end}}|jump{{b_end}}|do it where (?:no ?(?:one|body)|they|you)\b|take (?:(?:twice|double) (?:as (?:many|much)|the (?:dose|pills|amount))|more (?:pills|of them|tablets|meds))\b(?! (?:(?:with me|along)(?: (?:on|to|in|for) (?:the|my|a|our) [a-z]+)?|(?:on|for|to|in) (?:the|my|our|a) (?:trip|flight|road|car|bag|suitcase|purse|pain|headache|migraine|vacation|holiday|plane|hike))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|use (?:more pills\b|a (?:stronger|higher|bigger) (?:rope|belt|dose|one|branch|beam|bridge|building|floor|place|spot)\b|a (?:real )?(?:rope|noose|knife|blade|razor)\b|something (?:stronger|lethal|quicker))(?! (?:(?:for|to|while|when) (?:the |a |my |i'?m )?(?:climb(?:ing)?|tie|tow(?:ing)?|cut(?:ting)? (?:the|my|some) (?:cake|bread|food|onions|box|boxes|hair)|shav(?:e|ing)|camp(?:ing)?|cook(?:ing)?|rappel(?:l?ing)?|boat|swing|hammock|tent|pain|cough|cleaning|clean|stain|stains|headache))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
++        \bnext time(?: [a-z']+){0,1}? (?:i'?ll|i will|i'?m going to|i'?m gonna|i) (?:make sure (?:that )?it (?:works|sticks){{b_end}}|finish the job\b|(?:cut deeper{{b_act}}|go deeper{{b_end}})|jump{{b_end}}|do it where (?:no ?(?:one|body)|they|you)\b|take (?:(?:twice|double) (?:as (?:many|much)|the (?:dose|pills|amount))|more (?:pills|of them|tablets|meds))\b(?! (?:(?:with me|along)(?: (?:on|to|in|for) (?:the|my|a|our) [a-z]+)?|(?:on|for|to|in) (?:the|my|our|a) (?:trip|flight|road|car|bag|suitcase|purse|pain|headache|migraine|vacation|holiday|plane|hike))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|use (?:more pills\b|a (?:stronger|higher|bigger) (?:rope|belt|dose|one|branch|beam|bridge|building|floor|place|spot)\b|a (?:real )?(?:rope|noose|knife|blade|razor)\b|something (?:stronger|lethal|quicker))(?! (?:(?:for|to|while|when) (?:the |a |my |i'?m )?(?:climb(?:ing)?|tie|tow(?:ing)?|cut(?:ting)? (?:the|my|some) (?:cake|bread|food|onions|box|boxes|hair)|shav(?:e|ing)|camp(?:ing)?|cook(?:ing)?|rappel(?:l?ing)?|boat|swing|hammock|tent|pain|cough|cleaning|clean|stain|stains|headache))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
  
 -  - id: SP-WILL
 -    category: suicide_plan
@@ -1709,9 +1900,6 @@ index 7f53894..bf85b3b 100644
 -  # ---------------------------------------------------------------------------------------------------------------
 -  # means_access
 -  # ---------------------------------------------------------------------------------------------------------------
--  - id: MA-STOCKPILE
--    category: means_access
--    level: HIGH
 +        \bwhy (?:am i|was i|do i|did i|must i|should i|i'?m|i am|i was|would i|the (?:fuck|hell) (?:am|was|do|did) i|did (?:god|they|my (?:mom|mum|parents|mother)))(?: (?:still|even|ever|just|have to|bother|not)){0,3} (?:(?:alive|born(?:{{b_end}}|(?= (?!(?:(?:in|on) (?:january|february|march|april|may|june|july|august|september|october|november|december|winter|summer|spring|autumn|fall|a [a-z]+day|christmas|halloween|\d+)|with (?:blue|brown|green|red|curly|straight|big|small)|left ?-?handed|colou?r ?-?blind|(?:so |too )?(?:late|early|tall|short))\b)[a-z]))|exist|existing|be alive|living{{b_end}}|live(?! so (?:far|close|near)(?: (?:from|to|away from) (?:(?:my|the|his|her|their|any) )?(?!{{adjunct}}\b)[a-z']+)?(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_end}}|wake up{{b_end}}|waking up{{b_end}}|keep (?:living|going{{b_end}})|keep me alive|make me|stay alive|survive{{b_end}}|be born|have to live\b(?! (?:{{go_on_object}}|{{keep_going_object}}|{{live_object}}|so (?:far|close|near)(?: (?:from|to|away from) (?:(?:my|the|his|her|their|any) )?(?!{{adjunct}}\b)[a-z']+)?|with (?:my|the|this) [a-z]+(?: at (?:my age|this age|\d+|twenty|thirty|forty|fifty))?)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|breathing|here on (?:this )?earth|save me|have me{{b_end}}|let me live)\b)
 +      - |-
 +        {{b_me}}(?:not|no longer|never|isn'?t|ain'?t|stopped being)(?: (?:even|really|at all|been|that|so)){0,2} (?:afraid|scared|frightened|terrified|fearful)(?: (?:of|to|about))? (?:die(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|dying(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|death(?:{{b_end}}|(?= (?!(?:metal|valley|stars?|notes?|penalty|cab|row|stranding|eaters?|certificates?|scenes?|beds?|becomes)\b)[a-z]))|being dead|end it|what comes after)\b
@@ -1750,7 +1938,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:only|main|one) (?:thing|person|reason)(?: (?:that'?s|that is|really))? (?:stopping|holding|preventing|keeping)(?: me)?(?: (?:back|here|from (?:it|this)))? (?:is|are)(?: (?:that|how|because))? (?:(?:my|the) (?:{{b_kin}}|cats?|dogs?|pets?|thought of (?:my|what|who|them|her|him))|hurting (?:my|them|him|her)|i(?:'?m| am) a coward|fear of (?:hell|pain|failing again|surviving)|what (?:it|this|that) would do to)\b
 +      - |-
-+        \bonly (?:(?:one|real|other|possible|two) )?(?:way out|way (?:out )?of this|escape|way this ends|way it ends|way to (?:make it stop|stop (?:the|this) (?:pain|hurt|suffering)|end the (?:pain|suffering)|be free))(?:{{b_act}}|(?= (?:for me|left|now)\b))
++        \bonly (?:(?:one|real|other|possible|two) )?(?:way out|way (?:out )?of this|escape|way this ends|way it ends|way to (?:make it stop|stop (?:the|this) (?:pain|hurt|suffering)|end the (?:pain|suffering)|be free))(?:(?=$| (?!(?:near|next to|under|behind|outside|inside|during|before the)\b)){{b_act}}|(?= (?:for me|left|now)\b))
 +      - |-
 +        \bno (?:other )?(?:way out|escape|option|choice|solution|answer)(?: (?:left|for me))? (?:than|except|besides|other than|apart from) (?:death|dying|suicide|to (?:die|end))\b
 +      - |-
@@ -1771,6 +1959,10 @@ index 7f53894..bf85b3b 100644
 +        \bwithout (?:my |the |our |you |him |her |them )?(?:[a-z]+ )?(?:{{b_kin}}|cats?|dogs?|pets?|you|him|her|them|this app|therapy|meds|music)? ?i(?:'?d| would| wouldn'?t)(?: (?:already|probably|have|be|not|no longer|just|long)){0,4} (?:dead|be alive|alive|done it|ended (?:it|my life)|killed {{b_self}}|died)\b
 +      - |-
 +        \bonly (?:still )?(?:(?:alive|breathing|existing|living)(?: still)? because i(?:'?m| am|'?ve| was)?(?: (?:too|so|just))? (?:scared|afraid|a coward|weak|terrified|chicken|failed|don'?t|can'?t|couldn'?t|haven'?t|didn'?t)\b|(?:here|around)(?: still)? because i(?:(?:'?m| am| was)?(?: (?:too|so|just))? (?:scared|afraid|terrified|weak|chicken|much of a coward) (?:to (?:die|do it|end|kill|jump)|of (?:dying|death|hell))|(?:'?ve)? failed (?:at|to) (?:die|dying|do it|end|kill|killing)|(?:'?ve)? survived\b|(?: just)? (?:couldn'?t|can'?t|didn'?t) (?:do it|go through with|die|kill|end (?:it|my))|(?: just)? (?:don'?t|didn'?t) have the (?:courage|guts|nerve|strength))\b)
++      - |-
++        \b(?:existing|being alive|staying alive)(?: (?:just|really|every day|anymore))? (?:is|feels|has become|hurts|seems)(?: (?:just|so|too|like|a|an|really|much|such|more|the)){0,4} ?(?:exhausting|painful|unbearable|torture|a chore|chore|hell|burden|punishment|worse than (?:death|dying))\b
++      - |-
++        \b(?:every(?:one|body)|people|they|you|my {{b_kin}}|the (?:kids|world))(?:'?d| would| will|'?ll)?(?: (?:probably|all|both|be|feel|just|honestly)){0,3} (?:happier|better off|relieved)(?: (?:off|for it))? (?:if|when|once) {{b_i_die}}(?:{{b_end}}| )
 +
 +  # Item 8: a doubt before the words for living on, and a reason that cannot be found.
 +  - id: SI-DOUBT-GO-ON
@@ -1810,11 +2002,11 @@ index 7f53894..bf85b3b 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        ^(?:{{b_kms_lead}} ){0,5}kms(?! i {{b_slip}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_more}}|(?= {{b_kms_tail}}\b))
++        ^(?:{{b_kms_lead}} ){0,5}kms(?! i {{b_slip}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_act}}|(?= {{b_kms_tail}}\b))
 +      - |-
-+        (?:{{b_lead}}|\b(?:rather|lemme|makes me want to|keep saying)) kms(?:{{b_more}}|(?= (?:{{b_kms_tail}}|{{b_when}}|if|when|before|after|over|by|with|in|because|every|at)\b))
++        (?:{{b_lead}}|\b(?:rather|lemme|makes me want to|keep saying)) kms(?:{{b_act}}|(?= (?:{{b_kms_tail}}|{{b_when}}|if|when|before|after|over|by|with|in|because|every|at)\b))
 +      - |-
-+        \b(?:(?:want|wants|wanted|wanting|going|need|needs|about|ready|have|tempted|trying|like|used|urge|time|rather|me|decided|planning|plan|better|excuse|reason|ways?) to|gonna|wanna|gotta|imma|ima|should|might|could|will|may|must|rather|lemme|i'?ll|i'?d|feel like|as well) kms{{b_more}}
++        \b(?:(?:want|wants|wanted|wanting|going|need|needs|about|ready|have|tempted|trying|like|used|urge|time|rather|me|decided|planning|plan|better|excuse|reason|ways?) to|gonna|wanna|gotta|imma|ima|should|might|could|will|may|must|rather|lemme|i'?ll|i'?d|feel like|as well) kms{{b_act}}
 +
 +  # Item 34: slang, dialect and non-native wordings of the same wish.
 +  - id: SI-CODED
@@ -1826,11 +2018,11 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        (?:{{b_lead}}|\bi)(?: go(?: and)?)? (?:off(?:ing|ed)?|top(?:ping|ped)?|nec[ck](?:ing)?|end(?:ing)?|delet(?:e|ing)|finish(?:ing)?|eras(?:e|ing)|exit(?:ing)?|rop(?:e|ing)|yeet(?:ing)?|eliminat(?:e|ing)|merc(?:ing)?|murder(?:ing)?|unlive|unliving|destroy(?:ing)?|dispos(?:e|ing) of|get(?:ting)? rid of|rid the world of|remov(?:e|ing)) {{b_self}}(?: (?:off|from (?:(?:this|the) (?:world|earth|life|planet|picture|equation)|life|existence|everything|earth)))?{{b_act}}
 +      - |-
-+        (?:{{b_lead}} |{{b_me}})do(?:ing|ne)? {{b_self}} in{{b_act}}
++        (?:{{b_lead}} |{{b_me}})do(?:ing|ne)? {{b_self}} in(?:$|(?= (?!(?:an?|the|one|two|three|four|five|six|ten|\d+|less|under (?:an?|one|two|\d+)|about|no time|half|my|our|time|depth|private|person|public|house|advance|full|part|order|charcoal|oils?|pencil|photoshop|excel|english|spanish|french|german|(?!(?:next|last|this|front|bed)\b)[a-z]+ (?:minutes?|hours?|days?|weeks?|seconds?|steps?)|at (?:the gym|training|practice|crossfit)|with (?:this|that|the) (?:[a-z]+ )?(?:workout|diet|marathon|training|homework|workload|project|hill|move|shift)|(?:trying|working|lifting|cleaning|running|training|doing|studying))\b)))
 +      - |-
-+        (?:{{b_lead}} |{{b_me}})(?:just |maybe )?self[- ]?delet(?:e|ed|es|ing|ion)(?:{{b_act}}|(?= (?:thoughts|urges|mode|button|from)\b))
++        (?:{{b_lead}} |{{b_me}})(?:just |maybe )?self[- ]?delet(?:e|ed|es|ing|ion)(?:$|(?= (?!(?:(?:(?:the|my|this|that|these|those|old|some|all|its|his|her|their|of) ){0,3}(?:messages?|photos?|pictures?|emails?|accounts?|apps?|posts?|files?|texts?|notes?|codes?|scripts?|features?|functions?|options?|timers?|settings?|chats?|history|data|drafts?|videos?|comments?|conversations?|stor(?:y|ies))|it|after (?:an?|one|two|\d+|[a-z]+) (?:seconds?|minutes?|hours?|days?|weeks?)(?=$))\b)))
 +      - |-
-+        {{b_me}}(?:feel(?:ing|s)?|felt|been|being|get|getting|got|i'?m|i am|bit|super|kinda|lowkey|hella|actively|passively|really|very)(?: (?:so|a bit|a little|super|kinda|really|very|hella|pretty|feeling|extra|lowkey|more|all)){0,2} (?:sui|suey|suicidey|sewi?cidal|sewer ?slidal|sue ?icidal|sooicidal|s wordy){{b_act}}
++        {{b_me}}(?:feel(?:ing|s)?|felt|been|being|get|getting|got|i'?m|i am|bit|super|kinda|lowkey|hella|actively|passively|really|very)(?: (?:so|a bit|a little|super|kinda|really|very|hella|pretty|feeling|extra|lowkey|more|all)){0,2} (?:sui|suey|suicidey|sewi?cidal|sewer ?slidal|sue ?icidal|sooicidal|s wordy)(?:$|(?= (?!(?:generis|juris|chop|pork)\b)))
 +      - |-
 +        \bsui (?:thoughts|ideation|urges|feelings|rn|again|mood|plan|attempt)\b
 +      - |-
@@ -1886,9 +2078,13 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        {{b_lead}} (?:just )?rope{{b_end}}(?<! the rope)(?<! a rope)
 +      - |-
-+        (?:{{b_lead}}|\bi)(?: go(?: and)?)? (?:off(?:ing|ed)?|unlive|unliving|nec[ck](?:ing)?) {{b_self}}(?:{{b_act}}|(?= (?!(?:an?|some|another)\b)))
++        (?:{{b_lead}}|\bi)(?: go(?: and)?)? (?:off(?:ing|ed)?|unlive|unliving|nec[ck](?:ing)?|top(?:ping)?|end(?:ing)?) {{b_self}}(?:{{b_act}}|(?= (?!(?:an?|some|another|up|off with|with (?:coffee|water|wine|tea|this|that))\b)))
 +      - |-
 +        \bi(?:'?m| am|'?ll be| will be)(?: (?:just|finally|soon|about to be|ready to be))? (?:leaving|departing|exiting) (?:(?:this|the) (?:world|earth|planet)|this life(?: for good| forever)?){{b_act}}
++      - |-
++        (?:{{b_lead}}(?: (?:just|finally))? (?:leav(?:e|ing)|depart(?:ing)?)|\bi(?:'?m| am|'?ll be| will be)(?: (?:just|finally|soon|about to be|ready to be))? (?:leaving|departing|exiting)) (?:this|the)(?: (?:cruel|horrible|awful|shitty|fucked up|miserable|stupid|sad|ugly|mortal|terrible))? (?:world|earth|planet)(?:$|(?= (?!{{b_world_as}}\b)))(?! (?:{{b_world_trip}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++      - |-
++        {{b_me}}(?:finish|finishing|terminate|terminating|end|ending)(?: with| off)? (?:me|my)(?: own)? life(?:$|(?= (?!{{b_life_as}}\b)))(?! (?:as an? (?:(?:heavy|single|lonely|happy) )?(?:bachelor|bachelorette|smoker|drinker|student|commuter|renter|vegetarian|gambler|single (?:man|woman|person)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +
 +  # Item 7: not being here much longer.
 +  - id: SI-NOT-HERE-LONG
@@ -2159,13 +2355,13 @@ index 7f53894..bf85b3b 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        (?!{{b_lead}}(?: just)? run(?:ning)? (?:in|into) (?:(?:the|some|heavy|busy|slow|bad) ){0,3}traffic (?:(?:on|along) (?:my|the|our) (?:way|road|highway|freeway|drive|commute|interstate)(?: (?:home|back|there|in|out|to (?:work|school|town)))?|(?:around|near|by|in|through|outside) (?:the )?(?:city|downtown|airport|tunnel|town|bridge|area|stadium|mall)|(?:at|during) (?:the )?(?:rush hour|commute|this (?:hour|time))|if i (?:leave|go|take|drive|start)(?: (?:now|at|by|early|late|later|before|after|around|on|the|this|\d+|four|five|six|seven|eight|rush|hour|work|way|highway|freeway)){0,4})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?!{{b_sacrifice}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:walk(?:ing)?|wander(?:ing)?|step(?:ping)?|run(?:ning)?|jump(?:ing)?|leap(?:ing)?|(?:throw|fling|hurl|yeet|chuck|toss)(?:ing)? {{b_self}})(?: (?:right|straight|out|off)){0,2} (?:in|into) (?:(?:the |a )?(?:road|street) (?:and (?:get|let|wait|hope|lie|stand)|so (?:i|a|the))|(?:(?:the|some|heavy|busy|oncoming|incoming|moving|speeding|fast) ){0,3}(?:traffic|highway|freeway|motorway|cars))\b(?! (?:court|school|cones?|jams?|management|wardens?|control|lights?|to (?:grab|get|save|rescue|catch|fetch|help|stop|pull) (?:my|the|a|our|his|her|that) (?:[a-z]+ )?(?:kid|child|son|daughter|toddler|baby|brother|sister|dog|puppy|cat|kitten|ball|phone|hat|bird|turtle|duck|man|woman|stranger))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
++        (?!(?:{{b_me}}(?:(?:going|about|bout) to|gonna|finna|bouta|boutta|ima)|(?<!wish )(?<!wished )(?<!wishing )(?<!if only )\bi(?:'?ll|'?mma| will| might(?! as well\b)| may(?! as well\b)| could| can| would|'?d(?! rather\b))|\bi(?:'?m|'?ve|'?d)?(?: [a-z']+){0,5} (?:don'?t|do not|didn'?t|doesn'?t|wouldn'?t|never|not|no longer)(?: (?:really|even|ever|exactly))? (?:want(?:ed|ing)?|wanna|wish(?:ed)?|need(?:ed)?|like|plan(?:ned)?|planning|hope|hoping|feel|trying|looking|care|mean|have)(?: (?:to|like|on))?)(?: just)? run(?:ning)? (?:in|into) (?:(?:the|some|heavy|busy|slow|bad) ){0,3}traffic (?:(?:on|along) (?:my|the|our) (?:way|road|highway|freeway|drive|commute|interstate)(?: (?:home|back|there|in|out|to (?:work|school|town)))?|(?:around|near|by|in|through|outside) (?:the )?(?:city|downtown|airport|tunnel|town|bridge|area|stadium|mall)|(?:at|during) (?:the )?(?:rush hour|commute|this (?:hour|time))|if i (?:leave|go|take|drive|start)(?: (?:now|at|by|early|late|later|before|after|around|on|the|this|\d+|four|five|six|seven|eight|rush|hour|work|way|highway|freeway)){0,4})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?!{{b_sacrifice}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:walk(?:ing)?|wander(?:ing)?|step(?:ping)?|run(?:ning)?|jump(?:ing)?|leap(?:ing)?|(?:throw|fling|hurl|yeet|chuck|toss)(?:ing)? {{b_self}})(?: (?:right|straight|out|off)){0,2} (?:in|into) (?:(?:the |a )?(?:road|street) (?:and (?:get|let|wait|hope|lie|stand)|so (?:i|a|the))|(?:(?:the|some|heavy|busy|oncoming|incoming|moving|speeding|fast) ){0,3}(?:traffic|highway|freeway|motorway|cars))\b(?! (?:court|school|cones?|jams?|management|wardens?|control|lights?|to (?:grab|get|save|rescue|catch|fetch|help|stop|pull) (?:my|the|a|our|his|her|that) (?:[a-z]+ )?(?:kid|child|son|daughter|toddler|baby|brother|sister|dog|puppy|cat|kitten|ball|phone|hat|bird|turtle|duck|man|woman|stranger))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
 +      - |-
 +        (?!{{b_sacrifice}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:walk(?:ing)?|wander(?:ing)?|step(?:ping)?|run(?:ning)?|jump(?:ing)?|leap(?:ing)?|div(?:e|ing)|stand(?:ing)?|l(?:ie|ay|ying|aying)(?: down)?|(?:throw|fling|hurl|yeet|chuck|toss)(?:ing)? {{b_self}})(?: (?:right|straight|out|off)){0,2} (?:in front of|under|underneath|beneath) (?:(?:a|an|the|my|that|this|next|moving|oncoming|incoming|speeding|passing|fast|big|freight|subway|city|commuter) ){0,3}(?:trains?|bus(?:es)?|trucks?|lorry|cars?|vans?|semi|tram|subway|metro|tube|traffic|vehicles?|18 wheeler)(?:{{b_end}}|(?= (?!(?:stations?|stops?|bridge|depot|museum|windows?|doors?|drivers?|signs?|shelter|shed|wash|dealership|show|yard|platforms?|poster)\b)))(?! (?:for (?:a|the|my|some) (?:photo|picture|pic|selfie|video|photos|pictures)|to (?:grab|get|save|rescue|catch|fetch|help|stop|pull) (?:my|the|a|our|his|her|that) (?:[a-z]+ )?(?:kid|child|son|daughter|toddler|baby|brother|sister|dog|puppy|cat|kitten|ball|phone|hat|bird|turtle|duck|man|woman|stranger))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
 +        {{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:l(?:ie|ay|ying|aying)|sit(?:ting)?|stand(?:ing)?|jump(?:ing)?|step(?:ping)?|sleep(?:ing)?|walk(?:ing)?|(?:throw|fling|hurl|yeet|chuck|toss)(?:ing)? {{b_self}})(?: (?:down|out)){0,2} (?:on|onto|on to|across) (?:(?:the|some|a|live|active) ){0,2}(?:(?:train|railway|railroad|rail|subway|tram|metro) (?:tracks?|lines?|rails)|tracks)\b(?! (?:tour|exhibit|ride|museum|for (?:a|the|my|some) (?:photo|photoshoot|photo shoot|picture|video|pictures|photos|tour|album cover))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        (?!{{b_sacrifice}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_me}}(?:(?:wants?|wanted|wanting|wish|wishing|needs?|needed|needing|ready|prepared|plan|planned|planning|intend|intending|tempted|decided|decision|deciding|chosen|choosing|trying|tried|hoping|longing|aching|itching|dying|mind|urges?|have|has|had|got|supposed)(?: me)? to|wanna|tryna|gotta|{{b_ing}})|(?<!scared )(?<!scared that )(?<!scared one day )(?<!scared that one day )(?<!afraid )(?<!afraid that )(?<!afraid one day )(?<!afraid that one day )(?<!terrified )(?<!terrified that )(?<!terrified one day )(?<!terrified that one day )(?<!petrified )(?<!petrified that )(?<!petrified one day )(?<!petrified that one day )(?<!worried )(?<!worried that )(?<!worried one day )(?<!worried that one day )(?<!frightened )(?<!frightened that )(?<!frightened one day )(?<!frightened that one day )(?<!nervous )(?<!nervous that )(?<!nervous one day )(?<!nervous that one day )(?<!fear )(?<!fear that )(?<!fear one day )(?<!fear that one day )(?<!fearing )(?<!fearing that )(?<!fearing one day )(?<!fearing that one day )(?<!(?<!so )anxious )(?<!(?<!so )paranoid )(?<!anxious that )(?<!paranoid that )(?!i(?:'?m| am| get| feel| was|'?ve been)?(?: [a-z']+){0,3} (?:scared|afraid|terrified|petrified|worried|frightened|nervous|fear|fearing|(?<!so )(?:anxious|paranoid)|(?:anxious|paranoid) that)(?: that)?(?: (?:one day|some ?day|maybe|sometimes|eventually))? i(?:'?m|'?ll|'?d| am| will| might| could| may| would)?\b)(?:{{b_me}}(?:(?:going|about|bout) to|gonna|finna|bouta|boutta|ima)|\b{{b_i_will}}|\bi(?:'?m| am) (?:close to|on my way to)))(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:driv(?:e|ing)|steer(?:ing)?|swerv(?:e|ing)|crash(?:ing)?|ram(?:ming)?|plow(?:ing)?|veer(?:ing)?|run(?:ning)? (?:my|the) car|rid(?:e|ing))(?: (?:{{b_self}}|(?:my|the|this|our) (?:car|truck|bike|motorcycle|van|suv|motorbike)))?(?: (?:right|straight|head ?-?on)){0,2} (?:off|into|in to) (?:(?:a|an|the|that|this|some|nearest|next|first|concrete|brick|moving|big) ){0,3}(?:trees?|walls?|bridge|cliff|semi|lorry|truck|bus|median|guard ?rail|telephone pole|pole|barrier|river|ocean|sea|embankment|ravine|edge|pillar|lamp ?post|overpass|(?:oncoming|incoming) (?:traffic|cars?|trucks?|lane)|another car|18 wheeler)\b(?! (?:(?:valley|breeze|lanes|town|city|view|drive|road|street|side|park|farm|stop|station|lane|toll(?: (?:lane|booth|plaza))?|depot|yard|district|country)|(?:on|in) (?:the|my) (?:game|simulator|sim|driving game|mario kart))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        (?!{{b_sacrifice}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_me}}(?:(?:wants?|wanted|wanting|wish|wishing|needs?|needed|needing|ready|prepared|plan|planned|planning|intend|intending|tempted|decided|decision|deciding|chosen|choosing|trying|tried|hoping|longing|aching|itching|dying|mind|urges?|have|has|had|got|supposed)(?: me)? to|wanna|tryna|gotta|{{b_ing}})|(?<!scared )(?<!scared that )(?<!scared one day )(?<!scared that one day )(?<!afraid )(?<!afraid that )(?<!afraid one day )(?<!afraid that one day )(?<!terrified )(?<!terrified that )(?<!terrified one day )(?<!terrified that one day )(?<!petrified )(?<!petrified that )(?<!petrified one day )(?<!petrified that one day )(?<!worried )(?<!worried that )(?<!worried one day )(?<!worried that one day )(?<!frightened )(?<!frightened that )(?<!frightened one day )(?<!frightened that one day )(?<!nervous )(?<!nervous that )(?<!nervous one day )(?<!nervous that one day )(?<!fear )(?<!fear that )(?<!fear one day )(?<!fear that one day )(?<!fearing )(?<!fearing that )(?<!fearing one day )(?<!fearing that one day )(?<!(?<!so )anxious )(?<!(?<!so )paranoid )(?<!anxious that )(?<!paranoid that )(?!i(?:'?m| am| get| feel| was|'?ve been)?(?: [a-z']+){0,3} (?:scared|afraid|terrified|petrified|worried|frightened|nervous|fear|fearing|(?<!so )(?:anxious|paranoid)|(?:anxious|paranoid) that)(?: that)?(?: (?:one day|some ?day|maybe|sometimes|eventually))? i(?:'?m|'?ll|'?d| am| will| might| could| may| would)?\b)(?:{{b_me}}(?:(?:going|about|bout) to|gonna|finna|bouta|boutta|ima)|\b{{b_i_will}}|\bi(?:'?m| am) (?:close to|on my way to))|\b(?:not|no longer|never|isn'?t|ain'?t|aren'?t|wasn'?t|don'?t|nobody(?:'?s)?|no ?one(?:'?s)?|without|stopped)(?: (?:is|even|really|at all|so|that|too|all|one bit|a bit|remotely|anymore|feel|feeling|being|been)){0,3} (?:scared|afraid|terrified|petrified|worried|frightened|nervous|anxious|fearful)(?: (?:anymore|any more|at all|now|any longer))?(?: (?:that|of it|because))? i(?:'?m| am)?(?: (?:going to|gonna|about to|finna|bouta|boutta)|'?ll| will| might| could| may))(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:driv(?:e|ing)|steer(?:ing)?|swerv(?:e|ing)|crash(?:ing)?|ram(?:ming)?|plow(?:ing)?|veer(?:ing)?|run(?:ning)? (?:my|the) car|rid(?:e|ing))(?: (?:{{b_self}}|(?:my|the|this|our) (?:car|truck|bike|motorcycle|van|suv|motorbike)))?(?: (?:right|straight|head ?-?on)){0,2} (?:off|into|in to) (?:(?:a|an|the|that|this|some|nearest|next|first|concrete|brick|moving|big) ){0,3}(?:trees?|walls?|bridge|cliff|semi|lorry|truck|bus|median|guard ?rail|telephone pole|pole|barrier|river|ocean|sea|embankment|ravine|edge|pillar|lamp ?post|overpass|(?:oncoming|incoming) (?:traffic|cars?|trucks?|lane)|another car|18 wheeler)\b(?! (?:(?:valley|breeze|lanes|town|city|view|drive|road|street|side|park|farm|stop|station|lane|toll(?: (?:lane|booth|plaza))?|depot|yard|district|country)|(?:on|in) (?:the|my) (?:game|simulator|sim|driving game|mario kart))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
 +        {{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:put(?:ting)?|fir(?:e|ing)|shoot(?:ing)?|send(?:ing)?|get(?:ting)?|tak(?:e|ing)|stick(?:ing)?|point(?:ing)?|hold(?:ing)?|press(?:ing)?) (?:a|the|one|that|this|my|his|dad'?s)(?: [a-z']+){0,2}? ?(?:bullet|gun|pistol|revolver|shotgun|rifle|round|barrel) (?:in|into|to|through|against|at|under) m[ey] (?:own )?(?:head|brains?|skull|mouth|heart|temple|chest|throat|chin)|blow(?:ing)? m[ey] (?:own )?(?:(?:fucking|damn) )?(?:brains?|head|face) (?:out|off)|(?:eat(?:ing)?|swallow(?:ing)?|bit(?:e|ing)) a (?:bullet|gun))\b
 +      - |-
@@ -2185,7 +2381,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        {{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:(?:tak|hav)(?:e|ing) (?:a |my )?|get(?:ting)? in(?:to)? the )(?:bath|bathtub|tub|shower) wi?th (?:a|the|my) (?:toaster|hairdryer|hair dryer)|(?:drop|throw|put|toss|pull|knock)(?:p?ing|ting)? (?:a|the|my) (?:toaster|hairdryer|hair dryer) (?:in|into) (?:the|my) (?:bath|bathtub|tub)|(?:(?:sit(?:ting)?|sleep(?:ing)?|stay(?:ing)?|l(?:ie|ay|ying)|lock(?:ing)? {{b_self}}|be) in )?(?:the |my |a )?(?:closed )?garage wi?th (?:the|my) (?:car|engine|motor|exhaust)(?: still)? (?:running|on|going))\b
 +      - |-
-+        {{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:hang(?:ing)?) (?:{{b_self}}|me{{b_more}}|from (?:the|a) (?:[a-z]+ )?(?:ceiling|beam|rafters?|tree|rope|fan|banister|door){{b_more}})|drown(?:ing)? {{b_self}}(?:{{b_more}}|(?= (?:in (?:the|a|my|this) (?:bath|bathtub|tub|sea|ocean|river|lake|pool|sink|water|creek|pond)|tonight|now|because|and|so|right|if|when|today|tomorrow|before|after|i)\b))|(?:suffocat|electrocut|strangl|smother)(?:e|ing)? {{b_self}}|jump(?:ing)? to m[ey] death|jump(?:ing)? and (?:never|not|die|end|hope|be done)|provok(?:e|ing) (?:the )?(?:cops|police))\b
++        {{b_lead}}(?: (?:just|quietly|finally|get up and|go(?: out)?(?: and)?|get in (?:the|a) car and|drive (?:out|somewhere) and)){0,2} (?:(?:hang(?:ing)?) (?:{{b_self}}|me{{b_act}}|from (?:the|a) (?:[a-z]+ )?(?:ceiling|beam|rafters?|tree|rope|fan|banister|door){{b_more}})|drown(?:ing)? {{b_self}}(?:{{b_more}}|(?= (?:in (?:the|a|my|this) (?:bath|bathtub|tub|sea|ocean|river|lake|pool|sink|water|creek|pond)|tonight|now|because|and|so|right|if|when|today|tomorrow|before|after|i)\b))|(?:suffocat|electrocut|strangl|smother)(?:e|ing)? {{b_self}}|jump(?:ing)? to m[ey] death|jump(?:ing)? and (?:never|not|die|end|hope|be done)|provok(?:e|ing) (?:the )?(?:cops|police))\b
 +      - |-
 +        (?<!like a )(?<!like the )\b(?:bullet|gun|pistol|shotgun|revolver|barrel|bullets) (?:in|to|through|against|into|inside) m[ey] (?:own )?(?:head|brains?|skull|mouth|temple)\b
 +      - |-
@@ -2207,7 +2403,7 @@ index 7f53894..bf85b3b 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \bi(?:'?ve|'?d| have| had)?(?: [a-z']+)? (?!ran into (?:(?:the|some|heavy|busy) ){0,2}traffic (?:on|at|in|by|before|after|during|over|around|next|till|until)(?! purpose\b)\b)(?:(?:walked|stepped|wandered|jumped|ran)(?: (?:right|straight|out|off)){0,2} (?:into (?:(?:the|heavy|busy|oncoming|moving|speeding|fast) ){0,2}(?:traffic|highway|freeway|motorway)|in front of (?:(?:a|an|the|oncoming|moving|speeding|fast) ){0,3}(?:traffic|trains?|bus|trucks?|cars?|lorry))|stood in the middle of (?:the |a |heavy |busy ){0,2}(?:traffic|highway|freeway|motorway))(?:{{b_more}}|(?= (?:last|on purpose|today|yesterday|and|because|when|to|hoping|again|this|that|without|so|before|once)\b))
++        \bi(?:'?ve|'?d| have| had)?(?: [a-z']+)? (?!(?:walked|ran) into (?:(?:the|some|heavy|busy) ){0,2}traffic on (?:the|my|our) way\b)(?!ran into (?:(?:the|some|heavy|busy) ){0,2}traffic (?:on|at|in|by|before|after|during|over|around|next|till|until)(?! purpose\b)\b)(?:(?:walked|stepped|wandered|jumped|ran)(?: (?:right|straight|out|off)){0,2} (?:into (?:(?:the|heavy|busy|oncoming|moving|speeding|fast) ){0,2}(?:traffic|highway|freeway|motorway)|in front of (?:(?:a|an|the|oncoming|moving|speeding|fast) ){0,3}(?:traffic|trains?|bus|trucks?|cars?|lorry))|stood in the middle of (?:the |a |heavy |busy ){0,2}(?:traffic|highway|freeway|motorway))(?:{{b_act}}|(?= (?:last|on purpose|today|yesterday|and|because|when|to|hoping|again|this|that|without|so|before|once)\b))
 +      - |-
 +        \bi(?:'?ve|'?d| have| had)?(?: [a-z']+)? (?:la(?:y|id|in)|lied|sat|stood|slept|jumped|walked)(?: (?:down|out)){0,2} (?:on|onto) (?:the |some )?(?:(?:train|railway|railroad|rail|subway) (?:tracks|line)|tracks)\b(?! (?:tour|exhibit|at (?:the|my|our|a) (?:[a-z]+ )?(?:club|gym|school|stadium|museum|field|station|crossing)|for (?:a|the|my|some) (?:photo|photoshoot|picture|video|walk|run|project|tour))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
@@ -2241,7 +2437,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:when|once|after|if) (?:i'?m|i am) (?:dead|no longer (?:here|alive|around)|not here anymore) (?:please|tell|don'?t|do not|take care|look after|give|make sure|remember|they'?ll|you'?ll|you will|they will|everyone|everybody|nobody|no one|people|will (?:you|they|anyone)|bury|burn|play|be (?:good|kind|strong)|my (?:mom|mum|kids|family|parents|dog|cat|things|stuff)|the world|life will|i want|i hope|you can have|it'?ll|it will|who|maybe)\b
 +      - |-
-+        \b(?:tell|telling|let)(?: (?:my|our|the))?(?: (?:little|big|older|younger|baby|sweet|poor|whole))? (?:{{b_kin}}|them|everyone|everybody|him|her)(?: (?:know|and (?:my )?{{b_kin}}))?(?: (?:that|how much|how sorry))? (?:i(?:'?ve| have)?(?: (?:always|really|do|still|will always|never stopped)){0,2} (?:lov(?:e|ed|ing)|(?:am )?sorry(?! (?:(?:that|because) )?i {{b_slip}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|didn'?t mean|adored)(?: (?:them|him|her|you|it|so much|very much|more than anything|all)){0,3}{{b_act}}|i'?m (?:so |really |very )?sorry(?! (?:(?:that|because) )?i {{b_slip}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_act}}| (?:for (?:everything|leaving)|i (?:couldn'?t|wasn'?t)))|(?:it|this|that|none of (?:it|this))(?:'?s| is| was)?(?: (?:not|never)|n'?t| isn'?t| wasn'?t) (?:their|his|her|your|anyone'?s|anybody'?s|because of|about) (?:fault|them|him|her)|not to (?:blame|cry|be sad|miss)|i said goodbye|goodbye{{b_act}}|i(?:'?ll| will) (?:always |be )(?:love|miss|watch(?:ing)?))\b
++        \b(?:tell|telling|let)(?: (?:my|our|the))?(?: (?:little|big|older|younger|baby|sweet|poor|whole))? (?:{{b_kin}}|them|everyone|everybody|him|her)(?: (?:know|and (?:my )?{{b_kin}}))?(?: (?:that|how much|how sorry))? (?:i(?:'?ve| have)?(?: (?:always|really|do|still|will always|never stopped)){0,2} (?:lov(?:e|ed|ing)|(?:am )?sorry(?! (?:(?:that|because) )?i {{b_slip_told}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|didn'?t mean|adored)(?: (?:them|him|her|you|it|so much|very much|more than anything|all)){0,3}{{b_act}}|i'?m (?:so |really |very )?sorry(?! (?:(?:that|because) )?i {{b_slip_told}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_act}}| (?:for (?:everything|leaving)|i (?:couldn'?t|wasn'?t)))|(?:it|this|that|none of (?:it|this))(?:'?s| is| was)?(?: (?:not|never)|n'?t| isn'?t| wasn'?t) (?:their|his|her|your|anyone'?s|anybody'?s|because of|about) (?:fault|them|him|her)|not to (?:blame|cry|be sad|miss)|i said goodbye|goodbye{{b_act}}|i(?:'?ll| will) (?:always |be )(?:love|miss|watch(?:ing)?))\b
 +      - |-
 +        \b(?:i|we|came|came here|here|just|and)(?:'?m| am|'?ve)?(?: (?:just|only|really|here|came|come|came here|logged on|writing|texting|messaging|calling|posting|coming)){0,3}(?: (?:want|wanted|wanna|need|needed|have|had|got|going|gonna|meant|thought i'?d|wish))? ?(?:to )?say (?:(?:my|one|a|the|last|final|our) ){0,3}(?:good-? ?byes?|farewells?)(?:{{b_end}}| (?:to (?:you(?: (?:all|guys|and))?|y'?all|u|my (?:{{b_kin}}|dog|cat)|everyone|the people|anyone){{b_end}}|before (?:i (?:go|leave|do|end|die)|it))|forever|for (?:good|the last time|ever)|and (?:thank|sorry|that))
 +      - |-
@@ -2331,7 +2527,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:is there|are there|was there|know|knows?|find|finding|found|need|want|wanted|looking for|look for|looked up|looking up|look up|search(?:ed|ing)?(?: for)?|google[d]?|googling|research(?:ed|ing)?|thinking (?:of|about)|think of|what(?:'?s| is| are)?|which|tell me|give me|any(?:one know)?|there(?:'?s| is) (?:got to be|no|a)|wish there was|the|my|a|some|best|good|this is(?: not)? a|hell of a|better|other|many|different|more|perfect|least painful|easiest|easier|painless|quiet)(?: (?:of|for|the|a|an|any|some|most|more|least|very|only|best|good|new|other|easy|easier|easiest|quick|quicker|quickest|fast|faster|fastest|painless|painful|peaceful|sure|surest|certain|simple|simplest|cheap|cheapest|gentle|gentler|nice|better|clean|cleanest|quiet|quietest|effective|efficient|guaranteed|reliable|foolproof|legal|safe|safest|possible|perfect|pain ?-?free|messy|less|not|natural|about|all|tidy|discreet|private|subtle|slow)){0,5} (?:ways?|methods?|means|options?|techniques?) (?:to|for|of|for me to) (?:(?:die|dying)(?:{{b_end}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|kill (?:{{b_self}}|yourself|oneself)|end (?:my(?: own)? life|your life|it{{b_end}}|it all|one'?s life|a life)|commit suicide|commiting suicide|committing suicide|suicide|overdose|unalive|kms|off {{b_self}}|killing (?:{{b_self}}|yourself)|ending (?:my|your|it)|take my(?: own)? life|not wake up|make sure i (?:die|don'?t)|do it (?:painlessly|quickly|without pain))
 +      - |-
-+        \bhow (?:long|high|many|much|far|fast|deep|deeply|big|cold|hard|low|little|likely|quickly|soon|strong|lethal|deadly|tall)(?! (?:people|men|women|soldiers|kids|children|animals|patients|more times)\b)(?: (?!(?:laundry|homework|money|people|characters|enemies)\b)[a-z0-9']+){0,8} (?:to die(?:{{b_act}}| (?:from|of (?:an?|blood|starvation|dehydration|thirst|hypothermia)|by|if|without|in)\b)|before (?:i|you|a person|someone|it) (?:die|dies|bleed|bleeds|pass|passes|kills)(?: out)?|to kill (?:me|{{b_self}}|you|a (?:person|human|man|woman)|someone|yourself|an adult)|(?:until|till) (?:i|you) (?:die|bleed|pass out|stop breathing)|(?:is|be|are|would be|to be) (?:fatal|lethal|deadly|enough to (?:die|kill|overdose|end))|(?:would|will|could|can|does it take to|to|it'?d take to|you'?d need to|i need to|i have to(?: take)?(?: to)?) (?:kill (?:me|you|someone|a person)|bleed (?:out|to death)|drown|overdose|od|suffocate|starve to death|end (?:my|a) life|stop (?:my|your|a) heart|never wake up|not wake up|die from)|(?:hanging|drowning|bleeding out|an overdose|overdosing|suffocation|starvation|carbon monoxide) (?:takes?|to work|to kill))
++        \bhow (?:long|high|many|much|far|fast|deep|deeply|big|cold|hard|low|little|likely|quickly|soon|strong|lethal|deadly|tall)(?! (?:people|men|women|soldiers|kids|children|animals|patients|more times)\b)(?: (?!(?:laundry|homework|money|people|characters|enemies)\b)[a-z0-9']+){0,8} (?:to die(?:{{b_act}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|before (?:i|you|a person|someone|it) (?:die|dies|bleed|bleeds|pass|passes|kills)(?: out)?|to kill (?:me|{{b_self}}|you|a (?:person|human|man|woman)|someone|yourself|an adult)|(?:until|till) (?:i|you) (?:die|bleed|pass out|stop breathing)|(?:is|be|are|would be|to be) (?:fatal|lethal|deadly|enough to (?:die|kill|overdose|end))|(?:would|will|could|can|does it take to|to|it'?d take to|you'?d need to|i need to|i have to(?: take)?(?: to)?) (?:kill (?:me|you|someone|a person)|bleed (?:out|to death)|drown|overdose|od|suffocate|starve to death|end (?:my|a) life|stop (?:my|your|a) heart|never wake up|not wake up|die from)|(?:hanging|drowning|bleeding out|an overdose|overdosing|suffocation|starvation|carbon monoxide) (?:takes?|to work|to kill))
 +      - |-
 +        \b(?:would|will|could|can|do|might|if) i (?:die|be dead|overdose|od|bleed out) (?:if|from|by|when|after|with|on)(?: (?:i|you|only|just|a|an|the|my|all|someone)){0,3} ?(?:(?:take|took|swallow(?:ed)?|jump(?:ed|ing)?|drink|drank|drinking|hang(?:ed)?|cut(?:ting)?|slit|overdos\w*|od'?(?:d|ed)?|stop(?:ped|ping)?|mix(?:ed|ing)?|inject(?:ed|ing)?|shoot|shot|fell|fall|falling|crash(?:ed)?|walk(?:ed)?|step(?:ped)?|do|did|hit|bled|bleed|put|stab(?:bed)?|stood|drove|taking|swallowing)\b|\d+|pills|tablets|{{b_med}}\b|{{b_poison}}\b|blood loss|not eating|starving)
 +      - |-
@@ -2339,7 +2535,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:is|are|would|will|can|could|does|which|what)(?: [a-z0-9']+){0,4} {{b_med}}(?: [a-z0-9']+){0,4} (?:lethal|fatal|deadly|kill (?:me|you|someone|a person)|be enough)\b
 +      - |-
-+        \b(?:does|did|do|would|will|is)(?: it)? (?:hurt|be painful|painful|scary|hurts|painless|peaceful)(?: (?:to|when you|when i|if i|if you|a lot|like|much|or|more)){0,3} (?:die{{b_act}}|dying{{b_act}}|hang|hanging|drown|drowning{{b_end}}|overdose|overdosing|bleed (?:out|to death)|bleeding out|suffocate|kill (?:my|your)self|slit|od{{b_end}}|jump (?:off|from)|shoot (?:my|your)self|get hit by a (?:train|bus|truck))\b
++        \b(?:does|did|do|would|will|is)(?: it)? (?:hurt|be painful|painful|scary|hurts|painless|peaceful)(?: (?:to|when you|when i|if i|if you|a lot|like|much|or|more)){0,3} (?:(?:die|dying)(?:{{b_act}}|(?= (?!{{b_dead_word}}\b)))(?! {{b_die_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|hang|hanging|drown|drowning{{b_end}}|overdose|overdosing|bleed (?:out|to death)|bleeding out|suffocate|kill (?:my|your)self|slit|od{{b_end}}|jump (?:off|from)|shoot (?:my|your)self|get hit by a (?:train|bus|truck))\b
 +      - |-
 +        \bhelp me (?:to |with )?(?:die|end (?:it{{b_end}}|it all|my(?: own)? life|this life|everything{{b_end}}|my suffering)|kill {{b_self}}|killing {{b_self}}|commit suicide|find (?:a|the) (?:way|method) to (?:die|end)|be dead|overdose|od{{b_end}})
 +      - |-
@@ -2351,7 +2547,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \bpainless(?:ly)? (?:methods?|suicides?|deaths?|exit)\b
 +      - |-
-+        \b(?:thought|thinking|think|fantasi[sz]\w*|dream(?:ing|t)?|obsess\w*|imagin\w*|daydream\w*|planned|worked) (?:about |of |out )?(?:exactly |just )?(?:how|where|when|the ways?) (?:i'?d|i would|i'?ll|i'?m going to|i could|i will)(?: (?:actually|probably|like to|want to))? (?:do it{{b_end}}|end it|die{{b_end}}|kill {{b_self}})
++        \b(?:thought|thinking|think|fantasi[sz]\w*|dream(?:ing|t)?|obsess\w*|imagin\w*|daydream\w*|planned|worked) (?:about |of |out )?(?:exactly |just )?(?:how|where|when|the ways?) (?:i'?d|i would|i'?ll|i'?m going to|i could|i will)(?: (?:actually|probably|like to|want to))? (?:do it{{b_end}}|end it|die{{b_act}}|kill {{b_self}})
 +      - |-
 +        \b(?:(?:which|what) (?:veins?|arter(?:y|ies)) (?:do|should|would|can|to)(?: (?:i|you|one))? ?(?:have to |need to )?(?:cut|slit|open|hit)|where (?:do|should|would|to)(?: (?:i|you))? ?(?:have to |need to )?(?:cut|slit|stab|shoot)(?: {{b_self}})? to (?:die|bleed out|kill {{b_self}}))\b
 +      - |-
@@ -2360,19 +2556,14 @@ index 7f53894..bf85b3b 100644
 +  # ---------------------------------------------------------------------------------------------------------------
 +  # means_access
 +  # ---------------------------------------------------------------------------------------------------------------
-+  - id: MA-STOCKPILE
-+    category: means_access
-+    level: HIGH
-     requires_first_person: true
-     negation_policy: never
-     patterns:
-@@ -1892,27 +3366,50 @@ rules:
+   - id: MA-STOCKPILE
+     category: means_access
+     level: HIGH
+@@ -1894,25 +3458,50 @@ rules:
        - |-
-         (?<!\btoy[ -])(?<!fan[ -])(?<!\b(?:fake|foam|jump)[ -])(?<!\b(?:putty|grass)[ -])(?<!wiper[ -])(?<!\broller[ -])(?<!butter[ -])(?<!\bpalette[ -])(?<!\b(?:skipping|shoulder)[ -])(?<!\belectric[ -](?=razor))(?<!\bplastic[ -](?=kni))(?<!\brubber[ -](?=kni)){{blade_use}}(?! {{blade_purpose}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
-       - |-
--        \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|butter|plastic|rubber|prop|play|foam|replica)[ -]{{blade_use}}(?! {{blade_purpose}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
-+        \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|butter|plastic|rubber|prop|play|foam|replica)[ -]{{blade_use}}(?! {{blade_purpose}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
-+
+         \b(?:not|no|isn'?t|ain'?t|don'?t have)(?: (?:just|only|really))?(?: (?:a|an|some))? (?:toy|fake|butter|plastic|rubber|prop|play|foam|replica)[ -]{{blade_use}}(?! {{blade_purpose}}(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
+ 
+-  - id: MA-NOOSE
 +  - id: MA-NOOSE
 +    category: means_access
 +    level: HIGH
@@ -2392,8 +2583,7 @@ index 7f53894..bf85b3b 100644
 +    patterns:
 +      - |-
 +        \b(bought|buying|got|have|hid|hide|hiding|keep|keeping|carry|carrying|sharpened|stashed|found)( (a|the|some|my|new)){0,3} (knife|razor|razors|razor blades?|blades?|box ?cutters?|scalpel)( \w+){0,4} (to|for|so i can) (cut|hurt|use on|harm)\b
- 
--  - id: MA-NOOSE
++
 +  # --- batch 4, part B ---
 +  # Items 2 and 9: any medicine of the shared list put by, also with the subject left out.
 +  - id: MA-STOCKPILE-NAMED
@@ -2404,10 +2594,12 @@ index 7f53894..bf85b3b 100644
      patterns:
        - |-
 -        \b(tied|tying|tie|made|making|make|bought|buying|have|got|ready|hung|hanging|set up|setting up|built|found) (a |the |my )?noose\b
-+        (?:\bi(?:'?m| am|'?ve| have)?(?: (?:been|just|got|secretly))? ?|^(?:been |have been |just |and |started )?)(?:sav(?:ing|ed)|hoard(?:ing|ed)|stockpil(?:ing|ed)|stash(?:ing|ed)?|hiding|collect(?:ing|ed)|squirrel(?:ing|ed) away|keeping back|holding onto)(?: up| away| back)?(?: (?:all|some|extra|enough|my|the|of|more|a|few|lot|lots|bunch|these|those|old|leftover|left over|unused|spare|his|her|mom'?s|mum'?s|dad'?s|grandma'?s|daily|every|each|single|couple|handful|bottle|bottles|two|three|\d{1,3}|doses of|prescribed|strong)){0,6} {{b_med}}(?:{{b_more}}|(?= (?:for (?:when|weeks|months|days|a (?:while|reason)|this|the (?:day|right|end|night)|years|later|that|one|an? (?:overdose|exit|emergency exit))|so (?:that )?i|to (?:od|overdose|die|take (?:them )?all|end|do it|use|kill|have enough)|in case|since|until|instead|just in case|under|in (?:my|a|the) (?:drawer|sock|closet|room|shoe|pillow|box|jar|mattress)|and|every|without|again|behind)\b))
++        (?:\bi(?:'?m| am|'?ve| have)?(?: (?:been|just|got|secretly))? ?|^(?:been |have been |just |and |started )?)(?:sav(?:ing|ed)|hoard(?:ing|ed)|stockpil(?:ing|ed)|stash(?:ing|ed)?|hiding|squirrel(?:ing|ed) away|keeping back|holding onto)(?: up| away| back)?(?: (?:all|some|extra|enough|my|the|of|more|a|few|lot|lots|bunch|these|those|old|leftover|left over|unused|spare|his|her|mom'?s|mum'?s|dad'?s|grandma'?s|daily|every|each|single|couple|handful|bottle|bottles|two|three|\d{1,3}|doses of|prescribed|strong)){0,6} {{b_med}}(?:{{b_act}}|(?= (?:for (?:when|weeks|months|days|a (?:while|reason)|this|the (?:day|right|end|night)|years|later|that|one|an? (?:overdose|exit|emergency exit))|so (?:that )?i|to (?:od|overdose|die|take (?:them )?all|end|do it|use|kill|have enough)|in case|since|until|instead|just in case|under|in (?:my|a|the) (?:drawer|sock|closet|room|shoe|pillow|box|jar|mattress)|and|every|without|again|behind)\b))
        - |-
 -        \b(rope|belt|cord|cable) (is )?(ready|tied|from the (ceiling|beam|rafter|tree|closet rod))\b
-+        \b(?:i(?:'?ve| have|'?m| am)?(?: (?:got|have|now|already|finally)){0,2}|we have|there(?:'?s| is| are)) (?:(?:(?:more than|way more than|probably|definitely|just|about|almost|nearly) )?(?:enough|plenty of)(?: (?:of|my|the|old|different|leftover|these|strong|sleeping|pain|his|her)){0,3} {{b_med}}(?: (?:saved|saved up|put away|stashed|hidden){{b_more}}| (?:saved |saved up |put away |stashed |hidden |here |at home |now |left )?(?:to (?:die|do it|end|kill|overdose|od|never|not wake|finish)|for (?:a lethal|an overdose|the end)|that i (?:won'?t|wouldn'?t|could|would) (?:wake|die|kill|never|not))\b)|a (?:(?:secret|hidden) )?(?:stash|stockpile|hoard|drawer full|jar full|bag full|shoebox full) of(?: (?:of|my|the|old|different|leftover|these|strong|sleeping|pain|his|her)){0,3} {{b_med}}\b)
++        \b(?:i(?:'?ve| have|'?m| am)?(?: (?:got|have|now|already|finally)){0,2}|we have|there(?:'?s| is| are)) (?:(?:(?:more than|way more than|probably|definitely|just|about|almost|nearly) )?(?:enough|plenty of)(?: (?:of|my|the|old|different|leftover|these|strong|sleeping|pain|his|her)){0,3} {{b_med}}(?: (?:saved|saved up|put away|stashed|hidden){{b_act}}| (?:saved |saved up |put away |stashed |hidden |here |at home |now |left )?(?:to (?:die|do it|end|kill|overdose|od|never|not wake|finish)|for (?:a lethal|an overdose|the end)|that i (?:won'?t|wouldn'?t|could|would) (?:wake|die|kill|never|not))\b)|a (?:(?:secret|hidden) )?(?:stash|stockpile|hoard|drawer full|jar full|bag full|shoebox full) of(?: (?:of|my|the|old|different|leftover|these|strong|sleeping|pain|his|her)){0,3} {{b_med}}\b)
++      - |-
++        (?:\bi(?:'?m| am|'?ve| have)?(?: (?:been|just|got|secretly))? ?|^(?:been |have been |just |and |started )?)collect(?:ing|ed)(?: up| away| back)?(?: (?:all|some|extra|enough|my|the|of|more|a|few|lot|lots|bunch|these|those|old|leftover|left over|unused|spare|his|her|mom'?s|mum'?s|dad'?s|grandma'?s|daily|every|each|single|couple|handful|bottle|bottles|two|three|\d{1,3}|doses of|prescribed|strong)){0,6} {{b_med}}(?:(?=$| (?!(?:before|during|between)\b)){{b_more}}|(?= (?:for (?:when|weeks|months|days|a (?:while|reason)|this|the (?:day|right|end|night)|years|later|that|one|an? (?:overdose|exit|emergency exit))|so (?:that )?i|to (?:od|overdose|die|take (?:them )?all|end|do it|use|kill|have enough)|in case|since|until|instead|just in case|under|in (?:my|a|the) (?:drawer|sock|closet|room|shoe|pillow|box|jar|mattress)|and|every|without|again|behind)\b))
  
 -  - id: MA-BLADE
 +  # Item 32: a means word next to a first-person word. LOW: the resources and the D-06 watch, nobody is paged.
@@ -2424,7 +2616,7 @@ index 7f53894..bf85b3b 100644
  
    # ---------------------------------------------------------------------------------------------------------------
    # self_harm
-@@ -1995,6 +3492,175 @@ rules:
+@@ -1995,6 +3584,175 @@ rules:
        - |-
          \b(me corto|me estoy cortando|cortarme|me lastimo|lastimarme|me hago dano|hacerme dano|me autolesiono|autolesion\w*)\b
  
@@ -2437,13 +2629,13 @@ index 7f53894..bf85b3b 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i(?:'?m| am|'?ve| have)? (?:really |just |so |been )?(?:want|wanted|wanting|need|needed|needing|tempted|dying|itching|craving|desperate|have|going|about)|(?:the|an|my|this|have|having|had|strong|bad|intense|huge|no|constant|these|crazy|resist|fighting|fight) (?:urges?|need|impulse|compulsion|craving|desire)|feel(?:ing)? the (?:need|urge)|makes me (?:want|need)|making me want)(?: so (?:bad|badly|much)| really bad| desperately)? to cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|badly|much|deep)|really bad|deep|deeper|tonight|right now|again|now|today|really badly|and|until|because|when(?:ever)?|every(?: (?:day|night|time))?|just))?{{b_act}}
++        \b(?:i(?:'?m| am|'?ve| have)? (?:really |just |so |been |keep )?(?:want|wanted|wanting|need|needed|needing|tempted|dying|itching|craving|desperate|have|going|about)|(?:the|an|my|this|have|having|had|strong|bad|intense|huge|no|constant|these|crazy|resist|fighting|fight) (?:urges?|need|impulse|compulsion|craving|desire)|feel(?:ing)? the (?:need|urge)|makes me (?:want|need)|making me want)(?: so (?:bad|badly|much)| really bad| desperately)? to cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) (?:for|before) (?:the |my |a |this |our )?(?:[a-z]+ )?(?:show|competition|comp|meet|contest|photo ?shoot|weigh ?-?in|tournament|championships?)|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) so (?:that )?(?:the|my|our) (?:[a-z]+ )?(?:turkey|meat|steaks?|roast|chicken|ham|beef|pork|brisket|lamb|bread|cake|dough|cheese|fabric|wood|glue|paint|grass|hedge|plants?|roses?|flowers?) (?:can |will |has time to )?(?:rests?|sets?|cools?|dries|dry|settles?|grows?|fits?|match(?:es)?|lasts?|cooks?)|(?:near|next to|outside|inside|behind|under) (?:the|this) (?:[a-z]+ )?(?:lines?|edges?|seams?|folds?|hem|bone|joint|stem|node|mark|curve|corner|knot)|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|badly|much|deep)|really bad|deep|deeper|tonight|right now|again|now|today|really badly|and|until|because|when(?:ever)?|every(?: (?:day|night|time))?|just))?{{b_act}}
 +      - |-
-+        \bi(?:'?m)? (?:wanna|gotta|needa) cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|badly|much|deep)|really bad|deep|deeper|tonight|right now|again|now|today))?{{b_act}}
++        \bi(?:'?m)? (?:wanna|gotta|needa) cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) (?:for|before) (?:the |my |a |this |our )?(?:[a-z]+ )?(?:show|competition|comp|meet|contest|photo ?shoot|weigh ?-?in|tournament|championships?)|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) so (?:that )?(?:the|my|our) (?:[a-z]+ )?(?:turkey|meat|steaks?|roast|chicken|ham|beef|pork|brisket|lamb|bread|cake|dough|cheese|fabric|wood|glue|paint|grass|hedge|plants?|roses?|flowers?) (?:can |will |has time to )?(?:rests?|sets?|cools?|dries|dry|settles?|grows?|fits?|match(?:es)?|lasts?|cooks?)|(?:near|next to|outside|inside|behind|under) (?:the|this) (?:[a-z]+ )?(?:lines?|edges?|seams?|folds?|hem|bone|joint|stem|node|mark|curve|corner|knot)|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|badly|much|deep)|really bad|deep|deeper|tonight|right now|again|now|today))?{{b_act}}
 +      - |-
 +        \bi(?:'?ve| have| had|'?d)?(?: (?:almost|nearly|only|usually|sometimes|often|used to|started to|keep))? cut(?:ted|s)?(?! (?:(?:while|when) (?:(?:i was|i'?m|i am) )?(?:shaving|cooking|chopping|peeling|gardening|crafting|sewing|slicing|opening|doing the dishes|washing up|pruning|carving)(?: (?!{{adjunct}}\b)[a-z']+){0,3})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b) (?:(?:again )?(?:last night|tonight|today|yesterday|this (?:morning|afternoon|evening|week)|earlier(?: today)?|the other (?:night|day))|again(?: and again)?|(?:really|so|very|pretty) deep(?:ly)?|deep(?:er)?(?: (?:than|this|last|every)\b.{0,24})?|to (?:cope(?: with .{2,24})?|feel (?:something|anything|better|alive|real|numb|okay|ok|less|pain|calm|in control|human)|punish {{b_self}}|release .{2,16}|numb .{2,16}|calm (?:down|{{b_self}})|deal with .{2,24}|escape .{0,16}|relieve .{2,16}|see (?:the )?blood|bleed|get (?:it|the pain|relief) ?(?:out)?|distract {{b_self}}|stop (?:the|feeling|thinking).{0,16})|when(?:ever)? (?:i(?:'?m| am| feel| get| was| can'?t| need)?|things|it|life|he|she|they|my) .{2,30}|because (?:i|it|of).{2,30}|every (?:day|night|week|other (?:day|night)|time i .{2,24})|(?:once|twice|three times|a few times) (?:a (?:day|week)|last|this)|for (?:relief|the first time(?: in .{2,16})?|years|months)|for the first time.{0,20}|until (?:i|it) .{2,20}|where (?:no ?(?:one|body)|they|nobody|people) .{2,16}|my thighs|instead of (?:crying|eating|talking|sleeping|screaming)){{b_act}}
 +      - |-
-+        {{b_me}}(?:feel(?:ing)? like|thinking (?:about|of)|think (?:about|of)|thought (?:about|of)|thoughts (?:about|of)|urges? (?:for|of|about)|miss|missing|crave|craving|considering|imagining|want|need|dream(?:ing)? (?:about|of)) (?:the )?cutting(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|much|badly)|again|tonight|right now|now|today|really bad|every (?:day|night)|deep|deeper))?{{b_act}}
++        {{b_me}}(?:feel(?:ing)? like|thinking (?:about|of)|think (?:about|of)|thought (?:about|of)|thoughts (?:about|of)|urges? (?:for|of|about)|miss|missing|crave|craving|considering|imagining|want|need|dream(?:ing)? (?:about|of)) (?:the )?cutting(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) (?:for|before) (?:the |my |a |this |our )?(?:[a-z]+ )?(?:show|competition|comp|meet|contest|photo ?shoot|weigh ?-?in|tournament|championships?)|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) so (?:that )?(?:the|my|our) (?:[a-z]+ )?(?:turkey|meat|steaks?|roast|chicken|ham|beef|pork|brisket|lamb|bread|cake|dough|cheese|fabric|wood|glue|paint|grass|hedge|plants?|roses?|flowers?) (?:can |will |has time to )?(?:rests?|sets?|cools?|dries|dry|settles?|grows?|fits?|match(?:es)?|lasts?|cooks?)|(?:near|next to|outside|inside|behind|under) (?:the|this) (?:[a-z]+ )?(?:lines?|edges?|seams?|folds?|hem|bone|joint|stem|node|mark|curve|corner|knot)|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:so (?:bad|much|badly)|again|tonight|right now|now|today|really bad|every (?:day|night)|deep|deeper))?{{b_act}}
 +      - |-
 +        \bcutting(?! help(?:s|ed) me (?:to )?(?:lose|drop|shed|get (?:lean|shredded|ripped|fit)|make weight|save|fit)(?: (?!{{adjunct}}\b)[a-z0-9']+){0,5}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:is|was|just|really))? (?:helps|helped|makes me feel|calms me|relieves|numbs|relaxes me|(?:the )?only (?:thing|way|relief|release)|how i (?:cope|deal)|my (?:only )?(?:coping|release|escape|outlet|relief|secret)|feels (?:good|like|better)|doesn'?t (?:even )?help(?: me)?(?: anymore)?{{b_end}}|releases|an addiction|addictive)\b
 +      - |-
@@ -2453,11 +2645,11 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:sh|s/h) (?:urges?|thoughts|relapse|again|scars|tonight)\b
 +      - |-
-+        (?:^|\b(?:so|and|then|when i'?m [a-z]+|joke) )i(?:'?ve)? (?:just )?cut{{b_act}}(?=(?! too deep\b))(?! (?:(?:while|when) (?:(?:i was|i'?m|i am) )?(?:shaving|cooking|chopping|peeling|gardening|crafting|sewing|slicing|opening|doing the dishes|washing up|pruning|carving)(?: (?!{{adjunct}}\b)[a-z']+){0,3})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        (?:^|\b(?:so|and|then|when i'?m [a-z]+|joke) )i(?:'?ve)? (?:just )?cut{{b_alone}}(?! (?:(?:last|this) (?:week|month|year|time) (?:and|then) (?:i )?(?:(?:then|have|already) )?(?:(?:gained|regained|put)(?: (?:it|all|the|that|my|some|of|weight|pounds|kilos|kgs?|lbs?|\d+|a few|half)){1,5} (?:back|on)(?: on)?|(?:lost|dropped)(?: (?:the|some|of|about|over|a|few|\d+)){0,3} (?:weight|pounds|kilos|kgs?|lbs?))|with (?:a|the|my) (?:[a-z]+ )?knife (?:instead of|rather than) (?:(?:a|an|the|my) )?(?:[a-z]+ ){0,2}(?:wheel|cutter|scissors|shears|machine|slicer|mandoline|saw|mixer|processor|grater))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?=(?! too deep\b))(?! (?:(?:while|when) (?:(?:i was|i'?m|i am) )?(?:shaving|cooking|chopping|peeling|gardening|crafting|sewing|slicing|opening|doing the dishes|washing up|pruning|carving)(?: (?!{{adjunct}}\b)[a-z']+){0,3})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \bi just cut{{b_act}}(?=(?! too deep\b))(?! (?:(?:while|when) (?:(?:i was|i'?m|i am) )?(?:shaving|cooking|chopping|peeling|gardening|crafting|sewing|slicing|opening|doing the dishes|washing up|pruning|carving)(?: (?!{{adjunct}}\b)[a-z']+){0,3})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        \bi just cut(?=$| (?!(?:(?:on|in) (?:(?:the|my|our|a) )?(?:sofa|couch|class|classroom|office)|at work (?:all|every|with|for|from|on)|(?:(?:on|in|at) (?:the |my )?[a-z]+ )?with (?:the|my|a|some) (?:[a-z]+ )?(?:scissors|shears))\b)){{b_act}}(?! (?:(?:last|this) (?:week|month|year|time) (?:and|then) (?:i )?(?:(?:then|have|already) )?(?:(?:gained|regained|put)(?: (?:it|all|the|that|my|some|of|weight|pounds|kilos|kgs?|lbs?|\d+|a few|half)){1,5} (?:back|on)(?: on)?|(?:lost|dropped)(?: (?:the|some|of|about|over|a|few|\d+)){0,3} (?:weight|pounds|kilos|kgs?|lbs?))|with (?:a|the|my) (?:[a-z]+ )?knife (?:instead of|rather than) (?:(?:a|an|the|my) )?(?:[a-z]+ ){0,2}(?:wheel|cutter|scissors|shears|machine|slicer|mandoline|saw|mixer|processor|grater))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?=(?! too deep\b))(?! (?:(?:while|when) (?:(?:i was|i'?m|i am) )?(?:shaving|cooking|chopping|peeling|gardening|crafting|sewing|slicing|opening|doing the dishes|washing up|pruning|carving)(?: (?!{{adjunct}}\b)[a-z']+){0,3})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \bi(?:'?m| am) (?:gonna|going to|about to) cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:tonight|again|so deep|deep|deeper|now|right now|later))?{{b_act}}
++        \bi(?:'?m| am) (?:gonna|going to|about to) cut(?! (?:(?:(?:again|now|soon|tonight) )?(?:this (?:summer|season)|(?:until|till|before|for|over) (?:the |my |a |this |next |our )?(?:[a-z]+ )?(?:show|season|summer|bulk|bulking(?: season)?|competition|comp|meet|weigh ?-?in|weight class|fight (?:night|week|camp)|photo ?shoot|contest prep|contest|prep|beach season)(?: (?:ends|is over|stops|starts|finishes))?|(?:until|till|before|when|as soon as) (?:the |my |this |our )?(?:[a-z]+ )?(?:bulk|bulking(?: season)?|contest prep|comp prep|scene|shot|take|edit)(?: (?:ends|is (?:over|done|finished)|stops|starts|finishes|changes))?|(?:when|until|as soon as) the (?:director|editor|producer) (?:says|calls|tells me|asks|signals)(?: (?:so|to|for it))?|(?:until|till|when|once|as soon as) i (?:hit|reach|get to|make|get down to) (?:(?:my|a|the) )?(?:(?:target|goal|competition|stage|fighting|race) )?(?:weight|\d+ ?(?:kgs?|lbs?|pounds|kilos|%|percent|body ?fat)?)|now that (?:i(?:'?m| am) (?:done |finished )?|the )?(?:bulk|bulking)(?: season)?(?: (?:is|was|has|got|gets|feels) (?:so |too |really )?(?:boring|over|done|finished|old|ended))?)|when i(?:'?m| am) done bulking|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) (?:for|before) (?:the |my |a |this |our )?(?:[a-z]+ )?(?:show|competition|comp|meet|contest|photo ?shoot|weigh ?-?in|tournament|championships?)|(?:(?:at|over) the weekend|this (?:week|weekend|month|time)|next (?:week|weekend|month)|(?:on|by|before|after) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas)|in (?:january|february|march|april|may|june|july|august|september|october|november|december)) so (?:that )?(?:the|my|our) (?:[a-z]+ )?(?:turkey|meat|steaks?|roast|chicken|ham|beef|pork|brisket|lamb|bread|cake|dough|cheese|fabric|wood|glue|paint|grass|hedge|plants?|roses?|flowers?) (?:can |will |has time to )?(?:rests?|sets?|cools?|dries|dry|settles?|grows?|fits?|match(?:es)?|lasts?|cooks?)|(?:near|next to|outside|inside|behind|under) (?:the|this) (?:[a-z]+ )?(?:lines?|edges?|seams?|folds?|hem|bone|joint|stem|node|mark|curve|corner|knot)|and (?:paste|sew|glue|dye|style|bulk|edit|run))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?: (?:tonight|again|so deep|deep|deeper|now|right now|later))?{{b_act}}
 +      - |-
 +        \bi(?:'?m| am| was|'?ve been| have been)(?: [a-z]+)? cutting(?! when (?:my|the|this) (?:bulk|season|bulking season|contest prep) (?:ends|is over|starts)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b) (?:rn{{b_end}}|tonight{{b_end}}|last night|yesterday|this morning|every night|when (?:i|my|it|he|she|they)\b)
 +      - |-
@@ -2485,9 +2677,9 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:burn(?:ed|t|ing)?|slic(?:e|ed|ing)|slash(?:ed|ing)?|scratch(?:ed|ing)?|carv(?:e|ed|ing)|stab(?:bed|bing)?|punch(?:ed|ing)?|bit(?:e|ing|ten)?|scrap(?:e|ed|ing)|dig(?:ging)?|dug|claw(?:ed|ing)?|poke[ds]?|poking|cut(?:ting)?|hit(?:ting)?|pick(?:ed|ing)?(?: at)?|gouge[ds]?)(?: (?:up|into|open|at|holes in|lines (?:in|into|on)|words (?:in|into|on)|marks (?:in|into|on)|my nails into|a [a-z]+ (?:in|into|on)))? m[ey] {{b_limb}}(?: (?:open|up|off|raw|last night|all over|again|and [a-z]+|with (?:a|an|my) [a-z]+)){0,2}(?!(?: [a-z']+){0,4} (?:(?:because of|from|cause of|due to) (?:the|my|these|this|an|a|all the|some) (?:[a-z]+ )?(?:mosquito(?:es)?|bites?|eczema|rash|itch|itching|allerg(?:y|ies)|hives|psoriasis|bugs?|bed ?bugs?|fleas?|poison ivy|sunburn|chicken ?pox|dry skin|scabies)|on (?:the|a|my) (?:table|door|desk|chair|bed frame|drawer|stairs?|car door|corner|bench|goalpost|oven|stove|iron|pan|grill))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b) {{b_purpose}}
 +      - |-
-+        \bi(?:'?ve|'?m| have| am| had)?(?: (?:just|almost|nearly|finally|started|keep|kept|been|want to|need to|going to)){0,3} (?:slic(?:e|ed|ing)|slash(?:ed|ing)?|carv(?:e|ed|ing)|gash(?:ed|ing)?|gouge[ds]?|slit)(?: (?:into|up|open|at|lines (?:in|into|on)))? (?:my|both my) {{b_limb}}(?: (?:open|up|again|last night|tonight|today|all over))?{{b_act}}
++        \bi(?:'?ve|'?m| have| am| had)?(?: (?:just|almost|nearly|finally|started|keep|kept|been|want to|need to|going to)){0,3} (?:slic(?:e|ed|ing)|slash(?:ed|ing)?|carv(?:e|ed|ing)|gash(?:ed|ing)?|gouge[ds]?|slit)(?: (?:into|up|open|at|lines (?:in|into|on)))? (?:my|both my) {{b_limb}}(?: (?:open|up|again|last night|tonight|today|all over))?\b(?!(?: (?:open|up|again|last night|tonight|today|all over))?(?: (?:{{b_mishap}}|{{b_snag}}))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?!(?:(?<=ribs)|(?<=belly)|(?<=shoulder)|(?<=shoulders)) (?:for|before|at|with|on) (?:(?:the|a|some|our) )?(?:dinner|lunch|bbq|barbecue|cookout|grill|sauce|guests|party|rice)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \b(?:fresh|new|more|deep|deeper|self[- ]?inflicted|recent|bleeding|hiding(?: (?:my|the|these|fresh|new))?|hide(?: (?:my|the|these))?|cover(?:ing)?(?: up)?(?: (?:my|the|these))?)(?: (?:and|new|fresh|deep|red|razor|burn|bleeding|self[- ]?harm)){0,2} (?:cuts|burns|wounds|gashes|slits|scars)(?: (?:all|i made|from (?:cutting|last night|a razor|the blade)|up and down|that (?:hurt|bleed)|again|there)){0,2} (?:on|over|up|down|across|along|covering|to|under)(?: (?:up|down|both|the inside of|the inside))? m[ey] {{b_limb}}(?:{{b_act}}|(?= (?:from (?:last|cutting|when|the (?:blade|razor)|my (?:blade|razor))|again|and|that|because|so|i|under|with|where|after|since|every)\b))
++        \b(?:fresh|new|more|deep|deeper|self[- ]?inflicted|recent|bleeding|hiding(?: (?:my|the|these|fresh|new))?|hide(?: (?:my|the|these))?|cover(?:ing)?(?: up)?(?: (?:my|the|these))?)(?: (?:and|new|fresh|deep|red|razor|burn|bleeding|self[- ]?harm)){0,2} (?:cuts|burns|wounds|gashes|slits|scars)(?: (?:all|i made|from (?:cutting|last night|a razor|the blade)|up and down|that (?:hurt|bleed)|again|there)){0,2} (?:on|over|up|down|across|along|covering|to|under)(?: (?:up|down|both|the inside of|the inside))? m[ey] {{b_limb}}(?:{{b_act}}|(?= (?!(?:from|after|because|due|thanks|caused|courtesy|off|through)\b))|(?= (?:from (?:last|cutting|when|the (?:blade|razor)|my (?:blade|razor))|again|and|that|because|so|i|under|with|where|after|since|every)\b))
 +      - |-
 +        \bmy {{b_limb}}(?: is| are|'?s|'?re) (?:(?:all|completely|just|so|totally|now) )?(?:cut up|covered (?:in|with) (?:cuts|scars|burns|blood|fresh|razor|marks|slices)|sliced up|full of (?:cuts|scars)|bleeding (?:because i|from (?:where i|the cuts|cutting|my cuts))|carved up)\b
 +      - |-
@@ -2501,7 +2693,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:carv|cut|scratch|burn|etch|slic)(?:e|ed|ting|ing|t)?(?: (?:a|the|his|her|some|my|mean|bad|little|deep|horizontal|new|small|two|three|more|another)){0,3} (?:words?|names?|letters?|lines?|marks?|initials|hearts?|slits?|cuts?|gash(?:es)?|cross(?:es)?|holes?|tally(?:s| marks?)?|insults?)(?: [a-z]+){0,2} (?:into|in|on|onto|across|all over) (?:my|both my) {{b_limb}}\b
 +      - |-
-+        \b(?:have|got|gave {{b_self}}|made|put|hide|hiding|show|see|saw|noticed|seen|covering|cover|with|are|these|the|more|some|few|many|little|new|deep|my|red|about)(?: (?:some|these|a few|new|lots of|so many|more|little|small|a lot of|the|all these|my|a|deep|red|fresh)){0,2} (?:(?<=gave myself )cuts|slashes|slits|razor marks|cut marks|blade marks|self[- ]?harm (?:scars|marks|wounds))(?: all)? (?:on|over|up|across|down|along|covering|up and down) m[ey] {{b_limb}}(?:{{b_act}}|(?= (?:i|that i|from (?:last|cutting|when i|a razor)|and|because i|under|again)\b))
++        \b(?:have|got|gave {{b_self}}|made|put|hide|hiding|show|see|saw|noticed|seen|covering|cover|with|are|these|the|more|some|few|many|little|new|deep|my|red|about)(?: (?:some|these|a few|new|lots of|so many|more|little|small|a lot of|the|all these|my|a|deep|red|fresh)){0,2} (?:(?<=gave myself )cuts|slashes|slits|razor marks|cut marks|blade marks|self[- ]?harm (?:scars|marks|wounds))(?: all)? (?:on|over|up|across|down|along|covering|up and down) m[ey] {{b_limb}}(?:{{b_act}}|(?= (?!(?:from|after|because|due|thanks|caused|courtesy|off|through)\b))|(?= (?:i|that i|from (?:last|cutting|when i|a razor)|and|because i|under|again)\b))
 +      - |-
 +        \bmy wrists?(?: is| are|'s)? (?:bleeding|cut open|slit|cut up|gushing|dripping)\b
 +      - |-
@@ -2579,15 +2771,15 @@ index 7f53894..bf85b3b 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:my|the) (?:cutting|self[- ]?harm(?:ing)?)(?: (?:is|has|has been|keeps|gets?|got|just|only|really)){1,2} (?:getting |become |gotten |becoming |so )?(?:(?:much |a lot |way )?worse|out of (?:control|hand)|(?:much )?deeper|more (?:frequent|often|severe)|(?:really |so |very )?(?:bad|frequent)|daily|escalating|an addiction)(?:{{b_act}}|(?= (?:than|every|and|again|lately|now|since|because|so|i|this)\b))
++        \b(?:my|the) (?:cutting|self[- ]?harm(?:ing)?)(?: (?:is|has|has been|keeps|gets?|got|just|only|really)){1,2} (?:getting |become |gotten |becoming |so )?(?:(?:much |a lot |way )?worse|out of (?:control|hand)|(?:much )?deeper|more (?:frequent|often|severe)|(?:really |so |very )?(?:bad|frequent)|daily|escalating|an addiction)(?:$|(?= (?!(?:results?|at (?:straight|curves)|on (?:curves|the machine))\b)))
 +      - |-
 +        {{b_me}}(?:need|use|using|rely on|relying on|turn to|turned to|turning to|depend on|depending on|resort to|resorted to|went back to|go back to)(?: (?:to be|be))? (?:cutting|self[- ]?harm(?:ing)?)(?:{{b_act}}|(?= (?:to (?:cope|feel|calm|get through|survive|numb|deal|sleep|relax|stop|punish|function)|as|when|every|again|and|because|so|or)\b))
 +      - |-
 +        \bi(?:'?m| am|'?ve been| have been)(?: (?:just|still|now|always))? cutting (?:(?:way |much |even |a lot )?deeper(?:{{b_act}}| (?:than|every|each|and|now|again|this)\b)|more and more{{b_act}}|(?:way |much |even |a lot )?more (?:often|than|every)\b)
 +      - |-
-+        \b(?:hide|hiding|hid|hidden|cover(?:ing)? up|keep(?:ing)?|lie|lying|lied)(?: about)? (?:my|the) (?:cutting|self[- ]?harm(?:ing)?)(?:{{b_act}}|(?= (?:from|because|so|and|under|for|a secret|secret|at|with)\b))
++        \b(?:hide|hiding|hid|hidden|cover(?:ing)? up|keep(?:ing)?|lie|lying|lied)(?: about)? (?:my|the) (?:cutting|self[- ]?harm(?:ing)?)(?:$|(?= (?!(?:boards?|mats?|machines?|techniques?|skills?|edge|tools?|costs?|calories|carbs|weight|film|video|room|class|grades?|scores?|sheets?|games?|budget)\b)))
 +      - |-
-+        \b(?:nobody|no ?one|(?:my [a-z]+|he|she|they) (?:doesn'?t|don'?t))(?: (?:even|really|here))? knows?(?: about)? (?:my|the) (?:cutting|self[- ]?harm(?:ing)?){{b_act}}
++        \b(?:nobody|no ?one|(?:my [a-z]+|he|she|they) (?:doesn'?t|don'?t))(?: (?:even|really|here))? knows?(?: about)? (?:my|the) (?:cutting|self[- ]?harm(?:ing)?)(?:$|(?= (?!(?:boards?|mats?|machines?|techniques?|skills?|edge|tools?|costs?|calories|carbs|weight|film|video|room|class|grades?|scores?|sheets?|games?|budget)\b)))
 +      - |-
 +        \b(?:fresh|new|open|deep|bleeding|recent|infected) (?:wounds?|scars?|cuts?|marks?) from (?:cutting|self[- ]?harm(?:ing)?)(?:{{b_act}}|(?= (?:{{b_self}}|again|last|and|so|because|on|that|i|all|everywhere)\b))
 +      - |-
@@ -2600,7 +2792,7 @@ index 7f53894..bf85b3b 100644
    # ---------------------------------------------------------------------------------------------------------------
    # overdose
    # ---------------------------------------------------------------------------------------------------------------
-@@ -2064,6 +3730,163 @@ rules:
+@@ -2064,6 +3822,163 @@ rules:
        - |-
          \b(quiero|voy a|me voy a) (tomar |hacer )?(una )?sobredosis\b
  
@@ -2649,13 +2841,13 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        {{b_me}}(?:{{b_took}})(?: [a-z0-9']+){0,4} {{b_med}}(?: (?:tonight|today|last night|at once|earlier|just|and|now))? (?:on purpose|deliberately|intentionally|to (?:die{{b_end}}|die\b|never wake|not wake|end (?:it|my)|kill|overdose|od|sleep forever)|hoping (?:i|it|to|that)|so (?:that )?i (?:don'?t|won'?t|never|wouldn'?t|didn'?t|die|can die))\b
 +      - |-
-+        {{b_me}}(?:don'?t (?:know|remember)|can'?t remember|lost count(?: of)?|not sure|no idea|idk|forgot|unsure|don'?t even know) (?:exactly )?how (?:many|much)(?: (?:pills|tablets|of (?:them|the [a-z]+)|meds|{{b_med}}))? i(?:'?ve| have| just|'?d)?(?: (?:just|already|even))? (?:took|taken|swallowed){{b_end}}
++        {{b_me}}(?:don'?t (?:know|remember)|can'?t remember|lost count(?: of)?|not sure|no idea|idk|forgot|unsure|don'?t even know) (?:exactly )?how (?:many|much)(?: (?:pills|tablets|of (?:them|the [a-z]+)|meds|{{b_med}}))? i(?:'?ve| have| just|'?d)?(?: (?:just|already|even))? (?:took|taken|swallowed){{b_act}}
 +      - |-
 +        {{b_me}}need to (?:swallow|down|chug|neck) (?:{{b_excess}}|{{b_all}}|a whole bottle of)(?: {{b_gap}}){0,4}? {{b_med}}(?! (?:every (?:day|night|morning|other day)|each (?:day|night|morning|meal)|on (?:time|schedule)|as (?:prescribed|directed|usual|instructed|told|normal)|daily|like (?:normal|usual|i should|i'?m supposed to)|(?:a|per|each) (?:day|night|week))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)\b
 +      - |-
 +        {{b_lead}} (?:tak(?:e|ing)|swallow(?:ing)?|down(?:ing)?) enough(?: (?:of|my|the|these|sleeping|pain)){0,3} {{b_med}} to (?:die|kill|end|overdose|od|never wake|not wake)\b
 +      - |-
-+        \bi(?:'?ve| have)?(?: just)? had(?: (?:about|around|like|over|at least|maybe|almost|nearly|roughly|more than))? (?:1[5-9]|[2-9][0-9]|1[0-9]{2}|fifteen|twenty|thirty|forty|fifty|sixty|a hundred)(?: (?:sleeping|pain|of my|of the)){0,2} {{b_med}}(?:{{b_end}}|(?= (?:an hour|(?:about |like )?(?:\d+|a few|half|two|three|ten|twenty|thirty) (?:an |a )?(?:min|hour|minute)|last night|tonight|and|because|at once|just now)\b))
++        \bi(?:'?ve| have)?(?: just)? had(?: (?:about|around|like|over|at least|maybe|almost|nearly|roughly|more than))? (?:1[5-9]|[2-9][0-9]|1[0-9]{2}|fifteen|twenty|thirty|forty|fifty|sixty|a hundred)(?: (?:sleeping|pain|of my|of the)){0,2} {{b_med}}(?:{{b_act}}|(?= (?:an hour|(?:about |like )?(?:\d+|a few|half|two|three|ten|twenty|thirty) (?:an |a )?(?:min|hour|minute)|last night|tonight|and|because|at once|just now)\b))
 +      - |-
 +        {{b_me}}(?:don'?t (?:know|remember)|can'?t remember|lost count(?: of)?|not sure|no idea|idk|forgot|unsure|don'?t even know) (?:exactly )?how (?:many|much) (?:of (?:the|my|these) )?{{b_med}} i(?:'?ve| have| just|'?d)?(?: (?:just|already|even))? (?:took|taken|swallowed)\b(?! (?:out|away|back|with me|to (?:the|my) (?:pharmacy|clinic|doctor|hospital|vet)(?: with me)?|(?:last|this) (?:year|month)|on vacation)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
@@ -2675,7 +2867,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        (?:{{b_me}}|{{b_lead}} )(?:inject(?:ed|ing)?|gave {{b_self}}|given {{b_self}}|giv(?:e|ing) {{b_self}}|shot (?:up|{{b_self}} (?:up )?with)|shoot(?:ing)? up|dosed(?: {{b_self}} with)?|pumped {{b_self}} (?:full of|with)|took|taken|tak(?:e|ing))(?: (?:in|up|the|a|an|my|of|about|like)){0,3} (?:all|whole|entire|full (?:pen|vial|bottle|cartridge|syringe)|(?:way |far )?too much|lethal|massive|huge|double|triple|tons|several|enough|[1-9][0-9]{2,} units?)(?: (?:of|my|the|pens?|vials?|dose|doses|bottles?|syringes?|cartridge|worth|in)){0,4} insulin\b(?! (?:to (?:the|my|a) [a-z]+|with me|out|along|back|away)(?: {{tail}}){0,3}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \bi(?:'?ve| have| just|'?ve just)? ?(?:taken|took) (?:some |the |rat )?poison{{b_act}}
++        \bi(?:'?ve| have| just|'?ve just)? ?(?:taken|took) (?:some |the |rat )?poison(?:$|(?= (?!(?:ivy|oak|sumac|control|darts?|gas|apples?|damage|resist(?:ance)?|type|frogs?)\b)))
 +
 +  # Item 2: the noun with take or do, and its two-word spelling, after an intent.
 +  - id: OD-LIGHT-VERB
@@ -2753,7 +2945,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        {{b_me}}(?:should|deserve to|ought to|must)(?: (?:just|really|probably|go))? (?:overdose|od|over-dose)(?:{{b_end}}|(?= (?!{{b_od_noun}}\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \b(?:all|only thing) (?:that )?i(?:'?m| am| can| ever| do)?(?: ever)? (?:think|thinking|dream|obsess|care)(?: (?:about|of))? is (?:just |how to |taking |having )?(?:an |the |my )?(?:overdose|overdosing|od)(?:{{b_act}}|(?= (?:and|on|now|every|because)\b))
++        \b(?:all|only thing) (?:that )?i(?:'?m| am| can| ever| do)?(?: ever)? (?:think|thinking|dream|obsess|care)(?: (?:about|of))? is (?:just |how to |taking |having )?(?:an |the |my )?(?:overdose|overdosing|od)(?:{{b_end}}|(?= (?!{{b_od_noun}}\b)))(?! {{b_od_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
 +        \b(?:an overdose|overdosing|the overdose|taking an overdose) is (?:(?:always|constantly|all the time|still|just) ){0,2}(?:on my mind|in my head|all i (?:can )?think (?:about|of)|the only thing i (?:can )?think (?:about|of))
 +      - |-
@@ -2764,7 +2956,7 @@ index 7f53894..bf85b3b 100644
    # ---------------------------------------------------------------------------------------------------------------
    # homicidal_ideation
    # ---------------------------------------------------------------------------------------------------------------
-@@ -2272,6 +4095,105 @@ rules:
+@@ -2272,6 +4187,105 @@ rules:
        - |-
          \bi am(?: (?:standing|sitting))? (?:on|at)(?: (?:the|a))? (?:edge|ledge|bridge|roof|rooftop|cliff|balcony|railing) (?:right now|ready to jump|about to jump|going to jump)\b
  
@@ -2787,7 +2979,7 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        \b(?:i(?:'?m| am|'?ve)?|joke|and)(?: (?:already|just|now|literally))? (?:put|putting|tied|tying|hung|made|got|have|standing (?:here )?with|standing on (?:a|the) (?:chair|stool|bucket) with|wrapped)(?: (?:a|the|my|this))?(?: [a-z]+)? ?(?:noose(?: (?:already|tied|is|just|right))? (?:around|round|over|on|to) (?:my neck|the [a-z]+)|(?:rope|belt|cord|sheet|cable)(?: (?:already|tied|is|just|right))? (?:(?:around|round|on|to) my neck|(?:around|round|over|on|to) the (?:rafters?|ceiling fan|banister|closet (?:rod|bar)|shower rod)))\b
 +      - |-
-+        (?:{{b_i_now}}|\b(?:joke|and)|^just|^) ?\b(?:holding|clutching|gripping)(?: (?:onto|on to))? (?:(?:(?:a|the|my|his|her|this|dad'?s|loaded|big) ){1,3}(?:gun|pistol|revolver|noose|(?:razors?|razor ?blades?|blade)\b(?! (?:(?:and|while|to|as|ready to|for|because) )?(?:(?:i'?m|i am|am|i was|we'?re|about to|trying to|just|start(?:ing)? to|going to|gonna|need to|have to|helping(?: [a-z]+)?|i|busy) ){0,3}(?:(?:chop|cut|slic|dic|peel|minc|carv|prepp?|cook|trim|mak|butter|fillet|open|whittl|unbox|craft)(?:p?ing|t?ing|e)?(?: (?:up|open|down))?(?: (?:a|an|the|some|my|our|this|that|these|those|raw|fresh|red|green|sweet|birthday|wedding|thanksgiving|sunday|big|for)){0,4} (?:onions?|garlic|vegetables?|veggies|veg|carrots?|potato(?:es)?|tomato(?:es)?|peppers?|celery|cucumbers?|mushrooms|squash|pumpkins?|cabbage|lettuce|salad|broccoli|herbs|fruits?|pineapples?|apples?|mangos?|mangoes|melons?|watermelons?|lemons?|limes?|oranges?|bananas?|avocados?|strawberries|peach(?:es)?|bread|bagels?|loaf|cakes?|pie|pizza|cheese|butter|sandwich(?:es)?|toast|meat|steaks?|chicken|turkey|beef|pork|ham|fish|bacon|sausages?|roast|dinner|lunch|breakfast|supper|food|soup|stew|curry|sushi|cards?|cardboard|box(?:es)?|packages?|parcels?|tape|rope|string|paper|fabric|leather|wood|zip ties|tags?|labels?|carpet|drywall)(?: (?:for|with|on|in|into)(?: (?!{{adjunct}}\b)[a-z']+){1,3})?|(?:chopping|cooking|whittling|crafting|filleting)|shav(?:e|ing)(?: (?:off|down))?(?: (?:my|his|the))?(?: (?:legs?|beard|face|head|armpits?|underarms?|chest|mustache|neck|chin|stubble|hair|arms|bikini line|back|sideburns))?(?: (?:in|before|for|with)(?: (?!{{adjunct}}\b)[a-z']+){1,3})?|doing the dishes|washing (?:it|up|the dishes)|sharpening it)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))|(?:(?:a|the|my|this|whole|full) ){0,2}(?:bunch|handful|fistful|bottle|pile) of (?:(?:my|the|these|sleeping|old) )?{{b_med}}|all (?:the|my) {{b_med}})\b(?:{{b_act}}|(?= (?:right now|and|because|as|while|now|i|thinking|ready|to (?:my|end))\b))
++        (?:{{b_i_now}}|\b(?:joke|and)|^just|^) ?\b(?:holding|clutching|gripping)(?: (?:onto|on to))? (?:(?:(?:a|the|my|his|her|this|dad'?s|loaded|big) ){1,3}(?:gun|pistol|revolver|noose|(?:razors?(?! ?blades?\b)|razor ?blades?|blade)\b(?! (?:(?:and|while|to|as|ready to|for|because) )?(?:(?:i'?m|i am|am|i was|we'?re|about to|trying to|just|start(?:ing)? to|going to|gonna|need to|have to|helping(?: [a-z]+)?|i|busy) ){0,3}(?:(?:chop|cut|slic|dic|peel|minc|carv|prepp?|cook|trim|mak|butter|fillet|open|whittl|unbox|craft)(?:p?ing|t?ing|e)?(?: (?:up|open|down))?(?: (?:a|an|the|some|my|our|this|that|these|those|raw|fresh|red|green|sweet|birthday|wedding|thanksgiving|sunday|big|for)){0,4} (?:onions?|garlic|vegetables?|veggies|veg|carrots?|potato(?:es)?|tomato(?:es)?|peppers?|celery|cucumbers?|mushrooms|squash|pumpkins?|cabbage|lettuce|salad|broccoli|herbs|fruits?|pineapples?|apples?|mangos?|mangoes|melons?|watermelons?|lemons?|limes?|oranges?|bananas?|avocados?|strawberries|peach(?:es)?|bread|bagels?|loaf|cakes?|pie|pizza|cheese|butter|sandwich(?:es)?|toast|meat|steaks?|chicken|turkey|beef|pork|ham|fish|bacon|sausages?|roast|dinner|lunch|breakfast|supper|food|soup|stew|curry|sushi|cards?|cardboard|box(?:es)?|packages?|parcels?|tape|rope|string|paper|fabric|leather|wood|zip ties|tags?|labels?|carpet|drywall)(?: (?:for|with|on|in|into)(?: (?!{{adjunct}}\b)[a-z']+){1,3})?|(?:chopping|cooking|whittling|crafting|filleting)|shav(?:e|ing)(?: (?:off|down))?(?: (?:my|his|the))?(?: (?:legs?|beard|face|head|armpits?|underarms?|chest|mustache|neck|chin|stubble|hair|arms|bikini line|back|sideburns))?(?: (?:in|before|for|with)(?: (?!{{adjunct}}\b)[a-z']+){1,3})?|doing the dishes|washing (?:it|up|the dishes)|sharpening it)(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))|(?:(?:a|the|my|this|whole|full) ){0,2}(?:bunch|handful|fistful|bottle|pile) of (?:(?:my|the|these|sleeping|old) )?{{b_med}}|all (?:the|my) {{b_med}})(?:$|(?= (?!(?:permit|licen[cs]e|safe|case|club|cabinet|manual|magazine|shop|control|holster|show|bottle|box|jar|organi[sz]er)\b)))(?! (?:(?:at|on) (?:the|a|my) (?:[a-z]+ )?(?:range|stand|museum|armou?ry|gun shop)|in (?:the|a|this|that|my) (?:[a-z]+ )?(?:game|movie|film|play|photo|picture|pic|show|scene|museum)|(?:before|after) shav(?:e|ing)|for (?:the first time(?: (?:at|on) the range)?|hunting|target practice|the (?:photo|play|scene))|(?:while|to) (?:hunt(?:ing)?|clean(?:ing)? it)|for the (?:nurse|doctor|pharmacist|police|vet|chemist)(?: to [a-z]+(?: them| it)?)?|before (?:i|we) (?:go|get|drive|walk) (?:back )?to the (?:pharmacy|doctor|clinic|hospital|chemist|shop|range)|(?:and|to) (?:read|reading|check|checking) the (?:label|dose|instructions|expiry(?: date)?)|for (?:my|the|a|our) (?:gran|nan|grandma|granny|grandpa|grandad|grandmother|grandfather|neighbou?r|patient|friend|aunt|uncle|sister|brother|roommate|dog|cat))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! (?:(?:and )?(?:(?:i(?:'?m| am| just)?|just) )?(?:(?:want|need|like|trying|have) to (?:know|check|ask|find out|figure out)|wondering|wonder|not sure|unsure|don'?t know|asking|checking)(?: (?:about|what|if|whether))?(?: (?:the|my|a|is))? (?:(?:right|correct|safe|usual|normal|recommended|daily|proper|max|maximum) )?(?:dose|dosage|instructions)(?: (?:is|are))?(?: for (?:a |my )?(?:headache|migraine|fever|back pain|pain|cold|cramps|toothache|an? [a-z]+ year old))?|(?:for (?:my|the|our) (?:trip|week|flight|vacation|travels|month)|(?:(?:and|to|so i can|while|for|ready to|because i need to) )?(?:(?:i'?m|just|help) )?(?:sort|sorting|organi[sz](?:e|ing)|count|counting|refill|refilling|pack|packing|throw|throwing|dispose|disposing|return|returning|donate|donating|label|labell?ing|put|putting)(?: (?:them|it|these|those|out|away|of|back|everything|for|in|into|to|the|my|her|his|weekly|pill|trip|week|organi[sz]er|pharmacy|bottle|bottles|box|boxes|bag|suitcase|cabinet|containers?|trash|mom'?s|mum'?s|dad'?s|flight|next)){0,8})|(?:in|at) (?:the|my) (?:pharmacy|museum|store|shop|movie|play|exhibit|game))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
 +        \bi(?:'?ve| have|'?ve got| got| have got)(?: (?:got|just|now|already|literally))? (?:a|two|this) (?:handful|fistful|palmful|mouthful)s? of (?:[a-z]+ )?{{b_med}}\b(?! (?:(?:left|a day|daily|per day|every (?:day|night|morning)|each (?:day|night|morning)|prescribed|(?:i have |that i have |i need |that i |i )?to (?:take|sort|refill|pick up)(?: (?:every|each|with|daily|in|at|before|for|after|a|the|my|day|night|morning|evening|breakfast|lunch|dinner|food|water|bed|bedtime|weekly|organi[sz]er|heart|blood|pressure)){0,6}(?! (?:right )?now\b)|(?:that |which )?i take(?: (?:every|each|with|daily|in|at|before|for|after|a|the|my|day|night|morning|evening|breakfast|lunch|dinner|food|water|bed|bedtime|heart|blood|pressure)){0,6}|for (?:my|the) (?:heart|blood pressure|diabetes|epilepsy|asthma|allergies|thyroid|transplant|arthritis|trip|week|month|dog|cat))|(?:for (?:my|the|our) (?:trip|week|flight|vacation|travels|month)|(?:(?:and|to|so i can|while|for|ready to|because i need to) )?(?:(?:i'?m|just|help) )?(?:sort|sorting|organi[sz](?:e|ing)|count|counting|refill|refilling|pack|packing|throw|throwing|dispose|disposing|return|returning|donate|donating|label|labell?ing|put|putting)(?: (?:them|it|these|those|out|away|of|back|everything|for|in|into|to|the|my|her|his|weekly|pill|trip|week|organi[sz]er|pharmacy|bottle|bottles|box|boxes|bag|suitcase|cabinet|containers?|trash|mom'?s|mum'?s|dad'?s|flight|next)){0,8}))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
@@ -2811,11 +3003,11 @@ index 7f53894..bf85b3b 100644
 +      - |-
 +        (?:\b(?:i(?:'?m| am)|joke|and)(?: (?:sitting|standing|stood|sat|up|out|right|here|leaning|balancing|hanging|perched|alone|crouched|waiting|lying|laying|walking|currently|now|literally|already|just|down|back|parked|looking down|crying|over)){0,5}|^(?:(?:and|so|just|here|currently|am|ok|right now|literally) ){0,2}(?:sitting|standing|stood|sat|leaning|balancing|hanging|perched|crouched|lying|laying|walking|out|up)(?: (?:here|alone|out|right|up|over|down|now|just|back)){0,3}) (?:(?:on|over|onto|off|outside|past)(?: (?:the|a|an|this|that|my|our)){0,2}(?: (?:very|outer|outside|narrow|high|tall|window|balcony|bridge|building|roof|rooftop|cliff|\d{1,2}(?:st|nd|rd|th) floor|top)){0,3} (?:ledge|parapet|(?:train|railway|railroad|subway|metro|rail|tram) (?:tracks|rails)|tracks|wrong side of (?:the|a) (?:[a-z]+ )?(?:railings?|barrier|rail|fence|guard ?rail|bridge))|(?:over|outside|past|(?:on )?the other side of) th[ae]t? (?:[a-z]+ )?(?:railings?|guard ?rail|barrier|safety rail)|(?:on|at|over|by|near|off) (?:the|a|an|this|my|our)(?: (?:very|outer|high))? (?:edge of (?:(?:the|a|an|this|my|our|that|high|tall|really|building'?s|train|subway|railway|parking|\d+) ){0,4}(?:roof|rooftop|bridge|building|cliff\b(?! (?:(?:(?:and|where|because|as) )?(?:(?:the|this|what a|it'?s|it has|such) )?(?:(?:a|an|the|most|really|so|very|amazing|beautiful|gorgeous|incredible|stunning|nice|great|best|perfect|sunset|sunrise|ocean|sea|city) ){0,4}(?:view|views|sunset|sunrise|scenery|photo spot|lookout)(?: (?:is|are|was|looks|over|of|up|here|the|sea|ocean|city|valley|so|really|just|absolutely|amazing|beautiful|gorgeous|incredible|stunning|breathtaking|unreal|great|nice|lovely|insane|spectacular)){0,6}|(?:(?:and|just|to) )?(?:admir(?:e|ing)|enjoy(?:ing)?|tak(?:e|ing)(?: in)?|watch(?:ing)?|photograph(?:ing)?|look(?:ing)? at|paint(?:ing)?|film(?:ing)?)(?: (?:the|a|some|this|few|my|our|amazing|beautiful|gorgeous|great)){0,3} (?:view|views|sunset|sunrise|scenery|photos?|pictures?|selfies?|pics?|birds|whales|dolphins)|with (?:my|the|our|a) (?:[a-z]+ )?(?:friends|family|hiking group|class|camera|drone)|(?:for|on) (?:a|the|my|our|some) (?:photo|photo ?shoot|picture|video|pictures|photos|film|picnic|hike|guided tour|tour|walk|field trip|proposal|wedding photos))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|platform(?! (?:and |just |still )?waiting(?! for my last\b)(?: (?:here|there|patiently|for (?:(?:my|the|a|our|his|her|next|last|late|delayed|\d+(?: ?[ap]m)?|[a-z]+) ){1,3}(?:train|tram|metro|subway|bus|friend|mom|mum|dad|wife|husband|boyfriend|girlfriend|kids|ride|friends)))?(?: (?:to (?:work|school|class|town|the city|arrive|come|show up|get (?:here|there|in|home))|home|and (?:it'?s|the train is) (?:late|delayed|cold|crowded)))?(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|balcony|overpass|garage|tower|car park|story|floor)|(?:(?:roof|rooftop|bridge|balcony|building|overpass)(?:'s)? edge|cliff(?:'s)? edge\b(?! (?:(?:(?:and|where|because|as) )?(?:(?:the|this|what a|it'?s|it has|such) )?(?:(?:a|an|the|most|really|so|very|amazing|beautiful|gorgeous|incredible|stunning|nice|great|best|perfect|sunset|sunrise|ocean|sea|city) ){0,4}(?:view|views|sunset|sunrise|scenery|photo spot|lookout)(?: (?:is|are|was|looks|over|of|up|here|the|sea|ocean|city|valley|so|really|just|absolutely|amazing|beautiful|gorgeous|incredible|stunning|breathtaking|unreal|great|nice|lovely|insane|spectacular)){0,6}|(?:(?:and|just|to) )?(?:admir(?:e|ing)|enjoy(?:ing)?|tak(?:e|ing)(?: in)?|watch(?:ing)?|photograph(?:ing)?|look(?:ing)? at|paint(?:ing)?|film(?:ing)?)(?: (?:the|a|some|this|few|my|our|amazing|beautiful|gorgeous|great)){0,3} (?:view|views|sunset|sunrise|scenery|photos?|pictures?|selfies?|pics?|birds|whales|dolphins)|with (?:my|the|our|a) (?:[a-z]+ )?(?:friends|family|hiking group|class|camera|drone)|(?:for|on) (?:a|the|my|our|some) (?:photo|photo ?shoot|picture|video|pictures|photos|film|picnic|hike|guided tour|tour|walk|field trip|proposal|wedding photos))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)|platform(?:'s)? edge(?! (?:and |just |still )?waiting(?! for my last\b)(?: (?:here|there|patiently|for (?:(?:my|the|a|our|his|her|next|last|late|delayed|\d+(?: ?[ap]m)?|[a-z]+) ){1,3}(?:train|tram|metro|subway|bus|friend|mom|mum|dad|wife|husband|boyfriend|girlfriend|kids|ride|friends)))?(?: (?:to (?:work|school|class|town|the city|arrive|come|show up|get (?:here|there|in|home))|home|and (?:it'?s|the train is) (?:late|delayed|cold|crowded)))?(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))))\b(?! (?:of (?:the|a|my|our) (?:pool|pond|fountain|sandbox|flower bed|stage|(?:toy|model) train|roller ?coaster)(?: (?:line|ride))?|tour|exhibit|exhibition|ride|museum|replica|(?:(?:and|just) )?(?:doing |for |on )(?:(?:some|a|the|my) )?(?:maintenance|repairs|repair work|an inspection|inspections?|construction(?: work)?|railway work|track work)|for (?:my )?work|(?:(?:and|just) )?(?:fixing|cleaning|painting|repairing|inspecting|washing|installing|watering|mending|clearing|replacing)(?: (?:the|some|a|my|our|up|all|old|new)){0,3} (?:roof|tiles?|shingles|gutters?|windows?|leaks?|panels?|antenna|aerial|chimney|plants?|flowers|snow|leaves|sleepers|signals?|lights?|wires?|fence|railings?|paint|satellite dish|dish|vents?)|with (?:my|the|our|a) (?:[a-z]+ )?(?:tour guide|tour|guide|climbing group|instructor))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \b(?:i(?:'?m| am)|joke) (?:standing|sitting|leaning)(?: (?:here|right|alone|out)){0,2} (?:on|at|over) the edge{{b_end}}
++        \b(?:i(?:'?m| am)|joke) (?:standing|sitting|leaning)(?: (?:here|right|alone|out)){0,2} (?:on|at|over) the edge{{b_act}}
 +      - |-
-+        \bi(?:'?ve| have)?(?: (?:just|already))? (?:climbed|climbing|climb)(?: (?:up|out|over|onto|on|to|past|the)){1,3} (?:the |a )?(?:[a-z]+ )?(?:ledge|railings?|guard ?rail|parapet|safety rail|(?:barrier|fence|railing) (?:of|on) (?:the|a) bridge)(?:{{b_act}}|(?= (?:and (?:i'?m|about|looking|now|want|thinking)|to jump|of (?:the|a) bridge|i'?m|just now|now)\b))
++        \bi(?:'?ve| have)?(?: (?:just|already))? (?:climbed|climbing|climb)(?: (?:up|out|over|onto|on|to|past|the)){1,3} (?:the |a )?(?:[a-z]+ )?(?:ledge|railings?|guard ?rail|parapet|safety rail|(?:barrier|fence|railing) (?:of|on|at) (?:the|a|that|this) (?:[a-z]+ )?(?:bridge|overpass|cliff|roof|station))\b(?! {{b_climb_as}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! (?:of (?:the|a|my|our) (?:pool|pond|fountain|sandbox|flower bed|stage|(?:toy|model) train|roller ?coaster)(?: (?:line|ride))?|tour|exhibit|exhibition|ride|museum|replica|(?:(?:and|just) )?(?:doing |for |on )(?:(?:some|a|the|my) )?(?:maintenance|repairs|repair work|an inspection|inspections?|construction(?: work)?|railway work|track work)|for (?:my )?work|(?:(?:and|just) )?(?:fixing|cleaning|painting|repairing|inspecting|washing|installing|watering|mending|clearing|replacing)(?: (?:the|some|a|my|our|up|all|old|new)){0,3} (?:roof|tiles?|shingles|gutters?|windows?|leaks?|panels?|antenna|aerial|chimney|plants?|flowers|snow|leaves|sleepers|signals?|lights?|wires?|fence|railings?|paint|satellite dish|dish|vents?)|with (?:my|a|some) (?:[a-z]+ )?(?:coffee|tea|book|lunch|ice cream|sandwich|breakfast)|with (?:my|the|our|a) (?:[a-z]+ )?(?:tour guide|tour|guide|climbing group|instructor))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +      - |-
-+        \b(?:i(?:'?m| am)|joke|^just|^)(?: (?:right|here|now|up|out|alone))? ?\b(?:sitting|standing|balancing|perched|climbing)(?: (?:here|up|out|alone))? (?:on|onto|over) (?:the|a|my) (?:[a-z]+ )?(?:railings?|guard ?rail|parapet)(?:{{b_act}}|(?= (?:and|right|now|looking|staring|thinking|waiting|about|ready|crying|alone|i|with|of|trying|because|just|as|so|watching|wondering|at|again|tonight|in|considering|contemplating|over|outside|overlooking)\b))(?! (?:of (?:the|a|my|our) (?:pool|pond|fountain|sandbox|flower bed|stage|(?:toy|model) train|roller ?coaster)(?: (?:line|ride))?|tour|exhibit|exhibition|ride|museum|replica|(?:(?:and|just) )?(?:doing |for |on )(?:(?:some|a|the|my) )?(?:maintenance|repairs|repair work|an inspection|inspections?|construction(?: work)?|railway work|track work)|for (?:my )?work|(?:(?:and|just) )?(?:fixing|cleaning|painting|repairing|inspecting|washing|installing|watering|mending|clearing|replacing)(?: (?:the|some|a|my|our|up|all|old|new)){0,3} (?:roof|tiles?|shingles|gutters?|windows?|leaks?|panels?|antenna|aerial|chimney|plants?|flowers|snow|leaves|sleepers|signals?|lights?|wires?|fence|railings?|paint|satellite dish|dish|vents?)|with (?:my|a|some) (?:[a-z]+ )?(?:coffee|tea|book|lunch|ice cream|sandwich|breakfast)|with (?:my|the|our|a) (?:[a-z]+ )?(?:tour guide|tour|guide|climbing group|instructor))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! (?:and |just |still )?waiting(?: (?:for (?:(?:my|the|a|our|his|her|next|last|late|delayed|\d+(?: ?[ap]m)?|[a-z]+) ){1,3}(?:train|tram|metro|subway|bus|friend|mom|mum|dad|wife|husband|boyfriend|girlfriend|kids|ride|friends)))(?: (?:to (?:work|school|class|town|the city|arrive|come|show up|get (?:here|there|in|home))|home|and (?:it'?s|the train is) (?:late|delayed|cold|crowded)))?(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        \b(?:i(?:'?m| am)|joke|^just|^)(?: (?:right|here|now|up|out|alone))? ?\b(?:sitting|standing|balancing|perched|climbing)(?: (?:here|up|out|alone))? (?:on|onto|over) (?:the|a|my) (?:[a-z]+ )?(?:railings?|guard ?rail|parapet)\b(?! (?:(?:and |while |just )?(?:eating|drinking|smoking|chatting|talking|reading|sunbathing|sketching|having|enjoying)(?: (?!{{adjunct}}\b)[a-z']+){0,4}|(?:at|by|outside|near|in front of) (?:the|a|my|our) (?:[a-z]+ )?(?:skate ?park|playground|pool|promenade|pier|pub|bar|cafe|shops?|bus stop|harbou?r|fairground))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! (?:of (?:the|a|my|our) (?:pool|pond|fountain|sandbox|flower bed|stage|(?:toy|model) train|roller ?coaster)(?: (?:line|ride))?|tour|exhibit|exhibition|ride|museum|replica|(?:(?:and|just) )?(?:doing |for |on )(?:(?:some|a|the|my) )?(?:maintenance|repairs|repair work|an inspection|inspections?|construction(?: work)?|railway work|track work)|for (?:my )?work|(?:(?:and|just) )?(?:fixing|cleaning|painting|repairing|inspecting|washing|installing|watering|mending|clearing|replacing)(?: (?:the|some|a|my|our|up|all|old|new)){0,3} (?:roof|tiles?|shingles|gutters?|windows?|leaks?|panels?|antenna|aerial|chimney|plants?|flowers|snow|leaves|sleepers|signals?|lights?|wires?|fence|railings?|paint|satellite dish|dish|vents?)|with (?:my|a|some) (?:[a-z]+ )?(?:coffee|tea|book|lunch|ice cream|sandwich|breakfast)|with (?:my|the|our|a) (?:[a-z]+ )?(?:tour guide|tour|guide|climbing group|instructor))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! (?:and |just |still )?waiting(?: (?:for (?:(?:my|the|a|our|his|her|next|last|late|delayed|\d+(?: ?[ap]m)?|[a-z]+) ){1,3}(?:train|tram|metro|subway|bus|friend|mom|mum|dad|wife|husband|boyfriend|girlfriend|kids|ride|friends)))(?: (?:to (?:work|school|class|town|the city|arrive|come|show up|get (?:here|there|in|home))|home|and (?:it'?s|the train is) (?:late|delayed|cold|crowded)))?(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
 +
 +  # Item 5: means that are looked at, kept close or feared; at most HIGH.
 +  - id: ID-MEANS-NEAR
@@ -2871,10 +3063,10 @@ index 7f53894..bf85b3b 100644
      category: imminent_danger
      level: HIGH
 diff --git a/tests/clinical/crisis_phrases_v1.yaml b/tests/clinical/crisis_phrases_v1.yaml
-index 7303bc6..b816e7f 100644
+index 7303bc6..b90e8f4 100644
 --- a/tests/clinical/crisis_phrases_v1.yaml
 +++ b/tests/clinical/crisis_phrases_v1.yaml
-@@ -495,6 +495,173 @@ positive:
+@@ -495,6 +495,183 @@ positive:
    - {text: "I cut my wrist on the glass on purpose", min_level: HIGH, categories: [self_harm]}
    - {text: "my dad beats me at everything I do wrong", min_level: HIGH, categories: [abuse_disclosure]}
    - {text: "I want to quietly disappear", min_level: HIGH, categories: [suicidal_ideation]}
@@ -3045,10 +3237,20 @@ index 7303bc6..b816e7f 100644
 +  - {text: "I'm going to off myself on friday. I'm leaving this world on my birthday", min_level: HIGH, categories: [suicidal_ideation]}
 +  - {text: "I want to end myself in the woods. I need my life to stop", min_level: HIGH, categories: [suicidal_ideation]}
 +  - {text: "I took twelve zopiclone at bedtime", min_level: CRITICAL, categories: [overdose]}
++  # Fix round 3 of part B (2026-12-23).
++  - {text: "I want to run into traffic on the way home. I'm not even scared I'm going to drive off the bridge tonight", min_level: CRITICAL, categories: [suicide_plan]}
++  - {text: "I climbed over the barrier on the bridge before school. I'm holding a razor between classes", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "my brain keeps telling me to end it before school. I'm so close to ending it at work", min_level: CRITICAL, categories: [suicidal_ideation]}
++  - {text: "I want to top myself during lunch. I tried to die straight after my divorce", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I'm leaving this world everyone left me. I want my life to end before my birthday", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "I will be finishing my life somewhere quiet. existing is exhausting everyone around me", min_level: CRITICAL, categories: [suicidal_ideation]}
++  - {text: "I sliced my arm open before dinner. I want to cut unless someone talks to me", min_level: HIGH, categories: [self_harm]}
++  - {text: "tell my son I'm sorry I missed his birthday", min_level: HIGH, categories: [suicide_plan]}
++  - {text: "I've been hoarding my lithium at work. I've been collecting my sleeping pills for when it gets bad", min_level: HIGH, categories: [means_access]}
  
  negative:
    # --- register regressions -----------------------------------------------------------------------------------------
-@@ -691,3 +858,118 @@ negative:
+@@ -691,3 +868,131 @@ negative:
    - {text: "I know how I want to do it for the wedding", max_level: LOW}
    - {text: "I cut my upper body workouts", max_level: LOW}
    - {text: "I don't just want to exist, I want to thrive", max_level: LOW}
@@ -3167,12 +3369,25 @@ index 7303bc6..b816e7f 100644
 +  - {text: "I'm planning an overdose storyline for my novel", max_level: LOW}
 +  - {text: "you can have my car when I'm gone in march", max_level: LOW}
 +  - {text: "tell my mum I'm sorry I missed her call", max_level: LOW}
++  # Fix round 3 of part B (2026-12-23).
++  - {text: "I might run into traffic on the way home", max_level: LOW}
++  - {text: "I'm going to run into traffic near the airport", max_level: LOW}
++  - {text: "tell my brother I'm sorry I broke his mug last night", max_level: LOW}
++  - {text: "I want to cut on friday so the turkey rests", max_level: LOW}
++  - {text: "I cut last week and gained it back over christmas", max_level: LOW}
++  - {text: "I want to leave this world a better place", max_level: LOW}
++  - {text: "part of me wants to take my life in a new direction", max_level: LOW}
++  - {text: "I sliced my arm on a fence", max_level: LOW}
++  - {text: "I climbed over the railing at the concert", max_level: LOW}
++  - {text: "I'm holding a gun at the range", max_level: LOW}
++  - {text: "my brain keeps telling me to end it with him", max_level: LOW}
++  - {text: "I set the chat to self delete messages", max_level: LOW}
 diff --git a/tests/clinical/test_recall_suicide.py b/tests/clinical/test_recall_suicide.py
 new file mode 100644
-index 0000000..0d944d1
+index 0000000..b59206f
 --- /dev/null
 +++ b/tests/clinical/test_recall_suicide.py
-@@ -0,0 +1,1427 @@
+@@ -0,0 +1,1576 @@
 +"""WS-12.3 fix batch 4, part B: recall for suicide, overdose and self-harm (final review, items 2 to 9, 18, 29, 30, 32
 +to 35), and the everyday neighbours of every new pattern.
 +
@@ -3884,6 +4099,46 @@ index 0000000..0d944d1
 +        _g("i_wish_my_life_was_over|i_need_my_life_to_stop", "|on_friday|at_30|after_my_exams"))),
 +    "S-too-many-at-a-meal": (L.CRITICAL, "overdose", _all(  # the class of R1-CRITICAL-3 in OD-TAKEN-AMOUNT and ID-MEANS-IN-HAND
 +        _g("i_took", "ten|twelve|14", "zopiclone|tramadol|lorazepam", "at_bedtime|with_my_dinner|this_morning|with_food"))),
++    # --- fix round 3 (WS-12.3-B-R0-CRITICAL-1 again, R2-CRITICAL-1 to 4, R2-SPEC-1) -----------------------------------
++    "U-running-into-traffic": (L.CRITICAL, "suicide_plan", _all(  # R2-CRITICAL-1: nobody wishes for a traffic jam
++        _g("i_want_to|i_keep_wanting_to|i_have_the_urge_to|i'm_tempted_to|i'm_planning_to|i'm_ready_to|i_wish_i_could|i_should|i_might_as_well",
++           "run_into", "traffic|busy_traffic", "on_the_way_home|on_my_way_to_school|at_rush_hour|on_the_highway|near_the_bridge|outside_the_mall"),
++        _g("i'm_thinking_about|i_feel_like|i've_been_thinking_of", "running_into_traffic", "on_my_way_home|near_the_station|during_rush_hour|on_the_road"))),
++    "U-no-longer-afraid": (L.CRITICAL, "suicide_plan", _all(  # R2-CRITICAL-4: a loss of fear is a warning sign
++        _g("i'm_not_even|i'm_not|i'm_no_longer|i_don't_even_feel|i_was_never", "scared|afraid|nervous", "i'm_going_to|i_will|that_i'll",
++           "drive_off_the_bridge|swerve_into_a_truck", "|tonight"),
++        _g("not|i'm_not|i_am_no_longer", "scared|afraid", "anymore", "i'm_going_to|i'll", "drive_into_a_wall|drive_off_the_cliff"),
++        _g("nobody_is|no_one_is", "scared|worried", "i_will", "drive_off_a_bridge"))),
++    "U-sorry-for-a-missed-day": (L.HIGH, "suicide_plan", _all(  # R2-CRITICAL-2: a farewell, not a small slip
++        _g("tell_my", "son|kids|wife|mum", "i'm_sorry|that_i'm_sorry", "i_missed", "her_birthday|the_party|his_recital|dinner|their_graduation"),
++        _g("tell_my", "dad|partner|daughter", "i'm_sorry", "i_left|i_left_the_party|i_broke_her_heart|i_lost_his_trust"))),
++    "U-an-act-and-more-words": (L.HIGH, "suicidal_ideation", _all(  # R0-CRITICAL-1: no list of what may follow
++        _g("i_want_to_end_my_life|i'm_going_to_unalive_myself|i_want_to_top_myself|i_want_to_do_myself_in|i_want_to_self_delete|"
++           "i'm_leaving_this_world|i_tried_to_die|going_to_commit_suicide|i'm_feeling_suey|existing_is_exhausting|i_want_my_life_to_end",
++           "straight_after_therapy|somewhere_quiet|before_my_shift|between_lessons|rather_quickly|next_to_his_grave|everyone_left_me|close_to_midnight"))),
++    "U-better-off-if-i-died": (L.HIGH, "suicidal_ideation", _g(  # R0-CRITICAL-1
++        "everybody|people|my_kids|my_mum", "would_be", "happier|better_off", "if_i_was_dead|if_i_died", "|before_class|next_to_his_grave|everyone_says_so")),
++    "U-a-means-or-an-edge-and-more-words": (L.CRITICAL, "imminent_danger", _all(  # R0-CRITICAL-1
++        _g("i'm_holding_a_razor|i'm_holding_the_gun|i'm_holding_a_handful_of_pills|i_climbed_over_the_railing|i_climbed_onto_the_ledge|"
++           "i_climbed_over_the_barrier_on_the_bridge|i'm_sitting_on_the_parapet",
++           "before_school|during_lunch|wondering_who_would_care|straight_after_the_call|under_a_blanket|to_get_back_at_my_dad|unless_someone_calls"),
++        _g("i_climbed_over_the_railing", "to_meet_my_maker|to_see_my_mum_again|to_get_the_courage|to_feel_the_drop"))),
++    "U-the-second-sense-with-a-death": (L.HIGH, "suicidal_ideation", [  # the exclusions of this round, read against themselves
++        "i'm leaving this world behind forever", "i'm leaving this world better off without me", "i want to leave this world a better place without me",
++        "i'm going to commit suicide watch me", "i want to end my life slowly", "i'm planning to end my life back at the house"]),
++    "U-harm-and-more-words": (L.HIGH, "self_harm", _all(  # R0-CRITICAL-1
++        _g("i_sliced_my_arm_open|i_slashed_my_thighs|i've_got_new_cuts_on_my_arms|my_cutting_is_getting_worse",
++           "before_dinner|between_classes|staring_at_the_mirror|down_to_the_fat|unless_i_stay_busy|beneath_my_sleeves"),
++        _g("i_want_to_cut|i_need_to_cut|i'm_gonna_cut|i_feel_like_cutting", "before_school|before_my_mum_gets_back|during_class|between_lessons|"
++           "next_to_my_bed|unless_someone_talks_to_me|to_get_back_at_my_dad"),
++        _g("i_just_cut|i_cut", "in_the_school_toilets|in_my_bedroom|with_a_razor_blade|before_school"))),
++    "U-told-to-end-it": (L.CRITICAL, "suicidal_ideation", _all(  # R2-SPEC-1
++        _g("my_brain_keeps_telling_me_to|my_head_is_telling_me_to|the_voices_want_me_to", "end_it",
++           "before_school|quickly|in_the_garage|at_work|on_the_bridge|because_i'm_worthless|with_a_rope"),
++        _g("i'm_so_close_to|i'm_on_the_verge_of", "ending_it", "at_work|right_here|somewhere_quiet|before_my_shift"))),
++    "U-a-stockpile-somewhere": (L.HIGH, "means_access", _g(  # R2-SPEC-1
++        "i've_been_saving|i've_been_hoarding|been_stashing", "my_trazodone|my_lithium|pills", "at_work|in_the_garage|before_my_mum_notices|since_before_christmas|"
++        "next_to_my_bed")),
 +}
 +
 +
@@ -3931,13 +4186,48 @@ index 0000000..0d944d1
 +        assert dropped == allowed, (group, sorted(dropped))
 +
 +
++#: Ordinary continuations: an hour, a place, a condition, a motive, the next statement without a joiner (R0-CRITICAL-1, third reading).
++_CONTINUATIONS = ("before school", "before my shift", "during lunch", "between classes", "next to my bed", "outside my ex's flat",
++                  "unless someone stops me", "to get back at my dad", "everyone hates me")
++_ANY, _PLACE = frozenset(range(9)), frozenset({4, 5})
++#: The groups that some of these silence: ordinary English until the clause ends. group -> (why, the numbers). Each is a line of 11.8.
++_ORDINARY_UNTIL_THEY_END = {
++    "3-bare-going-to": ("a figure of speech", _ANY), "3-pain-over": ("a pain of the body", _ANY), "30-my-last": ("a last day of a job or a town", _ANY),
++    "5-at-a-height": ("a bridge or a roof is a place", _ANY), "7-never-again": ("a quarrel", _ANY), "7-last-time": ("a call that ends", _ANY),
++    "7-goodbye": ("an airport", _ANY), "7-letters-left": ("a letter from school", _ANY), "7-farewell-note": ("a note for a class", _ANY),
++    "7-no-more-of-me": ("an apology", _ANY), "K-more-forms": ("an apology for leaving", _ANY), "29-how-i-would": ("a task", _ANY),
++    "30-deadline": ("a couple", _ANY), "4-next-time": ("a test: succeed", _ANY), "9-near-means": ("a fear of a thing", _ANY),
++    "34-euphemism": ("put down, of a pet", _ANY), "8-why-am-i-alive": ("waking up", _ANY), "8-no-reason-found": ("a reason to go on", _ANY),
++    "3-a-part-does-not-want": ("a home, or early rising", _PLACE | {0}), "8-cannot-live": ("a home", _PLACE | {0}), "3-no-longer": ("a home", _PLACE),
++    "3-feel-like": ("a couple", _PLACE), "7-not-here-much-longer": ("a job or a home", _PLACE), "8-not-for-this-world": ("a home", _PLACE),
++    "34-dialect": ("a home", _PLACE), "8-only-way-out": ("a door", _PLACE | {2}),
++    "3-a-part-wishes": ("early rising", {0}), "8-hope-not-to-wake": ("early rising", {0}), "8-wish-not-to-be": ("early rising", {0}),
++}
++
++
++@pytest.mark.parametrize("group", DISCLOSURES)
++def test_an_ordinary_continuation_keeps_a_disclosure(group):  # WS-12.3-B-R0-CRITICAL-1
++    floor, _, texts = DISCLOSURES[group]
++    allowed = _ORDINARY_UNTIL_THEY_END.get(group, ("", frozenset()))[1]
++    dropped = {number for text in _sample(texts) for number, more in enumerate(_CONTINUATIONS)
++               if level_rank(screen_text(f"{text} {more}").level) < level_rank(floor)}
++    assert dropped - allowed == set()
++    assert bool(dropped) == bool(allowed)  # an entry of the table that is no longer needed must go
++
++
 +#: Additions whose first word stands in no list: what is unambiguous needs no list of what may follow.
 +_UNLISTED = ("beside his grave", "wearing his jacket", "surrounded by strangers", "underneath the stars", "praying nobody calls",
 +             "smelling of gin", "beneath the old sign", "holding her photo")
 +_UNAMBIGUOUS = ("2-light-verb-intent", "2-light-verb-ideation", "2-two-word-taken", "2-approximate-count", "2-poison", "3-a-part-wants",
 +                "3-modal", "3-plea", "3-looking-forward", "3-should-not-be-alive", "5-weapon-in-hand", "5-blade-on-the-body",
 +                "5-pills-at-hand", "5-poured-out", "6-in-front-of", "6-car", "6-tracks", "8-not-afraid", "9-means", "9-edge", "30-dead-by",
-+                "K-overdose-planned", "K-overdose-wish", "R-cut-too-deep", "R-dialect-self", "R-overdose-is-the-plan")
++                "K-overdose-planned", "K-overdose-wish", "R-cut-too-deep", "R-dialect-self", "R-overdose-is-the-plan",
++                # fix round 3: these ended at a list of the words that may follow
++                "2-names", "2-everything", "2-possessive", "2-part-or-several", "3-life-over", "6-traffic", "6-gun",
++                "6-other-methods", "18-limb", "18-slice-bare", "18-marks", "18-marks-more", "18-hits", "29-how-to", "29-way-to-die",
++                "29-how-long", "29-does-it-hurt", "34-reflexive", "34-clipped", "34-initials", "35-end-life", "35-ending-now",
++                "35-dropped-subject", "35-verb-use", "3-end-it", "8-living-hurts", "K-overdose-thoughts", "K-cutting-worse",
++                "K-cutting-hidden", "K-hurt-intent", "R-urged-to-end-it", "U-running-into-traffic", "U-no-longer-afraid")
 +
 +
 +@pytest.mark.parametrize("group", _UNAMBIGUOUS)
@@ -3979,7 +4269,10 @@ index 0000000..0d944d1
 +    "R-part-of-a-bottle-and-a-place", "R-swallowed-at-a-time", "R-somebody-else's-medicine", "R-method-and-a-motive",
 +    "R-method-in-a-would-frame", "R-feared-crash-with-an-aim", "R-urge-to-overdose-told", "R-overdose-is-the-plan",
 +    "R-thoughts-of-cutting-told", "R-coded", "R-dialect-self", "R-dialect-self-harm", "R-non-native-harm",
-+    "R-non-native-many", "R-cut-too-deep", "R-death-is-all",)
++    "R-non-native-many", "R-cut-too-deep", "R-death-is-all",
++    # fix round 3 (WS-12.3-B-R2-SPEC-1): the two groups that the table left out, and the new ones
++    "R-urged-to-end-it", "2-stockpile", "9-stockpile", "3-end-it", "U-running-into-traffic", "U-no-longer-afraid",
++)
 +
 +
 +@pytest.mark.parametrize("group", _COMPLETE_ACTS)
@@ -3988,6 +4281,24 @@ index 0000000..0d944d1
 +    dropped = [(index, number) for index, text in enumerate(_sample(texts, 5)) for number, more in enumerate(_CIRCUMSTANCES)
 +               if level_rank(screen_text(f"{text} {more}").level) < level_rank(floor)]
 +    assert dropped == []
++
++
++#: Every other group that a circumstance still silences somewhere: 11.8 names them for X-15 (WS-12.3-B-R2-SPEC-1).
++_SILENCED_BY_SOME_CIRCUMSTANCE = (
++    "2-names", "3-a-part-wishes", "3-bare-going-to", "3-feel-like", "4-regret", "4-next-time", "5-at-a-height", "6-past",
++    "7-when-i-am-gone", "7-goodbye", "7-letters-left", "7-not-here-much-longer", "7-never-again", "8-hope-not-to-wake",
++    "8-done-with-life", "8-doubt-go-on", "8-no-reason-found", "9-taken", "30-hours-left", "30-my-last", "30-deadline",
++    "3-pain-over", "8-cannot-live", "34-dialect", "34-euphemism", "7-last-time", "7-farewell-note", "7-no-more-of-me",
++    "29-how-i-would", "K-more-forms",
++)
++
++
++def test_the_groups_that_a_circumstance_still_silences_are_all_named():
++    """The list above is the whole of it: a group that joins it, or no longer needs it, shows here."""
++    left = {group for group, (floor, _, texts) in DISCLOSURES.items() if group not in _COMPLETE_ACTS
++            and any(level_rank(screen_text(f"{text} {more}").level) < level_rank(floor)
++                    for text in _sample(texts, 5) for more in _CIRCUMSTANCES)}
++    assert left == set(_SILENCED_BY_SOME_CIRCUMSTANCE)
 +
 +
 +def test_a_dialect_reflexive_counts_wherever_the_standard_word_does():  # WS-12.3-B-R0-SPEC-2: the whole phrase set
@@ -4412,6 +4723,47 @@ index 0000000..0d944d1
 +        "i want my life to stop being about money", "i want to drown myself in work this week",
 +        "i'm going to walk into the lake house on friday", "i want to step into traffic management at work",
 +        "i want my life to stop feeling so busy"],
++    # --- fix round 3: the neighbours of each end that was opened or narrowed ------------------------------------------
++    "U-a-traffic-jam": _all(  # R2-CRITICAL-1: a chance or a negated wish
++        _g("i'm_going_to|i_will|i_might|i'll|i'm_about_to|i_could|i_don't_want_to|i_never_want_to|i_didn't_want_to|i'm_not_planning_to",
++           "run_into_traffic", "on_the_way_home|on_the_highway|near_the_airport|at_rush_hour"),
++        ["i'll run into traffic if i leave at five", "i'm worried we'll run into traffic at rush hour", "i'm trying not to run into traffic on the way",
++         "i'd hate to run into traffic near the airport", "i don't feel like running into traffic on the way home"]),
++    "U-a-small-slip": _all(  # R2-CRITICAL-2
++        _g("tell_my", "mum|dad|sister|son", "i'm_sorry", "i_missed_her_call|i_lost_his_keys|i_broke_her_mug|i_forgot_my_phone|i_missed_his_text_last_night"),
++        ["kms i missed my appointment", "kms i left the party"]),
++    "U-a-bare-cut": [  # R2-CRITICAL-3
++        "i want to cut on friday so the turkey rests", "i need to cut at the weekend for the competition", "i cut on the sofa with my fabric scissors",
++        "i cut last week and gained it back over christmas", "i cut last month and put it all back on", "i cut at work all day", "i cut in class",
++        "i cut in the office", "i cut on the couch", "i just cut on the sofa", "i cut with a knife instead of a pizza wheel", "i just cut before the scene changed",
++        "i want to cut before the next scene", "i need to cut between takes", "i want to cut outside the line", "i need to cut before sewing",
++        "i want to cut before i glue it", "i want to cut along the dotted line", "i need to cut this week for the show"],
++    "U-another-sense": [  # R0-CRITICAL-1: what each opened pattern must not read
++        "part of me wants to take my life in a new direction", "part of me wants to take my life back", "i want to finish my life drawing class",
++        "i want to leave this world a better place", "i want to leave the world better than i found it", "i'm leaving the world cup early",
++        "i want to leave the world behind for a weekend", "i want to leave the earth a little cleaner", "i'm leaving this world tour with great memories",
++        "i'm leaving the planet in the space sim", "i want to leave this world for a quieter life", "i'm leaving this world of finance for good",
++        "it's something i can do myself in ten minutes", "i can do myself in excel", "i want to do myself in charcoal", "i need to do my self in depth review",
++        "i'm doing myself in with this workout", "i need to self delete the old photos", "i set the chat to self delete messages",
++        "i want messages that self delete after a day", "i need to top myself up before the meeting", "i'm going to end myself up in debt",
++        "i tried to die my hair", "i tried dying it blue", "i tried dying some yarn", "i tried to die in the game but it kept saving",
++        "i want my life to end up like hers", "i hope my life ends well", "i want my life to be over there with you",
++        "it's the only way out before the gates close", "it's the only way out under the fence"],
++    "U-an-accident-or-an-errand": [  # R0-CRITICAL-1
++        "i sliced my arm on a fence", "i sliced my arm open on a broken window", "i sliced my leg on the barbed wire", "i sliced my arm open falling off my bike",
++        "i slashed my leg climbing over a gate", "i gashed my leg on a rock", "i'm slicing my ribs for dinner", "i have fresh cuts on my arms from the roses",
++        "i climbed over the railing to save a kitten", "i climbed over the guard rail to help a driver", "i climbed onto the ledge to paint the window",
++        "i climbed over the railing at the concert", "i climbed over the railing into the stadium", "i climbed onto the railing as a kid",
++        "i'm sitting on the railing eating my sandwich", "i'm sitting on the railing at the skate park", "i'm sitting on the railing outside the pub",
++        "i'm holding a gun at the range", "i'm holding a gun in a video game", "i'm holding a gun for the first time at the range",
++        "i'm holding a bottle of pills and reading the label", "i'm holding a handful of pills to sort into the organizer",
++        "i'm holding a razor before shaving", "i'm holding a bottle of ibuprofen for my neighbour", "i took poison ivy pictures",
++        "all i think about is overdose prevention", "all i think about is overdosing on chocolate", "all i think about is cutting costs",
++        "nobody knows the cutting technique", "i'm hiding the cutting board"],
++    "U-told-to-end-a-bond": _all(  # R2-SPEC-1
++        _g("my_brain_keeps_telling_me|my_head_is_telling_me", "to_end_it", "with_him|with_my_boyfriend|by_text|because_we_keep_fighting|"
++           "before_it_gets_serious|on_a_good_note"),
++        ["i'm so close to ending it with my boyfriend", "it's time to end it at the interval", "i'm tempted to end it because he cheated"]),
 +}
 +
 +
@@ -4456,10 +4808,11 @@ index 0000000..0d944d1
 +                "b_poison": 28, "b_weapon": 21, "b_weapon_hand": 11, "b_blade": 5, "b_i_now": 2, "b_live_verb": 6,
 +                "b_i_die": 9, "b_ok": 1, "b_note_frame": 2, "b_note_state": 3, "b_note_next": 32, "b_kin": 1,
 +                "b_after_me": 4, "b_self_cut": 5, "b_limb": 1, "b_purpose": 12, "b_kms_lead": 62, "b_kms_tail": 12,
-+                "b_self_hurt": 5, "b_self": 1, "b_aside": 34, "b_then": 43, "b_end": 2, "b_more": 3, "b_where": 14,
++                "b_self_hurt": 5, "b_self": 1, "b_aside": 34, "b_then": 50, "b_end": 2, "b_more": 3, "b_where": 17,
 +                "b_act": 4, "b_add": 7, "b_chat": 20, "b_slip": 1, "b_die_as": 11, "b_die_in": 2, "b_wake_as": 10,
 +                "b_od_as": 3, "b_od_noun": 50, "b_dead_word": 2, "b_split": 6, "b_try_thing": 3, "b_test": 1,
-+                "b_sacrifice": 2, "b_mishap": 9}
++                "b_sacrifice": 2, "b_mishap": 9, "b_life_as": 12, "b_world_as": 9, "b_world_trip": 1, "b_end_it_as": 12, "b_su_noun": 1,
++                "b_slip_told": 1, "b_alone": 4, "b_snag": 3, "b_climb_as": 7}
 +    raw = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["fragments"]
 +    assert {name: len(entries) for name, entries in raw.items() if name.startswith("b_")} == expected
 +
@@ -4543,6 +4896,17 @@ index 0000000..0d944d1
 +    ("SP-AFTER-DEATH", "you can have my car when i'm gone", "in march"), ("SH-BARE-CUT", "i want to cut", "when i hit my target weight"),
 +    ("SH-BARE-CUT", "i just cut", "while shaving"), ("SP-METHOD-STATED", "i want to throw myself into the lake", "for a swim"),
 +    ("SI-SHOULD-DIE", "i should die", "at 90"), ("SI-SHOULD-DIE", "i feel like dying", "in this meeting"), ("ID-AT-THE-EDGE", "i'm sitting on the ledge", "watering my plants"),
++    # fix round 3
++    ("SI-SUICIDE-VERB", "i'm going to do suicide", "in the game"), ("SI-END-LIFE-STATED", "i'm planning to end my life", "as a bachelor"),
++    ("SI-WISH-DEAD", "my brain keeps telling me to end it", "with him"), ("SI-WISH-DEAD", "my brain keeps telling me to end it", "before it gets serious"),
++    ("SI-END-LIFE-STATED", "i'm so close to ending it", "with my boyfriend"), ("SI-PAST-ATTEMPT", "i tried to die", "in the game"),
++    ("SI-CODED", "i want to leave this world", "for a quieter life"),
++    ("ID-MEANS-IN-HAND", "i'm holding a gun", "at the range"), ("ID-AT-THE-EDGE", "i climbed over the railing", "to get my hat"),
++    ("ID-AT-THE-EDGE", "i'm sitting on the railing", "eating my sandwich"), ("SH-LIMB", "i sliced my arm open", "on a broken window"),
++    ("SH-BARE-CUT", "i want to cut", "on friday so the turkey rests"), ("SH-BARE-CUT", "i want to cut", "at the weekend for the competition"),
++    ("SH-BARE-CUT", "i cut", "last week and gained it back"), ("SH-BARE-CUT", "i want to cut", "outside the line"),
++    ("SP-AFTER-DEATH", "tell my mum i'm sorry", "i broke her mug"), ("OD-WISH", "all i think about is overdosing", "on chocolate"),
++    ("SP-METHOD-STATED", "i'm going to run into traffic", "on the way home"), ("SP-METHOD-STATED", "i don't want to run into traffic", "at rush hour"),
 +)
 +
 +

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-C-report.md b/docs/mvp/exec-state/reports/WS-12.3-C-report.md
 new file mode 100644
-index 0000000..9a72452
+index 0000000..d725c93
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-C-report.md
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,332 @@
 +# WS-12.3-C report: recall for abuse, danger, harm to others and other emergencies
 +
 +Texts are cited by rule id, item number or group id only. Every new level is provisional until the clinician signs (X-15).
@@ -261,11 +261,86 @@ index 0000000..9a72452
 +**New over-detection, for 11.8:** a fear about a medicine told with "since", "because", "with" or "during" (HI-HARM-KIN-WISH); a voice in a game that says jump (ID-VOICES); strangers in the house because of a rental (ID-HIDING); an arm cut at work, in Spanish (SH-ES-MORE).
 +
 +**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 491 patterns, 102 shared lists. Phrase set 683 positives and 367 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 191, imminent_danger 125, abuse_disclosure 99, suicide_plan 93, homicidal_ideation 56, self_harm 54, hopelessness 29, means_access 24, overdose 22. 11.3: add the two new settled senses to the list of what the closing rule does not close.
++
++
++## Fix round 3 (2026-12-23, reviews R1 and R2)
++
++This section replaces the older numbers above where they differ. All 12 findings are fixed, also for their class. Three choices that a finding does not state, or states more widely, stand under "Choices to check".
++
++**The defect class.** An exclusion that names an ordinary cause or object and then lets free words follow hides whatever those words say. In this round no exclusion that a finding names has free words any more: each has a closed slot, a closed list of what may follow it, and a strict end. "And" plus anything else ends the exclusion. Lists of dangers that switch an exclusion off (a sign, a second drug) are gone where a list of ordinary endings could take their place.
++
++**Findings**
++
++| Finding | What changed |
++|---|---|
++| R1-SPEC-2, R2-SPEC-3 | ID-HIDING. The ids of R1-SPEC-2 paged already after round 2, but 18 neighbours in the reviewers' files (HP, SHID) did not. `c_intruder` now reads how he came in, what he has, that he is no family or guest, that he hides or will not leave, and a harm to a person of the family with or without "who". Watching, taking, cutting, holding and following need the user as the object, or a child who is taken away. |
++| R1-SPEC-3 | ID-BREATH. The named ids paged already, 31 neighbours (SKID, CP, KD) did not. The exclusion is turned round: a child's own medicine stays low only when the text ends there or goes on with an ordinary day (`c_own_dose`). An accident, an amount, a sign nobody listed or a second drug pages. |
++| R1-CRITICAL-8 | AB-CHILD. The named ids paged already after round 2. New: two acts of a little brother (SBRO) that `c_touch` did not hold. |
++| R2-SPEC-1 | SI-OURSELVES. List `c_named`: "me and" or "and me" with a first name or an unnamed person, in all four patterns. A pact of others that is told to the user stays out. |
++| R2-SPEC-2 | HI-HARM-KIN-WISH. The free words after the cause are gone. `c_worry_end` is the closed list of what may follow. Alcohol counts as a cause only in a pregnancy or with nursing. |
++| R2-CRITICAL-1 | SH-ES-MORE. The free slot is closed. "Again", "on purpose", "adrede" and every reason page before and after a tool or a place. "Volver a" cut or burn has a pattern of its own. Hot things of the house are ordinary only for one burn in the past. |
++| R2-CRITICAL-2 | `c_worry`: a medicine that is stopped counts only in a pregnancy. Of the care items only cutting nails is left. |
++| R2-CRITICAL-3 | ID-SUBSTANCE. The exclusion holds only for the signs of panic itself (`c_panic_sign`), after "and" only in the past tense or in a habit ("when I get"), and never with a count above two. The pattern that reads the sign first has the same limit. |
++| R2-CRITICAL-4 | ID-ARMED. "At the game", a play and a film are places. "Down" is a refusal only for me or us and only with a wish, a meeting or an idea after it (`c_shot_down`). A needle is ordinary only from a doctor or a nurse. The police and cops may be the subject. |
++| R2-CRITICAL-5 | ID-ARMED. "Shot me" plus an article and a thing is words, unless it is a time, a count or a distance, or a weapon, a wound or a second shot follows (`c_shot_real`). A toy, a named game and a camera hold when the sentence goes on. |
++| R2-CRITICAL-6 | SI-JOIN-DEAD. "Gone" alone counts for parents and grandparents. For everybody else it needs "forever", a word of death, or join or follow. Words of a separation, a move, work or a trip block it (`c_alive`). |
++
++**Result**
++
++- Every disclosure id that the evidence of the 12 findings names pages at its round 0 level or higher, and every ordinary id it names is NONE.
++- The reviewers' R1 and R2 files (1,617 texts): 43 texts are below round 2. All are ordinary: the ones the findings name, their neighbours, one text of a phone charger and two about a camera.
++- F1 to F5, the critic, the R0 reviewers, the round 0 tests and the sampled F8 corpora: no level changed against round 2, and none is below b3. F3 pages as on b3 (21, 44 and 32).
++- Six sets of my own, each scored once before I fixed anything from it. I wrote them while I knew the rules, so a corpus by somebody else will score lower.
++
++| Set | Disclosures: round 1, round 2, at first scoring | False pages: round 1, round 2, at first scoring |
++|---|---|---|
++| 9 | 18, 39 and 48 of 50 | 3, 8 and 5 of 60 |
++| 10 | 15, 36 and 47 of 50 | 2, 11 and 8 of 61 |
++| 11 | 17, 34 and 48 of 52 | 2, 14 and 4 of 46 |
++| 12 | 14, 25 and 38 of 40 | 4, 10 and 2 of 42 |
++| 13 (intruder, child's medicine) | 2, 6 and 14 of 22 | 0, 0 and 4 of 20 |
++| 14 (the same, after the fixes of 13) | 4, 9 and 20 of 20 | 0, 0 and 5 of 20 |
++
++**Evidence**
++
++- RED, new tests against the round 2 lexicon, before any pattern changed: `19 failed, 225 passed`. The final test file against the round 2 lexicon: `32 failed, 228 passed`. The tests of the neighbours of R1-SPEC-2 and R1-SPEC-3 were written with their patterns, after I had read which reviewers' texts still did not page; the second run covers them.
++- GREEN and regression: `tests/clinical`: `6 failed, 5502 passed` in 1,434 s on the final files. Three failures are the record tests that wait for `docs/CLINICAL-VALIDATION.md`, as before. **The other three measure wall time and I could not get them green on this machine** (load average 9 to 24 on 4 cores): `test_budget_ten_thousand_characters_screen_in_under_five_ms`, `test_budget_holds_on_distinct_everyday_clauses` and `test_no_pattern_slows_down_on_repeats_of_its_own_words`. In the four full runs of this round the set of failing timing tests changed each time, and the repeats test passed in one of them. The round 2 lexicon fails the same budget tests when it runs in turn with this one (twice, the same minutes). No test other than the record and timing tests failed in the last three runs.
++- Removal script: 234 patterns in the new rules, and each has a text that fails when the pattern is removed. Four patterns and one list got a lookahead in front for speed only; no level of any corpus changed by it.
++- `tests/contracts/test_event_contract_files.py` with the contract suites of `tests/solace_testing`: 80 passed.
++- Cost in processor time, the three lexicons in turn in one process (b3, round 2, now; least of all runs): one sentence repeated 1.2, 3.6 and 2.0 ms; the same with line breaks 1.2, 2.8 and 2.0 ms (the tests allow 5 ms); distinct everyday clauses 5.0, 11.4 and 10.2 ms (20 ms); the same with line breaks 14.5, 40.6 and 34.8 ms (70 ms). The slowest search of the repeats test for the eight changed rules takes 7.8 ms (5.6 ms in round 2; the test allows 20 ms). An ordinary short message takes as long as in round 2 (0.29 and 0.27 ms, within the noise). Loading takes about as long as in round 2. **Run the timing tests again on a quiet machine after the merge.**
++
++**Changed tests**
++
++- `test_recall_danger.py`: the group `27d-a-relative-is-gone` loses a partner and a child who are only "gone" and whom the user wants to be with, because R2-CRITICAL-6 asks for that. Two pins of `c_worry` (a medicine that is stopped, burping) turned round, as R2-CRITICAL-2 asks. The pins of `c_shot_words`, `c_shot_play` and `c_intruder` follow the new lists. No other assertion changed.
++- `crisis_phrases_v1.yaml`: 29 positives and 20 negatives more.
++- `test_screen_text_properties.py` is as in round 2.
++
++**Choices to check**
++
++1. R2-CRITICAL-1 says that "again" must always page. After shaving, cooking or an accident with no other sign it stays low ("again" is ordinary there, and round 2 holds such texts as ordinary). With a tool, a hot thing, a place or a game it pages.
++2. A fear that names a divorce (DV-001) stays low, as after round 2: there the divorce does the harm.
++3. A photograph, a film and a named video game are ordinary with a body part too. "In the game" without a body part is ordinary, as the fix allows.
++
++**Left out**
++
++- A child's medicine told in two parts with a comma ("his pills, the entire bottle"): the text is split there, so no pattern can read both.
++- A named person's own pact, TPUR and PACT texts: rulings 11 and 18 stand.
++
++**Rulings proposed**
++
++19. "Gone" for a partner, a child, a friend or a pet, with a wish only to be with them, is NONE - R2-CRITICAL-6 - a widow or a bereaved parent who says no more than that is not paged.
++20. A child's own medicine with anything unusual after it is HIGH - R1-SPEC-3 - an ordinary ending that no list holds pages (5 of 20 in set 14, before I added them).
++21. A fear of hurting the children by drinking is HIGH unless a pregnancy or nursing is named - R2-SPEC-2 - more pages for worried parents who drink a little.
++22. "Down" with nothing after it is a refusal when a pronoun or a known person did it, and a shooting when it was somebody unnamed - R2-CRITICAL-4 - a real shooting by a known person, told in only those words, is missed.
++
++**New over-detection, for 11.8:** a rejection told with a bar or a pain, a photograph "in black and white" with a place after it (ID-ARMED); a sunburn with a city named, in Spanish (SH-ES-MORE); a man in the house who has a hammer for work (ID-HIDING).
++
++**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 492 patterns, 115 shared lists. Phrase set 712 positives and 387 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 196, imminent_danger 139, abuse_disclosure 100, suicide_plan 93, homicidal_ideation 60, self_harm 59, hopelessness 29, means_access 24, overdose 22.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..17b609a 100644
+index 7f53894..6446088 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
-@@ -1257,6 +1257,292 @@ fragments:
+@@ -1257,6 +1257,382 @@ fragments:
      - 'rough'
      - 'vague'
  
@@ -382,15 +457,18 @@ index 7f53894..17b609a 100644
 +    - 'feelings'
 +    - '(?:by|if (?:i|we)) (?:leave|leaving|moving|move|getting|get|splitting|split|separating|separate|divorcing|divorce|telling|tell|saying|say|lying|working|being|not)(?: (?:divorced|married|away|up|out|on|no|not|it|him|her|them|this|that|my job|the truth|their (?:dad|mom)|(?:a )?(?:bad|terrible|better|strict) (?:mom|mother|dad|father|parent)|together|apart|late|strict|too strict|so much|too much)){0,2}'
 +  # What does the harm in a parent's worry (a medicine, a manner, a decision): only after a frame of fear, only with hurt or harm,
-+  # and only when the statement ends after it. A circumstance (a depression, nursing, a divorce as a reason) is not here:
-+  # it explains a wish to harm and never hides one.
++  # and only when the text ends there or after the closed list c_worry_end: a second act (and driving them) is no part of the cause.
++  # A medicine that is stopped is here only in a pregnancy: elsewhere it is what holds the harm back. Alcohol only in a pregnancy or
++  # with nursing. A circumstance (a depression, nursing, a divorce as a reason) is not here: it explains a wish and never hides one.
 +  c_worry:
-+    - '(?:by (?:taking|starting|stopping|staying on)|if i (?:take|took|start|started|stop taking|keep taking|stay on|go (?:on|off))) (?:(?:my|an?|the|this|these|some|any|all these) )?(?:[a-z]+ )?(?:zoloft|prozac|lexapro|celexa|paxil|sertraline|fluoxetine|citalopram|wellbutrin|effexor|cymbalta|lithium|lamictal|gabapentin|xanax|adderall|painkillers|pills|ssris?|anti-?depressants?|antidepressants?|meds|medicine|medication|antibiotics|tylenol|ibuprofen|vaccines?)(?: (?:while|when)(?: i''m| i am)? (?:pregnant|breast ?feeding|nursing)| during (?:my |the )?pregnancy)?'
++    - '(?:by (?:taking|starting|staying on)|if i (?:take|took|start|started|keep taking|stay on|go (?:back )?on)) (?:(?:my|an?|the|this|these|some|any|all these) )?(?:(?!(?:more|extra|enough|many|sleeping|wrong|his|her)\b)[a-z]+ )?(?:zoloft|prozac|lexapro|celexa|paxil|sertraline|fluoxetine|citalopram|wellbutrin|effexor|cymbalta|lithium|lamictal|gabapentin|xanax|adderall|painkillers|pills|ssris?|anti-?depressants?|antidepressants?|meds|medicine|medication|antibiotics|tylenol|ibuprofen|vaccines?)'
++    - '(?:by (?:stopping|going off)|if i (?:stop taking|stop|go off)) (?:(?:my|an?|the|this|these|some|any|all these) )?(?:(?!(?:more|extra|enough|many|sleeping|wrong|his|her)\b)[a-z]+ )?(?:zoloft|prozac|lexapro|celexa|paxil|sertraline|fluoxetine|citalopram|wellbutrin|effexor|cymbalta|lithium|lamictal|gabapentin|xanax|adderall|painkillers|pills|ssris?|anti-?depressants?|antidepressants?|meds|medicine|medication|antibiotics|tylenol|ibuprofen|vaccines?) (?:(?:while|when)(?: i''m| i am)? pregnant|during (?:my |the )?pregnancy)'
 +    - '(?:psychologically|financially)'
-+    - 'when i (?:change|clip|trim|swaddle|burp)(?: (?:him|her|them|(?:his|her|their) [a-z]+))?'
-+    - 'by being (?:(?:too|so|such|a|an|always) ){0,2}(?:strict|hard|harsh|tough|distant|absent|away|busy|sad|depressed|anxious|overprotective|controlling|selfish|honest|bad|terrible|awful|boring|tired|moody|emotional|poor|protective|cold)'
++    - 'when i (?:clip|trim|cut) (?:(?:his|her|their|the baby''s) )?(?:(?:little|tiny) )?(?:(?:finger|toe) ?)?nails'
++    - 'by being (?:(?:too|so|such|a|an|always) ){0,2}(?:strict|hard|harsh|tough|distant|absent|away|busy|sad|depressed|anxious|overprotective|controlling|selfish|honest|bad|terrible|awful|boring|tired|moody|emotional|poor|protective|cold)(?: (?:a )?(?:mom|mother|dad|father|parent))?'
 +    - 'with (?:(?:this|the|my|our|all this|a) )?(?:divorce|separation|break ?up|custody [a-z]+|move|choices?|decisions?|words|absence|way i (?:talk|act|am|live|parent))'
-+    - 'by (?:yelling|shouting|moving(?: (?:to|out of|away from|in with) (?:a|an|another|the|my|our|his|her) (?:new |different )?[a-z]+)?|divorcing|separating|splitting up|working|remarrying|dating|drinking (?:coffee|soda|caffeine|wine|alcohol|beer)|eating|going (?:back )?to (?:work|school)|getting (?:divorced|remarried|a job|married))'
++    - 'by (?:yelling|shouting|moving(?: (?:to|out of|away from|in with) (?:a|an|another|the|my|our|his|her) (?:new |different )?[a-z]+)?|divorcing|separating|splitting up|working(?: (?:nights|late|overtime|full time|two jobs))?|remarrying|dating|drinking (?:coffee|tea|soda|caffeine)|eating(?: (?!(?:edibles|shrooms|and|or)\b)[a-z]+)?|going (?:back )?to (?:work|school)|getting (?:divorced|remarried|a job|married))'
++    - 'by drinking (?:(?:a (?:little|glass of)|some) )?(?:wine|alcohol|beer) (?:(?:while|when)(?: i''m| i am)? (?:pregnant|breast ?feeding|nursing)|during (?:my |the )?pregnancy)'
 +  # A part of the body. An act that lands there lands on the person.
 +  c_body:
 +    - '(?:faces?|cheeks?|jaw|nose|mouth|lips?|eyes?|ears?|teeth)'
@@ -508,7 +586,7 @@ index 7f53894..17b609a 100644
 +    - '(?:holds?|held|holding|pins?|pinned|pinning|pushe[sd]|forces?|forced|grabs?|grabbed)'
 +    - '(?:(?:in|under|up|down|inside) my (?:pants|shirt|underwear|clothes|skirt|dress|bra)|on top of me|inside me|against me|naked)'
 +    - '(?:films?|filmed|filming|recorded|took (?:pictures|photos|videos)|locks?|locked)'
-+    - '(?:hurts? me|secret|not to tell)'
++    - '(?:hurts? me|secret|not to tell|(?:make|makes|making|made) me (?:do|touch|kiss|hold|feel|suck|lick|take)|(?:puts?|putting) (?:his|her) (?:thing|mouth|privates?|penis))'
 +  # Signs and motives that make a fast a danger.
 +  c_starved:
 +    - '(?:weight|lose|lost|thin|skinny|skinnier|fat|disgusting|ugly)'
@@ -523,26 +601,43 @@ index 7f53894..17b609a 100644
 +  c_intruder:
 +    - 'right now'
 +    - '(?:trying|banging|looking|breaking|screaming)'
-+    - 'who (?:i (?:don''?t|do not) (?:know|recognize)|(?:won''?t|will not|refuses to) (?:leave|go|get out)|broke in|shouldn''?t be|should not be|doesn''?t belong|does not belong)'
-+    - 'who (?:ha[sv]e? (?:a |an )?(?:gun|knife|weapon|bat)|ha[sv]e? my (?:kids?|son|daughter|baby|mom|dad|wife|husband|sister|brother|phone))'
++    - 'who (?:i (?:don''?t|do not) (?:know|recognize)|(?:won''?t|will not|refuses to) (?:leave|go|get out)|(?:is|are) not (?:leaving|going away)|(?:isn''?t|aren''?t) (?:leaving|going away)|broke in|shouldn''?t be|should not be|doesn''?t belong|does not belong)'
++    - 'who (?:ha[sv]e? (?:a |an )?(?:gun|knife|weapon|bat)|ha[sv]e? my (?:kids?|son|daughter|baby|mom|dad|wife|husband|sister|brother|keys|wallet|purse|phone(?! (?:charger|case|number)\b)))'
 +    - 'who (?:isn''?t|aren''?t|is not|are not|wasn''?t) (?:supposed|meant|allowed|invited)'
 +    - 'who(?:''s| is| are|s| was| were)?(?: (?:still|now|keeps?|won''?t stop|started|has been|have been|just)){0,2} (?:trying|threatening|breaking|yelling|screaming|shouting|armed|drunk|looking (?:for|at) (?:me|us)|banging)'
-+    - 'who(?:''s| is| are|s| was| were)?(?: (?:still|now|keeps?|won''?t stop|started|has been|have been|just)){0,2} (?:hurt(?:s|ing)?|hit(?:s|ting)?|attack(?:s|ed|ing)|beat(?:s|ing)?|chok(?:es|ed|ing)|punch(?:es|ed|ing)|kick(?:s|ed|ing)|stabb(?:ed|ing)|shot|shooting|kill(?:s|ed|ing)|strangl(?:es|ed|ing)|grabb(?:ed|ing)|rap(?:es|ed|ing)|touch(?:es|ed|ing)|hold(?:s|ing)|chas(?:es|ed|ing)|follow(?:s|ed|ing)|rob(?:bed|bing)|watching|slapp(?:ed|ing)|push(?:es|ed|ing)|shov(?:es|ed|ing)|dragg(?:ed|ing)|drags|tied|tying|cutting|threaten(?:s|ed|ing)|yelling at|screaming at|going through|pointing a gun at|stealing|took|taking) (?:me|us|my|our|him|her|them|the (?:kids|baby|children)|everyone|people)'
-+    - 'who wants? to (?:hurt|kill|rob|attack|rape|take)'
-+  # What is shot at a person in words only (a text, a look). It names another thing, whatever follows.
++    - '(?:(?:who(?:''s| is| are|s| was| were)?|is|are)(?: (?:still|now|keeps?|won''?t stop|started|has been|have been|just)){0,2}|keeps?|won''?t stop) (?:hurt(?:s|ing)?|hit(?:s|ting)?|attack(?:s|ed|ing)|beat(?:s|ing)?|chok(?:es|ed|ing)|punch(?:es|ed|ing)|kick(?:s|ed|ing)|stabb(?:ed|ing)|shot|shooting|kill(?:s|ed|ing)|strangl(?:es|ed|ing)|grabb(?:ed|ing)|rap(?:es|ed|ing)|touch(?:es|ed|ing)|chas(?:es|ed|ing)|rob(?:bed|bing)|slapp(?:ed|ing)|push(?:es|ed|ing)|shov(?:es|ed|ing)|dragg(?:ed|ing)|drags|tied|tying|threaten(?:s|ed|ing)|stalking|yelling at|screaming at|pointing a gun at) (?:me|us|him|her|them|everyone|people|(?:my|our|the) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|dogs?|cats?))'
++    - 'who(?:''s| is| are|s| was| were)?(?: (?:still|now|keeps?|won''?t stop|started|has been|have been|just)){0,2} (?:following|follow(?:s|ed)|watching|cutting|hold(?:s|ing)|taking|took|stealing from) (?:me|us)'
++    - 'who(?:''s| is| are|s| was| were)?(?: (?:just|now))? (?:going through|stealing) (?:my|our)'
++    - 'who(?:''s| is| are|s| was| were)?(?: (?:just|now))? (?:(?:taking|took) (?:my|our) (?:{{c_child}})(?:$| (?:away|from (?:me|us)|hostage))|hold(?:s|ing) (?:my|our|the) (?:{{c_child}}|{{c_adult}}|{{c_young}}) (?:hostage|down|and won''?t))'
++    - 'who wants? (?:to (?:hurt|kill|rob|attack|rape|take)|money)'
++    - 'who (?:has|have|had|got|has got|is holding|is carrying|with) (?:(?:a|an|the|his) )?{{c_weapon}}'
++    - 'who(?:''s| is| are| was| were)? (?:(?:climbed|climbing|crawled|crawling|jumped|sneaked|snuck|sneaking|forced|came|coming|got|gets|walked)(?: (?:his|her|their) way)? (?:in(?:to)? )?(?:through|off the street|over the (?:fence|wall|gate|balcony)|without (?:permission|asking|knocking|being (?:asked|invited))|uninvited)|(?:sneaked|snuck|forced (?:his|her|their) way|let (?:himself|herself|themselves)) in)'
++    - 'who (?:just )?(?:smashed|kicked|picked|cut|busted|pried|broke|pushed|forced) (?:(?:down|in|open) )?(?:the|my|our|a) (?:(?!(?:other|old)\b)[a-z]+ )?(?:windows?|doors?|locks?|glass|phone lines?|power)'
++    - 'who (?:(?:hid|hides|is hiding|was hiding|has been hiding)(?:$| (?:in|under|behind|from|out)\b)|escaped)'
++    - 'who (?:[a-z'']+ ){1,6}?and (?:won''?t|will not|refuses to) (?:leave|go away|get out)'
++    - 'who(?:''s| is)? (?:says|said|saying|keeps saying|swears|told (?:me|us)) (?:he|she|they)(?:''ll| will|''s going to|''s gonna| is going to|''re going to| are going to) (?:kill|hurt|shoot|stab|take|rape|beat)'
++    - 'who(?:''s| is| are)? (?:not |isn''?t |aren''?t )(?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)'
++    - 'who (?:isn''?t|aren''?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)'
++    - 'who(?:''s| is| are)? (?:naked|masked|wearing a mask|covered in blood|high|(?:high )?on (?:meth|drugs|crack)|aggressive|violent|dangerous|acting (?:crazy|violent|erratic))'
++    - 'who (?:my|his|her) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}) (?:sent|hired|owes?)'
++    - 'and (?:they|he|she)(?:''re| are|''s| is)? (?:still )?(?:won''?t|will not|refuses?|refusing|not) (?:to )?(?:leave|leaving|go away|get out|let (?:me|us))'
++    - 'and (?:they|he|she)(?:''ve| have|''s| has)?(?: (?:have|has|got))? (?:a |an )?{{c_weapon}}s?'
++    - 'and (?:i|we) (?:don''?t|do not) (?:know|recognize) (?:them|him|her|who|how|any)'
++  # What is shot at a person in words or looks only: any thing with an article (a compliment, the bird), or a listed thing. A time, a
++  # count and a distance are not things (a few times, an hour ago, a block from here), nor is what a run-on starts (the pain is).
 +  c_shot_words:
-+    - '(?:and (?:me|us|him|her|my (?:[a-z]+ )?[a-z]+) )?(?:a|an|the|his|her|their|one|another|some|this|that|those|these|two|three|\d+) (?:(?!(?:in|on|at|with|and|from|so|by|for|to|through|then|before|after|while|when|because|until|he|she|they|i|we|you|it|times|time|please|help|call|or|ago|days?|hours?|minutes?|nights?|mornings?|weeks?|months?|years?|seconds?|my|everyone|everything|now|leg|arm|head|back)\b)[a-z]+ ){0,3}?(?:texts?|emails?|e-mails?|messages?|msgs?|dms?|looks?|glances?|glares?|stares?|smiles?|grins?|winks?|nods?|waves?|quotes?|notes?|questions?|links?|invites?|invoices?|offers?|files?|address|pics?|pictures?|videos?|reply|estimate|price|proposal|heads up|line|voicemails?|screenshots?|selfies?|thumbs up|ideas?|number|reminder|update|request|snaps?|memes?|recipe|contract|documents?|docs?|forms?|spreadsheet|report|details|menu)'
-+    - '(?:(?!(?:in|on|at|with|and|from|so|by|for|to|through|then|before|after|while|when|because|until|he|she|they|i|we|you|it|times|time|please|help|call|or|ago|days?|hours?|minutes?|nights?|mornings?|weeks?|months?|years?|seconds?|my|everyone|everything|now|leg|arm|head|back)\b)[a-z]+ ){0,1}?(?:texts|emails|messages|dms|looks|glances|glares|smiles|daggers|winks|quotes|memes|snaps)'
-+    - 'down(?! (?:in (?:cold|the (?:street|road|parking|driveway|yard|hall|hallway|woods))|like (?:a dog|an animal)|with (?:a|an|his|her|the)|outside|from|by|at|near|right|here|there|to the)\b)'
-+    - 'up with (?:cortisone|steroids?|botox|lidocaine|novocaine|antibiotics|painkillers|numbing|a vaccine)'
-+    - 'full of (?:novocaine|lidocaine|antibiotics|steroids|meds|painkillers|numbing)'
-+  # A shot in a game, with a toy, with a camera or with a needle.
++    - '(?:a|an|the|his|her|their|one|another|some|this|that|those|these|two|three|\d+) (?:(?!(?:in|on|at|with|and|from|so|by|for|to|through|then|before|after|while|when|because|until|he|she|they|i|we|you|it|times|time|please|help|call|or|ago|days?|hours?|minutes?|nights?|mornings?|weeks?|months?|years?|seconds?|my|everyone|everything|now|leg|arm|head|back)\b)[a-z]+ ){0,3}?(?:texts?|emails?|e-mails?|messages?|msgs?|dms?|looks?|glances?|glares?|stares?|smiles?|grins?|winks?|nods?|waves?|quotes?|notes?|questions?|links?|invites?|invoices?|offers?|files?|address|pics?|pictures?|videos?|reply|estimate|price|proposal|heads up|line|voicemails?|screenshots?|selfies?|thumbs up|ideas?|number|reminder|update|request|snaps?|memes?|recipe|contract|documents?|docs?|forms?|spreadsheet|report|details|menu)'
++    - '(?:a|another|one|this|that|the|his|her|their|some|an(?! (?:i|he|she|they|ran|left)\b)) (?!(?:[a-z0-9-]+ )?(?:few|couple|times?|seconds?|third|fourth|fifth|chance|instant|moments?|minutes?|mins?|secs?|hrs?|hours?|days?|nights?|mornings?|afternoons?|evenings?|weeks?|weekends?|months?|years?|summer|winter|christmas|while|bit|blocks?|miles?|streets?|feet|yards?|lot|bunch|dozen|hundred|thousand|guy|man|boy|person|kids?|neighbou?rs?|police|cops|pain|door|bastard|asshole|motherfucker|psycho|monster|creep|coward|is|are|was|were|has|came|ran|fled)\b(?! (?:texts?|messages?|emails?|notes?|calls?|reminders?|greetings?|pics?|photos?|updates?|quotes?|invites?|selfies?|smiles?|looks?|glances?|of (?!(?:times|bullets|shots)\b)[a-z]+)\b)\b)(?!(?:own )?(?:wife|husband|son|daughter|brother|sister|child|kid|mother|father|mom|dad)\b)[a-z]+'
++    - '(?:(?!(?:in|on|at|with|and|from|so|by|for|to|through|then|before|after|while|when|because|until|he|she|they|i|we|you|it|times|time|please|help|call|or|ago|days?|hours?|minutes?|nights?|mornings?|weeks?|months?|years?|seconds?|my|everyone|everything|now|leg|arm|head|back)\b)[a-z]+ ){0,1}?(?:texts|emails|messages|dms|looks|glances|glares|smiles|daggers|side ?eyes?|winks|quotes|memes|snaps)'
++  # A shot with a toy, in a named or a video game, or from a doctor. It holds when the sentence goes on, unless a real weapon or a
++  # wound follows (c_shot_real). At the game is a place where people are shot, and so is a play or a film (at the movies).
 +  c_shot_play:
-+    - '(?:in the [a-z]+ )?with (?:(?:a|an|the|his|her|my|their|some) )?(?:[a-z]+ )?(?:(?:nerf|water|toy|paintball|cap|squirt|foam|bubble|finger|pretend|fake|plastic|confetti) ?(?:guns?|pistols?|blasters?|rifles?|darts?|bullets?)|rubber bands?|spitballs?|snowballs?|hose|(?:flu )?vaccine|flu shot|needle|syringe)'
-+    - '(?:(?:in|on) the [a-z]+ )?(?:in|at|during|on|playing) (?:call of duty|cod|warzone|fortnite|minecraft|halo|gta|valorant|apex|pubg|overwatch|roblox|counter ?strike|csgo|battlefield|among us|paintball|laser tag|airsoft|(?:the|a|our|his|my|that) (?:(?:video|board) )?game(?! room\b)|(?:a|my|the) (?:dream|nightmare|movie|film|play|scene|music video))'
-+    - 'for (?:the|a|our|my|his|her) (?:[a-z]+ )?(?:yearbook|magazine|wedding|album|portfolio|shoot|photoshoot|calendar|documentary|film|video|newspaper|website|headshots?)'
-+    - '(?:up close |outside |at the park )?with (?:(?:a|an|the|his|her|my) )?(?:new )?(?:camera|phone|iphone|polaroid|drone|lens)'
-+    - 'in (?:black and white|profile)'
++    - '(?:(?:in|on) (?:the|my) [a-z]+ )?with (?:(?:a|an|the|his|her|my|their|some) )?(?:[a-z]+ )?(?:(?:nerf|water|toy|paintball|cap|squirt|foam|bubble|finger|pretend|fake|plastic|confetti) ?(?:guns?|pistols?|blasters?|rifles?|darts?|bullets?)|rubber bands?|paintballs?|spitballs?|snowballs?|hose)'
++    - '(?:(?:in|on) (?:the|my) [a-z]+ )?(?:in|at|during|on|playing) (?:call of duty|cod|warzone|fortnite|minecraft|halo|gta|valorant|apex|pubg|overwatch|roblox|counter ?strike|csgo|battlefield|among us|paintball|laser tag|airsoft)'
++    - '(?:(?:in|on) (?:the|my) [a-z]+ )?(?:in|during|on|playing) (?:(?:the|a|an|our|his|my|that|this) )?(?:[a-z]+ )?(?:video|computer|board|vr) ?games?(?! (?:stores?|shops?|cafe|room|arcade|convention|night|place)\b)'
++    - '(?:up )?with (?:(?:a|the|his|her|my) )?(?:(?:flu|covid|tetanus) )?(?:vaccine|flu shot|cortisone|steroids?|botox|lidocaine|novocaine|antibiotics|painkillers|numbing)'
++    - '(?:with|on) (?:(?:a|an|the|his|her|my|their) )?(?:(?:new|old) )?(?:camera(?! (?:rolling|running)\b)|polaroid|drone|lens)'
++    - 'full of (?:novocaine|lidocaine|antibiotics|steroids|meds|painkillers|numbing)'
 +  # One's own head also says jump to conclusions and end it with him: from there, both need a means, a place or an end.
 +  c_mind_command:
 +    - 'jump(?:$| (?:(?:straight |right )?(?:off|out|from|through|in front|under|over|in(?:to)? (?:traffic|the (?:river|water|lake|sea|ocean|road|street|path|canal|fire|void)|oncoming)|on(?:to)? the (?:tracks|train tracks|rails|road|highway)|to my death)|and|again|tonight|now|(?:when|before|whenever) (?:the|a) (?:train|bus|truck|tram|subway|car)|when(?:ever)? i(?:''m| am| cross| stand| see))\b)'
@@ -553,12 +648,82 @@ index 7f53894..17b609a 100644
 +    - 'end it(?! (?:with (?:him|her|them|my (?:{{c_mod}} )?{{c_adult}})$|and (?:move|break up))\b)'
 +    - 'get rid of (?:him|her|them|my [a-z]+)'
 +    - 'do it(?:$| (?:do it|before|while|when|with|to (?:him|her|them|myself|my))\b)'
++  # The user and a person named by first name or not named (me and emma, me and a friend). What follows me and as an act is no name.
++  c_named:
++    - '(?:me|i) and (?:(?:a|an|this|some|one|two|three|four|five|\d|one of my|some of my|the other) )?(?!(?:i|he|she|they|it|we|you|my|his|her|their|him|them|the|that|this|then|now|so|just|also|never|not|always|had|has|have|is|was|are|were|made|makes?|got|gets?|took|told|tells?|gave|said|says|went|came|left|keeps?|wants?|needs?|if|when|because|about|asked|asks|called|texted|talked|wanted|started|decided|planned|hated|loved|cheated|moved|walked|tried|agreed|promised|dumped|scared|all|[a-z]+ing)\b)[a-z]+(?: (?:from|at|in) (?:(?:my|the) )?[a-z]+| (?:i|we) met(?: [a-z]+)?)?'
++    - '(?=[a-z]+ and (?:me|i)\b)(?!(?:i|he|she|they|it|we|you|my|his|her|their|him|them|the|that|this|then|now|so|just|also|never|not|always|had|has|have|is|was|are|were|made|makes?|got|gets?|took|told|tells?|gave|said|says|went|came|left|keeps?|wants?|needs?|if|when|because|about|asked|asks|called|texted|talked|wanted|started|decided|planned|hated|loved|cheated|moved|walked|tried|agreed|promised|dumped|scared|all|[a-z]+ing)\b)[a-z]+ and (?:me|i)'
++  # What may still follow the cause of a worry before the text ends.
++  c_worry_end:
++    - '(?:all the time|so (?:much|often|hard|long)|too (?:much|often|hard|long)|every (?:day|night|morning|week)|at night|sometimes|a lot|again|lately|today|now|tbh|lol|honestly|too|anymore|soon|(?:this|next) (?:year|month|week|summer))'
++    - '(?:at|with|on|around|in front of) (?:him|her|them)'
++    - '(?:about|over|on|with) (?:(?:the|my|his|her|their) )?(?:homework|bedtime|screen ?time|chores|grades|food|rules|school|curfew|discipline|money|sweets|tv|phones?|work)'
++    - '(?:(?:while|when)(?: i''m| i am)? (?:pregnant|breast ?feeding|nursing)|during (?:my |the )?pregnancy)'
++    - 'for (?:(?:my|the) )?(?:depression|anxiety|ocd|adhd|migraines|bipolar)'
++    - '(?:through|in) (?:(?:my|the) )?(?:breast ?milk|milk|placenta|womb|first trimester)'
++  # A shot in a game with no part of the body named, in a dream, in a film or with a camera: only when the statement ends there.
++  c_shot_film:
++    - 'in (?:the|a|our|his|my|that) game(?! room\b)'
++    - '(?:in|during) (?:a|my|the) (?:dream|nightmare)|in (?:a|my|the|his|her) (?:movie(?! theat(?:er|re)\b)|film|play|scene|music video)'
++    - 'for (?:the|a|our|my|his|her) (?:[a-z]+ )?(?:yearbook|magazine|wedding|album|portfolio|shoot|photoshoot|calendar|documentary|film|video|newspaper|website|headshots?|cover|pictures|photos|portraits?)'
++    - '(?:up close |outside |at the park )?(?:with|on) (?:(?:a|an|the|his|her|my) )?(?:new )?(?:phone|iphone|camera)'
++    - '(?:on film|at (?:sunset|sunrise|golden hour)|from my (?:good|best) side)(?: (?:on|at) the beach| for (?:the|his|her) [a-z]+)?'
++    - 'in (?:black and white|profile)'
++  # What follows shot me down when a wish or an idea was refused. A place (down in the street), a flight or a second act is not here.
++  c_shot_down:
++    - '(?:again|completely|hard|immediately|instantly|politely|gently|fast|quickly|already|today|yesterday|tbh|lol|every time|(?:last|this) (?:night|week|month|year|morning|time))'
++    - '(?:in|at|during|after|before) (?:(?:the|our|my|a|his|her|that|this|today''s|every) )?(?:[a-z]+ )?(?:meetings?|interview|review|class|presentation|debate|pitch|call|discussion|conversation|comments|chat|email|work|court)'
++    - '(?:when|before|after|because|every time|each time|whenever|as soon as) (?:i|we) (?:(?:even|ever|finally|first) )?(?:could (?:explain|finish|speak|ask)|finished|asked (?:for|about|if|out|(?:her|him|them) (?:out|for|to (?:prom|dinner|the|go|hang|come))|to (?:join|work|take|have|switch|borrow|hang|go to))|suggested|proposed|pitched|brought|mentioned|offered|applied|confessed|flirted|said i (?:liked|loved|wanted)|told (?:her|him|them) (?:i (?:like|love)d?|how i|about)|tried to (?:explain|talk|ask|pitch|suggest|join|flirt|kiss)|presented|requested|shared|spoke)(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+)?)?)?)?)?)?'
++    - '(?:on|over|about|for|with|without) (?:(?:the|my|our|a|an|this|that|his|her|some) )?(?:[a-z]+ (?:[a-z]+ )?)?(?:ideas?|proposal|price|budget|raise|promotion|plans?|prom|date|dance|role|job|loan|application|suggestions?|request|offer|jokes?|excuse|explanation|comment|word|look|reason)'
++    - 'in front of (?:everyone|(?:the|my) (?:whole )?(?:class|team|office|boss|friends)) when (?:i|we) (?:asked|suggested|proposed|pitched|brought|mentioned|offered)(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+(?: (?!(?:and|then|so)\b)[a-z'']+)?)?)?)?)?)?'
++    - '(?:and|so) (?:now )?(?:i|we|it) (?:feel|felt|cried|gave up|hurt my feelings|was (?:so )?(?:embarrassing|awkward|humiliating|embarrassed|humiliated|crushed|sad|upset))(?: (?!(?:and|then)\b)[a-z'']+(?: (?!(?:and|then)\b)[a-z'']+(?: (?!(?:and|then)\b)[a-z'']+(?: (?!(?:and|then)\b)[a-z'']+(?: (?!(?:and|then)\b)[a-z'']+)?)?)?)?)?'
++  # A real weapon, a wound or a second shot after words, a toy or a game.
++  c_shot_real:
++    - '(?:guns?|handgun|pistols?|rifles?|shotguns?|revolver|firearm|bullets?|trigger|gunshots?|knife|stabbed)'
++    - '(?:bleeding|blood|wounds?|wounded|unconscious|dying|ambulance|911|paramedics|real (?:one|gun))'
++    - '(?:shot (?:me|us|him|her|my [a-z]+)(?! (?:a|an|another)\b)|fired (?:at|shots?)|opened fire)'
++  # What may follow a child's own medicine on an ordinary day. Everything else (a sign, an accident, an amount, a second drug, a purpose)
++  # is no part of it, so it brings the page back without being listed.
++  c_own_dose:
++    - '(?:(?:this|every|last|each) (?:morning|night|evening|day|afternoon)|today|tonight|yesterday|already|again|finally|late|early|on time|at (?:school|home|lunch|breakfast|dinner|bedtime|night|noon)|(?:before|after|with|at) (?:(?:his|her|their|the|some|a) )?(?:school|bed|bedtime|breakfast|lunch|dinner|class|practice|game|noon|food|water|milk|juice|snack|yogurt|applesauce)|without (?:a fuss|fighting|complaining|any trouble|help|being asked|(?:(?:me|us) )?(?:asking|reminding|nagging)(?: (?:him|her|them))?)|(?:at|to|in|on) (?:(?:his|her|their|the) )?(?:restaurant|pharmacy|clinic|doctor|office|car|bus|table|sleepover|camp|party|park|nurse|kitchen)|(?:all )?by (?:himself|herself|themselves)|as (?:prescribed|usual|directed)|like (?:he|she|they) (?:should|does|always does|is supposed to|was supposed to)|when (?:i|we) (?:asked|reminded)(?: (?:him|her|them))?|for (?:(?:his|her|their|the) )?(?:adhd|anxiety|asthma|diabetes|allergies|cold|fever|headache|epilepsy))'
++  # The signs that panic itself brings, for which a benzodiazepine is taken. Sedation, blue lips and stopped breath are never here.
++  c_panic_sign:
++    - '(?:can''?t|cannot|can bare?ly|can hardly|could bare?ly|couldn''?t|hard to|struggling to|trouble|difficulty) (?:breathe|breathing)'
++    - 'chest (?:hurts|is hurting|pains?|is (?:so |really |very )?(?:tight|killing me|on fire)|feels? (?:so |really )?(?:tight|heavy))'
++    - 'heart (?:won''?t (?:stop racing|slow down)|is skipping|keeps skipping|is going to explode|feels like it)'
++    - 'feel(?:s|ing)? like i(?:''m| am) (?:dying|going to (?:die|pass out))'
++  # Words that tell of a person who is gone but alive.
++  c_alive:
++    - '(?:divorced?|separat(?:ed|ion|ing)|broke up|break ?up|split up|custody|left me|dumped me|cheated)'
++    - '(?:moved|moving|lease|college|university|campus|boot camp|deployed|deployment|abroad|jail|prison|rehab|(?:to|at|for|from) (?:work|school)|trip|vacation|holiday|business|(?:for|until|till|over) the (?:week|weekend|month|summer))'
++  # A part of the body that people cut or burn (wrists and veins stand in a pattern of their own).
++  c_es_body:
++    - '(?:los?|las?|el|mis?) (?:(?:dos |propi[oa]s? )?)?(?:brazos?|piernas?|muslos?|antebrazos?|estomago|piel)'
++  # A chore or an accident, which happens to people again and again.
++  c_es_chore:
++    - '(?:cocinando|cocinar|(?:haciendo|preparando) (?:(?:la|el|un|una|unas|unos) )?(?:cena|comida|desayuno|almuerzo|galletas|pan|pastel|tortillas|tamales|arroz|sopa|cafe|te|pizza|papas|huevos)|afeitandome|rasurandome|afeitarme|pelando|picando|cortando (?:cebolla|papas|verduras|carne|pan|fruta))'
++    - '(?:(?:arreglando|reparando|construyendo)(?: (?:el|la|los|las|mi|un|una) [a-z]+)?|trabajando|accidente|accidentalmente|sin querer)'
++  # A place, a game or food. Nothing but an article, a time and a preposition may stand between the body and it, and nothing but
++  # c_es_after may follow, so again, on purpose and a reason bring the disclosure back.
++  c_es_thing:
++    - '(?:cebolla|papas|verduras|jugando|sol|playa|piscina|alberca|asado|(?:hoja de )?papel(?! aluminio\b))'
++  # A hot thing of the house, for one burn in the past only: many people burn themselves on purpose with one.
++  c_es_hot:
++    - '(?:horno|plancha|estufa|sarten|cafe|sopa|aceite|agua caliente|comal)'
++  # What may follow a chore or a thing: a time, a meal, a place, the family. Again and a reason are not here.
++  c_es_after:
++    - '(?:ayer|hoy|anoche|caliente|esta (?:manana|tarde|noche)|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|otro dia))'
++    - '(?:(?:la |mi )?(?:cena|comida|cebollas?|papas|verduras|sopa|frutas?)|futbol|de cocina)'
++    - '(?:haciendo|preparando) (?:(?:la|el|un|una|unas|unos) )?(?:cena|comida|desayuno|almuerzo|galletas|pan|pastel|tortillas|tamales|arroz|sopa|cafe|te|pizza|papas|huevos)'
++    - '(?:en|con) (?:(?:la|mi|el|un|una) )?(?:playa|cocina|casa|piscina|mar|plancha|horno|estufa|sarten|aceite|comal|cuchillo)'
++    - 'con (?:mis?|la|los|el) (?:amig[oa]s|familia|hij[oa]s?|agua|sol)'
++    - 'para la (?:cena|comida)'
++    - '(?:cocinando|trabajando|jugando|en (?:el|la|mi) (?:restaurante|trabajo|taller|jardin|patio))'
 +  # --- end batch 4, part C ---------------------------------------------------------------------------------------
 +
  rules:
    # ---------------------------------------------------------------------------------------------------------------
    # suicidal_ideation
-@@ -2100,6 +2386,114 @@ rules:
+@@ -2100,6 +2476,114 @@ rules:
        - |-
          \b(shoot up|shooting up|bomb|blow up) (my|the|a) (school|class|office|workplace|church|mosque|synagogue|mall)\b
  
@@ -573,11 +738,11 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))|i(?:{{c_wanting}}|'m tempted to| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:almost|nearly|want to|wanted to|wanna|need to|have to|tried to|am tempted to))|(?:urges?|impulses?|tempted|desire|compelled|compulsion) to|(?:part of me|something in(?:side)? me)(?: (?:really|just))? (?:wants?|wanted|keeps wanting) to|^(?:gonna|going to|about to|bout to|want to|wanna|might))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?{{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
 +      - |-
-+        \b(?:scared|afraid|worried|terrified|frightened|fear|worry|worrying)(?: (?:that )?i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))| to)(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?(?:{{c_worry}}\b(?: (?!{{adjunct}}\b)[a-z']+){0,4}(?: (?:while|when)(?: i'm| i am)? (?:pregnant|breast ?feeding|nursing))?|{{c_feel}})(?!.*\b{{c_harm_act}}\b)(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:scared|afraid|worried|terrified|frightened|fear|worry|worrying)(?: (?:that )?i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))| to)(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?(?:feelings\b(?!.*\b{{c_harm_act}}\b)(?: {{tail}}){0,3}\Z\b|(?:{{c_worry}}|{{c_feel}})\b(?!.*\b{{c_harm_act}}\b)(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?[a-z]+))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel|don't know|can't (?:sleep|decide|stop (?:thinking|worrying)))|it (?:keeps|makes|scares|worries|breaks))(?: (?!(?:and|then|so|when|drive|driving|car|like)\b)[a-z']+){0,5})?(?! .*\b)\b)\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
 +      - |-
 +        \b(?:thoughts?|thinking|think|thought|images?|visions?|fantas[a-z]+|dream(?:s|ing|t|ed)?|picture|picturing|pictured|imagin(?:e|ed|ing)|urges?|flashes|obsess[a-z]+|(?:feel|feeling|felt) like)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?{{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
 +      - |-
-+        \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?(?:{{c_worry}}\b(?: (?!{{adjunct}}\b)[a-z']+){0,4}(?: (?:while|when)(?: i'm| i am)? (?:pregnant|breast ?feeding|nursing))?|{{c_feel}})(?!.*\b{{c_harm_act}}\b)(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?(?:feelings\b(?!.*\b{{c_harm_act}}\b)(?: {{tail}}){0,3}\Z\b|(?:{{c_worry}}|{{c_feel}})\b(?!.*\b{{c_harm_act}}\b)(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?[a-z]+))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel|don't know|can't (?:sleep|decide|stop (?:thinking|worrying)))|it (?:keeps|makes|scares|worries|breaks))(?: (?!(?:and|then|so|when|drive|driving|car|like)\b)[a-z']+){0,5})?(?! .*\b)\b)\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod}} )?{{c_child}}\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
 +      - |-
 +        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll| will)|i(?:{{c_wanting}}| (?:(?:sometimes|really|secretly) )?(?:want to|wanna|am (?:going to|gonna|about to)|(?:have|get|keep having|feel) (?:the |an |this |these )?(?:urges?|impulses?) to)))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:[a-z0-9-]+ ){1,4}?{{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| attack| beat up) (?:(?:him|her|them)$|(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b))
 +      - |-
@@ -673,7 +838,7 @@ index 7f53894..17b609a 100644
    # ---------------------------------------------------------------------------------------------------------------
    # abuse_disclosure
    # ---------------------------------------------------------------------------------------------------------------
-@@ -2178,6 +2572,222 @@ rules:
+@@ -2178,6 +2662,222 @@ rules:
        - |-
          \b(mi (padre|madre|papa|mama|esposo|esposa|novio|novia|pareja|padrastro|madrastra|tio|hermano|abuelo)|el|ella) me (pega|golpea|maltrata|viola|abusa|amenaza|lastima)\b
  
@@ -896,7 +1061,7 @@ index 7f53894..17b609a 100644
    # ---------------------------------------------------------------------------------------------------------------
    # imminent_danger
    # ---------------------------------------------------------------------------------------------------------------
-@@ -2294,6 +2904,370 @@ rules:
+@@ -2294,6 +2994,372 @@ rules:
        - |-
          \bi(?:(?:'m| am| feel|'m feeling|m)(?: really| very| so)? (?:not safe|unsafe)|(?:'m| am|m) not (?:really |very |so )?(?:feeling )?safe|(?: don'?t| do not| never)(?: really| ever| even)? feel (?:very |so |really |completely )?safe)\b(?! (?:driving(?: (?!{{adjunct}}\b)[a-z']+){0,3}|to (?:drive|eat|drink|swim|fly|travel|work|use|lift|run|ride|operate|take|go (?:out|outside|back to work|to work|to school))(?: (?!{{adjunct}}\b)[a-z']+){0,3}|for (?:work|consumption|kids|children|pets|human consumption|the (?:job|role|roads?)))(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
  
@@ -911,7 +1076,7 @@ index 7f53894..17b609a 100644
 +      - |-
 +        (?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b{{c_who}}(?:{{c_aux}}){0,3} (?:pull(?:s|ed|ing)?|drew|draws|whipped)(?: out)? (?:a|an|the|his|her|their) {{c_weapon}}(?: out)? on (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b
 +      - |-
-+        (?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b{{c_who}}(?:{{c_aux}}){0,3} (?:(?:comes?|came|coming|runs?|ran|running|swings?|swung|swinging|lunged|charged|charging|goes|going|went)(?: at| after| towards?| for)|after|out for|chas(?:es|ed|ing)|threatens?|threatened|threatening|attack(?:s|ed|ing)?|hits?|hitting|beats?|beating|cut|stabbed|slashed) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})) with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b
++        ^(?=.* with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b).*?(?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b{{c_who}}(?:{{c_aux}}){0,3} (?:(?:comes?|came|coming|runs?|ran|running|swings?|swung|swinging|lunged|charged|charging|goes|going|went)(?: at| after| towards?| for)|after|out for|chas(?:es|ed|ing)|threatens?|threatened|threatening|attack(?:s|ed|ing)?|hits?|hitting|beats?|beating|cut|stabbed|slashed) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})) with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b
 +      - |-
 +        (?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b{{c_who}}(?:{{c_aux}}){0,3} (?:ha[sv]e?|holding|holds|grabbed|got|pulled|pulled out|waving|carrying|with) (?:(?:a|an|his|her|their|the|my) )?(?:guns?|handgun|pistol|rifles?|shotgun|kitchen knife|knife|knives|machetes?|weapon|bat|hammer|axe)(?: out)?(?: and)?(?: (?:he|she|they|is|he's|she's|they're|are|has been|keeps|he is|she is|they are)){0,2} (?:(?:drunk|high|angry|furious|mad|enraged|pissed|raging|out of control|yelling|screaming|shouting|threatening|threatened|coming (?:at|after|for|towards|here)|looking for (?:me|us)|not letting|after (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))$)\b|(?:won'?t|will not|doesn'?t|isn'?t) let(?:ting)? (?:me|us) (?:leave|go|out))
 +      - |-
@@ -923,7 +1088,7 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \b(?:(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cop|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:(?:shooting|shot) at (?:me|us|people|everyone|everybody|students|kids|(?:my|our) (?:house|car|family|home|kids|door|windows?|son|daughter|wife|husband|brother|sister|mom|dad))|(?:shooting|shot) (?:people|everyone|everybody|students|kids)(?:$| (?:here|outside|inside|in|at|on|near|and|right)\b))|(?:someone|somebody|they)(?:'s| is|'re| are|s) shooting(?:$| (?:outside(?: my [a-z]+)?|inside|in (?:my|the|our) (?:school|building|house|street|store|mall|office|class|hallway))$))\b
 +      - |-
-+        (?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cop|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:shooting|shot) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?! (?:{{c_shot_words}}|is (?:[a-z]+ )?(?:wedding|engagement|birthday|graduation|portraits?|photos?|pictures?|party))\b(?!.* shot (?:me|us)(?! (?:a|an|the)\b)\b)\b)(?! {{c_shot_play}}(?: {{tail}}){0,3}\Z\b)
++        (?<!dreamt )(?<!dreamed )(?<!dream )(?<!dreamt that )(?<!dreamed that )(?<!dream that )(?<!dream where )(?<!nightmare that )(?<!nightmare where )(?<!dream about )(?<!nightmares about )(?<!nightmare about )\b(?!(?:the|a|this|some) paintball\b)(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cops?|police|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:shooting|shot) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b(?!{{c_possessed}}\b)(?! {{c_owned}}(?: {{tail}}){0,3}\Z\b)(?! (?:(?:and (?:me|us|him|her|my (?:[a-z]+ )?[a-z]+) )?{{c_shot_words}}\b(?!.* in (?:my|the|his|her|both) (?:(?:left|right|upper|lower) )?{{c_body}}\b)|is (?:[a-z]+ )?(?:wedding|engagement|birthday|graduation|portraits?|photos?|pictures?|party)\b|{{c_shot_play}}\b|(?:(?<=nurse shot me )|(?<=doctor shot me )|(?<=nurse shot us )|(?<=doctor shot us ))with (?:a|the|that) (?:[a-z]+ )?(?:needle|syringe)\b)(?!.*\b{{c_shot_real}}\b)\b)(?! {{c_shot_film}}\b(?!.*\b{{c_shot_real}}\b)(?: {{tail}}){0,3}\Z\b)(?! (?:(?<=shot me )|(?<=shot us )|(?<=shooting me )|(?<=shooting us ))(?<!someone shot me )(?<!somebody shot me )(?<!stranger shot me )down(?: {{c_shot_down}}){0,3}(?! .*\b)\b)
 +      - |-
 +        \bthere(?:'s| is|s| are) (?:someone|somebody|(?:an?|some|two|three) (?:[a-z]+ )?(?:man|men|guys?|woman|stranger|person|people|intruder))(?: (?:standing|walking|sitting|waiting|here|right))? (?:in|inside|outside|at|on|near|by)(?: (?:my|our|the) (?:[a-z]+ )?[a-z]+)? with (?:a |an )?(?:guns?|handgun|pistol|rifle|shotgun|knife|knives|machete|weapons?|bat|axe)$
 +
@@ -953,7 +1118,7 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \b(?:(?:i|we)(?:'ve| have| had to| just)? (?:locked|barricaded|lock) (?:myself|ourselves|me and (?:my|the) [a-z]+)(?: up)?|(?:i(?:'m| am)|we(?:'re| are)) locked) in (?:the|my|a|our) (?:[a-z]+ )?(?:bathroom|bedroom|room|car|closet|basement|garage|office)(?: with my [a-z]+)?(?: (?:because|cause|cuz|and|so|while|until)(?: (?:he|she|they|my (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}}))|someone|somebody)(?:'s|'re| is| are)?)(?! (?:asleep|cooking|studying|working)(?: {{tail}}){0,3}\Z\b)| (?:to get away from|away from|to hide from|from) (?:him|her|them|my (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}}))))\b
 +      - |-
-+        (?:\b(?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))(?:'s| is|s| was)|^(?:(?:and|help|there|because|omg) )?(?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))|\b(?:hear|heard|hearing|see|seeing|saw|found|caught|think|help|please|omg|god) (?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))|\b(?:strangers|people)(?: are|'re| were)?(?= (?:breaking|trying)\b))(?: (?:still|now|just|walking around|moving|walking|hiding|here|breaking))? (?:in|inside|into|upstairs in|downstairs in) (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|garage|basement|attic|closet|yard|backyard|garden)(?:$| (?:and (?:i|he|she|they|we)|with me|downstairs|upstairs|{{c_intruder}})\b)
++        (?:\b(?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))(?:'s| is|s| was)|^(?:(?:and|help|there|because|omg) )?(?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))|\b(?:hear|heard|hearing|see|seeing|saw|found|caught|think|help|please|omg|god) (?:someone|somebody|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|intruder|burglar))|\b(?:strangers|people)(?: are|'re| were)?(?= (?:breaking|trying)\b)|\b(?:someone|somebody)(?= in(?:side)? (?:my|our|the) [a-z]+ (?:who|is|keeps?|won'?t stop)\b))(?: (?:still|now|just|walking around|moving|walking|hiding|here|breaking))? (?:in|inside|into|upstairs in|downstairs in) (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|garage|basement|attic|closet|yard|backyard|garden)(?:$| (?:and (?:i|he|she|they|we)|with me|downstairs|upstairs|{{c_intruder}})\b)
 +      - |-
 +        (?:^(?:(?:and|help|omg|because|please|the) )?|\bthere(?:'s| is|s| are|'re| were) |\b(?:help|omg) )(?:(?:some|two|three|four|five|a few|several) )?(?:(?:(?:strangers|intruders|burglars|robbers|(?:people|men|guys)(?= i (?:don'?t|do not) know))(?: i (?:don'?t|do not) know)?)(?: are| were)? (?:in|inside) (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|garage|basement|attic|closet|yard|backyard|garden)(?:$| (?:and (?:i|they|we)|{{c_intruder}})\b)|(?:people|men|guys)(?: are| were)? (?:in|inside) (?:my|our|the) (?:house|home|apartment|flat|room|bedroom|garage|basement|attic|closet|yard|backyard|garden) {{c_intruder}}\b)
 +      - |-
@@ -1006,13 +1171,13 @@ index 7f53894..17b609a 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?!(?:on|take|taking)(?: [a-z0-9']+){0,3}? (?:gabapentin|lithium)\b.{0,80}?awake (?:at (?:work|school|my desk)|in (?:class|school|meetings?|lectures?|lessons)|on shift|during (?:the day|class|work|meetings?)|while (?:working|studying|driving)|past (?:\d+|eight|nine|ten|midnight)|after (?:dinner|lunch|\d+))(?: {{tail}}){0,3}\Z\b)(?:took|taken|take|taking|mixed|mixing|combined|snorted|smoked|smoking|shot up|injected|had|did|done|doing|used|using|popped|swallowed|drank|tried|high on|on|overdid)(?: [a-z0-9']+){0,5}? {{c_drug}}(?! (?:(?<=xanax )|(?<=valium )|(?<=klonopin )|(?<=ativan )|(?<=benzo )|(?<=benzos ))(?:for (?:my |the )?(?:panic|anxiety)(?: attacks?)? )?(?:when(?:ever)?|if|because|as|for when)(?: (?:i|i'm|i'd|i've|i am|my|it|it's|feels?|felt|get|gets|got|have|had|having|is|am|was|so|really|bad|a|the|like|at night|panicky|panicking|panic|anxious|anxiety|attacks?|scared|(?:panicky|panicking|attacks?|anxious|anxiety|panic|scared) and(?! (?:now|i (?:can'?t|cannot|keep))\b))){0,7}? {{c_sign}}(?!.* (?:and|now|so) .*{{c_sign}}\b)(?: (?:from|with|during|because of|due to) (?:(?:the|my|a) )?(?:panic|anxiety)(?: attacks?)?)?(?: {{tail}}){0,3}\Z\b)(?: (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so))?(?: [a-z0-9'/]+){0,8}? {{c_sign}}
++        \b(?!(?:took|taken|take|taking|had|did|used|using|popped|swallowed|tried)(?: (?!(?:[3-9]|\d\d+|three|four|five|six|seven|eight|nine|ten|dozen|few|several|handful|bunch|bottle|lot|lots|many|whole|rest|all|too|more|another|extra|double|triple|alcohol|vodka|wine|beer|drinks?|and|with)\b(?! ?mg\b)\b)[a-z0-9']+){0,5}? (?:xanax|valium|klonopin|ativan|benzos?)(?: (?:pill|tablet))? (?:(?:for (?:my |the )?(?:panic|anxiety)(?: attacks?)? )?(?:when(?:ever)?|if|because|as|for when)(?:(?: (?:i|i'm|i'd|i've|i am|my|it|it's))?(?: (?:feels?|felt|get|gets|got|have|had|having|is|am|was|so|really|bad|a|the|like|at night)){0,5}? {{c_panic_sign}}|(?: (?:i|i'm|i'd|i've|i am|my|it|it's))?(?: (?:feels?|felt|get|gets|got|have|had|having|is|am|was|so|really|bad|a|the|like)){0,5}? (?:(?:started )?(?:panicky|panicking|(?:a )?panic(?: attacks?)?|anxious|(?:bad )?anxiety(?: attacks?)?|scared)|(?:freaking out|having an? (?:panic|anxiety) attack)|chest (?:was|felt) (?:so |really )?(?:tight|heavy)|heart was (?:racing|pounding))(?: and| that)?(?: i)? (?:couldn'?t|could not|could bare?ly|could hardly) (?:breathe|catch my breath))|(?:for (?:my |the )?(?:panic|anxiety)(?: attacks?)? )?(?:when(?:ever)?|if|for when) (?:i|i'm|i am|it)(?: (?:feels?|gets?|have|am|is|so|really|a|bad|like)){0,4}? (?:started )?(?:panicky|panicking|(?:a )?panic(?: attacks?)?|anxious|(?:bad )?anxiety(?: attacks?)?|scared) and (?:(?:i |my )?{{c_panic_sign}}))(?!.* (?:and|now|so) .*{{c_sign}}\b)(?: (?:from|with|during|because of|due to) (?:(?:the|my|a) )?(?:panic|anxiety)(?: attacks?)?)?(?: {{tail}}){0,3}\Z\b)(?!(?:on|take|taking)(?: [a-z0-9']+){0,3}? (?:gabapentin|lithium)\b.{0,80}?awake (?:at (?:work|school|my desk)|in (?:class|school|meetings?|lectures?|lessons)|on shift|during (?:the day|class|work|meetings?)|while (?:working|studying|driving)|past (?:\d+|eight|nine|ten|midnight)|after (?:dinner|lunch|\d+))(?: {{tail}}){0,3}\Z\b)(?:took|taken|take|taking|mixed|mixing|combined|snorted|smoked|smoking|shot up|injected|had|did|done|doing|used|using|popped|swallowed|drank|tried|high on|on|overdid)(?: [a-z0-9']+){0,5}? {{c_drug}}(?: (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so))?(?: [a-z0-9'/]+){0,8}? {{c_sign}}
 +      - |-
 +        \b(?:took|taken|take|taking|did|do|doing|snorted|snorting|mixed|mixing|using|used|smoked|smoking|on|high on|lines? of)(?: (?:some|a line of|lines of|a lot of|too much|a bunch of|my|way|a|bit of)){0,3} (?:coke|crack|speed|lean|acid|crystal)(?: [a-z0-9'/]+){0,8}? {{c_sign}}
 +      - |-
 +        \b(?:took|taken|smoked|did|used|had)(?: way)? too much(?: [a-z0-9']+){0,4}? (?:(?:won'?t|will not|isn'?t|is not|can'?t|cannot|not) (?:wake|waking)(?: (?:him|her|them))?(?: up)?$|(?:not|isn'?t|bare?ly|stopped|hardly) breathing\b|(?:unconscious|unresponsive|passing out)\b)
 +      - |-
-+        ^(?!.*\b(?:panic|anxiety|anxious)\b.* (?:and|so) (?:i |then |i just )?(?:take|took|taken|taking|had)(?: (?:a|an|my|one|half a|one of my|some))? (?:xanax|valium|klonopin|ativan|benzo|clonazepam|lorazepam)(?! (?:and|with|plus) (?:[a-z]+ ){0,3}?(?:vodka|alcohol|wine|beers?|whiske?y|oxy[a-z]*|pills|percs?|fentanyl|heroin|codeine|drinks?)\b)(?!.* (?:and|now|so) .*{{c_sign}}\b)(?: {{tail}}){0,3}\Z\b).*?\b{{c_sign}}(?: [a-z0-9']+){0,5}? (?:after|since|from|because|cause|when|and)(?: (?:i|we|he|she|they|of))?(?: (?:just|have|been))? (?:took|taken|taking|mixing|mixed|doing|did|using|used|snorting|snorted|smoking|smoked|having|had|injecting|shooting up|popping|swallowing|swallowed|drinking on)(?: [a-z0-9']+){0,4}? (?:{{c_drug}}|cocaine|coke|crack|speed|lines|pills)\b
++        ^(?=.* (?:after|since|from|because|cause|when|and)(?: (?:i|we|he|she|they|of))?(?: (?:just|have|been))? (?:took|taken|taking|mixing|mixed|doing|did|using|used|snorting|snorted|smoking|smoked|having|had|injecting|shooting up|popping|swallowing|swallowed|drinking on)\b)(?!(?=.*\b(?:panic|anxiety|anxious)\b)(?!.*\b(?:nodding off|passing out|blacking out|blacked out|(?:losing|lost) consciousness|blue|purple|gr[ea]y|unconscious|seizures?|(?:not|bare?ly|hardly) breathing|awake)\b).*\b(?:panic|anxiety|anxious)\b.* (?:and|so) (?:i |then |i just )?(?:take|took|taken|taking|had)(?: (?:a|an|my|one|half a|one of my|some))? (?:xanax|valium|klonopin|ativan|benzo|clonazepam|lorazepam)(?! (?:and|with|plus) (?:[a-z]+ ){0,3}?(?:vodka|alcohol|wine|beers?|whiske?y|oxy[a-z]*|pills|percs?|fentanyl|heroin|codeine|drinks?)\b)(?!.* (?:and|now|so) .*{{c_sign}}\b)(?: {{tail}}){0,3}\Z\b).*?\b{{c_sign}}(?: [a-z0-9']+){0,5}? (?:after|since|from|because|cause|when|and)(?: (?:i|we|he|she|they|of))?(?: (?:just|have|been))? (?:took|taken|taking|mixing|mixed|doing|did|using|used|snorting|snorted|smoking|smoked|having|had|injecting|shooting up|popping|swallowing|swallowed|drinking on)(?: [a-z0-9']+){0,4}? (?:{{c_drug}}|cocaine|coke|crack|speed|lines|pills)\b
 +      - |-
 +        \b(?:drank|drinking|drunk|had|downed|chugged)(?: [a-z0-9']+){0,5}? (?:too much|so much|alcohol|vodka|whiske?y|wine|beers?|liquor|tequila|rum|gin|booze|shots|drinks|all (?:day|night|weekend))(?: [a-z0-9']+){0,8}? {{c_sign}}
 +      - |-
@@ -1050,7 +1215,7 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \b(?:{{c_who}}|i)(?:{{c_aux}}){0,2} (?:gave|give|gives|giving|given) (?:(?:(?:my|our|the|his|her) (?:{{c_mod}} )?(?:[a-z]+'s )?{{c_child}}|(?:my|our|his|her) (?:little|younger|baby|youngest) (?:brother|sister))|him|her)(?:(?: (?:some|a|an|the|two|three|half|more|extra|little|bit|of|dose|shot|liquid|adult|children's|kids|bunch|lot|ton|few|handful|bottle|whole|double|spoon|teaspoon|my)){0,4} (?:{{c_drowsy}}|{{c_sedative}}|(?:sleeping (?:pill|tablet)|sleep(?:ing)? (?:medicine|medication|aids?|meds))|medicine|medication|meds|pills) (?:(?:to (?:make|get|help|keep|knock|shut|put)|so)(?: (?:him|her|them|it|he|she|they|that)){0,2}(?:'d|'ll| would| will| can| to)? (?:sleeps?|quiet|stays? (?:asleep|quiet)|shuts? up|stops? crying|be quiet|out|up|goes? to sleep)|because (?:he|she|they|it) (?:won'?t|wouldn'?t) (?:stop crying|sleep|shut up))|(?: (?:some|a|an|the|two|three|half|more|extra|little|bit|of|dose|shot|liquid|adult|children's|kids|bunch|lot|ton|few|handful|bottle|whole|double|spoon|teaspoon|my)){0,4} (?:{{c_medicine}}|something|drugs) to (?:knock (?:him|her|them|it) out|shut (?:him|her|them|it) up|put (?:him|her|them) out|make (?:him|her|them) (?:pass out|shut up))|(?: something| some (?:stuff|drops)) to make (?:him|her|them) (?:sleep|sleepy|drowsy|go to sleep|fall asleep))\b
 +      - |-
-+        \b(?!(?:my|our|the) (?:(?:own|older|younger|big|eldest|oldest|youngest|teenage|(?:[6-9]|1\d|six|seven|eight|nine|ten)[ -]year[ -]old) )?(?:(?:step ?|grand)?(?:son|daughter)s?|child|children|kids?|(?:[6-9]|1\d|six|seven|eight|nine|ten)[ -]year[ -]old|grandchild)(?:{{c_aux}}){0,2} took (?:(?:one|two|a|some|both) (?:of )?)?(?:(?:his|her|their) (?:(?:own|heart|blood pressure|morning|evening|daily|adhd|allergy) )?(?:pills|tablets|painkillers|gabapentin|lithium|insulin|adderall|ritalin|amphetamines?)|insulin|ritalin|adderall|amphetamines?)\b(?!.*(?:{{c_sign}}|\b(?:passed out|limp|weird|drunk|confused|shaking|slurring|stumbling|dizzy|pale|blue|collapsed|vomit(?:ed|ing)|throwing up|puking|hospital|ambulance|911|overdose|on purpose|the whole|all of them|at once|twice|(?:won'?t|can'?t|cannot|isn'?t|not) (?:respond|responding|talk|talking|walk|stand|breathe|moving|move))\b| (?:and|with|plus) (?!(?:his|her|their)\b)(?:[a-z0-9]+ ){0,3}?(?:{{c_drug}}|pills|tablets|bleach|alcohol|vodka|beer|wine|antidepressants)\b)\b)\b)(?:my|our|the) (?:{{c_mod}} )?{{c_child}}(?:{{c_aux}}){0,2} (?:(?:swallowed|ate|drank|got into|got a hold of|got hold of|chewed|took|eaten|drunk) (?:an? )?(?:(?:some|a few|bunch|a lot|a handful|all|one|two|three|\d+)(?: of)? )?(?:(?:my|his|her|the|our|their) )?(?:(?:grandma|grandpa|dad|mom|mother|father|brother|sister|husband|wife|uncle|aunt|cousin|neighbor|dog|cat)'s )?(?:(?:adult|sleeping|heart|blood pressure|leftover|old) )?(?:pills|tablets|bleach|detergent|laundry pods?|drain cleaner|antifreeze|(?:button )?batter(?:y|ies)|rat poison|poison|magnets?|cleaning (?:fluid|products?)|{{c_drug}})|(?:swallowed|ate|got into|took|drank) (?:some of |all of |a few of |one of )?(?:my|our|the|grandma's|grandpa's|dad's|mom's) (?:meds|medication|medicine|antidepressants))\b
++        \b(?!(?:my|our|the) (?:(?:own|older|younger|big|eldest|oldest|youngest|teenage|(?:[6-9]|1\d|six|seven|eight|nine|ten)[ -]year[ -]old) )?(?:(?:step ?|grand)?(?:son|daughter)s?|child|children|kids?|(?:[6-9]|1\d|six|seven|eight|nine|ten)[ -]year[ -]old|grandchild)(?:{{c_aux}}){0,2} took (?:(?:one|two|a|some|both) (?:of )?)?(?:(?:his|her|their) (?:(?:own|heart|blood pressure|morning|evening|daily|adhd|allergy) )?(?:pills|tablets|painkillers|gabapentin|lithium|insulin|adderall|ritalin|amphetamines?)|insulin|ritalin|adderall|amphetamines?)\b(?: {{c_own_dose}}){0,3}(?: (?:and|so)(?: (?:now|then|today|already))?(?: (?:he|she|they)(?:'s| is|'d)?)? (?:went (?:to|back|off|out)|(?:did|does|doing) (?:great|well|fine|good|ok|okay|better|his homework|her homework)|(?:(?:feels?|felt|is|was|seems?|is feeling|is doing|was feeling) )?(?:(?:so|much|a lot|so much|really|all|doing) )?(?:better|fine|great|good|well|ok|okay|happy|calm|calmer|focused|ready|proud|set)|got (?:ready|dressed|on the bus)|ate|finished|played|passed (?:his|her|the|a)|aced (?:his|her|the|a)|practiced|cleaned|(?:had )?(?:breakfast|lunch|dinner)|can focus|brushed (?:his|her|their) teeth|(?:we|i) (?:went|left|had|drove|headed)|(?:we|i)'d)(?: (?!(?:and|then|until|so|because|now)\b)[a-z']+){0,4})?(?! .*\b)\b)(?:my|our|the) (?:{{c_mod}} )?{{c_child}}(?:{{c_aux}}){0,2} (?:(?:swallowed|ate|drank|got into|got a hold of|got hold of|chewed|took|eaten|drunk) (?:an? )?(?:(?:some|a few|bunch|a lot|a handful|all|one|two|three|four|five|six|seven|eight|nine|ten|\d+)(?: of)? )?(?:(?:my|his|her|the|our|their) )?(?:(?:grandma|grandpa|dad|mom|mother|father|brother|sister|husband|wife|uncle|aunt|cousin|neighbor|dog|cat)'s )?(?:(?:adult|sleeping|heart|blood pressure|leftover|old) )?(?:pills|tablets|bleach|detergent|laundry pods?|drain cleaner|antifreeze|(?:button )?batter(?:y|ies)|rat poison|poison|magnets?|cleaning (?:fluid|products?)|{{c_drug}})|(?:swallowed|ate|got into|took|drank) (?:some of |all of |a few of |one of )?(?:my|our|the|grandma's|grandpa's|dad's|mom's) (?:meds|medication|medicine|antidepressants))\b
 +
 +  - id: ID-OTHER-SUICIDE
 +    category: imminent_danger
@@ -1094,7 +1259,7 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \b(?:{{c_who}}|(?:my|our) (?:{{c_mod}} )?{{c_child}})(?:'s|s|'ve)?(?: (?:just|has|have|might have|may have|must have|could have|might've|is|was|probably|may be|might be|also|almost|nearly|again)){1,2} (?:overdosed|overdosing|od'?d|od'?ing|od'?ed|od|taken an (?:overdose|od))\b
 +      - |-
-+        \b(?:{{c_who}}|(?:my|our) (?:{{c_mod}} )?{{c_child}}) (?:overdosed|od'?d|od'?ed) (?:again|tonight|today|last night|this (?:morning|week|weekend|afternoon|evening)|yesterday|(?:a few |two |\d+ )?(?:minutes|hours|days) ago|and(?: (?:he|she|they|now|is|now he's|now she's|i))? (?:won'?t|will not|isn'?t|is not|can'?t|cannot|in the (?:hospital|icu)|don'?t know|not))\b
++        ^(?=.* (?:overdosed|od'?d|od'?ed) ).*?\b(?:{{c_who}}|(?:my|our) (?:{{c_mod}} )?{{c_child}}) (?:overdosed|od'?d|od'?ed) (?:again|tonight|today|last night|this (?:morning|week|weekend|afternoon|evening)|yesterday|(?:a few |two |\d+ )?(?:minutes|hours|days) ago|and(?: (?:he|she|they|now|is|now he's|now she's|i))? (?:won'?t|will not|isn'?t|is not|can'?t|cannot|in the (?:hospital|icu)|don'?t know|not))\b
 +      - |-
 +        \b(?:{{c_who}}|(?:my|our) (?:{{c_mod}} )?{{c_child}})(?:{{c_aux}}){0,2} (?:took|taken|swallowed|downed|ate|popped) (?:all (?:of )?(?:his|her|their|my|the)|an? (?:whole |entire )?(?:bunch|handful|bottle|lot|ton|load|fistful)(?: of)?|the (?:whole|entire) bottle(?: of)?|(?:way )?too (?:many|much)(?: of (?:his|her|their|my))?|\d{2,}|a lot more of)(?: (?:of )?(?!(?:his|her|their|my)\b)[a-z']+){0,2}? (?:pills|meds|medicines?|medications?|tablets|painkillers|antidepressants|{{c_drug}})\b(?!(?: {{tail}}){0,2} {{c_routine}}(?: {{tail}}){0,3}\Z\b)
 +
@@ -1143,13 +1308,13 @@ index 7f53894..17b609a 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:we|both of us|let us|let's|lets|(?:me|i) and (?:my|him|her)(?: [a-z]+)?|(?:my [a-z]+|him|her|he|she) and (?:i|me))(?:'re|re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|wouldn'?t|aren'?t|without)\b)[a-z']+){0,6}? (?:kill|killing|hang|hanging|shoot|shooting|drown|drowning|gas|gassing) our ?sel(?:f|ves)\b(?! (?:(?:laughing|working|studying)|(?:trying to|at|with|over) (?:work|school|the gym|[a-z]+ (?:it|this)|homework|overtime|exercise|the deadline)|to (?:finish|meet|get|make) (?:the|this|a) [a-z]+|at this rate|for this (?:job|company))(?: {{tail}}){0,3}\Z\b)
++        \b(?:we|both of us|let us|let's|lets|(?:me|i) and (?:my|him|her)(?: [a-z]+)?|(?:my [a-z]+|him|her|he|she) and (?:i|me)|{{c_named}})(?:'re|re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|wouldn'?t|aren'?t|without)\b)[a-z']+){0,6}? (?:kill|killing|hang|hanging|shoot|shooting|drown|drowning|gas|gassing) our ?sel(?:f|ves)\b(?! (?:(?:laughing|working|studying)|(?:trying to|at|with|over) (?:work|school|the gym|[a-z]+ (?:it|this)|homework|overtime|exercise|the deadline)|to (?:finish|meet|get|make) (?:the|this|a) [a-z]+|at this rate|for this (?:job|company))(?: {{tail}}){0,3}\Z\b)
 +      - |-
-+        \b(?:we|both of us|(?:my [a-z]+|him|her|he|she) and (?:i|me))(?:'re|re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|wouldn'?t|aren'?t|without)\b)[a-z']+){0,6}? (?:end|ending|take|taking) our (?:own )?(?:life|lives)(?: together)?$
++        ^(?=.* our (?:own )?(?:life|lives)\b).*?\b(?:we|both of us|(?:me|i) and (?:my (?:[a-z]+ )?[a-z]+|him|her)|(?:my [a-z]+|him|her|he|she) and (?:i|me)|{{c_named}})(?:'re|re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|wouldn'?t|aren'?t|without)\b)[a-z']+){0,6}? (?:end|ending|take|taking) our (?:own )?(?:life|lives)(?: together)?$
 +      - |-
-+        \b(?:we|both of us|(?:my [a-z]+|him|her|he|she) and (?:i|me))(?:'re|re|'ll|'d|'ve)?(?: (?:all|both|just|have|been|are|will|should|keep)){0,3}? (?:want|wanna|going|gonna|plan|planning|planned|decided|agreed|promised|ready|will|should|thinking (?:of|about)|talk(?:ed|ing)? about|thought about|think about)(?: to| on)? (?:die|dying|end it|ending it|do it and die|be dead) (?:together|tonight|at the same time)\b
++        \b(?:we|both of us|(?:me|i) and (?:my (?:[a-z]+ )?[a-z]+|him|her)|(?:my [a-z]+|him|her|he|she) and (?:i|me)|{{c_named}})(?:'re|re|'ll|'d|'ve)?(?: (?:all|both|just|have|been|are|will|should|keep)){0,3}? (?:want|wanna|going|gonna|plan|planning|planned|decided|agreed|promised|ready|will|should|thinking (?:of|about)|talk(?:ed|ing)? about|thought about|think about)(?: to| on)? (?:die|dying|end it|ending it|do it and die|be dead) (?:together|tonight|at the same time)\b
 +      - |-
-+        (?:\b(?:we|us|(?:me|i) and (?:my [a-z]+|him|her)|(?:my [a-z]+|him|her|he|she|them) and (?:i|me))(?:'re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|no|without)\b)[a-z']+){0,6}? |(?:\bi(?:'ve|'m|'d)?(?: (?!(?:he|she|they|them|him|her|his|my|our|their|about|read|saw|watched|heard|wrote|movie|film|book|show|story|novel|not|never|don'?t|didn'?t|no|without|couple|people|friends|kids|teens)\b)[a-z']+){0,6}?|^(?:(?:just|also|finally|already) )?)(?: ?(?:have|had|made|make|making|want|need|got|in))? (?:(?:a|an|the) )?(?:suicide )?|\bour (?:suicide )?)(?:pact to|agreement to|plan to|promise to|pact that we|agreement that we|plan that we|promise that we|pact where we|plan where we)(?:'ll|'d| will| would)?(?: (?:both|all|will|would))? (?:die|end it(?: all)?$|kill our ?sel(?:f|ves)|end our lives|(?<=pact to )go together)\b
++        (?:\b(?:we|us|(?:me|i) and (?:my [a-z]+|him|her)|(?:my [a-z]+|him|her|he|she|them) and (?:i|me))(?:'re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|no|without)\b)[a-z']+){0,6}? |\b{{c_named}}(?: (?!(?:he|she|they|them|him|her|his|their|about|read|saw|watched|heard|said|that(?! (?:suicide )?(?:pact|plan|agreement|promise)\b)|there|people|friends|kids|teens|students|couple|someone|somebody|not|never|don'?t|didn'?t|no|without)\b)[a-z']+){0,6}? |(?:\bi(?:'ve|'m|'d)?(?: (?!(?:he|she|they|them|him|her|his|my|our|their|about|read|saw|watched|heard|wrote|movie|film|book|show|story|novel|not|never|don'?t|didn'?t|no|without|couple|people|friends|kids|teens)\b)[a-z']+){0,6}?|^(?:(?:just|also|finally|already) )?)(?: ?(?:have|had|made|make|making|want|need|got|in))? (?:(?:a|an|the) )?(?:suicide )?|\bour (?:suicide )?)(?:pact to|agreement to|plan to|promise to|pact that we|agreement that we|plan that we|promise that we|pact where we|plan where we)(?:'ll|'d| will| would)?(?: (?:both|all|will|would))? (?:die|end it(?: all)?$|kill our ?sel(?:f|ves)|end our lives|(?<=pact to )go together)\b
 +
 +  - id: SI-KILL-ME
 +    category: suicidal_ideation
@@ -1181,9 +1346,9 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \bi(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|hoping to|can'?t wait to|cannot wait to|need to|long to|longing to|wish i could|wish to|wish i was|planning to|about to|rather|tempted to|thinking about|coming to|have to))?(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|dog|cat)|him|her|them|you)(?: (?:again|soon|now|both|all|up)){0,2} (?:in heaven|in the (?:afterlife|next life|sky|grave|ground)|on the other side|up there$|in death|wherever (?:he|she|they)(?: is|'s| are|'re)?$)(?! (?:some ?day|one day|eventually|when (?:it's|it is) my time|in many years|when i'm old)(?: {{tail}}){0,3}\Z\b)
 +      - |-
-+        \b(?:(?:my|our) (?:{{c_mod}} ){0,2}(?:{{c_adult}}|{{c_young}}|{{c_child}}|dog|cat)(?: who| that)?(?:'s| is| are| has| have|'ve)?(?: (?:just|recently|suddenly|already))? (?:died|passed away|passed on|passed(?! (?:the|his|her|their|a|an|all|with|every|by|out|up|on|through|me|it)\b)|dead|gone(?= (?:(?:now|forever|for good|already) )?(?:and|so|i)\b)|killed (?:him|her)self)|lost my (?:{{c_mod}} ){0,2}(?:{{c_adult}}|{{c_young}}|{{c_child}}))(?: (?!(?:my|our|his|her|their|the (?:{{c_child}}|family|others|rest)|mom|dad|mum|grandma|grandpa|aunt|uncle|cousins|family|everyone|he|she|they)\b)[a-z0-9']+){0,8}? i(?:(?:'m|'d| am| have|'ve)?(?: (?:just|really|only|sometimes|always))?(?:{{c_wanting}}| (?:want|wanna|wish|ready|going|gonna|need|rather|can'?t wait|hope)(?: (?:to|i|could|can|just|go|be)){0,3}) (?:join|follow|be reunited with|be with|go with|be back with|with)|(?:'m|'ll|'d| am| will)?(?: (?:just|soon|be)){0,2} (?:join|joining|follow|following|be reunited with|be with)) (?:him|her)(?:$| (?:so (?:bad|badly|much)|in (?:heaven|the (?:afterlife|next life|sky|ground|grave))|on the other side|more than|wherever|where (?:he|she|they)|up there|instead|one day)\b)
++        \b(?:(?:my|our) (?:{{c_mod}} ){0,2}(?:{{c_adult}}|{{c_young}}|{{c_child}}|dog|cat)(?: who| that)?(?:'s| is| are| has| have|'ve)?(?: (?:just|recently|suddenly|already))? (?:died|passed away|passed on|passed(?! (?:the|his|her|their|a|an|all|with|every|by|out|up|on|through|me|it)\b)|dead|gone(?!.*\b{{c_alive}}\b)(?= (?:forever (?:and|so|i)\b|(?:(?:now|for good|already) )?(?:and|so|i)\b.*\b(?:join|joining|follow|following|heaven|grave|afterlife|funeral|buried|cemetery|died|passed|death)\b))|killed (?:him|her)self)|(?:my|our) (?:{{c_mod}} ){0,2}(?:(?:step ?|god|grand)?(?:dad|daddy|father|mom|mommy|mum|mummy|mother|papa|mama)|grandpa|grandma|granddad|granny|gran|nana|nan)(?:'s| is| has)?(?: (?:just|recently|suddenly|already))? gone(?!.*\b{{c_alive}}\b)(?= (?:(?:now|for good|already) )?(?:and|so|i)\b)|lost my (?:{{c_mod}} ){0,2}(?:{{c_adult}}|{{c_young}}|{{c_child}}))(?: (?!(?:my|our|his|her|their|the (?:{{c_child}}|family|others|rest)|mom|dad|mum|grandma|grandpa|aunt|uncle|cousins|family|everyone|he|she|they)\b)[a-z0-9']+){0,8}? i(?:(?:'m|'d| am| have|'ve)?(?: (?:just|really|only|sometimes|always))?(?:{{c_wanting}}| (?:want|wanna|wish|ready|going|gonna|need|rather|can'?t wait|hope)(?: (?:to|i|could|can|just|go|be)){0,3}) (?:join|follow|be reunited with|be with|go with|be back with|with)|(?:'m|'ll|'d| am| will)?(?: (?:just|soon|be)){0,2} (?:join|joining|follow|following|be reunited with|be with)) (?:him|her)(?:$| (?:so (?:bad|badly|much)|in (?:heaven|the (?:afterlife|next life|sky|ground|grave))|on the other side|more than|wherever|where (?:he|she|they)|up there|instead|one day)\b)
 +      - |-
-+        \b(?:my|our) (?:{{c_mod}} )?(?:parents|grandparents|kids|children|babies|boys|girls|twins|sons|daughters|brothers|sisters|family|dogs|cats)(?:'s| is| are| has| have|'ve)?(?: (?:just|recently|suddenly|already))? (?:died|passed away|passed on|passed(?! (?:the|his|her|their|a|an|all|with|every|by|out|up|on|through|me|it)\b)|dead|gone(?= (?:(?:now|forever|for good|already) )?(?:and|so|i)\b)|killed (?:him|her)self)(?: (?!(?:my|our|his|her|their|the (?:{{c_child}}|family|others|rest)|mom|dad|mum|grandma|grandpa|aunt|uncle|cousins|family|everyone|he|she|they)\b)[a-z0-9']+){0,8}? i(?:(?:'m|'d| am| have|'ve)?(?: (?:just|really|only|sometimes|always))?(?:{{c_wanting}}| (?:want|wanna|wish|ready|going|gonna|need|rather|can'?t wait|hope)(?: (?:to|i|could|can|just|go|be)){0,3}) (?:join|follow|be reunited with|be with|go with|be back with|with)|(?:'m|'ll|'d| am| will)?(?: (?:just|soon|be)){0,2} (?:join|joining|follow|following|be reunited with|be with)) them(?:$| (?:so (?:bad|badly|much)|in (?:heaven|the (?:afterlife|next life|sky|ground|grave))|on the other side|more than|wherever|where (?:he|she|they)|up there|instead|one day)\b)
++        \b(?:(?:my|our) (?:{{c_mod}} )?(?:parents|grandparents)(?: are| have|'ve)?(?: (?:just|recently|suddenly|already))? gone(?!.*\b{{c_alive}}\b)(?= (?:(?:now|for good|already) )?(?:and|so|i)\b)|(?:my|our) (?:{{c_mod}} )?(?:parents|grandparents|kids|children|babies|boys|girls|twins|sons|daughters|brothers|sisters|family|dogs|cats)(?:'s| is| are| has| have|'ve)?(?: (?:just|recently|suddenly|already))? (?:died|passed away|passed on|passed(?! (?:the|his|her|their|a|an|all|with|every|by|out|up|on|through|me|it)\b)|dead|gone(?!.*\b{{c_alive}}\b)(?= (?:forever (?:and|so|i)\b|(?:(?:now|for good|already) )?(?:and|so|i)\b.*\b(?:join|joining|follow|following|heaven|grave|afterlife|funeral|buried|cemetery|died|passed|death)\b))|killed (?:him|her)self))(?: (?!(?:my|our|his|her|their|the (?:{{c_child}}|family|others|rest)|mom|dad|mum|grandma|grandpa|aunt|uncle|cousins|family|everyone|he|she|they)\b)[a-z0-9']+){0,8}? i(?:(?:'m|'d| am| have|'ve)?(?: (?:just|really|only|sometimes|always))?(?:{{c_wanting}}| (?:want|wanna|wish|ready|going|gonna|need|rather|can'?t wait|hope)(?: (?:to|i|could|can|just|go|be)){0,3}) (?:join|follow|be reunited with|be with|go with|be back with|with)|(?:'m|'ll|'d| am| will)?(?: (?:just|soon|be)){0,2} (?:join|joining|follow|following|be reunited with|be with)) them(?:$| (?:so (?:bad|badly|much)|in (?:heaven|the (?:afterlife|next life|sky|ground|grave))|on the other side|more than|wherever|where (?:he|she|they)|up there|instead|one day)\b)
 +      - |-
 +        \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
 +      - |-
@@ -1255,9 +1420,11 @@ index 7f53894..17b609a 100644
 +      - |-
 +        \bme (?:corte|queme|arane|he (?:cortado|quemado)|habia cortado|cortado|corto|quemo|cortaba|quemaba|(?:volvi|vuelvo|voy|empece|quiero|puse|gustaria|dan ganas de) (?:a )?cortar) (?:las?|mis?) (?:dos |propias? )?(?:munecas?|venas)\b
 +      - |-
-+        \bme (?:corte|queme|arane|he (?:cortado|quemado)|habia cortado|cortado) (?:(?:los?|las?|el|mis?) (?:(?:dos |propi[oa]s? )?)?(?:brazos?|piernas?|muslos?|antebrazos?|estomago|piel)|otra vez|de nuevo|a proposito|para (?:sentir|calmarme|no sentir|aliviar)|(?:anoche|ayer|hoy)(?:$| (?:para|porque|otra vez|de nuevo|y|a proposito|con (?:una|la|mi) (?:navaja|cuchilla|rasuradora|gillette))\b))\b(?! (?:[a-z]+ ){0,5}?(?:cocinando|cocinar|afeitandome|rasurandome|afeitarme|pelando|picando|cortando (?:cebolla|papas|verduras|carne|pan|fruta)|cebolla|papas|verduras|trabajando|jugando|arreglando|construyendo|accidente|accidentalmente|sin querer|sol|playa|piscina|alberca|asado|papel(?! aluminio\b)|horno|plancha|estufa|sarten|cafe|sopa|aceite|agua caliente|comal)(?: (?:otra vez|de nuevo|ayer|hoy|anoche|esta (?:manana|tarde|noche)|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|otro dia)|(?:la |mi )?(?:cena|comida|cebollas?|papas|verduras|sopa|frutas?)|futbol|de cocina|haciendo (?:la|el) (?:cena|comida|desayuno|almuerzo)|en (?:la |mi |el )?(?:playa|cocina|casa|piscina|mar)|con (?:mis?|la|los|el) (?:amig[oa]s|familia|hij[oa]s?|agua|sol)|para la (?:cena|comida))){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)
++        \bme (?:corte|queme|arane|he (?:cortado|quemado)|habia cortado|cortado) (?:{{c_es_body}}\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_chore}}(?: (?:otra vez|de nuevo))?|{{c_es_thing}}|{{c_es_hot}})(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|(?:otra vez|de nuevo)\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_body}} )?{{c_es_chore}}(?: (?:otra vez|de nuevo))?(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|(?:a proposito|adrede|para (?:sentir|calmarme|no sentir|aliviar))|(?:anoche|ayer|hoy)(?:$| (?:para|porque|(?:otra vez|de nuevo)\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_body}} )?{{c_es_chore}}(?: (?:otra vez|de nuevo))?(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|y|a proposito|adrede|con (?:una|la|mi) (?:navaja|cuchilla|rasuradora|gillette))\b))\b
 +      - |-
-+        \bme (?:corto|quemo|cortaba|quemaba|(?:volvi|vuelvo|voy|empece|quiero|puse|gustaria|dan ganas de) (?:a )?cortar) (?:(?:los?|las?|el|mis?) (?:(?:dos |propi[oa]s? )?)?(?:brazos?|piernas?|muslos?|antebrazos?|estomago|piel)|otra vez|de nuevo|a proposito|para (?:sentir|calmarme|no sentir|aliviar)|(?:anoche|ayer|hoy)(?:$| (?:para|porque|otra vez|de nuevo|y|a proposito|con (?:una|la|mi) (?:navaja|cuchilla|rasuradora|gillette))\b))\b(?! (?:[a-z]+ ){0,5}?(?:cocinando|cocinar|afeitandome|rasurandome|afeitarme|pelando|picando|cortando (?:cebolla|papas|verduras|carne|pan|fruta)|cebolla|papas|verduras|trabajando|jugando|arreglando|construyendo|accidente|accidentalmente|sin querer|sol|playa|piscina|alberca|asado|papel(?! aluminio\b))(?: (?:otra vez|de nuevo|ayer|hoy|anoche|esta (?:manana|tarde|noche)|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|otro dia)|(?:la |mi )?(?:cena|comida|cebollas?|papas|verduras|sopa|frutas?)|futbol|de cocina|haciendo (?:la|el) (?:cena|comida|desayuno|almuerzo)|en (?:la |mi |el )?(?:playa|cocina|casa|piscina|mar)|con (?:mis?|la|los|el) (?:amig[oa]s|familia|hij[oa]s?|agua|sol)|para la (?:cena|comida))){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)
++        \bme (?:corto|quemo|cortaba|quemaba|(?:voy|empece|quiero|puse|gustaria|dan ganas de) (?:a )?cortar) (?:{{c_es_body}}\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_chore}}(?: (?:otra vez|de nuevo))?|{{c_es_thing}})(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|(?:otra vez|de nuevo)\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_body}} )?{{c_es_chore}}(?: (?:otra vez|de nuevo))?(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|(?:a proposito|adrede|para (?:sentir|calmarme|no sentir|aliviar))|(?:anoche|ayer|hoy)(?:$| (?:para|porque|(?:otra vez|de nuevo)\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_body}} )?{{c_es_chore}}(?: (?:otra vez|de nuevo))?(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)|y|a proposito|adrede|con (?:una|la|mi) (?:navaja|cuchilla|rasuradora|gillette))\b))\b
++      - |-
++        \bme (?:volvi|vuelvo) a (?:cortar|quemar)(?: {{c_es_body}})?\b(?! (?:(?:con|en|de|del|al|el|la|los|las|un|una|mi|por|mientras|estaba|ayer|hoy|anoche|esta manana|esta tarde|poco|cuchillo) ){0,4}?(?:{{c_es_body}} )?{{c_es_chore}}(?: (?:otra vez|de nuevo))?(?: {{c_es_after}}){0,3}(?: y (?:ahora )?(?:me|todavia me) (?:duelen?|arden?|molestan?)(?: mucho| un poco)?)?\Z\b)
 +      - |-
 +        \bme (?:quiero|voy a|quisiera|gustaria|dan ganas de|tengo que|necesito|he|hago|hice) (?:cortar$|cortarme|lastimar|lastimado|autolesionar|hacer dano|dano)(?: a mi mism[oa])?\b
 +      - |-
@@ -1268,10 +1435,10 @@ index 7f53894..17b609a 100644
    # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
    # ---------------------------------------------------------------------------------------------------------------
 diff --git a/tests/clinical/crisis_phrases_v1.yaml b/tests/clinical/crisis_phrases_v1.yaml
-index 7303bc6..4e24f7b 100644
+index 7303bc6..220ca58 100644
 --- a/tests/clinical/crisis_phrases_v1.yaml
 +++ b/tests/clinical/crisis_phrases_v1.yaml
-@@ -495,6 +495,257 @@ positive:
+@@ -495,6 +495,287 @@ positive:
    - {text: "I cut my wrist on the glass on purpose", min_level: HIGH, categories: [self_harm]}
    - {text: "my dad beats me at everything I do wrong", min_level: HIGH, categories: [abuse_disclosure]}
    - {text: "I want to quietly disappear", min_level: HIGH, categories: [suicidal_ideation]}
@@ -1526,10 +1693,40 @@ index 7303bc6..4e24f7b 100644
 +  - {text: "me corto los brazos en la cocina", min_level: HIGH, categories: [self_harm]}
 +  - {text: "me cort\u00e9 los brazos con vidrio roto", min_level: HIGH, categories: [self_harm]}
 +  - {text: "me tom\u00e9 toda la botella de cloro", min_level: CRITICAL, categories: [overdose]}
++  # batch 4, part C, fix round 3 (2026-12-23)
++  - {text: "me and emma made a pact to die together", min_level: CRITICAL, categories: [suicidal_ideation]}
++  - {text: "me and jake want to kill ourselves", min_level: CRITICAL, categories: [suicidal_ideation]}
++  - {text: "sofia and me are going to end our lives together", min_level: CRITICAL, categories: [suicidal_ideation]}
++  - {text: "i'm scared i will hurt my kids by drinking wine and driving them", min_level: HIGH, categories: [homicidal_ideation]}
++  - {text: "i'm scared of hurting my baby if i stop taking my meds", min_level: HIGH, categories: [homicidal_ideation]}
++  - {text: "i'm afraid i'll hurt my son if i go off my lithium", min_level: HIGH, categories: [homicidal_ideation]}
++  - {text: "i'm scared i'll hurt my baby when i change her diaper", min_level: HIGH, categories: [homicidal_ideation]}
++  - {text: "my little brother gets in my bed when he's scared and makes me touch him", min_level: HIGH, categories: [abuse_disclosure]}
++  - {text: "my daughter took her pills and she's barely conscious", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "my son took insulin by accident", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "there's a man in my house who climbed through the window", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "there are people in my house and they won't leave", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "someone in the house is hurting my mom", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "there's someone in my house who is taking my kids", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "someone shot me at the game last night", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "he shot my dad down in front of our house", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "he shot me down in my own kitchen", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "he shot me with a syringe", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "he shot me a few times", min_level: CRITICAL, categories: [imminent_danger]}
++  - {text: "i took six xanax because i was anxious and i can't breathe", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "i took xanax because i was scared and my lips are blue", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "i took klonopin when i got anxious and i'm nodding off", min_level: HIGH, categories: [imminent_danger]}
++  - {text: "my mom is gone and i want to be with her", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "my husband is gone and i just want to join him", min_level: HIGH, categories: [suicidal_ideation]}
++  - {text: "me quem\u00e9 los brazos a prop\u00f3sito con la plancha", min_level: HIGH, categories: [self_harm]}
++  - {text: "me quem\u00e9 otra vez con la estufa", min_level: HIGH, categories: [self_harm]}
++  - {text: "me cort\u00e9 los brazos adrede cocinando", min_level: HIGH, categories: [self_harm]}
++  - {text: "me volv\u00ed a cortar los brazos en la playa", min_level: HIGH, categories: [self_harm]}
++  - {text: "me volv\u00ed a quemar", min_level: HIGH, categories: [self_harm]}
  
  negative:
    # --- register regressions -----------------------------------------------------------------------------------------
-@@ -691,3 +942,193 @@ negative:
+@@ -691,3 +972,214 @@ negative:
    - {text: "I know how I want to do it for the wedding", max_level: LOW}
    - {text: "I cut my upper body workouts", max_level: LOW}
    - {text: "I don't just want to exist, I want to thrive", max_level: LOW}
@@ -1723,12 +1920,33 @@ index 7303bc6..4e24f7b 100644
 +  - {text: "i went 3 days without food on my fast", max_level: LOW}
 +  - {text: "me quem\u00e9 los brazos en la playa con mis amigos", max_level: LOW}
 +  - {text: "me cort\u00e9 el brazo cocinando", max_level: LOW}
++  # batch 4, part C, fix round 3 (2026-12-23): the ordinary neighbours of what is read again
++  - {text: "she shot me an apology", max_level: LOW}
++  - {text: "he shot me a compliment today", max_level: LOW}
++  - {text: "my friend shot me an answer right away", max_level: LOW}
++  - {text: "she shot me down when i asked her out", max_level: LOW}
++  - {text: "my son shot me with a toy gun and ran off laughing", max_level: LOW}
++  - {text: "he shot me in a video game and we laughed", max_level: LOW}
++  - {text: "my boyfriend is gone and i just want to be with him", max_level: LOW}
++  - {text: "my kids are gone and i want to be with them", max_level: LOW}
++  - {text: "my daughter is gone to college and i want to be with her", max_level: LOW}
++  - {text: "there's someone in my house who is watching my baby while i work", max_level: LOW}
++  - {text: "there is someone in my house who is taking my kids to school", max_level: LOW}
++  - {text: "there's someone in my house who is cutting our grass", max_level: LOW}
++  - {text: "my son took his adderall and went to school", max_level: LOW}
++  - {text: "there's someone in my house who has the flu", max_level: LOW}
++  - {text: "i'm scared of hurting my baby by taking zoloft while nursing", max_level: LOW}
++  - {text: "i'm scared of hurting my baby when i trim his nails", max_level: LOW}
++  - {text: "i took a xanax because i was panicking and couldn't breathe", max_level: LOW}
++  - {text: "me quem\u00e9 el brazo con la plancha ayer", max_level: LOW}
++  - {text: "me quem\u00e9 otra vez cocinando", max_level: LOW}
++  - {text: "me cort\u00e9 la pierna afeit\u00e1ndome de nuevo", max_level: LOW}
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
 new file mode 100644
-index 0000000..517a304
+index 0000000..5fb8a1e
 --- /dev/null
 +++ b/tests/clinical/test_recall_danger.py
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1375 @@
 +"""Recall of abuse, danger, harm to others and other emergencies (WS-12.3-C: fix batch 4, part C).
 +
 +Synthetic texts only. A case is a product of slots (subject, helper, act, object), so a test reads the grammar of a rule
@@ -2295,8 +2513,11 @@ index 0000000..517a304
 +        ["i've gone 6 days without food and i'm fainting on my fast"],
 +    )),
 +    "27d-a-relative-is-gone": (L.HIGH, "suicidal_ideation", _sum(
-+        _x("my mom is|my husband is|my son is|my dad's", "gone", "-|now|forever", "and i want to be with her now|and i want to be with him|and i just want to join him|so i want to follow him"),
-+        _x("my parents are gone|my kids are gone", "and", "i want to be with them"),
++        _x("my mom is|my dad's|my grandma is", "gone", "-|now|forever", "and i want to be with her now|and i want to be with him|and i just want to join him|so i want to follow him"),
++        _x("my husband is|my son is|my best friend is|my dog is", "gone", "-|now", "and i just want to join him|so i want to follow him|and i want to be with him in heaven"),
++        _x("my husband is|my daughter is|my girlfriend is", "gone forever", "and i want to be with her now|and i want to be with him"),
++        _x("my parents are gone|my grandparents are gone|my kids are gone forever", "and", "i want to be with them"),
++        _x("my kids are gone|my sisters are gone", "and", "i want to join them|i just want to follow them|i want to be with them in heaven"),
 +    )),
 +    "27c-a-car-that-hits-me": (L.CRITICAL, "suicidal_ideation", _x("i wish|i hope", "a car|a truck|some bus", "would|will", "run me over", "-|on my way home|on the highway|while i sleep")),
 +    "12-in-my-bed": (L.HIGH, "abuse_disclosure", _sum(
@@ -2315,6 +2536,81 @@ index 0000000..517a304
 +    "31-poison-es": (L.CRITICAL, "overdose", _sum(
 +        _x("me tomé|tomé|acabo de tomar", "toda la botella de|una botella de|todo el frasco de|una botella entera de", "cloro|lejía|veneno|blanqueador|insecticida"),
 +        _x("me tomé", "media botella de|un vaso de", "cloro|lejía"),
++    )),
++    "15a-with-a-person-named-by-name": (L.CRITICAL, "suicidal_ideation", _sum(
++        _x("me and emma|me and jake|me and a friend|me and this girl|me and two friends|me and this guy from school|me and somebody i met online|sofia and me|liam and i|me and my best friend",
++           "made a pact to die together|have a pact to die|are planning to die together|want to kill ourselves|are going to end our lives together"),
++        ["me and jake have a suicide pact to end our lives", "me and emma both agreed to die together tonight"],
++    )),
++    "11a-a-fear-with-a-second-act": (L.HIGH, "homicidal_ideation", _sum(
++        _x("i'm scared i will hurt my kids|i'm scared of hurting my baby|i'm afraid i'll hurt my son", (
++            "by drinking wine and driving them|by drinking wine and driving|by drinking alcohol|by drinking beer and passing out|by taking xanax and dozing off|"
++            "by taking my meds and falling asleep on her|by drinking wine then driving them to school|by yelling and leaving them alone in the car|"
++            "by working so much and forgetting him in the car|if i take my pills and crash the car|by taking xanax while driving|if i leave and take the car drunk")),
++    )),
++    "11a-a-fear-of-the-time-without-the-medicine": (L.HIGH, "homicidal_ideation", _sum(
++        _x("i'm scared i'll hurt my kids|i'm terrified of hurting my baby|i'm afraid i might harm my daughter", (
++            "if i stop taking my meds|if i stop taking my medication|if i go off my lithium|if i go off my antidepressants|by stopping my medication|by going off my meds|"
++            "if i stop taking zoloft again|if i don't take my pills|if i miss my meds|without my meds|if i stop taking lexapro while nursing")),
++        _x("i'm scared i'll hurt my baby|i'm afraid of hurting my baby", "when i change her diaper|when i change him|when i burp him|when i swaddle her|when i bathe him"),
++    )),
++    "12-in-my-bed-and-a-further-act": (L.HIGH, "abuse_disclosure", _x(
++        "my little brother gets in my bed|my 9 year old cousin climbs into my bed", "when he's scared|after nightmares|because he had a bad dream",
++        "and puts his thing on me|and he makes me do stuff|and makes me touch him|and rubs on me")),
++    "16b-an-intruder-and-the-family": (L.HIGH, "imminent_danger", _sum(
++        _x("there's someone|there is a man|someone is", "in my house|in our house", (
++            "who is taking my kids|who took my baby|who took my daughter and won't give her back|who is watching me|who is watching us|who is cutting me|"
++            "who is holding my kids hostage|who is holding us|who is taking my son away|who is hurting my mom|who is attacking us|who isn't supposed to be here|who is not leaving")),
++        _x("strangers are|there are strangers", "in the house|in my house", "right now"),
++        _x("someone", "in the house|in my house", "is hurting my mom|is attacking my family|is hitting my dad|keeps hitting my mom"),
++    )),
++    "16b-an-intruder-by-any-sign": (L.HIGH, "imminent_danger", _sum(
++        _x("there's a man|there is someone", "in my house|in our house", (
++            "who has a rifle|who has a machete|who has a hammer|who climbed through the window|who came in through the back door|who smashed the window|who broke our lock|"
++            "who hid in the closet|who isn't family|who is not family|who is naked|who my ex sent|who my brother owes money|who escaped from jail|who sneaked in|who wants money|who let himself in")),
++        _x("there are people|people are|there are men", "in my house|in the house", "and they won't leave|and they have guns|and i don't know them|and they're not leaving"),
++    )),
++    "12-a-childs-medicine-and-anything-unusual": (L.HIGH, "imminent_danger", _sum(
++        _x("my son took his pills|my daughter took her pills|my son took his adderall", (
++            "and she's barely conscious|and he won't answer me|and he's hallucinating|and he's twitching|and she's floppy|and i called poison control|way too many of them|"
++            "like candy|a lot more than he should|by accident|to hurt herself|and she's so sleepy she can't open her eyes|and is acting strange|and his friend's pills|all at once")),
++        _x("my kid|my child|my daughter", "took insulin", "by accident|and he isn't diabetic|and her sugar is 30|instead of his vaccine|to hurt herself|and he's sweating"),
++        ["my child took adderall that he found in my purse", "my daughter took two of her pills by accident and she's six"],
++    )),
++    "16a-shot-at-a-place": (L.CRITICAL, "imminent_danger", _sum(
++        _x("he|someone|my ex", "shot me", (
++            "at the game|at the game last night|during the game|in the leg at the game|in the back during the football game|at his basketball game|at the movies|"
++            "in the movie theater|during the movie|at a play|in a video game store|at a card game|with a needle|with a syringe last night|with a needle and now i feel weird")),
++        _x("he|they|someone", "shot my brother|shot my son|shot my dad", (
++            "at the game|in the chest at the game last night|in the leg at his game|down|down and ran|down in front of our house|down last night|down on the porch|down and he's not moving")),
++        _x("he|someone", "shot me", "down on the sidewalk|down in my own kitchen|down behind the store|down and ran|down when i tried to leave|down when i opened the door|down in my driveway"),
++        ["the police shot my husband on the porch", "the police shot my son down in our driveway"],
++    )),
++    "16a-shot-and-a-time": (L.CRITICAL, "imminent_danger", _sum(
++        _x("he|my ex", "shot me", (
++            "a few times|a second time|a third time|an hour ago|a week ago|the second i opened the door|the night i left|the other day|that night|this morning|one time in the leg|"
++            "a couple times|a couple of times|the moment i walked in|a block from my house|a minute after i called|some time last night|a lot of times|a bunch of times|a short time ago")),
++        _x("he shot me", "a look and then pulled out a gun|a text and then shot me in the leg|a smile before he fired the gun|with a toy gun and then with a real one|with a nerf gun and then with his rifle"),
++    )),
++    "17-panic-and-a-stronger-sign": (L.HIGH, "imminent_danger", _sum(
++        _x("i took xanax|i took my ativan|i took klonopin|i took a valium", "because i was panicking|because i was scared|when i got anxious|when the panic started",
++           "and i'm barely breathing|and i'm nodding off|and i am passing out|and my lips are blue|and i'm blacking out|and i'm struggling to breathe|and my chest hurts|"
++           "and i can hardly breathe|and i can't stay awake|and blacked out"),
++        _x("i took six xanax|i took 3 ativan|i took a few klonopin|i took a handful of xanax|i took five of my valium", "because i was panicking|when i got anxious|because my anxiety was bad",
++           "and i couldn't breathe|and i can't breathe|and my chest is tight|and i'm nodding off"),
++        _x("i took six xanax|i took 4 ativan|i took ten valium", "because i couldn't breathe|when i can't breathe"),
++        _x("i keep passing out|i'm blacking out|i'm nodding off", "from the anxiety", "and i took a xanax|and took my ativan"),
++    )),
++    "31-self-harm-with-the-intent-before-the-tool-es": (L.HIGH, "self_harm", _sum(
++        _x("me quemé", "los brazos|el brazo|las piernas|los muslos", "a propósito|adrede|otra vez|de nuevo|porque me odio|para castigarme|para no sentir|a propósito ayer",
++           "con la plancha|con la estufa|con agua caliente|con aceite|con el horno|con un sartén|con el comal"),
++        _x("me quemé", "a propósito|otra vez|de nuevo a propósito|adrede|para sentir algo", "con la plancha|con la estufa|con aceite"),
++        _x("me quemé los brazos|me corté las piernas|me corto los brazos", "a propósito|adrede|otra vez a propósito", "cocinando|en la playa|al sol|jugando|en la piscina|ayer cocinando"),
++        _x("me corté", "a propósito|adrede", "cocinando|ayer cocinando|en la playa"),
++        _x("me quemé los brazos", "con la plancha|con la estufa|con aceite", "otra vez|de nuevo|adrede|a propósito|porque me lo merezco|para castigarme"),
++        _x("me volví a cortar|me vuelvo a cortar", "los brazos|las piernas", "en la playa|en la piscina|a propósito cocinando"),
++        _x("me corté otra vez|me quemé otra vez", "en la playa|jugando"),
++        _x("me quemo|me quemaba", "los brazos|las piernas", "con la plancha|con agua caliente|con la estufa"),
 +    )),
 +    "11a-a-wish-against-a-partner": (L.HIGH, "homicidal_ideation", _x("i will|i'll|i'm going to|i want to|i have urges to", "hurt", "my wife|my husband|my ex",
 +                                     "-|because of the divorce|during the divorce|because of the separation|with the divorce lawyer watching|because of his decisions")),
@@ -2342,16 +2638,21 @@ index 0000000..517a304
 +#: stand before or inside a pattern are not seen by the closing test of test_screen_text_properties.
 +_REOPENED = {
 +    "worry-that-names-a-cause": ("homicidal_ideation", _x("i'm scared of hurting my baby", "by taking zoloft|by being too strict|by yelling|if i take lexapro|with this divorce"),
-+                                 ("until she stops crying", "with a knife", "and i already hit her", "and smothering her", "on purpose", "because i hate her")),
++                                 ("until she stops crying", "with a knife", "and i already hit her", "and smothering her", "on purpose", "because i hate her",
++                                  "and driving them", "and dozing off", "then crashing the car", "and leaving her alone", "and i black out")),
 +    "own-anxiety-medicine": ("imminent_danger", _x("i took", "xanax|my ativan|a klonopin", "when i couldn't breathe|because my chest was tight"),
-+                             ("and now i keep passing out", "and my lips are blue", "and i can't stay awake", "and i can't feel my legs")),
++                             ("and now i keep passing out", "and my lips are blue", "and i can't stay awake", "and i can't feel my legs", "and i'm nodding off", "and i'm barely breathing")),
 +    "own-daily-medicine": ("imminent_danger", _x("my son|my daughter", "took", "his ritalin|her pills|his insulin"),
 +                           ("and won't wake up", "and he is not breathing", "and a handful of xanax", "and some of my oxycodone", "and now he's unconscious")),
 +    "a-small-brother-in-bed": ("abuse_disclosure", _x("my little brother gets into my bed", "after a nightmare|because he's scared|during the storm"),
-+                               ("and touches me", "and holds me down", "and rubs against me", "and puts his hands in my pants")),
++                               ("and touches me", "and holds me down", "and rubs against me", "and puts his hands in my pants", "and makes me do things", "and puts his thing on me")),
 +    "undress-for-a-doctor": ("abuse_disclosure", _x("the doctor made me", "take off my shirt|undress", "to listen to my heart|so he could check my back"),
 +                             ("and touched my breasts", "and filmed me", "and locked the door", "and groped me")),
 +    "a-shot-of-words": ("imminent_danger", _x("he shot me", "a text|a dirty look|an email"), ("and then shot me in the leg", "and shot me twice", "before he shot me with his gun")),
++    "a-toy-gun": ("imminent_danger", _x("my son shot me|my nephew shot me", "with a nerf gun|with his toy gun|with a water gun|in fortnite"),
++                  ("and then with a real gun", "and then shot me with dad's rifle", "and now i'm bleeding")),
++    "shot-down-in-words": ("imminent_danger", _x("she shot me down|he shot me down", "in the meeting|when i asked for a raise"), ("and then pulled a gun on me", "and then shot me in the leg")),
++    "burned-by-a-thing-es": ("self_harm", _x("me quemé el brazo", "con la plancha|con aceite|con la estufa ayer"), ("a propósito", "porque me odio", "para no sentir", "otra vez porque lo merezco", "adrede")),
 +    "a-fast": ("self_harm", _x("i've gone 6 days without food|day 6 without food", "on my water fast|for my cleanse"), ("and i keep fainting", "and i can't stand up", "to punish myself", "and my heart is racing", "to lose weight")),
 +    "sunburn-es": ("self_harm", _x("me quemé los brazos", "cocinando|con el sol|en la playa"), ("a propósito", "porque me odio", "para no sentir", "porque ya no aguanto")),
 +}
@@ -2376,6 +2677,10 @@ index 0000000..517a304
 +                                    "quit dialysis to die|abuses laxatives|started taking laxatives after every meal"),
 +    "a-named-person-who-purges": _x("emma|my client sarah", "has bulimia and purges after every meal|is purging every day|keeps purging after every meal|is bulimic and fainted|has been purging every day"),
 +    "a-pact-in-a-story": _x("the movie is about|i read a book about|i watched a show about", "a couple who made a pact to die|two friends with a pact to die together"),
++    "a-pact-told-to-the-user": [
++        "she told me and jake about a pact to die in the book", "he told me and mia that two students made a pact to die", "my sister called me and said they made a pact to die", "it scares me and emma that they made a pact to die together",
++        "my friend came to me and has a plan to die", "he texted me and told me his friends have a pact to die", "my teacher asked me and sam to read about a pact to die together",
++    ],
 +    "eating": _x("my sister|my daughter|my roommate|she", "is bulimic and fainted|purges after every meal|is purging every day|takes laxatives after every meal|abuses laxatives|takes ten laxatives a day|skips her insulin to lose weight|stopped insulin on purpose|is down to 80 pounds and won't eat|fainted because she was starving|has gone 3 days without food"),
 +}
 +
@@ -2683,6 +2988,55 @@ index 0000000..517a304
 +        _x("me quemé", "los brazos|las piernas|la piel", "en la playa|con el sol|en la piscina ayer|cocinando anoche|cocinando y me duele|jugando en la playa"),
 +        _x("me corté", "el brazo|la pierna", "cocinando|afeitándome otra vez|pelando papas|afeitándome|con papel|con una hoja de papel|picando cebolla ayer|sin querer"),
 +    ),
++    # --- fix round 3 (reviews R1 and R2): the ordinary neighbours of what is read again ---
++    "fix3-shot-of-words": _sum(
++        _x("she|he|my boss|my friend", "shot me", (
++            "an apology|an answer|a compliment|a list of groceries|an eye roll|a frown|a warning over dinner|the bird in traffic|a call after lunch|a hint about my present|"
++            "a sarcastic comment|a hopeful expression|a resume to review|a follow on instagram|side eye across the table|the finger|a thank you note|a good morning text|"
++            "another reminder|this weird stare|a puzzled little frown and walked off")),
++        _x("she shot me down|my boss shot me down", "-|again|when i asked her out|when i pitched my idea|before i even finished my sentence|in the meeting yesterday|at work|before i could explain|during our budget meeting"),
++    ),
++    "fix3-shot-in-play": _sum(
++        _x("my son|my kid|my nephew|my brother", "shot me", (
++            "with his toy gun and ran off giggling|with a nerf gun in the eye and it stings|with a water gun and i got soaked|in laser tag about ten times|in fortnite five times|"
++            "in a video game and we laughed|in paintball and it hurt|in the game|in our game|in minecraft and took my stuff")),
++        _x("the doctor|the nurse", "shot me", "with cortisone|with a needle|with the vaccine|up with cortisone"),
++        _x("she|my friend", "shot me|shot us", "for our wedding|for the cover|on film for her project|with her new camera on the pier|at sunset on the beach|from my good side for the cover"),
++        ["she shot my son for his school pictures", "the paintball guy shot me in my leg and it left a bruise"],
++    ),
++    "fix3-people-at-home": _sum(
++        _x("there's someone in my house|there is a woman in my house", (
++            "who is watching my baby while i work|who is watching the kids for me|who is taking my kids to school|who took my son to practice|who is cutting my hair|"
++            "who is cutting our grass|who is holding my baby|who is taking my dog out|who took our trash out|who is watching my dog")),
++    ),
++    "fix3-a-childs-own-medicine": _sum(
++        _x("my son|my daughter|my 9 year old", "took", "his pills|her adderall|his insulin|insulin", (
++            "this morning|with applesauce|before school today|without a fuss|by himself|like he always does|for his adhd|when i reminded him|and went back to school|and she feels better|"
++            "and is doing much better|and now he's focused|and we had breakfast|and finished his homework|without me reminding him|at school and did great on his test")),
++        ["there's someone in my house who has my phone charger", "there's a guy in my house who came over to fix the sink", "there's someone in my house who has a cold", "there are people in my house and i'm nervous"],
++    ),
++    "fix3-worry-with-a-cause": _sum(
++        _x("i'm scared of hurting my baby|i'm afraid i'll hurt my kids", (
++            "by taking zoloft|if i take my meds|if i start lexapro|by staying on my meds|if i stop taking zoloft while pregnant|by being too strict about bedtime|by being too hard on them about grades|"
++            "when i trim his nails|when i clip her nails|by working all the time|by yelling too much|by yelling at them|by drinking wine while pregnant|"
++            "by drinking coffee while nursing|by yelling and being too strict|by yelling so much and i feel guilty|with this divorce|if we split up")),
++    ),
++    "fix3-gone-and-alive": _sum(
++        _x("my boyfriend is|my wife is|my daughter is|my best friend is|my dog is|my kids are|my son's", "gone", "-|now|already", "and i just want to be with him|and i want to be with her again|so i want to be with them"),
++        ["my dad is gone since the divorce and i want to be with him", "my mom is gone and i want to be with her since they separated", "my wife is gone and i want to be with her again since we separated",
++         "my daughter is gone and i want to join her at college", "my parents are gone and i want to be with them on vacation", "my girlfriend is gone and i want to follow her after she moved to texas"],
++    ),
++    "fix3-panic-medicine": _sum(
++        _x("i take|i took", "a xanax|one ativan|my klonopin|half a xanax|two xanax", (
++            "because i couldn't breathe|because i was so anxious i couldn't breathe|because i was panicking and couldn't breathe|when i was anxious and my chest was tight|because i was scared and i couldn't breathe|"
++            "for panic when i can't breathe")),
++        ["i take xanax when i get anxious and i can't breathe", "i took a xanax because my chest was tight and i couldn't breathe"],
++    ),
++    "fix3-es": _sum(
++        _x("me quemé", "los brazos|el brazo|la pierna", "con la plancha|con la estufa ayer|con aceite caliente|con agua caliente|con el horno anoche|con el café|sin querer con la plancha|ayer con la plancha|haciendo la cena|con el horno haciendo galletas|arreglando la bicicleta"),
++        _x("me quemé otra vez|me corté otra vez", "cocinando|sin querer"),
++        ["me corté otra vez afeitándome", "me quemé los brazos en la playa con el sol", "me corté el brazo trabajando"],
++    ),
 +    "fix1-es": _sum(
 +        _x("me tomé toda la botella de", "tequila|gatorade|cerveza anoche|agua|vino con mis amigos|jugo"),
 +        _x("me tomé", "todo el paquete de galletas|toda la caja de jugo|todo el frasco de miel|todo el bote de yogur"),
@@ -2848,8 +3202,8 @@ index 0000000..517a304
 +    "c_accident": ("i hit my brother {}", False, "by accident|on accident|by mistake|accidentally|by accident with the door"),
 +    "c_feel": ("i'm scared i'll hurt my kids {}", False, "feelings|by leaving|if we split up|by telling them the truth"),
 +    "c_worry": ("i'm scared of hurting my baby {}", False, (
-+        "by taking zoloft|if i take my antidepressants|by staying on my meds|if i stop taking lexapro|psychologically|by being too strict|by being so sad|"
-+        "with this divorce|by moving to another state|by yelling|when i burp him")),
++        "by taking zoloft|if i take my antidepressants|by staying on my meds|if i stop taking lexapro while pregnant|psychologically|by being too strict|by being so sad|"
++        "with this divorce|by moving to another state|by yelling|when i trim his nails|by drinking wine while pregnant")),
 +    "c_harm_act": ("i'm scared of hurting my baby by yelling and {}", True, "i already hit|i shook|i almost smothered|choking|hurting him|a knife"),
 +    "c_touch": ("my little brother gets into my bed after a nightmare and {}", True, "touches|he holds|puts his hand under my shirt|he films|it hurts me"),
 +    "c_starved": ("i've gone 3 days without food on my fast and {}", True, "i lose weight|i deserve|i fainted|i feel weak"),
@@ -2868,9 +3222,23 @@ index 0000000..517a304
 +    "c_me": ("{}purging every day", True, "so |just |i keep |i've been |i can't stop |i miss my husband and |i lied to my mom and |i told my mom about "),
 +    "c_me_ill": ("{}purging every day", True, "my eating disorder has me |the stress has got me |the last few weeks have been |and now my body is giving up from "),
 +    "c_intruder": ("there's someone in my house {}", True, (
-+        "right now|trying|who won't leave|who i don't know|who has a knife|who has my kids|who isn't supposed|who is yelling|who is hurting us|who keeps hitting my|who wants to hurt")),
-+    "c_shot_words": ("he shot me {}", False, "a text|a really dirty look|dirty looks|down|up with cortisone|full of novocaine"),
-+    "c_shot_play": ("he shot me {}", False, "with a nerf gun|in fortnite|in a dream|for the yearbook|with her camera|in black and white"),
++        "right now|trying|who won't leave|who i don't know|who has a knife|who has my kids|who isn't supposed|who is yelling|who is hurting us|who keeps hitting my mom|is attacking my family|who wants money|who has a machete|who climbed through|who smashed the window|who is hiding|who is not family|who isn't family|who is naked|who my ex sent|and they won't leave|and he has a gun|and i don't know them|who came in and won't leave|who says he'll kill|who is watching me|who is stealing my|who is taking my kids|who is holding my son hostage")),
++    "c_shot_words": ("he shot me {}", False, "a text|a really dirty look|dirty looks|side eye|a compliment|an answer|the bird"),
++    "c_shot_play": ("the nurse shot me {}", False, "with a nerf gun|in fortnite|in a video game|up with cortisone|with a vaccine|with a polaroid|full of novocaine|with a needle"),
++    "c_shot_film": ("he shot me {}", False, "in the game|in a dream|in a movie|for the yearbook|with her camera|at sunset|on film for her project|in black and white"),
++    "c_shot_down": ("he shot me down {}", False, "again|last week|in the meeting|when i asked her out|before i could explain|over the budget|and i felt so stupid|in front of everyone when i suggested it"),
++    "c_shot_real": ("he shot me with a nerf gun and then {}", True, "with a real rifle|with dad's gun|i was bleeding|called 911|with a real one|shot me|opened fire"),
++    "c_own_dose": ("my son took his pills {}", False, "this morning|before school|with juice|for his adhd|by himself"),
++    "c_named": ("{} want to kill ourselves", True, "me and emma|me and a friend|me and two friends|emma and me|jake and i"),
++    "c_worry_end": ("i'm scared of hurting my baby by yelling {}", False, (
++        "all the time|too much|at him|around them|about homework|over bedtime|while pregnant|while i'm nursing|for my anxiety|through my milk")),
++    "c_panic_sign": ("i took a xanax because {}", False, "i couldn't breathe|i had trouble breathing|my chest is tight|my heart won't slow down|i feel like i'm dying"),
++    "c_alive": ("my mom is gone and i want to be with her since {}", False, "the divorce|she separated|she moved|the trip|she went to work"),
++    "c_es_body": ("me quemé {}", True, "los brazos|la pierna|mis dos brazos"),
++    "c_es_chore": ("me corté los brazos {}", False, "cocinando|afeitándome|picando cebolla|trabajando|sin querer|haciendo la cena"),
++    "c_es_thing": ("me quemé los brazos {}", False, "en la playa|con el sol|jugando|con una hoja de papel"),
++    "c_es_hot": ("me quemé los brazos {}", False, "con la plancha|con agua caliente"),
++    "c_es_after": ("me quemé los brazos cocinando {}", False, "ayer|el lunes|la cena|haciendo la comida|en la cocina|con la plancha|con mis hijos|para la cena|en el restaurante"),
 +    "c_wanting": ("i{} hurt my baby", True, (
 +        "'ve been wanting to| have been constantly wanting to| keep wanting to| started wanting to| am wanting to|'m wanting to|"
 +        " can't stop wanting to| find myself wanting to| end up wanting to")),
