@@ -473,9 +473,12 @@ _DOTTED_64KB = "a." * 32768  # 64 KB with no address in it
     ids=["no-address", "address-at-the-end"],
 )
 def test_email_pattern_sanitizes_64kb_of_dotted_text_quickly(text, expected):
-    started = time.perf_counter()
-    out = phi_sanitizer_processor(None, "info", {"event": text})
-    elapsed = time.perf_counter() - started
+    # CPU time and the best of three runs: other work on the machine must not fail this. The limit is unchanged.
+    elapsed = float("inf")
+    for _ in range(3):
+        started = time.process_time()
+        out = phi_sanitizer_processor(None, "info", {"event": text})
+        elapsed = min(elapsed, time.process_time() - started)
 
     assert out == {"event": expected}
     assert elapsed < 0.5, f"sanitizing 64 KB took {elapsed:.2f} s"

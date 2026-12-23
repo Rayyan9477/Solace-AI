@@ -84,6 +84,7 @@ from solace_infrastructure.runtime.metrics import (
 )
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
 from solace_security.auth import AuthSettings
+from solace_security.middleware import build_token_blacklist, configure_token_blacklist
 from solace_security.production_guards import ProductionGuards
 from solace_security.rate_limit import install_rate_limiting
 from solace_security.service_auth import (
@@ -110,6 +111,7 @@ SHUTDOWN_STEP_TIMEOUT_SECONDS = 5.0
 SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 
 READINESS_REFRESHER_TASK = "readiness_refresher"
+TOKEN_REVOCATION_COMPONENT = "token_revocation"
 SERVICE_TOKENS_COMPONENT = "service_tokens"
 EVENT_PLANE_COMPONENT = "event_plane"
 
@@ -449,7 +451,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     3. the Postgres ``default`` pool when ``spec.uses_postgres`` (plus the schema-head check in
        strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
     4. the service token manager (``start_service_tokens``), then the event plane on the
-       ``default`` pool unless ``spec.event_plane`` is ``"none"``;
+       ``default`` pool unless ``spec.event_plane`` is ``"none"``, then the shared token revocation
+       store on the Redis client;
     5. the readiness refresher: a registered background task that re-evaluates readiness every
        ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
 
@@ -463,7 +466,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     Raises:
         ProductionSecurityError: when the strict start-up guards find a violation.
         StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
-            (pool or schema head), Redis, the service tokens or the event plane fails to start.
+            (pool or schema head), Redis, the service tokens, the event plane or the token
+            revocation store fails to start.
     """
     ProductionGuards.assert_startup(
         spec.environment,
@@ -480,6 +484,7 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
         runtime.service_tokens = start_service_tokens(spec, runtime)
         if spec.event_plane != "none":
             runtime.event_plane = await _start_event_plane(spec, runtime)
+        _configure_token_revocation(spec, runtime)
         _start_readiness_refresher(runtime)
     except BaseException:
         # No caller holds this runtime, so a later stop could never finish an interrupted
@@ -494,6 +499,24 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
         strict=spec_is_strict(spec),
     )
     return runtime
+
+
+def _configure_token_revocation(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> None:
+    """Make every authenticated route of this process ask the shared revocation store (MVP-186).
+
+    Raises:
+        StartupDependencyError: in strict, when the store would not be Redis.
+    """
+    try:
+        blacklist = build_token_blacklist(runtime.redis, strict=spec_is_strict(spec))
+    except RuntimeError as exc:  # its text is fixed and names variables, never a value
+        raise StartupDependencyError(TOKEN_REVOCATION_COMPONENT, str(exc)) from None
+    configure_token_blacklist(blacklist)
+
+    async def _clear() -> None:
+        configure_token_blacklist(None)
+
+    runtime.register_shutdown(TOKEN_REVOCATION_COMPONENT, _clear)
 
 
 def start_service_tokens(
@@ -746,6 +769,7 @@ __all__ = [
     "SERVICE_TOKENS_COMPONENT",
     "SHUTDOWN_CANCEL_GRACE_SECONDS",
     "SHUTDOWN_STEP_TIMEOUT_SECONDS",
+    "TOKEN_REVOCATION_COMPONENT",
     "ServiceRuntime",
     "create_service_app",
     "required_secrets_for",

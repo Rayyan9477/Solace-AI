@@ -44,6 +44,7 @@ from .auth import (
     TokenType,
 )
 from .authorization import ROLE_PERMISSIONS, Role
+from .production_guards import is_strict_environment
 from .service_auth import OBO_TOKEN_TTL_SECONDS, ServicePermission, resolve_service_permissions
 
 logger = structlog.get_logger(__name__)
@@ -134,52 +135,84 @@ class AuthenticatedService(BaseModel):
         )
 
 
-def _build_token_blacklist() -> TokenBlacklist:
-    """Construct a TokenBlacklist from environment configuration.
+_REDIS_REQUIRED = "REDIS_URL is required for token revocation in strict environments"
 
-    Selection order:
-    1. If ``AUTH_BLACKLIST_BACKEND=memory`` is set, force InMemoryTokenBlacklist
-       (useful for tests and single-worker dev servers).
-    2. If ``REDIS_URL`` is set, build a RedisTokenBlacklist from it. This is
-       required in multi-worker deployments (uvicorn --workers N) so that
-       token revocation in one worker is visible to all others.
-    3. Otherwise, fall back to InMemoryTokenBlacklist with a warning.
 
-    The Redis path tolerates import and connection errors by logging and
-    falling back to in-memory, so services still start in environments where
-    Redis is unavailable.
+def build_token_blacklist(
+    redis_client: Any | None = None, *, strict: bool | None = None
+) -> TokenBlacklist:
+    """Build the token revocation store that every service shares (IF-04).
+
+    Uses ``redis_client`` when one is given (the runtime passes ``runtime.redis``), else a client
+    built from ``REDIS_URL`` that connects on first use. ``strict`` defaults to
+    ``is_strict_environment()``, which reads the bare ``ENVIRONMENT`` only: a caller whose service
+    may be strict through its own variable must pass ``strict``.
+
+    Outside strict, ``AUTH_BLACKLIST_BACKEND=memory``, a missing ``REDIS_URL`` or a client that
+    cannot be built gives a per-process ``InMemoryTokenBlacklist``: a revocation then reaches
+    neither the other workers nor the other services. The Redis URL is never logged.
+
+    Raises:
+        RuntimeError: in strict, instead of each of those fallbacks.
     """
-    backend_override = os.environ.get("AUTH_BLACKLIST_BACKEND", "").strip().lower()
-    if backend_override == "memory":
+    if strict is None:
+        strict = is_strict_environment()
+
+    if os.environ.get("AUTH_BLACKLIST_BACKEND", "").strip().lower() == "memory":
+        if strict:
+            raise RuntimeError(f"{_REDIS_REQUIRED}; AUTH_BLACKLIST_BACKEND=memory is refused")
         logger.info("token_blacklist_initialized", backend="memory", reason="explicit_override")
         return InMemoryTokenBlacklist()
 
-    redis_url = os.environ.get("REDIS_URL", "").strip()
-    if redis_url:
+    if redis_client is None:
+        redis_url = os.environ.get("REDIS_URL", "").strip()
+        if not redis_url:
+            if strict:
+                raise RuntimeError(_REDIS_REQUIRED)
+            logger.warning(
+                "token_blacklist_initialized",
+                backend="memory",
+                reason="no_redis_url",
+                hint="Set REDIS_URL for multi-worker-safe token revocation.",
+            )
+            return InMemoryTokenBlacklist()
         try:
             import redis.asyncio as aioredis
 
             redis_client = aioredis.from_url(
                 redis_url,
                 decode_responses=True,
-                socket_timeout=float(os.environ.get("REDIS_TIMEOUT", "5.0")),
+                socket_timeout=float(os.environ.get("REDIS_TIMEOUT") or 1.0),
             )
-            logger.info("token_blacklist_initialized", backend="redis", url=redis_url)
-            return RedisTokenBlacklist(redis_client)
-        except Exception as err:
+        except Exception as err:  # the class name only: the text can quote a part of the URL
+            error_type = type(err).__name__
+            if strict:
+                raise RuntimeError(
+                    f"{_REDIS_REQUIRED}; no client could be built from REDIS_URL ({error_type})"
+                ) from None
             logger.warning(
                 "redis_blacklist_unavailable",
-                error=str(err),
+                error_type=error_type,
                 hint="Falling back to in-memory blacklist; token revocation will NOT propagate across workers.",
             )
+            return InMemoryTokenBlacklist()
 
-    logger.warning(
-        "token_blacklist_initialized",
-        backend="memory",
-        reason="no_redis_url",
-        hint="Set REDIS_URL for multi-worker-safe token revocation.",
-    )
-    return InMemoryTokenBlacklist()
+    logger.info("token_blacklist_initialized", backend="redis")
+    return RedisTokenBlacklist(redis_client)
+
+
+# The process's revocation store, set at start-up by the service runtime.
+_configured_blacklist: TokenBlacklist | None = None
+
+
+def configure_token_blacklist(blacklist: TokenBlacklist | None) -> None:
+    """Set the revocation store of this process, or clear it with None.
+
+    The next authentication uses it. Without one, ``build_token_blacklist()`` is called on first use.
+    """
+    global _configured_blacklist
+    _configured_blacklist = blacklist
+    _get_jwt_manager.cache_clear()
 
 
 @lru_cache
@@ -187,17 +220,20 @@ def _get_jwt_manager() -> JWTManager:
     """Get cached JWT manager instance (singleton per process).
 
     Uses @lru_cache() (unbounded, no maxsize) to create exactly one JWTManager
-    per worker process. This is intentional: JWTManager holds no mutable state
-    that needs invalidation, and AuthSettings are read once from env vars at
-    startup. In multi-worker deployments (uvicorn --workers N), each worker
+    per worker process. This is intentional: AuthSettings are read once from env
+    vars, and ``configure_token_blacklist`` clears the cache when the revocation
+    store changes. In multi-worker deployments (uvicorn --workers N), each worker
     gets its own cached instance, but they share the same Redis-backed
     blacklist (when REDIS_URL is set) so revocation propagates across workers.
     """
     try:
         settings = AuthSettings()
-        return JWTManager(settings, token_blacklist=_build_token_blacklist())
-    except Exception as e:
-        logger.error("jwt_manager_initialization_failed", error=str(e))
+        blacklist = _configured_blacklist
+        if blacklist is None:
+            blacklist = build_token_blacklist()
+        return JWTManager(settings, token_blacklist=blacklist)
+    except Exception as e:  # the class name only: a settings error quotes the rejected key
+        logger.error("jwt_manager_initialization_failed", error_type=type(e).__name__)
         raise
 
 

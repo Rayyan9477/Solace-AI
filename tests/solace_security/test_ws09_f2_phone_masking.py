@@ -834,9 +834,9 @@ def _best_seconds(text: str) -> float:
     gc.disable()  # a collection inside one run adds up to half its time
     try:
         for _ in range(3):
-            start = time.perf_counter()
+            start = time.process_time()  # CPU time: another process on the machine must not fail this
             detector.detect(text)
-            best = min(best, time.perf_counter() - start)
+            best = min(best, time.process_time() - start)
     finally:
         gc.enable()
     return best

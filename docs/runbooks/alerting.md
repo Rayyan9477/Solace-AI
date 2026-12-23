@@ -252,7 +252,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 
 ## TokenRevocationCheckErrors
 
-**Meaning.** The service in the mail could not ask Redis whether a token or a session is revoked, and accepted the token. This happened within about the last hour and may be over. While Redis is away, a logged-out or stolen token works until it expires. Metric: `solace_token_revocation_check_errors_total`.
+**Meaning.** The service in the mail could not ask Redis whether a token or a session is revoked, and accepted the access or service token (refresh tokens and API keys are refused). This happened within about the last hour and may be over. While Redis is away, a logged-out or stolen token works until it expires. Metric: `solace_token_revocation_check_errors_total`.
 
 **First checks**
 

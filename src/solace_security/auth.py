@@ -1,6 +1,7 @@
 """Solace-AI Authentication - JWT validation and token management."""
 
 from __future__ import annotations
+import asyncio
 import hashlib
 import hmac
 import os
@@ -12,11 +13,34 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 import jwt
+from prometheus_client import REGISTRY, Counter
 from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+# The longest the revocation lookups of one request may take together, whichever client serves
+# them (runtime.redis itself waits up to 5 s on a socket).
+REVOCATION_CHECK_TIMEOUT_SECONDS = 0.5
+
+
+def _counter(name: str, documentation: str) -> Any:
+    """Create a counter on the default registry, or reuse the one an earlier import registered."""
+    try:
+        return Counter(name, documentation)
+    except ValueError:
+        existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name)
+        if isinstance(existing, Counter):
+            return existing
+        raise
+
+
+# No labels, so it is exported at 0 from import on: increase() sees the first error.
+TOKEN_REVOCATION_CHECK_ERRORS = _counter(
+    "solace_token_revocation_check_errors_total",
+    "Tokens whose revocation could not be checked because the revocation store failed.",
+)
 
 
 class TokenType(str, Enum):
@@ -237,6 +261,29 @@ class TokenBlacklist(ABC):
         )
         return False
 
+    async def revoke_session(self, session_id: str, until: datetime) -> None:
+        """Revoke every token that carries this session id, until ``until``.
+
+        ``until`` must not be earlier than the expiry of the session's last token.
+        """
+        await self.add(_session_key(session_id), until)
+
+    async def is_session_revoked(self, session_id: str) -> bool:
+        """Check if a session has been revoked."""
+        return await self.is_blacklisted(_session_key(session_id))
+
+    def is_session_revoked_sync(self, session_id: str) -> bool:
+        """Synchronous session check. Override it together with ``is_blacklisted_sync``.
+
+        The default returns False without a warning: ``is_blacklisted_sync`` has already logged
+        that this store has no sync check.
+        """
+        return False
+
+
+def _session_key(session_id: str) -> str:
+    return f"sid:{session_id}"
+
 
 class InMemoryTokenBlacklist(TokenBlacklist):
     """In-memory token blacklist for testing/development.
@@ -279,6 +326,10 @@ class InMemoryTokenBlacklist(TokenBlacklist):
     def is_blacklisted_sync(self, jti: str) -> bool:
         """Synchronous revocation check for in-memory store."""
         return self._check_blacklisted(jti)
+
+    def is_session_revoked_sync(self, session_id: str) -> bool:
+        """Synchronous session check for in-memory store."""
+        return self._check_blacklisted(_session_key(session_id))
 
 
 class LoginAttemptTracker(ABC):
@@ -394,6 +445,20 @@ class RedisLoginAttemptTracker(LoginAttemptTracker):
     async def reset(self, user_id: str) -> None:
         key = f"{self._prefix}{user_id}"
         await self._redis.delete(key)
+
+
+# Accepted while the revocation store is away (D13, option A): refusing them would stop chat, crisis
+# messages included, and the calls between services. A revoked one works until it expires.
+# Every other type is refused (ruling of 2026-12-23 on D13):
+# a refresh token would mint new tokens, and an API key lives for
+# a year.
+_ACCEPTED_WITHOUT_REVOCATION_CHECK = frozenset({TokenType.ACCESS, TokenType.SERVICE})
+
+
+def _consume_outcome(lookup: asyncio.Future[Any]) -> None:
+    # An abandoned lookup must not log "exception was never retrieved" with the exception's text.
+    if not lookup.cancelled():
+        lookup.exception()
 
 
 class JWTManager:
@@ -534,10 +599,10 @@ class JWTManager:
             return False
         return await self._blacklist.is_blacklisted(jti)
 
-    def decode_token_sync(
+    def _decode_claims(
         self, token: str, expected_type: TokenType | None = None
     ) -> AuthenticationResult:
-        """Decode and validate a JWT token synchronously, with best-effort revocation check.
+        """Decode and validate a JWT token without asking the revocation store.
 
         Algorithm-aware (C.3): RS256 tokens verify against the public keyset by ``kid``;
         HS256 is accepted only for SERVICE tokens or while the legacy transition flag is on.
@@ -588,10 +653,6 @@ class JWTManager:
                 )
             if payload.is_expired:
                 return AuthenticationResult.fail("TOKEN_EXPIRED", "Token has expired")
-            # Best-effort sync revocation check
-            if self._blacklist and self._blacklist.is_blacklisted_sync(payload.jti):
-                logger.warning("revoked_token_used_sync", jti=payload.jti, user_id=payload.sub)
-                return AuthenticationResult.fail("TOKEN_REVOKED", "Token has been revoked")
             return AuthenticationResult.ok(payload.sub, payload)
         except jwt.ExpiredSignatureError:
             return AuthenticationResult.fail("TOKEN_EXPIRED", "Token has expired")
@@ -610,6 +671,23 @@ class JWTManager:
             logger.debug("jwt_invalid_token", error=str(e))
             return AuthenticationResult.fail("INVALID_TOKEN", "Invalid token")
 
+    def decode_token_sync(
+        self, token: str, expected_type: TokenType | None = None
+    ) -> AuthenticationResult:
+        """Decode and validate a JWT token synchronously, with best-effort revocation check
+        (the token's jti, and its session when it carries one)."""
+        result = self._decode_claims(token, expected_type)
+        if not result.success or not result.payload:
+            return result
+        payload = result.payload
+        if self._blacklist and (
+            self._blacklist.is_blacklisted_sync(payload.jti)
+            or (payload.session_id and self._blacklist.is_session_revoked_sync(payload.session_id))
+        ):
+            logger.warning("revoked_token_used_sync", jti=payload.jti, user_id=payload.sub)
+            return AuthenticationResult.fail("TOKEN_REVOKED", "Token has been revoked")
+        return result
+
     def decode_token(
         self, token: str, expected_type: TokenType | None = None
     ) -> AuthenticationResult:
@@ -622,15 +700,64 @@ class JWTManager:
     async def decode_token_async(
         self, token: str, expected_type: TokenType | None = None
     ) -> AuthenticationResult:
-        """Decode and validate a JWT token with revocation check."""
-        result = self.decode_token_sync(token, expected_type)
+        """Decode and validate a JWT token with revocation check (its jti and its session).
+
+        While the revocation store cannot answer, ACCESS and SERVICE tokens are accepted and every
+        other type fails with ``REVOCATION_CHECK_UNAVAILABLE``.
+        """
+        result = self._decode_claims(token, expected_type)
         if not result.success or not result.payload:
             return result
-        # Check revocation blacklist
-        if await self.is_token_revoked(result.payload.jti):
-            logger.warning("revoked_token_used", jti=result.payload.jti, user_id=result.user_id)
+        payload = result.payload
+        revoked = await self._is_revoked(payload)
+        if revoked:
+            logger.warning("revoked_token_used", jti=payload.jti, user_id=result.user_id)
             return AuthenticationResult.fail("TOKEN_REVOKED", "Token has been revoked")
+        if revoked is None and payload.type not in _ACCEPTED_WITHOUT_REVOCATION_CHECK:
+            return AuthenticationResult.fail(
+                "REVOCATION_CHECK_UNAVAILABLE", "Token revocation could not be checked"
+            )
         return result
+
+    async def _is_revoked(self, payload: TokenPayload) -> bool | None:
+        """Whether the token or its session is revoked; None when the store could not say.
+
+        Both lookups run at the same time under one ``REVOCATION_CHECK_TIMEOUT_SECONDS`` limit.
+        One that answers "revoked" decides, whatever happens to the other. Otherwise a lookup that
+        fails or does not answer in time makes the result None: one warning and one count per call.
+        """
+        lookups = [asyncio.ensure_future(self.is_token_revoked(payload.jti))]
+        if payload.session_id and self._blacklist:
+            lookups.append(
+                asyncio.ensure_future(self._blacklist.is_session_revoked(payload.session_id))
+            )
+        for lookup in lookups:
+            lookup.add_done_callback(_consume_outcome)
+        try:
+            await asyncio.wait(lookups, timeout=REVOCATION_CHECK_TIMEOUT_SECONDS)
+            error: str | None = None
+            for lookup in lookups:
+                if not lookup.done():
+                    error = "TimeoutError"
+                elif lookup.cancelled():
+                    error = "CancelledError"
+                elif (exc := lookup.exception()) is not None:
+                    error = type(exc).__name__
+                elif lookup.result():
+                    return True
+        finally:
+            for lookup in lookups:
+                lookup.cancel()
+        if error is None:
+            return False
+        TOKEN_REVOCATION_CHECK_ERRORS.inc()
+        # The class name only: the text may hold the Redis URL, and no jti or session id is logged.
+        logger.warning(
+            "token_revocation_check_unavailable",
+            error_type=error,
+            token_type=payload.type.value,
+        )
+        return None
 
     def validate_access_token(self, token: str) -> AuthenticationResult:
         return self.decode_token(token, TokenType.ACCESS)
@@ -667,7 +794,9 @@ class JWTManager:
     ) -> tuple[TokenPair | None, AuthenticationResult]:
         """Refresh with token rotation: issues new access + refresh tokens, revokes old refresh.
 
-        Returns a new TokenPair and the validation result, or (None, error_result).
+        Returns a new TokenPair and the validation result, or (None, error_result). The error is
+        ``REVOCATION_CHECK_UNAVAILABLE`` while the revocation store cannot answer: the token may
+        still be good, so the caller should offer a retry and not a new sign-in.
         """
         result = await self.decode_token_async(refresh_token, TokenType.REFRESH)
         if not result.success or not result.payload:
