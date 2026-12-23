@@ -600,3 +600,16 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.10) WS-17.16, next to the stemming note: the common-word list in hybrid_search.py is English only (D-29), so filler in another language still matches; words such as 'tell' or 'remember' are not in the list; negations are dropped.
 - [ ] (from WS-17.10) WS-17.16 (next to the stemming note): handle contracted negations in the tokenizer or the ranking. The common-word list is English only (D-29).
 - [ ] (from WS-17.10) WS-17.16: stemming is the real fix for records whose only link to the query is a dropped word ("scared of him" / "he scares me", "move on" / "moving on").
+- [ ] (from WS-11.2) WS-11.3: call assert_peer_endpoints(SPEC.environment) first in the lifespan.
+- [ ] (from WS-11.2) WS-11.8: make a cancelled or timed-out memory call count for the circuit breaker, and add degraded=["memory_unavailable"]. Its text says the memory node ignores timeout_seconds; that part is done here.
+- [ ] (from WS-11.2) WS-11.10: /assess starts to work with that task, and with it the diagnosis service's crisis events, so WS-16.F2 must be in before it.
+- [ ] (from WS-11.2) Env contract and compose owner: remove ORCHESTRATOR_{THERAPY,DIAGNOSIS,PERSONALITY,ASSESSMENT}_AGENT_SERVICE_URL (no effect now) and add ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS (default 3, range 1 to 10).
+- [ ] (from WS-11.2) Env contract and compose owner: add ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS (default 3, allowed 1 to 10; any other value turns memory off with an error line per turn).
+- [ ] (from WS-11.2) WS-11.3: call assert_peer_endpoints(SPEC.environment) first in the lifespan (unchanged). It now also refuses peer URLs with a login, query, fragment, spaces, bad port or malformed host name.
+- [ ] (from WS-11.2) WS-11.8: when it rewrites the agent transport, build the therapy, diagnosis and personality settings inside the fallback, as the assessment node already does.
+- [ ] (from WS-14.10) WS-03 (R-14-4): retire FERNET_FIELD_KEY and USER_SERVICE_FIELD_ENCRYPTION_KEY in docker-compose.yml, docker-compose.prod.yml, deploy/env/env-contract.yaml, .env.example, .github/workflows/ci.yml, scripts/test/gen_e2e_env.py and tests/bootstrap/test_service_conformance.py. Harmless until then; the user-service conftest still sets both.
+- [ ] (from WS-14.10) WS-09.15: tests/integration/test_phi_encryption_activation.py still says in its docstring that user-service uses the Fernet EncryptionService, and lists it as exempt. It now belongs in _PHI_VIA_RUNTIME.
+- [ ] (from WS-14.10) WS-14.15: let the erasure run for an account whose PII cannot be decrypted (delete_user reads the user first).
+- [ ] (from WS-14.10) WS-13 (alerts): add an alert rule for the ERROR events user_pii_unreadable and care_team_patient_unreadable; they mean that a clinician, or a patient's details, are missing from pages.
+- [ ] (from WS-14.10) WS-03 (key rotation runbook): keep a retired key until no users.encryption_key_id has its id; there is no bulk re-encryption. Never change ENCRYPTION_SEARCH_HASH_SALT.
+- [ ] (from WS-14.10) Still open from WS-14.11, no owner: the ORM model src/solace_infrastructure/database/entities/user_entities.py has the old widths, a unique email and no email_hash.

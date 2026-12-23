@@ -1,0 +1,1275 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.2-report.md b/docs/mvp/exec-state/reports/WS-11.2-report.md
+new file mode 100644
+index 0000000..93f4020
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.2-report.md
+@@ -0,0 +1,127 @@
++# WS-11.2: agent and memory calls use the compose URLs and obo tokens
++
++Covers MVP-020, MVP-021; carries the memory limit that WS-10.7 handed over (the time half of MVP-162). Base tree
++`5cdf7a932106c257029cafb83510b9b5b8c4cf46`; the head tree is `WS-11.2:head` in `snapshots.log`. No git writes. **Held patch.**
++
++## What it does
++
++- The therapy, diagnosis, assessment and personality agents read `SERVICE_<NAME>_SERVICE_URL`. The old
++  `ORCHESTRATOR_<NAME>_AGENT_SERVICE_URL` names are not read any more.
++- Every agent and memory call carries a service token for the user of the turn, minted per call and never kept. If no token can be
++  minted (no service identity, a user id that is no UUID), nothing is sent and the agent gives its fallback.
++- A client's session id that is no UUID is mapped with `session_uuid`, for memory and for the four agents.
++- Memory retrieval has 3 s in total, token and retries included (`ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS`, 1 to 10).
++- `assert_peer_endpoints(environment)` refuses a strict start when one of the five peer URLs is unset, no http(s) URL, or this
++  machine. It names the variables, never the values. **Nothing calls it yet:** WS-11.3 does that in `main.py`.
++
++## Files
++
++- `services/orchestrator_service/src/agents/therapy_agent.py`, `diagnosis_agent.py`, `assessment_agent.py`, `personality_agent.py`
++- `services/orchestrator_service/src/langgraph/memory_node.py`
++- `services/orchestrator_service/src/infrastructure/clients.py`
++- New: `services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py`, `test_mvp_021_obo_headers.py`
++- Set-up only: `test_agent_url_paths.py` (the fake client accepts `headers`, tokens are stubbed), `test_memory_node.py` (tokens are
++  stubbed in the fixture; one new case for the mapped session id). No assertion changed.
++
++`bootstrap.py` needed nothing: `start_service_tokens` (WS-04.6) already sets the identity that `service_auth_headers` uses.
++
++## RED (base code)
++
++- `test_mvp_020_...`: 28 failed, 5 passed (`'http://localhost:8006' == 'http://therapy-service:8006'`, `'http://legacy:1' ==
++  'http://localhost:8006'`, no `assert_peer_endpoints`). The five that passed are guards: the path-prefix lock and the settings prefix.
++- `test_mvp_021_...`: 38 failed, 1 passed (`a_user_without_a_uuid[memory]`, which held before). Causes: no `Authorization` header, no memory request for
++  `chat-2026-10-18`, `headers` unknown to `assemble_context`, requests sent without an identity, a retrieval of over 7 s with a limit of 1.5 s.
++- The first form of the hang test did not reach its hanging handler (a fixture error); it was corrected before the code was written.
++  The mutation "no limit" proves the final form.
++
++30 mutations on a `cp -r` copy (removed): 29 caught. "Any URL scheme is accepted" survived; the case `//memory-service:8005` was added
++and catches it.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the two new files | 34 and 39 passed |
++| `services/orchestrator_service/tests` | 2005 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all `test_self_directed_use_of_a_former_keyword_still_routes_to_crisis` (wait for the lexicon) |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` + `tests/contracts` | 27 passed |
++
++## Checked against the real provider routers
++
++A one-off script (in-process, real obo tokens, synthetic key, stub services behind the routers) sent one turn per caller. The token is
++accepted everywhere, but **no call succeeds yet**, because the bodies do not fit the providers:
++
++| Call | Answer | Reason | Owner |
++| --- | --- | --- | --- |
++| therapy `/sessions/{id}/message` | 422 | `conversation_history[].metadata` is an object | WS-11.9 |
++| diagnosis `/assess` (diagnosis agent) | 422 | the same, and `current_phase` null | WS-11.10 |
++| diagnosis `/assess` (assessment agent) | 422 | the same history | WS-11.10 |
++| personality `/detect` | 422 | upper-case `sources` | WS-11.11 |
++| memory `/context` | 403 | UUID compared with text | WS-17.4 |
++
++So users still get the fallback replies. MVP-020 and MVP-021 are closed on the side of the URL and the token only.
++
++## Rulings (proposed)
++
++1. `AliasChoices("SERVICE_X_SERVICE_URL", "service_url")` without `populate_by_name` - with it, pydantic-settings still reads the old
++   names - cost if wrong: a bare `SERVICE_URL` in the environment is read when the compose name is absent; in strict,
++   `assert_peer_endpoints` refuses that start.
++2. The four agents map the session id too, not only memory - the providers accept UUIDs only, and the therapy path holds the id, so a
++   client's text could choose the path of a request that now carries a token - cost if wrong: none for ids that are UUIDs.
++3. Memory limit 3 s by default, at most 10 s (was 5 s and 30 s, and not used) - the crisis classifier runs after it in a 20 s turn - cost
++   if wrong: a slow memory answer is lost for that turn; a value outside 1 to 10 in the environment turns memory off (see fix round 1).
++4. `assert_peer_endpoints` is also strict when only the bare `ENVIRONMENT` is, and refuses `0.0.0.0`, `::1`, `*.localhost` and text that is
++   no http(s) URL - the platform rule; fails closed - cost: none known.
++5. The `auth_headers` argument of `PersonalityServiceClient` is gone - nobody passed it, and a user's token kept there would be sent for
++   other users - cost: none.
++6. `extract_symptoms` has an optional `user_id` for the token - no caller today - cost: without it the provider answers 401.
++
++## Hand-offs
++
++- WS-11.3: call `assert_peer_endpoints(SPEC.environment)` first in the lifespan.
++- WS-11.8: a hanging memory service costs 3 s on every turn, because a cancelled call does not count for the circuit breaker; the
++  planned `degraded=["memory_unavailable"]` is not there yet. Its text says the node ignores `timeout_seconds`; that is done here.
++- WS-11.10: `/assess` starts to work with that task, and with it the diagnosis service's crisis events. WS-16.F2 must be in before.
++- Env contract and compose (their owner): remove `ORCHESTRATOR_{THERAPY,DIAGNOSIS,PERSONALITY,ASSESSMENT}_AGENT_SERVICE_URL`, they
++  have no effect now; add `ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS` (3; allowed 1 to 10, any other value turns memory off with an error line per turn). `ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL` is still read when the
++  compose name is absent (WS-10.4 ruling 5).
++- `test_memory_node_function` has an old xfail mark. It passes when its file runs alone and fails in the whole suite; not touched.
++
++## Not verified
++
++- No run over a network, in containers or with the real start-up of all services; the provider check was in-process with stub services.
++- The 3 s limit was not measured against a real memory service.
++
++## Fix round 1
++
++All four findings are closed. Head tree: `WS-11.2:fix1-head` in `snapshots.log`.
++
++| Finding | Change |
++| --- | --- |
++| SPEC-1 | Tests only: the two-user real-token test also runs with a short message (personality then asks for the style only); a new one calls `extract_symptoms` for two users and for none on one client |
++| SPEC-2 | Tests only: https peers are accepted; a bare `SERVICE_URL` never wins over the compose name, for each of the four settings classes |
++| MINOR-1 | `_names_another_host` is now `_reaches_another_host` and reads the URL as the clients will. It also refuses a login, a query or fragment, white space and control characters, a bad port (0 included), a host that is no plain name (`${X}`, `a,b`, `%6c...`, a non-ASCII name), and every IPv4 spelling of this machine (`127.1`, `2130706433`, `0`). The message says so, still without the values |
++| SAFETY-1 | `memory_retrieval_node`, the function in the graph, turns every failure into the empty context: an invalid setting, a client that cannot be built, and an error with `fallback_on_error` off. It logs `memory_node_failed` with the names of the invalid settings, not the values. Cancellation still passes |
++
++**RED** (tests before the code): 38 failed, 97 passed in the two files. 26 are URL cases; 12 are memory cases (6 through the real graph, where the LLM was asked 0 times). The tests for SPEC-1 and SPEC-2 pass on the shipped code, which the findings call correct; their RED is by mutation: a header cached in `get_style`, one cached in
++`extract_symptoms`, the alias order swapped, and http only are each caught now.
++
++**Mutations** on a `cp -r` copy (removed): 23, of which 21 caught. The two that survived showed redundant code (an ASCII test and the unwrapping of IPv4-mapped
++addresses, which the host pattern and `ipaddress` already cover); it was removed.
++
++**GREEN:** the two files 135 passed. **Regression:** `services/orchestrator_service/tests` 2067 passed, 1 xfailed; `tests/integration` 344 passed, 46 failed (the known
++former-keyword cases only); `tests/alignment` 17 passed; `tests/bootstrap` 383 passed, 23 skipped; import roots and lint gate 18 passed.
++
++Rulings (proposed):
++
++7. An invalid memory setting costs the memory, not the turn and not the start; a value above 10 s is not clamped - the LLM must see the message, and an existing test holds the
++   upper limit - cost if wrong: the service answers without memory until somebody reads the error line, which comes on every turn.
++8. `ORCHESTRATOR_MEMORY_NODE_FALLBACK_ON_ERROR=false` no longer ends the graph; `MemoryRetrievalNode.process` still raises for a direct caller - with it, a memory failure kept the LLM
++   from a crisis message - cost if wrong: the switch has no effect on a turn.
++9. Strict refuses a peer URL with a non-ASCII host name or with a login - the peers are internal names, and a login replaces the service token - cost: such a name must be given in
++   its punycode form.
++
++Not changed: the therapy, diagnosis and personality nodes also build their settings on first use, outside their fallback (as before this task). An invalid setting there still ends the graph, but only
++after the LLM has been asked, and the level it found is kept. WS-11.8 rewrites that code.
+diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
+index a22ac62..130e54b 100644
+--- a/services/orchestrator_service/src/agents/assessment_agent.py
++++ b/services/orchestrator_service/src/agents/assessment_agent.py
+@@ -7,19 +7,27 @@ import time
+ from typing import Any
+ import httpx
+ import structlog
+-from pydantic import Field
++from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_security.service_auth import service_auth_headers
+ 
++from ..events import session_uuid
+ from ..langgraph.state_schema import (
+     OrchestratorState, AgentType, AgentResult, ProcessingPhase,
+ )
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_DIAGNOSIS_SERVICE = "diagnosis-service"
++
+ 
+ class AssessmentAgentSettings(BaseSettings):
+     """Configuration for the assessment agent."""
+-    service_url: str = Field(default="http://localhost:8004")
++    # The peer URL that every service reads; the agent's own prefix does not apply to it.
++    service_url: str = Field(
++        default="http://localhost:8004",
++        validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
++    )
+     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+     max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+@@ -52,10 +60,11 @@ class AssessmentServiceClient:
+             "message": message,
+             "conversation_history": conversation_history,
+         }
++        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+             for attempt in range(self._settings.max_retries + 1):
+                 try:
+-                    response = await client.post(url, json=payload)
++                    response = await client.post(url, json=payload, headers=headers)
+                     response.raise_for_status()
+                     return response.json()
+                 except httpx.HTTPStatusError as e:
+@@ -95,7 +104,7 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     start_time = time.perf_counter()
+     message = state.get("current_message", "")
+     user_id = state.get("user_id", "")
+-    session_id = state.get("session_id", "")
++    session_id = str(session_uuid(str(state.get("session_id", ""))))
+     messages = state.get("messages", [])
+     logger.info("assessment_agent_processing", user_id=user_id, message_length=len(message))
+ 
+diff --git a/services/orchestrator_service/src/agents/diagnosis_agent.py b/services/orchestrator_service/src/agents/diagnosis_agent.py
+index 9adb599..2d0b41a 100644
+--- a/services/orchestrator_service/src/agents/diagnosis_agent.py
++++ b/services/orchestrator_service/src/agents/diagnosis_agent.py
+@@ -11,9 +11,11 @@ from typing import Any, Literal
+ from uuid import UUID, uuid4
+ import httpx
+ import structlog
+-from pydantic import Field
++from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_security.service_auth import service_auth_headers
+ 
++from ..events import session_uuid
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -22,6 +24,8 @@ from ..langgraph.state_schema import (
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_DIAGNOSIS_SERVICE = "diagnosis-service"
++
+ 
+ class DiagnosisPhase(str, Enum):
+     """Phases in the diagnosis conversation."""
+@@ -47,7 +51,11 @@ from solace_common.enums import SeverityLevel  # noqa: E402
+ 
+ class DiagnosisAgentSettings(BaseSettings):
+     """Configuration for the diagnosis agent."""
+-    service_url: str = Field(default="http://localhost:8004")
++    # The peer URL that every service reads; the agent's own prefix does not apply to it.
++    service_url: str = Field(
++        default="http://localhost:8004",
++        validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
++    )
+     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+     max_retries: int = Field(default=2, ge=0, le=5)
+     enable_differential: bool = Field(default=True)
+@@ -167,10 +175,11 @@ class DiagnosisServiceClient:
+             "existing_symptoms": existing_symptoms or [],
+             "current_phase": current_phase,
+         }
++        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+             for attempt in range(self._settings.max_retries + 1):
+                 try:
+-                    response = await client.post(url, json=payload)
++                    response = await client.post(url, json=payload, headers=headers)
+                     response.raise_for_status()
+                     return AssessmentResult.from_dict(response.json())
+                 except httpx.HTTPStatusError as e:
+@@ -195,15 +204,17 @@ class DiagnosisServiceClient:
+         self,
+         message: str,
+         conversation_history: list[dict[str, Any]],
++        user_id: str | None = None,
+     ) -> list[SymptomDTO]:
+-        """Extract symptoms from message without full assessment."""
++        """Extract symptoms from message without full assessment, on behalf of ``user_id`` when given."""
+         url = f"{self._base_url}/api/v1/diagnosis/extract-symptoms"
+         payload = {
+             "message": message,
+             "conversation_history": conversation_history,
+         }
++        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            response = await client.post(url, json=payload)
++            response = await client.post(url, json=payload, headers=headers)
+             response.raise_for_status()
+             data = response.json()
+             return [SymptomDTO.from_dict(s) for s in data.get("symptoms", [])]
+@@ -233,7 +244,7 @@ class DiagnosisAgent:
+         """
+         self._assessment_count += 1
+         user_id = state.get("user_id", "")
+-        session_id = state.get("session_id", "")
++        session_id = str(session_uuid(str(state.get("session_id", ""))))
+         message = state.get("current_message", "")
+         messages = state.get("messages", [])
+         metadata = state.get("metadata", {})
+diff --git a/services/orchestrator_service/src/agents/personality_agent.py b/services/orchestrator_service/src/agents/personality_agent.py
+index e07fdd9..fd68d81 100644
+--- a/services/orchestrator_service/src/agents/personality_agent.py
++++ b/services/orchestrator_service/src/agents/personality_agent.py
+@@ -10,9 +10,11 @@ from typing import Any
+ from uuid import UUID, uuid4
+ import httpx
+ import structlog
+-from pydantic import Field
++from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_security.service_auth import service_auth_headers
+ 
++from ..events import session_uuid
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -21,6 +23,8 @@ from ..langgraph.state_schema import (
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_PERSONALITY_SERVICE = "personality-service"
++
+ 
+ class PersonalityTrait(str, Enum):
+     """Big Five personality traits (OCEAN model)."""
+@@ -51,7 +55,11 @@ class AssessmentSource(str, Enum):
+ 
+ class PersonalityAgentSettings(BaseSettings):
+     """Configuration for the personality agent."""
+-    service_url: str = Field(default="http://localhost:8007")
++    # The peer URL that every service reads; the agent's own prefix does not apply to it.
++    service_url: str = Field(
++        default="http://localhost:8007",
++        validation_alias=AliasChoices("SERVICE_PERSONALITY_SERVICE_URL", "service_url"),
++    )
+     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+     max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+@@ -167,12 +175,14 @@ class StyleResponse:
+ 
+ 
+ class PersonalityServiceClient:
+-    """HTTP client for Personality Service communication."""
++    """HTTP client for Personality Service communication.
++
++    One client serves every user, so it holds no token: each call mints its own.
++    """
+ 
+-    def __init__(self, settings: PersonalityAgentSettings, auth_headers: dict[str, str] | None = None) -> None:
++    def __init__(self, settings: PersonalityAgentSettings) -> None:
+         self._settings = settings
+         self._base_url = settings.service_url.rstrip("/")
+-        self._auth_headers = auth_headers or {}
+ 
+     async def detect_personality(
+         self,
+@@ -189,10 +199,11 @@ class PersonalityServiceClient:
+             "include_evidence": True,
+             "sources": ["TEXT_ANALYSIS", "LLM_ZERO_SHOT"],
+         }
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, headers=self._auth_headers) as client:
++        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
++        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+             for attempt in range(self._settings.max_retries + 1):
+                 try:
+-                    response = await client.post(url, json=payload)
++                    response = await client.post(url, json=payload, headers=headers)
+                     response.raise_for_status()
+                     return PersonalityDetectionResult.from_dict(response.json())
+                 except httpx.HTTPStatusError as e:
+@@ -217,8 +228,9 @@ class PersonalityServiceClient:
+         """Get communication style for user."""
+         url = f"{self._base_url}/api/v1/personality/style"
+         payload = {"user_id": user_id}
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, headers=self._auth_headers) as client:
+-            response = await client.post(url, json=payload)
++        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
++        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
++            response = await client.post(url, json=payload, headers=headers)
+             response.raise_for_status()
+             return StyleResponse.from_dict(response.json())
+ 
+@@ -247,7 +259,7 @@ class PersonalityAgent:
+         """
+         self._detection_count += 1
+         user_id = state.get("user_id", "")
+-        session_id = state.get("session_id", "")
++        session_id = str(session_uuid(str(state.get("session_id", ""))))
+         message = state.get("current_message", "")
+         existing_style = state.get("personality_style", {})
+         logger.info(
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 57cefef..147daf9 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -10,9 +10,11 @@ from typing import Any
+ from uuid import UUID, uuid4
+ import httpx
+ import structlog
+-from pydantic import Field
++from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_security.service_auth import service_auth_headers
+ 
++from ..events import session_uuid
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -21,6 +23,8 @@ from ..langgraph.state_schema import (
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_THERAPY_SERVICE = "therapy-service"
++
+ 
+ class SessionPhase(str, Enum):
+     """Phases in a therapy session."""
+@@ -57,7 +61,11 @@ class TechniqueCategory(str, Enum):
+ 
+ class TherapyAgentSettings(BaseSettings):
+     """Configuration for the therapy agent."""
+-    service_url: str = Field(default="http://localhost:8006")
++    # The peer URL that every service reads; the agent's own prefix does not apply to it.
++    service_url: str = Field(
++        default="http://localhost:8006",
++        validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
++    )
+     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+     max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+@@ -155,10 +163,11 @@ class TherapyServiceClient:
+             "message": message,
+             "conversation_history": conversation_history,
+         }
++        headers = await service_auth_headers(_THERAPY_SERVICE, on_behalf_of=user_id)
+         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+             for attempt in range(self._settings.max_retries + 1):
+                 try:
+-                    response = await client.post(url, json=payload)
++                    response = await client.post(url, json=payload, headers=headers)
+                     response.raise_for_status()
+                     return TherapyResponse.from_dict(response.json())
+                 except httpx.HTTPStatusError as e:
+@@ -180,11 +189,12 @@ class TherapyServiceClient:
+         raise RuntimeError("Therapy service request failed after retries")
+ 
+     async def get_techniques(self, modality: str | None = None) -> list[TechniqueDTO]:
+-        """Get available therapeutic techniques."""
++        """Get available therapeutic techniques. No user is involved, so the token names none."""
+         url = f"{self._base_url}/api/v1/therapy/techniques"
+         params = {"modality": modality} if modality else {}
++        headers = await service_auth_headers(_THERAPY_SERVICE)
+         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            response = await client.get(url, params=params)
++            response = await client.get(url, params=params, headers=headers)
+             response.raise_for_status()
+             data = response.json()
+             return [TechniqueDTO.from_dict(t) for t in data.get("techniques", [])]
+@@ -214,7 +224,7 @@ class TherapyAgent:
+         """
+         self._session_count += 1
+         user_id = state.get("user_id", "")
+-        session_id = state.get("session_id", "")
++        session_id = str(session_uuid(str(state.get("session_id", ""))))
+         message = state.get("current_message", "")
+         messages = state.get("messages", [])
+         intent = state.get("intent", "general_chat")
+diff --git a/services/orchestrator_service/src/infrastructure/clients.py b/services/orchestrator_service/src/infrastructure/clients.py
+index fdbc5e2..ea7f867 100644
+--- a/services/orchestrator_service/src/infrastructure/clients.py
++++ b/services/orchestrator_service/src/infrastructure/clients.py
+@@ -7,18 +7,84 @@ from __future__ import annotations
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
++from ipaddress import IPv4Address, IPv6Address, ip_address
++from socket import inet_aton
+ from typing import Any, Generic, TypeVar
++from urllib.parse import urlsplit
+ from uuid import UUID
+ import asyncio
+ import random
++import re
+ import structlog
+ import httpx
++from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
+ 
+ from ..config import ServiceEndpoints, get_config
+ 
+ logger = structlog.get_logger(__name__)
+ T = TypeVar("T")
+ 
++# The services that a turn calls, as the ``ServiceEndpoints`` fields that hold their URLs.
++_PEER_URL_FIELDS = (
++    "safety_service_url",
++    "therapy_service_url",
++    "diagnosis_service_url",
++    "memory_service_url",
++    "personality_service_url",
++)
++
++
++_HOST_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
++
++
++def _reaches_another_host(url: str) -> bool:
++    """
++    True when the clients can use ``url`` as it is, and it names a host other than this machine.
++
++    It must be a plain http(s) URL. httpx sends a login in it as Basic auth, in place of the service token, and a
++    query or a fragment swallows the API path that the clients append.
++    """
++    if not url.isprintable() or any(c in url for c in " @?#"):
++        return False
++    try:
++        parts = urlsplit(url)
++        host = (parts.hostname or "").rstrip(".")
++        if parts.scheme not in ("http", "https") or parts.port == 0:
++            return False
++        address: IPv4Address | IPv6Address | None = ip_address(host) if ":" in host else None
++    except ValueError:
++        return False
++    if address is None:
++        if not _HOST_NAME.fullmatch(host) or host == "localhost" or host.endswith(".localhost"):
++            return False
++        try:
++            address = IPv4Address(inet_aton(host))  # the resolver also reads 127.1 and 2130706433 as addresses
++        except OSError:
++            return True
++    return not (address.is_loopback or address.is_unspecified)
++
++
++def assert_peer_endpoints(environment: str) -> None:
++    """
++    Refuse a strict start (``environment`` or the bare ``ENVIRONMENT``) in which a peer has no usable URL.
++
++    An unset URL falls back to localhost, where every call fails and the user gets canned replies. The
++    environment is read again here, not taken from the cached ``get_config()``.
++
++    Raises:
++        StartupDependencyError: naming the variables that the clients cannot use, never their values.
++    """
++    if not (is_strict_environment(environment) or is_strict_environment()):
++        return
++    endpoints = ServiceEndpoints()
++    unusable = [f"SERVICE_{name.upper()}" for name in _PEER_URL_FIELDS if not _reaches_another_host(getattr(endpoints, name))]
++    if unusable:
++        raise StartupDependencyError(
++            "peer_endpoints",
++            "unset, pointing at this machine, or not a plain http(s)://host:port URL (no login, query or spaces): "
++            f"{', '.join(unusable)}",
++        )
++
+ 
+ class CircuitState(str, Enum):
+     """Circuit breaker states."""
+@@ -376,9 +442,11 @@ class MemoryServiceClient(BaseServiceClient):
+         session_id: UUID,
+         current_message: str,
+         token_budget: int = 4000,
++        headers: dict[str, str] | None = None,
+     ) -> ServiceResponse[dict[str, Any]]:
+-        """Assemble context for LLM within token budget."""
+-        return await self.post(
++        """Assemble context for LLM within token budget. ``headers`` are for this call only."""
++        return await self._request(
++            "POST",
+             "/api/v1/memory/context",
+             {
+                 "user_id": str(user_id),
+@@ -386,6 +454,7 @@ class MemoryServiceClient(BaseServiceClient):
+                 "current_message": current_message,
+                 "token_budget": token_budget,
+             },
++            headers=headers,
+         )
+ 
+ 
+diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
+index a2ae9d4..a80d69b 100644
+--- a/services/orchestrator_service/src/langgraph/memory_node.py
++++ b/services/orchestrator_service/src/langgraph/memory_node.py
+@@ -3,12 +3,14 @@ Solace-AI Orchestrator Service - Memory Retrieval Node.
+ Retrieves and assembles context from the Memory Service for LLM consumption.
+ """
+ from __future__ import annotations
++import asyncio
+ from datetime import datetime, timezone
+ from typing import Any
+ from uuid import UUID
+ import structlog
+-from pydantic import Field
++from pydantic import Field, ValidationError
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_security.service_auth import service_auth_headers
+ 
+ from .state_schema import (
+     OrchestratorState,
+@@ -16,10 +18,13 @@ from .state_schema import (
+     AgentResult,
+     ProcessingPhase,
+ )
++from ..events import session_uuid
+ from ..infrastructure.clients import MemoryServiceClient
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_MEMORY_SERVICE = "memory-service"
++
+ 
+ class MemoryNodeSettings(BaseSettings):
+     """Configuration for memory retrieval node."""
+@@ -27,7 +32,9 @@ class MemoryNodeSettings(BaseSettings):
+     include_safety_context: bool = Field(default=True)
+     include_therapeutic_context: bool = Field(default=True)
+     fallback_on_error: bool = Field(default=True)
+-    timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
++    # The whole retrieval, retries included. It runs before the supervisor asks the LLM about a crisis,
++    # so it gets a small part of the turn's time (20 s).
++    timeout_seconds: float = Field(default=3.0, ge=1.0, le=10.0)
+     enable_retrieval: bool = Field(default=True)
+     model_config = SettingsConfigDict(
+         env_prefix="ORCHESTRATOR_MEMORY_NODE_",
+@@ -99,18 +106,23 @@ class MemoryRetrievalNode:
+ 
+         try:
+             user_uuid = UUID(user_id)
+-            session_uuid = UUID(session_id)
+         except ValueError as e:
+             logger.warning("invalid_uuid_format", error=str(e))
+             raise ValueError(f"Invalid UUID format: {e}")
+ 
+         # Call Memory Service context assembly endpoint
+-        response = await self._client.assemble_context(
+-            user_id=user_uuid,
+-            session_id=session_uuid,
+-            current_message=current_message,
+-            token_budget=self._settings.token_budget,
+-        )
++        limit = self._settings.timeout_seconds
++        try:
++            async with asyncio.timeout(limit):
++                response = await self._client.assemble_context(
++                    user_id=user_uuid,
++                    session_id=session_uuid(str(session_id)),
++                    current_message=current_message,
++                    token_budget=self._settings.token_budget,
++                    headers=await service_auth_headers(_MEMORY_SERVICE, on_behalf_of=str(user_uuid)),
++                )
++        except TimeoutError:
++            raise TimeoutError(f"Memory service gave no answer within {limit} s") from None
+ 
+         elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+ 
+@@ -185,7 +197,8 @@ class MemoryRetrievalNode:
+             "agent_results": [agent_result.to_dict()],
+         }
+ 
+-    def _build_empty_context(self, error: str | None = None) -> dict[str, Any]:
++    @staticmethod
++    def _build_empty_context(error: str | None = None) -> dict[str, Any]:
+         """Build empty context when retrieval fails or is disabled."""
+         agent_result = AgentResult(
+             agent_type=AgentType.MEMORY,
+@@ -242,11 +255,18 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for memory retrieval processing.
+ 
++    It never fails the graph, not even with an invalid setting or with ``fallback_on_error`` off: the LLM is asked
++    about a crisis only after it.
++
+     Args:
+         state: Current orchestrator state
+ 
+     Returns:
+         State updates dictionary
+     """
+-    node = _get_memory_node()
+-    return await node.process(state)
++    try:
++        return await _get_memory_node().process(state)
++    except Exception as e:
++        invalid = [str(error["loc"][0]) for error in e.errors() if error["loc"]] if isinstance(e, ValidationError) else []
++        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid)
++        return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
+diff --git a/services/orchestrator_service/tests/test_agent_url_paths.py b/services/orchestrator_service/tests/test_agent_url_paths.py
+index 9727e2f..930661e 100644
+--- a/services/orchestrator_service/tests/test_agent_url_paths.py
++++ b/services/orchestrator_service/tests/test_agent_url_paths.py
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ import httpx
+ import pytest
+ 
++from services.orchestrator_service.src.agents import diagnosis_agent, therapy_agent
+ from services.orchestrator_service.src.agents.therapy_agent import (
+     TherapyAgentSettings,
+     TherapyServiceClient,
+@@ -41,11 +42,11 @@ class _RecordingClient:
+     async def __aexit__(self, *args) -> bool:
+         return False
+ 
+-    async def post(self, url, json=None):  # noqa: ANN001
++    async def post(self, url, json=None, headers=None):  # noqa: ANN001
+         _RecordingClient.last_url = url
+         raise _StopAfterRecord
+ 
+-    async def get(self, url, params=None):  # noqa: ANN001
++    async def get(self, url, params=None, headers=None):  # noqa: ANN001
+         _RecordingClient.last_url = url
+         raise _StopAfterRecord
+ 
+@@ -54,6 +55,12 @@ class _RecordingClient:
+ def record_urls(monkeypatch):
+     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _RecordingClient())
+     _RecordingClient.last_url = None
++
++    async def token(target, *, on_behalf_of=None):  # noqa: ANN001
++        return {"Authorization": "Bearer test"}
++
++    for module in (therapy_agent, diagnosis_agent):
++        monkeypatch.setattr(module, "service_auth_headers", token)
+     return _RecordingClient
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_memory_node.py b/services/orchestrator_service/tests/test_memory_node.py
+index 65d5a7f..978fe71 100644
+--- a/services/orchestrator_service/tests/test_memory_node.py
++++ b/services/orchestrator_service/tests/test_memory_node.py
+@@ -5,14 +5,17 @@ import pytest
+ from uuid import uuid4
+ from unittest.mock import AsyncMock, Mock, patch
+ 
++from services.orchestrator_service.src.events import session_uuid
+ from services.orchestrator_service.src.langgraph.memory_node import MemoryRetrievalNode, MemoryNodeSettings, memory_retrieval_node
+ from services.orchestrator_service.src.langgraph.state_schema import create_initial_state, OrchestratorState, ProcessingPhase
+ 
+ 
+ @pytest.fixture
+ def mock_memory_client():
+-    """Mock Memory Service Client."""
+-    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock:
++    """Mock Memory Service Client, and the service token that the node asks for."""
++    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock, \
++            patch("services.orchestrator_service.src.langgraph.memory_node.service_auth_headers",
++                  AsyncMock(return_value={"Authorization": "Bearer obo-test"})):
+         client_instance = AsyncMock()
+         mock.return_value = client_instance
+         yield client_instance
+@@ -205,3 +208,16 @@ class TestMemoryRetrievalNode:
+         # Should fallback due to error
+         assert result["memory_context"]["fallback_mode"] is True
+         assert result["agent_results"][0]["success"] is False
++
++    @pytest.mark.asyncio
++    async def test_client_session_id_is_mapped(self, mock_memory_client, sample_state, sample_memory_response):
++        """A session id that is no UUID maps through session_uuid; only the user id must be one."""
++        mock_memory_client.assemble_context.return_value = Mock(success=True, data=sample_memory_response)
++        node = MemoryRetrievalNode(settings=MemoryNodeSettings(enable_retrieval=True))
++
++        result = await node.process({**sample_state, "session_id": "also-invalid"})
++
++        assert result["assembled_context"] == sample_memory_response["assembled_context"]
++        sent = mock_memory_client.assemble_context.await_args.kwargs
++        assert sent["session_id"] == session_uuid("also-invalid")
++        assert sent["headers"] == {"Authorization": "Bearer obo-test"}
+diff --git a/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+new file mode 100644
+index 0000000..2ed9a95
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+@@ -0,0 +1,158 @@
++"""MVP-020: agents read SERVICE_*_SERVICE_URL (what compose sets); strict boots refuse localhost peers."""
++from __future__ import annotations
++import ast
++import pathlib
++import re
++import pytest
++from services.orchestrator_service.src.agents.assessment_agent import AssessmentAgentSettings
++from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgentSettings
++from services.orchestrator_service.src.agents.personality_agent import PersonalityAgentSettings
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgentSettings
++
++PEERS = {"SERVICE_SAFETY_SERVICE_URL": "http://safety-service:8002", "SERVICE_THERAPY_SERVICE_URL": "http://therapy-service:8006",
++         "SERVICE_DIAGNOSIS_SERVICE_URL": "http://diagnosis-service:8004", "SERVICE_MEMORY_SERVICE_URL": "http://memory-service:8005",
++         "SERVICE_PERSONALITY_SERVICE_URL": "http://personality-service:8007"}
++AGENTS = [
++    pytest.param(TherapyAgentSettings, "THERAPY", "SERVICE_THERAPY_SERVICE_URL", "http://localhost:8006", id="therapy"),
++    pytest.param(DiagnosisAgentSettings, "DIAGNOSIS", "SERVICE_DIAGNOSIS_SERVICE_URL", "http://localhost:8004", id="diagnosis"),
++    pytest.param(AssessmentAgentSettings, "ASSESSMENT", "SERVICE_DIAGNOSIS_SERVICE_URL", "http://localhost:8004", id="assessment"),
++    pytest.param(PersonalityAgentSettings, "PERSONALITY", "SERVICE_PERSONALITY_SERVICE_URL", "http://localhost:8007", id="personality"),
++]
++
++
++@pytest.fixture
++def compose_env(monkeypatch):
++    for k, v in PEERS.items():
++        monkeypatch.setenv(k, v)
++    for k in ("THERAPY", "DIAGNOSIS", "PERSONALITY", "ASSESSMENT"):
++        monkeypatch.delenv(f"ORCHESTRATOR_{k}_AGENT_SERVICE_URL", raising=False)
++
++
++def _refusal(environment: str) -> str:
++    from solace_infrastructure.runtime import StartupDependencyError
++    from services.orchestrator_service.src.infrastructure.clients import assert_peer_endpoints
++    with pytest.raises(StartupDependencyError) as exc:
++        assert_peer_endpoints(environment)
++    return str(exc.value)
++
++
++def test_mvp_020_agents_read_compose_service_urls(compose_env):
++    assert TherapyAgentSettings().service_url == "http://therapy-service:8006"
++    assert DiagnosisAgentSettings().service_url == "http://diagnosis-service:8004"
++    assert AssessmentAgentSettings().service_url == "http://diagnosis-service:8004"
++    assert PersonalityAgentSettings().service_url == "http://personality-service:8007"
++
++
++@pytest.mark.parametrize("settings,name,variable,default", AGENTS)
++def test_mvp_020_legacy_agent_url_names_are_retired(monkeypatch, settings, name, variable, default):
++    monkeypatch.delenv(variable, raising=False)
++    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_SERVICE_URL", "http://legacy:1")
++    assert settings().service_url == default
++    assert settings(service_url="http://argument:2").service_url == "http://argument:2"
++
++
++@pytest.mark.parametrize("settings,name,variable,default", AGENTS)
++def test_mvp_020_a_bare_service_url_never_wins_over_the_compose_name(compose_env, monkeypatch, settings, name, variable, default):
++    monkeypatch.setenv("SERVICE_URL", "http://stray:1")
++    assert settings().service_url == PEERS[variable]
++
++
++@pytest.mark.parametrize("settings,name,variable,default", AGENTS)
++def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, name, variable, default):
++    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_TIMEOUT_SECONDS", "7")
++    assert settings().timeout_seconds == 7.0
++
++
++@pytest.mark.parametrize("env", ["production", "staging"])
++def test_mvp_020_strict_boot_refuses_localhost_peers(monkeypatch, env):
++    for k in PEERS:
++        monkeypatch.delenv(k, raising=False)
++    reason = _refusal(env)
++    assert [k for k in PEERS if k not in reason] == []
++
++
++def test_mvp_020_strict_boot_accepts_compose_peers(compose_env):
++    from services.orchestrator_service.src.infrastructure.clients import assert_peer_endpoints
++    assert assert_peer_endpoints("production") is None
++
++
++@pytest.mark.parametrize("variable", list(PEERS))
++def test_mvp_020_strict_boot_names_only_the_peer_that_is_missing(compose_env, monkeypatch, variable):
++    monkeypatch.delenv(variable)
++    reason = _refusal("production")
++    assert [k for k in PEERS if k in reason] == [variable]
++
++
++@pytest.mark.parametrize("url", [
++    "http://localhost:8005", "http://LOCALHOST:8005", "http://localhost.:8005", "http://127.0.0.1:8005", "http://127.0.0.2:8005",
++    "http://[::1]:8005", "http://0.0.0.0:8005", "", "memory-service:8005", "//memory-service:8005", "http://:8005", "http://[broken",
++    "http://127.1:8005", "http://2130706433:8005", "http://0x7f.1:8005", "http://0:8005", "http://[::ffff:127.0.0.1]:8005",
++    "http://[::ffff:0.0.0.0]:8005",
++])
++def test_mvp_020_strict_boot_refuses_a_url_that_names_no_other_host(compose_env, monkeypatch, url):
++    monkeypatch.setenv("SERVICE_MEMORY_SERVICE_URL", url)
++    assert "SERVICE_MEMORY_SERVICE_URL" in _refusal("production")
++
++
++@pytest.mark.parametrize("url", [
++    # httpx sends a login as Basic auth, in place of the service token.
++    "http://svc:pw@memory-service:8005", "http://svc@memory-service:8005", "http://@memory-service:8005",
++    # The API path would land in the query or the fragment.
++    "http://memory-service:8005?x=1", "http://memory-service:8005?", "http://memory-service:8005#x", "http://memory-service:8005#",
++    # No request can be made.
++    " http://memory-service:8005", "http://memory-service:8005 ", "http://memory-service:8005\n", "http://memory\t-service:8005",
++    "http://memory-service:abc", "http://memory-service:99999", "http://memory-service:-1", "http://memory-service:0",
++    "http://memory service:8005", "http://memory-service,other:8005", "http://${MEMORY_HOST}:8005", "http://memory..service:8005",
++    "http://%6cocalhost:8005", "http://memory-service\\x:8005", "'http://memory-service:8005'", "http://loc\u0430lhost:8005",
++])
++def test_mvp_020_strict_boot_refuses_a_url_that_the_clients_cannot_use(compose_env, monkeypatch, url):
++    monkeypatch.setenv("SERVICE_MEMORY_SERVICE_URL", url)
++    reason = _refusal("production")
++    assert [k for k in PEERS if k in reason] == ["SERVICE_MEMORY_SERVICE_URL"]
++
++
++@pytest.mark.parametrize("url", [
++    "https://memory-service:8005", "https://memory.internal.example", "http://memory-service", "http://memory-service:8005/",
++    "http://gateway:8080/memory", "HTTP://Memory_Service:8005", "http://memory.internal.example.:8005", "http://10.0.4.17:8005",
++    "http://[fd00::17]:8005",
++])
++def test_mvp_020_strict_boot_accepts_every_plain_url_of_another_host(compose_env, monkeypatch, url):
++    from services.orchestrator_service.src.infrastructure.clients import assert_peer_endpoints
++    monkeypatch.setenv("SERVICE_MEMORY_SERVICE_URL", url)
++    assert assert_peer_endpoints("production") is None
++
++
++def test_mvp_020_strict_boot_accepts_https_peers(monkeypatch):
++    from services.orchestrator_service.src.infrastructure.clients import assert_peer_endpoints
++    for k, v in PEERS.items():
++        monkeypatch.setenv(k, v.replace("http://", "https://"))
++    assert assert_peer_endpoints("production") is None
++
++
++def test_mvp_020_the_refusal_quotes_no_url(compose_env, monkeypatch):
++    monkeypatch.setenv("SERVICE_MEMORY_SERVICE_URL", "http://someone:hunter2@localhost:8005")
++    assert "hunter2" not in _refusal("production")
++
++
++def test_mvp_020_a_strict_bare_environment_is_enough(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    monkeypatch.delenv("SERVICE_MEMORY_SERVICE_URL", raising=False)
++    assert "SERVICE_MEMORY_SERVICE_URL" in _refusal("development")
++
++
++@pytest.mark.parametrize("env", ["development", "test"])
++def test_mvp_020_dev_and_test_boot_on_the_defaults(monkeypatch, env):
++    from services.orchestrator_service.src.infrastructure.clients import assert_peer_endpoints
++    monkeypatch.setenv("ENVIRONMENT", env)
++    for k in PEERS:
++        monkeypatch.delenv(k, raising=False)
++    assert assert_peer_endpoints(env) is None
++
++
++def test_orchestrator_clients_use_versioned_provider_prefixes():
++    # moved here from WS-05.7's tests/alignment check (WS-05 request 15): the client module is WS-11's
++    source = pathlib.Path(__file__).resolve().parents[1] / "src" / "infrastructure" / "clients.py"
++    paths = [n.value for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
++             if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("/api/")]
++    assert paths, "no /api/ path constants found"
++    assert [p for p in paths if not re.match(r"^/api/v1/(safety|therapy|diagnosis|memory|personality)/", p)] == []
+diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+new file mode 100644
+index 0000000..c86e310
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+@@ -0,0 +1,369 @@
++"""MVP-021: every agent and memory call carries an obo service token for the user."""
++from __future__ import annotations
++import asyncio
++import json
++import time
++from uuid import UUID
++import httpx
++import jwt
++import pytest
++from pydantic import SecretStr, ValidationError
++from solace_clinical import ScreenResult
++from solace_common.enums import CrisisLevel
++from solace_security import service_auth
++from solace_security.auth import AuthSettings
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from structlog.testing import capture_logs
++from services.orchestrator_service.src.agents import assessment_agent, diagnosis_agent, personality_agent, therapy_agent
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure.clients import MemoryServiceClient
++from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++OTHER_USER = "8a3f0d4e-0000-4000-8000-000000000002"
++SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
++LONG = "I have been feeling very low and tired for weeks and I do not know why this keeps happening to me"
++KEY = "synthetic-test-key-of-48-characters-0123456789ab"
++_HTTPX_CLIENT = httpx.AsyncClient
++MODULES = (therapy_agent, diagnosis_agent, personality_agent, assessment_agent, memory_node)
++
++
++def _therapy():
++    return therapy_agent.TherapyAgent(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006")).process
++
++
++def _diagnosis():
++    return diagnosis_agent.DiagnosisAgent(diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004")).process
++
++
++def _personality():
++    return personality_agent.PersonalityAgent(
++        personality_agent.PersonalityAgentSettings(service_url="http://personality-service:8007")).process
++
++
++def _assessment():
++    return assessment_agent.assessment_agent_node
++
++
++def _memory(**settings):
++    return memory_node.MemoryRetrievalNode(memory_node.MemoryNodeSettings(enable_retrieval=True, **settings)).process
++
++
++CALLERS = [
++    pytest.param(_therapy, "therapy-service", id="therapy"),
++    pytest.param(_diagnosis, "diagnosis-service", id="diagnosis"),
++    pytest.param(_personality, "personality-service", id="personality"),
++    pytest.param(_assessment, "diagnosis-service", id="assessment"),
++    pytest.param(_memory, "memory-service", id="memory"),
++]
++
++
++def _state(user=USER, session=SESSION, message=LONG):
++    state = create_initial_state(user, session, message)
++    state["intent"] = "emotional_support"
++    return state
++
++
++def _served(monkeypatch, handler):
++    """Every httpx client of the process talks to ``handler``."""
++    monkeypatch.setattr(httpx, "AsyncClient",
++                        lambda *a, **k: _HTTPX_CLIENT(*a, **{**k, "transport": httpx.MockTransport(handler)}))
++
++
++@pytest.fixture
++def requests(monkeypatch):
++    """The requests made; each is answered with 403, which no caller of these tests waits to repeat."""
++    seen = []
++
++    def handler(req):
++        seen.append(req)
++        return httpx.Response(403, json={"detail": "refused"})
++    _served(monkeypatch, handler)
++    return seen
++
++
++@pytest.fixture
++def wire(monkeypatch):
++    seen, calls = [], []
++
++    def handler(req):
++        seen.append(req)
++        return httpx.Response(503, json={"detail": "unavailable"})
++    _served(monkeypatch, handler)
++
++    async def fake(target, *, on_behalf_of=None):
++        calls.append((target, on_behalf_of))
++        return {"Authorization": f"Bearer obo-{target}"}
++    for mod in MODULES:
++        monkeypatch.setattr(mod, "service_auth_headers", fake, raising=False)
++    return seen, calls
++
++
++@pytest.fixture
++def real_tokens(monkeypatch):
++    """The service identity that the runtime gives the orchestrator, with a synthetic key."""
++    monkeypatch.setattr(service_auth, "_service_token_manager", ServiceTokenManager(
++        AuthSettings(secret_key=SecretStr(KEY)), ServiceAuthSettings(service_name="orchestrator-service")))
++
++
++@pytest.fixture
++def no_identity(monkeypatch):
++    monkeypatch.setattr(service_auth, "_service_token_manager", None)
++
++
++def _claims(request):
++    token = request.headers["Authorization"].removeprefix("Bearer ")
++    return jwt.decode(token, KEY, algorithms=["HS256"], audience="solace-ai-api", issuer="solace-ai")
++
++
++def _fell_back(update):
++    [result] = update["agent_results"]
++    return result["metadata"].get("fallback_mode") is True
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("caller,target", CALLERS)
++async def test_mvp_021_calls_carry_an_obo_token(wire, caller, target):
++    seen, calls = wire
++    await caller()(_state())
++    assert seen, "no request was made"
++    assert all(r.headers.get("Authorization") == f"Bearer obo-{target}" for r in seen)
++    assert (target, USER) in calls
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_memory_maps_a_client_session_id(wire):
++    seen, _ = wire
++    await _memory()(create_initial_state(USER, "chat-2026-10-18", "hello"))
++    assert seen, "a non-UUID session id must be mapped, not dropped"
++    assert json.loads(seen[0].content)["session_id"] == str(session_uuid("chat-2026-10-18"))
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_the_style_request_of_a_short_message_carries_the_token(wire):
++    seen, calls = wire
++    await _personality()(_state(message="hello"))
++    assert [r.url.path for r in seen] == ["/api/v1/personality/style"]
++    assert seen[0].headers.get("Authorization") == "Bearer obo-personality-service"
++    assert calls == [("personality-service", USER)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_calls_without_a_user_use_a_plain_service_token(wire):
++    seen, calls = wire
++    client = therapy_agent.TherapyServiceClient(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006"))
++    with pytest.raises(httpx.HTTPStatusError):
++        await client.get_techniques()
++    assert calls == [("therapy-service", None)]
++    assert seen[0].headers.get("Authorization") == "Bearer obo-therapy-service"
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_symptom_extraction_acts_for_the_user_it_is_given(wire):
++    seen, calls = wire
++    client = diagnosis_agent.DiagnosisServiceClient(
++        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
++    with pytest.raises(httpx.HTTPStatusError):
++        await client.extract_symptoms("hello", [], user_id=USER)
++    assert calls == [("diagnosis-service", USER)]
++    assert seen[0].headers.get("Authorization") == "Bearer obo-diagnosis-service"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message", [LONG, "hello"], ids=["long", "short"])  # short: personality asks for the style only
++@pytest.mark.parametrize("caller,target", CALLERS)
++async def test_mvp_021_one_caller_never_reuses_a_token_for_another_user(real_tokens, requests, caller, target, message):
++    run = caller()
++    for user in (USER, OTHER_USER):
++        requests.clear()
++        await run(_state(user=user, message=message))
++        assert requests, "no request was made"
++        claims = [_claims(r) for r in requests]
++        assert {c["metadata"]["obo_sub"] for c in claims} == {user}
++        assert {c["sub"] for c in claims} == {"service:orchestrator-service"}
++        assert {json.loads(r.content)["user_id"] for r in requests} == {user}
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_symptom_extraction_never_reuses_a_token(real_tokens, requests):
++    client = diagnosis_agent.DiagnosisServiceClient(
++        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
++    for user in (USER, OTHER_USER, None):
++        with pytest.raises(httpx.HTTPStatusError):
++            await client.extract_symptoms("hello", [], user_id=user)
++    assert [_claims(r)["metadata"].get("obo_sub") for r in requests] == [USER, OTHER_USER, None]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("caller,target", CALLERS)
++async def test_mvp_021_a_user_without_a_uuid_gets_the_fallback_and_no_request(real_tokens, requests, caller, target):
++    assert _fell_back(await caller()(_state(user="user-1")))
++    assert requests == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("caller,target", CALLERS)
++async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, requests, caller, target):
++    assert _fell_back(await caller()(_state()))
++    assert requests == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("caller,target", CALLERS)
++@pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
++async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
++    # The providers accept UUIDs only, and the therapy path holds the id: a client's text must not choose the path.
++    await caller()(_state(session=raw))
++    assert requests, "no request was made"
++    for request in requests:
++        assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
++        assert request.url.path.startswith("/api/v1/")
++        if target == "therapy-service":
++            assert request.url.path == f"/api/v1/therapy/sessions/{session_uuid(raw)}/message"
++
++
++@pytest.mark.asyncio
++async def test_mvp_021_assemble_context_sends_the_headers_it_is_given(wire, monkeypatch):
++    seen, _ = wire
++    client = MemoryServiceClient()
++    client._config.max_retries = 0
++    args = {"user_id": session_uuid("u"), "session_id": session_uuid("s"), "current_message": "hello"}
++    await client.assemble_context(**args, headers={"Authorization": "Bearer given"})
++    await client.assemble_context(**args)
++    assert [r.headers.get("Authorization") for r in seen] == ["Bearer given", None]
++
++
++# WS-10.7 hand-off: memory runs before the LLM classifier, so a slow memory service must not use up the turn.
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_memory_service_that_hangs_costs_at_most_the_limit(wire, monkeypatch):
++    async def hang(_req):
++        await asyncio.sleep(30)
++        return httpx.Response(200, json={})
++    _served(monkeypatch, hang)
++    started = time.perf_counter()
++    update = await asyncio.wait_for(_memory(timeout_seconds=1.0)(_state()), 10)
++    assert time.perf_counter() - started < 2.5
++    assert _fell_back(update) and update["assembled_context"] == ""
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_the_limit_covers_the_retries(wire):
++    seen, _ = wire
++    started = time.perf_counter()
++    assert _fell_back(await asyncio.wait_for(_memory(timeout_seconds=1.5)(_state()), 20))
++    assert time.perf_counter() - started < 3.0
++    assert len(seen) == 2, "the first retry comes after a second; the next one would come too late"
++
++
++def test_mvp_162_the_limit_is_a_small_part_of_the_turn():
++    assert memory_node.MemoryNodeSettings().timeout_seconds == 3.0
++    with pytest.raises(ValidationError):
++        memory_node.MemoryNodeSettings(timeout_seconds=10.5)
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_without_fallback_the_limit_is_an_error(wire, monkeypatch):
++    async def hang(_req):
++        await asyncio.sleep(30)
++        return httpx.Response(200, json={})
++    _served(monkeypatch, hang)
++    with pytest.raises(TimeoutError, match="Memory service"):
++        await asyncio.wait_for(_memory(timeout_seconds=1.0, fallback_on_error=False)(_state()), 10)
++
++
++# The memory node runs before the LLM is asked about a crisis: whatever is wrong with it, the graph must go on.
++
++@pytest.fixture
++def fresh_memory_node(monkeypatch):
++    monkeypatch.setattr(memory_node, "_shared_memory_node", None)
++
++
++def _no_client():
++    raise RuntimeError("no memory client: hunter2")
++
++
++_BROKEN_MEMORY = [
++    pytest.param({"TIMEOUT_SECONDS": "15"}, id="limit_above_the_range"),
++    pytest.param({"TIMEOUT_SECONDS": "soon"}, id="limit_is_no_number"),
++    pytest.param({"TOKEN_BUDGET": "0"}, id="budget_below_the_range"),
++    pytest.param({"ENABLE_RETRIEVAL": "perhaps"}, id="switch_is_no_boolean"),
++    pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_and_no_fallback"),
++    pytest.param({}, id="no_client"),
++]
++
++
++def _break_memory(monkeypatch, env):
++    for name, value in env.items():
++        monkeypatch.setenv(f"ORCHESTRATOR_MEMORY_NODE_{name}", value)
++    if not env:
++        monkeypatch.setattr(memory_node, "MemoryServiceClient", _no_client)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("env", _BROKEN_MEMORY)
++async def test_mvp_162_a_broken_memory_node_does_not_keep_the_llm_from_seeing_a_crisis(
++        fresh_memory_node, real_tokens, requests, monkeypatch, env):
++    _break_memory(monkeypatch, env)
++    asked, pages = [], []
++
++    class Llm:
++        is_available = True
++
++        async def generate(self, **kwargs):
++            asked.append(kwargs)
++            return json.dumps({"intent": "crisis_disclosure", "confidence": 0.9, "category": "suicidal_ideation"})
++
++    class Plane:
++        async def publish(self, event, *, conn=None):
++            pages.append(event)
++            return event.metadata.event_id
++
++    class Safety:
++        async def check(self, **_kwargs):
++            return crisis_screen.failed_check("error")
++
++    async def chat(_state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="Tell me more.",
++                                              confidence=0.7).to_dict()]}
++    nothing = ScreenResult(level=CrisisLevel.NONE, categories=frozenset(), rule_ids=(), negated_rule_ids=(), lexicon_version="test")
++    for module in (crisis_screen, graph_builder):
++        monkeypatch.setattr(module, "screen_local", lambda _text: nothing, raising=False)
++    monkeypatch.setattr(graph_builder, "get_supervisor_llm_client", Llm)
++    monkeypatch.setattr(graph_builder, "_import_agent_nodes", lambda: dict.fromkeys(
++        ("chat", "diagnosis", "therapy", "personality", "assessment", "emotion"), chat))
++    crisis_screen.warm_up()
++    builder = graph_builder.OrchestratorGraphBuilder(event_plane=Plane(), safety_client=Safety())
++    for turn in (1, 2):
++        result = await builder.run_turn(user_id=USER, thread_id=f"t-{turn}", session_id="s1", message="only the LLM knows this one",
++                                        turn_id=UUID(int=turn), channel="rest")
++        assert len(asked) == turn, "the LLM was not asked"
++        assert result.crisis is not None and result.crisis.level == "HIGH"
++        assert len(pages) == turn
++        assert graph_builder.GRAPH_ERROR not in result.degraded
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("env", _BROKEN_MEMORY)
++async def test_mvp_162_a_broken_memory_node_gives_the_empty_context(fresh_memory_node, real_tokens, requests, monkeypatch, env):
++    _break_memory(monkeypatch, env)
++    with capture_logs() as logs:
++        update = await memory_node.memory_retrieval_node(_state())
++    assert _fell_back(update) and update["assembled_context"] == "" and update["memory_context"]["fallback_mode"] is True
++    [failure] = [entry for entry in logs if entry["event"] == "memory_node_failed"]
++    assert failure["log_level"] == "error"
++    if env and "FALLBACK_ON_ERROR" not in env:
++        [name] = env
++        assert failure["invalid_settings"] == [name.lower()]
++    assert "hunter2" not in f"{failure}{update}"
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_cancelled_turn_still_cancels_the_memory_node(fresh_memory_node, wire, monkeypatch):
++    async def hang(_req):
++        await asyncio.sleep(30)
++        return httpx.Response(200, json={})
++    _served(monkeypatch, hang)
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(memory_node.memory_retrieval_node(_state()), 0.3)
