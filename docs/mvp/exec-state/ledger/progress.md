@@ -1000,3 +1000,4 @@
 - 2026-12-23T07:19:39 WS-14.7 deletes services/user-service/tests/test_rate_limiting.py (4 tests of the removed private limiter), as its brief says; test_mvp_107_single_rate_limiter.py has the replacements for the runtime's limiter.
 - 2026-12-23T08:22:00 WS-03.F3: started (cloud lane, sonnet; Kafka topic auto-creation off)
 - 2026-12-23T08:22:00 Owner instruction 2026-12-23: keep the swarm going until W1 is finished, then continue with W2 without asking. Push only to the session branch; no merge, no PR.
+- 2026-12-23T08:27:38 WS-10.5: built, 2 fix rounds, clean (workflow w2wm0cfsp, tree c961383). Controller re-run: orchestrator 609 passed 1 xfailed, integration 344 passed + the 46 known, bootstrap and alignment 400 passed 23 skipped. Held patch (pending/WS-10.5.patch, apply after WS-10.4). WS-10.6 and WS-11.4 started in parallel on the stack (disjoint source files).

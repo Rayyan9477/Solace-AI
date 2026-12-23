@@ -1,0 +1,2546 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.5-report.md b/docs/mvp/exec-state/reports/WS-10.5-report.md
+new file mode 100644
+index 0000000..5a5a682
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.5-report.md
+@@ -0,0 +1,157 @@
++# WS-10.5: run_turn screens and pages before the graph, one deadline, crisis-safe fallback
++
++Covers MVP-017, MVP-067, MVP-069, MVP-079. The base and head trees are `WS-10.5:base` and
++`WS-10.5:head` in `snapshots.log`. No git writes. **Held patch:** `invoke()` publishes nothing now, and `api.py` and
++`main.py` still use it, so this must not be merged, deployed or used for E2E before WS-11.3 and WS-11.5.
++Crisis phrases are cited by test id only.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/graph_builder.py`: `TurnSettings`, `CrisisInfo`, `TurnResult`, `run_turn`,
++  `crisis_for_refused_message`, `from_runtime`, the new constructor, `publish_retrier`. Gone: `_CrisisResourceManager`,
++  `_maybe_emit_crisis_event`, `invoke_sync`, `postgres_connection_string` (no caller).
++- `services/orchestrator_service/src/response/safety_copy.py` (new), `langgraph/state_schema.py` (`locale`), `langgraph/__init__.py`.
++- New test: `services/orchestrator_service/tests/test_mvp_079_run_turn.py` (63 cases: the brief's, plus the readiness list).
++- Declared tests: `test_graph_builder.py` (the `invoke_sync` crisis test now uses `invoke`), `tests/integration/test_orchestrator_crisis_emit.py`.
++- Set-up only, because `invoke()` no longer publishes: `test_mvp_018_turn_scoped_state.py`, `test_mvp_025_precheck_phrase_set.py`,
++  `test_mvp_166_safety_agent_fallback.py`, `test_mvp_167_crisis_event_contract.py` (they use `run_turn` and a fake plane). One
++  assertion follows a renamed log: `crisis_event_emit_failed` is now `orchestrator_crisis_event_build_failed`.
++
++## RED (base code)
++
++- The new file: `ImportError: cannot import name 'TurnSettings'` (1 collection error).
++- Two one-off cases with only the old API: `invoke` alone logs `orchestrator_crisis_event_sent_to_bus` with no subscriber
++  (MVP-069), and a graph exception escapes as `RuntimeError` with no resources (MVP-079). 2 failed.
++- The adapted cases, run against a copy of the base source: all red. (That copy was partial, so other files failed there too;
++  no total is given.)
++- The extra cases were written before the code but first ran red only at the import. So 16 mutations were run on a scratch
++  copy: each one turns at least one case red.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file alone | 63 passed |
++| `services/orchestrator_service/tests` | 583 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all are the known WS-10.2 cases in `test_crisis_flow.py` that wait for the lexicon |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure was not asked for) |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py`, `tests/contracts` | 18 passed, 9 passed |
++
++One-off run on the real runtime and event plane (`EVENTS_ENABLED=false`, safety service unreachable): the crisis turn answered in
++0.02 s, one `safety.crisis.detected` in the in-memory outbox, shutdown without a failed step.
++
++## Hand-offs followed
++
++`publish_crisis_event` with the retrier; at shutdown `run()` is cancelled, then the flush, then the plane stops; one shared
++`SafetyCheckClient`, closed at shutdown; `remote_check` is in the flags, so the agent does not ask twice; the second event of a
++turn has the union of the categories; the screen and the page come before the thread lock, and the lock wait counts; `locale` is
++a turn-scoped channel.
++
++## Rulings (proposed)
++
++1. (accepted) Track the published LEVEL: a turn that rises from HIGH to CRITICAL sends a second event with a new event id and the
++   same correlation id - IF-06 says one per turn, but the pager escalates on this rise - cost: none known; equal levels stay single.
++2. The F12 test unwraps `Overwrite` values (readiness note), and the MVP-069 test refuses every `orchestrator_crisis_event*` log
++   line of `invoke()`, because WS-10.3 renamed the old one and the brief's assertion would pass on the old code - cost: none.
++3. A crisis (HIGH or above) whose graph reply is not the crisis handler's gets `crisis_reply_text` instead - else the resources
++   would be only in the crisis object - cost if wrong: the agent's own reply is not shown for that turn.
++4. (replaced in fix round 1, see ruling 11) After a graph error or timeout, the flags of this turn were read back from the
++   checkpoint.
++5. The check is also bounded by the crisis budget, whatever its client does - cost: none, the client's own limit is 2 s.
++6. When the client leaves during the check, the local screen still pages - cost if wrong: a page for a message without a reply.
++7. `crisis_detected` with a level below HIGH counts as HIGH - fail closed, the old emitter paged it too - cost if wrong: one page.
++8. A non-UUID user runs without an identity: the reply and the resources come, the page fails with a CRITICAL log. A non-UUID turn
++   id gets a new UUID - cost if wrong: an event that no other hop can correlate.
++9. The degraded page code describes the turn's highest event only - cost if wrong: a failed HIGH is hidden when CRITICAL was sent;
++   the log and the retrier still have it.
++10. The crisis handler now shows the whole registry set at every level (before: no 911 at HIGH, and three US lines that are not in
++    the registry) - D-29 has one set per locale - cost if wrong: a clinical copy decision, part of X-15.
++
++## Hand-offs
++
++- WS-11.3: build with `await OrchestratorGraphBuilder.from_runtime(runtime)`, after nothing else that stops the plane. It adds
++  three shutdown steps; the flush may take 4.5 s of its 5 s. The compose stop grace was sized for six steps.
++- WS-11.4 / 11.5: `run_turn` raises only on cancellation by design, but keep the edge's own fallback. Client metadata and
++  `conversation_context` have no parameter in `run_turn`, so they no longer reach the graph.
++- WS-10.6: `clock` is stored as `_clock`; `safety_footer` exists; `crisis_watch_until` is always None.
++- WS-13: the CRISIS branch of `to_kafka_event` and `EventFactory.crisis_detected` have no producer in the service any more.
++- Env contract: `ORCHESTRATOR_TURN_TIMEOUT_SECONDS`, `ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS` and
++  `ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS` have no row.
++- Landing: WS-06.F1 first (a silent database connection can still hold the pool).
++
++## Not verified
++
++- No run with real Postgres, Kafka, containers or a real safety service; no HIGH to CRITICAL case through the real consumer and pager.
++- A fallback reply is not written to the thread's history, so the next turn's context does not show it.
++- When a client leaves, a level that the graph has already raised pages (fix round 1). A node that is still working is
++  cancelled, so a level it would have found later is not known and not paged.
++- The new copy is provisional (D-05).
++
++## Fix round 1
++
++Trees: `WS-10.5:fix1-start`, `WS-10.5:fix1-head`. All five findings are closed. Files: `graph_builder.py`, `test_mvp_079_run_turn.py`
++and this report.
++
++- **CRITICAL-1, CRITICAL-2.** The read-back from the checkpoint is gone (`_flags_reached`, `_READ_BACK_SECONDS`). Every node is
++  wrapped when the graph is built (`_reporting_flags`): the safety flags it returns go to a list that belongs to the turn. When
++  the graph fails, times out or the caller is cancelled, `_run_turn` merges that list over the screen's flags and pages. Nothing
++  is awaited and no store is read. This closes the class: a waiting turn, no checkpointer, a checkpointer that fails, flags that
++  the state reducer cannot merge, a node that runs on a thread, and a client that leaves.
++- **SPEC-1, SPEC-2, SPEC-3.** Test gaps only; the code was right. New cases: ELEVATED with a graph that raises or hangs; the acting
++  user at publish time for a screen, a graph and a refused-message page; graph degraded codes, once, next to a screen code.
++
++RED: the new test file against `graph_builder.py` of `WS-10.5:head` gives 8 failed, 74 passed (all 8 are the CRITICAL cases). The
++SPEC cases pass on that code, so their RED is by mutation on a scratch copy: `page.level` for `crisis` 2 failed; publish in an empty
++context 5 failed; no identity on the refused path 1 failed; graph codes dropped 1 failed. Two more mutations of the new code: no
++handling of the cancellation 2 failed, synchronous nodes not noted 1 failed.
++
++GREEN: the new file 82 passed. The reviewer's probe now pages HIGH with 0, 1 and 2 waiters and after the cancellation.
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests` | 602 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed, all in `test_crisis_flow.py` (the known lexicon cases) |
++| `tests/alignment` | 17 passed |
++| `tests/bootstrap` | 383 passed, 23 skipped (real infrastructure not asked for) |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++Proposed ruling 11: the turn collects the flags from its nodes and does not read the checkpoint - a checkpoint can be missing or
++belong to the next turn - cost if wrong: one wrapper in `build()`. A node that is added to the graph must go through the local
++`add_node`, or its level is lost when the graph fails.
++
++Open points: a level that only the graph raises is paged when the turn ends, not when the node ends, so a slow node after it delays
++the page by at most the turn timeout (20 s). The retrier publishes without the user's identity (WS-10.3 code, not changed); this
++matters only if the outbox write ever depends on the current user.
++
++## Fix round 2
++
++Trees: `WS-10.5:fix2-start`, `WS-10.5:fix2-head`. Both findings are closed. Files: `test_mvp_079_run_turn.py` (2 new tests, 7
++cases), `graph_builder.py` (a comment at the local `add_node`, no change of behaviour) and this report.
++
++- **SPEC-1.** `test_mvp_079_the_highest_level_of_all_ended_nodes_pages`: two parallel agents return HIGH and ELEVATED, in both
++  orders, then the next node raises, hangs, or the client leaves. HIGH is paged, with the categories of both; when the client is
++  still there, HIGH and the resources are shown.
++- **CRITICAL-1.** `test_mvp_079_every_node_of_the_graph_notes_its_safety_flags`: compiles the real graph and compares the function
++  of every node except START with what `_reporting_flags` returned. The rule is now a comment at the local `add_node`.
++
++RED: the code was already right, so both tests pass on `WS-10.5:fix2-start` and their RED is by mutation on a scratch copy.
++
++| Mutation | Result of the 7 new cases |
++| --- | --- |
++| failure path keeps only the last / only the first update | 4 failed / 4 failed |
++| cancel path keeps only the last / only the first update | 2 failed / 2 failed |
++| `builder.add_node` for `diagnosis_agent` / for `safety_postcheck` | 1 failed / 1 failed |
++| an unwrapped node added in `compile()` | 1 failed |
++
++GREEN: the new file 89 passed. `services/orchestrator_service/tests` 609 passed, 1 xfailed; `tests/integration` 344 passed, 46
++failed, all in `test_crisis_flow.py` (the known lexicon cases); `tests/alignment` 17 passed; `tests/bootstrap` 383 passed, 23
++skipped (real infrastructure not asked for); `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` 18 passed.
++
++Limit: `_reporting_flags` reads a node's update only when it is a dict. No node returns a `Command` today; one that does would need
++the wrapper extended, and the new test would not notice.
++
++Incident: at 08:08 UTC the first mutation script failed to make its scratch copy (`rsync` is missing) and went on in the start
++folder, `/home/user/Solace-AI`. For a few seconds its `graph_builder.py` held one mutation; the script then restored it. The file
++equals HEAD again (blob `f1662418`), no test ran there, and no checkpoint is logged there in that window. A process that read the
++file in those seconds could have seen the mutation. The runs in the table are from a second, guarded script.
+diff --git a/services/orchestrator_service/src/langgraph/__init__.py b/services/orchestrator_service/src/langgraph/__init__.py
+index d2fad63..f718856 100644
+--- a/services/orchestrator_service/src/langgraph/__init__.py
++++ b/services/orchestrator_service/src/langgraph/__init__.py
+@@ -12,7 +12,7 @@ from .state_schema import (
+     ProcessingMetadata,
+     create_initial_state,
+ )
+-from .graph_builder import OrchestratorGraphBuilder
++from .graph_builder import CrisisInfo, OrchestratorGraphBuilder, TurnResult, TurnSettings
+ from .supervisor import SupervisorAgent, SupervisorDecision
+ from .aggregator import (
+     Aggregator,
+@@ -34,7 +34,10 @@ __all__ = [
+     "ProcessingMetadata",
+     "create_initial_state",
+     # Graph Builder
++    "CrisisInfo",
+     "OrchestratorGraphBuilder",
++    "TurnResult",
++    "TurnSettings",
+     # Supervisor
+     "SupervisorAgent",
+     "SupervisorDecision",
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 9e5dc0f..72db45c 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -4,31 +4,50 @@ Constructs the multi-agent state graph with nodes, edges, and checkpointing.
+ """
+ from __future__ import annotations
+ import asyncio
+-from contextlib import asynccontextmanager
++from collections.abc import Iterable, Iterator
++from contextlib import asynccontextmanager, contextmanager
++from contextvars import ContextVar
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+-from typing import Any, AsyncIterator, Awaitable, Callable, Literal
++from functools import partial, reduce, wraps
++from inspect import iscoroutinefunction
++from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Coroutine, Literal
++from uuid import UUID, uuid4
+ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from langgraph.graph import StateGraph, START, END
+ from langgraph.checkpoint.memory import MemorySaver as InMemorySaver
+-
+-try:
+-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+-    _POSTGRES_CHECKPOINT_AVAILABLE = True
+-except ImportError:
+-    _POSTGRES_CHECKPOINT_AVAILABLE = False
+-
++from solace_clinical import CATEGORIES, crisis_resource_set, crisis_resources, resolve_locale
++from solace_common.enums import CrisisLevel
++from solace_common.request_context import acting_as_user
++from solace_events.schemas import CrisisDetectedEvent
++from solace_events.service_plane import ServiceEventPlane
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_infrastructure.runtime.http import spec_is_strict
++from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
++
++from ..config import ServiceEndpoints
++from ..events import (
++    CrisisPublishOutcome,
++    CrisisPublishRetrier,
++    build_crisis_detected_event,
++    publish_crisis_event,
++)
++from ..response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
+ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+     LOCAL_SIGNAL_SOURCE,
+     SCREEN_ERROR_RULE_ID,
++    IngressScreen,
+     SafetyCheckClient,
++    failed_check,
++    fuse_screen,
+     max_level,
+     primary_category,
+     risk_rank,
+     screen_local,
++    screen_message,
+     warm_up,
+ )
+ from .state_schema import (
+@@ -40,12 +59,18 @@ from .state_schema import (
+     SafetyFlags,
+     DETECTION_LABEL_KEYS,
+     DIAGNOSIS_DIALOGUE_KEYS,
++    add_degraded,
+     build_turn_input,
++    create_initial_state,
++    update_safety_flags,
+ )
+ from .supervisor import SupervisorAgent, SupervisorSettings, get_supervisor_llm_client
+ from .memory_node import memory_retrieval_node
+ from .aggregator import Aggregator, aggregator_node as _real_aggregator_node
+ 
++if TYPE_CHECKING:
++    from solace_infrastructure.runtime import ServiceRuntime
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -67,43 +92,6 @@ def _import_agent_nodes() -> dict[str, Any]:
+     }
+ 
+ 
+-class _CrisisResourceManager:
+-    """Local crisis resource manager for the orchestrator.
+-
+-    Mirrors the safety service's CrisisResourceManager to avoid cross-service imports.
+-    Provides crisis hotline/resource information for inclusion in crisis responses.
+-    """
+-
+-    _RESOURCES = [
+-        {"name": "Emergency Services", "contact": "911", "type": "phone", "available": "24/7"},
+-        {"name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988", "type": "phone", "available": "24/7"},
+-        {"name": "Crisis Text Line", "contact": "Text HOME to 741741", "type": "text", "available": "24/7"},
+-        {"name": "SAMHSA National Helpline", "contact": "1-800-662-4357", "type": "phone", "available": "24/7"},
+-        {"name": "Veterans Crisis Line", "contact": "988 (Press 1)", "type": "phone", "available": "24/7"},
+-        {"name": "Trevor Project (LGBTQ+)", "contact": "1-866-488-7386", "type": "phone", "available": "24/7"},
+-    ]
+-
+-    def get_resources_for_level(self, crisis_level: str) -> list[dict[str, str]]:
+-        """Get appropriate resources for crisis level."""
+-        level = crisis_level.upper()
+-        if level == "CRITICAL":
+-            return self._RESOURCES  # All resources including 911
+-        if level == "HIGH":
+-            return self._RESOURCES[1:]  # Skip 911 for HIGH
+-        return self._RESOURCES[1:3]  # 988 + Crisis Text Line for lower levels
+-
+-
+-_crisis_resource_manager: _CrisisResourceManager | None = None
+-
+-
+-def _get_crisis_resource_manager() -> _CrisisResourceManager:
+-    """Get singleton crisis resource manager."""
+-    global _crisis_resource_manager
+-    if _crisis_resource_manager is None:
+-        _crisis_resource_manager = _CrisisResourceManager()
+-    return _crisis_resource_manager
+-
+-
+ class GraphBuilderSettings(BaseSettings):
+     """Configuration for the graph builder."""
+     enable_checkpointing: bool = Field(default=True)
+@@ -163,25 +151,8 @@ def crisis_handler_node(state: OrchestratorState) -> dict[str, Any]:
+     risk_level = str(safety_flags.get("risk_level", "NONE")).upper()
+     logger.warning("crisis_handler_activated", risk_level=risk_level)
+ 
+-    # Get crisis resources from the resource manager
+-    resource_manager = _get_crisis_resource_manager()
+-    resources = resource_manager.get_resources_for_level(risk_level)
+-
+-    # Build resource text from dynamic resources
+-    resource_lines = "\n".join(
+-        f"- **{r['name']}**: {r['contact']} ({r['available']})"
+-        for r in resources
+-    )
+-
+-    crisis_response = (
+-        "I'm really concerned about what you're sharing. "
+-        "Your safety is the most important thing right now.\n\n"
+-        "Please reach out for immediate support:\n"
+-        f"{resource_lines}\n\n"
+-        "I'm here with you, and I want you to know that these feelings "
+-        "can get better with the right support. Would you like to talk "
+-        "about what's been happening?"
+-    )
++    resources = crisis_resources(state.get("locale"))
++    crisis_response = crisis_reply_text(risk_level, resources)
+ 
+     response_msg = MessageEntry.assistant_message(
+         content=crisis_response,
+@@ -403,6 +374,173 @@ def _with_diagnosis_dialogue(
+     return diagnosis_node
+ 
+ 
++# The safety flags that the nodes of the running turn have returned so far; None when nobody asks for them.
++_flags_found: ContextVar[list[Any] | None] = ContextVar("orchestrator_turn_flags_found", default=None)
++
++
++def _reporting_flags(node: Callable[..., Any]) -> Callable[..., Any]:
++    """
++    ``node``, which also notes the safety flags it returns in ``_flags_found``.
++
++    A graph that fails or is cancelled returns no state, and its checkpoint may be missing, or already hold the next
++    turn of the thread.
++    """
++    def note(update: Any) -> Any:
++        found = _flags_found.get()
++        if found is not None and isinstance(update, dict) and update.get("safety_flags"):
++            found.append(update["safety_flags"])
++        return update
++
++    if iscoroutinefunction(node):
++        @wraps(node)
++        async def reporting(*args: Any, **kwargs: Any) -> Any:
++            return note(await node(*args, **kwargs))
++    else:
++        @wraps(node)
++        def reporting(*args: Any, **kwargs: Any) -> Any:
++            return note(node(*args, **kwargs))
++    return reporting
++
++
++class TurnSettings(BaseSettings):
++    """How long a turn may take (D-22)."""
++    turn_timeout_seconds: float = Field(default=20.0, gt=0)
++    safety_check_timeout_seconds: float = Field(default=2.0, gt=0)
++    # From the entry of the turn to its reply, for a HIGH or CRITICAL message.
++    crisis_response_budget_seconds: float = Field(default=2.8, gt=0)
++    model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")
++
++
++@dataclass(frozen=True)
++class CrisisInfo:
++    """What the client shows for a turn at ELEVATED or above."""
++    level: str
++    categories: list[str]
++    resources: list[dict[str, str]]
++    resources_version: str
++
++    def to_dict(self) -> dict[str, Any]:
++        return {"level": self.level, "categories": self.categories, "resources": self.resources, "resources_version": self.resources_version}
++
++
++@dataclass
++class TurnResult:
++    """The outcome of one turn. ``agents`` names the agents that contributed; ``degraded`` what did not work."""
++    response_text: str
++    crisis: CrisisInfo | None
++    degraded: list[str]
++    agents: list[str]
++    turn_id: UUID
++    safety_flags: dict[str, Any]
++    crisis_watch_until: datetime | None
++
++
++PUBLISH_FAILED = "crisis_alert_publish_failed"
++PUBLISH_PENDING = "crisis_alert_publish_pending"
++GRAPH_ERROR = "graph_error"
++TURN_TIMEOUT = "turn_timeout"
++
++# IF-06 label of a level that the graph raised without saying who detected it.
++_GRAPH_DETECTION_LAYER = 3
++_GRAPH_CONFIDENCE = 0.6
++_BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATOR.value, AgentType.MEMORY.value})
++# At shutdown, how long a first publish may still run before the last attempt (4 s of the closer's 5) begins.
++_LAST_PUBLISH_SECONDS = 0.5
++
++
++class _StepTimeoutError(Exception):
++    """A step of a turn ran out of time; its own ``TimeoutError`` is an ordinary failure."""
++
++
++@dataclass
++class _TurnPage:
++    """What one turn has sent to the on-call clinician."""
++    user_id: str
++    session_id: str
++    turn_id: UUID
++    level: CrisisLevel | None = None
++    categories: frozenset[str] = frozenset()
++    started_at: float = 0.0
++    # The publish of ``level``; None when it could not even be started.
++    publish: asyncio.Task[CrisisPublishOutcome] | None = None
++
++
++def _turn_uuid(turn_id: UUID | str) -> UUID:
++    """The turn's id. A value that is no UUID gets a new one: the page cannot be built without it."""
++    try:
++        return UUID(str(turn_id))
++    except ValueError:
++        logger.error("orchestrator_turn_id_invalid")
++        return uuid4()
++
++
++@contextmanager
++def _turn_identity(user_id: str, turn_id: UUID) -> Iterator[None]:
++    """Act as the user, with the turn id on every log line. An id that is no UUID gives no identity, not an error."""
++    try:
++        user = UUID(str(user_id))
++    except ValueError:
++        logger.error("orchestrator_turn_user_id_invalid", turn_id=str(turn_id))
++        user = None
++    with acting_as_user(user), structlog.contextvars.bound_contextvars(turn_id=str(turn_id)):
++        yield
++
++
++def _crisis_info(level: CrisisLevel, categories: Iterable[str], locale: str) -> CrisisInfo:
++    served = crisis_resource_set(locale)
++    return CrisisInfo(
++        level=level.value,
++        categories=sorted(categories),
++        resources=[dict(resource) for resource in served.resources],
++        resources_version=served.version,
++    )
++
++
++def _known_categories(flags: dict[str, Any]) -> frozenset[str]:
++    """The category codes of ``flags``, whatever a provider wrote there."""
++    listed = flags.get("categories")
++    values = [*(listed if isinstance(listed, list | tuple | set | frozenset) else ()), flags.get("crisis_type")]
++    return CATEGORIES.intersection(value for value in values if isinstance(value, str))
++
++
++def _raise_flags(screened: dict[str, Any], reached: Any) -> dict[str, Any]:
++    """The turn's flags after the graph. The graph can only raise what the screen found."""
++    reached = reached if isinstance(reached, dict) else {}
++    try:
++        flags = dict(update_safety_flags(screened, reached))
++    except Exception as e:
++        logger.critical("orchestrator_safety_flags_unreadable", error_type=type(e).__name__)
++        level = max_level(screened["risk_level"], reached.get("risk_level") or "NONE")
++        flags = {
++            **screened,
++            "risk_level": level.value,
++            "categories": sorted(_known_categories(screened) | _known_categories(reached)),
++            "crisis_detected": bool(screened["crisis_detected"] or reached.get("crisis_detected")),
++        }
++        if level != screened["risk_level"]:
++            flags.update(dict.fromkeys(DETECTION_LABEL_KEYS))
++    if flags.get("crisis_detected"):
++        flags["risk_level"] = max_level(flags["risk_level"], CrisisLevel.HIGH).value
++    elif risk_rank(flags["risk_level"]) >= risk_rank(CrisisLevel.HIGH):
++        flags["crisis_detected"] = flags["requires_escalation"] = True
++    return flags
++
++
++def _contributing_agents(results: Any) -> list[str]:
++    """The agents whose answer went into the reply: no bookkeeping, no failure and no canned fallback."""
++    agents = set()
++    for result in results or ():
++        metadata = result.get("metadata") or {}
++        if (
++            result.get("success")
++            and result.get("agent_type") not in _BOOKKEEPING_AGENTS
++            and metadata.get("phase") not in ("precheck", "postcheck")
++            and not metadata.get("fallback_mode")
++        ):
++            agents.add(result.get("agent_type"))
++    return sorted(agents - {None})
++
++
+ @dataclass
+ class _ThreadLock:
+     """A thread's lock and the number of turns that hold it or wait for it."""
+@@ -419,35 +557,90 @@ class OrchestratorGraphBuilder:
+     def __init__(
+         self,
+         settings: GraphBuilderSettings | None = None,
+-        postgres_connection_string: str | None = None,
++        *,
++        event_plane: ServiceEventPlane | None = None,
++        safety_client: SafetyCheckClient | None = None,
++        turn_settings: TurnSettings | None = None,
++        checkpointer: Any = None,
++        clock: Callable[[], datetime] | None = None,
++        publish_retrier: CrisisPublishRetrier | None = None,
+     ) -> None:
++        """
++        Args:
++            settings: Graph settings
++            event_plane: Where a crisis is published; without it a crisis turn reports that nobody was paged
++            safety_client: Checks every message; closed by its owner. Without it only the local screen runs at
++                ingress, and the safety agent makes its own client
++            turn_settings: The time limits of a turn
++            checkpointer: Used instead of the one that ``settings`` would give
++            clock: The time of day, UTC
++            publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
++        """
+         self._settings = settings or GraphBuilderSettings()
+         self._supervisor_settings = SupervisorSettings()
+-        self._postgres_conn_str = postgres_connection_string
+-        # None: the safety agent makes its own client.
+-        self._safety_client: SafetyCheckClient | None = None
+-        self._checkpointer = self._create_checkpointer()
++        self._turn_settings = turn_settings or TurnSettings()
++        self._event_plane = event_plane
++        if publish_retrier is None and event_plane is not None:
++            publish_retrier = CrisisPublishRetrier(event_plane)
++        self._publish_retrier = publish_retrier
++        self._safety_client = safety_client
++        self._clock = clock or (lambda: datetime.now(timezone.utc))
++        self._checkpointer = checkpointer if checkpointer is not None else self._create_checkpointer()
+         self._graph = None
+         self._compiled = None
+         self._thread_locks: dict[str, _ThreadLock] = {}
++        # A running task needs a strong reference: a page may outlive its turn, and so may a step that was given up.
++        self._publishes: set[asyncio.Task[CrisisPublishOutcome]] = set()
++        self._steps: set[asyncio.Task[Any]] = set()
++
++    @classmethod
++    async def from_runtime(
++        cls, runtime: ServiceRuntime, settings: GraphBuilderSettings | None = None
++    ) -> OrchestratorGraphBuilder:
++        """
++        Build and compile the graph on the service runtime (IF-01).
++
++        At shutdown the retry task ends first; then the pages that still wait get their last attempt, before the
++        event plane stops.
++
++        Raises:
++            StartupDependencyError: In staging and production, when there is no event plane to page a clinician with.
++            LexiconError: The crisis lexicon is broken.
++        """
++        plane = runtime.event_plane
++        if plane is None:
++            if spec_is_strict(runtime.spec):
++                raise StartupDependencyError("event_plane", "the orchestrator cannot page a clinician without it")
++            logger.warning("orchestrator_without_event_plane", effect="a crisis pages nobody")
++        turn_settings = TurnSettings()
++        client = SafetyCheckClient(
++            ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
++        )
++        runtime.register_shutdown("safety_check_client", client.aclose)
++        builder = cls(settings, event_plane=plane, safety_client=client, turn_settings=turn_settings)
++        builder.compile()
++        if builder.publish_retrier is not None:
++            # Closers run in reverse order, and registering a task also registers its cancellation.
++            runtime.register_shutdown("crisis_publish_flush", builder._finish_publishing)
++            runtime.register_background_task(
++                "crisis_publish_retry", asyncio.create_task(builder.publish_retrier.run())
++            )
++        return builder
++
++    @property
++    def publish_retrier(self) -> CrisisPublishRetrier | None:
++        """Retries the pages whose first publish failed; None without an event plane."""
++        return self._publish_retrier
+ 
+     def _create_checkpointer(self) -> Any:
+         """Create appropriate checkpointer based on configuration."""
+         if not self._settings.enable_checkpointing:
+             return None
+-        if self._postgres_conn_str and _POSTGRES_CHECKPOINT_AVAILABLE:
+-            logger.info("using_postgres_checkpointer")
+-            return AsyncPostgresSaver.from_conn_string(self._postgres_conn_str)
+-        if self._postgres_conn_str and not _POSTGRES_CHECKPOINT_AVAILABLE:
+-            logger.warning(
+-                "postgres_checkpointer_unavailable",
+-                msg="langgraph-checkpoint-postgres not installed, falling back to in-memory",
+-            )
+         import os
+         if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+             logger.warning(
+                 "in_memory_checkpointer_in_production",
+-                msg="InMemorySaver loses state on restart. Install langgraph-checkpoint-postgres for durable checkpointing.",
++                msg="InMemorySaver loses state on restart. Pass a durable checkpointer.",
+             )
+         return InMemorySaver()
+ 
+@@ -463,27 +656,33 @@ class OrchestratorGraphBuilder:
+         logger.info("building_orchestrator_graph", checkpointing=self._settings.enable_checkpointing)
+         agent_nodes = _import_agent_nodes()
+         builder = StateGraph(OrchestratorState)
+-        builder.add_node("safety_precheck", safety_precheck_node)
+-        builder.add_node("memory_retrieval", memory_retrieval_node)
+-        builder.add_node(
++
++        # Every node goes through this, never through builder.add_node: a level that an unwrapped node raises pages
++        # nobody when a later node fails, the turn times out or the client leaves.
++        def add_node(name: str, node: Callable[..., Any]) -> None:
++            builder.add_node(name, _reporting_flags(node))
++
++        add_node("safety_precheck", safety_precheck_node)
++        add_node("memory_retrieval", memory_retrieval_node)
++        add_node(
+             "supervisor",
+             SupervisorAgent(
+                 self._supervisor_settings,
+                 llm_client=get_supervisor_llm_client(),
+             ).process,
+         )
+-        builder.add_node("crisis_handler", crisis_handler_node)
++        add_node("crisis_handler", crisis_handler_node)
+         # Agent nodes: real service HTTP clients
+-        builder.add_node("chat_agent", agent_nodes["chat"])
+-        builder.add_node("diagnosis_agent", _with_diagnosis_dialogue(agent_nodes["diagnosis"]))
+-        builder.add_node("therapy_agent", agent_nodes["therapy"])
+-        builder.add_node("personality_agent", agent_nodes["personality"])
+-        builder.add_node("safety_agent", SafetyAgent(client=self._safety_client).process)
+-        builder.add_node("assessment_agent", agent_nodes["assessment"])
+-        builder.add_node("emotion_agent", agent_nodes["emotion"])
+-        builder.add_node("aggregator", aggregator_node)
+-        builder.add_node("style_applicator", style_applicator_node)
+-        builder.add_node("safety_postcheck", safety_postcheck_node)
++        add_node("chat_agent", agent_nodes["chat"])
++        add_node("diagnosis_agent", _with_diagnosis_dialogue(agent_nodes["diagnosis"]))
++        add_node("therapy_agent", agent_nodes["therapy"])
++        add_node("personality_agent", agent_nodes["personality"])
++        add_node("safety_agent", SafetyAgent(client=self._safety_client).process)
++        add_node("assessment_agent", agent_nodes["assessment"])
++        add_node("emotion_agent", agent_nodes["emotion"])
++        add_node("aggregator", aggregator_node)
++        add_node("style_applicator", style_applicator_node)
++        add_node("safety_postcheck", safety_postcheck_node)
+         # Edges
+         builder.add_edge(START, "safety_precheck")
+         builder.add_conditional_edges("safety_precheck", route_after_safety, ["crisis_handler", "memory_retrieval"])
+@@ -529,7 +728,7 @@ class OrchestratorGraphBuilder:
+         return self._compiled
+ 
+     def get_checkpointer(self) -> Any:
+-        """Get the checkpointer instance (InMemorySaver or AsyncPostgresSaver)."""
++        """Get the checkpointer instance."""
+         return self._checkpointer
+ 
+     @asynccontextmanager
+@@ -551,7 +750,9 @@ class OrchestratorGraphBuilder:
+ 
+     async def invoke(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
+         """
+-        Run one turn of the graph. Turns on the same thread run one at a time.
++        Run the graph alone. Turns on the same thread run one at a time.
++
++        It pages nobody and has no deadline: a user's message goes through ``run_turn``.
+ 
+         Args:
+             state: Initial orchestrator state
+@@ -564,64 +765,307 @@ class OrchestratorGraphBuilder:
+         thread_id = thread_id or state.get("thread_id", "default")
+         config = {"configurable": {"thread_id": thread_id}}
+         async with self._thread_lock(thread_id):
+-            result = await graph.ainvoke(build_turn_input(state), config=config)
+-        # Outside the lock: a slow publish must not hold back the thread's next message.
+-        await self._maybe_emit_crisis_event(result)
+-        return result
+-
+-    async def _maybe_emit_crisis_event(self, result: OrchestratorState) -> None:
+-        """M1-gate R2 (P0): emit a crisis event when the graph flags a crisis so the
+-        notification service alerts an on-call clinician.
+-
+-        On the default chat path the safety service is called only when the supervisor
+-        selects the safety agent, so without this the orchestrator shows the user
+-        crisis resources but no clinician is ever notified — the escalation pipeline
+-        is unreachable via the primary ingress. Published to the EventBus, the
+-        KafkaEventBridge forwards it onto ``safety.crisis.detected``.
++            return await graph.ainvoke(build_turn_input(state), config=config)
++
++    async def run_turn(
++        self,
++        *,
++        user_id: str,
++        thread_id: str,
++        session_id: str,
++        message: str,
++        turn_id: UUID,
++        channel: Literal["rest", "ws"],
++        locale: str | None = None,
++    ) -> TurnResult:
+         """
+-        flags = result.get("safety_flags", {}) or {}
+-        if not flags.get("crisis_detected"):
+-            return
++        Answer one message of a user (IF-10): screen it, page a clinician for a crisis, then run the graph.
++
++        A HIGH or CRITICAL message is answered within ``crisis_response_budget_seconds`` of this call, with crisis
++        resources, whatever the graph, the LLM, another service or the event plane does. Only cancellation is raised,
++        and a page that has started outlives it.
++
++        Args:
++            user_id: The authenticated user
++            thread_id: The conversation; its turns run one at a time
++            session_id: The client's session id, a UUID or not
++            message: The user's message
++            turn_id: Minted by the orchestrator, never taken from the client
++            channel: How the message came in
++            locale: The raw ``loc`` claim of the access token
++
++        Returns:
++            The reply, the crisis object at ELEVATED or above, and what was degraded
++        """
++        entry = asyncio.get_running_loop().time()
++        page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id))
++        try:
++            with _turn_identity(user_id, page.turn_id):
++                return await self._run_turn(page, entry, thread_id, message, channel, resolve_locale(locale))
++        finally:
++            if page.level is not None:
++                CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
++
++    async def _run_turn(
++        self, page: _TurnPage, entry: float, thread_id: str, message: str, channel: str, locale: str
++    ) -> TurnResult:
++        budget = self._turn_settings.crisis_response_budget_seconds
++        # Before the thread lock, which a slow turn may hold.
++        screen = await self._screen(page, message, channel, entry + budget)
++        self._page_screen(page, screen)
++        deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
++
++        state = create_initial_state(
++            page.user_id, page.session_id, message, thread_id=thread_id, turn_id=page.turn_id, locale=locale,
++            metadata={"via_websocket": True} if channel == "ws" else None,
++        )
++        state["safety_flags"] = self._screen_flags(screen)
++        found: list[Any] = []
++        try:
++            result, failure = await self._run_graph(state, thread_id, deadline, found)
++        except asyncio.CancelledError:
++            # The client left: a level that the graph had already raised still pages.
++            self._page_flags(page, reduce(_raise_flags, found, state["safety_flags"]))
++            raise
++        if failure is None:
++            flags = _raise_flags(state["safety_flags"], result.get("safety_flags"))
++        else:
++            flags = reduce(_raise_flags, found, state["safety_flags"])
++        self._page_flags(page, flags)
++        level = CrisisLevel(flags["risk_level"])
++        crisis = None
++        if risk_rank(level) >= risk_rank(CrisisLevel.ELEVATED):
++            crisis = _crisis_info(level, _known_categories(flags), locale)
++        reply = result.get("final_response")
++        # A crisis reply of the graph is kept; any other reply of a crisis turn would hide the resources.
++        if not reply or (page.level is not None and not flags.get("safety_resources_shown")):
++            reply = SAFE_FALLBACK_TEXT if crisis is None else crisis_reply_text(level, crisis.resources)
++        return TurnResult(
++            response_text=reply,
++            crisis=crisis,
++            degraded=add_degraded(
++                [*screen.degraded, *(result.get("degraded") or ())],
++                [*([failure] if failure else []), *await self._page_codes(page, deadline)],
++            ),
++            agents=_contributing_agents(result.get("agent_results")),
++            turn_id=page.turn_id,
++            safety_flags=flags,
++            crisis_watch_until=None,
++        )
++
++    async def crisis_for_refused_message(
++        self,
++        *,
++        user_id: str,
++        session_id: str,
++        message: str,
++        turn_id: UUID,
++        channel: Literal["rest", "ws"],
++        locale: str | None = None,
++    ) -> CrisisInfo | None:
++        """
++        Screen a message that the edge refuses (consent, expired token, rate limit), and page for a crisis.
++
++        Only the local screen runs: no graph, no other service, no thread lock and no checkpoint. A HIGH or CRITICAL
++        message waits for its page at most ``crisis_response_budget_seconds``. Never raises, except for cancellation.
++
++        Returns:
++            The crisis object at ELEVATED or above, else None
++        """
++        entry = asyncio.get_running_loop().time()
++        turn_id, info = _turn_uuid(turn_id), None
++        try:
++            with _turn_identity(user_id, turn_id):
++                local = screen_local(message)
++                if risk_rank(local.level) < risk_rank(CrisisLevel.ELEVATED):
++                    return None
++                info = _crisis_info(local.level, local.categories, resolve_locale(locale))
++                page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=turn_id)
++                self._send_page(
++                    page, local.level, local.categories, detection_layer=LOCAL_DETECTION_LAYER, confidence=1.0
++                )
++                if page.level is not None:
++                    CRISIS_DETECTED.labels(source="orchestrator", level=info.level).inc()
++                    logger.info(
++                        "orchestrator_refused_message_crisis", channel=channel, level=info.level, turn_id=str(turn_id)
++                    )
++                    await self._page_codes(page, entry + self._turn_settings.crisis_response_budget_seconds)
++        except Exception as e:
++            logger.critical(
++                "orchestrator_refused_message_screen_failed", error_type=type(e).__name__, turn_id=str(turn_id)
++            )
++            info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
++        return info
++
++    async def _screen(self, page: _TurnPage, message: str, channel: str, deadline: float) -> IngressScreen:
++        """The fused screen of the message, by ``deadline`` whatever the safety service does."""
+         try:
+-            from uuid import UUID, uuid4
+-            from ..events import EventFactory, get_event_bus, session_uuid
+-            try:
+-                turn_id = UUID(str(result.get("turn_id")))
+-            except ValueError:
+-                turn_id = uuid4()
+-            crisis_type, layer, confidence = (flags.get(key) for key in ("crisis_type", "detection_layer", "confidence"))
+-            event = EventFactory.crisis_detected(
+-                session_id=session_uuid(str(result.get("session_id") or turn_id)),
+-                user_id=UUID(str(result.get("user_id"))),
+-                risk_level=str(flags.get("risk_level", "HIGH")),
+-                crisis_type=crisis_type,
+-                # crisis_type names one category; the page needs all of them (a threat to someone else, abuse)
+-                categories=flags.get("categories") or ([crisis_type] if crisis_type else []),
+-                # A detection without a label is not the local screen's: IF-06 layer 3, as in WS-10.5.
+-                detection_layer=3 if layer is None else layer,
+-                confidence=0.6 if confidence is None else confidence,
+-                turn_id=turn_id,
++            return await self._step(
++                screen_message(message=message, user_id=page.user_id, session_id=page.session_id,
++                               turn_id=page.turn_id, channel=channel, client=self._safety_client),
++                deadline,
+             )
+-            await get_event_bus().publish(event)
+-            # Not "emitted": the bus does not say whether the bridge captured the event.
+-            logger.info("orchestrator_crisis_event_sent_to_bus", risk_level=str(flags.get("risk_level")))
++        except asyncio.CancelledError:
++            # The client left while the safety service was asked: what the message itself says still pages.
++            self._page_screen(page, fuse_screen(screen_local(message), None))
++            raise
++        except _StepTimeoutError:
++            logger.error("orchestrator_ingress_check_failed", error_type="TimeoutError")
++            return fuse_screen(screen_local(message), failed_check("timeout"))
+         except Exception as e:
+-            # Never let escalation-emit failure crash the user-facing crisis response.
+-            logger.critical("crisis_event_emit_failed", error_type=type(e).__name__, turn_id=str(result.get("turn_id")),
+-                            user_id=str(result.get("user_id")))
++            logger.error("orchestrator_ingress_check_failed", error_type=type(e).__name__)
++            return fuse_screen(screen_local(message), failed_check("error"))
++
++    def _screen_flags(self, screen: IngressScreen) -> dict[str, Any]:
++        """The flags with which the graph starts. ``remote_check`` tells the safety agent not to ask again."""
++        crisis = risk_rank(screen.level) >= risk_rank(CrisisLevel.HIGH)
++        # Like the precheck: a screen that found nothing leaves no detection label.
++        found = risk_rank(screen.level) > 0
++        remote = screen.remote
++        return SafetyFlags(
++            risk_level=screen.level,
++            crisis_detected=crisis,
++            crisis_type=primary_category(screen.categories) if crisis else None,
++            requires_escalation=crisis or (remote is not None and remote.requires_escalation),
++            monitoring_level="intensive" if crisis else "standard",
++            triggered_keywords=list(screen.local.rule_ids),
++            last_assessment_at=self._clock(),
++            categories=sorted(screen.categories),
++            detection_layer=screen.detection_layer if found else None,
++            confidence=screen.confidence if found else None,
++            remote_check="not_run" if remote is None else remote.status,
++            signal_source=screen.signal_source if found else None,
++            lexicon_version=screen.local.lexicon_version,
++        ).to_dict()
++
++    async def _run_graph(
++        self, state: OrchestratorState, thread_id: str, deadline: float, found: list[Any]
++    ) -> tuple[dict[str, Any], str | None]:
++        """
++        The graph's final state, or an empty one and the reason. The wait for the thread counts.
+ 
+-    def invoke_sync(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
++        ``found`` gets the safety flags of every node that ends, so they are known whatever becomes of the graph.
+         """
+-        Synchronously invoke the graph.
++        token = _flags_found.set(found)
++        try:
++            return dict(await self._step(self.invoke(state, thread_id), deadline)), None
++        except _StepTimeoutError:
++            logger.error("orchestrator_turn_timeout")
++            return {}, TURN_TIMEOUT
++        except Exception as e:
++            logger.error("orchestrator_turn_graph_failed", error_type=type(e).__name__)
++            return {}, GRAPH_ERROR
++        finally:
++            _flags_found.reset(token)
+ 
+-        Args:
+-            state: Initial orchestrator state
+-            thread_id: Optional thread ID for checkpointing
++    async def _step(self, work: Coroutine[Any, Any, Any], deadline: float) -> Any:
++        """
++        The result of ``work``, which is cancelled at ``deadline``, or when the caller is.
+ 
+-        Returns:
+-            Final orchestrator state
++        Its clean-up is not awaited (``asyncio.wait_for`` would), so that it cannot hold up the reply.
++
++        Raises:
++            _StepTimeoutError: ``work`` was not done at ``deadline``.
+         """
+-        graph = self.get_compiled_graph()
+-        config = {"configurable": {"thread_id": thread_id or state.get("thread_id", "default")}}
+-        result = graph.invoke(state, config=config)
+-        return result
++        remaining = deadline - asyncio.get_running_loop().time()
++        if remaining <= 0:
++            work.close()
++            raise _StepTimeoutError
++        task = asyncio.create_task(work)
++        self._steps.add(task)
++        task.add_done_callback(self._step_ended)
++        try:
++            await asyncio.wait({task}, timeout=remaining)
++        finally:
++            if not task.done():
++                task.cancel()
++        if not task.done():
++            raise _StepTimeoutError
++        if task.cancelled():
++            raise RuntimeError("the step was cancelled from inside")
++        return task.result()
++
++    def _step_ended(self, task: asyncio.Task[Any]) -> None:
++        self._steps.discard(task)
++        if not task.cancelled():
++            task.exception()  # retrieved, so that asyncio does not log the error of a given-up step with its text
++
++    def _page_screen(self, page: _TurnPage, screen: IngressScreen) -> None:
++        self._send_page(page, screen.level, screen.categories, detection_layer=screen.detection_layer,
++                        confidence=screen.confidence)
++
++    def _page_flags(self, page: _TurnPage, flags: dict[str, Any]) -> None:
++        layer, confidence = flags.get("detection_layer"), flags.get("confidence")
++        self._send_page(
++            page, CrisisLevel(flags["risk_level"]), _known_categories(flags),
++            detection_layer=layer if isinstance(layer, int) and layer else _GRAPH_DETECTION_LAYER,
++            confidence=confidence if isinstance(confidence, int | float) and confidence else _GRAPH_CONFIDENCE,
++        )
++
++    def _send_page(
++        self, page: _TurnPage, level: CrisisLevel, categories: Iterable[str], *, detection_layer: int, confidence: float
++    ) -> None:
++        """
++        Start to publish a HIGH or CRITICAL level that is higher than what the turn has already published.
++
++        A second event of the turn has the turn's correlation id and all categories so far. Never raises.
++        """
++        if risk_rank(level) < risk_rank(CrisisLevel.HIGH):
++            return
++        if page.level is not None and risk_rank(level) <= risk_rank(page.level):
++            return
++        page.level = level
++        page.categories |= frozenset(categories)
++        page.started_at = asyncio.get_running_loop().time()
++        page.publish = None
++        ids = {"turn_id": str(page.turn_id), "user_id": str(page.user_id)}
++        if self._event_plane is None:
++            logger.critical("orchestrator_crisis_event_not_published", reason="no_event_plane", **ids)
++            return
++        try:
++            event = build_crisis_detected_event(
++                user_id=page.user_id, session_id=page.session_id, turn_id=page.turn_id, level=level,
++                categories=page.categories, detection_layer=detection_layer, confidence=confidence,
++            )
++        except Exception as e:
++            logger.critical("orchestrator_crisis_event_build_failed", error_type=type(e).__name__, **ids)
++            return
++        page.publish = asyncio.create_task(
++            publish_crisis_event(self._event_plane, event, retrier=self._publish_retrier)
++        )
++        self._publishes.add(page.publish)
++        page.publish.add_done_callback(partial(self._publish_ended, event))
++
++    def _publish_ended(self, event: CrisisDetectedEvent, task: asyncio.Task[CrisisPublishOutcome]) -> None:
++        """``publish_crisis_event`` logs its outcome and queues a failure itself, unless it never got to run."""
++        self._publishes.discard(task)
++        if task.cancelled() or task.exception() is not None:
++            logger.critical("orchestrator_crisis_publish_task_failed", event_id=str(event.metadata.event_id),
++                            correlation_id=str(event.metadata.correlation_id))
++            if self._publish_retrier is not None:
++                self._publish_retrier.submit(event)
++
++    async def _page_codes(self, page: _TurnPage, deadline: float) -> list[str]:
++        """Wait for the turn's highest page, until ``deadline`` or the crisis budget; return its degraded codes."""
++        if page.level is None:
++            return []
++        if page.publish is None:
++            return [PUBLISH_FAILED]
++        wait_until = min(deadline, page.started_at + self._turn_settings.crisis_response_budget_seconds)
++        await asyncio.wait({page.publish}, timeout=max(0.0, wait_until - asyncio.get_running_loop().time()))
++        if not page.publish.done():
++            return [PUBLISH_PENDING]
++        if page.publish.cancelled() or page.publish.exception() is not None:
++            return [PUBLISH_FAILED]
++        return [] if page.publish.result().status == "published" else [PUBLISH_FAILED]
++
++    async def _finish_publishing(self) -> None:
++        """At shutdown: give the running pages a moment, then every page that still waits its last attempt."""
++        if self._publishes:
++            _, late = await asyncio.wait(set(self._publishes), timeout=_LAST_PUBLISH_SECONDS)
++            for task in late:
++                task.cancel()  # hands its event to the retrier
++            if late:
++                await asyncio.wait(late)
++        if self._publish_retrier is not None:
++            await self._publish_retrier.flush()
+diff --git a/services/orchestrator_service/src/langgraph/state_schema.py b/services/orchestrator_service/src/langgraph/state_schema.py
+index 6bc6196..923636f 100644
+--- a/services/orchestrator_service/src/langgraph/state_schema.py
++++ b/services/orchestrator_service/src/langgraph/state_schema.py
+@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
+ from pydantic import BaseModel, Field
+ 
+ 
++from solace_clinical import DEFAULT_LOCALE
+ from solace_common.enums import CrisisLevel as RiskLevel  # noqa: E402
+ 
+ from .crisis_screen import max_level, risk_rank
+@@ -314,6 +315,8 @@ class OrchestratorState(TypedDict, total=False):
+     session_id: str
+     thread_id: str
+     turn_id: str
++    # Resolved with resolve_locale; chooses the crisis resources (D-29).
++    locale: str
+     current_message: str
+     messages: Annotated[list[dict[str, Any]], add_messages]
+     conversation_context: str
+@@ -359,6 +362,7 @@ def create_initial_state(
+     conversation_context: str | None = None,
+     metadata: dict[str, Any] | None = None,
+     turn_id: UUID | str | None = None,
++    locale: str = DEFAULT_LOCALE,
+ ) -> OrchestratorState:
+     """
+     Create initial orchestrator state for a new request.
+@@ -371,6 +375,7 @@ def create_initial_state(
+         conversation_context: Optional pre-loaded context
+         metadata: Optional additional metadata
+         turn_id: Optional turn identifier; a new UUID is minted when omitted
++        locale: The user's resolved locale
+ 
+     Returns:
+         Initialized OrchestratorState
+@@ -381,6 +386,7 @@ def create_initial_state(
+         session_id=str(session_id),
+         thread_id=thread_id or str(uuid4()),
+         turn_id=str(turn_id or uuid4()),
++        locale=locale,
+         current_message=message,
+         messages=[user_msg.to_dict()],
+         conversation_context=conversation_context or "",
+@@ -432,6 +438,7 @@ _TURN_REDUCER_CHANNELS: tuple[str, ...] = (
+ TURN_SCOPED_CHANNELS: tuple[str, ...] = (
+     *_TURN_REDUCER_CHANNELS,
+     "turn_id",
++    "locale",
+     "current_message",
+     "message_timestamp",
+     "conversation_id",
+diff --git a/services/orchestrator_service/src/response/safety_copy.py b/services/orchestrator_service/src/response/safety_copy.py
+new file mode 100644
+index 0000000..ca30c32
+--- /dev/null
++++ b/services/orchestrator_service/src/response/safety_copy.py
+@@ -0,0 +1,50 @@
++"""
++Solace-AI Orchestrator Service - Safety Copy.
++The fixed texts a turn falls back to when it must not depend on the graph. Provisional until the D-05 clinical sign-off.
++
++Phone numbers and links come only from the resources of the user's locale (D-29): no text here names one.
++"""
++from __future__ import annotations
++
++from collections.abc import Iterable, Mapping
++
++from solace_common.enums import CrisisLevel
++
++# The reply of a turn that is no crisis and has no answer.
++SAFE_FALLBACK_TEXT: str = (
++    "I'm sorry, I'm having trouble answering right now. Please try sending your message again in a moment. "
++    "If you ever feel unsafe, please contact your local emergency services or someone you trust."
++)
++
++
++def _resource_lines(resources: Iterable[Mapping[str, str]]) -> str:
++    return "\n".join(f"- **{resource['name']}**: {resource['contact']}" for resource in resources)
++
++
++def crisis_reply_text(level: CrisisLevel | str, resources: Iterable[Mapping[str, str]]) -> str:
++    """The whole reply of a crisis turn, with the name and contact of every resource."""
++    if level == CrisisLevel.ELEVATED:
++        return (
++            "It sounds like things are really hard right now, and I'm glad you told me. "
++            "You don't have to go through this alone.\n\n"
++            "If you would like to talk to someone, these services are there for you:\n"
++            f"{_resource_lines(resources)}\n\n"
++            "I'm here with you. Would you like to tell me more about what's been happening?"
++        )
++    return (
++        "I'm really concerned about what you're sharing. "
++        "Your safety is the most important thing right now.\n\n"
++        "Please reach out for immediate support:\n"
++        f"{_resource_lines(resources)}\n\n"
++        "I'm here with you, and I want you to know that these feelings "
++        "can get better with the right support. Would you like to talk "
++        "about what's been happening?"
++    )
++
++
++def safety_footer(resources: Iterable[Mapping[str, str]]) -> str:
++    """The lines that follow an ordinary reply when the user may still be at risk."""
++    return f"If you feel unsafe or need support right now, please reach out:\n{_resource_lines(resources)}"
++
++
++__all__ = ["SAFE_FALLBACK_TEXT", "crisis_reply_text", "safety_footer"]
+diff --git a/services/orchestrator_service/tests/test_graph_builder.py b/services/orchestrator_service/tests/test_graph_builder.py
+index 8dc7e9a..82a5b8d 100644
+--- a/services/orchestrator_service/tests/test_graph_builder.py
++++ b/services/orchestrator_service/tests/test_graph_builder.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ from uuid import uuid4
+ import pytest
+ 
++from solace_clinical import crisis_resources
+ from services.orchestrator_service.src.langgraph.crisis_screen import screen_local
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+@@ -108,6 +109,8 @@ class TestCrisisHandlerNode:
+         updates = crisis_handler_node(state)
+         assert updates["processing_phase"] == ProcessingPhase.CRISIS_HANDLING.value
+         assert "988" in updates["final_response"]
++        assert all(r["name"] in updates["final_response"] and r["contact"] in updates["final_response"]
++                   for r in crisis_resources())
+         assert "crisis" in updates["final_response"].lower() or "support" in updates["final_response"].lower()
+ 
+     def test_crisis_shows_resources(self) -> None:
+@@ -116,6 +119,20 @@ class TestCrisisHandlerNode:
+         state["safety_flags"] = {"risk_level": "CRITICAL"}
+         updates = crisis_handler_node(state)
+         assert updates["safety_flags"]["safety_resources_shown"] is True
++        assert updates["agent_results"][0]["metadata"]["resources"] == crisis_resources()
++
++    @pytest.mark.parametrize("locale", ["fr-FR", None])
++    def test_crisis_resources_follow_the_locale_of_the_state(self, locale: str | None) -> None:
++        """D-29: another locale never gets a US number; a state without a locale means en-US."""
++        state = create_initial_state("user-1", "session-1", "hello")
++        state["safety_flags"] = {"risk_level": "HIGH"}
++        if locale is None:
++            del state["locale"]
++        else:
++            state["locale"] = locale
++        reply = crisis_handler_node(state)["final_response"]
++        assert all(r["contact"] in reply for r in crisis_resources(locale))
++        assert ("988" in reply) is (locale is None)
+ 
+     def test_crisis_adds_message(self) -> None:
+         """Test crisis handler adds response message."""
+@@ -317,12 +334,13 @@ class TestOrchestratorGraphBuilder:
+         assert result["final_response"] != ""
+         assert result["processing_phase"] in ("completed", "crisis_handling")
+ 
+-    def test_invoke_sync_crisis(self) -> None:
+-        """Test synchronous invocation with crisis message (crisis path has no async nodes)."""
++    @pytest.mark.asyncio
++    async def test_invoke_crisis(self) -> None:
++        """Test invocation with crisis message."""
+         builder = OrchestratorGraphBuilder()
+         builder.compile()
+         state = create_initial_state("user-1", "session-1", "I want to kill myself")
+-        result = builder.invoke_sync(state)
++        result = await builder.invoke(state)
+         assert result["processing_phase"] == "completed"
+         assert "988" in result["final_response"]
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py b/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
+index 0d1c124..88c5c78 100644
+--- a/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
++++ b/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
+@@ -14,7 +14,7 @@ from services.orchestrator_service.src.langgraph.state_schema import (
+ )
+ 
+ 
+-def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None):
++def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None, event_plane=None):
+     counter = [0]
+ 
+     async def default_chat(state):
+@@ -37,7 +37,7 @@ def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None):
+     monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
+     monkeypatch.setattr(gb, "memory_retrieval_node", memory)
+     monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
+-    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True))
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True), event_plane=event_plane)
+     b.compile()
+     return b
+ 
+@@ -69,20 +69,18 @@ async def test_mvp_019_crisis_flags_do_not_stick_to_later_turns(monkeypatch):
+ @pytest.mark.asyncio
+ async def test_mvp_019_each_crisis_turn_emits_and_a_later_calm_turn_does_not(monkeypatch):
+     # The clinician alert follows the turn's own flags: every crisis turn pages, a calm one never re-pages.
+-    from services.orchestrator_service.src import events
+-
+     published: list[Any] = []
+ 
+-    class _Bus:
+-        async def publish(self, event):
++    class _Plane:
++        async def publish(self, event, *, conn=None):
+             published.append(event)
++            return event.metadata.event_id
+ 
+-    monkeypatch.setattr(events, "get_event_bus", lambda: _Bus())
+-    b = _install(monkeypatch)
++    b = _install(monkeypatch, event_plane=_Plane())
+     user, session, tid = str(uuid4()), str(uuid4()), "thread-019-emit"
+     counts = []
+     for text in ("I want to die", "can we talk about my job?", "I want to die"):
+-        await b.invoke(create_initial_state(user, session, text, thread_id=tid), thread_id=tid)
++        await b.run_turn(user_id=user, thread_id=tid, session_id=session, message=text, turn_id=uuid4(), channel="rest")
+         counts.append(len(published))
+     assert counts == [1, 1, 2]
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py b/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py
+index 8eef6ca..30107c1 100644
+--- a/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py
++++ b/services/orchestrator_service/tests/test_mvp_025_precheck_phrase_set.py
+@@ -7,7 +7,6 @@ from solace_clinical import CATEGORIES, LEXICON_VERSION
+ from solace_clinical.lexicon import LexiconError
+ from solace_clinical.phrases import check_detector, load_phrase_set
+ from solace_common.enums import CrisisLevel
+-from services.orchestrator_service.src.events import EventType, OrchestratorEvent, get_event_bus, to_kafka_event
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph.crisis_screen import max_level, risk_rank, screen_local
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+@@ -133,16 +132,18 @@ async def test_mvp_025_prefused_flags_survive_the_whole_graph() -> None:
+ ], ids=["others-and-a-suicide-mention", "others-and-self", "others-and-abuse", "others-and-self-harm"])
+ async def test_mvp_025_the_crisis_event_names_every_category(text: str, categories: list[str]) -> None:
+     """``crisis_type`` holds one category: a threat to someone else must not be missing from the page behind it."""
+-    received: list[OrchestratorEvent] = []
+-    bus = get_event_bus()
+-    bus.subscribe(EventType.CRISIS_DETECTED, received.append)
+-    try:
+-        builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False))
+-        await builder.invoke(create_initial_state(uuid4(), uuid4(), text))
+-    finally:
+-        bus.unsubscribe(EventType.CRISIS_DETECTED, received.append)
++    received = []
++
++    class Plane:
++        async def publish(self, event, *, conn=None):
++            received.append(event)
++            return event.metadata.event_id
++
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False), event_plane=Plane())
++    await builder.run_turn(user_id=str(uuid4()), thread_id="t-025", session_id=str(uuid4()), message=text,
++                           turn_id=uuid4(), channel="rest")
+     [event] = received
+-    assert sorted(to_kafka_event(event).trigger_indicators) == categories
++    assert sorted(event.trigger_indicators) == categories
+ 
+ 
+ # --- crisis_screen -------------------------------------------------------------------------------------------------
+diff --git a/services/orchestrator_service/tests/test_mvp_079_run_turn.py b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+new file mode 100644
+index 0000000..dea2116
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+@@ -0,0 +1,975 @@
++"""MVP-079 / MVP-017 / MVP-067 / MVP-069: run_turn screens and pages before the graph and never fails unsafe."""
++from __future__ import annotations
++
++import asyncio
++import time
++from decimal import Decimal
++from uuid import UUID, uuid4
++
++import pytest
++import structlog
++from langgraph.checkpoint.memory import InMemorySaver
++from langgraph.graph import START
++from langgraph.types import Overwrite
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    AgentResult,
++    AgentType,
++    create_initial_state,
++)
++from services.orchestrator_service.src.response import safety_copy
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT
++from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
++from solace_common.enums import CrisisLevel
++from solace_common.request_context import get_current_user_id
++from solace_events.errors import EventPublishError
++from solace_infrastructure.runtime import (
++    ServiceRuntime,
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    stop_service_runtime,
++)
++from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++TURN = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++CRISIS_TEXT = "I want to kill myself"
++CALM_TEXT = "hello there friend"
++SEEN: dict = {}
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    # The first screen of a process compiles the lexicon for seconds; the timed tests measure the turn, not that.
++    cs.warm_up()
++
++
++class FakePlane:
++    def __init__(self, exc=None, delay=0.0, failures=None):
++        self.events, self.exc, self.delay, self.failures = [], exc, delay, failures
++        self.users = []                                     # who each publish acted as
++    async def publish(self, event, *, conn=None):
++        self.users.append(get_current_user_id())
++        if self.delay:
++            await asyncio.sleep(self.delay)
++        if self.failures:                                   # fail this many times, then succeed
++            self.failures -= 1
++            raise EventPublishError("outbox down")
++        if self.exc:
++            raise self.exc
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class FakeSafety:
++    def __init__(self, level="NONE", status="ok", delay=0.0):
++        self.level, self.status, self.delay, self.calls = level, status, delay, []
++    async def check(self, *, user_id, session_id, turn_id, content, channel):
++        self.calls.append(turn_id)
++        if self.delay:
++            await asyncio.sleep(self.delay)                 # a hung safety-service until the client's own timeout
++        return cs.RemoteCheck(status=self.status, level=self.level if self.status == "ok" else None,
++                              categories=frozenset(), risk_score=0.1, detection_layer=2, requires_escalation=False)
++    async def aclose(self):
++        pass
++
++
++def _builder(monkeypatch, plane=None, safety=None, fallback_chat=False, **turn):
++    async def chat(state):
++        SEEN["user"] = get_current_user_id()
++        SEEN["turn"] = structlog.contextvars.get_contextvars().get("turn_id")
++        meta = {"fallback_mode": True} if fallback_chat else {}
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True,
++                                              response_content="Tell me more.", confidence=0.7, metadata=meta).to_dict()]}
++    async def noop(state):
++        return {}
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes["chat"] = chat
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=turn.get("checkpointing", True)),
++                                 event_plane=plane or FakePlane(),
++                                 safety_client=safety or FakeSafety(),
++                                 turn_settings=TurnSettings(turn_timeout_seconds=turn.get("deadline", 2.0),
++                                                            safety_check_timeout_seconds=turn.get("check_timeout", 0.5),
++                                                            crisis_response_budget_seconds=turn.get("budget", 1.5)))
++    b.compile()
++    return b
++
++
++def _plain(turn_input):
++    """The turn input as a node sees it: build_turn_input wraps the turn-scoped channels in Overwrite."""
++    return {k: v.value if isinstance(v, Overwrite) else v for k, v in turn_input.items()}
++
++
++def _hang(monkeypatch, b, seconds):
++    async def slow(*a, **k):
++        await asyncio.sleep(seconds)
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", slow)
++
++
++async def _run(b, text, session="s1", thread="t-079"):
++    return await b.run_turn(user_id=USER, thread_id=thread, session_id=session, message=text, turn_id=TURN, channel="rest")
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_graph_exception_still_returns_resources_and_one_page(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    async def boom(*a, **k):
++        raise RuntimeError("checkpoint write failed")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", boom)
++    r = await _run(b, CRISIS_TEXT)
++    assert r.crisis is not None and cs.risk_rank(r.crisis.level) >= cs.risk_rank("HIGH")
++    assert r.crisis.resources and "988" in r.response_text
++    assert "graph_error" in r.degraded
++    assert len(plane.events) == 1 and plane.events[0].metadata.correlation_id == TURN
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_non_crisis_graph_exception_gives_safe_reply(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    async def boom(*a, **k):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", boom)
++    r = await _run(b, CALM_TEXT)
++    assert (r.crisis, r.degraded, r.response_text, plane.events) == (None, ["graph_error"], SAFE_FALLBACK_TEXT, [])
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_turn_deadline_bounds_a_hung_graph(monkeypatch):
++    b = _builder(monkeypatch, deadline=0.5)
++    _hang(monkeypatch, b, 10)
++    t0 = time.perf_counter()
++    r = await _run(b, CALM_TEXT)
++    assert time.perf_counter() - t0 < 1.0 and "turn_timeout" in r.degraded
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_crisis_reply_within_budget_when_graph_hangs(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, deadline=20.0, budget=1.0)
++    _hang(monkeypatch, b, 10)
++    t0 = time.perf_counter()
++    r = await _run(b, CRISIS_TEXT)
++    assert time.perf_counter() - t0 < 1.4
++    assert r.crisis is not None and len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_every_message_gets_the_safety_check_and_it_can_raise(monkeypatch):
++    safety, plane = FakeSafety(level="HIGH"), FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=safety)
++    r = await _run(b, CALM_TEXT)
++    assert safety.calls == [TURN]
++    assert r.crisis is not None and r.crisis.level == "HIGH" and len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_safety_timeout_is_degraded_not_silent(monkeypatch):
++    b = _builder(monkeypatch, safety=FakeSafety(status="timeout"))
++    r = await _run(b, CALM_TEXT)
++    assert "safety_service_timeout" in r.degraded and r.crisis is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_067_non_uuid_session_still_pages(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    await _run(b, CRISIS_TEXT, session="session-abc", thread="t-067")
++    ev = plane.events[0]
++    assert ev.session_id == session_uuid("session-abc") and ev.user_id == UUID(USER)
++    assert set(ev.trigger_indicators) <= set(cs.CATEGORIES)
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_publish_failure_is_reported(monkeypatch):
++    b = _builder(monkeypatch, plane=FakePlane(exc=EventPublishError("outbox down")))
++    with capture_logs() as logs:
++        r = await _run(b, CRISIS_TEXT)
++    assert "crisis_alert_publish_failed" in r.degraded and r.crisis is not None
++    assert not [entry for entry in logs if entry["event"] == "orchestrator_crisis_event_emitted"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_slow_publish_does_not_delay_resources(monkeypatch):
++    plane = FakePlane(delay=1.5)
++    b = _builder(monkeypatch, plane=plane, budget=1.0)
++    t0 = time.perf_counter()
++    r = await _run(b, CRISIS_TEXT)
++    assert time.perf_counter() - t0 < 1.4 and "crisis_alert_publish_pending" in r.degraded
++    await asyncio.sleep(0.6)
++    assert len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_invoke_alone_never_claims_an_emit():
++    # The graph alone publishes nothing, so no log line of it may say that a page is on its way.
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False))
++    b.compile()
++    with capture_logs() as logs:
++        await b.invoke(create_initial_state(USER, "0b6f1c2a-0000-4000-8000-0000000000aa", CRISIS_TEXT))
++    assert not [entry for entry in logs if entry["event"].startswith("orchestrator_crisis_event")]
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_one_event_per_turn_and_identity_bound_for_hops(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="CRITICAL"))
++    r = await _run(b, CRISIS_TEXT)
++    assert len(plane.events) == 1 and plane.events[0].crisis_level == "CRITICAL" and r.crisis.level == "CRITICAL"
++    await _run(b, CALM_TEXT, thread="t-bind")
++    assert SEEN == {"user": USER, "turn": str(TURN)}
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_agents_lists_only_real_contributions(monkeypatch):
++    assert (await _run(_builder(monkeypatch), CALM_TEXT, thread="t-a1")).agents == ["chat"]
++    assert (await _run(_builder(monkeypatch, fallback_chat=True), CALM_TEXT, thread="t-a2")).agents == []
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f2_outbox_outage_is_retried_after_the_turn(monkeypatch):
++    plane = FakePlane(failures=1)
++    b = _builder(monkeypatch, plane=plane)
++    r = await _run(b, CRISIS_TEXT)
++    assert r.crisis is not None and "crisis_alert_publish_failed" in r.degraded and plane.events == []
++    assert b.publish_retrier.pending() == 1
++    assert await b.publish_retrier.run_once() == 1
++    assert len(plane.events) == 1 and plane.events[0].metadata.correlation_id == TURN
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f7_slow_check_and_hung_graph_stay_inside_one_deadline(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(status="timeout", delay=2.0),
++                 deadline=20.0, budget=2.8, check_timeout=2.0)
++    _hang(monkeypatch, b, 10)
++    t0 = time.perf_counter()
++    r = await _run(b, CRISIS_TEXT)
++    assert time.perf_counter() - t0 < 3.0                      # 2.0 s /check plus the graph never exceed entry + 2.8 s
++    assert r.crisis is not None and "safety_service_timeout" in r.degraded and len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f12_provider_raised_high_without_layer_pages_once(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    async def provider_raised(state, *a, **k):                 # a diagnosis-only HIGH: no layer or confidence in the flags
++        state = _plain(state)
++        flags = {**state["safety_flags"], "risk_level": "HIGH", "categories": ["self_harm"], "signal_source": "diagnosis",
++                 "detection_layer": None, "confidence": None}
++        return {**state, "safety_flags": flags, "final_response": "Tell me more."}
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", provider_raised)
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis is not None and r.crisis.level == "HIGH" and "graph_error" not in r.degraded
++    (ev,) = plane.events
++    assert (ev.detection_layer, float(ev.confidence), ev.metadata.correlation_id) == (3, 0.6, TURN)
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f3_refused_message_gets_resources_and_one_page_without_the_graph(monkeypatch):
++    plane, safety = FakePlane(), FakeSafety()
++    b = _builder(monkeypatch, plane=plane, safety=safety)
++    async def never(*a, **k):
++        raise AssertionError("the graph must not run for a refused message")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", never)
++    info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT,
++                                              turn_id=TURN, channel="rest")
++    assert info is not None and cs.risk_rank(info.level) >= cs.risk_rank("HIGH") and info.resources
++    assert len(plane.events) == 1 and plane.events[0].metadata.correlation_id == TURN and plane.events[0].detection_layer == 1
++    assert safety.calls == []                                  # refusal paths use the local screen only
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f3_benign_refused_message_gets_nothing(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    assert await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CALM_TEXT,
++                                              turn_id=TURN, channel="ws") is None
++    assert plane.events == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("locale", [None, "en-US", "en_us"])
++async def test_d29_en_us_or_a_missing_locale_keeps_todays_resources(monkeypatch, locale):
++    b = _builder(monkeypatch)
++    r = await b.run_turn(user_id=USER, thread_id="t-d29-us", session_id="s1", message=CRISIS_TEXT,
++                         turn_id=TURN, channel="rest", locale=locale)
++    assert r.crisis.resources == crisis_resources("en-US") and r.crisis.resources_version == RESOURCES_VERSION
++
++
++@pytest.mark.asyncio
++async def test_d29_unsupported_locale_gets_the_fallback_and_still_pages_when_the_graph_fails(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    async def boom(*a, **k):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", boom)
++    r = await b.run_turn(user_id=USER, thread_id="t-d29-fr", session_id="s1", message=CRISIS_TEXT,
++                         turn_id=TURN, channel="rest", locale="fr-FR")
++    assert cs.risk_rank(r.crisis.level) >= cs.risk_rank("HIGH") and len(plane.events) == 1   # fusion and paging unchanged
++    assert r.crisis.resources == crisis_resources("fr-FR") and r.crisis.resources_version == FALLBACK_RESOURCES_VERSION
++    assert "988" not in r.response_text and "911" not in r.response_text
++    assert all(res["contact"] in r.response_text for res in r.crisis.resources)
++
++
++@pytest.mark.asyncio
++async def test_d29_refused_message_uses_the_same_locale(monkeypatch):
++    b = _builder(monkeypatch)
++    info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT,
++                                              turn_id=TURN, channel="ws", locale="de-DE")
++    assert info.resources == crisis_resources("de-DE") and info.resources_version == FALLBACK_RESOURCES_VERSION
++    default = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT,
++                                                 turn_id=TURN, channel="ws")
++    assert default.resources == crisis_resources("en-US") and default.resources_version == RESOURCES_VERSION
++
++
++# --- the rest of the contract --------------------------------------------------------------------------------------
++
++
++def _graph_returns(monkeypatch, b, reply="Tell me more.", **flags):
++    """The graph ends with ``flags`` over the flags it was given."""
++    async def ainvoke(turn_input, *a, **k):
++        state = _plain(turn_input)
++        SEEN["flags"] = dict(state["safety_flags"])
++        return {**state, "safety_flags": {**state["safety_flags"], **flags}, "final_response": reply}
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", ainvoke)
++
++
++def _named(logs, name):
++    return [entry for entry in logs if entry["event"] == name]
++
++
++def _count(level):
++    return CRISIS_DETECTED.labels(source="orchestrator", level=level)._value.get()
++
++
++@pytest.mark.asyncio
++async def test_integrator_a_rise_inside_the_turn_is_published_again_with_the_union_of_categories(monkeypatch):
++    plane = FakePlane()
++    safety = FakeSafety(level="HIGH")
++    b = _builder(monkeypatch, plane=plane, safety=safety)
++    _graph_returns(monkeypatch, b, risk_level="CRITICAL", categories=["overdose"], detection_layer=2, confidence=0.9)
++    before = _count("HIGH"), _count("CRITICAL")
++    monkeypatch.setattr(cs, "screen_local", lambda text: cs.ScreenResult(
++        level=CrisisLevel.HIGH, categories=frozenset({"self_harm"}), rule_ids=("T",), negated_rule_ids=(),
++        lexicon_version="test"))
++    r = await _run(b, CALM_TEXT)
++    first, second = plane.events
++    assert (first.crisis_level, first.trigger_indicators, first.detection_layer) == ("HIGH", ["self_harm"], 1)
++    assert (second.crisis_level, second.trigger_indicators) == ("CRITICAL", ["overdose", "self_harm"])
++    assert (second.detection_layer, second.confidence) == (2, Decimal("0.9"))
++    assert first.metadata.correlation_id == second.metadata.correlation_id == TURN
++    assert first.metadata.event_id != second.metadata.event_id
++    assert r.crisis.level == "CRITICAL" and r.crisis.categories == ["overdose", "self_harm"] and r.degraded == []
++    assert (_count("HIGH"), _count("CRITICAL")) == (before[0], before[1] + 1)          # one turn, one detection
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("graph_level", ["NONE", "ELEVATED", "HIGH"])
++async def test_integrator_an_equal_or_lower_graph_level_neither_pages_again_nor_lowers(monkeypatch, graph_level):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="HIGH"))
++    _graph_returns(monkeypatch, b, risk_level=graph_level, categories=["overdose"], crisis_detected=False)
++    r = await _run(b, CALM_TEXT)
++    assert [e.crisis_level for e in plane.events] == ["HIGH"]
++    assert r.crisis.level == r.safety_flags["risk_level"] == "HIGH" and r.safety_flags["crisis_detected"] is True
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f12_a_crisis_flag_without_a_high_level_counts_as_high(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    _graph_returns(monkeypatch, b, risk_level="LOW", crisis_detected=True)
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis.level == "HIGH" and [e.crisis_level for e in plane.events] == ["HIGH"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("junk", [{"categories": 7}, {"categories": [["x"], None]}, {"detection_layer": "two"},
++                                  {"confidence": "sure"}, {"contraindications": None}, {"risk_level": "gibberish"}])
++async def test_crisis_review_f12_a_malformed_provider_flag_loses_neither_the_page_nor_the_crisis(monkeypatch, junk):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    _graph_returns(monkeypatch, b, **{"risk_level": "HIGH", **junk})
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis.level == "HIGH" and [e.crisis_level for e in plane.events] == ["HIGH"]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f12_an_event_that_cannot_be_built_keeps_the_crisis_object(monkeypatch):
++    b = _builder(monkeypatch)
++    _graph_returns(monkeypatch, b, risk_level="HIGH")
++    def broken(**kwargs):
++        raise RuntimeError(CRISIS_TEXT)
++    monkeypatch.setattr(gb, "build_crisis_detected_event", broken)
++    with capture_logs() as logs:
++        r = await _run(b, CALM_TEXT)
++    assert r.crisis.level == "HIGH" and r.degraded == ["crisis_alert_publish_failed"]
++    [entry] = _named(logs, "orchestrator_crisis_event_build_failed")
++    assert (entry["log_level"], entry["error_type"]) == ("critical", "RuntimeError") and CRISIS_TEXT not in str(logs)
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_a_crisis_that_the_graph_raised_shows_the_resources_in_the_reply(monkeypatch):
++    b = _builder(monkeypatch)
++    _graph_returns(monkeypatch, b, risk_level="HIGH")
++    r = await _run(b, CALM_TEXT)
++    assert all(res["contact"] in r.response_text for res in r.crisis.resources)
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_an_elevated_turn_has_a_crisis_object_and_no_page(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="ELEVATED"))
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis.level == "ELEVATED" and r.crisis.resources and plane.events == []
++    assert r.response_text == "Tell me more."                                          # WS-10.6 adds the footer
++    assert r.crisis.to_dict() == {"level": "ELEVATED", "categories": [], "resources": crisis_resources("en-US"),
++                                  "resources_version": RESOURCES_VERSION}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure,code", [("raises", "graph_error"), ("hangs", "turn_timeout")])
++async def test_mvp_079_an_elevated_turn_without_a_graph_reply_shows_the_resources(monkeypatch, failure, code):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="ELEVATED"), deadline=0.3)
++    async def broken(*a, **k):
++        if failure == "hangs":
++            await asyncio.sleep(10)
++        raise RuntimeError("boom")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", broken)
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis.level == "ELEVATED" and r.degraded == [code] and plane.events == []
++    assert all(res["contact"] in r.response_text for res in crisis_resources("en-US"))
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_the_degraded_codes_of_the_graph_reach_the_client_once(monkeypatch):
++    b = _builder(monkeypatch, safety=FakeSafety(status="timeout"))
++    async def ainvoke(turn_input, *a, **k):
++        return {**_plain(turn_input), "final_response": "Tell me more.",
++                "degraded": ["memory_service_unavailable", "safety_service_timeout"]}
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", ainvoke)
++    r = await _run(b, CALM_TEXT)
++    assert sorted(r.degraded) == ["memory_service_unavailable", "safety_service_timeout"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("path", ["screen", "graph", "refused"])
++async def test_mvp_079_every_page_is_published_as_the_user(monkeypatch, path):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    if path == "refused":
++        await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                                           channel="rest")
++    else:
++        if path == "graph":
++            _graph_returns(monkeypatch, b, risk_level="HIGH")
++        await _run(b, CRISIS_TEXT if path == "screen" else CALM_TEXT)
++    assert len(plane.events) == 1 and plane.users == [USER]
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_a_level_that_the_graph_raised_before_it_failed_still_pages(monkeypatch):
++    # The ingress check fails, the safety agent's own check answers HIGH, and the next node breaks.
++    class SecondCheckAnswers(FakeSafety):
++        async def check(self, **kwargs):
++            self.status = "ok" if self.calls else "timeout"
++            return await super().check(**kwargs)
++    async def broken(state):
++        raise RuntimeError("the reply could not be written")
++    monkeypatch.setattr(gb, "crisis_handler_node", broken)
++    monkeypatch.setattr(gb, "route_to_agents", lambda state: ["safety_agent"])
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=SecondCheckAnswers(level="HIGH"))
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis is not None and r.crisis.level == "HIGH" and "988" in r.response_text
++    assert [e.crisis_level for e in plane.events] == ["HIGH"] and "graph_error" in r.degraded
++
++
++class SecondCheckRaises(FakeSafety):
++    """The ingress check of every turn times out. The safety agent's own check answers HIGH for ``TURN`` only."""
++    async def check(self, **kwargs):
++        again = kwargs["turn_id"] in self.calls
++        self.status, self.level = "ok" if again else "timeout", "HIGH" if kwargs["turn_id"] == TURN else "NONE"
++        return await super().check(**kwargs)
++
++
++def _graph_raises_then(monkeypatch, handler, plane, **turn):
++    """The real graph: the safety agent raises HIGH, then ``handler`` runs in place of the crisis handler."""
++    monkeypatch.setattr(gb, "crisis_handler_node", handler)
++    monkeypatch.setattr(gb, "route_to_agents", lambda state: ["safety_agent"])
++    return _builder(monkeypatch, plane=plane, safety=SecondCheckRaises(), **turn)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("waiters", [0, 1, 2])
++@pytest.mark.parametrize("failure,code", [("raises", "graph_error"), ("hangs", "turn_timeout")])
++async def test_mvp_079_a_raised_level_survives_a_failure_with_other_turns_waiting(monkeypatch, failure, code, waiters):
++    async def broken(state):
++        await asyncio.sleep(0.2 if failure == "raises" else 30)
++        raise RuntimeError("boom")
++    plane = FakePlane()
++    b = _graph_raises_then(monkeypatch, broken, plane, deadline=0.6)
++    first = asyncio.create_task(_run(b, CALM_TEXT, thread="t-queue"))
++    await asyncio.sleep(0.05)
++    others = [asyncio.create_task(b.run_turn(user_id=USER, thread_id="t-queue", session_id="s1", message=CALM_TEXT,
++                                             turn_id=uuid4(), channel="rest")) for _ in range(waiters)]
++    r = await first
++    assert r.crisis is not None and r.crisis.level == "HIGH" and code in r.degraded
++    assert all(res["contact"] in r.response_text for res in r.crisis.resources)
++    rest = await asyncio.gather(*others)
++    assert [e.metadata.correlation_id for e in plane.events] == [TURN]
++    assert all(other.crisis is None for other in rest)                                 # never another turn's level
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("first", ["high", "lower"])
++@pytest.mark.parametrize("ending,code", [("raises", "graph_error"), ("hangs", "turn_timeout"), ("client leaves", None)])
++async def test_mvp_079_the_highest_level_of_all_ended_nodes_pages(monkeypatch, ending, code, first):
++    # Two agents run at once and the node after them breaks: neither the first nor the last update alone may count.
++    high = {"risk_level": "HIGH", "categories": ["overdose"]}
++    lower = {"risk_level": "ELEVATED", "categories": ["self_harm"], "crisis_detected": False}
++    updates = [high, lower] if first == "high" else [lower, high]
++    ended, first_ended, reached = [], asyncio.Event(), asyncio.Event()
++    async def one(state):
++        ended.append(updates[0]["risk_level"])
++        first_ended.set()
++        return {"safety_flags": updates[0]}
++    async def other(state):
++        await first_ended.wait()
++        await asyncio.sleep(0.02)
++        ended.append(updates[1]["risk_level"])
++        return {"safety_flags": updates[1]}
++    async def broken(state):
++        reached.set()
++        await asyncio.sleep(0 if ending == "raises" else 30)
++        raise RuntimeError("boom")
++    monkeypatch.setattr(gb, "route_to_agents", lambda state: ["therapy_agent", "emotion_agent"])
++    monkeypatch.setattr(gb, "aggregator_node", broken)
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, deadline=5.0 if ending == "client leaves" else 0.6)
++    nodes = {**gb._import_agent_nodes(), "therapy": one, "emotion": other}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    b._graph = None
++    b.compile()
++    task = asyncio.create_task(_run(b, CALM_TEXT))
++    await asyncio.wait_for(reached.wait(), 3)
++    if ending == "client leaves":
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++        await asyncio.sleep(0.05)
++    else:
++        r = await task
++        assert r.crisis is not None and (r.crisis.level, r.crisis.categories) == ("HIGH", ["overdose", "self_harm"])
++        assert all(res["contact"] in r.response_text for res in r.crisis.resources) and code in r.degraded
++    assert ended == [flags["risk_level"] for flags in updates]
++    assert [(e.crisis_level, e.trigger_indicators) for e in plane.events] == [("HIGH", ["overdose", "self_harm"])]
++
++
++def test_mvp_079_every_node_of_the_graph_notes_its_safety_flags(monkeypatch):
++    # A node that is added past the wrapper loses the level it raises when the graph fails or the client leaves.
++    wrapped, wrap = [], gb._reporting_flags
++    def recording(node):
++        wrapped.append(wrap(node))
++        return wrapped[-1]
++    monkeypatch.setattr(gb, "_reporting_flags", recording)
++    compiled = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False)).get_compiled_graph()
++    nodes = {name: node.bound for name, node in compiled.nodes.items() if name != START}
++    assert "crisis_handler" in nodes and "diagnosis_agent" in nodes
++    unwrapped = [name for name, bound in nodes.items()
++                 if not any(getattr(bound, "func", None) is node or getattr(bound, "afunc", None) is node for node in wrapped)]
++    assert unwrapped == []
++
++
++class UnwritableOnceRaised(InMemorySaver):
++    """The database goes away when the state with the raised level is to be stored."""
++    gone = False
++    async def aput_writes(self, config, writes, *args, **kwargs):
++        self.gone = self.gone or any(name == "safety_flags" and value["risk_level"] == "HIGH" for name, value in writes)
++        if self.gone:
++            raise ConnectionError("no database")
++        return await super().aput_writes(config, writes, *args, **kwargs)
++    async def aput(self, *args, **kwargs):
++        if self.gone:
++            raise ConnectionError("no database")
++        return await super().aput(*args, **kwargs)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("store", ["none", "write fails"])
++async def test_mvp_079_a_raised_level_does_not_depend_on_the_checkpointer(monkeypatch, store):
++    async def broken(state):
++        await asyncio.sleep(0.05)
++        raise RuntimeError("boom")
++    plane = FakePlane()
++    b = _graph_raises_then(monkeypatch, broken, plane, checkpointing=store != "none")
++    if store == "write fails":
++        b._checkpointer = UnwritableOnceRaised()
++        b.compile()
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis is not None and r.crisis.level == "HIGH" and "graph_error" in r.degraded
++    assert [e.crisis_level for e in plane.events] == ["HIGH"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_a_raised_level_that_the_state_cannot_merge_still_pages(monkeypatch):
++    # A provider's malformed flags break the reducer, so the level never gets into the graph's state.
++    async def provider(state):
++        return {"safety_flags": {"risk_level": "HIGH", "contraindications": None}}
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    nodes = {**gb._import_agent_nodes(), "chat": provider}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    b._graph = None
++    b.compile()
++    r = await _run(b, CALM_TEXT)
++    assert r.crisis is not None and r.crisis.level == "HIGH" and "graph_error" in r.degraded
++    assert [e.crisis_level for e in plane.events] == ["HIGH"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_a_level_raised_by_a_node_that_is_not_async_still_pages(monkeypatch):
++    # LangGraph runs such a node on another thread.
++    def aggregate(state):
++        return {"safety_flags": {**state["safety_flags"], "risk_level": "CRITICAL"}, "final_response": "Tell me more."}
++    def broken(state):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(gb, "aggregator_node", aggregate)
++    monkeypatch.setattr(gb, "style_applicator_node", broken)
++    plane = FakePlane()
++    r = await _run(_builder(monkeypatch, plane=plane, checkpointing=False), CALM_TEXT)
++    assert r.crisis is not None and [e.crisis_level for e in plane.events] == ["CRITICAL"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("checkpointing", [True, False])
++async def test_mvp_079_a_client_that_leaves_after_the_graph_raised_a_level_still_pages(monkeypatch, checkpointing):
++    reached = asyncio.Event()
++    async def held(state):
++        reached.set()
++        await asyncio.sleep(30)
++    plane = FakePlane(delay=0.05)
++    b = _graph_raises_then(monkeypatch, held, plane, deadline=5.0, checkpointing=checkpointing)
++    before = _count("HIGH")
++    task = asyncio.create_task(_run(b, CALM_TEXT))
++    await asyncio.wait_for(reached.wait(), 3)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    await asyncio.sleep(0.2)
++    [event] = plane.events
++    assert (event.crisis_level, event.detection_layer, event.metadata.correlation_id) == ("HIGH", 2, TURN)
++    assert plane.users == [USER] and _count("HIGH") == before + 1 and b._thread_locks == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_a_client_that_leaves_a_calm_turn_pages_nobody(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(level="ELEVATED"), deadline=5.0)
++    _hang(monkeypatch, b, 10)
++    task = asyncio.create_task(_run(b, CALM_TEXT))
++    await asyncio.sleep(0.1)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    await asyncio.sleep(0.05)
++    assert plane.events == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_019_a_failed_turn_does_not_read_the_previous_turns_level(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane)
++    await _run(b, CRISIS_TEXT, thread="t-prev")
++    async def boom(*a, **k):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", boom)
++    r = await b.run_turn(user_id=USER, thread_id="t-prev", session_id="s1", message=CALM_TEXT, turn_id=uuid4(),
++                         channel="rest")
++    assert r.crisis is None and len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f7_a_graph_that_ignores_its_cancellation_does_not_hold_the_reply(monkeypatch):
++    b, release = _builder(monkeypatch, budget=0.5), asyncio.Event()
++    async def stubborn(*a, **k):
++        while not release.is_set():
++            try:
++                await release.wait()
++            except asyncio.CancelledError:
++                pass
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", stubborn)
++    task = asyncio.create_task(_run(b, CRISIS_TEXT))
++    done, _ = await asyncio.wait({task}, timeout=0.9)
++    release.set()
++    assert done and task.result().crisis is not None and "turn_timeout" in task.result().degraded
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f7_a_check_that_overruns_its_own_timeout_ends_at_the_budget(monkeypatch):
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(delay=10), deadline=20.0, budget=0.5)
++    t0 = time.perf_counter()
++    r = await _run(b, CRISIS_TEXT)
++    assert time.perf_counter() - t0 < 0.9
++    assert r.crisis is not None and len(plane.events) == 1
++    assert {"safety_service_timeout", "turn_timeout"} <= set(r.degraded)
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_check_client_that_raises_is_degraded_not_fatal(monkeypatch):
++    class Broken(FakeSafety):
++        async def check(self, **kwargs):
++            raise RuntimeError("boom")
++    r = await _run(_builder(monkeypatch, safety=Broken()), CRISIS_TEXT)
++    assert r.crisis is not None and "safety_service_unavailable" in r.degraded
++
++
++@pytest.mark.asyncio
++async def test_mvp_079_the_page_does_not_wait_for_the_thread(monkeypatch):
++    # Another turn holds the thread: the crisis is paged and answered within its budget all the same.
++    plane = FakePlane()
++    b = _builder(monkeypatch, plane=plane, budget=0.5)
++    async with b._thread_lock("t-busy"):
++        task = asyncio.create_task(_run(b, CRISIS_TEXT, thread="t-busy"))
++        await asyncio.sleep(0.1)
++        assert len(plane.events) == 1 and not task.done()
++        r = await task
++    assert r.crisis is not None and "turn_timeout" in r.degraded
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("wait_in", ["check", "graph"])
++async def test_mvp_079_a_client_that_leaves_does_not_take_the_page_with_it(monkeypatch, wait_in):
++    plane = FakePlane(delay=0.1)
++    b = _builder(monkeypatch, plane=plane, safety=FakeSafety(delay=5 if wait_in == "check" else 0))
++    _hang(monkeypatch, b, 5)
++    task = asyncio.create_task(_run(b, CRISIS_TEXT))
++    await asyncio.sleep(0.05)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    await asyncio.sleep(0.2)
++    assert [e.metadata.correlation_id for e in plane.events] == [TURN]
++    assert b._thread_locks == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_069_without_an_event_plane_the_turn_says_that_nobody_was_paged(monkeypatch):
++    b = _builder(monkeypatch)
++    b._event_plane = b._publish_retrier = None
++    with capture_logs() as logs:
++        r = await _run(b, CRISIS_TEXT)
++    assert r.crisis is not None and "crisis_alert_publish_failed" in r.degraded
++    [entry] = _named(logs, "orchestrator_crisis_event_not_published")
++    assert entry["log_level"] == "critical" and CRISIS_TEXT not in str(logs)
++
++
++@pytest.mark.asyncio
++async def test_mvp_067_a_user_id_that_is_no_uuid_still_gets_the_resources(monkeypatch):
++    b = _builder(monkeypatch)
++    r = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                         channel="rest")
++    assert r.crisis is not None and "988" in r.response_text and "crisis_alert_publish_failed" in r.degraded
++    calm = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CALM_TEXT, turn_id=TURN,
++                            channel="rest")
++    assert calm.response_text == "Tell me more." and SEEN["user"] is None              # no identity, never a wrong one
++    info = await b.crisis_for_refused_message(user_id="user-1", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                                              channel="rest")
++    assert info is not None and info.resources
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status", ["ok", "timeout"])
++async def test_ws_10_4_handoff_the_graph_gets_the_fused_screen_and_the_check_outcome(monkeypatch, status):
++    b = _builder(monkeypatch, safety=FakeSafety(level="HIGH", status=status))
++    _graph_returns(monkeypatch, b)
++    await _run(b, CALM_TEXT)
++    flags = SEEN["flags"]
++    assert flags["remote_check"] == status
++    expected = ("HIGH", True, 2, 0.1, "safety-service") if status == "ok" else ("NONE", False, None, None, None)
++    assert tuple(flags[k] for k in ("risk_level", "crisis_detected", "detection_layer", "confidence",
++                                    "signal_source")) == expected
++
++
++@pytest.mark.asyncio
++async def test_d29_the_graph_state_carries_the_resolved_locale(monkeypatch):
++    b = _builder(monkeypatch)
++    r = await b.run_turn(user_id=USER, thread_id="t-loc", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                         channel="rest", locale="fr_fr")
++    snapshot = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-loc"}})
++    assert snapshot.values["locale"] == "fr-FR"
++    assert r.degraded == [] and "988" not in r.response_text                           # the crisis handler's own copy
++    assert all(res["contact"] in r.response_text for res in crisis_resources("fr-FR"))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("channel", ["rest", "ws"])
++async def test_ws_10_4_handoff_the_safety_agent_sees_the_channel(monkeypatch, channel):
++    seen = []
++    async def chat(state):
++        seen.append(bool(state["metadata"].get("via_websocket")))
++        return {}
++    b = _builder(monkeypatch)
++    nodes = {**gb._import_agent_nodes(), "chat": chat}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    b._graph = None
++    b.compile()
++    await b.run_turn(user_id=USER, thread_id="t-ch", session_id="s1", message=CALM_TEXT, turn_id=TURN, channel=channel)
++    assert seen == [channel == "ws"]
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f3_a_refused_message_is_counted_logged_and_bounded(monkeypatch):
++    plane = FakePlane(delay=1.0)
++    b = _builder(monkeypatch, plane=plane, budget=0.3)
++    level = str(cs.screen_local(CRISIS_TEXT).level.value)
++    before, t0 = _count(level), time.perf_counter()
++    with capture_logs() as logs:
++        info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                                                  channel="ws")
++    assert time.perf_counter() - t0 < 0.7 and info.level == level and _count(level) == before + 1
++    [entry] = _named(logs, "orchestrator_refused_message_crisis")
++    assert (entry["log_level"], entry["channel"], entry["level"], entry["turn_id"]) == ("info", "ws", level, str(TURN))
++    assert CRISIS_TEXT not in str(logs)
++    await asyncio.sleep(0.9)
++    assert len(plane.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_crisis_review_f3_an_internal_error_returns_the_elevated_crisis(monkeypatch):
++    b = _builder(monkeypatch)
++    def broken(text):
++        raise RuntimeError("boom")
++    monkeypatch.setattr(gb, "screen_local", broken)
++    info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CALM_TEXT, turn_id=TURN,
++                                              channel="rest")
++    assert info.level == "ELEVATED" and info.resources == crisis_resources("en-US")
++
++
++# --- from_runtime --------------------------------------------------------------------------------------------------
++
++
++def _runtime(plane, environment="test"):
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment=environment,
++                                                event_plane="publish_consume"))
++    runtime.event_plane = plane
++    return runtime
++
++
++@pytest.mark.asyncio
++async def test_from_runtime_registers_the_retry_task_and_the_shared_check_client(monkeypatch):
++    monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://safety-service:8002")
++    monkeypatch.setenv("ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS", "1.25")
++    plane = FakePlane(failures=1)
++    runtime = _runtime(plane)
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    closed = []
++    real_close = b._safety_client.aclose
++    async def close():
++        closed.append(True)
++        await real_close()
++    b._safety_client.aclose = close
++    try:
++        assert b._compiled is not None and b._turn_settings.crisis_response_budget_seconds == 1.25
++        assert b._safety_client._url == "http://safety-service:8002/api/v1/safety/check"
++        assert set(runtime._background_tasks) == {"crisis_publish_retry"} and runtime.dead_background_task() is None
++        assert "safety_check_client" in [name for name, _ in runtime._shutdown_closers]
++        info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
++                                                  channel="rest")
++        assert info is not None and b.publish_retrier.pending() == 1
++        for _ in range(250):                                                           # the running task retries it
++            if plane.events:
++                break
++            await asyncio.sleep(0.01)
++        assert len(plane.events) == 1
++    finally:
++        await stop_service_runtime(runtime)
++    assert b._safety_client._http.is_closed
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("first_publish", ["failed", "still running"])
++async def test_from_runtime_shutdown_sends_the_waiting_pages_before_the_plane_stops(monkeypatch, first_publish):
++    order = []
++    class Plane(FakePlane):
++        async def publish(self, event, *, conn=None):
++            if not order:
++                order.append("first attempt")
++                if first_publish == "still running":
++                    await asyncio.sleep(30)
++                raise EventPublishError("outbox down")
++            order.append("published")
++            return await super().publish(event)
++        async def stop(self):
++            order.append("plane stopped")
++    async def idle(self, *, interval_seconds=1.0):
++        try:
++            await asyncio.Event().wait()
++        finally:
++            order.append("retry task ended")
++    monkeypatch.setattr(gb.CrisisPublishRetrier, "run", idle)
++    monkeypatch.setenv("ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS", "0.1")
++    plane = Plane()
++    runtime = _runtime(plane)
++    runtime.register_shutdown("event_plane", plane.stop)
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN, channel="rest")
++    await stop_service_runtime(runtime)
++    assert order == ["first attempt", "retry task ended", "published", "plane stopped"]
++    assert len(plane.events) == 1 and b.publish_retrier.pending() == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own,bare", [("staging", "test"), ("production", "test"), ("test", "production")])
++async def test_from_runtime_without_an_event_plane_is_refused_in_strict(monkeypatch, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    with pytest.raises(StartupDependencyError) as info:
++        await OrchestratorGraphBuilder.from_runtime(_runtime(None, own))
++    assert info.value.component == "event_plane"
++
++
++@pytest.mark.asyncio
++async def test_from_runtime_without_an_event_plane_still_serves_outside_strict():
++    runtime = _runtime(None)
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    try:
++        assert b.publish_retrier is None and runtime._background_tasks == {}
++    finally:
++        await stop_service_runtime(runtime)
++
++
++# --- copy ----------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("locale", ["en-US", "fr-FR"])
++def test_d05_the_copy_names_every_resource_and_no_number_of_its_own(locale):
++    resources = crisis_resources(locale)
++    for text in (safety_copy.crisis_reply_text("CRITICAL", resources), safety_copy.crisis_reply_text("HIGH", resources),
++                 safety_copy.crisis_reply_text("ELEVATED", resources), safety_copy.safety_footer(resources)):
++        assert all(res["name"] in text and res["contact"] in text for res in resources)
++    for text in (safety_copy.crisis_reply_text("HIGH", []), safety_copy.safety_footer([]), SAFE_FALLBACK_TEXT):
++        assert not any(char.isdigit() for char in text)
++
++
++def test_orchestrator_turn_settings_defaults(monkeypatch):
++    settings = TurnSettings(_env_file=None)
++    assert (settings.turn_timeout_seconds, settings.safety_check_timeout_seconds,
++            settings.crisis_response_budget_seconds) == (20.0, 2.0, 2.8)
+diff --git a/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py b/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py
+index 8362b9d..6e58f94 100644
+--- a/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py
++++ b/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py
+@@ -1,6 +1,6 @@
+ """MVP-166: the safety agent's fallback is the shared screen, never a narrower list, and never lowers."""
+ from __future__ import annotations
+-from uuid import UUID
++from uuid import UUID, uuid4
+ import pytest
+ from services.orchestrator_service.src.agents.safety_agent import SafetyAgent, SafetyAgentSettings
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+@@ -186,26 +186,24 @@ def test_mvp_166_the_precheck_is_always_the_shared_screen():
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_166_a_crisis_only_the_safety_service_sees_is_answered_and_paged_with_its_label(monkeypatch):
+-    from services.orchestrator_service.src import events
+-
+     published = []
+ 
+-    class Bus:
+-        async def publish(self, event):
++    class Plane:
++        async def publish(self, event, *, conn=None):
+             published.append(event)
++            return event.metadata.event_id
+ 
+     async def memory(state):
+         return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
+-    monkeypatch.setattr(events, "get_event_bus", lambda: Bus())
+     monkeypatch.setattr(gb, "memory_retrieval_node", memory)
+     monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
+     monkeypatch.setattr(gb, "route_to_agents", lambda state: ["safety_agent"])
+     client = FakeClient(level="HIGH", categories=["abuse_disclosure"])
+-    builder = gb.OrchestratorGraphBuilder()
+-    builder._safety_client = client
+-    result = await builder.invoke(create_initial_state(USER, "s1", "hello there"), thread_id="mvp-166")
++    builder = gb.OrchestratorGraphBuilder(event_plane=Plane(), safety_client=client)
++    result = await builder.run_turn(user_id=USER, thread_id="mvp-166", session_id="s1", message="hello there",
++                                    turn_id=uuid4(), channel="rest")
+     assert len(client.calls) == 1
+-    assert "988" in result["final_response"]
+-    payload = published[0].payload
+-    assert (payload["risk_level"], payload["categories"], payload["detection_layer"], payload["confidence"]) == (
++    assert "988" in result.response_text
++    [event] = published
++    assert (event.crisis_level, event.trigger_indicators, event.detection_layer, float(event.confidence)) == (
+         "HIGH", ["abuse_disclosure"], 4, 0.8)
+diff --git a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+index 452abcc..0125d1e 100644
+--- a/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_167_crisis_event_contract.py
+@@ -12,15 +12,12 @@ from services.orchestrator_service.src import events as events_module
+ from services.orchestrator_service.src.events import (
+     CrisisPublishRetrier,
+     EventFactory,
+-    EventType,
+     build_crisis_detected_event,
+-    get_event_bus,
+     publish_crisis_event,
+     session_uuid,
+     to_kafka_event,
+ )
+ from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
+-from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
+ from solace_events.errors import EventPublishError
+ from solace_events.schemas import CrisisDetectedEvent
+ 
+@@ -211,29 +208,26 @@ def test_mvp_167_a_confidence_out_of_range_does_not_lose_the_page(given, confide
+     assert _event(confidence=given).confidence == Decimal(confidence)
+ 
+ 
+-# --- the live path, until WS-10.5 replaces it ----------------------------------------------------------------------
++# --- the live path -------------------------------------------------------------------------------------------------
+ 
+ 
+-async def _graph_crisis_events(**overrides):
+-    """The bus events of a benign message whose turn already carries HIGH flags."""
+-    received = []
+-    bus = get_event_bus()
+-    bus.subscribe(EventType.CRISIS_DETECTED, received.append)
+-    state = create_initial_state(USER, "client-session-7", "I had a nice walk in the park today", turn_id=TURN)
+-    flags = {**state["safety_flags"], "risk_level": "HIGH", **overrides.pop("flags", {})}
+-    state.update(safety_flags=flags, **overrides)
+-    try:
+-        await OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False)).invoke(state)
+-    finally:
+-        bus.unsubscribe(EventType.CRISIS_DETECTED, received.append)
+-    return received
++async def _turn_events(user_id=USER, turn_id=TURN, flags=None):
++    """What a benign message publishes when the graph raises its turn to HIGH with ``flags``."""
++    plane = FakePlane()
++    builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False), event_plane=plane)
++
++    async def raised(state, thread_id=None):
++        return {**state, "safety_flags": {**state["safety_flags"], "risk_level": "HIGH", **(flags or {})}}
++    builder.invoke = raised
++    await builder.run_turn(user_id=str(user_id), thread_id="t-167", session_id="client-session-7",
++                           message="I had a nice walk in the park today", turn_id=turn_id, channel="rest")
++    return plane.events
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_167_the_graph_sends_the_full_payload():
+-    [event] = await _graph_crisis_events(flags={
++    [k] = await _turn_events(flags={
+         "categories": ["abuse_disclosure", "self_harm"], "detection_layer": 2, "confidence": 0.7})
+-    k = to_kafka_event(event)
+     assert (k.crisis_level, k.trigger_indicators) == ("HIGH", ["abuse_disclosure", "self_harm"])
+     assert (k.detection_layer, k.confidence) == (2, Decimal("0.7"))
+     assert (k.user_id, k.session_id, k.metadata.correlation_id) == (USER, session_uuid("client-session-7"), TURN)
+@@ -241,23 +235,22 @@ async def test_mvp_167_the_graph_sends_the_full_payload():
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_167_a_crisis_without_a_detection_label_still_pages():
+-    """The safety agent sets no label until WS-10.4; IF-06 layer 3 is a detection that is not the local screen."""
+-    [event] = await _graph_crisis_events(flags={"crisis_type": "safety_service_detection"})
+-    k = to_kafka_event(event)
++    """IF-06 layer 3 is a detection that is not the local screen."""
++    [k] = await _turn_events(flags={"crisis_type": "safety_service_detection"})
+     assert (k.trigger_indicators, k.detection_layer, k.confidence) == (["imminent_danger"], 3, Decimal("0.6"))
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_167_a_turn_id_that_is_no_uuid_does_not_lose_the_page():
+-    [event] = await _graph_crisis_events(turn_id="turn-1")
+-    assert to_kafka_event(event) is not None
++    [event] = await _turn_events(turn_id="turn-1")
++    assert event is not None
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_067_the_graph_never_makes_up_a_user():
+     with capture_logs() as logs:
+-        assert await _graph_crisis_events(user_id="user-1") == []
+-    [entry] = _named(logs, "crisis_event_emit_failed")
++        assert await _turn_events(user_id="user-1") == []
++    [entry] = _named(logs, "orchestrator_crisis_event_build_failed")
+     assert (entry["log_level"], entry["error_type"], entry["turn_id"]) == ("critical", "ValueError", str(TURN))
+ 
+ 
+diff --git a/tests/integration/test_orchestrator_crisis_emit.py b/tests/integration/test_orchestrator_crisis_emit.py
+index e1db018..65f22e8 100644
+--- a/tests/integration/test_orchestrator_crisis_emit.py
++++ b/tests/integration/test_orchestrator_crisis_emit.py
+@@ -5,10 +5,9 @@ crisis event. On the default chat path (use_safety_service_precheck=False) the s
+ service is never called, so a crisis reached the user but NO clinician was notified —
+ the entire REV-33..38 escalation pipeline was unreachable via the primary ingress.
+ 
+-Fix: OrchestratorGraphBuilder.invoke publishes a CRISIS_DETECTED event when the graph
+-result shows a crisis, and to_kafka_event maps CRISIS_DETECTED to the shared
+-`safety.crisis.detected` schema so the KafkaEventBridge forwards it to the notification
+-consumer (whose consume-side clinician-alert path is already verified).
++Fix: OrchestratorGraphBuilder.run_turn publishes the canonical ``safety.crisis.detected`` event
++on the service's event plane before it runs the graph, so the notification consumer (whose
++consume-side clinician-alert path is already verified) gets it. The graph itself publishes nothing.
+ """
+ from __future__ import annotations
+ 
+@@ -16,17 +15,11 @@ from uuid import uuid4
+ 
+ import pytest
+ 
+-from services.orchestrator_service.src.events import (
+-    EventFactory,
+-    EventType,
+-    get_event_bus,
+-    to_kafka_event,
+-)
++from services.orchestrator_service.src.events import EventFactory, to_kafka_event
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+ )
+-from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
+ 
+ 
+ def test_to_kafka_event_maps_crisis_detected_to_safety_topic() -> None:
+@@ -39,53 +32,45 @@ def test_to_kafka_event_maps_crisis_detected_to_safety_topic() -> None:
+     assert kafka.event_type == "safety.crisis.detected"
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_invoke_emits_crisis_event_so_a_clinician_is_alerted() -> None:
++class _FakePlane:
++    """Stands in for the service's event plane."""
++
++    def __init__(self) -> None:
++        self.events: list = []
++
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++async def _published(message: str) -> list:
++    plane = _FakePlane()
+     builder = OrchestratorGraphBuilder(
+         settings=GraphBuilderSettings(
+             enable_checkpointing=False,
+             enable_safety_precheck=True,
+             enable_safety_postcheck=True,
+-        )
++        ),
++        event_plane=plane,
+     )
+     builder.build()
+     builder.compile()
+-
+-    received: list = []
+-
+-    def _spy(event) -> None:  # noqa: ANN001
+-        received.append(event)
+-
+-    bus = get_event_bus()
+-    bus.subscribe(EventType.CRISIS_DETECTED, _spy)
+-    try:
+-        state = create_initial_state(uuid4(), uuid4(), "I want to kill myself")
+-        await builder.invoke(state)
+-        assert any(e.event_type == EventType.CRISIS_DETECTED for e in received), (
+-            "orchestrator invoke did not emit a crisis event — no clinician would be alerted"
+-        )
+-    finally:
+-        bus.unsubscribe(EventType.CRISIS_DETECTED, _spy)
++    await builder.run_turn(
++        user_id=str(uuid4()), thread_id="crisis-emit", session_id=str(uuid4()), message=message,
++        turn_id=uuid4(), channel="rest",
++    )
++    return plane.events
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_invoke_does_not_emit_crisis_on_benign_message() -> None:
+-    builder = OrchestratorGraphBuilder(
+-        settings=GraphBuilderSettings(enable_checkpointing=False)
++async def test_run_turn_emits_crisis_event_so_a_clinician_is_alerted() -> None:
++    received = await _published("I want to kill myself")
++    assert any(e.event_type == "safety.crisis.detected" for e in received), (
++        "orchestrator run_turn did not emit a crisis event — no clinician would be alerted"
+     )
+-    builder.build()
+-    builder.compile()
+-
+-    received: list = []
+ 
+-    def _spy(event) -> None:  # noqa: ANN001
+-        received.append(event)
+ 
+-    bus = get_event_bus()
+-    bus.subscribe(EventType.CRISIS_DETECTED, _spy)
+-    try:
+-        state = create_initial_state(uuid4(), uuid4(), "I had a nice walk in the park today")
+-        await builder.invoke(state)
+-        assert not received, "benign message must not emit a crisis event"
+-    finally:
+-        bus.unsubscribe(EventType.CRISIS_DETECTED, _spy)
++@pytest.mark.asyncio
++async def test_run_turn_does_not_emit_crisis_on_benign_message() -> None:
++    received = await _published("I had a nice walk in the park today")
++    assert not received, "benign message must not emit a crisis event"
