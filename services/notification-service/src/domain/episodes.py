@@ -2,17 +2,24 @@
 Solace-AI Notification Service - Crisis episodes, acknowledgement results and risk windows (MVP-082, IF-09).
 
 Plain records of slot 015: ids, codes, times and counters only. A display name, an address or message text must never
-be added to them.
+be added to them. ``decide_episode`` holds the rules that turn detections into episodes and pages (MVP-299, D-06).
 
 Architecture Layer: Domain
 """
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from enum import Enum
-from uuid import UUID
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+from solace_clinical import level_rank
+
+if TYPE_CHECKING:
+    from .crisis_paging import CrisisSignal
 
 
 @dataclass
@@ -51,6 +58,72 @@ class CrisisEpisode:
     def ref(self) -> str:
         """The short reference shown to clinicians."""
         return str(self.alert_id)[:8]
+
+
+class EpisodeAction(str, Enum):
+    """What one detection does to the episodes of its user. Only ``OPEN`` and ``ESCALATE`` request a page."""
+
+    OPEN = "open"
+    ESCALATE = "escalate"
+    FOLD = "fold"
+    DUPLICATE = "duplicate"
+    UPDATE = "update"
+
+
+def _merged(known: list[str], new: Iterable[str]) -> list[str]:
+    return sorted({*known, *new})
+
+
+def decide_episode(
+    latest: CrisisEpisode | None,
+    signal: CrisisSignal,
+    *,
+    now: datetime,
+    window_seconds: int,
+    max_repages: int,
+    duplicate_of: CrisisEpisode | None = None,
+) -> tuple[EpisodeAction, CrisisEpisode]:
+    """Decide what ``signal`` does and return the episode to store; the given episodes are not changed.
+
+    ``latest`` is the user's latest episode and ``duplicate_of`` the one that already holds this turn. A level above
+    the episode's ``max_level`` always requests a page: later for the same turn, on an open episode, and after an
+    acknowledgement, which it reopens so that the new page is re-paged and can be acknowledged. A resolved episode is
+    never paged again, so its rise goes to the open episode or a new one. The window slides with every detection;
+    when nobody acknowledged and all re-pages are used up, a new detection therefore starts a new page.
+    """
+    rank, window = level_rank(signal.level), timedelta(seconds=window_seconds)
+
+    def requested(episode: CrisisEpisode) -> tuple[EpisodeAction, CrisisEpisode]:
+        return EpisodeAction.ESCALATE, replace(
+            _joined(episode, signal, now), status="open", pages_requested=episode.pages_requested + 1, repage_count=0)
+
+    if duplicate_of is not None:
+        if rank <= level_rank(duplicate_of.max_level):
+            return EpisodeAction.DUPLICATE, replace(
+                duplicate_of, sources=_merged(duplicate_of.sources, [signal.source]),
+                categories=_merged(duplicate_of.categories, signal.categories))
+        if duplicate_of.status != "resolved":
+            return requested(duplicate_of)
+    if latest is None or latest.status == "resolved" or now - latest.last_event_at > window:
+        return EpisodeAction.OPEN, CrisisEpisode(
+            alert_id=uuid4(), user_id=signal.user_id, opened_at=now, last_event_at=now, max_level=signal.level,
+            correlation_ids=[signal.correlation_id], sources=[signal.source], categories=_merged([], signal.categories),
+            pages_requested=1, first_detected_at=signal.detected_at)
+    if rank > level_rank(latest.max_level):
+        return requested(latest)
+    if latest.status == "acknowledged":
+        return EpisodeAction.UPDATE, _joined(latest, signal, now)
+    if latest.repage_count >= max_repages and now - (latest.last_paged_at or latest.opened_at) > window:
+        return requested(latest)
+    return EpisodeAction.FOLD, _joined(latest, signal, now)
+
+
+def _joined(episode: CrisisEpisode, signal: CrisisSignal, now: datetime) -> CrisisEpisode:
+    """``episode`` with the turn, source, categories and level of ``signal`` added."""
+    return replace(
+        episode, last_event_at=now, max_level=max(episode.max_level, signal.level, key=level_rank),
+        correlation_ids=list(dict.fromkeys([*episode.correlation_ids, signal.correlation_id])),
+        sources=_merged(episode.sources, [signal.source]), categories=_merged(episode.categories, signal.categories))
 
 
 class AckOutcome(str, Enum):

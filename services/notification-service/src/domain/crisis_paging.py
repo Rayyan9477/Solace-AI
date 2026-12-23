@@ -1,0 +1,538 @@
+"""
+Solace-AI Notification Service - Crisis paging (IF-09, MVP-011, MVP-064, MVP-151, MVP-299).
+
+One detection becomes one decision about an episode (``decide_episode``), and a decision that requests a page is
+delivered once inline: care team, then the on-call clinicians and the fallback mailbox, one bounded attempt each. A
+page that reached no clinician stays pending in the store and is retried by ``retry_pending_pages``, so an unreachable
+clinician never holds up the event consumer. An update about an acknowledged episode is retried the same way: it is
+owed until a clinician has it. The worst case of ``handle_detection`` is one roster lookup and two
+tiers, about 20 s; the consumer cancels a handler after 30 s.
+
+Logs name the alert reference, the recipient role and error types; never an address, a user id or event text.
+
+Architecture Layer: Domain
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Protocol
+from uuid import UUID
+
+import structlog
+
+from solace_clinical import CATEGORIES, level_rank, parse_escalation_reason
+from solace_common.enums import CrisisLevel
+
+from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS
+from .alert_settings import AlertSettings
+from .channels import ChannelType, DeliveryResult
+from .episodes import CrisisEpisode, EpisodeAction, decide_episode
+from .recipients import AlertRecipient, CareTeam, Clinician, RosterUnavailable
+from .templates import RenderedTemplate, TemplateType, _one_line
+
+if TYPE_CHECKING:
+    from solace_events.schemas import (
+        BaseEvent,
+        CrisisDetectedEvent,
+        EscalationTriggeredEvent,
+        SafetyAssessmentEvent,
+    )
+
+    from ..infrastructure.crisis_alert_repository import CrisisAlertRepository
+    from ..infrastructure.delivery_repository import DeliveryRepository
+
+logger = structlog.get_logger(__name__)
+
+CRISIS_DELIVERY_TIMEOUT_SECONDS = 8.0
+CRISIS_PAGE_RETRY_SWEEP_SECONDS = 15
+# A pending page or an owed update is tried in every sweep at first, then less often but for as long as it is waiting.
+# The slow interval stays under the 5 minute window of the CrisisAlertDeliveryFailed rule, so the alert keeps firing.
+FAST_RETRY_PERIOD_SECONDS = 300
+SLOW_RETRY_INTERVAL_SECONDS = 180
+MAX_CONCURRENT_RETRIES = 4
+_MAX_LISTED = 10_000
+ACK_TOKEN_TTL_SECONDS = 86_400
+ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
+
+NONE_REPORTED = "none reported"
+NOT_CLASSIFIED = "not classified (open the patient record)"
+
+_CHANNEL = ChannelType.EMAIL
+_UPDATE = 0  # stands for the update mail among the page numbers, which start at 1
+_NEVER = datetime.min.replace(tzinfo=UTC)
+# The patient chose these values; each one is cut on its own, so a long name never costs the clinician the contact.
+_NAME_LENGTH, _EMAIL_LENGTH, _PHONE_LENGTH = 80, 254, 32
+
+
+@dataclass(frozen=True)
+class CrisisSignal:
+    """One HIGH or CRITICAL detection, reduced to ids, codes and times.
+
+    ``indicators_dropped`` is true when the producer sent something that is not a category code. It may be message
+    text, so it is only counted, but "none reported" would then be wrong.
+    """
+
+    user_id: UUID
+    level: str
+    correlation_id: UUID
+    source: str
+    categories: tuple[str, ...]
+    detected_at: datetime
+    event_id: UUID
+    indicators_dropped: bool = False
+
+    @classmethod
+    def from_crisis_event(cls, event: CrisisDetectedEvent) -> CrisisSignal | None:
+        """``None`` below HIGH."""
+        return cls._from_event(event, event.crisis_level, event.trigger_indicators)
+
+    @classmethod
+    def from_escalation_event(cls, event: EscalationTriggeredEvent) -> CrisisSignal | None:
+        """``None`` below HIGH. A reason that is not in the IF-06 format is free text and counts as dropped."""
+        parsed = parse_escalation_reason(event.escalation_reason)
+        if parsed is not None:
+            return cls._from_event(event, event.priority, parsed[2])
+        return cls._from_event(event, event.priority, (), dropped=int(bool(event.escalation_reason.strip())))
+
+    @classmethod
+    def from_assessment_event(cls, event: SafetyAssessmentEvent) -> CrisisSignal | None:
+        """``None`` below HIGH."""
+        return cls._from_event(event, event.risk_level, [factor.evidence for factor in event.risk_factors])
+
+    @classmethod
+    def _from_event(cls, event: BaseEvent, raw_level: str, indicators: Iterable[str], *,
+                    dropped: int = 0) -> CrisisSignal | None:
+        level = CrisisLevel.from_string(raw_level)
+        if level_rank(level) < level_rank(CrisisLevel.HIGH):
+            return None
+        values = list(indicators)
+        dropped += sum(value not in CATEGORIES for value in values)
+        if dropped:
+            logger.info("crisis_indicators_dropped", dropped_indicators=dropped)
+        detected_at = event.metadata.timestamp
+        return cls(
+            user_id=event.user_id, level=level.value, correlation_id=event.metadata.correlation_id,
+            source=event.metadata.source_service, categories=tuple(sorted(CATEGORIES.intersection(values))),
+            detected_at=detected_at if detected_at.tzinfo else detected_at.replace(tzinfo=UTC),
+            event_id=event.metadata.event_id, indicators_dropped=dropped > 0)
+
+
+@dataclass(frozen=True)
+class PageOutcome:
+    """What one detection led to. Both counts are empty for a detection that sent nothing."""
+
+    alert_id: UUID
+    action: EpisodeAction
+    clinician_deliveries: int
+    fallback_delivered: bool
+
+
+class Roster(Protocol):
+    """The part of ``RosterClient`` the pager uses."""
+
+    async def on_call(self) -> list[Clinician]: ...
+
+    async def care_team(self, user_id: UUID) -> CareTeam: ...
+
+
+class Notifier(Protocol):
+    """The part of ``NotificationService`` the pager uses."""
+
+    def render(self, template_type: TemplateType, variables: Mapping[str, Any]) -> RenderedTemplate: ...
+
+    async def deliver_one(self, channel_type: ChannelType, target: str, rendered: RenderedTemplate, *,
+                          timeout_seconds: float, metadata: Mapping[str, Any] | None = None) -> DeliveryResult: ...
+
+
+@dataclass(frozen=True)
+class _People:
+    """The roster at the start of a pass. ``team`` is ``None`` when its lookup failed."""
+
+    team: CareTeam | None
+    care_team: list[AlertRecipient]
+    on_call: list[AlertRecipient]
+    backups: list[AlertRecipient]
+    errors: list[Exception]
+
+    @property
+    def primary(self) -> list[AlertRecipient]:
+        return self.care_team or self.on_call
+
+    def named(self, user_id: UUID | None) -> list[AlertRecipient]:
+        everyone = [*self.care_team, *self.on_call, *self.backups]
+        return [r for r in everyone if user_id is not None and r.user_id == user_id][:1]
+
+
+@dataclass(frozen=True)
+class _Mail:
+    """One message for several recipients. ``page_seq`` is ``None`` for an update, which has no link."""
+
+    episode: CrisisEpisode
+    page_seq: int | None
+    variables: Mapping[str, str] = field(repr=False)  # may hold the patient's name
+
+
+@dataclass
+class _Result:
+    """``errors`` are the unexpected ones; a failed delivery is not an error."""
+
+    clinicians: int = 0
+    fallback: bool = False
+    errors: list[Exception] = field(default_factory=list)
+
+
+class CrisisPager:
+    """Turns detections into episodes and pages, and retries the pages and updates that reached no clinician.
+
+    The delivery records make a retry skip who already has the page, but they are not a lock, so ``_in_flight`` keeps
+    two passes of this process off the same page. Across replicas a page can be sent twice; it is never lost. Updates
+    have no such record per recipient; ``_updated`` remembers it here, and a restart can repeat one mail.
+    """
+
+    def __init__(
+        self,
+        *,
+        episodes: CrisisAlertRepository,
+        deliveries: DeliveryRepository,
+        roster: Roster,
+        notifier: Notifier,
+        settings: AlertSettings,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._episodes = episodes
+        self._deliveries = deliveries
+        self._roster = roster
+        self._notifier = notifier
+        self._settings = settings
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._in_flight: set[tuple[UUID, int]] = set()
+        self._last_tried: dict[tuple[UUID, int], datetime] = {}
+        self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
+
+    @property
+    def settings(self) -> AlertSettings:
+        return self._settings
+
+    async def handle_detection(self, signal: CrisisSignal) -> PageOutcome:
+        """Store the decision about ``signal`` and send what it asks for, once.
+
+        A failed delivery is an outcome, not an error: the page or update is left to the sweep. Unexpected errors are
+        raised after every recipient was tried. A second run for the same event is a duplicate and sends nothing.
+        """
+        reserved: tuple[UUID, int] | None = None
+        try:
+            async with self._episodes.transaction() as tx:
+                await self._episodes.lock_user(tx, signal.user_id)
+                known = await self._episodes.find_by_correlation(tx, signal.user_id, signal.correlation_id)
+                latest = await self._episodes.latest_for_user(tx, signal.user_id)
+                now = self._clock()
+                action, episode = decide_episode(
+                    latest, signal, now=now, window_seconds=self._settings.alert_coalesce_seconds,
+                    max_repages=self._settings.max_repages, duplicate_of=known)
+                # Reserved before the commit makes the page visible to the sweep.
+                if action in (EpisodeAction.OPEN, EpisodeAction.ESCALATE):
+                    reserved = (episode.alert_id, episode.pages_requested)
+                elif (action is EpisodeAction.UPDATE and (episode.alert_id, _UPDATE) not in self._in_flight
+                        and not self._covered(episode, episode.last_update_sent_at)):
+                    reserved = (episode.alert_id, _UPDATE)
+                if reserved is not None:
+                    self._in_flight.add(reserved)
+                await (self._episodes.insert if action is EpisodeAction.OPEN else self._episodes.save)(tx, episode)
+            logger.info("crisis_detection_handled", alert_ref=episode.ref, action=action.value,
+                        event_id=str(signal.event_id))
+            if reserved is None:
+                return PageOutcome(episode.alert_id, action, 0, False)
+            if action is EpisodeAction.UPDATE:
+                result = await self._deliver_update(episode)
+            else:
+                nothing_sent = action is EpisodeAction.OPEN and not signal.indicators_dropped
+                result = await self._deliver_page(episode, without_codes=NONE_REPORTED if nothing_sent else NOT_CLASSIFIED)
+        finally:
+            if reserved is not None:
+                self._in_flight.discard(reserved)
+        if result.errors:
+            raise result.errors[0]
+        return PageOutcome(episode.alert_id, action, result.clinicians, result.fallback)
+
+    async def retry_pending_pages(self) -> int:
+        """Give every pending page and owed update that is due one more pass; return how many reached a clinician.
+
+        Pages go first: an update is about a crisis that a clinician has already taken over. A page that fails while
+        this runs waits for the next sweep, so no update starts after ``CRISIS_PAGE_RETRY_SWEEP_SECONDS`` of updates;
+        the next sweep goes on with the ones that waited longest. Never raises.
+        """
+        waiting: dict[tuple[UUID, int], CrisisEpisode] = {}
+        complete = True
+        for listing in (self._pending_pages, self._owed_updates):
+            try:
+                waiting.update(await listing())
+            except Exception as exc:
+                complete = False
+                logger.error("crisis_page_sweep_failed", error_type=type(exc).__name__)
+        if complete:
+            self._last_tried = {key: at for key, at in self._last_tried.items() if key in waiting}
+            alive = {alert_id for alert_id, _ in (*waiting, *self._in_flight)}
+            self._updated = {alert_id: sent for alert_id, sent in self._updated.items() if alert_id in alive}
+        now = self._clock()
+        due = [key for key, episode in waiting.items() if self._retry_due(key, episode, now)]
+        due.sort(key=lambda key: self._last_tried.get(key, _NEVER))
+        slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
+        pages = await asyncio.gather(*(
+            self._retry(key, waiting[key].ref, slots) for key in due if key[1] != _UPDATE))
+        stop_at = time.monotonic() + CRISIS_PAGE_RETRY_SWEEP_SECONDS
+        updates = await asyncio.gather(*(
+            self._retry(key, waiting[key].ref, slots, stop_at=stop_at) for key in due if key[1] == _UPDATE))
+        return sum(pages) + sum(updates)
+
+    async def _pending_pages(self) -> dict[tuple[UUID, int], CrisisEpisode]:
+        return {(e.alert_id, e.pages_requested): e for e in await self._episodes.pending_pages(limit=_MAX_LISTED)}
+
+    async def _owed_updates(self) -> dict[tuple[UUID, int], CrisisEpisode]:
+        acknowledged = await self._episodes.list_episodes(statuses=["acknowledged"], limit=_MAX_LISTED)
+        return {(e.alert_id, _UPDATE): e for e in acknowledged if self._update_owed(e)}
+
+    def _update_owed(self, episode: CrisisEpisode) -> bool:
+        """True when a detection after the acknowledgement asked for an update that no clinician got."""
+        return (episode.status == "acknowledged" and episode.last_event_at > (episode.acknowledged_at or _NEVER)
+                and not self._covered(episode, episode.last_update_sent_at))
+
+    def _covered(self, episode: CrisisEpisode, sent_at: datetime | None) -> bool:
+        """True when an update sent at ``sent_at`` also stands for the latest detection: one per window (D-06)."""
+        window = timedelta(seconds=self._settings.alert_coalesce_seconds)
+        return sent_at is not None and episode.last_event_at - sent_at <= window
+
+    def _retry_due(self, key: tuple[UUID, int], episode: CrisisEpisode, now: datetime) -> bool:
+        requested_at = episode.last_event_at if key[1] == _UPDATE else episode.last_paged_at or episode.opened_at
+        if now - requested_at < timedelta(seconds=FAST_RETRY_PERIOD_SECONDS):
+            return True
+        return now - self._last_tried.get(key, _NEVER) >= timedelta(seconds=SLOW_RETRY_INTERVAL_SECONDS)
+
+    async def _retry(self, key: tuple[UUID, int], alert_ref: str, slots: asyncio.Semaphore, *,
+                     stop_at: float | None = None) -> bool:
+        """One more pass, or none when its turn comes after ``stop_at`` (monotonic). True: a clinician has it."""
+        async with slots:
+            if stop_at is not None and time.monotonic() >= stop_at:
+                return False
+            alert_id, number = key
+            if any(in_flight == alert_id for in_flight, _ in self._in_flight):
+                return False
+            self._in_flight.add(key)
+            try:
+                # The listing can be minutes old by now.
+                episode = await self._episodes.get(alert_id)
+                if episode is None:
+                    return False
+                if number == _UPDATE:
+                    if not self._update_owed(episode):
+                        return False
+                    result = await self._deliver_update(episode)
+                else:
+                    if (episode.status == "resolved" or episode.pages_requested != number
+                            or episode.page_count >= episode.pages_requested):
+                        return False
+                    result = await self._deliver_page(episode, without_codes=NOT_CLASSIFIED)
+                for error in result.errors:
+                    self._log_retry_error(alert_ref, error)
+                return result.clinicians > 0
+            except Exception as exc:
+                # Nobody else sees that this pass broke off, so the counter has to raise the alert.
+                _count_failed()
+                self._log_retry_error(alert_ref, exc)
+                return False
+            finally:
+                self._in_flight.discard(key)
+
+    @staticmethod
+    def _log_retry_error(alert_ref: str, error: Exception) -> None:
+        logger.error("crisis_page_retry_failed", alert_ref=alert_ref, error_type=type(error).__name__)
+
+    async def _deliver_page(self, episode: CrisisEpisode, *, without_codes: str) -> _Result:
+        """One pass of page ``pages_requested``: the primary tier, and when no clinician has it, everybody else."""
+        page = (episode.alert_id, episode.pages_requested)
+        self._last_tried[page] = self._clock()
+        people = await self._look_up(episode.user_id)
+        first = people.primary
+        if episode.status == "open" and episode.acknowledged_at is not None:
+            # A rise reopened it: also tell who had taken it over (crisis-review F9).
+            first = [*first, *people.named(episode.acknowledged_by)]
+            if episode.max_level == CrisisLevel.CRITICAL.value:
+                first = [*first, *people.on_call]
+        first = _once(first)
+        second = _once([*people.on_call, *self._fallback()], already=first)
+        mail = _Mail(episode, episode.pages_requested, _content(episode, people.team, without_codes))
+        result = await self._send_in_tiers(mail, first, second, people.errors)
+        if not result.clinicians:
+            logger.error("crisis_page_pending", alert_ref=episode.ref, page_seq=mail.page_seq,
+                         fallback_delivered=result.fallback)
+            return result
+        now = self._clock()
+        await self._episodes.mark_page_complete(episode.alert_id, page_seq=episode.pages_requested, paged_at=now)
+        self._last_tried.pop(page, None)
+        if episode.page_count == 0:
+            detected_at = episode.first_detected_at or episode.opened_at
+            CRISIS_ALERT_LATENCY_SECONDS.observe(max(0.0, (now - detected_at).total_seconds()))
+        return result
+
+    async def _deliver_update(self, episode: CrisisEpisode) -> _Result:
+        """Tell a clinician that the crisis goes on after the acknowledgement.
+
+        Who acknowledged comes first, or the primary tier when that is unknown; when none of them gets it, everybody
+        else. An update that reached no clinician is not marked as sent, so the sweep and the next detection try again.
+        """
+        self._last_tried[episode.alert_id, _UPDATE] = self._clock()
+        people = await self._look_up(episode.user_id)
+        first = _once(people.named(episode.acknowledged_by) or people.primary)
+        second = _once([*people.primary, *people.on_call, *self._fallback()], already=first)
+        mail = _Mail(episode, None, _content(episode, people.team, NOT_CLASSIFIED))
+        result = await self._send_in_tiers(mail, first, second, people.errors)
+        if not result.clinicians:
+            logger.error("crisis_update_undelivered", alert_ref=episode.ref, fallback_delivered=result.fallback)
+            return result
+        await self._episodes.mark_update_sent(episode.alert_id, now=self._clock())
+        self._last_tried.pop((episode.alert_id, _UPDATE), None)
+        self._updated.pop(episode.alert_id, None)
+        return result
+
+    async def _look_up(self, user_id: UUID) -> _People:
+        team, on_call = await asyncio.gather(
+            self._roster.care_team(user_id), self._roster.on_call(), return_exceptions=True)
+        errors = [e for e in (team, on_call) if isinstance(e, Exception) and not isinstance(e, RosterUnavailable)]
+        team = None if isinstance(team, BaseException) else team
+        on_call = [] if isinstance(on_call, BaseException) else on_call
+        return _People(
+            team=team,
+            care_team=_recipients(team.clinicians if team else (), "care_team"),
+            on_call=_recipients((c for c in on_call if not c.is_backup), "on_call"),
+            backups=_recipients((c for c in on_call if c.is_backup), "backup"),
+            errors=errors)
+
+    def _fallback(self) -> list[AlertRecipient]:
+        address = self._settings.fallback_oncall_email.strip()
+        return [AlertRecipient(address=address, role="fallback")] if address else []
+
+    async def _send_in_tiers(self, mail: _Mail, first: list[AlertRecipient], second: list[AlertRecipient],
+                             errors: list[Exception]) -> _Result:
+        """``first``, and ``second`` only when no clinician in ``first`` has the mail."""
+        result = _Result(errors=errors)
+        await self._send_to_all(mail, first, result)
+        if not result.clinicians:
+            await self._send_to_all(mail, second, result)
+        if all(recipient.role == "fallback" for recipient in [*first, *second]):
+            # Without a clinician to try nothing fails, so this keeps CrisisAlertDeliveryFailed firing.
+            _count_failed()
+        return result
+
+    async def _send_to_all(self, mail: _Mail, recipients: list[AlertRecipient], result: _Result) -> None:
+        """Send to every recipient at once and add up; one recipient's unexpected error does not stop the others."""
+        sent = await asyncio.gather(*(self._send(mail, recipient) for recipient in recipients), return_exceptions=True)
+        for recipient, delivered in zip(recipients, sent, strict=True):
+            if isinstance(delivered, Exception):
+                result.errors.append(delivered)
+            elif delivered is True and recipient.role == "fallback":
+                result.fallback = True
+            elif delivered is True:
+                result.clinicians += 1
+
+    async def _send(self, mail: _Mail, recipient: AlertRecipient) -> bool:
+        """One attempt to one recipient, or none when they already have this page or update. True: they have it."""
+        episode, is_page = mail.episode, mail.page_seq is not None
+        kind = "crisis_page" if is_page else "crisis_update"
+        template = TemplateType.CRISIS_ALERT if is_page else TemplateType.CRISIS_UPDATE
+        if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(recipient.hash)):
+            return True
+        try:
+            claim = await self._deliveries.claim(
+                kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
+                page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
+                subject_user_id=episode.user_id, now=self._clock())
+            if claim.already_delivered:
+                return True
+            variables = dict(mail.variables)
+            if is_page:
+                variables["ack_url"] = await self._ack_url(episode, recipient)
+            rendered = self._notifier.render(template, variables)
+            started = time.monotonic()
+            result = await self._notifier.deliver_one(
+                _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
+        except Exception:
+            _count_failed()
+            raise
+        duration_ms = int((time.monotonic() - started) * 1000)
+        reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
+        outcome = reached if result.success else "failed"
+        CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
+        logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
+                    outcome=outcome, error_type=result.error_message)
+        if result.success and not is_page:
+            self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
+        await self._deliveries.record_attempt(
+            claim, delivered=result.success, error_code=result.error_message, duration_ms=duration_ms,
+            now=self._clock(), external_message_id=result.message_id)
+        return result.success
+
+    async def _ack_url(self, episode: CrisisEpisode, recipient: AlertRecipient) -> str:
+        token = await self._episodes.issue_ack_token(
+            episode.alert_id, recipient_hash=recipient.hash, now=self._clock(), ttl_seconds=ACK_TOKEN_TTL_SECONDS)
+        return self._settings.ack_base_url.rstrip("/") + ACK_PATH + token
+
+
+def _count_failed() -> None:
+    CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=_CHANNEL.value).inc()
+
+
+def _recipients(clinicians: Iterable[Clinician], role: Any) -> list[AlertRecipient]:
+    """The clinicians that have an address; the others cannot be paged and do not make a tier."""
+    return [AlertRecipient(address=c.email, role=role, user_id=c.user_id, phone_e164=c.phone_e164)
+            for c in clinicians if c.email]
+
+
+def _once(recipients: Iterable[AlertRecipient], *, already: Iterable[AlertRecipient] = ()) -> list[AlertRecipient]:
+    """``recipients`` with each address once, without those in ``already``."""
+    seen, unique = {recipient.hash for recipient in already}, []
+    for recipient in recipients:
+        if recipient.hash not in seen:
+            seen.add(recipient.hash)
+            unique.append(recipient)
+    return unique
+
+
+def _content(episode: CrisisEpisode, team: CareTeam | None, without_codes: str) -> dict[str, str]:
+    """The lines a page and an update share. ``without_codes`` is the text when the episode has no category."""
+    if episode.first_detected_at is not None:
+        detected_at = _utc_text(episode.first_detected_at)
+    else:
+        detected_at = f"{_utc_text(episode.opened_at)} (when the alert was opened; the detection time is unknown)"
+    return {
+        "level": episode.max_level,
+        "categories": ", ".join(episode.categories) or without_codes,
+        "sources": ", ".join(episode.sources),
+        "detected_at": detected_at,
+        "alert_id": str(episode.alert_id),
+        "alert_ref": episode.ref,
+        "patient_line": _patient_line(team),
+        "page_note": "",
+    }
+
+
+def _patient_line(team: CareTeam | None) -> str:
+    """The patient's identity, only with crisis-contact consent (D-12)."""
+    if team is None:
+        return "Patient identity unavailable (lookup failed)"
+    if not team.crisis_contact_consent:
+        return "Not shared (no crisis-contact consent)"
+    parts = [_cut(team.display_name, _NAME_LENGTH), _cut(team.contact_email, _EMAIL_LENGTH),
+             _cut(team.contact_phone_e164, _PHONE_LENGTH)]
+    return ", ".join(part for part in parts if part) or "Shared, but no name or contact is on record"
+
+
+def _cut(value: str | None, length: int) -> str:
+    text = _one_line(value or "")
+    return text if len(text) <= length else text[: length - 3] + "..."
+
+
+def _utc_text(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
