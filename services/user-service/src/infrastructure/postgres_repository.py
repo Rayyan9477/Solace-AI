@@ -25,7 +25,13 @@ import structlog
 from solace_infrastructure.database import ConnectionPoolManager
 
 from ..domain.entities import User, UserPreferences
-from ..domain.value_objects import AccountStatus, ConsentRecord, ConsentType, UserRole
+from ..domain.value_objects import (
+    AccountStatus,
+    ClinicianContact,
+    ConsentRecord,
+    ConsentType,
+    UserRole,
+)
 from .repository import (
     ConsentRepository,
     DuplicateEntityError,
@@ -414,6 +420,58 @@ class PostgresUserRepository(UserRepository):
             row = await conn.fetchrow(query, patient_id)
             return row["clinician_id"] if row else None
 
+    async def list_on_call_roster(self) -> list[ClinicianContact]:
+        """The on-call roster from PostgreSQL, primaries first."""
+        query = f"""
+            SELECT id, display_name, email, phone_number, role, is_backup FROM {self._table}
+            WHERE deleted_at IS NULL
+              AND status = $1
+              AND role = $2
+              AND is_on_call = true
+            ORDER BY is_backup, created_at, id
+        """
+        async with self._acquire() as conn:
+            rows = await conn.fetch(query, AccountStatus.ACTIVE.value, UserRole.CLINICIAN.value)
+            return [self._row_to_contact(row) for row in rows]
+
+    async def list_care_team(self, patient_id: UUID) -> list[ClinicianContact]:
+        """The clinicians assigned to a patient from PostgreSQL, primaries first."""
+        query = f"""
+            SELECT u.id, u.display_name, u.email, u.phone_number, u.role, u.is_backup
+            FROM {self._schema}.clinician_patient_assignments a
+            JOIN {self._table} u ON u.id = a.clinician_id
+            WHERE a.patient_id = $1
+              AND u.deleted_at IS NULL
+              AND u.status = $2
+              AND u.role = $3
+            ORDER BY u.is_backup, a.assigned_at, u.id
+        """
+        async with self._acquire() as conn:
+            rows = await conn.fetch(query, patient_id, AccountStatus.ACTIVE.value, UserRole.CLINICIAN.value)
+            return [self._row_to_contact(row) for row in rows]
+
+    async def set_on_call_flags(self, user_id: UUID, *, on_call: bool, backup: bool) -> bool:
+        """Write both on-call flags in one statement; leaving on-call clears the backup flag."""
+        query = f"""
+            UPDATE {self._table} SET is_on_call = $2, is_backup = $3, updated_at = NOW()
+            WHERE id = $1 AND deleted_at IS NULL
+        """
+        async with self._acquire() as conn:
+            result = await conn.execute(query, user_id, on_call, on_call and backup)
+            return result == "UPDATE 1"
+
+    @staticmethod
+    def _row_to_contact(row: asyncpg.Record) -> ClinicianContact:
+        """Convert a roster or care-team row to a ClinicianContact."""
+        return ClinicianContact(
+            user_id=row["id"],
+            display_name=row["display_name"],
+            email=row["email"],
+            phone_e164=row["phone_number"],
+            role=row["role"],
+            is_backup=row["is_backup"],
+        )
+
     def _row_to_entity(self, row: dict[str, Any]) -> User:
         """Convert a database row to a User entity."""
         return User(
@@ -631,6 +689,17 @@ class PostgresConsentRepository(ConsentRepository):
             if row is None:
                 return None
             return self._row_to_entity(dict(row))
+
+    async def has_active_consent(self, user_id: UUID, consent_type: ConsentType) -> bool:
+        """Whether the user's latest record of this type grants consent (a tie counts as revoked)."""
+        query = f"""
+            SELECT granted FROM {self._table}
+            WHERE user_id = $1 AND consent_type = $2
+            ORDER BY granted_at DESC, granted ASC
+            LIMIT 1
+        """
+        async with self._acquire() as conn:
+            return await conn.fetchval(query, user_id, consent_type.value) is True
 
     def _row_to_entity(self, row: dict[str, Any]) -> ConsentRecord:
         """Convert a database row to a ConsentRecord entity."""

@@ -15,7 +15,9 @@ from src.domain.entities import User, UserPreferences
 from src.domain.value_objects import (
     UserRole,
     AccountStatus,
+    ClinicianContact,
     ConsentRecord,
+    ConsentType,
 )
 from src.infrastructure.repository import (
     UserRepository,
@@ -40,6 +42,7 @@ class InMemoryUserRepository(UserRepository):
         self._users: dict[UUID, User] = {}
         self._users_by_email: dict[str, UUID] = {}
         self._assignments: dict[UUID, set[UUID]] = {}  # clinician_id -> set of patient_ids
+        self._backup: set[UUID] = set()  # users.is_backup, which the User entity does not carry
         self._lock = asyncio.Lock()
 
     async def save(self, user: User) -> User:
@@ -218,6 +221,42 @@ class InMemoryUserRepository(UserRepository):
                 return clinician_id
         return None
 
+    def _contacts(self, users: list[User]) -> list[ClinicianContact]:
+        """ACTIVE, undeleted clinicians as contacts, primaries first."""
+        contacts = [
+            ClinicianContact(
+                user_id=u.user_id, display_name=u.display_name, email=u.email, phone_e164=u.phone_number,
+                role=u.role.value, is_backup=u.user_id in self._backup,
+            )
+            for u in users
+            if u.deleted_at is None and u.status == AccountStatus.ACTIVE and u.role == UserRole.CLINICIAN
+        ]
+        return sorted(contacts, key=lambda c: c.is_backup)
+
+    async def list_on_call_roster(self) -> list[ClinicianContact]:
+        """The on-call roster, primaries first."""
+        return self._contacts([u for u in self._users.values() if u.is_on_call])
+
+    async def list_care_team(self, patient_id: UUID) -> list[ClinicianContact]:
+        """The clinicians assigned to a patient, primaries first."""
+        return self._contacts([
+            self._users[clinician_id] for clinician_id, patients in self._assignments.items()
+            if patient_id in patients and clinician_id in self._users
+        ])
+
+    async def set_on_call_flags(self, user_id: UUID, *, on_call: bool, backup: bool) -> bool:
+        """Write both on-call flags; leaving on-call clears the backup flag."""
+        async with self._lock:
+            user = self._users.get(user_id)
+            if user is None or user.deleted_at is not None:
+                return False
+            user.is_on_call = on_call
+            if on_call and backup:
+                self._backup.add(user_id)
+            else:
+                self._backup.discard(user_id)
+            return True
+
     # --- Testing Utilities ---
 
     def clear(self) -> None:
@@ -225,6 +264,7 @@ class InMemoryUserRepository(UserRepository):
         self._users.clear()
         self._users_by_email.clear()
         self._assignments.clear()
+        self._backup.clear()
 
     async def search_users(self, query: str, limit: int = 20) -> list[User]:
         """
@@ -342,6 +382,13 @@ class InMemoryConsentRepository(ConsentRepository):
     async def get_by_id(self, consent_id: UUID) -> ConsentRecord | None:
         """Get consent record by ID."""
         return self._consents_by_id.get(consent_id)
+
+    async def has_active_consent(self, user_id: UUID, consent_type: ConsentType) -> bool:
+        """Whether the user's latest record of this type grants consent (a tie counts as revoked)."""
+        records = [r for r in self._consents.get(user_id, []) if r.consent_type == consent_type]
+        if not records:
+            return False
+        return max(records, key=lambda r: (r.granted_at, not r.granted)).granted
 
     # --- Testing Utilities ---
 

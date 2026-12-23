@@ -18,7 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from ..domain.entities import User, UserPreferences
-from ..domain.value_objects import ConsentRecord
+from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType
 
 logger = structlog.get_logger(__name__)
 
@@ -306,6 +306,36 @@ class UserRepository(ABC):
         """Get the clinician assigned to a patient, if any."""
         pass
 
+    @abstractmethod
+    async def list_on_call_roster(self) -> list[ClinicianContact]:
+        """
+        The on-call roster: ACTIVE, undeleted clinicians who are on call, primaries before backups.
+
+        A failed read raises; it never looks like an empty roster (MVP-103).
+        """
+        pass
+
+    @abstractmethod
+    async def list_care_team(self, patient_id: UUID) -> list[ClinicianContact]:
+        """
+        The ACTIVE, undeleted clinicians assigned to a patient, primaries before backups.
+
+        A failed read raises; it never looks like an empty care team (MVP-103).
+        """
+        pass
+
+    @abstractmethod
+    async def set_on_call_flags(self, user_id: UUID, *, on_call: bool, backup: bool) -> bool:
+        """
+        Write the on-call and backup flags together (MVP-105). Someone off call is never a backup.
+
+        The caller checks the role.
+
+        Returns:
+            True if written, False if the user does not exist or is deleted
+        """
+        pass
+
 
 class UserPreferencesRepository(ABC):
     """
@@ -411,6 +441,16 @@ class ConsentRepository(ABC):
 
         Returns:
             Consent record or None
+        """
+        pass
+
+    @abstractmethod
+    async def has_active_consent(self, user_id: UUID, consent_type: ConsentType) -> bool:
+        """
+        Whether the user's latest record of this type grants consent.
+
+        Call it inside ``acting_as_user(user_id)``: consent is under per-user RLS. Without a record, or when a
+        grant and a revocation carry the same timestamp, the answer is False.
         """
         pass
 

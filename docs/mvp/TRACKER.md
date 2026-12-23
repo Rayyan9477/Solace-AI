@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 239 | 7 | 0 | 1 | 87 | 0 | 0 | 334 |
+| Tasks | 239 | 6 | 0 | 1 | 88 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 17 / 34 | 4 / 35 | 8 | 0 |
+| W1 | 17 / 34 | 5 / 35 | 7 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -39,13 +39,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-11 | 1 / 21 |
 | WS-12 | 5 / 19 |
 | WS-13 | 5 / 19 |
-| WS-14 | 5 / 22 |
+| WS-14 | 6 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 28 partly done.
+**Register entries:** 75 of 351 covered entries fixed (all their tasks done); 29 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -216,7 +216,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-12.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1210-the-if-06-check-contract-turn-id-mapped-session-id-categories-and-shared-resources) | The IF-06 /check contract: turn id, mapped session id, categories and shared resources | high | safety-critical | Opus | no | WS-12.9 | MVP-087 | `todo` |  |
 | [WS-13.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1311-health-that-reflects-the-real-channel-registry) | Health that reflects the real channel registry | medium | standard | Sonnet | no | WS-13.10 | MVP-153 | `todo` |  |
 | [WS-14.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-146-verification-email-reaches-notification-with-a-service-token-and-a-complete-link-tokens-are-hashed-single-use-and-expiring) | Verification email reaches notification with a service token and a complete link; tokens are hashed, single-use and expiring | blocker | security-critical | Opus | yes | WS-14.5 | MVP-035, MVP-230 | `todo` |  |
-| [WS-14.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-148-service-only-roster-and-care-team-api-if-08-admin-only-on-call-and-assignment-management) | Service-only roster and care-team API (IF-08); admin-only on-call and assignment management | high | safety-critical | Opus | yes | WS-14.5 | MVP-103, MVP-105 | `in-progress` | cloud lane 2026-12-22 (worktree) |
+| [WS-14.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-148-service-only-roster-and-care-team-api-if-08-admin-only-on-call-and-assignment-management) | Service-only roster and care-team API (IF-08); admin-only on-call and assignment management | high | safety-critical | Opus | yes | WS-14.5 | MVP-103, MVP-105 | `done` | tree 41f9e67; 3 fix round(s); user-service 423, realinfra accounts 19, contracts 9 passed |
 | [WS-10.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-107-supervisor-llm-intent-on-every-non-crisis-turn-llm-crisis-routed-to-the-crisis-path-no-personality-on-crisis) | Supervisor: LLM intent on every non-crisis turn, LLM crisis routed to the crisis path, no personality on crisis | blocker | safety-critical | Opus | no | WS-10.5 | MVP-023, MVP-024, MVP-173, MVP-295 | `todo` |  |
 | [WS-10.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-108-safety-postcheck-never-inverts-protective-text-and-replaces-harmful-replies-whole) | Safety postcheck never inverts protective text and replaces harmful replies whole | high | safety-critical | Opus | no | WS-10.6 | MVP-068 | `todo` |  |
 | [WS-11.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-11-orchestrator-edge-contracts.md#task-ws-113-mainpy-w1-wiring-graph-from-the-runtime-honest-readiness-peer-validation-bootstrap-owned-rate-limiting) | main.py W1 wiring: graph from the runtime, honest readiness, peer validation, bootstrap-owned rate limiting | medium | standard | Sonnet | no | WS-10.5, WS-11.2 | MVP-160 | `todo` |  |

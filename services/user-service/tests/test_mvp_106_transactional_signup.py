@@ -18,6 +18,7 @@ import src.domain.service as service_module
 import src.infrastructure.postgres_repository as pg_repo
 from solace_common.request_context import get_current_user_id
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_security import middleware as security_middleware
 from src.api import router
 from src.api_deps import get_current_user, get_user_service
 from src.domain.entities import User, UserPreferences
@@ -271,6 +272,8 @@ def test_mvp_327_routes_answer_with_a_code_and_a_fixed_message(method, path, bod
     app.include_router(router)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=uid, role="clinician")
     app.dependency_overrides[get_user_service] = lambda: svc
+    app.dependency_overrides[security_middleware.get_current_user] = lambda: security_middleware.AuthenticatedUser(
+        user_id=str(uid), token_type="access", roles=["admin"])  # the on-call route is admin-only (WS-14.8)
     with TestClient(app) as client:
         for code, (status, message) in expected.items():
             svc.code = code

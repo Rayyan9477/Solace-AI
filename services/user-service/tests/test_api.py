@@ -14,6 +14,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from solace_security import middleware as security_middleware
+from solace_security.auth import AuthSettings, InMemoryTokenBlacklist as SharedInMemoryTokenBlacklist, JWTManager
 from src.main import ServiceState
 from src.api import router as api_router
 from src.api_auth import auth_router
@@ -378,34 +380,35 @@ class TestUserProfile:
 class TestOnCallCliniciansRouting:
     """REV-03: /users/on-call-clinicians must not be shadowed by /users/{user_id}."""
 
-    def _get_auth_header(self, client: TestClient) -> dict[str, str]:
-        client.post(
-            "/api/v1/auth/register",
-            json={
-                "email": "oncall@example.com",
-                "password": "SecurePass123!",
-                "display_name": "OnCall Tester",
-            },
-        )
-        login = client.post(
-            "/api/v1/auth/login",
-            json={"email": "oncall@example.com", "password": "SecurePass123!"},
-        )
-        return {"Authorization": f"Bearer {login.json()['access_token']}"}
+    def _auth_header(self, client: TestClient, role: str) -> dict[str, str]:
+        token = client.app.state.service.jwt_service.generate_token_pair(
+            uuid4(), "oncall@example.com", role,
+        ).access_token
+        return {"Authorization": f"Bearer {token}"}
 
-    def test_on_call_clinicians_route_not_shadowed(self, client: TestClient) -> None:
+    def test_on_call_clinicians_route_not_shadowed(self, client: TestClient, monkeypatch) -> None:
         """The static /users/on-call-clinicians route resolves to its own handler.
 
         Previously /users/{user_id} (UUID) was registered first and captured the
         literal path, returning 422 (uuid_parsing). It must resolve to the
-        on-call handler and return the clinician list envelope.
+        on-call handler and return the clinician list envelope to an admin; any
+        other user gets 403, never 422 (MVP-103).
         """
-        headers = self._get_auth_header(client)
-        response = client.get("/api/v1/users/on-call-clinicians", headers=headers)
+        # The admin check verifies the token with the shared solace_security manager.
+        manager = JWTManager(
+            AuthSettings(secret_key=client.app.state.service.jwt_service.config.secret_key),
+            token_blacklist=SharedInMemoryTokenBlacklist(),
+        )
+        monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
+
+        response = client.get("/api/v1/users/on-call-clinicians", headers=self._auth_header(client, "admin"))
         assert response.status_code == 200, response.text
         data = response.json()
         assert "clinicians" in data
         assert "count" in data
+
+        refused = client.get("/api/v1/users/on-call-clinicians", headers=self._auth_header(client, "user"))
+        assert refused.status_code == 403, refused.text
 
 
 class TestPasswordChange:

@@ -17,9 +17,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 import structlog
 
+from solace_security.middleware import AuthenticatedUser, require_roles
+
 from .domain.entities import UserPreferences
 from .domain.value_objects import ConsentType
-from .domain.service import UserService
+from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
 from .infrastructure.jwt_service import TokenPayload
 # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
 # until WS-08 re-points it; tests import get_current_user).
@@ -110,6 +112,8 @@ class ConsentResponse(BaseModel):
 _ERROR_MESSAGES = {
     "USER_NOT_FOUND": "User not found",
     "INVALID_ROLE": "Only clinicians can be set on-call",
+    "NOT_FOUND": "Clinician or patient not found",
+    "CLINICIAN_NOT_ACTIVE": CLINICIAN_NOT_ACTIVE,
 }
 
 
@@ -382,23 +386,52 @@ class SetOnCallRequest(BaseModel):
     is_on_call: bool = Field(..., description="Whether the clinician is on-call")
 
 
+class SetClinicianOnCallRequest(BaseModel):
+    """Admin request to set a clinician's on-call and backup flags."""
+    on_call: bool = Field(..., description="Whether the clinician is on call")
+    backup: bool = Field(..., description="Whether they are a backup, paged after the primaries")
+
+
+class AssignmentRequest(BaseModel):
+    """Admin request to assign a patient to a clinician."""
+    clinician_id: UUID = Field(..., description="Clinician user ID")
+    user_id: UUID = Field(..., description="Patient user ID")
+
+
+class AssignmentResponse(BaseModel):
+    """A clinician-patient assignment."""
+    clinician_id: UUID
+    user_id: UUID
+
+
+def _raise_on_call_error(result: UpdateUserResult) -> None:
+    """Raise the HTTP error of a failed on-call update; return if it succeeded."""
+    if result.success:
+        return
+    codes = {
+        "USER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+        "INVALID_ROLE": status.HTTP_400_BAD_REQUEST,
+        "CLINICIAN_NOT_ACTIVE": status.HTTP_400_BAD_REQUEST,
+    }
+    raise HTTPException(
+        status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
+        detail=_error_detail(result.error_code, "On-call update failed"),
+    )
+
+
 @router.get(
     "/users/on-call-clinicians",
     response_model=OnCallListResponse,
     tags=["Clinicians"],
 )
 async def get_on_call_clinicians(
-    current_user: TokenPayload = Depends(get_current_user),
+    _admin: AuthenticatedUser = Depends(require_roles("admin")),
     user_service: UserService = Depends(get_user_service),
 ) -> OnCallListResponse:
     """
-    Get list of currently on-call clinicians for crisis notifications.
+    Get the clinicians currently on call, with their contact details (admin only, MVP-103).
 
-    This endpoint is used by the notification service to route crisis alerts
-    to available clinicians. Returns contact information for all clinicians
-    who have marked themselves as on-call.
-
-    Note: This endpoint requires service-level authentication in production.
+    Services read the roster from ``/api/v1/internal/clinicians/on-call`` (IF-08).
     """
     clinicians = await user_service.get_on_call_clinicians()
 
@@ -424,43 +457,60 @@ async def get_on_call_clinicians(
 async def set_on_call_status(
     user_id: UUID,
     request: SetOnCallRequest,
-    current_user: TokenPayload = Depends(get_current_user),
+    admin: AuthenticatedUser = Depends(require_roles("admin")),
     user_service: UserService = Depends(get_user_service),
 ) -> None:
-    """
-    Set a clinician's on-call status.
-
-    Only the clinician themselves or an admin can update on-call status.
-    """
-    # Check authorization: only self or admin
-    if current_user.user_id != user_id:
-        user = await user_service.get_user(current_user.user_id)
-        if not user or not user.role.has_admin_access():
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot modify another user's on-call status",
-            )
-
-    result = await user_service.set_on_call_status(user_id, request.is_on_call)
-
-    if not result.success:
-        if result.error_code == "USER_NOT_FOUND":
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=_error_detail(result.error_code, "On-call update failed"),
-            )
-        if result.error_code == "INVALID_ROLE":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=_error_detail(result.error_code, "On-call update failed"),
-            )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=_error_detail(result.error_code, "On-call update failed"),
-        )
-
+    """Set a clinician's on-call status as a primary (admin only; there is no self-service, D-13)."""
+    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.is_on_call))
     logger.info(
         "on_call_status_updated",
         user_id=str(user_id),
         is_on_call=request.is_on_call,
+        admin_id=admin.user_id,
     )
+
+
+@router.put(
+    "/admin/clinicians/{user_id}/on-call",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Admin"],
+)
+async def set_clinician_on_call(
+    user_id: UUID,
+    request: SetClinicianOnCallRequest,
+    admin: AuthenticatedUser = Depends(require_roles("admin")),
+    user_service: UserService = Depends(get_user_service),
+) -> None:
+    """Set a clinician's on-call and backup flags (admin only, MVP-105). Going off call clears the backup flag."""
+    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.on_call, backup=request.backup))
+    logger.info(
+        "on_call_status_updated",
+        user_id=str(user_id),
+        is_on_call=request.on_call,
+        backup=request.on_call and request.backup,
+        admin_id=admin.user_id,
+    )
+
+
+@router.post(
+    "/admin/assignments",
+    response_model=AssignmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Admin"],
+)
+async def create_assignment(
+    request: AssignmentRequest,
+    admin: AuthenticatedUser = Depends(require_roles("admin")),
+    user_service: UserService = Depends(get_user_service),
+) -> AssignmentResponse:
+    """Assign a patient to a clinician (admin only, MVP-105)."""
+    result = await user_service.assign_patient(
+        request.clinician_id, request.user_id, requesting_user_id=UUID(admin.user_id), requesting_role="admin",
+    )
+    if not result.success:
+        codes = {"NOT_FOUND": status.HTTP_404_NOT_FOUND, "CLINICIAN_NOT_ACTIVE": status.HTTP_400_BAD_REQUEST}
+        raise HTTPException(
+            status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
+            detail=_error_detail(result.error_code, "Assignment failed"),
+        )
+    return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)

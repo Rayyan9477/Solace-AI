@@ -9,6 +9,7 @@ Principles: Immutability, Value Equality, Self-Validation
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -108,6 +109,7 @@ class ConsentType(str, Enum):
     - RESEARCH_PARTICIPATION: Research data usage consent
     - MARKETING_COMMUNICATIONS: Marketing email consent
     - ANALYTICS_TRACKING: Analytics and telemetry consent
+    - CRISIS_CONTACT: The care team may see the user's name and contact details in a crisis (optional)
 
     Immutable: Consent types are predefined and immutable.
     """
@@ -119,6 +121,7 @@ class ConsentType(str, Enum):
     RESEARCH_PARTICIPATION = "research_participation"
     MARKETING_COMMUNICATIONS = "marketing_communications"
     ANALYTICS_TRACKING = "analytics_tracking"
+    CRISIS_CONTACT = "crisis_contact"
 
     def is_required(self) -> bool:
         """Check if consent is required for platform usage."""
@@ -193,6 +196,33 @@ class ConsentRecord(BaseModel):
         if not self.expires_at:
             return False
         return datetime.now(timezone.utc) >= self.expires_at
+
+
+@dataclass(frozen=True)
+class ClinicianContact:
+    """How to reach one clinician: a roster or care-team entry (IF-08)."""
+
+    user_id: UUID
+    display_name: str
+    email: str
+    phone_e164: str | None
+    role: str
+    is_backup: bool
+
+
+@dataclass(frozen=True)
+class CareTeam:
+    """A patient's assigned clinicians and, only with ``crisis_contact`` consent, the patient's own contact details.
+
+    Without that consent ``display_name``, ``contact_email`` and ``contact_phone_e164`` are None (IF-08, D-23).
+    """
+
+    user_id: UUID
+    display_name: str | None
+    contact_email: str | None
+    contact_phone_e164: str | None
+    crisis_contact_consent: bool
+    clinicians: tuple[ClinicianContact, ...]
 
 
 class EmailAddress(BaseModel):

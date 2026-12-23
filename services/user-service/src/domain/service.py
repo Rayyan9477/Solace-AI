@@ -9,6 +9,7 @@ Principles: Single Responsibility, Dependency Inversion, Domain Events
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from solace_common.request_context import acting_as_user
 
 from .entities import User, UserPreferences
-from .value_objects import AccountStatus, ConsentRecord, ConsentType, UserRole
+from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 try:
     from solace_security.service_auth import ServiceTokenManager, ServiceIdentity
@@ -55,6 +56,11 @@ VERIFICATION_EMAIL_FAILED = "Verification email could not be sent"
 PREFERENCES_UPDATE_FAILED = "Preferences update failed"
 CONSENT_RECORD_FAILED = "Consent could not be recorded"
 ON_CALL_UPDATE_FAILED = "On-call update failed"
+CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
+
+# The crisis pager gives up on a care-team lookup after 3 s. A consent read that stalls gets this share of it,
+# so the clinicians, already read by then, still arrive.
+CONSENT_READ_TIMEOUT_SECONDS = 1.0
 
 
 class ServiceIntegrationSettings(BaseSettings):
@@ -1050,17 +1056,72 @@ class UserService:
             logger.error("get_on_call_clinicians_failed", error_type=type(e).__name__)
             return []
 
+    async def get_on_call_roster(self) -> list[ClinicianContact]:
+        """
+        The on-call roster for the crisis pager (IF-08), primaries before backups.
+
+        A failed read raises: an empty list must only ever mean that nobody is on call (MVP-103).
+        """
+        return await self._user_repo.list_on_call_roster()
+
+    async def get_care_team(self, user_id: UUID) -> CareTeam | None:
+        """
+        A patient's assigned, ACTIVE clinicians for the crisis pager (IF-08).
+
+        Business Rules:
+        - The patient's name and contact details need their latest ``crisis_contact`` consent to be granted (D-23)
+        - Without that consent, or when it cannot be read, they are None and the clinicians are still returned
+        - A failed read of the patient or the clinicians raises; it never looks like an empty care team
+
+        Args:
+            user_id: The patient's user ID
+
+        Returns:
+            The care team, or None if the user is unknown or deleted
+        """
+        user = await self._user_repo.get_by_id(user_id)
+        if not user:
+            return None
+        clinicians = await self._user_repo.list_care_team(user_id)
+        consent = await self._has_crisis_contact_consent(user_id)
+        return CareTeam(
+            user_id=user_id,
+            display_name=user.display_name if consent else None,
+            contact_email=user.email if consent else None,
+            contact_phone_e164=user.phone_number if consent else None,
+            crisis_contact_consent=consent,
+            clinicians=tuple(clinicians),
+        )
+
+    async def _has_crisis_contact_consent(self, user_id: UUID) -> bool:
+        """The patient's ``crisis_contact`` decision, read as the patient (RLS); a failed or slow read is a refusal."""
+        if not self._consent_repo:
+            return False
+        try:
+            with acting_as_user(user_id):
+                async with asyncio.timeout(CONSENT_READ_TIMEOUT_SECONDS):
+                    return await self._consent_repo.has_active_consent(user_id, ConsentType.CRISIS_CONTACT)
+        except Exception as e:
+            logger.error("crisis_contact_consent_read_failed", user_id=str(user_id), error_type=type(e).__name__)
+            return False
+
     async def set_on_call_status(
         self,
         user_id: UUID,
         is_on_call: bool,
+        *,
+        backup: bool = False,
     ) -> UpdateUserResult:
         """
         Set a clinician's on-call status.
 
+        Only an ACTIVE clinician can go on call: the pager skips every other one, so accepting them would promise
+        cover that does not exist. Anyone can be taken off call.
+
         Args:
             user_id: Clinician user ID
             is_on_call: Whether the clinician is on-call
+            backup: Whether they are a backup, paged after the primaries (always cleared when off call)
 
         Returns:
             UpdateUserResult indicating success or error
@@ -1079,18 +1140,24 @@ class UserService:
                     error_code="INVALID_ROLE",
                 )
 
-            user.is_on_call = is_on_call
-            user.updated_at = datetime.now(timezone.utc)
+            if is_on_call and user.status != AccountStatus.ACTIVE:
+                return UpdateUserResult(error=CLINICIAN_NOT_ACTIVE, error_code="CLINICIAN_NOT_ACTIVE")
 
-            updated_user = await self._user_repo.update(user)
+            if not await self._user_repo.set_on_call_flags(user_id, on_call=is_on_call, backup=backup):
+                return UpdateUserResult(
+                    error="User not found",
+                    error_code="USER_NOT_FOUND",
+                )
+            user.is_on_call = is_on_call
 
             logger.info(
                 "on_call_status_changed",
                 user_id=str(user_id),
                 is_on_call=is_on_call,
+                backup=is_on_call and backup,
             )
 
-            return UpdateUserResult(success=True, user=updated_user)
+            return UpdateUserResult(success=True, user=user)
 
         except Exception as e:
             logger.error("set_on_call_status_failed", user_id=str(user_id), error_type=type(e).__name__)
@@ -1104,13 +1171,15 @@ class UserService:
     async def assign_patient(
         self, clinician_id: UUID, patient_id: UUID, requesting_user_id: UUID, requesting_role: str,
     ) -> UpdateUserResult:
-        """Assign a patient to a clinician. Only admins can assign."""
+        """Assign a patient to an ACTIVE clinician (the pager skips every other one). Only admins can assign."""
         if requesting_role not in ("admin", "system"):
             return UpdateUserResult(error="Only admins can assign patients", error_code="FORBIDDEN")
 
         clinician = await self._user_repo.get_by_id(clinician_id)
         if not clinician or clinician.role != UserRole.CLINICIAN:
             return UpdateUserResult(error="Clinician not found", error_code="NOT_FOUND")
+        if clinician.status != AccountStatus.ACTIVE:
+            return UpdateUserResult(error=CLINICIAN_NOT_ACTIVE, error_code="CLINICIAN_NOT_ACTIVE")
 
         patient = await self._user_repo.get_by_id(patient_id)
         if not patient:
