@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection
@@ -16,9 +16,15 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 import structlog
 
+from ._env import is_strict_env
 from .config import KafkaSettings, ProducerSettings, SolaceTopic
-from .consumer import _cancel_requested
-from .errors import EventPublishError
+from .consumer import (
+    _METADATA_MAX_AGE_MS,
+    _broker_silent_seconds,
+    _cancel_requested,
+    _KafkaClientTasks,
+)
+from .errors import EventPlaneConfigError, EventPublishError
 from .schemas import BaseEvent, get_topic_for_event
 
 if TYPE_CHECKING:
@@ -58,6 +64,22 @@ SEND_FAILURE_BACKOFF_MAX_SECONDS = 0.5
 # WS-06.7: once a failed send to a failing topic took this long (a request timeout, not a refusal),
 # the flush makes no second one, because the healthy topics wait for the whole flush.
 SLOW_SEND_SECONDS = 1.0
+# WS-06.8: longest one send may take. An idempotent aiokafka producer retries for as long as the broker
+# is silent, and a new event of the topic waits for each older send. An event given up on here can still
+# reach the broker later: a duplicate, which consumers drop by ``event_id``.
+SEND_TIMEOUT_SECONDS = 10.0
+# MVP-053: connecting to the broker. ``start()`` waits this long for the first attempt and then lets it go
+# on in the background; one attempt is given up after its own limit; the wait between attempts doubles
+# from ``EventPublisher._connect_backoff_base`` up to the cap, forever.
+CONNECT_INLINE_SECONDS = 5.0
+CONNECT_ATTEMPT_TIMEOUT_SECONDS = 60.0
+CONNECT_BACKOFF_MAX_SECONDS = 60.0
+# aiokafka flushes when it stops, which a silent broker never lets it finish.
+PRODUCER_STOP_TIMEOUT_SECONDS = 1.0
+# WS-06.8: how long a failed send makes its topic count as failing. A row that is still unsent is tried
+# again well within it (retries every 30 s at most, a dead letter after about 90 s). Without a limit, a
+# topic whose row another replica sent would count as failing until this process sends to it again.
+SEND_FAILURE_CURRENT_SECONDS = 180.0
 
 
 def compute_backoff_seconds(retry_count: int, base: float, cap: float) -> float:
@@ -449,6 +471,10 @@ class KafkaProducerAdapter(ABC):
         """Send message to topic."""
         ...
 
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered; under about 10 while one is there, also without a send."""
+        return 0.0
+
 
 class AIOKafkaProducerAdapter(KafkaProducerAdapter):
     """aiokafka producer implementation."""
@@ -459,6 +485,7 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
         self._kafka_settings = kafka_settings
         self._producer_settings = producer_settings
         self._producer: Any = None
+        self._client_tasks: Any = None  # of the current client, never of the one before it
 
     async def start(self) -> None:
         """Start the producer."""
@@ -470,17 +497,33 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
             "value_serializer": lambda v: json.dumps(v, default=str).encode("utf-8"),
             "key_serializer": lambda k: k.encode("utf-8") if k else None,
         }
+        # A silent connection is dropped, and made again, once a request has waited this long.
+        params["request_timeout_ms"] = min(
+            params["request_timeout_ms"], int(SEND_TIMEOUT_SECONDS * 1000)
+        )
+        params["metadata_max_age_ms"] = min(params["metadata_max_age_ms"], _METADATA_MAX_AGE_MS)
         self._producer = AIOKafkaProducer(**params)
-        await self._producer.start()
+        self._client_tasks = _KafkaClientTasks()
+        try:
+            await self._client_tasks.run(self._producer.start())
+        except BaseException:  # a retried start must not leak one client per attempt
+            with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
+                await self.stop()
+            raise
         logger.info(
             "Kafka producer started", bootstrap=self._kafka_settings.bootstrap_servers
         )
 
     async def stop(self) -> None:
-        """Stop the producer."""
-        if self._producer:
-            await self._producer.stop()
-            logger.info("Kafka producer stopped")
+        """Stop the producer. A broker that does not answer cannot hold it up."""
+        producer, self._producer = self._producer, None
+        if not producer:
+            return
+        if not await self._client_tasks.stop(
+            producer.stop(), lambda: producer.client.close(), PRODUCER_STOP_TIMEOUT_SECONDS
+        ):
+            logger.warning("kafka_producer_stop_timed_out")
+        logger.info("Kafka producer stopped")
 
     async def send(self, topic: str, key: str, value: dict[str, Any]) -> None:
         """Send message to topic."""
@@ -488,6 +531,10 @@ class AIOKafkaProducerAdapter(KafkaProducerAdapter):
             raise RuntimeError("Producer not started")
         await self._producer.send_and_wait(topic, value=value, key=key)
         logger.debug("Message sent", topic=topic, key=key)
+
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered; infinite without a client."""
+        return _broker_silent_seconds(self._producer.client) if self._producer else float("inf")
 
 
 class MockKafkaProducerAdapter(KafkaProducerAdapter):
@@ -523,8 +570,17 @@ class MockKafkaProducerAdapter(KafkaProducerAdapter):
         self._messages.clear()
 
 
+def _is_unsendable(error: BaseException) -> bool:
+    """Whether the event itself cannot be sent (too large, not JSON), whatever the broker does."""
+    return isinstance(error, TypeError | ValueError) or type(error).__name__ == "MessageSizeTooLargeError"
+
+
 class EventPublisher:
-    """Transactional event publisher with outbox pattern support."""
+    """Transactional event publisher with outbox pattern support.
+
+    ``start()`` succeeds while the broker is down (MVP-053): events are captured in the outbox, and a
+    connector in the background keeps trying until the producer is connected.
+    """
 
     def __init__(
         self,
@@ -547,6 +603,9 @@ class EventPublisher:
         self._retry_base_seconds = retry_base_seconds
         self._retry_max_seconds = retry_max_seconds
         self._started = False
+        self._connected = False
+        self._connector: asyncio.Task[None] | None = None
+        self._connect_backoff_base = 1.0
         # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
         # then, so this is how the poller sees a broker outage (MVP-268).
         self.last_flush_send_failed = False
@@ -554,6 +613,8 @@ class EventPublisher:
         # no other topic. Kept per process: after a restart each failing topic costs one failed
         # send to find again.
         self._failing_topics: set[str] = set()
+        # WS-06.8, for readiness: when a send to each topic last failed for want of a working broker.
+        self._send_failed_at: dict[str, float] = {}
         # WS-06.7: a failing topic has two lanes, its never-sent rows (True) and its retries
         # (False). Per lane: the failing topics that had their turn in the current round. The lane
         # that did not have the last failed send goes first, wherever that send was made.
@@ -562,9 +623,35 @@ class EventPublisher:
         # Claim releases in progress: the event loop itself keeps only weak references.
         self._releases: set[asyncio.Task[None]] = set()
 
+    @property
+    def is_connected(self) -> bool:
+        """Whether the producer has connected to the broker since ``start()``.
+
+        It stays True when the broker goes away later: aiokafka reconnects by itself, and
+        ``topics_not_accepting_sends`` and ``broker_silent_seconds`` show the outage.
+        """
+        return self._connected
+
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered the producer, whether or not there was anything to send."""
+        return self._producer.broker_silent_seconds()
+
+    @property
+    def connector(self) -> asyncio.Task[None] | None:
+        """The task that connects the producer, while it is still trying."""
+        return self._connector if self._connector and not self._connector.done() else None
+
+    def topics_not_accepting_sends(self) -> tuple[str, ...]:
+        """The topics whose last send failed, unless it failed long ago or for the event's own sake."""
+        since = time.monotonic() - SEND_FAILURE_CURRENT_SECONDS
+        return tuple(sorted(topic for topic, at in self._send_failed_at.items() if at > since))
+
     async def start(self) -> None:
-        """Start the publisher and verify the outbox tables (slot 010; no DDL, MVP-266)."""
-        await self._producer.start()
+        """Verify the outbox tables (slot 010; no DDL, MVP-266), then connect the producer.
+
+        Incomplete tables are fatal: no event could be captured. A broker that is down is not
+        (MVP-053): the connector goes on in the background, see ``is_connected``.
+        """
         if hasattr(self._outbox_store, "ensure_table"):
             await self._outbox_store.ensure_table()
         # P1-6: the DLQ store is the durable recovery path for a permanently-FAILED
@@ -572,13 +659,60 @@ class EventPublisher:
         # record to the DLQ is dead-on-arrival (no table to write to).
         if self._dlq_store is not None and hasattr(self._dlq_store, "ensure_table"):
             await self._dlq_store.ensure_table()
+        first_attempt_ended = asyncio.Event()
+        self._connector = asyncio.create_task(self._connect(first_attempt_ended))
+        try:
+            await asyncio.wait_for(first_attempt_ended.wait(), timeout=CONNECT_INLINE_SECONDS)
+        except TimeoutError:
+            logger.warning("kafka_producer_connect_pending", waited_seconds=CONNECT_INLINE_SECONDS)
+        except BaseException:
+            await self.stop()
+            raise
         self._started = True
-        logger.info("Event publisher started", use_outbox=self._use_outbox)
+        logger.info(
+            "Event publisher started", use_outbox=self._use_outbox, connected=self._connected
+        )
+
+    async def _connect(self, first_attempt_ended: asyncio.Event) -> None:
+        """Start the producer, with backoff and without giving up, until it is connected."""
+        failures = 0
+        while True:
+            try:
+                async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT_SECONDS):
+                    await self._producer.start()
+            except (Exception, asyncio.CancelledError) as e:
+                if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                    raise  # stop(), and not a client that raised it by itself
+                failures += 1
+                delay = compute_backoff_seconds(
+                    failures, self._connect_backoff_base, CONNECT_BACKOFF_MAX_SECONDS
+                )
+                # Type only: the message quotes the broker address.
+                logger.warning(
+                    "kafka_producer_connect_failed",
+                    error_type=type(e).__name__,
+                    attempt=failures,
+                    retry_in_seconds=delay,
+                )
+                first_attempt_ended.set()
+                await asyncio.sleep(delay)
+            else:
+                self._connected = True
+                first_attempt_ended.set()
+                if failures:
+                    logger.info("kafka_producer_connected", attempts=failures + 1)
+                return
 
     async def stop(self) -> None:
-        """Stop the publisher."""
-        await self._producer.stop()
-        self._started = False
+        """Stop the publisher: end the connector and release the producer, connected or not."""
+        self._started = self._connected = False
+        connector, self._connector = self._connector, None
+        try:
+            if connector is not None:
+                connector.cancel()
+                await asyncio.wait({connector})
+        finally:
+            await self._producer.stop()
         logger.info("Event publisher stopped")
 
     async def publish(
@@ -594,8 +728,8 @@ class EventPublisher:
         back with the caller's transaction (MVP-132), which must already be open.
 
         Raises:
-            EventPublishError: the outbox write failed (the store's error is the cause), or
-                ``conn`` was given and the event cannot join its transaction (none is open
+            EventPublishError: the outbox write failed (the store's error is the cause), the
+                producer is not connected yet (direct mode only), or ``conn`` was given and the event cannot join its transaction (none is open
                 on it, in-memory outbox, or direct mode without an outbox). Let it
                 propagate out of the transaction block, so the caller's rows never commit
                 without the event.
@@ -611,8 +745,11 @@ class EventPublisher:
 
     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
         """Publish event directly to Kafka."""
+        if not self._connected:
+            raise EventPublishError("the Kafka producer is not connected, and there is no outbox")
         partition_key = str(event.user_id)
-        await self._producer.send(topic, partition_key, event.to_dict())
+        async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+            await self._producer.send(topic, partition_key, event.to_dict())
         logger.info(
             "Event published directly",
             event_id=str(event.metadata.event_id),
@@ -659,6 +796,9 @@ class EventPublisher:
     async def flush_outbox(self, batch_size: int = 100) -> int:
         """Flush pending outbox records to Kafka; return how many were published.
 
+        Claims nothing and returns 0 while the producer is not connected, so a broker that is down at
+        boot costs no event a retry (MVP-053).
+
         First sends a batch of the topics that work, then one never-sent row and one due retry of
         the topics whose last send failed; a delivered row returns its topic to the batch. So a
         topic that is down holds up another one by a failed send or two, whatever its backlog, and
@@ -670,7 +810,7 @@ class EventPublisher:
         cancellation, every claimed record it did not settle goes back to PENDING (MVP-136). An
         outbox-store failure propagates.
         """
-        if not self._use_outbox:
+        if not self._use_outbox or not self._connected:
             return 0
         self.last_flush_send_failed = False
         _, published_count = await self._flush_claim(
@@ -750,20 +890,24 @@ class EventPublisher:
             records = await asyncio.shield(claim)
             for record in records:
                 try:
-                    await self._producer.send(
-                        record.topic, record.partition_key, record.event_payload
-                    )
+                    async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                        await self._producer.send(
+                            record.topic, record.partition_key, record.event_payload
+                        )
                 except (Exception, asyncio.CancelledError) as e:
                     if isinstance(e, asyncio.CancelledError) and _cancel_requested():
                         raise  # the flush is being cancelled; the client did not raise it by itself
                     self.last_flush_send_failed = True
                     self._failing_topics.add(record.topic)
+                    if not _is_unsendable(e):
+                        self._send_failed_at[record.topic] = time.monotonic()
                     self._turns_taken[record.retry_count == 0].add(record.topic)
                     self._never_sent_lane_first = record.retry_count != 0
                     await self._record_send_failure(record, e, token)
                     settled.add(record.id)
                     break
                 self._failing_topics.discard(record.topic)
+                self._send_failed_at.pop(record.topic, None)
                 for taken in self._turns_taken.values():
                     taken.discard(record.topic)
                 # Outside the try: the event was delivered, so a store failure here must not
@@ -972,6 +1116,7 @@ class OutboxPoller:
         self._running = False
         self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self.consecutive_failures = 0  # flushes that raised, since the last one that did not
 
     async def start(self) -> None:
         """Start the poller."""
@@ -1005,7 +1150,7 @@ class OutboxPoller:
         send_backoff_cap = max(
             min(SEND_FAILURE_BACKOFF_MAX_SECONDS, self._error_backoff_max_seconds), interval
         )
-        failures = 0  # consecutive flushes that raised
+        self.consecutive_failures = 0
         send_failures = 0  # consecutive flushes that delivered nothing and stopped on a failed send
         suppressed = 0  # failures not logged since the last ERROR line
         last_logged: float | None = None
@@ -1013,7 +1158,7 @@ class OutboxPoller:
             delay = interval
             try:
                 published = await self._publisher.flush_outbox(self._batch_size)
-                failures = 0
+                self.consecutive_failures = 0
                 # getattr: a publisher stand-in need not have the attribute.
                 if published == 0 and getattr(self._publisher, "last_flush_send_failed", False) is True:
                     send_failures += 1
@@ -1025,7 +1170,8 @@ class OutboxPoller:
             except (Exception, asyncio.CancelledError) as e:
                 if isinstance(e, asyncio.CancelledError) and _cancel_requested():
                     raise  # stop(), and not a client that raised it by itself
-                failures += 1
+                self.consecutive_failures += 1
+                failures = self.consecutive_failures
                 # The exponent is bounded so a long outage cannot overflow the float.
                 delay = min(interval * 2 ** min(failures - 1, 30), backoff_cap)
                 now = time.monotonic()
@@ -1045,6 +1191,25 @@ class OutboxPoller:
                 await asyncio.wait_for(self._stopping.wait(), timeout=delay)
             except TimeoutError:
                 pass
+
+
+def _require_durable(
+    use_mock: bool, use_outbox: bool, outbox_store: Any, dlq_store: Any, postgres_pool: Any
+) -> None:
+    """Refuse a publisher that could lose an event (MVP-052); called in staging and production."""
+    from .dead_letter import DeadLetterStore
+
+    if use_mock:
+        raise EventPlaneConfigError("a mock Kafka producer is not allowed in staging and production")
+    if not use_outbox:
+        raise EventPlaneConfigError("staging and production publish through the outbox only")
+    for name, store, in_memory in (("event outbox", outbox_store, InMemoryOutboxStore),
+                                   ("dead-letter store", dlq_store, DeadLetterStore)):
+        if isinstance(store, in_memory) or (store is None and postgres_pool is None):
+            raise EventPlaneConfigError(
+                f"postgres_pool is required for the {name} in staging and production: "
+                "events kept in memory are lost on restart"
+            )
 
 
 def create_publisher(
@@ -1080,12 +1245,16 @@ def create_publisher(
 
     Raises:
         ValueError: ``postgres_pool`` is given without ``source_service``.
+        EventPlaneConfigError: in staging and production (MVP-052), when ``use_mock`` is set or the
+            outbox or the dead letters would not be durable.
     """
     if postgres_pool is not None and source_service is None:
         raise ValueError(
             "create_publisher: source_service is required with postgres_pool, so the "
             "service's outbox poller claims only its own event_outbox rows (MVP-133)"
         )
+    if is_strict_env():
+        _require_durable(use_mock, use_outbox, outbox_store, dlq_store, postgres_pool)
     if use_mock:
         producer: KafkaProducerAdapter = MockKafkaProducerAdapter()
     else:
@@ -1100,11 +1269,6 @@ def create_publisher(
             outbox_store = PostgresOutboxStore(postgres_pool, source_service=source_service)
             logger.info("publisher_using_postgres_outbox", source_service=source_service)
         else:
-            if os.environ.get("ENVIRONMENT", "").lower() == "production":
-                raise RuntimeError(
-                    "postgres_pool is required for event outbox in production. "
-                    "In-memory outbox loses events on restart."
-                )
             outbox_store = (
                 InMemoryOutboxStore()
                 if source_service is None

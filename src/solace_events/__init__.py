@@ -131,6 +131,13 @@ from .schemas import (
     deserialize_event,
     get_topic_for_event,
 )
+from .service_plane import (
+    ServiceEventPlane,
+    get_or_create_service_event_plane,
+    get_service_event_plane,
+    shutdown_service_event_plane,
+    start_service_event_plane,
+)
 
 __all__ = [
     # Config
@@ -181,6 +188,12 @@ __all__ = [
     "DLQReaper",
     "ReaperStats",
     "outbox_requeuer",
+    # Service event plane
+    "ServiceEventPlane",
+    "get_or_create_service_event_plane",
+    "get_service_event_plane",
+    "shutdown_service_event_plane",
+    "start_service_event_plane",
     # Errors
     "EventPlaneError",
     "RetryableEventError",

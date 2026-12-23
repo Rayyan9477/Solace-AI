@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Protocol, Sequence
@@ -13,8 +12,9 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 import structlog
 
+from ._env import is_strict_env
 from .config import SolaceTopic
-from .errors import safe_error_message
+from .errors import EventPlaneConfigError, safe_error_message
 from .schemas import BaseEvent, deserialize_event
 
 logger = structlog.get_logger(__name__)
@@ -563,18 +563,21 @@ def create_dead_letter_handler(
         store: Explicit DLQ store override.
         postgres_pool: asyncpg connection pool. When provided and no explicit
             store is given, uses PostgresDLQStore for durable persistence.
+
+    Raises:
+        EventPlaneConfigError: in staging and production (MVP-052), when the store would be in memory.
     """
+    if is_strict_env() and (isinstance(store, DeadLetterStore) or (store is None and postgres_pool is None)):
+        raise EventPlaneConfigError(
+            "postgres_pool is required for the dead letters in staging and production: "
+            "failed events kept in memory are lost on restart"
+        )
     if store is None:
         if postgres_pool is not None:
             from .postgres_stores import PostgresDLQStore
             store = PostgresDLQStore(postgres_pool)
             logger.info("dlq_using_postgres_store", consumer_group=consumer_group)
         else:
-            if os.environ.get("ENVIRONMENT", "").lower() == "production":
-                raise RuntimeError(
-                    "postgres_pool is required for DLQ in production. "
-                    "In-memory DLQ loses failed events on restart."
-                )
             store = DeadLetterStore()
             logger.warning(
                 "dlq_using_in_memory_store",

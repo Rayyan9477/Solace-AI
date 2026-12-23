@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import hashlib
 import json
+import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, TypeVar
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import structlog
@@ -36,6 +39,14 @@ _COMMIT_TIMEOUT_SECONDS = 30.0
 # How long ``stop()`` waits for the handler attempts in hand. It must end before the service runtime's 5 s shutdown
 # step does, so that the member still commits and leaves its group in order.
 _STOP_DRAIN_SECONDS = 4.0
+# Bound on closing the aiokafka client, which waits for a silent broker to answer "leave group".
+_ADAPTER_STOP_TIMEOUT_SECONDS = 1.0
+# Bound on closing the connections of a client whose own stop did not finish (a TLS close waits for the peer).
+_CLIENT_CLOSE_TIMEOUT_SECONDS = 1.0
+# How often a client asks the broker for its topics, at the least. A group gets a topic that did not exist when it
+# subscribed only then: at aiokafka's 5 minutes, the crisis consumer of a fresh deployment would leave the first events
+# unread for that long. The answers also tell an idle client that the broker is still there.
+_METADATA_MAX_AGE_MS = 10_000
 _POLL_TIMEOUT_MS = 1000
 # While partitions are being handled: aiokafka does not wake a waiting poll for records it had already buffered when
 # the partition was paused, so a long poll would delay them after the resume.
@@ -193,6 +204,86 @@ class OffsetTracker:
         return self._offsets.copy()
 
 
+_kafka_client: ContextVar[object] = ContextVar("solace_events_kafka_client", default=None)
+# Clean-ups in progress: the event loop itself keeps only weak references.
+_client_cleanups: set[asyncio.Task[None]] = set()
+
+
+class _KafkaClientTasks:
+    """Runs the calls that start and stop one aiokafka client, and ends every task they led to.
+
+    aiokafka's own ``stop()`` waits for the broker, and when it is cut short it leaves tasks running, some of which
+    only a local variable knows. A task inherits the context of the task that created it, so a mark there finds all.
+    """
+
+    def __init__(self) -> None:
+        self._context = copy_context()
+        self._context.run(_kafka_client.set, self)
+
+    async def run(self, call: Coroutine[Any, Any, None]) -> None:
+        """Await a call into the client whose tasks belong to it."""
+        await asyncio.create_task(call, context=self._context)
+
+    async def stop(
+        self, stop: Coroutine[Any, Any, None], close: Callable[[], Awaitable[None]], timeout: float
+    ) -> bool:
+        """Await the client's own ``stop``, then end what it left running, also when this call is cancelled.
+
+        Unless ``stop`` succeeded within ``timeout``, ``close`` closes the connections. Its error is raised. Returns
+        False when it did not finish.
+        """
+        stopping = asyncio.create_task(stop, context=self._context)
+        try:
+            await asyncio.wait({stopping}, timeout=timeout)
+        finally:
+            finished = stopping.done() and not stopping.cancelled()
+            stopped = finished and stopping.exception() is None
+            cleanup = asyncio.create_task(self._clean_up(None if stopped else close))
+            _client_cleanups.add(cleanup)
+            cleanup.add_done_callback(_client_cleanups.discard)
+            await asyncio.shield(cleanup)  # a second cancellation must not cut the clean-up off
+        if finished:
+            stopping.result()
+        return finished
+
+    async def _clean_up(self, close: Callable[[], Awaitable[None]] | None) -> None:
+        for _ in range(20):  # some tasks wait for another one, or swallow a cancellation
+            tasks = [task for task in asyncio.all_tasks() if task.get_context().get(_kafka_client) is self]
+            if not tasks:
+                break
+            for task in tasks:
+                task.cancel()
+            await _wait_quietly(tasks, timeout=0.05)
+        else:
+            logger.error("kafka_client_tasks_left_running", count=len(tasks))
+        if close is not None:
+            closing = asyncio.ensure_future(close())
+            await _wait_quietly([closing], timeout=_CLIENT_CLOSE_TIMEOUT_SECONDS)
+            closing.cancel()
+
+
+async def _wait_quietly(tasks: list[asyncio.Future[Any]], timeout: float) -> None:
+    """Wait for ``tasks``. Their errors are dropped here, or asyncio would log them with the broker's address."""
+    done, _ = await asyncio.wait(tasks, timeout=timeout)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+
+
+def _broker_silent_seconds(client: Any) -> float:
+    """How long ago any broker last answered this aiokafka client.
+
+    The client asks for metadata every ``_METADATA_MAX_AGE_MS``, also when it is idle. That answer alone is not enough:
+    in a cluster, one dead broker can hold the request up for a minute, while the other brokers go on answering the
+    fetches, heartbeats and sends.
+    """
+    # ``abs``: after the clock was set back, the time of the last answer lies in the future until the next one.
+    metadata_age = abs(time.time() - client.cluster._last_successful_refresh_ms / 1000)
+    # A connection is in ``_conns`` only once its broker has answered, and only answers move ``_last_action``.
+    now = time.monotonic()
+    return min([metadata_age, *(now - conn._last_action for conn in list(client._conns.values()))])
+
+
 class KafkaConsumerAdapter(ABC):
     """Abstract Kafka consumer adapter."""
 
@@ -212,6 +303,14 @@ class KafkaConsumerAdapter(ABC):
 
     @abstractmethod
     async def commit(self, offsets: dict[tuple[str, int], int]) -> None: ...
+
+    def unknown_topics(self, topics: list[str]) -> list[str]:
+        """The ``topics`` the consumer cannot read because it knows no partition of them (yet)."""
+        return []
+
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered; under about 10 while one is there. ``poll`` does not show an outage."""
+        return 0.0
 
     async def seek(self, topic: str, partition: int, offset: int) -> None:
         """Make ``offset`` the next message ``poll`` returns for the partition."""
@@ -235,6 +334,7 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
         self._kafka_settings = kafka_settings
         self._consumer_settings = consumer_settings
         self._consumer: Any = None
+        self._client_tasks: Any = None  # of the current client, never of the one before it
 
     async def start(self) -> None:
         """Start the consumer.
@@ -248,26 +348,41 @@ class AIOKafkaConsumerAdapter(KafkaConsumerAdapter):
             **self._kafka_settings.get_connection_params(),
             **self._consumer_settings.to_consumer_params(),
         }
+        params["metadata_max_age_ms"] = min(params["metadata_max_age_ms"], _METADATA_MAX_AGE_MS)
         self._consumer = AIOKafkaConsumer(**params)
+        self._client_tasks = _KafkaClientTasks()
         try:
-            await self._consumer.start()
+            await self._client_tasks.run(self._consumer.start())
         except BaseException:  # a retried start must not leak one client per attempt
-            await self.stop()
+            with contextlib.suppress(Exception):  # nor hide why it ended, least of all a cancellation
+                await self.stop()
             raise
         logger.info("Kafka consumer started", group_id=self._consumer_settings.group_id)
 
     async def stop(self) -> None:
-        """Stop the consumer."""
+        """Stop the consumer. A broker that does not answer cannot hold it up."""
         consumer, self._consumer = self._consumer, None
-        if consumer:
-            await consumer.stop()
-            logger.info("Kafka consumer stopped")
+        if not consumer:
+            return
+        if not await self._client_tasks.stop(
+            consumer.stop(), lambda: consumer._client.close(), _ADAPTER_STOP_TIMEOUT_SECONDS
+        ):  # the group drops this member when its session times out
+            logger.warning("kafka_consumer_stop_timed_out", group_id=self._consumer_settings.group_id)
+        logger.info("Kafka consumer stopped")
 
     async def subscribe(self, topics: list[str]) -> None:
         """Subscribe to topics."""
         if self._consumer:
             self._consumer.subscribe(topics)
             logger.info("Subscribed to topics", topics=topics)
+
+    def unknown_topics(self, topics: list[str]) -> list[str]:
+        """The ``topics`` without a known partition: not created yet, or the client is not connected."""
+        return [t for t in topics if not self._consumer or not self._consumer.partitions_for_topic(t)]
+
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered; infinite without a client."""
+        return _broker_silent_seconds(self._consumer._client) if self._consumer else float("inf")
 
     async def poll(
         self, timeout_ms: int = 1000
@@ -528,6 +643,14 @@ class EventConsumer:
     def metrics(self) -> ConsumerMetrics:
         """Get consumer metrics."""
         return self._metrics
+
+    def unknown_topics(self) -> list[str]:
+        """The subscribed topics that cannot be read yet, because the broker has shown no partition of them."""
+        return self._consumer.unknown_topics(self._topics)
+
+    def broker_silent_seconds(self) -> float:
+        """How long no broker has answered. ``metrics.last_poll_at`` moves on during an outage."""
+        return self._consumer.broker_silent_seconds()
 
     def register_handler(self, event_type: str, handler: EventHandler) -> None:
         """Register handler for specific event type."""
