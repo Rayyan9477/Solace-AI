@@ -13,7 +13,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone, timedelta
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import re
@@ -21,7 +21,7 @@ import aiosmtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.header import Header
-from email.utils import formataddr
+from email.utils import formataddr, formatdate, make_msgid
 import httpx
 from pydantic import BaseModel, Field, EmailStr
 import structlog
@@ -31,8 +31,10 @@ logger = structlog.get_logger(__name__)
 
 # Pattern for detecting header injection attempts (newlines and control characters)
 _HEADER_INJECTION_PATTERN = re.compile(r'[\r\n\x00\x0b\x0c]')
-# Pattern for basic email validation
-_EMAIL_PATTERN = re.compile(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+# How long the goodbye to an SMTP relay may take once it has accepted the message
+_SMTP_QUIT_TIMEOUT_SECONDS = 0.5
+# Pattern for basic email validation; the local part is the RFC 5322 dot-atom alphabet (MVP-064)
+_EMAIL_PATTERN = re.compile(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
 
 
 def _sanitize_header(value: str, max_length: int = 998) -> str:
@@ -68,7 +70,7 @@ def _validate_email_address(email: str) -> bool:
     """
     if not email or len(email) > 254:  # RFC 5321 max length
         return False
-    return _EMAIL_PATTERN.match(email) is not None
+    return _EMAIL_PATTERN.fullmatch(email) is not None
 
 
 class ChannelType(str, Enum):
@@ -102,6 +104,13 @@ class DeliveryError(ChannelError):
         super().__init__(channel_type, f"Failed to deliver to {recipient}: {reason}")
 
 
+def _error_type(exc: Exception) -> str:
+    """The class name of the underlying error. Never the text: it can carry the recipient's address."""
+    if isinstance(exc, DeliveryError) and exc.__cause__ is not None:
+        return type(exc.__cause__).__name__
+    return type(exc).__name__
+
+
 class DeliveryResult(BaseModel):
     """Result of a notification delivery attempt."""
     delivery_id: UUID = Field(default_factory=uuid4)
@@ -128,7 +137,8 @@ class EmailConfig(ChannelConfig):
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str = Field(default="")
     smtp_password: str = Field(default="")
-    use_tls: bool = Field(default=True)
+    tls_mode: Literal["starttls", "tls", "none"] = Field(
+        default="starttls", description="starttls: upgrade or fail; tls: implicit TLS; none: plaintext, dev and test only")
     from_email: str = Field(default="noreply@solace-ai.com")
     from_name: str = Field(default="Solace-AI")
 
@@ -202,6 +212,9 @@ class NotificationChannel(ABC):
         body: str,
         html_body: str | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_seconds: float | None = None,
     ) -> DeliveryResult:
         """
         Send notification with retry logic.
@@ -212,9 +225,12 @@ class NotificationChannel(ABC):
             body: Plain text body
             html_body: Optional HTML body (email only)
             metadata: Optional delivery metadata
+            max_attempts: Attempts in total (default: the configured retries plus one)
+            attempt_timeout_seconds: Wall-clock bound of each attempt (default: none)
 
         Returns:
-            DeliveryResult with delivery status
+            DeliveryResult with delivery status; after a failure ``error_message`` is the class
+            name of the last error, never its text (which can carry the recipient's address)
         """
         if not self.is_available:
             return DeliveryResult(
@@ -224,27 +240,32 @@ class NotificationChannel(ABC):
                 error_message=f"Channel {self.channel_type.value} is unavailable",
             )
 
+        attempts = self._config.max_retries + 1 if max_attempts is None else max(1, max_attempts)
+        task = asyncio.current_task()
+        cancels = task.cancelling() if task else 0
         last_error: str | None = None
-        for attempt in range(self._config.max_retries + 1):
+        for attempt in range(attempts):
             try:
-                result = await self._deliver(recipient, subject, body, html_body, metadata or {})
-                logger.info("notification_delivered",
-                           channel=self.channel_type.value, recipient=recipient,
-                           attempt=attempt + 1)
+                result = await asyncio.wait_for(
+                    self._deliver(recipient, subject, body, html_body, metadata or {}), attempt_timeout_seconds)
+                logger.info("notification_delivered", channel=self.channel_type.value, attempt=attempt + 1)
+                if task and task.cancelling() > cancels:
+                    # EmailChannel returns a delivery that was cancelled after the relay accepted it. The
+                    # attempt's own timeout has been cleared by now, so this is the caller's cancel: honour it.
+                    raise asyncio.CancelledError
                 return result
             except Exception as e:
-                last_error = str(e)
-                logger.warning("notification_delivery_failed",
-                             channel=self.channel_type.value, recipient=recipient,
-                             attempt=attempt + 1, error=last_error)
-                if attempt < self._config.max_retries:
+                last_error = _error_type(e)
+                logger.warning("notification_delivery_failed", channel=self.channel_type.value,
+                             attempt=attempt + 1, error_type=last_error)
+                if attempt < attempts - 1:
                     await asyncio.sleep(self._config.retry_delay_seconds * (attempt + 1))
 
         return DeliveryResult(
             channel_type=self.channel_type,
             recipient=recipient,
             success=False,
-            error_message=f"Failed after {self._config.max_retries + 1} attempts: {last_error}",
+            error_message=last_error,
         )
 
     @abstractmethod
@@ -303,35 +324,55 @@ class EmailChannel(NotificationChannel):
         # Use formataddr to properly format the From header
         message["From"] = formataddr((sanitized_from_name, sanitized_from_email))
         message["To"] = sanitized_recipient
+        message["Date"] = formatdate(usegmt=True)
+        message["Message-ID"] = make_msgid(domain=sanitized_from_email.rpartition("@")[2] or "localhost")
 
         message.attach(MIMEText(body, "plain", "utf-8"))
         if html_body:
             message.attach(MIMEText(html_body, "html", "utf-8"))
 
+        # start_tls is always explicit: None would mean "upgrade only if the relay offers it" (C-5).
+        # No tls_context either, so the default trust store and SSL_CERT_FILE apply.
+        tls_mode = self._email_config.tls_mode
+        accepted = False
+        response: Any = None
         try:
             async with aiosmtplib.SMTP(
                 hostname=self._email_config.smtp_host,
                 port=self._email_config.smtp_port,
-                use_tls=self._email_config.use_tls,
+                use_tls=tls_mode == "tls",
+                start_tls=tls_mode == "starttls",
                 timeout=self._email_config.timeout_seconds,
             ) as smtp:
-                if self._email_config.smtp_username:
-                    await smtp.login(
-                        self._email_config.smtp_username,
-                        self._email_config.smtp_password,
-                    )
-                response = await smtp.send_message(message)
-                message_id = response[1] if response else None
-
-            return DeliveryResult(
-                channel_type=self.channel_type,
-                recipient=recipient,
-                success=True,
-                message_id=str(message_id) if message_id else None,
-                metadata=metadata,
-            )
+                try:
+                    if self._email_config.smtp_username:
+                        await smtp.login(
+                            self._email_config.smtp_username,
+                            self._email_config.smtp_password,
+                        )
+                    response = await smtp.send_message(message)
+                    accepted = True
+                except asyncio.CancelledError:
+                    smtp.close()  # otherwise leaving the block waits a full timeout for the QUIT reply
+                    raise
+                smtp.timeout = _SMTP_QUIT_TIMEOUT_SECONDS
+        # Once the relay has accepted the message it is delivered, whatever happens to the goodbye:
+        # reporting a failure here would page the same clinician again (MVP-154).
+        except asyncio.CancelledError:
+            if not accepted:
+                raise
         except Exception as e:
-            raise DeliveryError(self.channel_type, recipient, str(e)) from e
+            if not accepted:
+                raise DeliveryError(self.channel_type, recipient, str(e)) from e
+
+        message_id = response[1] if response else None
+        return DeliveryResult(
+            channel_type=self.channel_type,
+            recipient=recipient,
+            success=True,
+            message_id=str(message_id) if message_id else None,
+            metadata=metadata,
+        )
 
 
 class SMSChannel(NotificationChannel):

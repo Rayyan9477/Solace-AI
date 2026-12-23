@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 238 | 4 | 0 | 1 | 91 | 0 | 0 | 334 |
+| Tasks | 236 | 5 | 0 | 1 | 92 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 19 / 34 | 6 / 35 | 5 | 0 |
+| W1 | 19 / 34 | 7 / 35 | 6 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -38,14 +38,14 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
 | WS-12 | 5 / 19 |
-| WS-13 | 6 / 19 |
+| WS-13 | 7 / 19 |
 | WS-14 | 6 / 22 |
 | WS-15 | 3 / 23 |
 | WS-16 | 1 / 22 |
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 80 of 351 covered entries fixed (all their tasks done); 29 partly done.
+**Register entries:** 82 of 351 covered entries fixed (all their tasks done); 30 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -156,7 +156,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-06.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-065-transactional-outbox-publishconn-and-jsonb-parameters-passed-as-objects) | Transactional outbox publish(conn=) and JSONB parameters passed as objects | medium | safety-critical | Opus | yes | WS-06.3 | MVP-132, MVP-267 | `done` | tree 76ed0ec; 1 fix round(s); solace_events 307, realinfra event-plane 16 passed |
 | [WS-06.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-066-outbox-claims-claim-tokens-guarded-transitions-release-on-cancel-and-bookkeeping-failure-batch-circuit-break-poller-error-backoff-graceful-stop) | Outbox claims: claim tokens, guarded transitions, release on cancel and bookkeeping failure, batch circuit-break, poller error backoff, graceful stop | medium | safety-critical | Opus | yes | WS-06.5 | MVP-136, MVP-264, MVP-268 | `done` | tree 54698cf; 3 fix round(s); solace_events 415, realinfra event-plane 36, notification 371, analytics 198, user 423 passed, safety only B-1 red |
 | [WS-06.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-064-consume-loop-per-message-isolation-raw-bytes-decoding-seek-back-on-uncommittable-messages-commit-failure-recovery-partitions-processed-concurrently-proven-on-real-kafka) | Consume loop: per-message isolation, raw-bytes decoding, seek-back on uncommittable messages, commit-failure recovery, partitions processed concurrently, proven on real Kafka | blocker | safety-critical | Opus | yes | WS-06.3 | MVP-007, MVP-135 | `done` | tree 20d6426; 1 fix round(s); solace_events 359, realinfra event-plane 25, notification 316, analytics 198 passed |
-| [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `todo` |  |
+| [WS-06.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-067-dlq-reaper-with-per-group-selection-no-head-of-line-blocking-and-its-own-redrive-budget) | DLQ reaper with per-group selection, no head-of-line blocking and its own redrive budget | high | safety-critical | Opus | yes | WS-06.6 | MVP-051, MVP-137 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-06.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-068-service-event-plane-one-composition-root-producer-connect-with-backoff-strict-fail-loud-one-events_enabled-flag) | Service event plane: one composition root, producer connect with backoff, strict fail-loud, one EVENTS_ENABLED flag | blocker | safety-critical | Opus | yes | WS-06.4, WS-06.7 | MVP-028, MVP-052, MVP-053 | `todo` |  |
 | [WS-09.3](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-093-generate-raises-llmunavailableerror-and-the-fallback-path-returns-llmresult) | generate() raises LLMUnavailableError and the fallback path returns LLMResult | medium | standard | Sonnet | no | - | MVP-139 | `done` | 4a5a0ac; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.3-report.md; review PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |
 | [WS-06.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-069-the-seven-bridges-delegate-to-the-plane-the-poller-always-runs-strict-envs-fail-loud-names-stay-stable) | The seven bridges delegate to the plane: the poller always runs, strict envs fail loud, names stay stable | blocker | safety-critical | Opus | no | WS-06.8 | MVP-014, MVP-015, MVP-028 | `todo` |  |
@@ -193,8 +193,8 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-13.4](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-134-episode-token-risk-window-and-delivery-repositories-with-per-recipient-idempotency) | Episode, token, risk-window and delivery repositories with per-recipient idempotency | medium | safety-critical | Opus | yes | - | MVP-150, MVP-151 | `done` | tree 702bd4f; 1 fix round(s); notification 371, realinfra alert delivery 51, contracts 9 passed |
 | [WS-13.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-135-real-recipients-through-if-08-with-a-service-token-strict-alert-settings-and-the-notification__user-contract) | Real recipients through IF-08 with a service token, strict alert settings and the notification__user contract | blocker | safety-critical | Opus | no | - | MVP-011, MVP-064 | `done` | tree 90957c6; 2 fix round(s); notification 316, contracts 9 passed |
-| [WS-13.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-137-crisis-alert-content-plain-text-rendering-date-and-message-id-tls-mode-and-bounded-single-attempts) | Crisis alert content, plain-text rendering, Date and Message-ID, TLS mode and bounded single attempts | high | safety-critical | Opus | no | - | MVP-064, MVP-154, MVP-290, MVP-292 | `in-progress` | cloud lane 2026-12-23 (worktree) |
-| [WS-13.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-136-crisis-episodes-and-paging-coalescing-care-team-then-on-call-then-fallback-one-bounded-attempt-per-recipient-pending-pages-retried-by-the-pager) | Crisis episodes and paging: coalescing, care team then on-call then fallback, one bounded attempt per recipient, pending pages retried by the pager | blocker | safety-critical | Opus | no | WS-13.4, WS-13.5, WS-13.7 | MVP-011, MVP-064, MVP-151, MVP-299 | `todo` |  |
+| [WS-13.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-137-crisis-alert-content-plain-text-rendering-date-and-message-id-tls-mode-and-bounded-single-attempts) | Crisis alert content, plain-text rendering, Date and Message-ID, TLS mode and bounded single attempts | high | safety-critical | Opus | no | - | MVP-064, MVP-154, MVP-290, MVP-292 | `done` | tree 7c7ab8f; 2 fix round(s); notification 446, realinfra alert delivery 51, bootstrap 310, contracts 9 passed |
+| [WS-13.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-136-crisis-episodes-and-paging-coalescing-care-team-then-on-call-then-fallback-one-bounded-attempt-per-recipient-pending-pages-retried-by-the-pager) | Crisis episodes and paging: coalescing, care team then on-call then fallback, one bounded attempt per recipient, pending pages retried by the pager | blocker | safety-critical | Opus | no | WS-13.4, WS-13.5, WS-13.7 | MVP-011, MVP-064, MVP-151, MVP-299 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-10.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-10-orchestrator-graph-crisis.md#task-ws-101-turn-scoped-graph-state-and-per-thread-serialization) | Turn-scoped graph state and per-thread serialization | blocker | safety-critical | Opus | no | - | MVP-018, MVP-019, MVP-161 | `done` | tree 25aa37f; 1 fix round(s); orchestrator 337, integration 297 passed |
 | [WS-12.5](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-125-safety-llm-layer-through-the-shared-client-verbatim-text-bounded-failures-unreliable) | Safety LLM layer through the shared client: verbatim text, bounded, failures unreliable | blocker | safety-critical | Opus | no | - | MVP-030, MVP-183 | `in-progress` | cloud lane 2026-12-23 (worktree) |
 | [WS-13.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1313-safety-event-dispatcher-verified-against-every-producers-if-20-event-contract) | Safety-event dispatcher verified against every producer's IF-20 event contract | low | safety-critical | Opus | no | WS-13.6 | MVP-299 | `todo` |  |

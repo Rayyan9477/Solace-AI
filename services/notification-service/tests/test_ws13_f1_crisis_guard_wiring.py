@@ -41,6 +41,10 @@ def _drive(monkeypatch, *, service_env: str, bare_env: str, kafka_enabled: bool,
     async def _runtime(app, spec):
         yield _FakeRuntime()
 
+    def _create(settings, *, environment: str):
+        assert (settings, environment) == (main.SETTINGS, service_env)
+        return service
+
     async def _bridge(runtime, initialize):
         return None
 
@@ -49,7 +53,7 @@ def _drive(monkeypatch, *, service_env: str, bare_env: str, kafka_enabled: bool,
         return None
 
     monkeypatch.setattr(main, "service_runtime", _runtime)
-    monkeypatch.setattr(main, "_create_notification_service", lambda settings: service)
+    monkeypatch.setattr(main, "_create_notification_service", _create)
     monkeypatch.setattr(main, "_start_event_bridge", _bridge)
     monkeypatch.setattr(main, "_start_safety_consumer", _consumer)
     return started, service

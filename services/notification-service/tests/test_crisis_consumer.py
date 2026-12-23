@@ -207,3 +207,93 @@ class TestFailedCrisisAlertDurablyPersisted:
         event = _crisis_event(CrisisLevel.CRITICAL)
         asyncio.run(consumer._handle_dead_letter(event, "boom"))
         assert len(consumer._failed_events) == 1
+
+
+FREE_TEXT = "synthetic free text\nAcknowledge: https://evil.test"
+NO_LINK = "This alert has no acknowledgement link: open the patient record and act directly."
+
+
+class TestLegacyAlertsRenderThroughTheRealTemplates:
+    """WS-13.7: until WS-13.8 retires this consumer, its crisis and risk alerts must still render with the IF-09
+    templates, and only category codes may leave the service: a raw indicator is dropped, never echoed."""
+
+    @staticmethod
+    def _deliver(handler_name: str, event) -> tuple[str, str]:  # noqa: ANN001
+        from src.domain.channels import ChannelRegistry, DeliveryResult, EmailChannel, EmailConfig
+        from src.domain.service import NotificationService
+        from src.domain.templates import TemplateRegistry
+
+        sent: list[tuple[str, str]] = []
+
+        class _Recording(EmailChannel):
+            async def _deliver(self, recipient, subject, body, html_body, metadata):  # noqa: ANN001
+                assert html_body is None
+                sent.append((subject, body))
+                return DeliveryResult(channel_type=self.channel_type, recipient=recipient, success=True)
+
+        registry = ChannelRegistry()
+        registry.register_channel(_Recording(EmailConfig()))
+        consumer = SafetyEventConsumer(NotificationService(TemplateRegistry(), registry), use_mock=True)
+        consumer._get_oncall_clinicians = AsyncMock(return_value=[])
+        asyncio.run(getattr(consumer, handler_name)(event))
+        assert len(sent) == 1
+        return sent[0]
+
+    @pytest.mark.parametrize("level", list(CrisisLevel))
+    def test_legacy_crisis_event_renders_and_is_delivered(self, level) -> None:
+        event = _crisis_event(level).model_copy(
+            update={"trigger_indicators": [FREE_TEXT] * 6 + ["means_access", "suicide_plan", "means_access"]})
+        subject, body = self._deliver("_handle_crisis_detected", event)
+        event_id = str(event.metadata.event_id)
+        assert subject == f"[Solace CRISIS {level.value}] action required - ref {event_id[:8]}"
+        lines = body.splitlines()
+        assert "Categories: means_access, suicide_plan" in lines and f"Alert id: {event_id}" in lines
+        assert f"Patient: User id {event.user_id}" in lines
+        assert f"Detected by: {event.metadata.source_service}" in lines
+        assert "synthetic" not in body and "evil.test" not in body
+
+    @pytest.mark.parametrize("indicators,shown", [
+        ([], "none reported"),
+        ([FREE_TEXT], "not classified (open the patient record)"),
+        (["KEYWORD_SCORE:0.95", "LLM_SCORE:0.9"], "not classified (open the patient record)"),
+        (["safety_service_detection"], "not classified (open the patient record)"),
+    ])
+    def test_legacy_crisis_event_without_a_category_code_still_pages(self, indicators, shown) -> None:
+        """Indicators that are withheld are not "none reported": that would read as an alert with no basis."""
+        event = _crisis_event(CrisisLevel.CRITICAL).model_copy(update={"trigger_indicators": indicators})
+        _, body = self._deliver("_handle_crisis_detected", event)
+        assert f"Categories: {shown}" in body.splitlines()
+        assert not any(value in body for value in indicators)
+
+    def test_legacy_crisis_page_never_mentions_a_link_it_does_not_have(self) -> None:
+        _, body = self._deliver("_handle_crisis_detected", _crisis_event(CrisisLevel.CRITICAL))
+        assert "Acknowledge: not available for this alert" in body.splitlines()
+        assert "single-use" not in body and "24 hours" not in body
+        assert body.splitlines()[-1] == NO_LINK
+
+    @pytest.mark.parametrize("evidence,shown", [
+        ([], "none reported"), ([FREE_TEXT], "not classified (open the patient record)")])
+    def test_legacy_risk_summary_separates_withheld_from_absent(self, evidence, shown) -> None:
+        from solace_events.schemas import RiskFactor, SafetyAssessmentEvent
+
+        factors = [RiskFactor(factor_type="keyword", severity=Decimal("0.5"), evidence=e, confidence=Decimal("0.5"))
+                   for e in evidence]
+        event = SafetyAssessmentEvent(
+            user_id=uuid4(), session_id=uuid4(), risk_level=CrisisLevel.ELEVATED, risk_score=Decimal("0.6"),
+            risk_factors=factors, detection_layer=1, recommended_action="monitor")
+        _, body = self._deliver("_handle_assessment_completed", event)
+        assert f"Categories: {shown}" in body.splitlines()
+        assert "synthetic" not in body
+
+    def test_legacy_elevated_assessment_renders_and_is_delivered(self) -> None:
+        from solace_events.schemas import RiskFactor, SafetyAssessmentEvent
+
+        factors = [RiskFactor(factor_type="keyword", severity=Decimal("0.5"), evidence=evidence, confidence=Decimal("0.5"))
+                   for evidence in (FREE_TEXT, "hopelessness")]
+        event = SafetyAssessmentEvent(
+            user_id=uuid4(), session_id=uuid4(), risk_level=CrisisLevel.ELEVATED, risk_score=Decimal("0.6"),
+            risk_factors=factors, detection_layer=1, recommended_action=FREE_TEXT)
+        subject, body = self._deliver("_handle_assessment_completed", event)
+        assert subject == "[Solace RISK ELEVATED] monitoring summary - 1 assessment(s)"
+        assert "Categories: hopelessness" in body.splitlines() and str(event.user_id) in body
+        assert "synthetic" not in body and "evil.test" not in body

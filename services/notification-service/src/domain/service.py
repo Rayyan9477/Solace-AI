@@ -10,6 +10,7 @@ Principles: Facade Pattern, Event-Driven, Async Processing
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -130,6 +131,55 @@ class NotificationService:
         self._channels = channel_registry
         logger.info("notification_service_initialized")
 
+    @property
+    def channel_registry(self) -> ChannelRegistry:
+        """The registry of delivery channels."""
+        return self._channels
+
+    def render(self, template_type: TemplateType, variables: Mapping[str, Any]) -> RenderedTemplate:
+        """Render a template without sending it.
+
+        Raises:
+            TemplateNotFoundError: no such template.
+            TemplateRenderError: a required variable is missing or rendering failed.
+        """
+        return self._templates.render_template(template_type, dict(variables))
+
+    async def deliver_one(
+        self,
+        channel_type: ChannelType,
+        target: str,
+        rendered: RenderedTemplate,
+        *,
+        timeout_seconds: float,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> DeliveryResult:
+        """Make exactly one delivery attempt to one target, bounded by ``timeout_seconds``.
+
+        Never raises for a delivery outcome (a cancel still propagates). A failure has
+        ``error_message`` set to an address-free token: an exception class name,
+        ``ChannelNotConfigured`` or ``ChannelUnavailable``.
+        """
+        channel = self._channels.get_channel(channel_type)
+        if channel is None:
+            error = "ChannelNotConfigured"
+        elif not channel.is_available:
+            error = "ChannelUnavailable"
+        else:
+            try:
+                # The channel bounds the attempt itself; the outer bound is a backstop.
+                return await asyncio.wait_for(
+                    channel.send(
+                        target, rendered.subject, rendered.body, rendered.html_body, dict(metadata or {}),
+                        max_attempts=1, attempt_timeout_seconds=timeout_seconds,
+                    ),
+                    timeout_seconds + 0.5,
+                )
+            except Exception as exc:
+                error = type(exc).__name__
+        logger.warning("notification_attempt_failed", channel=channel_type.value, error_type=error)
+        return DeliveryResult(channel_type=channel_type, recipient=target, success=False, error_message=error)
+
     async def send_notification(self, request: NotificationRequest) -> NotificationResult:
         """
         Send a notification to all recipients across specified channels.
@@ -211,7 +261,7 @@ class NotificationService:
             elif isinstance(result, Exception):
                 failed += 1
                 logger.error("notification_delivery_exception",
-                           request_id=str(request.request_id), error=str(result))
+                           request_id=str(request.request_id), error_type=type(result).__name__)
 
         processing_time = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
 

@@ -40,7 +40,7 @@ class TestChannelConfig:
         config = EmailConfig()
         assert config.smtp_host == "localhost"
         assert config.smtp_port == 587
-        assert config.use_tls is True
+        assert config.tls_mode == "starttls"
         assert config.from_email == "noreply@solace-ai.com"
         assert config.from_name == "Solace-AI"
 

@@ -1723,6 +1723,12 @@ Decide before WS-13.4 is dispatched. I recommend reopening. Then:
 
 **Proposed ruling:** decide_episode opens a NEW episode when the correlated episode is resolved and the signal's level is higher, instead of escalating the resolved one - a page on a resolved episode is never retried or re-paged, so one SMTP failure would lose a crisis rise - cost if wrong: one extra episode and page for a turn a clinician had already closed.
 
+**Controller addendum 2026-12-23 (after WS-13.7)**
+
+- All proposed rulings and integrator corrections above are accepted: a rise on a resolved episode opens a new one; a rise after acknowledgement goes back to `open`; the exhausted re-page case starts a new page (`max_repages` is an argument of `decide_episode`); the sweep backs off per episode.
+- The Categories line has three values: the codes; `none reported` only when the producer sent nothing; `not classified (open the patient record)` when indicators were withheld, or when only a stored episode without codes is at hand. `CrisisSignal` carries whether indicators were dropped. This wins over the brief's two-value text.
+- Pass `ack_url` as a full http(s) URL, print 'Detected at' from `first_detected_at` (say so when only the opening time is known), and cap the length of `patient_line` where it is built.
+
 ## WS-13.7 (needs-ruling)
 
 **Stale in the brief**
@@ -1815,6 +1821,11 @@ Decide before WS-13.4 is dispatched. I recommend reopening. Then:
 Trap: closers run in reverse order, and register_background_task adds a cancel step. The late cancel would run before plane.stop and cut a page in flight. Register plane.stop again after the task (stop must be idempotent). The register_background_task docstring in bootstrap.py describes this order.
 
 **Proposed ruling:** Before phase A continues, add to WS-06.8: poll age in readiness() and a CRITICAL log for undecodable dead letters on solace.safety; and to WS-04.6: call initialize_service_auth() instead of only building a ServiceTokenManager - WS-13.8 has none of those files in its scope and its acceptance depends on all three - cost if wrong: about an hour in two tasks that are still todo, against reopening the plane and the bootstrap during phase B.
+
+**Controller addendum 2026-12-23 (after WS-13.7)**
+
+- Extra files declared: `services/notification-service/src/domain/templates.py` (retire or rewrite `ESCALATION_ALERT`, which still prints the raw `escalation_reason`) and `services/notification-service/src/domain/alert_settings.py` (its address check must refuse what `channels._EMAIL_PATTERN` refuses, so that a strict boot cannot accept a fallback mailbox that can never be mailed).
+- A `RISK_ALERT` digest window without codes must not say `none reported`.
 
 ## WS-13.9 (ready-with-addenda)
 
@@ -1989,6 +2000,10 @@ Decide before WS-13.4 is dispatched. I recommend reopening. Then:
 - provide: `async def handle_safety_event(event: BaseEvent, *, pager: CrisisPager, monitor: Callable[..., Awaitable[None]]) -> None`
 - call: `monitor(user_id=..., level=..., categories=..., correlation_id=event.metadata.correlation_id)` (matches RiskDigest.record(*, user_id, level: str, categories: Sequence[str], correlation_id))
 - consume: `CrisisSignal.from_crisis_event/from_escalation_event/from_assessment_event`, `CrisisPager.handle_detection(signal) -> PageOutcome`
+
+**Controller addendum 2026-12-23 (after WS-13.7)**
+
+- The Categories parser must accept `not classified (open the patient record)` next to `none reported`; neither is a category code.
 
 ## WS-14.5 (ready-with-addenda)
 

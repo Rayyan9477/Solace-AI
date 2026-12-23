@@ -52,6 +52,8 @@ except ImportError:
     if is_strict_environment(os.environ.get("NOTIFICATION_SERVICE_ENV") or "") or is_strict_environment():
         raise RuntimeError("solace_events package required in staging and production")
 
+from solace_clinical import CATEGORIES
+
 # Import domain service
 from .domain import (
     NotificationService,
@@ -63,6 +65,23 @@ from .domain import (
 )
 
 logger = structlog.get_logger(__name__)
+
+
+def _category_codes(indicators: list[str]) -> str:
+    """The risk category codes among ``indicators``; anything else may be message text and is only counted.
+
+    When only other values were sent, the text says so: "none reported" would read as an alert with no basis.
+    """
+    codes = [value for value in dict.fromkeys(indicators) if value in CATEGORIES]
+    if dropped := sum(value not in CATEGORIES for value in indicators):
+        logger.info("alert_indicators_dropped", dropped_indicators=dropped)
+    if codes:
+        return ", ".join(codes)
+    return "not classified (open the patient record)" if dropped else "none reported"
+
+
+def _utc_text(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @runtime_checkable
@@ -247,17 +266,19 @@ class SafetyEventConsumer:
             # Determine notification priority based on crisis level
             priority = self._crisis_level_to_priority(event.crisis_level)
 
-            # Build notification variables
+            # The IF-09 template variables, until WS-13.8 replaces this consumer. There is no episode
+            # yet, so the event id is the alert reference and there is no acknowledgement link; the
+            # user id (not an identity) is what lets the clinician find the patient.
+            alert_id = str(event.metadata.event_id)
             variables = {
-                "crisis_level": event.crisis_level.value if hasattr(event.crisis_level, "value") else str(event.crisis_level),
-                "user_id": str(event.user_id),
-                "session_id": str(event.session_id) if event.session_id else "N/A",
-                "trigger_indicators": ", ".join(event.trigger_indicators[:5]),  # Limit to first 5
-                "detection_layer": str(event.detection_layer),
-                "confidence": f"{float(event.confidence) * 100:.1f}%",
-                "escalation_action": event.escalation_action,
-                "requires_human_review": "Yes" if event.requires_human_review else "No",
-                "timestamp": event.metadata.timestamp.isoformat(),
+                "level": event.crisis_level.value if hasattr(event.crisis_level, "value") else str(event.crisis_level),
+                "categories": _category_codes(event.trigger_indicators),
+                "sources": event.metadata.source_service,
+                "detected_at": _utc_text(event.metadata.timestamp),
+                "alert_id": alert_id,
+                "alert_ref": alert_id[:8],
+                "ack_url": "not available for this alert",
+                "patient_line": f"User id {event.user_id}",
             }
 
             # Send notifications based on crisis level
@@ -412,14 +433,14 @@ class SafetyEventConsumer:
         )
 
         # Send monitoring notification for elevated assessments
+        assessed_at = _utc_text(event.metadata.timestamp)
         variables = {
-            "risk_level": event.risk_level.value if hasattr(event.risk_level, "value") else str(event.risk_level),
-            "risk_score": f"{float(event.risk_score) * 100:.1f}%",
+            "level": event.risk_level.value if hasattr(event.risk_level, "value") else str(event.risk_level),
+            "assessment_count": 1,
+            "window_start": assessed_at,
+            "window_end": assessed_at,
             "user_id": str(event.user_id),
-            "session_id": str(event.session_id) if event.session_id else "N/A",
-            "recommended_action": event.recommended_action,
-            "detection_layer": str(event.detection_layer),
-            "timestamp": event.metadata.timestamp.isoformat(),
+            "categories": _category_codes([factor.evidence for factor in event.risk_factors]),
         }
 
         await self._send_monitoring_notification(

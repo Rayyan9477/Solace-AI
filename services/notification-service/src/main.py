@@ -14,6 +14,7 @@ Principles: 12-Factor App, Dependency Injection, Configuration Externalization
 """
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
@@ -25,6 +26,7 @@ import structlog
 
 from solace_infrastructure.runtime import (
     ServiceRuntimeSpec,
+    StartupDependencyError,
     create_service_app,
     is_strict_environment,
     service_runtime,
@@ -59,11 +61,11 @@ class EmailConfig(BaseSettings):
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str = Field(default="")
     smtp_password: str = Field(default="")
-    use_tls: bool = Field(default=True)
+    smtp_tls_mode: Literal["starttls", "tls", "none"] = Field(default="starttls")
     from_email: str = Field(default="noreply@solace-ai.com")
     from_name: str = Field(default="Solace-AI")
     max_retries: int = Field(default=3, ge=0, le=10)
-    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    timeout_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
 
     model_config = SettingsConfigDict(env_prefix="EMAIL_", env_file=".env", extra="ignore")
 
@@ -119,8 +121,38 @@ class NotificationServiceSettings(BaseSettings):
         return NotificationServiceSettings()
 
 
-def _create_notification_service(settings: NotificationServiceSettings) -> "NotificationService":
-    """Create and configure the notification service."""
+def _email_problem(email: EmailConfig) -> str | None:
+    """Why the email channel cannot carry crisis alerts in strict, in fixed words; None when it can (C-5)."""
+    from .domain.channels import _validate_email_address
+
+    if not email.enabled:
+        return "EMAIL_ENABLED is false: crisis alerts have no channel"
+    if email.smtp_tls_mode == "none":
+        return "EMAIL_SMTP_TLS_MODE none sends alerts in plaintext; use starttls or tls"
+    if not _validate_email_address(email.from_email):
+        return "EMAIL_FROM_EMAIL is not a single email address"
+    host = email.smtp_host.strip().rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(host)
+        local = address.is_loopback or address.is_unspecified
+    except ValueError:
+        local = host in ("", "localhost") or host.endswith(".localhost")
+    return "EMAIL_SMTP_HOST is blank or names this host" if local else None
+
+
+def _create_notification_service(
+    settings: NotificationServiceSettings, *, environment: str
+) -> "NotificationService":
+    """Create and configure the notification service.
+
+    Raises:
+        StartupDependencyError: a strict environment (``environment`` or the bare ``ENVIRONMENT``)
+            with an email channel that is disabled, unencrypted, without a sender or without a relay.
+    """
+    if is_strict_environment(environment) or is_strict_environment():
+        if problem := _email_problem(settings.email):
+            raise StartupDependencyError("email_channel", problem)
+
     from .domain.channels import EmailConfig as DomainEmailConfig
     from .domain.channels import SMSConfig as DomainSMSConfig
     from .domain.channels import PushConfig as DomainPushConfig
@@ -132,7 +164,7 @@ def _create_notification_service(settings: NotificationServiceSettings) -> "Noti
         smtp_port=settings.email.smtp_port,
         smtp_username=settings.email.smtp_username,
         smtp_password=settings.email.smtp_password,
-        use_tls=settings.email.use_tls,
+        tls_mode=settings.email.smtp_tls_mode,
         from_email=settings.email.from_email,
         from_name=settings.email.from_name,
         max_retries=settings.email.max_retries,
@@ -307,7 +339,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # (operational rows). configure_phi_encryption() only affects ClinicalBase, so
         # it is intentionally NOT configured here (least privilege: no PHI master key).
         # Enforced by tests/integration/test_phi_encryption_activation.py.
-        notification_service = _create_notification_service(SETTINGS)
+        notification_service = _create_notification_service(SETTINGS, environment=SETTINGS.service.env)
         app.state.notification_service = notification_service
 
         # Kafka event bridge for notification delivery events, through the durable outbox on

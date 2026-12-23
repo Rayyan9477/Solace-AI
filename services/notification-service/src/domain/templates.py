@@ -35,6 +35,7 @@ class TemplateType(str, Enum):
     SYSTEM_ALERT = "system_alert"
     # Safety event-driven templates
     CRISIS_ALERT = "crisis_alert"
+    CRISIS_UPDATE = "crisis_update"
     ESCALATION_ALERT = "escalation_alert"
     RISK_ALERT = "risk_alert"
 
@@ -97,18 +98,23 @@ class RenderedTemplate(BaseModel):
     rendered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+def _one_line(value: Any) -> str:
+    """Collapse line breaks, control and formatting characters: a value can never start another labelled line."""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+
+
 class TemplateEngine:
     """
     Jinja2-based template rendering engine.
 
-    Thread-safe rendering with strict undefined variable handling.
+    Thread-safe rendering with strict undefined variable handling. Subjects and plain-text
+    bodies are never HTML, so they are not escaped (MVP-290); HTML bodies always are.
     """
     def __init__(self) -> None:
-        self._env = Environment(
-            loader=BaseLoader(),
-            autoescape=True,
-            undefined=StrictUndefined,  # Strict mode - fail on undefined vars
-        )
+        # StrictUndefined: strict mode - fail on undefined vars
+        self._text_env = Environment(loader=BaseLoader(), autoescape=False, undefined=StrictUndefined)
+        self._text_env.filters["one_line"] = _one_line
+        self._html_env = Environment(loader=BaseLoader(), autoescape=True, undefined=StrictUndefined)
         logger.info("template_engine_initialized")
 
     def render(
@@ -137,11 +143,11 @@ class TemplateEngine:
             raise TemplateRenderError(template.template_type, f"Missing required variables: {missing}")
 
         try:
-            subject = self._render_string(template.subject_template, merged_vars)
-            body = self._render_string(template.body_template, merged_vars)
+            subject = self._render_string(self._text_env, template.subject_template, merged_vars)
+            body = self._render_string(self._text_env, template.body_template, merged_vars)
             html_body = None
             if template.html_template:
-                html_body = self._render_string(template.html_template, merged_vars)
+                html_body = self._render_string(self._html_env, template.html_template, merged_vars)
 
             logger.debug("template_rendered", template_type=template.template_type.value)
             return RenderedTemplate(
@@ -155,10 +161,33 @@ class TemplateEngine:
                         template_type=template.template_type.value, error=str(e))
             raise TemplateRenderError(template.template_type, str(e)) from e
 
-    def _render_string(self, template_str: str, variables: dict[str, Any]) -> str:
+    @staticmethod
+    def _render_string(env: Environment, template_str: str, variables: dict[str, Any]) -> str:
         """Render a single template string."""
-        jinja_template = self._env.from_string(template_str)
+        jinja_template = env.from_string(template_str)
         return jinja_template.render(**variables)
+
+
+# The labelled lines a crisis page and a crisis update share (IF-09). The prefixes are a contract:
+# the "Categories: " line is parsed by tests and tools.
+_EPISODE_LINES = (
+    "Level: {{ level }}\n"
+    "Categories: {{ categories | one_line }}\n"
+    "Detected by: {{ sources | one_line }}\n"
+    "Detected at (UTC): {{ detected_at }}\n"
+    "Patient: {{ patient_line | one_line }}\n"
+    "Alert id: {{ alert_id }}\n"
+)
+# The closing sentence follows from ack_url itself, so a page can never describe a link it does not carry.
+_ACKNOWLEDGE_LINES = (
+    "Acknowledge: {{ ack_url }}\n\n"
+    "{% if (ack_url | lower).startswith(('http://', 'https://')) %}"
+    "The acknowledgement link is single-use and expires in 24 hours."
+    "{% else %}"
+    "This alert has no acknowledgement link: open the patient record and act directly."
+    "{% endif %}"
+)
+_EPISODE_VARIABLES = ("level", "categories", "sources", "detected_at", "alert_id", "alert_ref", "patient_line")
 
 
 class TemplateRegistry:
@@ -264,12 +293,19 @@ class TemplateRegistry:
             NotificationTemplate(
                 template_type=TemplateType.CRISIS_ALERT,
                 name="Crisis Alert",
-                description="Automated crisis detection alert from safety service",
-                subject_template="🚨 CRISIS DETECTED [{{ crisis_level }}] - User {{ user_id }}",
-                body_template="CRISIS ALERT\n\n⚠️ Crisis Level: {{ crisis_level }}\n📊 Confidence: {{ confidence }}\n🔍 Detection Layer: {{ detection_layer }}\n\nUser ID: {{ user_id }}\nSession ID: {{ session_id }}\n\nTrigger Indicators:\n{{ trigger_indicators }}\n\nRecommended Action: {{ escalation_action }}\nRequires Human Review: {{ requires_human_review }}\n\nTime: {{ timestamp }}\n\n---\nThis is an automated alert from Solace-AI Safety Service.",
-                html_template="<div style='font-family:sans-serif;max-width:600px;'><h2 style='color:#d32f2f;'>🚨 CRISIS ALERT</h2><table style='width:100%;border-collapse:collapse;'><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Crisis Level</strong></td><td style='padding:8px;border:1px solid #ddd;color:#d32f2f;font-weight:bold;'>{{ crisis_level }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Confidence</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ confidence }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>User ID</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ user_id }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Session ID</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ session_id }}</td></tr></table><h3>Trigger Indicators</h3><p>{{ trigger_indicators }}</p><p><strong>Recommended Action:</strong> {{ escalation_action }}</p><p><strong>Human Review Required:</strong> {{ requires_human_review }}</p><p style='color:#666;font-size:12px;margin-top:20px;'>Timestamp: {{ timestamp }}</p></div>",
-                required_variables=["crisis_level", "user_id", "session_id", "trigger_indicators", "confidence", "escalation_action", "requires_human_review", "timestamp"],
-                default_values={"detection_layer": "1"},
+                description="Crisis page to a clinician (IF-09): category codes only, never message text",
+                subject_template="[Solace CRISIS {{ level }}] action required - ref {{ alert_ref }}{{ page_note }}",
+                body_template=_EPISODE_LINES + _ACKNOWLEDGE_LINES,
+                required_variables=[*_EPISODE_VARIABLES, "ack_url"],
+                default_values={"page_note": ""},
+            ),
+            NotificationTemplate(
+                template_type=TemplateType.CRISIS_UPDATE,
+                name="Crisis Update",
+                description="New detection on a crisis episode that a clinician already acknowledged (IF-09)",
+                subject_template="[Solace CRISIS UPDATE {{ level }}] ref {{ alert_ref }}",
+                body_template=_EPISODE_LINES,
+                required_variables=list(_EPISODE_VARIABLES),
             ),
             NotificationTemplate(
                 template_type=TemplateType.ESCALATION_ALERT,
@@ -282,13 +318,11 @@ class TemplateRegistry:
             ),
             NotificationTemplate(
                 template_type=TemplateType.RISK_ALERT,
-                name="Risk Assessment Alert",
-                description="Elevated risk assessment monitoring notification",
-                subject_template="📈 Risk Alert [{{ risk_level }}] - User {{ user_id }}",
-                body_template="RISK MONITORING ALERT\n\n📊 Risk Level: {{ risk_level }}\n📈 Risk Score: {{ risk_score }}\n🔍 Detection Layer: {{ detection_layer }}\n\nUser ID: {{ user_id }}\nSession ID: {{ session_id }}\n\nRecommended Action: {{ recommended_action }}\n\nTime: {{ timestamp }}\n\n---\nThis is an automated monitoring alert from Solace-AI Safety Service.",
-                html_template="<div style='font-family:sans-serif;max-width:600px;'><h2 style='color:#ff9800;'>📈 RISK MONITORING ALERT</h2><table style='width:100%;border-collapse:collapse;'><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Risk Level</strong></td><td style='padding:8px;border:1px solid #ddd;color:#ff9800;font-weight:bold;'>{{ risk_level }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Risk Score</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ risk_score }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>User ID</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ user_id }}</td></tr><tr><td style='padding:8px;border:1px solid #ddd;'><strong>Session ID</strong></td><td style='padding:8px;border:1px solid #ddd;'>{{ session_id }}</td></tr></table><p><strong>Recommended Action:</strong> {{ recommended_action }}</p><p style='color:#666;font-size:12px;margin-top:20px;'>Timestamp: {{ timestamp }}</p></div>",
-                required_variables=["risk_level", "risk_score", "user_id", "session_id", "recommended_action", "timestamp"],
-                default_values={"detection_layer": "1"},
+                name="Risk Monitoring Summary",
+                description="Elevated-risk assessments of one user in one window: category codes only",
+                subject_template="[Solace RISK {{ level }}] monitoring summary - {{ assessment_count }} assessment(s)",
+                body_template="Level: {{ level }}\nCategories: {{ categories | one_line }}\nAssessments: {{ assessment_count }}\nWindow start (UTC): {{ window_start }}\nWindow end (UTC): {{ window_end }}\nUser id: {{ user_id }}\n\nThis is a monitoring summary, not a crisis page.",
+                required_variables=["level", "assessment_count", "window_start", "window_end", "user_id", "categories"],
             ),
         ]
         for template in defaults:
