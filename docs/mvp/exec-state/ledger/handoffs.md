@@ -416,3 +416,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-04.8) Service suites that start the runtime with handles_phi=True: call reset_phi_codec() before and after any fixture that changes ENCRYPTION_* or strictness.
 - [ ] (from WS-04.8) WS-12.12: on plain compose dev, safety-service now activates the legacy configure_phi_encryption, because the dev key is no longer blank.
 - [ ] (from WS-04.8) WS-10.10, 14.10 and later: rows that a dev stack writes with the public dev key are not protected; dev holds synthetic data only.
+- [ ] (from WS-17.8) Needs an owner task: select the safety context ahead of an over-budget current message.
+- [ ] (from WS-17.8) Needs an owner task: keep the end of a compressed newest turn (WS-17.9 also works on context_assembler.py).
+- [ ] (from WS-17.8) WS-17.9: give the safety section a minimum allocation, or raise the API minimum of token_budget (1000), so that crisis history survives at budgets below about 1300.
+- [ ] (from WS-17.8) WS-17.9: its two new sections must have priority 7 or lower, or be added to `reserved` before the current message is fitted.
+- [ ] (from WS-17.8) WS-17.9 (unchanged from round 1): give the safety section a minimum allocation, or raise the API minimum of token_budget. Its two new sections must have priority 7 or lower, or be added to `reserved` before the message is fitted.
+- [ ] (from WS-17.8) WS-17.9 (unchanged from round 1): give the safety section a minimum allocation, or raise the API minimum of token_budget. Its two new sections must have priority 7 or lower, or be added to `reserved` before the message is fitted.
+- [ ] (from WS-09.9) WS-09.11: import AuditEventType and AuditOutcome from audit.py and add hmac_retired_keys_json to AuditSettings. The minimum key length is not checked in audit.py; configure_service_audit must do it.

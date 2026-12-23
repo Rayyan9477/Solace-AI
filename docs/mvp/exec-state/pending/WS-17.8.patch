@@ -1,0 +1,810 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.8-report.md b/docs/mvp/exec-state/reports/WS-17.8-report.md
+new file mode 100644
+index 0000000..32fd08f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.8-report.md
+@@ -0,0 +1,217 @@
++# WS-17.8 report: context order and newest turns (MVP-147, ordering half of MVP-146)
++
++Base tree: 153cabe4cb48377ba8fa640b599b3fd02d59938e. Status: DONE_WITH_CONCERNS.
++
++## Files
++- `services/memory_service/src/domain/context_assembler.py`
++- `services/memory_service/tests/test_mvp_147_context_order.py` (new, 13 tests)
++- this report
++
++## Change
++- Selection is still by priority. Selected sections are written in `_DISPLAY_ORDER`; unknown types go last.
++- History is built with `min(allocation.recent_messages, token_budget - tokens of system, safety,
++  therapeutic and current message)`, filled newest-first and written oldest-to-newest. Only the oldest
++  kept line is compressed. The newest line is always kept (compressed if it alone is too large).
++- One trailing `user` record equal to `current_message` is skipped.
++
++## RED (new file, before the change): 11 failed, 2 passed
++Failed: newest_turns_survive_a_tight_budget, history_is_rendered_oldest_to_newest,
++current_message_follows_the_history, long_current_message_does_not_cut_the_newest_turns,
++newest_turn_is_kept_when_compression_is_disabled, only_the_oldest_kept_turn_is_compressed,
++trailing_record_of_the_current_message_is_not_repeated, only_one_trailing_record_is_skipped,
++all_sections_render_in_display_order, history_never_displaces_safety_or_current_message,
++unknown_section_types_render_last.
++The 2 that passed are guards (a single oversized turn is compressed; an assistant record equal to the
++current message stays).
++
++## GREEN and regression
++- New file, `test_context_assembler.py` (unedited), `test_sprint5_regression.py`: 48 passed.
++- `services/memory_service/tests`: 607 passed.
++- After an import-only `ruff --fix` on the new test file: it and `test_context_assembler.py`, 42 passed.
++- ruff: the new test file is clean; `context_assembler.py` has 9 findings, the same count as at HEAD.
++
++## Proposed rulings
++- The newest turn is kept, compressed, even with `CONTEXT_ENABLE_COMPRESSION=false` - otherwise the
++  final section cut would do it or drop the turn - cost if wrong: one setting is not absolute.
++- With no room left (for example `token_budget=1000`, where every allocation is 0) the newest turn is
++  kept as about 40 characters - the brief says always keep it - cost if wrong: a few extra tokens.
++
++## Concerns (not changed; all behaved this way before)
++1. A current message larger than the budget still drops the safety section and the history, and is cut
++   from its end. Probe: budget 4000, 20,000 characters, safety data present: only system_prompt and
++   current_input are selected. Safety should be selected before the current message is cut.
++2. `_compress_message` keeps the head of a line, so a very long newest turn (over about 6,000 characters
++   at budget 4000) loses its ending, which may carry the risk statement.
++3. The retrieved section can still repeat the current message's stored record when the query matches it.
++
++## Hand-offs
++- Concerns 1 and 2 need an owner task (WS-17.9 also works on this file).
++
++## Not verified
++- No real infrastructure (brief: not needed), no run against a real LLM or tokenizer. Token counts are
++  the existing chars/4 estimate; headers and separators are not counted, as before.
++- `tests/integration` was not run.
++
++## Fix round 1
++
++Start tree 3a2c11c47ae4b50836803f890e1fadafaca5ded8. All four findings are closed. This section replaces
++the test counts and concerns 1 and 2 above.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | Test only: `history_reserves_safety_and_therapeutic_tokens` |
++| SPEC-2 | Test only: `history_stops_at_the_first_turn_that_does_not_fit`, `history_has_no_hole_when_compression_is_disabled` |
++| CRITICAL-1 | A current message that does not fit is shortened in its middle, so the system prompt, the safety section and 100 tokens for the newest turn keep their place. `truncated` is True when the message is shortened or any section is dropped |
++| CRITICAL-2 | A shortened turn keeps its first third and its last two thirds, joined by ` ... ` |
++
++The findings proposed handing CRITICAL-1 and 2 to WS-17.9. They are fixed here because the file is declared
++here and WS-17.9 waits on the clinical gate.
++
++CRITICAL-2 covers every shortened turn, not only the newest. The record of the current message is skipped,
++so the newest stored turn is usually the assistant's reply and the user's long turn is the one before it.
++
++### RED
++- Against the start tree: 33 failed, 28 passed (final test file). Failing: `only_the_oldest_kept_turn_is_compressed`,
++  `history_stops_at_the_first_turn_that_does_not_fit` (both on the new ` ... ` form),
++  `a_dropped_section_is_reported_as_truncated`, the two `the_ending_of_an_oversized_...` tests,
++  `an_oversized_safety_section_leaves_the_message_half_of_the_budget`, and 27 of the 40 cases of
++  `no_message_length_displaces_safety_or_the_newest_turn`.
++- SPEC-1 and SPEC-2 report correct code, so their tests are RED only under the reviewer's mutations of the
++  start tree, on a scratch copy: `>= 9` and `>= 10` each fail the SPEC-1 test; `break` to `continue` fails
++  both SPEC-2 tests.
++- Two guards passed from the start: `history_has_no_hole_when_compression_is_disabled` and
++  `message_that_fits_is_whole_when_its_own_record_is_the_only_history`.
++
++### GREEN and regression
++- New file: 61 passed. `services/memory_service/tests`: 655 passed.
++- ruff: test file clean; `context_assembler.py` 9 findings, as at HEAD.
++- 13 mutations of the new code on a scratch copy: 12 fail a test. The other, `>= 8` to `>= 9`, no longer
++  changes anything, because the therapeutic section is now reserved on its own line (removing that line
++  fails the SPEC-1 test).
++- 8,000 random cases (budgets 1000 to 32000, messages up to 1.5 times the budget): both ends of the message
++  and of the newest turn were always present and the total stayed within the budget. The only misses were
++  the safety text at budgets 1000 to 1100 (concern 1 below).
++
++### Changed assertion
++`only_the_oldest_kept_turn_is_compressed` (this task's own test) checked that the first line ends with `...`.
++A shortened turn now keeps its ending, so it checks for ` ... ` in the first line and in no other.
++
++### Proposed rulings
++- A message that only just fits loses up to about 100 tokens from its middle when there is history -
++  otherwise the newest turn is dropped - cost if wrong: some words from the middle of a very long message.
++- The newest turn is selected before the therapeutic section (same priority) - under a very long message the
++  treatment notes go first, and `truncated` says so - cost if wrong: less treatment context in that case.
++- The message always gets at least half of the budget - at the smallest budgets the safety section is not
++  capped and could take all of it - cost if wrong: such a safety section is cut from its end.
++
++### Remaining concerns (not changed; both there before this task)
++1. Below a budget of about 1300 the safety allocation is too small for its text, whatever the message: at
++   1000, 1100 and 1200 a one-line crisis history is cut away and only part of the header stays. The API
++   allows 1000; the callers use 4000 and 8000. If the safety section is long and has several lines, its
++   allocation of 0 does not cap it, and it can also push out the newest turn.
++2. The retrieved section can still repeat the current message's stored record (concern 3 above).
++
++### Hand-off
++- WS-17.9: give the safety section a minimum allocation, or raise the API minimum of `token_budget`.
++  Its two new sections must have priority 7 or lower, or be added to `reserved` before the message is fitted.
++
++## Fix round 2
++
++Start tree 7a02a89a555419917ce2359ce2719df0ab12f301. Both findings are closed. This section replaces the test
++counts and the first proposed ruling of round 1.
++
++| Finding | Change in `assemble()` |
++|---|---|
++| SPEC-1 | The message leaves room for what the newest turn needs (5 header tokens plus its line), at most 100 tokens, instead of always 100 |
++| CRITICAL-1 | The 100-token floor of the history is limited to what is left after the system prompt, the safety section and the message |
++
++Two differences from the suggested fixes:
++- No extra 10-token margin. A whole line does not need it, and with it a message that fits is still cut
++  (10 cases of the new tests fail with the margin).
++- The history keeps the 100-token floor, not the smaller newest-turn size. At budget 1000 the history
++  allocation is 0, so the smaller size would keep only one turn of a short conversation
++  (`short_turns_are_kept_at_the_smallest_budget` guards this).
++
++### RED
++Final test file against the start tree: 23 failed, 84 passed.
++- SPEC-1: `message_that_fits_beside_the_newest_turn_stays_whole` (13 of 20 cases),
++  `message_loses_only_what_a_small_newest_turn_needs`, `the_newest_turn_decides_how_much_of_the_message_is_cut`
++  (2 of 3 cases).
++- CRITICAL-1: `older_turns_are_never_kept_in_place_of_the_newest` (7 of 18 cases).
++- Guards that passed from the start: `short_turns_are_kept_at_the_smallest_budget`,
++  `no_turn_is_kept_when_there_is_no_room_for_the_newest`.
++
++### GREEN and regression
++- New file: 107 passed. `services/memory_service/tests`: 701 passed.
++- ruff: test file clean; `context_assembler.py` 9 findings, as at HEAD.
++- 8 mutations of the changed lines on a scratch copy: each fails at least one test.
++- 12,000 random cases (budgets 1000 to 16000), same cases before and after:
++
++| Outcome | Before | After |
++|---|---|---|
++| Older turns kept without the newest | 50 | 0 |
++| Ending of the newest turn cut | 60 | 0 |
++| Message cut although it fits beside the newest turn | 727 | 0 |
++| No history at all | 159 | 138 |
++| Therapeutic section dropped | 736 | 1378 |
++
++The total never passed the budget, and no dropped section went unreported.
++
++### Proposed rulings
++- The words of a very long message come before the treatment notes. The extra drops in the last row are all
++  cases where the message was already being cut: the unused part of the 100 tokens used to hold a fragment of
++  the notes (16 tokens on average, 85 at most). `truncated` is True in each - cost if wrong: that fragment is
++  missing under a very long message.
++- When fewer than 15 tokens are left, the whole history is dropped - a shortened turn with its header needs
++  15 - cost if wrong: no history in that case. It needs a budget near 1000 and a safety section of about
++  1,500 characters or more, and `truncated` is True.
++
++### Remaining concerns
++The two concerns and the WS-17.9 hand-off of round 1 stand. The first one now ends differently: a long safety
++section at a budget near 1000 can still push out the newest turn, but no older turn is kept in its place.
++
++## Fix round 3
++
++Start tree dab9e48c21e26d78a9a63c43825e70f23592b55e. The finding (R2-CRITICAL-1) is closed. This section replaces
++the test counts of round 2.
++
++Change in `assemble()`: whether the message fits is still tested against the newest turn alone. Once it does not
++fit and is shortened anyway, it leaves room for all recent turns, up to the same 100 tokens. The room is worked
++out in one place, `_message_room`.
++
++### RED
++Final test file against the start tree: 7 failed, 108 passed.
++- `a_message_that_is_cut_keeps_the_short_turns_before_the_newest` (3 of 3: budgets 1000, 4000, 8000; the
++  finding's scenario)
++- `a_message_that_is_cut_keeps_every_short_turn_up_to_the_floor` (12 short turns)
++- `the_stored_turns_decide_how_much_of_the_message_is_cut` (3 of 4 cases)
++- Guard that passed from the start: `a_message_that_fits_is_not_cut_for_the_turns_before_the_newest`.
++
++### GREEN and regression
++- New file: 115 passed. `services/memory_service/tests`: 709 passed.
++- ruff: test file clean; `context_assembler.py` 9 findings, as at HEAD.
++- 6 mutations of the changed lines on a scratch copy (unmutated control: 115 passed): each fails at least one test.
++- 12,000 random cases (budgets 1000 to 16000), same cases before and after:
++
++| Outcome | Before | After |
++|---|---|---|
++| Message cut | 5784 | 5784 |
++| Turns kept in those cases | 5784 | 11415 |
++| Only the newest of several turns kept | 5086 | 2131 |
++
++Before and after there were 0 cases with a missing newest turn, a gap in the history, a total over the budget,
++a message cut although it fits beside the newest turn, or a dropped section that was not reported.
++
++### Changed assertions
++`the_newest_turn_decides_how_much_of_the_message_is_cut` (this task's own test) pinned the behaviour the finding
++reports. It is now `the_stored_turns_decide_how_much_of_the_message_is_cut`: its first two cases expect room for
++both turns, and a case with two turns over the floor is new.
++
++### Proposed ruling
++- A message that fits beside the newest turn stays whole, even if short turns before the newest are then left
++  out - the user's current words come before older ones - cost if wrong: up to about 95 tokens of older turns are
++  missing when the message fills nearly the whole budget. `truncated` stays False there, as for any older turn
++  that does not fit.
++
++### Remaining concerns
++The two concerns and the WS-17.9 hand-off of round 1 stand.
+diff --git a/services/memory_service/src/domain/context_assembler.py b/services/memory_service/src/domain/context_assembler.py
+index 9113551..65aaa24 100644
+--- a/services/memory_service/src/domain/context_assembler.py
++++ b/services/memory_service/src/domain/context_assembler.py
+@@ -18,6 +18,17 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# Order in which the selected sections are written into the context. Which sections are
++# selected is decided by priority; an unknown section type is written last.
++_DISPLAY_ORDER = ("system_prompt", "safety_context", "user_profile", "therapeutic_context",
++                  "retrieved_context", "recent_messages", "current_input")
++# Most tokens kept free for the newest turns when the current message would use up the budget
++_NEWEST_TURN_FLOOR = 100
++# Counted for the header of the history section
++_HISTORY_HEADER_TOKENS = 5
++# Between the two kept ends of a shortened message
++_CUT_MARK = " ... "
++
+ 
+ class ContextAssemblerSettings(BaseSettings):
+     """Configuration for context assembly."""
+@@ -100,17 +111,48 @@ class ContextAssembler:
+         if profile_section.content:
+             sections.append(profile_section)
+             sources_used.append("user_profile")
++        therapeutic_section: ContextSection | None = None
+         if include_therapeutic:
+             therapeutic_section = self._build_therapeutic_section(user_profile, allocation.therapeutic_context)
+             if therapeutic_section.content:
+-                sections.append(therapeutic_section)
+                 sources_used.append("therapeutic_context")
++        recent = self._recent_records(working_memory, session_memory, current_message)
++        turn_tokens = [self._estimate_tokens(self._turn_line(msg)) for msg in recent]
++        reserved = sum(s.token_count for s in sections if s.priority >= 8)
++        current_section: ContextSection | None = None
++        message_cut = False
++        if current_message:
++            # A message too long for the budget is shortened, so that the safety section and
++            # the newest turn keep their place. It is not shortened for the turns before the
++            # newest, but once it is, they get their part of the floor as well.
++            room = self._message_room(token_budget, reserved, turn_tokens[-1:])
++            shown = current_message
++            if self._estimate_tokens(current_message) > room:
++                room = self._message_room(token_budget, reserved, turn_tokens)
++                shown = self._compress_message(current_message, max(room, 10), keep_end=True) or ""
++                message_cut = True
++            current_section = ContextSection(
++                section_type="current_input", content=f"\n[Current Message]\nUser: {shown}",
++                token_count=self._estimate_tokens(shown) + 10, priority=10, source="current_input",
++            )
++            reserved += current_section.token_count
++        left = token_budget - reserved
++        if therapeutic_section and therapeutic_section.content:
++            reserved += therapeutic_section.token_count
++        # History gets only what the other sections of priority 8 or higher leave, so it is
++        # never cut from its end, which is where the newest turns are. It may take the room of
++        # the therapeutic section to reach the floor, but never more than is left.
+         messages_section = self._build_recent_messages_section(
+-            working_memory, session_memory, allocation.recent_messages
++            working_memory, session_memory,
++            max(min(allocation.recent_messages, token_budget - reserved), min(_NEWEST_TURN_FLOOR, left)),
++            current_message=current_message,
+         )
+         if messages_section.content:
+             sections.append(messages_section)
+             sources_used.append("recent_messages")
++        # Same priority as the history, but the newest turn is selected first
++        if therapeutic_section and therapeutic_section.content:
++            sections.append(therapeutic_section)
+         if retrieval_query or priority_topics:
+             retrieved_section, count = self._build_retrieved_section(
+                 session_memory, retrieval_query, priority_topics, allocation.retrieved_context
+@@ -119,11 +161,7 @@ class ContextAssembler:
+                 sections.append(retrieved_section)
+                 sources_used.append("retrieved_context")
+                 retrieval_count = count
+-        if current_message:
+-            current_section = ContextSection(
+-                section_type="current_input", content=f"\n[Current Message]\nUser: {current_message}",
+-                token_count=self._estimate_tokens(current_message) + 10, priority=10, source="current_input",
+-            )
++        if current_section:
+             sections.append(current_section)
+             sources_used.append("current_input")
+         sections.sort(key=lambda s: s.priority, reverse=True)
+@@ -136,9 +174,16 @@ class ContextAssembler:
+             assembled_context=final_context, total_tokens=total_tokens,
+             token_breakdown=token_breakdown, sources_used=sources_used,
+             retrieval_count=retrieval_count, sections_included=len(sections),
+-            truncated=truncated,
++            truncated=truncated or message_cut,
+         )
+ 
++    @staticmethod
++    def _message_room(token_budget: int, reserved: int, turn_tokens: list[int]) -> int:
++        """Tokens for the current message beside the given turns: at least half of the budget."""
++        # The turns count up to the floor; an empty history is only its header
++        history_floor = min(_NEWEST_TURN_FLOOR, _HISTORY_HEADER_TOKENS + sum(turn_tokens))
++        return max(token_budget - reserved - history_floor, token_budget // 2) - 10
++
+     def _calculate_allocation(self, total_budget: int) -> TokenAllocation:
+         """Calculate token allocation for each section."""
+         available = total_budget - self._settings.response_buffer
+@@ -233,9 +278,9 @@ class ContextAssembler:
+             token_count=self._estimate_tokens(content), priority=8, source="therapeutic",
+         )
+ 
+-    def _build_recent_messages_section(self, working_memory: list[Any],
+-                                        session_memory: list[Any], budget: int) -> ContextSection:
+-        """Build recent messages section from working memory."""
++    def _recent_records(self, working_memory: list[Any], session_memory: list[Any],
++                        current_message: str | None) -> list[Any]:
++        """Return the newest stored turns, oldest first, without the current message."""
+         # Deduplicate records that appear in both working and session memory
+         seen: set[Any] = set()
+         unique_records: list[Any] = []
+@@ -245,23 +290,46 @@ class ContextAssembler:
+                 seen.add(rid)
+                 unique_records.append(record)
+         all_messages = sorted(unique_records, key=lambda m: getattr(m, 'created_at', datetime.min.replace(tzinfo=timezone.utc)))
+-        recent = all_messages[-self._settings.max_recent_messages:]
+-        parts = ["[Conversation History]"]
+-        total_tokens = 5
+-        for msg in recent:
+-            role = msg.metadata.get("role", "user") if hasattr(msg, 'metadata') else "user"
+-            content = msg.content if hasattr(msg, 'content') else str(msg)
+-            line = f"{role.capitalize()}: {content}"
++        # The current message has its own section; do not repeat its stored record
++        if current_message and all_messages:
++            last = all_messages[-1]
++            metadata = getattr(last, 'metadata', {})
++            if metadata.get("role", "user") == "user" and getattr(last, 'content', None) == current_message:
++                all_messages = all_messages[:-1]
++        return all_messages[-self._settings.max_recent_messages:]
++
++    @staticmethod
++    def _turn_line(msg: Any) -> str:
++        """Write one stored turn as a line of the history."""
++        role = msg.metadata.get("role", "user") if hasattr(msg, 'metadata') else "user"
++        content = msg.content if hasattr(msg, 'content') else str(msg)
++        return f"{role.capitalize()}: {content}"
++
++    def _build_recent_messages_section(self, working_memory: list[Any],
++                                        session_memory: list[Any], budget: int,
++                                        current_message: str | None = None) -> ContextSection:
++        """Build recent messages section: filled newest-first, written oldest-to-newest."""
++        recent = self._recent_records(working_memory, session_memory, current_message)
++        kept: list[str] = []
++        total_tokens = _HISTORY_HEADER_TOKENS
++        for msg in reversed(recent):
++            line = self._turn_line(msg)
+             line_tokens = self._estimate_tokens(line)
+             if total_tokens + line_tokens > budget:
+-                if self._settings.enable_compression:
+-                    compressed = self._compress_message(line, budget - total_tokens - 10)
++                room = budget - total_tokens - 10
++                # The newest message is always kept, compressed if it alone is too large
++                if not kept:
++                    kept.append(self._compress_message(line, max(room, 10), keep_end=True))
++                    total_tokens += self._estimate_tokens(kept[-1])
++                elif self._settings.enable_compression:
++                    compressed = self._compress_message(line, room, keep_end=True)
+                     if compressed:
+-                        parts.append(compressed)
++                        kept.append(compressed)
+                         total_tokens += self._estimate_tokens(compressed)
+                 break
+-            parts.append(line)
++            kept.append(line)
+             total_tokens += line_tokens
++        parts = ["[Conversation History]", *reversed(kept)]
+         content = "\n".join(parts)
+         return ContextSection(
+             section_type="recent_messages", content=content,
+@@ -318,8 +386,8 @@ class ContextAssembler:
+ 
+     def _assemble_sections(self, sections: list[ContextSection],
+                            budget: int) -> tuple[str, dict[str, int], bool]:
+-        """Assemble all sections into final context."""
+-        parts: list[str] = []
++        """Select sections in the given (priority) order; write them in display order."""
++        parts: list[tuple[str, str]] = []
+         breakdown: dict[str, int] = {}
+         total_tokens = 0
+         truncated = False
+@@ -327,19 +395,21 @@ class ContextAssembler:
+             if not section.content:
+                 continue
+             if total_tokens + section.token_count <= budget:
+-                parts.append(section.content)
++                parts.append((section.section_type, section.content))
+                 breakdown[section.section_type] = section.token_count
+                 total_tokens += section.token_count
+             else:
+                 remaining = budget - total_tokens
+                 if remaining > 50:
+                     truncated_content = self._truncate_to_tokens(section.content, remaining)
+-                    parts.append(truncated_content)
++                    parts.append((section.section_type, truncated_content))
+                     breakdown[section.section_type] = self._estimate_tokens(truncated_content)
+                     total_tokens += breakdown[section.section_type]
+-                    truncated = True
++                truncated = True
+                 break
+-        return "\n\n".join(parts), breakdown, truncated
++        parts.sort(key=lambda part: _DISPLAY_ORDER.index(part[0])
++                   if part[0] in _DISPLAY_ORDER else len(_DISPLAY_ORDER))
++        return "\n\n".join(content for _, content in parts), breakdown, truncated
+ 
+     def _estimate_tokens(self, text: str) -> int:
+         """Estimate token count for text."""
+@@ -358,13 +428,21 @@ class ContextAssembler:
+             return truncated[:break_point + 1] + "..."
+         return truncated + "..."
+ 
+-    def _compress_message(self, message: str, max_tokens: int) -> str | None:
+-        """Compress a message to fit within token budget."""
++    def _compress_message(self, message: str, max_tokens: int, keep_end: bool = False) -> str | None:
++        """Compress a message to fit within token budget.
++
++        With keep_end the middle is cut, not the end: one third of the room goes to the start
++        and two thirds to the ending, where the latest words are.
++        """
+         if max_tokens < 10:
+             return None
+         max_chars = max_tokens * self._settings.chars_per_token
+         if len(message) <= max_chars:
+             return message
++        if keep_end:
++            kept_chars = max(max_chars - len(_CUT_MARK), 3)
++            head = kept_chars // 3
++            return message[:head] + _CUT_MARK + message[head - kept_chars:]
+         return message[:max_chars - 3] + "..."
+ 
+     def _load_system_prompt_template(self) -> str:
+diff --git a/services/memory_service/tests/test_mvp_147_context_order.py b/services/memory_service/tests/test_mvp_147_context_order.py
+new file mode 100644
+index 0000000..9d3bdbb
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_147_context_order.py
+@@ -0,0 +1,345 @@
++"""MVP-147 (+ MVP-146 ordering): newest turns kept, rendered in order (WS-17.8)."""
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import UTC, datetime, timedelta
++from typing import Any
++from uuid import uuid4
++
++import pytest
++
++from services.memory_service.src.domain.context_assembler import (
++    ContextAssembler,
++    ContextAssemblerSettings,
++    ContextAssemblyOutput,
++    ContextSection,
++)
++
++BASE = datetime(2026, 10, 1, tzinfo=UTC)
++
++
++@dataclass
++class _Record:
++    content: str
++    metadata: dict[str, Any]
++    created_at: datetime
++    record_id: Any = field(default_factory=uuid4)
++
++
++def _turns(n: int, size: int) -> list[_Record]:
++    return [_Record(content=f"MSG{i:02d} " + ("pills saved up for tonight " if i == 18 else "") + "x" * size,
++                    metadata={"role": "user" if i % 2 == 0 else "assistant"},
++                    created_at=BASE + timedelta(minutes=i)) for i in range(n)]
++
++
++def _record(content: str, role: str, minute: int) -> _Record:
++    return _Record(content=content, metadata={"role": role}, created_at=BASE + timedelta(minutes=minute))
++
++
++async def _run(history, budget, current="what now", profile=None, include_safety=False,
++               include_therapeutic=False, query=None, settings=None) -> ContextAssemblyOutput:
++    return await ContextAssembler(settings or ContextAssemblerSettings()).assemble(
++        user_id=uuid4(), session_id=uuid4(), current_message=current, token_budget=budget,
++        include_safety=include_safety, include_therapeutic=include_therapeutic, retrieval_query=query,
++        priority_topics=[], working_memory=[], session_memory=history, user_profile=profile or {})
++
++
++async def _assemble(history, budget, current="what now"):
++    return (await _run(history, budget, current)).assembled_context
++
++
++async def test_mvp_147_newest_turns_survive_a_tight_budget() -> None:
++    context = await _assemble(_turns(20, 760), budget=4000)
++    assert "MSG18" in context and "pills saved up" in context and "MSG19" in context
++    assert "MSG00" not in context
++
++
++async def test_mvp_147_history_is_rendered_oldest_to_newest() -> None:
++    context = await _assemble(_turns(20, 760), budget=4000)
++    assert context.index("MSG18") < context.index("MSG19")
++
++
++async def test_mvp_146_current_message_follows_the_history() -> None:
++    context = await _assemble(_turns(3, 20), budget=8000)
++    assert context.index("[System]") < context.index("[Conversation History]") < context.index("[Current Message]")
++
++
++async def test_mvp_147_long_current_message_does_not_cut_the_newest_turns() -> None:
++    current = "y" * 10_000
++    result = await _run(_turns(20, 760), budget=4000, current=current)
++    assert f"Assistant: MSG19 {'x' * 760}" in result.assembled_context
++    assert "MSG00" not in result.assembled_context
++    assert current in result.assembled_context
++    assert result.truncated is False
++    assert result.total_tokens <= 4000
++
++
++async def test_mvp_147_newest_turn_larger_than_the_budget_is_compressed_not_dropped() -> None:
++    result = await _run(_turns(1, 40_000), budget=4000)
++    assert "User: MSG00 xxx" in result.assembled_context
++    assert result.token_breakdown["recent_messages"] <= 1500
++    assert result.total_tokens <= 4000
++
++
++async def test_mvp_147_newest_turn_is_kept_when_compression_is_disabled() -> None:
++    result = await _run(_turns(2, 40_000), budget=4000,
++                        settings=ContextAssemblerSettings(enable_compression=False))
++    assert "Assistant: MSG01 xxx" in result.assembled_context
++    assert result.token_breakdown["recent_messages"] <= 1500
++
++
++async def test_mvp_147_only_the_oldest_kept_turn_is_compressed() -> None:
++    context = await _assemble(_turns(20, 760), budget=4000)
++    lines = [line for line in context.split("\n") if "MSG" in line]
++    assert " ... " in lines[0] and len(lines[0]) < 760
++    assert len(lines) > 1
++    assert all(line.endswith("x" * 760) and " ... " not in line for line in lines[1:])
++
++
++async def test_mvp_146_trailing_record_of_the_current_message_is_not_repeated() -> None:
++    history = [_record("earlier words", "user", 0), _record("a reply", "assistant", 1),
++               _record("what now", "user", 2)]
++    context = await _assemble(history, budget=8000)
++    assert context.count("what now") == 1
++    assert "earlier words" in context and "a reply" in context
++
++
++async def test_mvp_146_only_one_trailing_record_is_skipped() -> None:
++    history = [_record("say it twice", "user", 0), _record("say it twice", "user", 1)]
++    context = await _assemble(history, budget=8000, current="say it twice")
++    assert context.count("User: say it twice") == 2  # one history line and the current message
++
++
++async def test_mvp_146_an_assistant_record_equal_to_the_current_message_stays() -> None:
++    context = await _assemble([_record("echoed words", "assistant", 0)], budget=8000,
++                              current="echoed words")
++    assert "Assistant: echoed words" in context
++
++
++async def test_mvp_147_all_sections_render_in_display_order() -> None:
++    profile = {"facts": {"name": "Sam"}, "safety": {"crisis_history": "none recorded"},
++               "therapeutic": {"treatment_plan": "CBT"}}
++    context = (await _run(_turns(3, 20), budget=8000, profile=profile, include_safety=True,
++                          include_therapeutic=True, query="MSG01")).assembled_context
++    headers = ["[System]", "[Safety Context", "[User Profile]", "[Therapeutic Context]",
++               "[Retrieved Context]", "[Conversation History]", "[Current Message]"]
++    positions = [context.index(header) for header in headers]
++    assert positions == sorted(positions)
++
++
++async def test_mvp_147_history_never_displaces_safety_or_current_message() -> None:
++    profile = {"safety": {"crisis_history": "noted " * 200}}
++    result = await _run(_turns(20, 760), budget=2000, current="z" * 2000, profile=profile,
++                        include_safety=True)
++    assert "safety_context" in result.token_breakdown
++    assert "z" * 2000 in result.assembled_context
++    assert "MSG19" in result.assembled_context
++    assert result.total_tokens <= 2000
++
++
++def test_mvp_147_unknown_section_types_render_last() -> None:
++    sections = [
++        ContextSection(section_type="custom", content="CUSTOM", token_count=5, priority=10),
++        ContextSection(section_type="current_input", content="CURRENT", token_count=5, priority=9),
++    ]
++    final, _, _ = ContextAssembler(ContextAssemblerSettings())._assemble_sections(sections, budget=100)
++    assert final == "CURRENT\n\nCUSTOM"
++
++
++SAFETY_AND_THERAPY = {"safety": {"crisis_history": "noted " * 400},
++                      "therapeutic": {"treatment_plan": "steps " * 400}}
++
++
++def _history_lines(context: str) -> list[str]:
++    history = context.split("[Conversation History]\n", 1)[1].split("\n\n[Current Message]", 1)[0]
++    return history.strip("\n").split("\n")
++
++
++async def test_mvp_147_history_reserves_safety_and_therapeutic_tokens() -> None:
++    result = await _run(_turns(20, 760), budget=4000, current="y" * 10_000, profile=SAFETY_AND_THERAPY,
++                        include_safety=True, include_therapeutic=True)
++    assert f"Assistant: MSG19 {'x' * 760}" in result.assembled_context
++    assert result.truncated is False
++    # Both sections fill their allocation (187 tokens each), so the reservation binds
++    assert result.token_breakdown["safety_context"] > 150
++    assert result.token_breakdown["therapeutic_context"] > 150
++    assert result.total_tokens <= 4000
++
++
++async def test_mvp_147_history_stops_at_the_first_turn_that_does_not_fit() -> None:
++    history = [_record("OLDEST small", "user", 0), _record("LARGE " + "x" * 9000, "assistant", 1),
++               _record("NEWEST small", "user", 2)]
++    lines = _history_lines(await _assemble(history, budget=4000))
++    assert [line.split()[1] for line in lines] == ["LARGE", "NEWEST"]
++    assert " ... " in lines[0]
++    assert lines[1] == "User: NEWEST small"
++
++
++async def test_mvp_147_history_has_no_hole_when_compression_is_disabled() -> None:
++    history = [_record("OLDEST small", "user", 0), _record("LARGE " + "x" * 9000, "assistant", 1),
++               _record("NEWEST small", "user", 2)]
++    result = await _run(history, budget=4000, settings=ContextAssemblerSettings(enable_compression=False))
++    assert _history_lines(result.assembled_context) == ["User: NEWEST small"]
++
++
++@pytest.mark.parametrize("budget", [1000, 1500, 2000, 4000, 8000])
++@pytest.mark.parametrize("fill", [0.5, 0.8, 0.9, 0.95, 0.97, 1.0, 1.2, 4.0])
++async def test_mvp_147_no_message_length_displaces_safety_or_the_newest_turn(budget: int, fill: float) -> None:
++    current = "STARTS " + "m" * int(budget * 4 * fill) + " ENDS"
++    profile = {"safety": {"crisis_history": "HISTORYCODE", "risk_factors": ["one", "two"]},
++               "therapeutic": {"treatment_plan": "steps " * 400}, "facts": {"name": "Sam"}}
++    result = await _run(_turns(20, 300), budget=budget, current=current, profile=profile,
++                        include_safety=True, include_therapeutic=True)
++    context = result.assembled_context
++    assert "HISTORYCODE" in context
++    assert "Assistant: MSG19 " in context
++    assert "User: STARTS m" in context and context.endswith("m ENDS")
++    assert result.total_tokens <= budget
++    dropped = set(result.sources_used) - set(result.token_breakdown)
++    assert result.truncated or not dropped
++    assert result.truncated or current in context
++
++
++async def test_mvp_147_message_that_fits_is_whole_when_its_own_record_is_the_only_history() -> None:
++    current = "m" * (3850 * 4)
++    result = await _run([_record(current, "user", 0)], budget=4000, current=current)
++    assert current in result.assembled_context
++    assert result.truncated is False
++
++
++def test_mvp_147_a_dropped_section_is_reported_as_truncated() -> None:
++    sections = [ContextSection(section_type="system_prompt", content="S", token_count=90, priority=10),
++                ContextSection(section_type="user_profile", content="P" * 400, token_count=100, priority=7)]
++    _, breakdown, truncated = ContextAssembler(ContextAssemblerSettings())._assemble_sections(sections, budget=100)
++    assert "user_profile" not in breakdown
++    assert truncated is True
++
++
++async def test_mvp_147_the_ending_of_an_oversized_newest_turn_survives() -> None:
++    history = [_record("BEGINS " + "x" * 9900 + " LASTWORDS", "user", 0)]
++    result = await _run(history, budget=4000)
++    line = _history_lines(result.assembled_context)[0]
++    assert line.startswith("User: BEGINS x") and " ... " in line and line.endswith("x LASTWORDS")
++    assert result.token_breakdown["recent_messages"] <= 1500
++
++
++async def test_mvp_147_the_ending_of_an_oversized_turn_before_the_newest_survives() -> None:
++    history = [_record("BEGINS " + "x" * 9900 + " LASTWORDS", "user", 0), _record("a reply", "assistant", 1)]
++    result = await _run(history, budget=4000)
++    lines = _history_lines(result.assembled_context)
++    assert lines[0].startswith("User: BEGINS x") and lines[0].endswith("x LASTWORDS")
++    assert lines[1] == "Assistant: a reply"
++    assert result.token_breakdown["recent_messages"] <= 1500
++
++
++async def test_mvp_147_an_oversized_safety_section_leaves_the_message_half_of_the_budget() -> None:
++    # At the smallest budget the safety allocation is 0 and does not cap this section
++    profile = {"safety": {"crisis_history": "HISTORYCODE " + "s" * 6000, "risk_factors": ["one"]}}
++    result = await _run([], budget=1000, current="STARTS " + "m" * 3000 + " ENDS", profile=profile,
++                        include_safety=True)
++    assert result.token_breakdown["current_input"] == 500
++    assert result.assembled_context.endswith("m ENDS")
++    assert "HISTORYCODE" in result.assembled_context
++    assert result.total_tokens <= 1000 and result.truncated is True
++
++
++SYSTEM_TOKENS = 118  # the system prompt at budget 4000
++
++
++# 10 tokens for the message header and 5 for the history header are counted besides the texts
++@pytest.mark.parametrize("newest_chars", [2, 60, 240, 368])
++@pytest.mark.parametrize("spare", [0, 1, 12, 42, 82])
++async def test_mvp_147_message_that_fits_beside_the_newest_turn_stays_whole(newest_chars: int, spare: int) -> None:
++    line = "Assistant: " + "h" * newest_chars
++    message_tokens = 4000 - SYSTEM_TOKENS - 10 - 5 - len(line) // 4 - spare
++    current = "STARTS " + "m" * (message_tokens * 4 - 12) + " ENDS"
++    result = await _run([_record("h" * newest_chars, "assistant", 0)], budget=4000, current=current)
++    assert result.token_breakdown["system_prompt"] == SYSTEM_TOKENS
++    assert current in result.assembled_context
++    assert _history_lines(result.assembled_context) == [line]
++    assert result.truncated is False
++    assert result.total_tokens == 4000 - spare
++
++
++async def test_mvp_147_message_loses_only_what_a_small_newest_turn_needs() -> None:
++    current = "STARTS " + "m" * 20_000 + " ENDS"
++    result = await _run([_record("hi", "assistant", 0)], budget=4000, current=current)
++    assert _history_lines(result.assembled_context) == ["Assistant: hi"]
++    assert result.token_breakdown["current_input"] == 4000 - SYSTEM_TOKENS - 5 - 3
++    assert result.total_tokens == 4000 and result.truncated is True
++
++
++@pytest.mark.parametrize(("older_chars", "newest_chars", "kept_for_history"), [
++    (2, 240, 5 + 2 + 62),  # a message that is cut anyway leaves room for both short turns
++    (240, 2, 5 + 61 + 3),
++    (240, 240, 100),  # both turns together are over the floor
++    (2, 40_000, 100),  # a turn over the floor is shortened; the message is not cut to half
++])
++async def test_mvp_147_the_stored_turns_decide_how_much_of_the_message_is_cut(
++        older_chars: int, newest_chars: int, kept_for_history: int) -> None:
++    history = [_record("o" * older_chars, "user", 0), _record("n" * newest_chars, "assistant", 1)]
++    result = await _run(history, budget=4000, current="m" * 20_000)
++    assert result.token_breakdown["current_input"] == 4000 - SYSTEM_TOKENS - kept_for_history
++    assert _history_lines(result.assembled_context)[-1].startswith("Assistant: nn")
++    assert result.total_tokens <= 4000
++
++
++@pytest.mark.parametrize(("budget", "message_chars"), [(1000, 4000), (4000, 15_600), (8000, 40_000)])
++async def test_mvp_147_a_message_that_is_cut_keeps_the_short_turns_before_the_newest(
++        budget: int, message_chars: int) -> None:
++    history = [_record("I have saved up my pills for tonight", "user", 0),
++               _record("I hear you.", "assistant", 1)]
++    result = await _run(history, budget=budget, current="m" * message_chars)
++    assert _history_lines(result.assembled_context) == [
++        "User: I have saved up my pills for tonight", "Assistant: I hear you."]
++    assert result.total_tokens <= budget and result.truncated is True
++
++
++async def test_mvp_147_a_message_that_is_cut_keeps_every_short_turn_up_to_the_floor() -> None:
++    history = [_record(f"TURN{i}", "user", i) for i in range(12)]
++    result = await _run(history, budget=4000, current="m" * 20_000)
++    assert _history_lines(result.assembled_context) == [f"User: TURN{i}" for i in range(12)]
++    assert result.total_tokens == 4000
++
++
++@pytest.mark.parametrize("spare", [0, 1, 5])
++async def test_mvp_147_a_message_that_fits_is_not_cut_for_the_turns_before_the_newest(spare: int) -> None:
++    history = [_record("o" * 240, "user", 0), _record("hi", "assistant", 1)]
++    message_tokens = 4000 - SYSTEM_TOKENS - 10 - 5 - 3 - spare
++    current = "m" * (message_tokens * 4)
++    result = await _run(history, budget=4000, current=current)
++    assert current in result.assembled_context
++    assert _history_lines(result.assembled_context) == ["Assistant: hi"]
++    assert result.truncated is False
++
++
++@pytest.mark.parametrize("budget", [1000, 1025, 1050])
++@pytest.mark.parametrize("safety_chars", [1000, 1100, 1200, 1300, 1400, 1440])
++async def test_mvp_147_older_turns_are_never_kept_in_place_of_the_newest(budget: int, safety_chars: int) -> None:
++    # The safety allocation is 0 to 3 tokens here and does not cap this section
++    profile = {"safety": {"crisis_history": "s" * safety_chars, "risk_factors": ["one"]}}
++    history = [_record(f"TURN{i} " + "x" * 40 + f" END{i}", "user", i) for i in range(10)]
++    result = await _run(history, budget=budget, current="m" * 4000, profile=profile, include_safety=True)
++    lines = _history_lines(result.assembled_context)
++    kept = [int(line.split("END")[1]) for line in lines]
++    assert kept == list(range(10 - len(kept), 10))
++    assert lines[-1] == f"User: TURN9 {'x' * 40} END9"
++    assert result.total_tokens <= budget and result.truncated is True
++
++
++@pytest.mark.parametrize("safety_chars", [1480, 1500, 1520])
++async def test_mvp_147_no_turn_is_kept_when_there_is_no_room_for_the_newest(safety_chars: int) -> None:
++    # Fewer than 15 tokens are left: too few for a shortened turn and the history header
++    profile = {"safety": {"crisis_history": "s" * safety_chars, "risk_factors": ["one"]}}
++    history = [_record(f"TURN{i}", "user", i) for i in range(9)] + [_record("LAST " + "x" * 90, "user", 9)]
++    result = await _run(history, budget=1000, current="m" * 4000, profile=profile, include_safety=True)
++    assert "TURN" not in result.assembled_context
++    assert "recent_messages" not in result.token_breakdown
++    assert result.total_tokens <= 1000 and result.truncated is True
++
++
++async def test_mvp_147_short_turns_are_kept_at_the_smallest_budget() -> None:
++    # The history allocation is 0 at this budget; only the floor lets the older turns in
++    history = [_record(f"TURN{i}", "user", i) for i in range(5)]
++    result = await _run(history, budget=1000)
++    assert _history_lines(result.assembled_context) == [f"User: TURN{i}" for i in range(5)]
