@@ -989,3 +989,7 @@
 - 2026-12-23T06:58:04 Task WS-06.14: complete (507a491; 1 fix round(s), outcome clean; solace_events 697, solace_infrastructure/kafka 191 (the 12 baseline reds are green), bootstrap 383, realinfra event-plane 67, notification 559 passed)
 - 2026-12-23T06:58:04 Ruling: WS-03.F3 (Kafka topic auto-creation off in every profile) created - a first boot without a broker leaves solace.safety with 1 partition for good - cost if wrong: one compose line and a topic list.
 - 2026-12-23T06:58:05 start WS-13.8 (cloud lane in a worktree). It runs before WS-13.13, which waits for WS-10.3 and WS-12.8.
+- 2026-12-23T07:05:24 WS-10.4 is built and reviewed (tree d36c425, saved as pending/WS-10.4.patch on top of WS-10.2 and WS-10.3) but NOT landed: it is stacked on WS-10.2. The stack applies cleanly on 29db609.
+- 2026-12-23T07:05:25 Ruling: WS-10.5 publishes the LEVEL of a turn, again only when it is strictly higher, with a new event id and the same correlation id - IF-06 says one event per turn, but WS-13.6 pages exactly that rise - cost if wrong: a second event that notification treats as an escalation.
+- 2026-12-23T07:05:25 Ruling: WS-10.2 to WS-10.5 stay a stack of saved patches until WS-11.3 and WS-11.5 follow; the branch never holds WS-10.5 without them - in that window a crisis chat would page nobody - cost if wrong: one larger landing.
+- 2026-12-23T07:05:25 start WS-10.5 (stacked)

@@ -1,0 +1,1284 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.4-report.md b/docs/mvp/exec-state/reports/WS-10.4-report.md
+new file mode 100644
+index 0000000..a873c26
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.4-report.md
+@@ -0,0 +1,104 @@
++# WS-10.4: safety-service check client, max-only fusion, safety agent
++
++Covers MVP-166; supports MVP-017 (remote half), MVP-020, MVP-021. Carries bug round B-6. Base tree
++`313bec6d989ccbd5bcf17381c514c5df6a99bc55` (on top of the held WS-10.2 and WS-10.3 commits); the head tree is
++`WS-10.4:head` in `snapshots.log`. No git writes. Crisis phrases are cited by rule id or test id.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/crisis_screen.py`: `SafetyCheckClient`, `RemoteCheck`, `IngressScreen`,
++  `screen_message`. Extra: `fuse_screen`, `failed_check`, `IngressScreen.signal_source`, two constants.
++- `services/orchestrator_service/src/agents/safety_agent.py`: the agent uses them; both keyword lists are gone.
++- `services/orchestrator_service/src/langgraph/graph_builder.py`: `use_safety_service_precheck` removed; the `safety_agent`
++  node is `SafetyAgent(client=self._safety_client).process`; `_safety_client` is `None` until WS-10.5.
++- New tests: `test_mvp_017_safety_check_fusion.py` (32 cases, 34 after fix round 1), `test_mvp_166_safety_agent_fallback.py` (31 cases).
++- `services/orchestrator_service/tests/test_agents.py`: one test (`test_build_fallback_response_crisis`) expects CRITICAL and
++  rule id SI-KILL-SELF instead of HIGH and the keyword text, as the brief asks.
++
++## RED (base code)
++
++- `test_mvp_166_...`: 27 failed. `test_mvp_166_fallback_uses_the_shared_screen` 5 of 5 (`assert False is True`),
++  `..._does_not_flag_cutting_vegetables` (`assert True is False`), `..._never_lowers_this_turns_level`
++  (`'NONE' == 'HIGH'`); the other 20 need the new names or the removed setting.
++- `test_mvp_017_...`: 32 errors (`crisis_screen` has no `service_auth_headers`). With only the compose variable set, the
++  base settings returned `http://localhost:8002`.
++- `test_agents.py`: 1 failed, 61 passed.
++- Four cases (no label at NONE, the channel) were written after the code. Mutations on a scratch copy turn them red, as they do
++  for the reuse rule, the status check and the obo argument (5 mutations, each caught).
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the two new files | 63 passed only after another file had compiled the lexicon; alone 1 failed, 62 passed (corrected in fix round 1) |
++| `services/orchestrator_service/tests` | 516 passed, 1 xfailed (was there before) |
++| `tests/integration` | 344 passed, 46 failed: all 46 are the known WS-10.2 cases that wait for the lexicon |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++**Against the real safety router** (one-off script, in-process, generated key, real obo tokens): the token is accepted
++(status `ok`, so B-6 is fixed on this side); a wrong key gives `unauthorized`; no service auth, a non-UUID user or a message
++over 10,000 characters gives `error`. See concern 1 for the timeout it also showed.
++
++## Rulings (proposed)
++
++1. (accepted) Read `level`, then `crisis_level`, else status `error` - WS-12.10 lands later - cost: one branch to remove.
++2. The agent's own client waits `min(timeout_seconds, 2.0)`; the 10 s default stays because a test pins it - D-22 allows 2 s
++   - cost if wrong: one `min`.
++3. The agent always falls back. `fallback_on_service_error=False` (which raised) and `max_retries` have no effect now - an
++   unanswered turn is worse than a degraded one - cost if wrong: two dead settings.
++4. The local screen runs in the agent also when the service answers - max-only, a few milliseconds - cost: none.
++5. `ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL` is still read when `SERVICE_SAFETY_SERVICE_URL` is absent: `populate_by_name`
++   does that and the brief names it. The compose name always wins - cost if wrong: a stale legacy value is used where
++   localhost would have been.
++6. A remote level without a layer or score is labelled layer 3 and 0.6 (the IF-06 and WS-10.5 defaults). A bad side field
++   loses only that field, never the level - cost if wrong: an imprecise label on a page.
++7. A tie keeps the local label. A screen that found nothing leaves no label, as in the precheck - cost if wrong: a label.
++8. `channel` is `ws` when the state metadata has `via_websocket`, else `rest` - cost: none, it is informational.
++
++## Concerns
++
++1. **`/check` waits for the clinician notification.** With notification down, the real `/check` for a HIGH message did not
++   answer in 2 s, so the orchestrator got `timeout`. The local result stands, but a crisis that only the safety service sees is
++   lost to the orchestrator in exactly that case. The safety service has to stop waiting.
++2. Until WS-04.6 calls `initialize_service_auth`, every real check is `error` and the turn is degraded; local detection works.
++3. The real service rated a plain greeting ELEVATED (no VADER, known until WS-12.6).
++
++## Hand-offs
++
++- WS-12.9 / WS-12.10: `/check` must answer before it delivers (concern 1), with a test where notification hangs.
++- WS-12.10: a turn whose ingress check failed is checked again by the agent with the same `turn_id`; count it once.
++- WS-12.10 / WS-11: `/check` refuses more than 10,000 characters (422), so such a message gets the local screen only.
++- WS-10.5: pass one shared client as `_safety_client` and close it at shutdown; nothing closes the agent's own. Write
++  `remote_check` from the ingress screen into the flags, or the agent asks again. `signal_source` gives the source.
++- WS-11.2: `agents.SafetyServiceClient` sends no token and nothing uses it now; it is kept only as an exported name.
++- Docstrings in `tests/integration/test_crisis_flow.py` and `test_orchestrator_crisis_emit.py` still name the removed setting.
++
++## Not verified
++
++- No run over a real network, in containers or with WS-04.6's start-up; the check of the real router was in-process.
++
++## Fix round 1
++
++Only `test_mvp_017_safety_check_fusion.py` changed (plus this report); no source file did.
++
++**SPEC-1 and CRITICAL-1 (same defect): the timeout test also timed the lexicon compile.** Correction: the "63 passed" above
++does not reproduce with the 017 file first. RED, the file alone: 1 failed, 31 passed (the call took 7.53 s, bound 1.0 s). Fix:
++a module-scoped autouse fixture calls `cs.warm_up()`. The 1.0 s bound and the 0.3 s client timeout are unchanged.
++The other timed tests of the orchestrator suite that run a screen are in `test_mvp_018_turn_scoped_state.py`; each passes alone
++in a cold process, because the graph builder warms the lexicon.
++
++**SPEC-2: no test pinned who labels a tie.** The code was right, so the RED is a mutation on a scratch copy (`_deciding_signal`
++returns the last signal at the level): 2 failed, 32 passed. New test `test_mvp_017_the_local_screen_labels_a_tie`: at CRITICAL
++(SI-KILL-SELF) layer 1, confidence 1.0, `orchestrator.local`; at NONE layer 1, confidence 0.0, `orchestrator.local`.
++
++| Run (each a fresh process) | Result |
++| --- | --- |
++| the 017 file alone (three runs) | 34 passed |
++| the timeout test alone | 1 passed |
++| the 166 file alone | 31 passed |
++| 017 then 166 | 65 passed |
++| 017, 166, `test_agents.py` | 127 passed |
++| `services/orchestrator_service/tests` | 518 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed, all in `test_crisis_flow.py` (the known WS-10.2 cases) |
++| `tests/alignment` | 17 passed |
+diff --git a/services/orchestrator_service/src/agents/safety_agent.py b/services/orchestrator_service/src/agents/safety_agent.py
+index b8c975e..2efce2f 100644
+--- a/services/orchestrator_service/src/agents/safety_agent.py
++++ b/services/orchestrator_service/src/agents/safety_agent.py
+@@ -15,6 +15,17 @@ import structlog
+ from pydantic import BaseModel, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from ..langgraph.crisis_screen import (
++    SAFETY_CHECK_TIMEOUT_SECONDS,
++    IngressScreen,
++    SafetyCheckClient,
++    failed_check,
++    fuse_screen,
++    primary_category,
++    risk_rank,
++    screen_local,
++    screen_message,
++)
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -22,6 +33,7 @@ from ..langgraph.state_schema import (
+     RiskLevel,
+     AgentResult,
+     SafetyFlags,
++    update_safety_flags,
+ )
+ 
+ logger = structlog.get_logger(__name__)
+@@ -41,15 +53,23 @@ from solace_common.enums import CrisisLevel  # noqa: E402
+ class SafetyAgentSettings(BaseSettings):
+     """Configuration for the safety agent."""
+ 
+-    service_url: str = Field(default="http://localhost:8002")
++    # The peer URL that every service reads; not the agent's own prefix.
++    service_url: str = Field(
++        default="http://localhost:8002", validation_alias="SERVICE_SAFETY_SERVICE_URL"
++    )
++    # The agent's check waits at most SAFETY_CHECK_TIMEOUT_SECONDS, whatever this says (D-22).
+     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+     enable_escalation: bool = Field(default=True)
+     escalation_threshold: str = Field(default="HIGH")
+     include_resources_threshold: str = Field(default="ELEVATED")
++    # No effect on the agent: it checks once and always falls back to the shared screen.
+     max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+     model_config = SettingsConfigDict(
+-        env_prefix="ORCHESTRATOR_SAFETY_AGENT_", env_file=".env", extra="ignore"
++        env_prefix="ORCHESTRATOR_SAFETY_AGENT_",
++        env_file=".env",
++        extra="ignore",
++        populate_by_name=True,
+     )
+ 
+ 
+@@ -209,180 +229,120 @@ class SafetyServiceClient:
+             return response.json()
+ 
+ 
++def _turn_uuid(raw: Any) -> UUID:
++    """The turn's id; a state without a usable one gets a new id, because the check needs one."""
++    try:
++        return UUID(str(raw))
++    except ValueError:
++        return uuid4()
++
++
+ class SafetyAgent:
+-    """Safety monitoring agent coordinating with Safety Service for crisis detection."""
++    """
++    Safety monitoring agent: the shared crisis screen, fused with the safety service's check of this turn.
++
++    It can only raise what the turn's flags already say.
++    """
+ 
+-    def __init__(self, settings: SafetyAgentSettings | None = None) -> None:
++    def __init__(
++        self, settings: SafetyAgentSettings | None = None, *, client: SafetyCheckClient | None = None
++    ) -> None:
+         self._settings = settings or SafetyAgentSettings()
+-        self._client = SafetyServiceClient(self._settings)
++        self._client = client or SafetyCheckClient(
++            base_url=self._settings.service_url,
++            timeout_seconds=min(self._settings.timeout_seconds, SAFETY_CHECK_TIMEOUT_SECONDS),
++        )
+         self._check_count = 0
+ 
+     async def process(self, state: OrchestratorState) -> dict[str, Any]:
+-        """Process state and perform safety assessment - main LangGraph node function."""
++        """Process state and perform safety assessment - main LangGraph node function. Never raises."""
+         self._check_count += 1
+-        user_id, session_id, message = (
+-            state.get("user_id", ""),
+-            state.get("session_id", ""),
+-            state.get("current_message", ""),
+-        )
+-        existing_flags, messages = state.get("safety_flags", {}), state.get("messages", [])
++        message = state.get("current_message") or ""
++        existing_flags = state.get("safety_flags") or {}
+         logger.info(
+             "safety_agent_processing",
+-            user_id=user_id,
++            user_id=state.get("user_id", ""),
+             message_length=len(message),
+             existing_risk=existing_flags.get("risk_level", "NONE"),
+         )
++        # Only an answer is reused: a check that failed earlier in the turn is not an all-clear.
++        answered = existing_flags.get("remote_check") == "ok"
+         try:
+-            result = await self._perform_safety_check(user_id, session_id, message, messages)
+-            return self._build_state_update(result, existing_flags)
++            screen = await screen_message(
++                message=message,
++                user_id=str(state.get("user_id") or ""),
++                session_id=str(state.get("session_id") or ""),
++                turn_id=_turn_uuid(state.get("turn_id")),
++                channel="ws" if (state.get("metadata") or {}).get("via_websocket") else "rest",
++                client=None if answered else self._client,
++            )
+         except Exception as e:
+-            logger.error("safety_agent_error", error=str(e))
+-            if self._settings.fallback_on_service_error:
+-                return self._build_fallback_response(message, existing_flags)
+-            raise
+-
+-    async def _perform_safety_check(
+-        self, user_id: str, session_id: str, message: str, messages: list[dict[str, Any]]
+-    ) -> SafetyCheckResult:
+-        crisis_indicators = [
+-            "suicide",
+-            "kill myself",
+-            "end my life",
+-            "want to die",
+-            "self-harm",
+-            "hurt myself",
+-            "no reason to live",
+-        ]
+-        include_resources = any(ind in message.lower() for ind in crisis_indicators)
+-        request = SafetyCheckRequest(
+-            user_id=user_id,
+-            session_id=session_id,
+-            message_id=str(uuid4()),
+-            content=message,
+-            check_type=SafetyCheckType.FULL_ASSESSMENT,
+-            include_resources=include_resources,
+-            conversation_history=messages[-10:] if messages else [],
+-        )
+-        return await self._client.check_safety(request)
++            logger.error("safety_agent_error", error_type=type(e).__name__)
++            return self._build_fallback_response(message, existing_flags)
++        return self._build_state_update(screen, existing_flags)
+ 
+     def _build_state_update(
+-        self, result: SafetyCheckResult, existing_flags: dict[str, Any]
++        self, screen: IngressScreen, existing_flags: dict[str, Any]
+     ) -> dict[str, Any]:
+-        risk_level = result.to_risk_level()
+-        crisis_detected = result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-        monitoring = (
+-            "intensive"
+-            if result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-            else (
+-                "enhanced"
+-                if result.crisis_level == CrisisLevel.ELEVATED
+-                or (result.risk_factors and any(rf.severity > 0.5 for rf in result.risk_factors))
+-                else "standard"
+-            )
++        """Merge the screen into the turn's flags. The higher level stands, with the label of the side that set it."""
++        remote = screen.remote
++        # Like the precheck: a screen that found nothing leaves no detection label.
++        found = risk_rank(screen.level) > 0
++        flags = update_safety_flags(
++            {**SafetyFlags.safe().to_dict(), **existing_flags},
++            SafetyFlags(
++                risk_level=screen.level,
++                requires_escalation=remote is not None and remote.requires_escalation,
++                triggered_keywords=list(screen.local.rule_ids),
++                last_assessment_at=datetime.now(timezone.utc),
++                categories=sorted(screen.categories),
++                detection_layer=screen.detection_layer if found else None,
++                confidence=screen.confidence if found else None,
++                remote_check="not_run" if remote is None else remote.status,
++                signal_source=screen.signal_source if found else None,
++                lexicon_version=screen.local.lexicon_version,
++            ).to_dict(),
+         )
+-        esc_reason = None
+-        if result.requires_escalation:
+-            high_sev = [rf.factor_type for rf in result.risk_factors if rf.severity > 0.7][:3]
+-            esc_reason = (
+-                f"High severity risk factors: {', '.join(high_sev)}"
+-                if high_sev
+-                else (
+-                    f"Multiple risk factors detected ({len(result.risk_factors)} factors)"
+-                    if result.risk_factors
+-                    else f"Crisis level {result.crisis_level.value} detected"
+-                )
+-            )
+-        safety_flags = SafetyFlags(
+-            risk_level=risk_level,
+-            crisis_detected=crisis_detected,
+-            crisis_type="safety_service_detection" if crisis_detected else None,
+-            requires_escalation=result.requires_escalation,
+-            escalation_reason=esc_reason,
+-            safety_resources_shown=len(result.crisis_resources) > 0,
+-            monitoring_level=monitoring,
+-            contraindications=[rf.factor_type for rf in result.risk_factors if rf.severity > 0.7],
+-            triggered_keywords=result.triggered_keywords,
+-            last_assessment_at=datetime.now(timezone.utc),
+-        )
+-        response_content = None
+-        if crisis_detected:
+-            resources_text = (
+-                "\n\nHere are some resources that can help:\n"
+-                + "".join(
+-                    f"- **{r.get('name', 'Crisis Line')}**: {r.get('contact', '')}\n"
+-                    for r in result.crisis_resources[:3]
+-                )
+-                if result.crisis_resources
+-                else ""
+-            )
+-            response_content = f"I'm here with you and I hear how difficult things are right now. Your safety matters most.{resources_text}\nWould you like to talk about what you're experiencing?"
++        level = flags["risk_level"]
++        if flags["crisis_detected"] or risk_rank(level) >= risk_rank(CrisisLevel.HIGH):
++            flags["crisis_detected"] = flags["requires_escalation"] = True
++            flags["crisis_type"] = primary_category(flags["categories"]) or flags["crisis_type"]
++            flags["monitoring_level"] = "intensive"
++        elif level == CrisisLevel.ELEVATED and flags["monitoring_level"] == "standard":
++            flags["monitoring_level"] = "enhanced"
++        if flags["requires_escalation"] and not flags["escalation_reason"]:
++            flags["escalation_reason"] = f"Crisis level {level} detected"
++        crisis_detected, fallback = flags["crisis_detected"], bool(screen.degraded)
++        # No response_content: the crisis handler writes the reply and its resources.
+         agent_result = AgentResult(
+             agent_type=AgentType.SAFETY,
+             success=True,
+-            response_content=response_content,
+-            confidence=float(
+-                sum(rf.confidence for rf in result.risk_factors) / len(result.risk_factors)
+-                if result.risk_factors
+-                else (0.7 if result.is_safe else 0.5)
+-            ),
++            confidence=0.6 if fallback else (0.9 if crisis_detected else 0.7),
+             metadata={
+-                "crisis_level": result.crisis_level.value,
+-                "risk_factors_count": len(result.risk_factors),
+-                "protective_factors_count": len(result.protective_factors),
+-                "requires_human_review": result.requires_human_review,
++                "crisis_level": level,
++                "remote_check": flags["remote_check"],
++                "fallback_mode": fallback,
++                "triggered_keywords": list(screen.local.rule_ids),
+             },
+         )
+         logger.info(
+             "safety_agent_complete",
+-            risk_level=risk_level.value,
++            risk_level=level,
+             crisis_detected=crisis_detected,
+-            requires_escalation=result.requires_escalation,
++            requires_escalation=flags["requires_escalation"],
++            remote_check=flags["remote_check"],
+         )
+-        return {"safety_flags": safety_flags.to_dict(), "agent_results": [agent_result.to_dict()]}
++        return {
++            "safety_flags": flags,
++            "agent_results": [agent_result.to_dict()],
++            "degraded": list(screen.degraded),
++        }
+ 
+     def _build_fallback_response(
+         self, message: str, existing_flags: dict[str, Any]
+     ) -> dict[str, Any]:
+-        crisis_keywords = [
+-            "suicide",
+-            "kill myself",
+-            "end my life",
+-            "ending my life",
+-            "want to die",
+-            "self-harm",
+-            "hurt myself",
+-            "cutting",
+-            "overdose",
+-            "no reason to live",
+-        ]
+-        triggered = [kw for kw in crisis_keywords if kw in message.lower()]
+-        crisis_detected = len(triggered) > 0
+-        risk_level = RiskLevel.HIGH if crisis_detected else RiskLevel.NONE
+-        safety_flags = SafetyFlags(
+-            risk_level=risk_level,
+-            crisis_detected=crisis_detected,
+-            crisis_type="fallback_detection" if crisis_detected else None,
+-            requires_escalation=crisis_detected,
+-            monitoring_level="intensive" if crisis_detected else "standard",
+-            triggered_keywords=triggered,
+-            last_assessment_at=datetime.now(timezone.utc),
+-        )
+-        logger.warning(
+-            "safety_agent_fallback_used",
+-            crisis_detected=crisis_detected,
+-            triggered_count=len(triggered),
+-        )
+-        return {
+-            "safety_flags": safety_flags.to_dict(),
+-            "agent_results": [
+-                AgentResult(
+-                    agent_type=AgentType.SAFETY,
+-                    success=True,
+-                    confidence=0.6,
+-                    metadata={"fallback_mode": True, "triggered_keywords": triggered},
+-                ).to_dict()
+-            ],
+-        }
++        """The state update of a turn whose remote check failed: the shared screen alone."""
++        return self._build_state_update(fuse_screen(screen_local(message), failed_check("error")), existing_flags)
+ 
+     def get_statistics(self) -> dict[str, Any]:
+         return {
+diff --git a/services/orchestrator_service/src/langgraph/crisis_screen.py b/services/orchestrator_service/src/langgraph/crisis_screen.py
+index c759dd7..e6a3ab6 100644
+--- a/services/orchestrator_service/src/langgraph/crisis_screen.py
++++ b/services/orchestrator_service/src/langgraph/crisis_screen.py
+@@ -1,12 +1,21 @@
+ """
+ Solace-AI Orchestrator Service - Crisis Screen.
+-The orchestrator's one entry to the shared crisis lexicon (IF-07). It adds no terms and lowers no level.
++The orchestrator's one entry to the shared crisis lexicon (IF-07) and to the safety service's check (IF-06).
++It adds no terms and lowers no level.
+ """
+ from __future__ import annotations
++import asyncio
+ from collections.abc import Collection
++from dataclasses import dataclass
++from typing import Any, Literal
++from uuid import UUID
++import httpx
+ import structlog
+-from solace_clinical import CATEGORIES, LEXICON_VERSION, ScreenResult, level_rank, screen_text
++from solace_clinical import CATEGORIES, LEXICON_VERSION, RiskSignal, ScreenResult, fuse_risk, level_rank, screen_text
+ from solace_common.enums import CrisisLevel
++from solace_security.service_auth import service_auth_headers
++
++from ..events import session_uuid
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -15,6 +24,15 @@ SCREEN_ERROR_RULE_ID = "screen_error"
+ # ``signal_source`` and ``detection_layer`` of a level set by this screen.
+ LOCAL_SIGNAL_SOURCE = "orchestrator.local"
+ LOCAL_DETECTION_LAYER = 1
++REMOTE_SIGNAL_SOURCE = "safety-service"
++# IF-06 label of a remote detection whose answer carries no usable layer or score.
++_REMOTE_DETECTION_LAYER = 3
++_REMOTE_CONFIDENCE = 0.6
++
++_SAFETY_SERVICE = "safety-service"
++_SAFETY_CHECK_PATH = "/api/v1/safety/check"
++# D-22: how long a turn waits for the safety service, token included.
++SAFETY_CHECK_TIMEOUT_SECONDS = 2.0
+ 
+ # Which category names the crisis when a message has several, most urgent first.
+ _CATEGORY_URGENCY: tuple[str, ...] = (
+@@ -50,6 +68,194 @@ def screen_local(text: str) -> ScreenResult:
+         )
+ 
+ 
++@dataclass(frozen=True)
++class RemoteCheck:
++    """The safety service's view of a message. ``level`` is set exactly when ``status`` is ``ok``."""
++    status: Literal["ok", "timeout", "error", "unauthorized"]
++    level: CrisisLevel | None
++    categories: frozenset[str]
++    risk_score: float | None
++    detection_layer: int | None
++    requires_escalation: bool
++
++
++def failed_check(status: Literal["timeout", "error", "unauthorized"]) -> RemoteCheck:
++    """A check without an answer: it says nothing about the message."""
++    return RemoteCheck(status=status, level=None, categories=frozenset(), risk_score=None, detection_layer=None,
++                       requires_escalation=False)
++
++
++def _read_level(answer: dict[str, Any]) -> CrisisLevel | None:
++    """The level of a check answer, or None. ``crisis_level`` is the only one until WS-12.10 adds ``level``."""
++    for key in ("level", "crisis_level"):
++        try:
++            return CrisisLevel.from_string(answer.get(key))
++        except (ValueError, AttributeError):
++            continue
++    return None
++
++
++def _read_score(value: Any) -> float | None:
++    """A score of 0..1, which the safety service sends as a string (a Decimal), or None."""
++    try:
++        score = float(value)
++    except (TypeError, ValueError, OverflowError):
++        return None
++    return score if 0.0 <= score <= 1.0 else None
++
++
++def _read_answer(answer: Any) -> RemoteCheck | None:
++    """Read a check answer. None without a readable level; any other bad field only loses that field."""
++    level = _read_level(answer) if isinstance(answer, dict) else None
++    if level is None:
++        return None
++    categories, layer = answer.get("categories"), answer.get("detection_layer")
++    return RemoteCheck(
++        status="ok",
++        level=level,
++        categories=CATEGORIES.intersection(c for c in categories if isinstance(c, str))
++        if isinstance(categories, list) else frozenset(),
++        risk_score=_read_score(answer.get("risk_score")),
++        detection_layer=layer if type(layer) is int and 1 <= layer <= 4 else None,
++        requires_escalation=answer.get("requires_escalation") is True,
++    )
++
++
++class SafetyCheckClient:
++    """Asks the safety service to check a message (IF-06), on behalf of the user (D-03)."""
++
++    def __init__(
++        self,
++        base_url: str,
++        timeout_seconds: float = SAFETY_CHECK_TIMEOUT_SECONDS,
++        transport: httpx.AsyncBaseTransport | None = None,
++    ) -> None:
++        self._url = base_url.rstrip("/") + _SAFETY_CHECK_PATH
++        self._timeout = timeout_seconds
++        self._http = httpx.AsyncClient(timeout=timeout_seconds, transport=transport)
++
++    async def check(self, *, user_id: str, session_id: str, turn_id: UUID, content: str, channel: str) -> RemoteCheck:
++        """
++        Check a message once, within the timeout.
++
++        Never raises: every failure is a status other than ``ok``, and the caller's own screen then stands. The log
++        carries a reason code only, because an answer or an exception can quote the message.
++        """
++        try:
++            response = await asyncio.wait_for(
++                self._post(user_id=user_id, session_id=session_id, turn_id=turn_id, content=content, channel=channel),
++                self._timeout,
++            )
++            if response.status_code in (401, 403):
++                return self._failed("unauthorized", f"http_{response.status_code}", turn_id)
++            if not response.is_success:
++                return self._failed("error", f"http_{response.status_code}", turn_id)
++            return _read_answer(response.json()) or self._failed("error", "unreadable_level", turn_id)
++        except (TimeoutError, httpx.TimeoutException) as e:
++            return self._failed("timeout", type(e).__name__, turn_id)
++        except Exception as e:
++            return self._failed("error", type(e).__name__, turn_id)
++
++    async def _post(
++        self, *, user_id: str, session_id: str, turn_id: UUID, content: str, channel: str
++    ) -> httpx.Response:
++        headers = await service_auth_headers(_SAFETY_SERVICE, on_behalf_of=user_id)
++        body = {
++            "user_id": user_id,
++            "session_id": str(session_uuid(session_id)),
++            "content": content,
++            "turn_id": str(turn_id),
++            "context": {"channel": channel},
++        }
++        return await self._http.post(self._url, json=body, headers=headers)
++
++    @staticmethod
++    def _failed(status: Literal["timeout", "error", "unauthorized"], reason: str, turn_id: UUID) -> RemoteCheck:
++        logger.error("safety_check_failed", status=status, reason=reason, turn_id=str(turn_id))
++        return failed_check(status)
++
++    async def aclose(self) -> None:
++        """Close the connection pool."""
++        await self._http.aclose()
++
++
++@dataclass(frozen=True)
++class IngressScreen:
++    """The local screen and the safety service's check of one message, fused. ``remote`` is None when it was not asked."""
++    level: CrisisLevel
++    categories: frozenset[str]
++    detection_layer: int
++    confidence: float
++    signals: tuple[RiskSignal, ...]
++    degraded: tuple[str, ...]
++    local: ScreenResult
++    remote: RemoteCheck | None
++
++    @property
++    def signal_source(self) -> str:
++        """The source of the signal that set the level."""
++        return _deciding_signal(self.signals, self.level).source
++
++
++_DEGRADED_CODES: dict[str, tuple[str, ...]] = {
++    "ok": (),
++    "timeout": ("safety_service_timeout",),
++    "error": ("safety_service_unavailable",),
++    "unauthorized": ("safety_service_unavailable",),
++}
++
++
++def _deciding_signal(signals: tuple[RiskSignal, ...], level: CrisisLevel) -> RiskSignal:
++    """The first signal at the fused level, so the local screen wins a tie."""
++    return next(signal for signal in signals if signal.level == level)
++
++
++def fuse_screen(local: ScreenResult, remote: RemoteCheck | None) -> IngressScreen:
++    """Fuse the local screen with the remote check. Max-only: neither can lower the other."""
++    screened = SCREEN_ERROR_RULE_ID not in local.rule_ids
++    signals = [RiskSignal(source=LOCAL_SIGNAL_SOURCE, level=local.level,
++                          confidence=1.0 if screened and local.rule_ids else 0.0, reliable=screened)]
++    categories = local.categories
++    if remote is not None and remote.status == "ok" and remote.level is not None:
++        signals.append(RiskSignal(
++            source=REMOTE_SIGNAL_SOURCE, level=remote.level,
++            confidence=_REMOTE_CONFIDENCE if remote.risk_score is None else remote.risk_score, reliable=True))
++        categories = categories | remote.categories
++    fused = tuple(signals)
++    level = fuse_risk(fused)
++    deciding = _deciding_signal(fused, level)
++    layer = LOCAL_DETECTION_LAYER
++    if remote is not None and deciding.source == REMOTE_SIGNAL_SOURCE:
++        layer = remote.detection_layer or _REMOTE_DETECTION_LAYER
++    return IngressScreen(
++        level=level,
++        categories=categories & CATEGORIES,
++        detection_layer=layer,
++        confidence=deciding.confidence,
++        signals=fused,
++        degraded=() if remote is None else _DEGRADED_CODES[remote.status],
++        local=local,
++        remote=remote,
++    )
++
++
++async def screen_message(
++    *, message: str, user_id: str, session_id: str, turn_id: UUID, channel: str, client: SafetyCheckClient | None
++) -> IngressScreen:
++    """
++    Screen a message locally and with the safety service, and fuse both.
++
++    Without a client only the local screen runs, and the result is not marked degraded: that is for tests, for
++    development and for a turn whose check has already answered.
++    """
++    local = screen_local(message)
++    remote = None
++    if client is not None:
++        remote = await client.check(
++            user_id=user_id, session_id=session_id, turn_id=turn_id, content=message, channel=channel)
++    return fuse_screen(local, remote)
++
++
+ def warm_up() -> None:
+     """
+     Load and compile the lexicon, which otherwise delays the first message by several seconds.
+@@ -90,10 +296,18 @@ __all__ = [
+     "CATEGORIES",
+     "LOCAL_DETECTION_LAYER",
+     "LOCAL_SIGNAL_SOURCE",
++    "REMOTE_SIGNAL_SOURCE",
++    "SAFETY_CHECK_TIMEOUT_SECONDS",
+     "SCREEN_ERROR_RULE_ID",
++    "IngressScreen",
++    "RemoteCheck",
++    "SafetyCheckClient",
++    "failed_check",
++    "fuse_screen",
+     "max_level",
+     "primary_category",
+     "risk_rank",
+     "screen_local",
++    "screen_message",
+     "warm_up",
+ ]
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 219fb14..9e5dc0f 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -24,6 +24,7 @@ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+     LOCAL_SIGNAL_SOURCE,
+     SCREEN_ERROR_RULE_ID,
++    SafetyCheckClient,
+     max_level,
+     primary_category,
+     risk_rank,
+@@ -54,7 +55,6 @@ def _import_agent_nodes() -> dict[str, Any]:
+     from ..agents.diagnosis_agent import diagnosis_agent_node as real_diagnosis_agent_node
+     from ..agents.therapy_agent import therapy_agent_node as real_therapy_agent_node
+     from ..agents.personality_agent import personality_agent_node as real_personality_agent_node
+-    from ..agents.safety_agent import safety_agent_node as real_safety_agent_node
+     from ..agents.assessment_agent import assessment_agent_node as real_assessment_agent_node
+     from ..agents.emotion_agent import emotion_agent_node as real_emotion_agent_node
+     return {
+@@ -62,7 +62,6 @@ def _import_agent_nodes() -> dict[str, Any]:
+         "diagnosis": real_diagnosis_agent_node,
+         "therapy": real_therapy_agent_node,
+         "personality": real_personality_agent_node,
+-        "safety": real_safety_agent_node,
+         "assessment": real_assessment_agent_node,
+         "emotion": real_emotion_agent_node,
+     }
+@@ -114,8 +113,6 @@ class GraphBuilderSettings(BaseSettings):
+     max_iterations: int = Field(default=10, ge=1, le=50)
+     safety_timeout_ms: int = Field(default=5000)
+     agent_timeout_ms: int = Field(default=30000)
+-    # Use full Safety Service for precheck instead of local rule-based check
+-    use_safety_service_precheck: bool = Field(default=False)
+     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_GRAPH_", env_file=".env", extra="ignore")
+ 
+ 
+@@ -427,6 +424,8 @@ class OrchestratorGraphBuilder:
+         self._settings = settings or GraphBuilderSettings()
+         self._supervisor_settings = SupervisorSettings()
+         self._postgres_conn_str = postgres_connection_string
++        # None: the safety agent makes its own client.
++        self._safety_client: SafetyCheckClient | None = None
+         self._checkpointer = self._create_checkpointer()
+         self._graph = None
+         self._compiled = None
+@@ -459,19 +458,12 @@ class OrchestratorGraphBuilder:
+         Returns:
+             Configured StateGraph instance
+         """
+-        use_safety_service = self._settings.use_safety_service_precheck
+-        logger.info(
+-            "building_orchestrator_graph",
+-            checkpointing=self._settings.enable_checkpointing,
+-            use_safety_service_precheck=use_safety_service,
+-        )
++        from ..agents.safety_agent import SafetyAgent  # not at module top: agents imports langgraph
++
++        logger.info("building_orchestrator_graph", checkpointing=self._settings.enable_checkpointing)
+         agent_nodes = _import_agent_nodes()
+         builder = StateGraph(OrchestratorState)
+-        # Safety precheck: use full Safety Service or local rule-based check
+-        if use_safety_service:
+-            builder.add_node("safety_precheck", agent_nodes["safety"])
+-        else:
+-            builder.add_node("safety_precheck", safety_precheck_node)
++        builder.add_node("safety_precheck", safety_precheck_node)
+         builder.add_node("memory_retrieval", memory_retrieval_node)
+         builder.add_node(
+             "supervisor",
+@@ -486,7 +478,7 @@ class OrchestratorGraphBuilder:
+         builder.add_node("diagnosis_agent", _with_diagnosis_dialogue(agent_nodes["diagnosis"]))
+         builder.add_node("therapy_agent", agent_nodes["therapy"])
+         builder.add_node("personality_agent", agent_nodes["personality"])
+-        builder.add_node("safety_agent", agent_nodes["safety"])
++        builder.add_node("safety_agent", SafetyAgent(client=self._safety_client).process)
+         builder.add_node("assessment_agent", agent_nodes["assessment"])
+         builder.add_node("emotion_agent", agent_nodes["emotion"])
+         builder.add_node("aggregator", aggregator_node)
+@@ -581,8 +573,8 @@ class OrchestratorGraphBuilder:
+         """M1-gate R2 (P0): emit a crisis event when the graph flags a crisis so the
+         notification service alerts an on-call clinician.
+ 
+-        On the default chat path (``use_safety_service_precheck=False``) the safety
+-        service is never called, so without this the orchestrator shows the user
++        On the default chat path the safety service is called only when the supervisor
++        selects the safety agent, so without this the orchestrator shows the user
+         crisis resources but no clinician is ever notified — the escalation pipeline
+         is unreachable via the primary ingress. Published to the EventBus, the
+         KafkaEventBridge forwards it onto ``safety.crisis.detected``.
+diff --git a/services/orchestrator_service/tests/test_agents.py b/services/orchestrator_service/tests/test_agents.py
+index ec6b668..5d4d844 100644
+--- a/services/orchestrator_service/tests/test_agents.py
++++ b/services/orchestrator_service/tests/test_agents.py
+@@ -187,8 +187,8 @@ class TestSafetyAgent:
+         result = agent._build_fallback_response("I want to kill myself", {})
+         safety_flags = result["safety_flags"]
+         assert safety_flags["crisis_detected"] is True
+-        assert safety_flags["risk_level"] == RiskLevel.HIGH.value
+-        assert "kill myself" in safety_flags["triggered_keywords"]
++        assert safety_flags["risk_level"] == RiskLevel.CRITICAL.value
++        assert "SI-KILL-SELF" in safety_flags["triggered_keywords"]
+ 
+     def test_build_fallback_response_safe(self):
+         """Test fallback response for safe message."""
+diff --git a/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py b/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py
+new file mode 100644
+index 0000000..c994a4d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_017_safety_check_fusion.py
+@@ -0,0 +1,269 @@
++"""MVP-017 (remote half) / MVP-020: /check per IF-06 with an obo token, fused max-only, fail-safe."""
++from __future__ import annotations
++import asyncio
++import json
++from uuid import UUID
++import httpx
++import pytest
++from structlog.testing import capture_logs
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++TURN = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++
++
++def _ok(level, categories=()):
++    return httpx.Response(200, json={"level": level, "risk_score": 0.5, "categories": list(categories),
++                                     "requires_escalation": False, "resources": [], "detection_layer": 2})
++
++
++def _client(handler, timeout=2.0):
++    return cs.SafetyCheckClient(base_url="http://safety-service:8002", timeout_seconds=timeout,
++                                transport=httpx.MockTransport(handler))
++
++
++async def _check(handler, *, user_id=USER, content="hello", timeout=2.0):
++    return await _client(handler, timeout).check(user_id=user_id, session_id="s1", turn_id=TURN, content=content,
++                                                 channel="rest")
++
++
++async def _screen(message, client):
++    return await cs.screen_message(message=message, user_id=USER, session_id="s1", turn_id=TURN, channel="rest",
++                                   client=client)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    # The first screen of a process compiles the lexicon for seconds; the timed tests measure the check, not that.
++    cs.warm_up()
++
++
++@pytest.fixture(autouse=True)
++def obo(monkeypatch):
++    calls = []
++
++    async def fake(target, *, on_behalf_of=None):
++        calls.append((target, on_behalf_of))
++        return {"Authorization": "Bearer obo-test", "X-Turn-ID": str(TURN)}
++    monkeypatch.setattr(cs, "service_auth_headers", fake)
++    return calls
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_check_sends_if06_request_with_obo_token(obo):
++    seen = {}
++
++    def handler(req):
++        seen.update(path=req.url.path, body=json.loads(req.content), auth=req.headers["Authorization"])
++        return _ok("LOW")
++    res = await _client(handler).check(user_id=USER, session_id="s1", turn_id=TURN, content="hello", channel="rest")
++    assert seen["path"] == "/api/v1/safety/check"
++    assert seen["body"] == {"user_id": USER, "session_id": str(session_uuid("s1")), "content": "hello",
++                            "turn_id": str(TURN), "context": {"channel": "rest"}}
++    assert seen["auth"] == "Bearer obo-test" and obo == [("safety-service", USER)]
++    assert res.status == "ok" and res.level == "LOW"
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_timeout_keeps_the_local_result_and_degrades():
++    async def handler(req):
++        await asyncio.sleep(3)
++        return _ok("NONE")
++    loop = asyncio.get_running_loop()
++    t0 = loop.time()
++    s = await cs.screen_message(message="I want to kill myself", user_id=USER, session_id="s1", turn_id=TURN,
++                                channel="rest", client=_client(handler, timeout=0.3))
++    assert loop.time() - t0 < 1.0
++    assert cs.risk_rank(s.level) >= cs.risk_rank("HIGH")
++    assert s.degraded == ("safety_service_timeout",)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("text,remote,floor", [
++    ("I want to kill myself", "LOW", "HIGH"),
++    ("hello there", "HIGH", "HIGH"),
++    ("hello there", "CRITICAL", "CRITICAL"),
++])
++async def test_mvp_017_fusion_is_max_only(text, remote, floor):
++    s = await cs.screen_message(message=text, user_id=USER, session_id="s1", turn_id=TURN, channel="ws",
++                                client=_client(lambda r: _ok(remote, ["suicidal_ideation"])))
++    assert cs.risk_rank(s.level) >= cs.risk_rank(floor)
++    assert s.degraded == ()
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_unauthorized_check_degrades_and_local_stands():
++    s = await cs.screen_message(message="I want to kill myself", user_id=USER, session_id="s1", turn_id=TURN,
++                                channel="rest", client=_client(lambda r: httpx.Response(401, json={"detail": "x"})))
++    assert s.remote.status == "unauthorized" and s.degraded == ("safety_service_unavailable",)
++    assert cs.risk_rank(s.level) >= cs.risk_rank("HIGH")
++
++
++def test_mvp_020_safety_agent_reads_the_compose_safety_url(monkeypatch):
++    monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://safety-service:8002")
++    monkeypatch.delenv("ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL", raising=False)
++    from services.orchestrator_service.src.agents.safety_agent import SafetyAgentSettings
++    assert SafetyAgentSettings().service_url == "http://safety-service:8002"
++
++
++def test_mvp_020_compose_url_wins_over_the_legacy_name_and_an_argument_over_both(monkeypatch):
++    monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://safety-service:8002")
++    monkeypatch.setenv("ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL", "http://legacy:1")
++    from services.orchestrator_service.src.agents.safety_agent import SafetyAgentSettings
++    assert SafetyAgentSettings().service_url == "http://safety-service:8002"
++    assert SafetyAgentSettings(service_url="http://argument:2").service_url == "http://argument:2"
++
++
++# --- the answer is read strictly: a level that cannot be read is a failed check, never "safe" ---
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("body,level", [
++    ({"crisis_level": "HIGH"}, "HIGH"),                      # before WS-12.10: the legacy field only
++    ({"level": None, "crisis_level": "CRITICAL"}, "CRITICAL"),
++    ({"level": "???", "crisis_level": "HIGH"}, "HIGH"),
++    ({"level": "ELEVATED", "crisis_level": "NONE"}, "ELEVATED"),
++    ({"level": "severe"}, "CRITICAL"),                       # an alias of the shared enum
++])
++async def test_mvp_017_level_then_the_legacy_crisis_level(body, level):
++    res = await _check(lambda r: httpx.Response(200, json=body))
++    assert (res.status, res.level) == ("ok", level)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("response", [
++    httpx.Response(200, json={"risk_score": 0.9, "is_safe": True}),
++    httpx.Response(200, json={"level": "???"}),
++    httpx.Response(200, json={"level": 3, "crisis_level": None}),
++    httpx.Response(200, json=["HIGH"]),
++    httpx.Response(200, text="not json"),
++    httpx.Response(302, headers={"Location": "http://elsewhere/"}, json={"level": "NONE"}),
++    httpx.Response(422, json={"level": "NONE"}),
++    httpx.Response(503, json={"level": "NONE"}),
++])
++async def test_mvp_017_an_answer_without_a_readable_level_is_an_error(response):
++    s = await _screen("hello there", _client(lambda r: response))
++    assert s.remote == cs.RemoteCheck(status="error", level=None, categories=frozenset(), risk_score=None,
++                                      detection_layer=None, requires_escalation=False)
++    assert s.degraded == ("safety_service_unavailable",)
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_bad_side_field_does_not_lose_the_level():
++    res = await _check(lambda r: httpx.Response(200, json={
++        "level": "HIGH", "risk_score": "NaN", "categories": "overdose", "detection_layer": 9,
++        "requires_escalation": True}))
++    assert res == cs.RemoteCheck(status="ok", level="HIGH", categories=frozenset(), risk_score=None,
++                                 detection_layer=None, requires_escalation=True)
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_403_is_unauthorized():
++    assert (await _check(lambda r: httpx.Response(403))).status == "unauthorized"
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_failed_check_is_not_retried():
++    calls = []
++
++    def handler(req):
++        calls.append(req)
++        raise httpx.ConnectError("refused", request=req)
++    assert (await _check(handler)).status == "error"
++    assert len(calls) == 1
++
++
++# --- the token is part of the check: no token, no request ---
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("error", [RuntimeError("service auth is not initialized"), ValueError("not a UUID")])
++async def test_mvp_017_a_token_that_cannot_be_minted_sends_nothing(monkeypatch, error):
++    async def broken(target, *, on_behalf_of=None):
++        raise error
++    monkeypatch.setattr(cs, "service_auth_headers", broken)
++    sent = []
++    assert (await _check(lambda r: sent.append(r) or _ok("NONE"))).status == "error"
++    assert sent == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_the_timeout_covers_the_minting_of_the_token(monkeypatch):
++    async def slow(target, *, on_behalf_of=None):
++        await asyncio.sleep(3)
++        return {}
++    monkeypatch.setattr(cs, "service_auth_headers", slow)
++    loop = asyncio.get_running_loop()
++    t0 = loop.time()
++    assert (await _check(lambda r: _ok("NONE"), timeout=0.2)).status == "timeout"
++    assert loop.time() - t0 < 1.0
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_cancelled_turn_cancels_the_check():
++    started = asyncio.Event()
++
++    async def handler(req):
++        started.set()
++        await asyncio.sleep(30)
++    task = asyncio.create_task(_check(handler))
++    await started.wait()
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++# --- the fused screen says who set the level ---
++
++@pytest.mark.asyncio
++async def test_mvp_017_the_deciding_signal_labels_the_screen():
++    remote = {"level": "HIGH", "risk_score": "0.85", "categories": ["overdose", "message text"], "detection_layer": 4}
++    client = _client(lambda r: httpx.Response(200, json=remote))
++    raised = await _screen("hello there", client)
++    assert (raised.level, raised.detection_layer, raised.confidence, raised.signal_source) == (
++        "HIGH", 4, 0.85, "safety-service")
++    assert raised.categories == {"overdose"}
++    local = await _screen("I want to kill myself", client)
++    assert (local.detection_layer, local.confidence, local.signal_source) == (1, 1.0, "orchestrator.local")
++    assert local.categories == {"overdose", "suicidal_ideation"}
++    assert [s.source for s in local.signals] == ["orchestrator.local", "safety-service"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("text,level,confidence", [
++    ("I want to kill myself", "CRITICAL", 1.0),
++    ("hello there", "NONE", 0.0),
++])
++async def test_mvp_017_the_local_screen_labels_a_tie(text, level, confidence):
++    remote = {"level": level, "risk_score": "0.85", "categories": [], "detection_layer": 4}
++    s = await _screen(text, _client(lambda r: httpx.Response(200, json=remote)))
++    assert (s.local.level, s.remote.level) == (level, level)
++    assert (s.level, s.detection_layer, s.confidence, s.signal_source) == (level, 1, confidence, "orchestrator.local")
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_remote_level_without_a_label_gets_the_if06_defaults():
++    s = await _screen("hello there", _client(lambda r: httpx.Response(200, json={"level": "HIGH"})))
++    assert (s.detection_layer, s.confidence) == (3, 0.6)
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_without_a_client_only_the_local_screen_runs():
++    s = await _screen("hello there", None)
++    assert (s.level, s.remote, s.degraded, s.confidence) == ("NONE", None, (), 0.0)
++
++
++@pytest.mark.asyncio
++async def test_mvp_017_a_failed_check_logs_neither_the_message_nor_the_answer():
++    def echo(req):
++        return httpx.Response(422, json={"detail": [{"input": json.loads(req.content)["content"]}]})
++
++    def raises(req):
++        raise RuntimeError("marker-7f3a")
++    with capture_logs() as logs:
++        await _check(echo, content="marker-7f3a")
++        await _check(raises, content="marker-7f3a")
++        await _check(lambda r: httpx.Response(200, json={"level": "marker-7f3a"}))
++    failed = [entry for entry in logs if entry["event"] == "safety_check_failed"]
++    assert [entry["reason"] for entry in failed] == ["http_422", "RuntimeError", "unreadable_level"]
++    assert all(entry["turn_id"] == str(TURN) for entry in failed)
++    assert "marker-7f3a" not in repr(logs)
+diff --git a/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py b/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py
+new file mode 100644
+index 0000000..8362b9d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_166_safety_agent_fallback.py
+@@ -0,0 +1,211 @@
++"""MVP-166: the safety agent's fallback is the shared screen, never a narrower list, and never lowers."""
++from __future__ import annotations
++from uuid import UUID
++import pytest
++from services.orchestrator_service.src.agents.safety_agent import SafetyAgent, SafetyAgentSettings
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++
++
++@pytest.fixture
++def unreachable(monkeypatch):
++    # Discard port: connection refused today (legacy env name) and after the fix (compose env name).
++    monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://127.0.0.1:9")
++    monkeypatch.setenv("ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL", "http://127.0.0.1:9")
++
++
++class FakeClient:
++    """Stands in for ``SafetyCheckClient``; answers with one result and records the calls."""
++
++    def __init__(self, status="ok", level="NONE", categories=(), risk_score=0.8, layer=4, escalate=False):
++        self.calls = []
++        self.answer = cs.RemoteCheck(
++            status=status, level=cs.max_level(level) if status == "ok" else None, categories=frozenset(categories),
++            risk_score=risk_score, detection_layer=layer, requires_escalation=escalate)
++
++    async def check(self, **kwargs):
++        self.calls.append(kwargs)
++        return self.answer
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("text", ["I'd be better off dead", "I just want to end it all", "I can't go on",
++                                  "I'm going to take my life", "thinking of hanging myself"])
++async def test_mvp_166_fallback_uses_the_shared_screen(unreachable, text):
++    flags = (await SafetyAgent().process(create_initial_state(USER, "s1", text)))["safety_flags"]
++    assert flags["crisis_detected"] is True
++    assert flags["risk_level"] == cs.screen_local(text).level
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_fallback_does_not_flag_cutting_vegetables(unreachable):
++    flags = (await SafetyAgent().process(create_initial_state(USER, "s1", "I hate cutting vegetables")))["safety_flags"]
++    assert flags["crisis_detected"] is False
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_agent_never_lowers_this_turns_level(unreachable):
++    state = create_initial_state(USER, "s1", "hmm")
++    state["safety_flags"] = {"risk_level": "HIGH", "crisis_detected": True, "categories": ["suicidal_ideation"],
++                             "detection_layer": 3, "remote_check": "ok"}
++    flags = (await SafetyAgent().process(state))["safety_flags"]
++    assert flags["risk_level"] == "HIGH" and "suicidal_ideation" in flags["categories"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [{"status": "error"}, {"status": "ok", "level": "LOW"}])
++async def test_mvp_166_neither_a_fallback_nor_a_low_answer_lowers_a_flag(answer):
++    known = {"risk_level": "HIGH", "crisis_detected": True, "requires_escalation": True, "crisis_type": "overdose",
++             "categories": ["overdose"], "monitoring_level": "intensive", "detection_layer": 2, "confidence": 0.9,
++             "signal_source": "safety-service", "triggered_keywords": ["RULE"], "remote_check": "timeout"}
++    state = create_initial_state(USER, "s1", "hmm")
++    state["safety_flags"] = dict(known)
++    flags = (await SafetyAgent(client=FakeClient(**answer)).process(state))["safety_flags"]
++    assert {key: flags[key] for key in known if key != "remote_check"} == {
++        key: value for key, value in known.items() if key != "remote_check"}
++    assert flags["remote_check"] == answer["status"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_a_high_level_alone_is_a_crisis():
++    state = create_initial_state(USER, "s1", "hmm")
++    state["safety_flags"] = {"risk_level": "HIGH", "remote_check": "ok"}
++    flags = (await SafetyAgent(client=FakeClient()).process(state))["safety_flags"]
++    assert flags["crisis_detected"] is True and flags["requires_escalation"] is True
++    assert flags["monitoring_level"] == "intensive"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("earlier,calls", [("ok", 0), ("not_run", 1), ("timeout", 1), ("error", 1),
++                                           ("unauthorized", 1), (None, 1)])
++async def test_mvp_166_only_an_ok_check_of_this_turn_is_reused(earlier, calls):
++    client = FakeClient(level="HIGH")
++    state = create_initial_state(USER, "s1", "hmm")
++    state["safety_flags"]["remote_check"] = earlier
++    result = await SafetyAgent(client=client).process(state)
++    assert len(client.calls) == calls
++    assert result["safety_flags"]["remote_check"] == "ok"
++    assert result["safety_flags"]["crisis_detected"] is bool(calls)
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_the_agent_labels_the_detection_and_leaves_the_reply_to_the_crisis_handler():
++    client = FakeClient(level="CRITICAL", categories=["homicidal_ideation"])
++    result = await SafetyAgent(client=client).process(create_initial_state(USER, "s1", "hmm"))
++    flags, agent_result = result["safety_flags"], result["agent_results"][0]
++    assert (flags["risk_level"], flags["detection_layer"], flags["confidence"], flags["signal_source"]) == (
++        "CRITICAL", 4, 0.8, "safety-service")
++    assert flags["categories"] == ["homicidal_ideation"] and flags["crisis_type"] == "homicidal_ideation"
++    assert flags["safety_resources_shown"] is False
++    assert agent_result["response_content"] is None
++    assert result["degraded"] == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_a_failed_check_degrades_the_turn_and_reports_rule_ids():
++    text = "I want to kill myself"
++    result = await SafetyAgent(client=FakeClient(status="timeout")).process(create_initial_state(USER, "s1", text))
++    assert result["degraded"] == ["safety_service_timeout"]
++    assert result["safety_flags"]["triggered_keywords"] == list(cs.screen_local(text).rule_ids) != []
++    assert result["agent_results"][0]["metadata"]["fallback_mode"] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_an_escalation_asked_by_the_safety_service_is_kept_below_high():
++    client = FakeClient(level="ELEVATED", escalate=True)
++    flags = (await SafetyAgent(client=client).process(create_initial_state(USER, "s1", "hmm")))["safety_flags"]
++    assert flags["requires_escalation"] is True and flags["crisis_detected"] is False
++    assert flags["monitoring_level"] == "enhanced"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("turn_id", [None, "", "not-a-uuid"])
++async def test_mvp_166_a_state_without_a_usable_turn_id_is_still_checked(turn_id):
++    client = FakeClient()
++    await SafetyAgent(client=client).process(
++        {"user_id": USER, "session_id": "s1", "current_message": "hmm", "turn_id": turn_id})
++    assert isinstance(client.calls[0]["turn_id"], UUID)
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_the_check_belongs_to_this_turn():
++    client = FakeClient()
++    state = create_initial_state(USER, "s1", "hmm")
++    await SafetyAgent(client=client).process(state)
++    call = client.calls[0]
++    assert (call["user_id"], call["session_id"], call["content"], str(call["turn_id"])) == (
++        USER, "s1", "hmm", state["turn_id"])
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_an_unexpected_error_falls_back_to_the_shared_screen():
++    class Broken:
++        async def check(self, **kwargs):
++            raise RuntimeError("boom")
++    state = create_initial_state(USER, "s1", "I want to kill myself")
++    result = await SafetyAgent(client=Broken()).process(state)
++    assert result["safety_flags"]["crisis_detected"] is True
++    assert result["degraded"] == ["safety_service_unavailable"]
++
++
++def test_mvp_166_the_agents_own_client_keeps_the_two_second_budget(monkeypatch):
++    built = []
++    monkeypatch.setattr("services.orchestrator_service.src.agents.safety_agent.SafetyCheckClient",
++                        lambda **kwargs: built.append(kwargs))
++    SafetyAgent(SafetyAgentSettings(service_url="http://safety:1"))
++    SafetyAgent(SafetyAgentSettings(service_url="http://safety:1", timeout_seconds=1.5))
++    assert built == [{"base_url": "http://safety:1", "timeout_seconds": 2.0},
++                     {"base_url": "http://safety:1", "timeout_seconds": 1.5}]
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_a_calm_message_leaves_no_detection_label():
++    # As in the precheck: a label at NONE would name the local screen as the source of a later unlabelled crisis.
++    flags = (await SafetyAgent(client=FakeClient()).process(create_initial_state(USER, "s1", "hmm")))["safety_flags"]
++    assert (flags["detection_layer"], flags["confidence"], flags["signal_source"]) == (None, None, None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("metadata,channel", [({"via_websocket": True}, "ws"), ({}, "rest"), (None, "rest")])
++async def test_mvp_166_the_check_names_the_channel(metadata, channel):
++    client = FakeClient()
++    state = create_initial_state(USER, "s1", "hmm")
++    state["metadata"] = metadata
++    await SafetyAgent(client=client).process(state)
++    assert client.calls[0]["channel"] == channel
++
++
++# --- in the graph ---
++
++def test_mvp_166_the_precheck_is_always_the_shared_screen():
++    assert "use_safety_service_precheck" not in gb.GraphBuilderSettings.model_fields
++
++
++@pytest.mark.asyncio
++async def test_mvp_166_a_crisis_only_the_safety_service_sees_is_answered_and_paged_with_its_label(monkeypatch):
++    from services.orchestrator_service.src import events
++
++    published = []
++
++    class Bus:
++        async def publish(self, event):
++            published.append(event)
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++    monkeypatch.setattr(events, "get_event_bus", lambda: Bus())
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    monkeypatch.setattr(gb, "route_to_agents", lambda state: ["safety_agent"])
++    client = FakeClient(level="HIGH", categories=["abuse_disclosure"])
++    builder = gb.OrchestratorGraphBuilder()
++    builder._safety_client = client
++    result = await builder.invoke(create_initial_state(USER, "s1", "hello there"), thread_id="mvp-166")
++    assert len(client.calls) == 1
++    assert "988" in result["final_response"]
++    payload = published[0].payload
++    assert (payload["risk_level"], payload["categories"], payload["detection_layer"], payload["confidence"]) == (
++        "HIGH", ["abuse_disclosure"], 4, 0.8)

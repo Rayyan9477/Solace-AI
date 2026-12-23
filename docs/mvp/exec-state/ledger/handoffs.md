@@ -367,3 +367,4 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.14) WS-04.10: solace.audit is now created compacted with unlimited retention. Compaction keeps only the last record per key, so it is no audit trail for records that share a key. I found nothing that publishes to it today.
 - [x] (from WS-06.14) WS-01.12: request R-01.4(b) is met. Topics are created at plane start and TOPIC_CONFIGS is the single registry.
 - [x] (from WS-06.14) Bookkeeper: the 12 tests/solace_infrastructure/kafka/test_topics.py cases can leave the known-red list in CLAUDE.md.
+- [ ] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
