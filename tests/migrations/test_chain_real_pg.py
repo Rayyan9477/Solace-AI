@@ -242,11 +242,6 @@ RLS_DEFERRED: frozenset[str] = frozenset({
     "session_summaries",        # WS-17.3 puts it under RLS in slot 018
     "therapeutic_events",       # WS-17.3 puts it under RLS in slot 018
     "memory_user_profiles",     # WS-17.3 puts it under RLS in slot 018
-    "safety_assessments",       # WS-12.12 erases it under acting_as_user; no plan task enables RLS yet
-    "safety_plans",             # WS-12.12 erases it under acting_as_user; no plan task enables RLS yet
-    "safety_events",            # WS-12 (slot 014): no runtime writer; no plan task enables RLS yet
-    "risk_factors",             # WS-12.13 removes the legacy safety engines; no runtime writer, no RLS task yet
-    "contraindication_checks",  # WS-12.13 removes the unwired contraindication engine; no runtime writer
     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
 })
 # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.

@@ -13,6 +13,8 @@ from typing import Any, Generic, TypeVar
 from uuid import UUID
 import structlog
 
+from solace_common.request_context import acting_as_user
+
 from ..domain.entities import (
     AssessmentType, SafetyAssessment, SafetyPlan, SafetyIncident, UserRiskProfile,
     SafetyPlanStatus, IncidentStatus, IncidentSeverity,
@@ -328,6 +330,10 @@ class PostgresSafetyAssessmentRepository(SafetyAssessmentRepository):
 
     Uses ConnectionPoolManager for centralized connection pooling when feature flag
     is enabled, falling back to legacy client if provided.
+
+    The table is under FORCE RLS (slot 014). ``save`` and ``delete_user_data`` act as the row's owner. Every
+    other method runs in the caller's context and finds nothing outside it, so an empty result means "no earlier
+    risk" only when the caller already acts as that user (``solace_common.request_context.acting_as_user``).
     """
 
     POOL_NAME = "safety_db"
@@ -369,33 +375,34 @@ class PostgresSafetyAssessmentRepository(SafetyAssessmentRepository):
                 review_notes = EXCLUDED.review_notes
             RETURNING *
         """
-        async with self._acquire() as conn:
-            await conn.fetchrow(
-                query,
-                assessment.assessment_id,
-                assessment.user_id,
-                assessment.session_id,
-                assessment.assessment_type.value,
-                assessment.content_assessed,
-                float(assessment.risk_score),
-                assessment.crisis_level,
-                assessment.is_safe,
-                json.dumps(assessment.risk_factors),
-                json.dumps(assessment.protective_factors),
-                assessment.trigger_indicators,
-                assessment.detection_layers_triggered,
-                assessment.recommended_action,
-                assessment.requires_escalation,
-                assessment.requires_human_review,
-                assessment.detection_time_ms,
-                json.dumps(assessment.context),
-                assessment.created_at,
-                assessment.reviewed_at,
-                assessment.reviewed_by,
-                assessment.review_notes,
-            )
-            logger.debug("assessment_saved_postgres", assessment_id=str(assessment.assessment_id))
-            return assessment
+        with acting_as_user(assessment.user_id):
+            async with self._acquire() as conn:
+                await conn.fetchrow(
+                    query,
+                    assessment.assessment_id,
+                    assessment.user_id,
+                    assessment.session_id,
+                    assessment.assessment_type.value,
+                    assessment.content_assessed,
+                    float(assessment.risk_score),
+                    assessment.crisis_level,
+                    assessment.is_safe,
+                    json.dumps(assessment.risk_factors),
+                    json.dumps(assessment.protective_factors),
+                    assessment.trigger_indicators,
+                    assessment.detection_layers_triggered,
+                    assessment.recommended_action,
+                    assessment.requires_escalation,
+                    assessment.requires_human_review,
+                    assessment.detection_time_ms,
+                    json.dumps(assessment.context),
+                    assessment.created_at,
+                    assessment.reviewed_at,
+                    assessment.reviewed_by,
+                    assessment.review_notes,
+                )
+                logger.debug("assessment_saved_postgres", assessment_id=str(assessment.assessment_id))
+                return assessment
 
     async def get_by_id(self, assessment_id: UUID) -> SafetyAssessment | None:
         """Get assessment by ID from PostgreSQL."""
@@ -454,16 +461,18 @@ class PostgresSafetyAssessmentRepository(SafetyAssessmentRepository):
     async def delete_user_data(self, user_id: UUID) -> int:
         """Delete ALL of a user's safety assessments (GDPR / REV-17).
 
-        Keyed on ``user_id`` (these rows are written under service-auth, so the
-        delete does not depend on the request GUC). Accepts either a ``UUID`` or
-        the ``str`` form the erasure orchestrator passes, and returns the number
-        of rows removed as parsed from the asyncpg ``DELETE N`` command tag.
+        Runs as ``user_id``, whoever the caller is: in any other context RLS hides
+        the rows and the ``DELETE 0`` would read as nothing left to erase. Accepts
+        either a ``UUID`` or the ``str`` form the erasure orchestrator passes, and
+        returns the number of rows removed as parsed from the asyncpg ``DELETE N``
+        command tag.
         """
         uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
         query = f"DELETE FROM {self._table} WHERE user_id = $1"
-        async with self._acquire() as conn:
-            result = await conn.execute(query, uid)
-            deleted = int(result.split()[-1])
+        with acting_as_user(uid):
+            async with self._acquire() as conn:
+                result = await conn.execute(query, uid)
+                deleted = int(result.split()[-1])
         logger.info("safety_assessments_user_data_deleted", user_id=str(uid), deleted=deleted)
         return deleted
 
@@ -500,6 +509,10 @@ class PostgresSafetyPlanRepository(SafetyPlanRepository):
 
     Uses ConnectionPoolManager for centralized connection pooling when feature flag
     is enabled, falling back to legacy client if provided.
+
+    The table is under FORCE RLS (slot 014). ``save`` and ``delete_user_data`` act as the row's owner. Every
+    other method runs in the caller's context and finds nothing outside it, so a missing plan means "no plan"
+    only when the caller already acts as that user (``solace_common.request_context.acting_as_user``).
     """
 
     POOL_NAME = "safety_db"
@@ -549,30 +562,31 @@ class PostgresSafetyPlanRepository(SafetyPlanRepository):
                 metadata = EXCLUDED.metadata
             RETURNING *
         """
-        async with self._acquire() as conn:
-            await conn.fetchrow(
-                query,
-                plan.plan_id,
-                plan.user_id,
-                plan.status.value,
-                plan.version,
-                json.dumps([_serialize_entity(ws) for ws in plan.warning_signs]),
-                json.dumps([_serialize_entity(cs) for cs in plan.coping_strategies]),
-                json.dumps([_serialize_entity(ec) for ec in plan.emergency_contacts]),
-                json.dumps([_serialize_entity(sea) for sea in plan.safe_environment_actions]),
-                plan.reasons_to_live,
-                json.dumps(plan.professional_resources),
-                plan.clinician_notes,
-                plan.last_reviewed_at,
-                plan.last_reviewed_by,
-                plan.next_review_due,
-                plan.created_at,
-                plan.updated_at,
-                plan.expires_at,
-                json.dumps(plan.metadata),
-            )
-            logger.debug("plan_saved_postgres", plan_id=str(plan.plan_id))
-            return plan
+        with acting_as_user(plan.user_id):
+            async with self._acquire() as conn:
+                await conn.fetchrow(
+                    query,
+                    plan.plan_id,
+                    plan.user_id,
+                    plan.status.value,
+                    plan.version,
+                    json.dumps([_serialize_entity(ws) for ws in plan.warning_signs]),
+                    json.dumps([_serialize_entity(cs) for cs in plan.coping_strategies]),
+                    json.dumps([_serialize_entity(ec) for ec in plan.emergency_contacts]),
+                    json.dumps([_serialize_entity(sea) for sea in plan.safe_environment_actions]),
+                    plan.reasons_to_live,
+                    json.dumps(plan.professional_resources),
+                    plan.clinician_notes,
+                    plan.last_reviewed_at,
+                    plan.last_reviewed_by,
+                    plan.next_review_due,
+                    plan.created_at,
+                    plan.updated_at,
+                    plan.expires_at,
+                    json.dumps(plan.metadata),
+                )
+                logger.debug("plan_saved_postgres", plan_id=str(plan.plan_id))
+                return plan
 
     async def get_by_id(self, plan_id: UUID) -> SafetyPlan | None:
         """Get plan by ID from PostgreSQL."""
@@ -622,15 +636,17 @@ class PostgresSafetyPlanRepository(SafetyPlanRepository):
     async def delete_user_data(self, user_id: UUID) -> int:
         """Delete ALL of a user's safety plans (GDPR / REV-17).
 
-        Distinct from :meth:`delete`, which removes a single plan by id. Keyed on
-        ``user_id`` (written under service-auth, so independent of the request
-        GUC). Returns the number of rows removed from the asyncpg command tag.
+        Distinct from :meth:`delete`, which removes a single plan by id. Runs as
+        ``user_id``, whoever the caller is: in any other context RLS hides the
+        rows and the ``DELETE 0`` would read as nothing left to erase. Returns the
+        number of rows removed from the asyncpg command tag.
         """
         uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
         query = f"DELETE FROM {self._table} WHERE user_id = $1"
-        async with self._acquire() as conn:
-            result = await conn.execute(query, uid)
-            deleted = int(result.split()[-1])
+        with acting_as_user(uid):
+            async with self._acquire() as conn:
+                result = await conn.execute(query, uid)
+                deleted = int(result.split()[-1])
         logger.info("safety_plans_user_data_deleted", user_id=str(uid), deleted=deleted)
         return deleted
 
@@ -806,9 +822,8 @@ class PostgresSafetyIncidentRepository(SafetyIncidentRepository):
     async def delete_user_data(self, user_id: UUID) -> int:
         """Delete ALL of a user's safety incidents (GDPR / REV-17).
 
-        Keyed on ``user_id`` (written under service-auth, so independent of the
-        request GUC). Returns the number of rows removed from the asyncpg
-        ``DELETE N`` command tag.
+        Keyed on ``user_id``; ``erase_user_data`` runs it as that user. Returns the
+        number of rows removed from the asyncpg ``DELETE N`` command tag.
         """
         uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
         query = f"DELETE FROM {self._table} WHERE user_id = $1"
@@ -963,8 +978,8 @@ class PostgresUserRiskProfileRepository(UserRiskProfileRepository):
 
         The ``user_risk_profiles`` table is unique on ``user_id`` (see the
         ``ON CONFLICT (user_id)`` upsert), so this removes at most one row. Keyed
-        on ``user_id`` (written under service-auth, independent of the request
-        GUC). Returns the number of rows removed from the asyncpg command tag.
+        on ``user_id``; ``erase_user_data`` runs it as that user. Returns the number
+        of rows removed from the asyncpg command tag.
         """
         uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
         query = f"DELETE FROM {self._table} WHERE user_id = $1"

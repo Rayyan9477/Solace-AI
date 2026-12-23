@@ -1,4 +1,4 @@
-"""Slot 014: safety (escalation decision columns).
+"""Slot 014: safety (escalation decision columns, per-user RLS on the safety tables).
 
 Revision ID: 014_safety
 Revises: 013_identity_mfa
@@ -30,6 +30,16 @@ down_revision = "013_identity_mfa"
 branch_labels = None
 depends_on = None
 
+# MVP-041 (WS-12.F1): 001's per-user crisis tables that no earlier revision put under RLS.
+_RLS_TABLES: tuple[str, ...] = (
+    "safety_assessments",
+    "safety_plans",
+    "safety_events",
+    "risk_factors",
+    "contraindication_checks",
+)
+_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
+
 
 def _is_postgres() -> bool:
     bind = context.get_bind()
@@ -53,11 +63,22 @@ def upgrade() -> None:
     # MVP-177: one auto decision per turn. ON CONFLICT infers this index, so its column and predicate are a contract.
     op.create_index("ux_escalations_auto_correlation", "escalations", ["correlation_id"], unique=True,
                     postgresql_where=sa.text("source = 'auto' AND correlation_id IS NOT NULL"))
+    # MVP-041: only the row's owner. Without a user a read finds nothing and a write is refused; clinicians get no
+    # policy here (D-21), they read as the patient they are assigned to.
+    for table in _RLS_TABLES:
+        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+        op.execute(f"CREATE POLICY {table}_by_user ON {table} "
+                   f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
 
 
 def downgrade() -> None:
     if not _is_postgres():
         return
+    for table in reversed(_RLS_TABLES):
+        op.execute(f"DROP POLICY {table}_by_user ON {table}")
+        op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+        op.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
     op.drop_index("ux_escalations_auto_correlation", table_name="escalations")
     op.drop_index("ix_escalations_correlation_id", table_name="escalations")
     op.drop_constraint("ck_escalations_source", "escalations", type_="check")

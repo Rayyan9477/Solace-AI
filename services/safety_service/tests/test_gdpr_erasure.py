@@ -12,6 +12,9 @@ Covers three layers:
    ``erase_user_data`` fans out through the shared orchestrator: full success
    reports complete + emits audit; any store raising fails loud with
    ErasureIncomplete AFTER still attempting the healthy stores.
+4. WS-12.F1 (MVP-041): the safety tables are under FORCE RLS, where a DELETE without the
+   owner's context removes nothing and reports no error. The erase and the owner-keyed
+   writes therefore act as the data owner, and give the caller's context back.
 """
 from __future__ import annotations
 
@@ -52,6 +55,7 @@ from services.safety_service.tests.fixtures import (
     InMemorySafetyPlanRepository,
     InMemoryUserRiskProfileRepository,
 )
+from solace_common.request_context import acting_as_user, get_current_user_id
 from solace_infrastructure.gdpr import ErasureIncomplete
 
 
@@ -371,3 +375,137 @@ async def test_erase_user_data_fails_loud_but_still_erases_healthy_stores() -> N
     assert await pl.get_by_user(ua) == []
     # No completion audit on a partial erasure.
     assert audit_calls == []
+
+
+# ---------------------------------------------------------------------------
+# WS-12.F1 (MVP-041): the RLS user the safety stores run under
+# ---------------------------------------------------------------------------
+class _ContextConn(_FakeConn):
+    """Also accepts the repositories' single-row statements."""
+
+    async def fetchrow(self, sql: str, *args: Any) -> None:
+        self._pool.executed.append((sql, args))
+        return None
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self._pool.executed.append((sql, args))
+        return "DELETE 0"
+
+
+class _ContextPool(_FakePool):
+    """Records the RLS user at ``acquire()``, where the real pools read it."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.acquired_as: list[str | None] = []
+
+    def acquire(self) -> _FakeConn:
+        self.acquired_as.append(get_current_user_id())
+        return _ContextConn(self)
+
+
+_RLS_REPOS = [PostgresSafetyAssessmentRepository, PostgresSafetyPlanRepository]
+
+
+@pytest.mark.parametrize("repo_cls", _RLS_REPOS)
+@pytest.mark.asyncio
+async def test_mvp_041_delete_user_data_acquires_as_the_data_owner(legacy_client_path, repo_cls) -> None:
+    owner, caller = uuid4(), uuid4()
+    pool = _ContextPool()
+    repo = repo_cls(client=pool)
+
+    await repo.delete_user_data(owner)  # an erasure job: no request user
+    with acting_as_user(caller):
+        await repo.delete_user_data(str(owner))
+        assert get_current_user_id() == str(caller)
+
+    assert pool.acquired_as == [str(owner), str(owner)]
+    assert get_current_user_id() is None
+
+
+@pytest.mark.parametrize("repo_cls,build", [
+    (PostgresSafetyAssessmentRepository, lambda uid: SafetyAssessment(user_id=uid, content_assessed="x")),
+    (PostgresSafetyPlanRepository, lambda uid: SafetyPlan(user_id=uid)),
+])
+@pytest.mark.asyncio
+async def test_mvp_041_save_acquires_as_the_data_owner(legacy_client_path, repo_cls, build) -> None:
+    owner, caller = uuid4(), uuid4()
+    pool = _ContextPool()
+
+    with acting_as_user(caller):
+        await repo_cls(client=pool).save(build(owner))
+        assert get_current_user_id() == str(caller)
+
+    assert pool.acquired_as == [str(owner)]
+
+
+@pytest.mark.asyncio
+async def test_mvp_041_id_only_methods_keep_the_callers_context(legacy_client_path) -> None:
+    """A lookup of the row's owner followed by acting as them would cancel the policy."""
+    caller = uuid4()
+    pool = _ContextPool()
+
+    with acting_as_user(caller):
+        await PostgresSafetyPlanRepository(client=pool).get_by_id(uuid4())
+        await PostgresSafetyPlanRepository(client=pool).delete(uuid4())
+        await PostgresSafetyAssessmentRepository(client=pool).get_by_id(uuid4())
+
+    assert pool.acquired_as == [str(caller)] * 3
+
+
+class _ContextRepo:
+    """A store that records the RLS user its deleter runs under, and may fail."""
+
+    def __init__(self, seen: list[str | None], error: Exception | None = None) -> None:
+        self._seen, self._error = seen, error
+
+    async def delete_user_data(self, user_id: UUID) -> int:
+        self._seen.append(get_current_user_id())
+        if self._error is not None:
+            raise self._error
+        return 1
+
+
+def _context_repos(seen: list[str | None], error: Exception | None = None) -> dict[str, Any]:
+    return {
+        "assessment_repo": _ContextRepo(seen), "incident_repo": _ContextRepo(seen),
+        "profile_repo": _ContextRepo(seen, error), "plan_repo": _ContextRepo(seen),
+        "escalation_repo": _ContextRepo(seen),
+    }
+
+
+@pytest.mark.parametrize("caller", [None, UUID("11111111-1111-4111-8111-111111111111")])
+@pytest.mark.asyncio
+async def test_mvp_041_erase_runs_every_store_as_the_target_user(caller) -> None:
+    target = uuid4()
+    seen: list[str | None] = []
+
+    with acting_as_user(caller):
+        report = await erase_user_data(target, **_context_repos(seen))
+        assert get_current_user_id() == (str(caller) if caller else None)
+
+    assert report.complete is True
+    assert seen == [str(target)] * 5
+
+
+@pytest.mark.asyncio
+async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -> None:
+    target, caller = uuid4(), uuid4()
+    seen: list[str | None] = []
+
+    with acting_as_user(caller):
+        with pytest.raises(ErasureIncomplete):
+            await erase_user_data(target, **_context_repos(seen, RuntimeError("store down")))
+        assert get_current_user_id() == str(caller)
+
+    assert seen == [str(target)] * 5
+
+
+@pytest.mark.parametrize("bad_id", ["", "not-a-uuid", None])
+@pytest.mark.asyncio
+async def test_mvp_041_erase_refuses_an_id_that_is_not_a_uuid(bad_id) -> None:
+    """No RLS user means every DELETE matches nothing, which would read as a completed erasure."""
+    seen: list[str | None] = []
+    with pytest.raises(ValueError):
+        await erase_user_data(bad_id, **_context_repos(seen))
+    assert seen == []

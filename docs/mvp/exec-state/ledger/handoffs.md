@@ -129,14 +129,14 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.4) WS-12.9 (patient safety): ON CONFLICT DO NOTHING plus publishing only when a row was created would drop a second /check for the same turn at a HIGHER level, although IF-09 says a rise always escalates. WS-12.9 must raise the stored row and publish on a rise.
 - [ ] (from WS-12.4) WS-12.9: use exactly ON CONFLICT (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL, and write source='manual' explicitly for manual escalations.
 - [ ] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
-- [ ] (from WS-12.4) WS-12.F1: put the RLS policies after these blocks in upgrade() and before them in downgrade().
+- [x] (from WS-12.4) WS-12.F1: put the RLS policies after these blocks in upgrade() and before them in downgrade().
 - [ ] (from WS-13.3) WS-13.4: set first_detected_at on insert from the event's detection time, carry it in CrisisEpisode, and never overwrite it in save().
 - [ ] (from WS-13.3) WS-13.4: refuse kind='crisis_page' without both page_seq and recipient_hash, because NULLs get no duplicate protection. Hashes must be exactly 64 characters: char(64) pads shorter values with blanks.
 - [ ] (from WS-13.3) WS-13.6: print 'Detected at' from first_detected_at. When it is NULL, say the time shown is when the alert was opened. Do not base re-paging on it.
 - [ ] (from WS-13.3) WS-07.8: crisis_alerts.max_level has no default; pass max_level and status explicitly.
 - [ ] (from WS-13.3) Erasure owner (WS-12.12 or WS-13, to be assigned): pseudonymize crisis_alerts.user_id and notifications.subject_user_id, and delete the user's risk_alert_windows row.
 - [ ] (from WS-13.3) Unassigned: purge expired crisis_alert_ack_tokens rows.
-- [ ] (from WS-13.3) WS-12.F1: re-run tests/migrations and tests/realinfra/notification-alert-delivery after the slot 014 edit.
+- [x] (from WS-13.3) WS-12.F1: re-run tests/migrations and tests/realinfra/notification-alert-delivery after the slot 014 edit.
 - [ ] (from WS-12.18) WS-01: flashtext in requirements.in, services/safety_service/requirements.txt and both locks is unused by default now; drop it with WS-12.13 or earlier (the opt-in test that loads real flashtext and the parity cases need it until then).
 - [ ] (from WS-12.18) WS-12.13 (W5): delete test_mvp_086_ml_extras_parity.py together with the three modules.
 - [ ] (from WS-12.18) WS-03.6: the contract row for SAFETY_ML_EXTRAS_ENABLED (default false, development only). The code does not refuse 'true' in a strict environment.
@@ -277,3 +277,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.7) WS-06.8: record_redrive_failure(record_id, error_message, next_retry_at, park, *, resolution_notes=None, lease_ends_at=None). DLQReaper passes lease_ends_at, so any other DLQStore must accept the keyword. None means no lease check.
 - [ ] (from WS-06.7) WS-06.8: EventPublisher.publish() now raises EventPublishError when the outbox store raises CancelledError by itself. Cancelling the caller still raises CancelledError.
 - [ ] WS-06.8 (controller ruling 2026-12-23): bound one outbox send to 10 s in the producer adapter or around the send (today up to 30 s request timeout). Measured in WS-06.7: when a topic's sends time out, a new crisis event of that topic waits for each older timeout, up to about 20 minutes under load. Say what remains after the change.
+- [ ] (from WS-12.F1) First task that wires the safety repositories: save() and the id lookups of both use columns that do not exist (assessment_id as key, plan_id, metadata) and omit NOT NULL ones (encryption_key_id, risk_level, assessed_at, effective_from). Rewrite them with a real-PG test per method.
+- [ ] (from WS-12.F1) WS-12.12: no migration creates safety_incidents or user_risk_profiles, so erase_user_data with all five Postgres repositories always raises ErasureIncomplete (it fails loud).
+- [ ] (from WS-12.F1) WS-12.12: safety_events and contraindication_checks hold crisis data, have no eraser, and their users FK is ON DELETE RESTRICT, so one row blocks deleting the user. risk_factors is removed only by cascade.
+- [ ] (from WS-12.F1) WS-12.6, WS-12.8, WS-12.9: use the write-path table in WS-12.F1-report.md. Enter acting_as_user(owner) before acquiring the connection.

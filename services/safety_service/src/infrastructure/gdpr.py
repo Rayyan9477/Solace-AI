@@ -18,6 +18,7 @@ from uuid import UUID
 
 import structlog
 
+from solace_common.request_context import acting_as_user
 from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
 
 from ..domain.escalation import EscalationRepository
@@ -84,9 +85,15 @@ async def erase_user_data(
     orchestrator: all stores are attempted, and if ANY fails an
     :class:`ErasureIncomplete` is raised carrying the partial report — a partial
     erasure is never reported complete and a failure is never swallowed.
-    ``audit_emit`` fires only on full success. The delete is keyed on
-    ``user_id`` and does not depend on the request GUC.
+    ``audit_emit`` fires only on full success.
+
+    Every store runs as ``user_id`` and the caller's own context comes back
+    afterwards, also on failure. The safety tables are under FORCE RLS: in any
+    other context a delete removes nothing and raises nothing, so the erasure
+    would report complete with crisis data still stored. An id that is not a
+    UUID raises ``ValueError`` before any store is touched.
     """
+    uid = UUID(str(user_id))
     erasure = build_user_data_erasure(
         assessment_repo=assessment_repo,
         incident_repo=incident_repo,
@@ -94,4 +101,5 @@ async def erase_user_data(
         plan_repo=plan_repo,
         escalation_repo=escalation_repo,
     )
-    return await erasure.erase(str(user_id), audit_emit=audit_emit)
+    with acting_as_user(uid):
+        return await erasure.erase(str(uid), audit_emit=audit_emit)

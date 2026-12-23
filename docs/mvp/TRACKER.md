@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 230 | 3 | 0 | 1 | 100 | 0 | 0 | 334 |
+| Tasks | 229 | 3 | 0 | 1 | 101 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -37,7 +37,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-09 | 7 / 19 |
 | WS-10 | 1 / 16 |
 | WS-11 | 1 / 21 |
-| WS-12 | 6 / 19 |
+| WS-12 | 7 / 19 |
 | WS-13 | 8 / 19 |
 | WS-14 | 8 / 22 |
 | WS-15 | 3 / 23 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 3 / 19 |
 | WS-18 | 2 / 19 |
 
-**Register entries:** 90 of 351 covered entries fixed (all their tasks done); 28 partly done.
+**Register entries:** 91 of 351 covered entries fixed (all their tasks done); 27 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -231,7 +231,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| [WS-12.F1](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-12f1-row-level-security-on-the-five-unprotected-safety-tables) | Row-level security on the five unprotected safety tables | high | security-critical | Opus | yes | - | MVP-041 | `todo` |  |
+| [WS-12.F1](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-12f1-row-level-security-on-the-five-unprotected-safety-tables) | Row-level security on the five unprotected safety tables | high | security-critical | Opus | yes | - | MVP-041 | `done` | tree 65ee258; 0 fix round(s); migrations 141, realinfra safety 35 passed, safety 680 passed with only B-1 red |
 
 ## W2: Chat turn and durable state
 
