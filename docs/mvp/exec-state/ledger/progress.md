@@ -998,3 +998,5 @@
 - 2026-12-23T07:19:38 Ruling: WS-14.7 The overlay test sends 60 logins in one window instead of 20 - 20 is also the unraised limit, so 20 would pass even if the overlay were ignored - cost if wrong: one number in a test.
 - 2026-12-23T07:19:39 Task WS-14.7: complete (13f1d0e; 3 fix round(s), outcome clean; the controller fixed the three stale comments; user-service 627, solace_testing 413, bootstrap 383, deploy 229, integration 297 passed)
 - 2026-12-23T07:19:39 WS-14.7 deletes services/user-service/tests/test_rate_limiting.py (4 tests of the removed private limiter), as its brief says; test_mvp_107_single_rate_limiter.py has the replacements for the runtime's limiter.
+- 2026-12-23T08:22:00 WS-03.F3: started (cloud lane, sonnet; Kafka topic auto-creation off)
+- 2026-12-23T08:22:00 Owner instruction 2026-12-23: keep the swarm going until W1 is finished, then continue with W2 without asking. Push only to the session branch; no merge, no PR.
