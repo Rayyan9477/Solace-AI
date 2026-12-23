@@ -484,3 +484,6 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.10) Withdraw the two event-plane hand-offs from the first report (non-finite scores and string durations; detection_layer Infinity). The event schemas already refuse NaN and infinite scores, turn a string duration into an integer and hold detection_layer to 1..4.
 - [ ] (from WS-18.10) To the owner of src/solace_events/schemas.py: technique and model_used are plain str with no length limit, so the event plane can still carry long or free text in those two labels.
 - [ ] (from WS-18.10) Unchanged from round 1: on the event plane, technique and model_used are plain str in the schemas, with no length limit.
+- [ ] (from WS-09.6) WS-15.5 and WS-16.3: refuse role: system in the conversation_history of the therapy and diagnosis request bodies. A leading one still reaches the model with the system role, and their number is not limited.
+- [ ] (from WS-09.6) WS-15.10: pass memory context as generate(..., pinned_context=[...]). It must be text our own code builds, because pinned system messages keep their role and are never trimmed.
+- [ ] (controller) WS-17.F1 runs in the memory lane directly after WS-17.6, before 17.7 and 17.9; WS-05.F2 also needs WS-16.F2, and the mutexes named in its brief
