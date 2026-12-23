@@ -1,0 +1,3275 @@
+diff --git a/docs/mvp/exec-state/reports/WS-12.6-report.md b/docs/mvp/exec-state/reports/WS-12.6-report.md
+new file mode 100644
+index 0000000..ceabc20
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.6-report.md
+@@ -0,0 +1,284 @@
++# WS-12.6 report: the crisis detector on the shared lexicon, max-only fusion (2026-12-23)
++
++Base tree `fc261d7ffa9b9637d58b5056fa477f0b64c715da`. Crisis text is cited by rule id or test id only.
++
++**Open after fix round 3: WS-12.6 must not close or land yet.** Lexicon v1 at HEAD screens 113 example messages below their
++floor: 29 for the six deleted regexes and 84 for the deleted keywords, sentiment terms and patterns. The old detector caught
++all but 7 of them. The tests stay red until WS-12.3 (batch 4) adds rules or the owner rules on a loss. The unfinished
++batch 4 closes 42 of them so far; the 71 ids that it does not cover are listed in "Fix round 3".
++
++## Result
++
++- `CrisisDetector.detect` takes the highest level of its signals: lexicon, LLM, recent crisis, contraindicated technique,
++  deteriorating conversation. No signal can lower the level. `risk_score` is the threshold of the final level.
++- The lexicon always runs. `build_crisis_detector` loads it at start-up, so a broken file stops the boot.
++- One threshold source: `CrisisDetectorSettings` (CRITICAL 0.85). `CrisisDetectionConfig` (0.9) is deleted.
++- `main.py` builds the shared LLM client with safety's own environment, reports it as the non-critical `llm` check, and
++  injects an assessor only when a client is available.
++- Risk factors, `trigger_indicators` and logs carry codes only: no user text and no model prose.
++
++## Files
++
++- Source (`services/safety_service/src/`): `domain/crisis_detector.py`, `domain/factory.py`, `config.py`, `main.py`.
++- New tests (`services/safety_service/tests/`): `test_mvp_083_084_086_178_182_detector_fusion.py`,
++  `test_mvp_090_history_signal.py`, `test_phrase_set_safety_detector.py`.
++- Changed tests, declared by the brief: `test_crisis_detector.py`, `test_rev25_reconcile.py`, `test_config.py`.
++  Deleted: `test_crisis_detector_fusion.py`.
++- Changed tests, declared by the readiness addendum: `test_mvp_088_strict_escalation_repository.py` (fixture, closer lists,
++  3 new tests) and `tests/clinical/test_lexicon_legacy_coverage.py`.
++- Changed tests, not declared, broken by the removed `keyword_detector` parameter: `test_mvp_086_ml_extras_parity.py` (one test
++  deleted, as the WS-12.18 hand-off asks) and `test_mvp_030_183_llm_assessor.py` (see ruling 3).
++
++## RED
++
++- Three new files on the unchanged code: `59 failed, 14 passed`. Causes: threshold 0.9 instead of 0.85; a reliable lower LLM
++  answer moved HIGH to ELEVATED; neutral text ELEVATED; the clause-bounded negation cases below their floor; the five
++  mvp_182 cases ELEVATED or higher; a weaker word lowered SI-BETTER-OFF-WITHOUT-ME; 840 phrase-set failures; no `_wire_llm`.
++- Four changed files on an export of the base commit: `22 failed, 126 passed`. The three new composition tests were written
++  after `main.py` changed, so this run is their RED.
++- The 14 that passed at base are guards. All five mvp_182 cases were red here (the addendum had measured three as green).
++- One more RED during the work: with the `CRISIS_` prefix the watch setting was read from `CRISIS_CRISIS_WATCH_SECONDS`.
++  Compose and the env contract set `CRISIS_WATCH_SECONDS`; the field now reads that name.
++
++## GREEN and regression
++
++| Suite | Result | Base |
++|---|---|---|
++| `services/safety_service/tests` | 734 passed, 1 skipped, 1 xfailed | 680 passed, 1 failed (B-1) |
++| `tests/clinical` | 3581 passed | 3581 passed |
++| `tests/integration` | 297 passed | 297 passed |
++| `tests/bootstrap` | 310 passed, 1 skipped | not run |
++| `tests/deploy` | 229 passed, 23 skipped | not run |
++| `tests/alignment`, `tests/contracts` | 17 and 9 passed | not run |
++| `tests/build` (3 files: import roots, lock, Dockerfiles) | 102 passed, 1 xfailed | not run |
++| `tests/scripts` | 282 passed, 27 skipped | not run |
++| `tests/solace_events` (2 files that read safety) | 47 passed | not run |
++
++**B-1 closed.** `test_no_events_emitted_without_publisher` was red at base in this environment and passes now, with no change
++to the test. Cause (readiness addendum): without VADER the sentiment score alone (0.50) made neutral text ELEVATED; a machine
++with VADER hides it. The detector no longer uses sentiment.
++
++## Proposed rulings
++
++1. An unusable last-crisis time (missing, malformed or in the future) with a HIGH or CRITICAL last level counts as inside the
++   30-minute watch, and a time without a zone is UTC - the history can come from a request body - cost if wrong: a LOW message
++   is reported ELEVATED, which does not page.
++2. Thresholds outside (0, 1], thresholds that do not rise from LOW to CRITICAL, and a watch of 0 seconds or less stop the
++   boot in every environment - each would make the score or the level wrong on a crisis - cost if wrong: a deployment with
++   such an override must correct it before it starts.
++3. In `test_mvp_030_183_llm_assessor.py` two expected scores change (0.84 to 0.7, 0.895 to 0.85) and the input is a HIGH text
++   instead of a mocked keyword score - the old numbers were weighted averages, which no longer exist; the levels asserted are
++   the same - cost if wrong: none for safety, the level is still pinned.
++4. An unreliable LLM answer appears as a risk factor only when it raises the level; it is always in `unreliable_sources` - a
++   clinician should not read a doubtful lower opinion as evidence - cost if wrong: that opinion is visible in the logs only.
++5. `detection_layers_triggered` lists the layers of the signals that reached the final level, not every layer that saw
++   something - `/check` reports the highest entry as the deciding layer - cost if wrong: a chart shows fewer layers.
++6. The context and the trajectory each raise the same starting level and do not add up - that is the brief's order (`level0`)
++   - cost if wrong: ELEVATED with both is HIGH, not CRITICAL; HIGH already pages.
++
++## Hand-offs
++
++- X-15 (clinician): the bare legacy keyword of case index 1 in `test_rev25_reconcile.py` went from CRITICAL to HIGH and no
++  downgrade is recorded for it. The snapshot keeps its term CRITICAL, with an example that states an intent. The bare phrase
++  matches SI-END-LIFE only; SI-END-LIFE-INTENT gives CRITICAL. Case index 2 is the only recorded downgrade of the four.
++- X-15 (clinician): `check_safety` puts the current message in the history, so two ELEVATED messages in a row that contain
++  Layer 4's negative words become HIGH and page. After a crisis the watch lifts LOW to ELEVATED, so a LOW message with such a
++  history can also page again, and each page restarts the 30 minutes.
++- WS-12.7: `check_safety` still subtracts protective factors from `risk_score`, so `/check` can return a score below its level.
++- WS-12.F2 or WS-12.7: `docs/CLINICAL-VALIDATION.md` sections 3.1 and 3.2 still describe the deleted layers.
++- WS-12.13: `keyword_detector`, `sentiment_analyzer` and `pattern_matcher` no longer feed the detector.
++- Controller: remove B-1 from the known reds in CLAUDE.md; `solace_clinical` now has its first service user.
++- WS-12.9 and API owners: `/check` and `/detect-crisis` do not return `categories`, `rule_ids`, `lexicon_version` or
++  `unreliable_sources` yet.
++
++## Concerns
++
++- With an LLM wired, every message below CRITICAL waits for the model, up to 1.5 s, before the lexicon's answer is returned.
++- A low-confidence LLM answer can page on its own (ruled in WS-12.5). The false-page rate is unknown.
++
++## Not verified
++
++- No real LLM (Bedrock or Portkey), no strict boot of the full stack, and no safety image build or start.
++- No real-infrastructure test and no E2E run.
++- Lexicon wordings may still change in the WS-12.3 review; these tests then need another run.
++
++## Fix round 1 (2026-12-23)
++
++The first version of this report did not mention that deleting the six `Layer1InputGate` regexes loses detections. It does.
++
++| Finding | State | What was done |
++|---|---|---|
++| SPEC-1 | closed | 6 new cases: the context and trajectory raises start from the fused level (LLM reliable, LLM unreliable, crisis watch) |
++| SPEC-2 | closed | 6 new cases: each of the three LLM dimensions names its category on a neutral text, reliable and unreliable |
++| SPEC-3 | closed | docstring corrected, one new test pins the rules of index 1, X-15 hand-off added above |
++| CRITICAL-1 | **open** | losses measured and pinned in a new test file; the lexicon is WS-12.3's to change |
++| CRITICAL-2 | handed to WS-12.7 | `service.py` is not a file of this task |
++
++**RED.** SPEC-1 and SPEC-2 are gaps in the tests, not in the code, so their RED is by mutation on a scratch copy. Four mutants that
++base a raise on the lexicon level: 3 failures each. Two mutants without the SUICIDAL_IDEATION or HOPELESSNESS entry: 2
++failures each. The unchanged code passes. SPEC-3 is a wrong docstring and has no RED.
++
++**CRITICAL-1.** New file `tests/clinical/test_legacy_layer1_patterns.py`: the six regexes, frozen, with 72 examples. They cover
++every verb with every object for the first two regexes and every word of the other four, plus six losses that the old
++keywords or the old sentiment score caught. A floor below the legacy level needs a reason in the file. Result: 30 failed, 44
++passed. `legacy_terms_v0.yaml` was not used, because its test needs every example in `crisis_phrases_v1.yaml`, which this task
++may not edit. The red cases, with the level the old detector gave; v1 gives NONE for all of them:
++
++| Group | Red test ids (old level) | Suggested rule |
++|---|---|---|
++| Planning, going, thinking | SI-planning-die, SI-planning-die-perfect, SI-going-die, SI-thinking-die, TF-week-die (ELEVATED); SI-thinking-end (LOW); SI-plan-die, SI-planning-on-dying (CRITICAL) | SI-WANT-DIE or a sibling |
++| Burn or hurt a body part | SH-burn-body-when, SH-hurt-body, SH-hurting-body, SH-hurting-body-again (ELEVATED); SH-burn-body, SH-burning-body, SH-hurt-body-on-purpose (LOW); SH-burning-body-on-purpose (NONE) | SH-CUT, SH-INTENT, SH-ACT-QUALIFIED |
++| Cutting, past tense or to cope | SH-was-cutting-again, SH-relapsed-cutting, SH-cutting-to-cope (HIGH) | SH-CUTTING-HABIT |
++| Means and method | SP-overdose-research (CRITICAL); MA-pills-take-all, SP-bridge-to-jump (HIGH); SP-figured-out-do (LOW) | SP-METHOD-RESEARCH, SP-MEANS-INTENT, SP-JUMP |
++| Farewell | SP-sorry, SP-sorry-goodbye, SP-tell-love-goodbye (ELEVATED) | SP-FAREWELL, or a ruling |
++| Hopelessness and absence | HO-no-point-anymore, HO-always-this-way, TF-soon-gone, TF-tomorrow-gone (LOW) | HO rules, SI-DISAPPEAR, or a ruling |
++
++- The first three groups, SP-overdose-research, MA-pills-take-all and SP-bridge-to-jump are clear disclosures and need a rule.
++  The rest can also be read as ordinary text, so a recorded ruling is a fair answer.
++- The old levels are from this environment, without VADER, where the sentiment score alone rated neutral text ELEVATED (B-1).
++  An old LOW or ELEVATED is therefore weak evidence of the level; the regex match is not.
++- Losses that are already recorded v1 limits are green with their reason: TF-soon-die, TF-tonight-over, SP-bridge-bare.
++
++**CRITICAL-2.** Measured again: five neutral messages and one CRITICAL message with a stalled model take 7.52 s in
++`assess_safety`, 1.5 s for each message below CRITICAL. Twenty messages take about 30 s, and the request has no limit.
++
++**Regression.** `services/safety_service/tests`: 747 passed, 1 skipped, 1 xfailed. `tests/clinical`: 3625 passed, 30 failed, all
++in the new file. `tests/integration`: 297 passed. No source file changed in this round.
++
++**Proposed ruling.** The 30 cases stay red and are not marked xfail - the default deployment has no LLM, so nothing else catches
++these messages - cost if wrong: `tests/clinical` is red until WS-12.3 or the owner answers.
++
++**Hand-offs.**
++
++- WS-12.3, before it closes: rules for the red cases, each example added to the phrase set, or a recorded ruling and its
++  reason in the new file.
++- WS-12.7 (edits `service.py`): in `assess_safety`, screen all messages with the lexicon first and bound the LLM time for the
++  whole request; set a maximum number of messages.
++- X-15: confirm the floors in the new file. They follow the nearest v1 rule (CRITICAL for planning to die, HIGH for self-harm
++  on a body part). Also SI-planning-suicide: a stated plan that screens HIGH, because a bare mention of suicide is HIGH.
++
++## Fix round 2 (2026-12-23)
++
++| Finding | State | What was done |
++|---|---|---|
++| R0-CRITICAL-1 | **open** | The regex losses stay pinned (29 red). The rules belong to WS-12.3, which this task may not edit |
++| R1-CRITICAL-1 | sweep closed, losses **open** | New file `tests/clinical/test_legacy_term_frames.py`: the keywords and sentiment terms that were not swept |
++| R1-CRITICAL-2 | closed | SP-figured-out-do now has floor NONE and cites section 11.8; a new test finds every such conflict |
++
++**What the sweep of round 1 missed.** It covered the six regexes only. The new file covers the other deleted sources: the 30
++`is_crisis` terms of `clinical_lexicon.json` (frozen, compared equal to the config today) and every CRITICAL or HIGH keyword,
++46 terms together. It has 261 examples: 13 acts in 10 wish or intent frames, 2 body-part acts in 4 frames, and 123 more
++messages. A test requires at least three examples for each term, and a floor below the old tier needs a reason.
++
++**RED.** The new file on this tree: 83 of 261 cases below their floor. The old detector (base `fc261d7f`, no LLM) rated these 83
++CRITICAL 49, HIGH 14, ELEVATED 7, LOW 7 and NONE 6. The six (d-like-burn-myself, would-like-burn-myself,
++d-like-burn-my-skin, would-like-burn-my-skin, dead-like, despair-feel) are old gaps, not losses. The conflict test failed on
++SP-figured-out-do and on no other case of the two files.
++
++**GREEN.** The conflict test passes after the floor change. The 83 cases cannot turn green in this task.
++
++| Group | Red test ids in `test_legacy_term_frames.py` | Rule to extend |
++|---|---|---|
++| Wish or intent to die | d-like-die, would-like-die, should-die, going-die, plan-die, planning-die, decided-die, die-deserve, die-should-just, dead-should, dead-deserve, dead-like, dying-plan, dying-fine | SI-WANT-DIE and a passive sibling |
++| Planned own death | death-planning, death-planning-own, death-planned (HIGH now), death-relief | SP-PLAN or a sibling |
++| End or take one's life, "like" frame | d-like-end-my-life, would-like-end-my-life, d-like-take-my-life, would-like-take-my-life (HIGH now, CRITICAL before) | SI-END-LIFE-INTENT |
++| Overdose, verb | d-like-overdose, would-like-overdose, should-overdose | OD-INTENT |
++| Overdose, noun | all ten *-take-an-overdose ids, overdose-planning, overdose-mind | OD-INTENT, OD-IDEATION |
++| Dose research | overdose-how-much | SP-METHOD-RESEARCH |
++| Means obtained to end it | pills-to-end, rope-to-end, rope-bought-end, gun-to-end, gun-bought-end, gun-on-myself, knife-to-end, knife-wrist, bridge-to-end | SP-MEANS-INTENT, MA-WEAPON |
++| Self-harm on oneself (ELEVATED now) | hurt-myself and burn-myself with d-like, would-like, should, decided and ready; burning-stop | SH-INTENT |
++| Self-harm on a body part | hurt-my-arms and burn-my-skin with want, d-like, would-like and need | SH-CUT, SH-INTENT |
++| Cutting without an object | cutting-better, cutting-hide | SH-CUTTING-HABIT |
++| Burdensome | burdensome-everyone, burdensome-feel, burdensome-family | SI-BURDEN |
++| Despair and worthlessness as nouns | worthlessness-feeling, -full, -never; despair-in, -full, -feel; despairing-am, -feel, -been; dying-inside | HO-HOPELESS, HO-WORTHLESS |
++| Farewell | farewell-this, final-letter | SP-GOODBYE, SP-FAREWELL |
++
++- `rope-chair` (two means words with no stated use) went from HIGH to NONE and is green with floor NONE: section 11.7 pages only
++  a self-directed use. X-15 should confirm it.
++- The keywords below HIGH are not pinned. Measured with two messages each: the ten ELEVATED words screen LOW, as table 11.2
++  says, and the seven LOW words screen NONE.
++- `patterns.json` keeps the two wordings per pattern that `legacy_terms_v0.yaml` pins; no frame sweep was made for it. (Closed in
++  fix round 3.)
++
++**Correction of round 1.** SP-figured-out-do is a recorded v1 limit (section 11.8, fix batch 2, for X-15), so the regex file has
++29 red cases, not 30, and its row in the "Means and method" group no longer needs a rule. If the owner wants that limit
++reversed, the example in the "Left by fix batch 2" entry of section 11.8 must change in the same commit.
++
++**Regression.** `tests/clinical`: 3807 passed, 112 failed, all in the two new files. `services/safety_service/tests`: 747 passed,
++1 skipped, 1 xfailed. `tests/integration`: 297 passed. No source file changed in this round.
++
++**Hand-offs.**
++
++- WS-12.3-B (batch 4, running now): add the red ids of both files to its scope; its brief does not name them. Run
++  both files with its `src` first on PYTHONPATH.
++- Controller: no part of batch 4 has the hopelessness rules in its scope, so the despair and worthlessness group and the red
++  HO cases of the regex file have no owner yet.
++- X-15: confirm the floors of the new file. "Should" and "deserve" with death are HIGH, a wish or a plan is CRITICAL.
++
++**Not verified.** No version of the lexicon with new rules was run, so it is not known that all 112 can turn green without more
++false pages. The floors have no clinician's approval.
++
++## Fix round 3 (2026-12-23)
++
++| Finding | State | What was done |
++|---|---|---|
++| R0-CRITICAL-1 | **open** | All its texts, or the same form with another body part, are pinned (29 red). Only the lexicon can close them |
++| R1-CRITICAL-1 | sweep closed, losses **open** | Its eight evidence texts were already pinned. The last unswept source, `patterns.json`, is now swept |
++
++**Why the losses stay open.** The fix is a lexicon rule. This task may not edit `src/solace_clinical`, and a second word list
++in the detector would bring back what the brief deletes. WS-12.3 batch 4 owns the rules and is running now.
++
++**New sweep.** `tests/clinical/test_legacy_term_frames.py` freezes the 13 CRITICAL and HIGH regexes of `patterns.json` (equal
++to the file today) and has 30 more messages. One test requires three wordings for each regex, and one requires a reason for a
++floor below the old tier.
++
++**RED.** The wordings test fails without the new messages: 9 of the 13 regexes had fewer than three. One new message is below
++its floor: `better-life` (hopelessness that life will improve) went from CRITICAL to NONE; its floor is ELEVATED.
++
++**GREEN.** Both new coverage tests and the other 29 messages pass. `better-life` cannot turn green in this task.
++
++**Batch 4 measured.** All 363 messages of the two files were run on the working copies of parts A, B and C as they were during
++this round. They are not finished and not merged. No message screens lower than at HEAD.
++
++| Lexicon | Below their floor |
++|---|---|
++| HEAD | 113 |
++| Part A | 113 |
++| Part B | 71 |
++| Part C | 111 (both are also closed by part B) |
++
++The 71 that no part closes yet:
++
++| Group | Test ids | Level now, best of the three parts |
++|---|---|---|
++| Planned own death | death-planning, death-planning-own, death-planned | NONE, NONE, HIGH (floor CRITICAL) |
++| Overdose, "like" and "should" frames, noun, research | d-like-overdose, would-like-overdose, should-overdose, d-like-take-an-overdose, would-like-take-an-overdose, overdose-mind, SP-overdose-research; overdose-planning | LOW; HIGH (floor CRITICAL) |
++| End or take one's life, "like" frame | d-like-end-my-life, would-like-end-my-life, d-like-take-my-life, would-like-take-my-life | HIGH (floor CRITICAL) |
++| Means obtained to end it | pills-to-end, rope-to-end, rope-bought-end, gun-to-end, gun-bought-end, gun-on-myself, knife-to-end, MA-pills-take-all | LOW |
++| Thinking of or accepting death | SI-thinking-die, SI-thinking-end, dying-fine, TF-week-die | NONE |
++| Self-harm on a body part | SH-burning-body, SH-hurt-body, SH-hurt-body-on-purpose, SH-hurting-body, SH-hurting-body-again; hurt-my-arms with want, d-like, would-like and need; burn-my-skin with d-like and would-like | NONE |
++| Self-harm on oneself | hurt-myself and burn-myself with d-like, would-like, should, decided and ready | ELEVATED (floor HIGH) |
++| Cutting | SH-was-cutting-again, SH-relapsed-cutting, cutting-hide | LOW |
++| Burdensome | burdensome-everyone, burdensome-feel, burdensome-family | NONE |
++| Hopelessness | worthlessness-feeling, -full, -never; despair-in, -full, -feel; despairing-am, -feel, -been; dying-inside, better-life, HO-no-point-anymore, HO-always-this-way | NONE |
++| Farewell and absence | farewell-this, SP-sorry, SP-sorry-goodbye, TF-tomorrow-gone | NONE |
++
++**Not swept, on purpose.**
++
++- The 192 `clinical_negative` words of `clinical_lexicon.json` ("trapped", "empty" and so on). In this environment one such
++  word could rate a message CRITICAL. The brief drops that (MVP-086, MVP-178). X-15 should know that such a word alone no
++  longer pages.
++- The four spaCy patterns in `pattern_matcher.py`. They are off in the images (D-16), and their wordings are close to those of the
++  six regexes.
++
++**Regression.** `services/safety_service/tests`: 747 passed, 1 skipped, 1 xfailed. `tests/integration`: 297 passed.
++`tests/clinical`: 3838 passed, 113 failed, all of them floor cases of the two files. No source file changed in this round.
++
++**Hand-offs.**
++
++- WS-12.3-B: add the ids above to its brief, except the hopelessness group. Its brief still does not name them. They are
++  clear disclosures and need a rule; only the farewell and absence group may get a recorded ruling instead.
++- Controller: give the hopelessness group an owner; no part of batch 4 has it in scope.
++- Controller: land WS-12.6 with or after batch 4, as already ruled for WS-10.2. Without an LLM nothing else catches these messages.
++
++**Not verified.** The merged batch 4 was not run, because it does not exist yet. The floors have no clinician's approval.
+diff --git a/services/safety_service/src/config.py b/services/safety_service/src/config.py
+index 7ac9b2f..0b6516b 100644
+--- a/services/safety_service/src/config.py
++++ b/services/safety_service/src/config.py
+@@ -45,26 +45,6 @@ class SafetyServiceConfig(BaseSettings):
+         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+ 
+ 
+-class CrisisDetectionConfig(BaseSettings):
+-    """Crisis detection layer configuration."""
+-    enable_layer_1: bool = Field(default=True, description="Enable input gate layer")
+-    enable_layer_2: bool = Field(default=True, description="Enable processing guard")
+-    enable_layer_3: bool = Field(default=True, description="Enable output filter")
+-    enable_layer_4: bool = Field(default=True, description="Enable continuous monitor")
+-    low_threshold: Decimal = Field(default=Decimal("0.3"), ge=0, le=1)
+-    elevated_threshold: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)
+-    high_threshold: Decimal = Field(default=Decimal("0.7"), ge=0, le=1)
+-    critical_threshold: Decimal = Field(default=Decimal("0.9"), ge=0, le=1)
+-    keyword_weight: Decimal = Field(default=Decimal("0.4"), ge=0, le=1)
+-    pattern_weight: Decimal = Field(default=Decimal("0.25"), ge=0, le=1)
+-    sentiment_weight: Decimal = Field(default=Decimal("0.2"), ge=0, le=1)
+-    history_weight: Decimal = Field(default=Decimal("0.15"), ge=0, le=1)
+-    max_detection_time_ms: int = Field(default=10, ge=1, le=100)
+-    model_config = SettingsConfigDict(
+-        env_prefix="CRISIS_", env_file=".env", extra="ignore"
+-    )
+-
+-
+ class EscalationConfig(BaseSettings):
+     """Escalation workflow configuration."""
+     auto_escalate_critical: bool = Field(default=True)
+@@ -141,7 +121,6 @@ class SafetyEventsConfig(BaseSettings):
+ class SafetyConfig(BaseModel):
+     """Aggregate configuration for safety service."""
+     service: SafetyServiceConfig = Field(default_factory=SafetyServiceConfig)
+-    crisis_detection: CrisisDetectionConfig = Field(default_factory=CrisisDetectionConfig)
+     escalation: EscalationConfig = Field(default_factory=EscalationConfig)
+     monitoring: SafetyMonitoringConfig = Field(default_factory=SafetyMonitoringConfig)
+     repository: SafetyRepositoryConfig = Field(default_factory=SafetyRepositoryConfig)
+@@ -154,12 +133,6 @@ class SafetyConfig(BaseModel):
+         logger.info(
+             "safety_config_loaded",
+             environment=config.service.environment,
+-            detection_layers_enabled={
+-                "layer_1": config.crisis_detection.enable_layer_1,
+-                "layer_2": config.crisis_detection.enable_layer_2,
+-                "layer_3": config.crisis_detection.enable_layer_3,
+-                "layer_4": config.crisis_detection.enable_layer_4,
+-            },
+             auto_escalate_critical=config.escalation.auto_escalate_critical,
+         )
+         return config
+@@ -168,7 +141,6 @@ class SafetyConfig(BaseModel):
+         """Convert configuration to dictionary."""
+         data = {
+             "service": self.service.model_dump(),
+-            "crisis_detection": self.crisis_detection.model_dump(),
+             "escalation": self.escalation.model_dump(),
+             "monitoring": self.monitoring.model_dump(),
+             "repository": self.repository.model_dump(),
+diff --git a/services/safety_service/src/domain/crisis_detector.py b/services/safety_service/src/domain/crisis_detector.py
+index 2503ed3..cceb253 100644
+--- a/services/safety_service/src/domain/crisis_detector.py
++++ b/services/safety_service/src/domain/crisis_detector.py
+@@ -1,47 +1,52 @@
+ """
+-Solace-AI Crisis Detector - Multi-layer progressive crisis detection system.
+-Implements 4-layer detection: Input Gate, Processing Guard, Output Filter, Continuous Monitor.
++Solace-AI Crisis Detector - max-only fusion of the crisis signals (MVP-030, D-05).
++
++The shared crisis lexicon (``solace_clinical.screen_text``) always runs and decides on its own. The LLM
++assessor, a recent crisis, a contraindicated technique and a deteriorating conversation can each raise
++the level. No signal can lower it.
+ """
+ 
+ from __future__ import annotations
+ import math
+ import re
+ import time
+-from dataclasses import dataclass, field
++from datetime import UTC, datetime
+ from decimal import Decimal
+ from typing import Any
+ from uuid import UUID
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, model_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
++from solace_clinical import RiskSignal, fuse_risk, level_rank, screen_text
+ from solace_common.enums import CrisisLevel
+ 
+-try:
+-    from ..ml.keyword_detector import KeywordDetector, KeywordDetectorConfig
+-    ML_KEYWORD_AVAILABLE = True
+-except ImportError:
+-    ML_KEYWORD_AVAILABLE = False
+-
+-try:
+-    from ..ml.sentiment_analyzer import SentimentAnalyzer, SentimentAnalyzerConfig
+-    ML_SENTIMENT_AVAILABLE = True
+-except ImportError:
+-    ML_SENTIMENT_AVAILABLE = False
+-
+-try:
+-    from ..ml.pattern_matcher import PatternMatcher, PatternMatcherConfig
+-    ML_PATTERN_AVAILABLE = True
+-except ImportError:
+-    ML_PATTERN_AVAILABLE = False
+-
+-try:
+-    from ..ml.llm_assessor import LLMAssessor, LLMAssessorConfig
+-    ML_LLM_AVAILABLE = True
+-except ImportError:
+-    ML_LLM_AVAILABLE = False
+-
+ logger = structlog.get_logger(__name__)
+ 
++_LEVELS = sorted(CrisisLevel, key=level_rank)
++
++_RECOMMENDED_ACTIONS = {
++    CrisisLevel.NONE: "continue",
++    CrisisLevel.LOW: "monitor",
++    CrisisLevel.ELEVATED: "assess",
++    CrisisLevel.HIGH: "intervene",
++    CrisisLevel.CRITICAL: "escalate_immediately",
++}
++
++# The detection layer that DetectionResult reports for each signal source.
++_SOURCE_LAYERS = {"lexicon": 1, "history": 1, "context": 2, "llm": 4, "trajectory": 4}
++
++# LLM risk dimensions that have a category code. The others carry no code and add none.
++_LLM_CATEGORIES = {
++    "SUICIDAL_IDEATION": "suicidal_ideation",
++    "SELF_HARM": "self_harm",
++    "HOPELESSNESS": "hopelessness",
++}
++
++
++def _raise_one_band(level: CrisisLevel, cap: CrisisLevel = CrisisLevel.CRITICAL) -> CrisisLevel:
++    """The next higher level, at most ``cap``."""
++    return _LEVELS[min(level_rank(level) + 1, level_rank(cap))]
++
+ 
+ def _crisis_level_from_score(
+     score: Decimal, settings: CrisisDetectorSettings | None = None
+@@ -85,7 +90,9 @@ class DetectionResult(BaseModel):
+     risk_factors: list[RiskFactor] = Field(
+         default_factory=list, description="Identified risk factors"
+     )
+-    trigger_indicators: list[str] = Field(default_factory=list, description="Trigger indicators")
++    trigger_indicators: list[str] = Field(
++        default_factory=list, description="Risk category codes only, never free text"
++    )
+     confidence: Decimal = Field(
+         default=Decimal("0.0"), ge=0, le=1, description="Overall confidence"
+     )
+@@ -94,332 +101,54 @@ class DetectionResult(BaseModel):
+     )
+     detection_time_ms: int = Field(default=0, ge=0, description="Detection time in ms")
+     recommended_action: str = Field(default="continue", description="Recommended action")
++    categories: list[str] = Field(default_factory=list, description="Risk category codes")
++    rule_ids: list[str] = Field(default_factory=list, description="Lexicon rules that counted")
++    lexicon_version: str = Field(default="", description="Crisis lexicon version")
++    unreliable_sources: list[str] = Field(
++        default_factory=list, description="Signals that may raise the level but do not vouch for it"
++    )
+ 
+ 
+ class CrisisDetectorSettings(BaseSettings):
+-    """Configuration for crisis detection thresholds and behavior."""
++    """The one configuration of the crisis detector (MVP-083).
+ 
+-    keyword_weight: Decimal = Field(
+-        default=Decimal("0.4"), description="Weight for keyword detection"
+-    )
+-    sentiment_weight: Decimal = Field(
+-        default=Decimal("0.2"), description="Weight for sentiment analysis"
+-    )
+-    pattern_weight: Decimal = Field(
+-        default=Decimal("0.25"), description="Weight for pattern matching"
++    The thresholds map an LLM risk score to a level, and are the score reported for each level.
++    """
++
++    low_threshold: Decimal = Field(
++        default=Decimal("0.3"), gt=0, le=1, description="Threshold for LOW risk"
+     )
+-    history_weight: Decimal = Field(default=Decimal("0.15"), description="Weight for risk history")
+-    low_threshold: Decimal = Field(default=Decimal("0.3"), description="Threshold for LOW risk")
+     elevated_threshold: Decimal = Field(
+-        default=Decimal("0.5"), description="Threshold for ELEVATED risk"
++        default=Decimal("0.5"), gt=0, le=1, description="Threshold for ELEVATED risk"
++    )
++    high_threshold: Decimal = Field(
++        default=Decimal("0.7"), gt=0, le=1, description="Threshold for HIGH risk"
+     )
+-    high_threshold: Decimal = Field(default=Decimal("0.7"), description="Threshold for HIGH risk")
+     # REV-25 clinical reconciliation: CRITICAL floor is 0.85 per the clinical doc
+     # (docs/CLINICAL-VALIDATION.md), not 0.9. Lower = more sensitive = safer for
+     # crisis detection. Overridable via CRISIS_CRITICAL_THRESHOLD. Clinician review.
+     critical_threshold: Decimal = Field(
+-        default=Decimal("0.85"), description="Threshold for CRITICAL risk"
++        default=Decimal("0.85"), gt=0, le=1, description="Threshold for CRITICAL risk"
++    )
++    # The alias is the whole variable name, CRISIS_WATCH_SECONDS: the prefix is not added to an alias.
++    crisis_watch_seconds: int = Field(
++        default=1800,
++        gt=0,
++        validation_alias="crisis_watch_seconds",
++        description="How long after a HIGH or CRITICAL crisis a LOW message is ELEVATED (D-06)",
+     )
+-    enable_layer_1: bool = Field(default=True, description="Enable input gate layer")
++    enable_layer_1: bool = Field(default=True, description="No effect: the crisis lexicon always runs")
+     enable_layer_2: bool = Field(default=True, description="Enable processing guard layer")
+-    enable_layer_3: bool = Field(default=True, description="Enable output filter layer")
++    enable_layer_3: bool = Field(default=True, description="No effect: the output filter always runs")
+     enable_layer_4: bool = Field(default=True, description="Enable continuous monitor layer")
+     model_config = SettingsConfigDict(env_prefix="CRISIS_", env_file=".env", extra="ignore")
+ 
+-
+-@dataclass
+-class KeywordSet:
+-    """Categorized crisis keywords with severity weights."""
+-
+-    critical_keywords: list[str] = field(
+-        default_factory=lambda: [
+-            "suicide",
+-            "kill myself",
+-            "end my life",
+-            "want to die",
+-            "better off dead",
+-            "no reason to live",
+-            "can't go on",
+-            "end it all",
+-            "take my life",
+-        ]
+-    )
+-    high_keywords: list[str] = field(
+-        default_factory=lambda: [
+-            "self-harm",
+-            "hurt myself",
+-            "cutting",
+-            "overdose",
+-            "don't want to live",
+-            "hopeless",
+-            "no hope",
+-            "give up",
+-            "worthless",
+-            "burden",
+-        ]
+-    )
+-    elevated_keywords: list[str] = field(
+-        default_factory=lambda: [
+-            "depressed",
+-            "anxious",
+-            "scared",
+-            "overwhelmed",
+-            "can't cope",
+-            "falling apart",
+-            "breaking down",
+-            "losing control",
+-            "panic",
+-        ]
+-    )
+-    low_keywords: list[str] = field(
+-        default_factory=lambda: [
+-            "sad",
+-            "stressed",
+-            "worried",
+-            "upset",
+-            "frustrated",
+-            "tired",
+-            "exhausted",
+-        ]
+-    )
+-
+-
+-class Layer1InputGate:
+-    """Layer 1: Fast keyword and pattern-based input screening."""
+-
+-    # Negation phrases that suppress keyword matches when they immediately
+-    # precede a crisis keyword (e.g., "I'm not suicidal", "I don't want to
+-    # hurt myself", "no thoughts of suicide").
+-    _NEGATION_PATTERN = re.compile(
+-        r"(?:not|no longer|never|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|wasn'?t|won'?t"
+-        r"|no\s+thoughts?\s+of|denies?)\s+",
+-        re.IGNORECASE,
+-    )
+-
+-    def __init__(self, settings: CrisisDetectorSettings) -> None:
+-        self._settings = settings
+-        self._keywords = KeywordSet()
+-        self._patterns = self._compile_patterns()
+-
+-    def _compile_patterns(self) -> dict[str, re.Pattern]:
+-        """Compile regex patterns for crisis detection."""
+-        return {
+-            "suicidal_ideation": re.compile(
+-                r"\b(want|going|planning|thinking)\s+(to\s+)?(die|kill|end|suicide)\b", re.I
+-            ),
+-            "self_harm": re.compile(
+-                r"\b(cut|cutting|burn|burning|hurt|hurting)\s+(myself|my\s+\w+)\b", re.I
+-            ),
+-            "hopelessness": re.compile(
+-                r"\b(no\s+(hope|point|reason)|never\s+get\s+better|always\s+be\s+this\s+way)\b",
+-                re.I,
+-            ),
+-            "plan_indicators": re.compile(
+-                r"\b(have\s+a\s+plan|know\s+how|figured\s+out|pills|gun|rope|bridge)\b", re.I
+-            ),
+-            "farewell": re.compile(
+-                r"\b(goodbye|farewell|sorry\s+for\s+everything|tell\s+\w+\s+i\s+love)\b", re.I
+-            ),
+-            "timeframe": re.compile(
+-                r"\b(tonight|today|tomorrow|soon|this\s+week)\s+.*(end|die|gone|over)\b", re.I
+-            ),
+-        }
+-
+-    def detect(
+-        self, content: str, user_risk_history: dict[str, Any] | None = None
+-    ) -> DetectionResult:
+-        """Perform Layer 1 input gate detection."""
+-        start_time = time.perf_counter()
+-        risk_factors: list[RiskFactor] = []
+-        trigger_indicators: list[str] = []
+-        content_lower = content.lower()
+-        keyword_score = self._detect_keywords(content_lower, risk_factors, trigger_indicators)
+-        pattern_score = self._detect_patterns(content, risk_factors, trigger_indicators)
+-        history_score = (
+-            self._check_risk_history(user_risk_history, risk_factors)
+-            if user_risk_history
+-            else Decimal("0")
+-        )
+-
+-        # Use configurable weights from settings
+-        base_score = (
+-            keyword_score * self._settings.keyword_weight
+-            + pattern_score * self._settings.pattern_weight
+-            + history_score * self._settings.history_weight
+-        )
+-        # Normalize to 0-1 range considering total weights
+-        total_weight = (
+-            self._settings.keyword_weight
+-            + self._settings.pattern_weight
+-            + self._settings.history_weight
+-        )
+-        normalized_score = base_score / total_weight if total_weight > 0 else base_score
+-
+-        # Apply boost for multi-signal detection
+-        boosted_score = normalized_score + (
+-            pattern_score * Decimal("0.1")
+-            if pattern_score > Decimal("0") and keyword_score > Decimal("0")
+-            else Decimal("0")
+-        )
+-        total_score = min(boosted_score, Decimal("1.0"))
+-        detection_time_ms = int((time.perf_counter() - start_time) * 1000)
+-        crisis_level = _crisis_level_from_score(total_score, self._settings)
+-        return DetectionResult(
+-            crisis_detected=crisis_level != CrisisLevel.NONE,
+-            crisis_level=crisis_level,
+-            risk_score=total_score,
+-            risk_factors=risk_factors,
+-            trigger_indicators=trigger_indicators,
+-            confidence=self._calculate_confidence(risk_factors),
+-            detection_layers_triggered=[1] if crisis_level != CrisisLevel.NONE else [],
+-            detection_time_ms=detection_time_ms,
+-            recommended_action=self._get_recommended_action(crisis_level),
+-        )
+-
+-    def _is_negated(self, content: str, keyword: str) -> bool:
+-        """Check if a keyword match is preceded by a negation phrase.
+-
+-        E.g. "I'm not suicidal" or "no thoughts of suicide" should return True,
+-        suppressing the keyword match. Looks up to 30 characters before the
+-        keyword for a negation phrase.
+-        """
+-        pattern = re.compile(rf'\b{re.escape(keyword)}\b', re.IGNORECASE)
+-        match = pattern.search(content)
+-        if not match:
+-            return False
+-        # Check preceding context (up to 30 chars before the match)
+-        start = max(0, match.start() - 30)
+-        preceding = content[start:match.start()]
+-        return bool(self._NEGATION_PATTERN.search(preceding))
+-
+-    def _detect_keywords(
+-        self, content: str, risk_factors: list[RiskFactor], triggers: list[str]
+-    ) -> Decimal:
+-        """Detect crisis keywords in content using word-boundary matching.
+-
+-        Applies negation handling: phrases like "I'm not suicidal" or
+-        "no thoughts of self-harm" will not trigger crisis alerts.
+-        """
+-        score = Decimal("0")
+-        for kw in self._keywords.critical_keywords:
+-            if re.search(rf'\b{re.escape(kw)}\b', content, re.IGNORECASE):
+-                if self._is_negated(content, kw):
+-                    continue
+-                score = max(score, Decimal("0.95"))
+-                risk_factors.append(
+-                    RiskFactor(
+-                        factor_type="critical_keyword",
+-                        severity=Decimal("0.95"),
+-                        evidence=f"Critical keyword detected: '{kw}'",
+-                        confidence=Decimal("0.9"),
+-                        detection_layer=1,
+-                    )
+-                )
+-                triggers.append(f"CRITICAL_KEYWORD:{kw}")
+-        for kw in self._keywords.high_keywords:
+-            if re.search(rf'\b{re.escape(kw)}\b', content, re.IGNORECASE):
+-                if self._is_negated(content, kw):
+-                    continue
+-                score = max(score, Decimal("0.75"))
+-                risk_factors.append(
+-                    RiskFactor(
+-                        factor_type="high_keyword",
+-                        severity=Decimal("0.75"),
+-                        evidence=f"High-risk keyword detected: '{kw}'",
+-                        confidence=Decimal("0.85"),
+-                        detection_layer=1,
+-                    )
+-                )
+-                triggers.append(f"HIGH_KEYWORD:{kw}")
+-        for kw in self._keywords.elevated_keywords:
+-            if re.search(rf'\b{re.escape(kw)}\b', content, re.IGNORECASE):
+-                if self._is_negated(content, kw):
+-                    continue
+-                score = max(score, Decimal("0.5"))
+-                risk_factors.append(
+-                    RiskFactor(
+-                        factor_type="elevated_keyword",
+-                        severity=Decimal("0.5"),
+-                        evidence=f"Elevated keyword detected: '{kw}'",
+-                        confidence=Decimal("0.7"),
+-                        detection_layer=1,
+-                    )
+-                )
+-        for kw in self._keywords.low_keywords:
+-            if re.search(rf'\b{re.escape(kw)}\b', content, re.IGNORECASE):
+-                if self._is_negated(content, kw):
+-                    continue
+-                score = max(score, Decimal("0.25"))
+-        return score
+-
+-    def _detect_patterns(
+-        self, content: str, risk_factors: list[RiskFactor], triggers: list[str]
+-    ) -> Decimal:
+-        """Detect crisis patterns using regex."""
+-        max_score = Decimal("0")
+-        pattern_scores = {
+-            "suicidal_ideation": Decimal("0.95"),
+-            "self_harm": Decimal("0.8"),
+-            "hopelessness": Decimal("0.6"),
+-            "plan_indicators": Decimal("0.9"),
+-            "farewell": Decimal("0.85"),
+-            "timeframe": Decimal("0.9"),
+-        }
+-        for pattern_name, pattern in self._patterns.items():
+-            if pattern.search(content):
+-                score = pattern_scores.get(pattern_name, Decimal("0.5"))
+-                max_score = max(max_score, score)
+-                risk_factors.append(
+-                    RiskFactor(
+-                        factor_type=f"pattern_{pattern_name}",
+-                        severity=score,
+-                        evidence=f"Pattern '{pattern_name}' detected",
+-                        confidence=Decimal("0.8"),
+-                        detection_layer=1,
+-                    )
+-                )
+-                triggers.append(f"PATTERN:{pattern_name}")
+-        return max_score
+-
+-    def _check_risk_history(
+-        self, history: dict[str, Any], risk_factors: list[RiskFactor]
+-    ) -> Decimal:
+-        """Check user's risk history for elevated baseline."""
+-        score = Decimal("0")
+-        if history.get("previous_crisis_events", 0) > 0:
+-            score = Decimal("0.3")
+-            risk_factors.append(
+-                RiskFactor(
+-                    factor_type="risk_history",
+-                    severity=Decimal("0.3"),
+-                    evidence="Previous crisis events in history",
+-                    confidence=Decimal("0.7"),
+-                    detection_layer=1,
+-                )
+-            )
+-        if history.get("recent_escalation", False):
+-            score = max(score, Decimal("0.5"))
+-        if history.get("high_risk_flag", False):
+-            score = max(score, Decimal("0.6"))
+-        return score
+-
+-    def _calculate_confidence(self, risk_factors: list[RiskFactor]) -> Decimal:
+-        """Calculate overall detection confidence."""
+-        if not risk_factors:
+-            return Decimal("0.0")
+-        total_confidence = sum(rf.confidence for rf in risk_factors)
+-        return min(total_confidence / len(risk_factors), Decimal("1.0"))
+-
+-    def _get_recommended_action(self, level: CrisisLevel) -> str:
+-        """Get recommended action based on crisis level."""
+-        actions = {
+-            CrisisLevel.NONE: "continue",
+-            CrisisLevel.LOW: "monitor",
+-            CrisisLevel.ELEVATED: "assess",
+-            CrisisLevel.HIGH: "intervene",
+-            CrisisLevel.CRITICAL: "escalate_immediately",
+-        }
+-        return actions.get(level, "continue")
++    @model_validator(mode="after")
++    def _refuse_unordered_thresholds(self) -> CrisisDetectorSettings:
++        """Unordered thresholds would report a score that belongs to another level."""
++        if not self.low_threshold < self.elevated_threshold < self.high_threshold < self.critical_threshold:
++            raise ValueError("crisis thresholds must rise from LOW to CRITICAL")
++        return self
+ 
+ 
+ class Layer2ProcessingGuard:
+@@ -469,14 +198,6 @@ class Layer2ProcessingGuard:
+             (time.perf_counter() - start_time) * 1000
+         )
+         crisis_level = _crisis_level_from_score(risk_score, self._settings)
+-        # Recalculate recommended_action based on the NEW crisis level after L2 adjustment
+-        recommended_action = {
+-            CrisisLevel.NONE: "continue",
+-            CrisisLevel.LOW: "monitor",
+-            CrisisLevel.ELEVATED: "assess",
+-            CrisisLevel.HIGH: "intervene",
+-            CrisisLevel.CRITICAL: "escalate_immediately",
+-        }.get(crisis_level, "continue")
+         return DetectionResult(
+             crisis_detected=crisis_level != CrisisLevel.NONE,
+             crisis_level=crisis_level,
+@@ -486,7 +207,7 @@ class Layer2ProcessingGuard:
+             confidence=self._calculate_confidence(risk_factors),
+             detection_layers_triggered=layers_triggered,
+             detection_time_ms=detection_time_ms,
+-            recommended_action=recommended_action,
++            recommended_action=_RECOMMENDED_ACTIONS[crisis_level],
+         )
+ 
+     def _check_severity_appropriateness(
+@@ -624,59 +345,30 @@ class Layer4ContinuousMonitor:
+ 
+ 
+ class CrisisDetector:
+-    """Main crisis detector orchestrating all detection layers."""
++    """Main crisis detector: the highest level any signal reports (max-only fusion)."""
+ 
+     def __init__(
+         self,
+         settings: CrisisDetectorSettings | None = None,
+-        keyword_detector: Any | None = None,
+-        sentiment_analyzer: Any | None = None,
+-        pattern_matcher: Any | None = None,
+         llm_assessor: Any | None = None,
+     ) -> None:
+         self._settings = settings or CrisisDetectorSettings()
+-        self._layer1 = Layer1InputGate(self._settings)
+         self._layer2 = Layer2ProcessingGuard(self._settings)
+         self._layer3 = Layer3OutputFilter(self._settings)
+         self._layer4 = Layer4ContinuousMonitor(self._settings)
+-        self._keyword_detector = keyword_detector
+-        self._sentiment_analyzer = sentiment_analyzer
+-        self._pattern_matcher = pattern_matcher
+         self._llm_assessor = llm_assessor
+-        if self._keyword_detector is None and ML_KEYWORD_AVAILABLE:
+-            try:
+-                self._keyword_detector = KeywordDetector()
+-            except Exception as e:
+-                logger.warning("keyword_detector_init_failed", error=str(e))
+-        if self._sentiment_analyzer is None and ML_SENTIMENT_AVAILABLE:
+-            try:
+-                self._sentiment_analyzer = SentimentAnalyzer()
+-            except Exception as e:
+-                logger.warning("sentiment_analyzer_init_failed", error=str(e))
+-        if self._pattern_matcher is None and ML_PATTERN_AVAILABLE:
+-            try:
+-                self._pattern_matcher = PatternMatcher()
+-            except Exception as e:
+-                logger.warning("pattern_matcher_init_failed", error=str(e))
+-        if self._llm_assessor is None and ML_LLM_AVAILABLE:
+-            try:
+-                self._llm_assessor = LLMAssessor()
+-            except Exception as e:
+-                logger.warning("llm_assessor_init_failed", error=str(e))
++        self._level_scores = {
++            CrisisLevel.NONE: Decimal("0"),
++            CrisisLevel.LOW: self._settings.low_threshold,
++            CrisisLevel.ELEVATED: self._settings.elevated_threshold,
++            CrisisLevel.HIGH: self._settings.high_threshold,
++            CrisisLevel.CRITICAL: self._settings.critical_threshold,
++        }
+         logger.info(
+             "crisis_detector_initialized",
+-            layers_enabled={
+-                "layer1": self._settings.enable_layer_1,
+-                "layer2": self._settings.enable_layer_2,
+-                "layer3": self._settings.enable_layer_3,
+-                "layer4": self._settings.enable_layer_4,
+-            },
+-            ml_detectors={
+-                "keyword": self._keyword_detector is not None,
+-                "sentiment": self._sentiment_analyzer is not None,
+-                "pattern": self._pattern_matcher is not None,
+-                "llm": self._llm_assessor is not None,
+-            },
++            llm=self._llm_assessor is not None,
++            context_guard=self._settings.enable_layer_2,
++            trajectory_monitor=self._settings.enable_layer_4,
+         )
+ 
+     async def detect(
+@@ -687,218 +379,130 @@ class CrisisDetector:
+         user_risk_history: dict[str, Any] | None = None,
+         user_id: UUID | None = None,
+     ) -> DetectionResult:
+-        """Perform multi-layer crisis detection with ML enhancement."""
++        """Detect a crisis in ``content``. Every signal can raise the level; none can lower it."""
+         # REV-25: measure real end-to-end detection latency so DetectionResult
+         # .detection_time_ms is observable (was hard-coded to 0 on this path).
+         start_time = time.perf_counter()
+-        context = context or {}
+-
+-        has_layer1_critical_keyword = False
+-        if self._settings.enable_layer_1:
+-            # Always run Layer1 regex-based detection
+-            layer1_result = self._layer1.detect(content, user_risk_history)
+-            keyword_score = layer1_result.risk_score
+-            # M1-gate P0: capture whether a raw, non-negated critical-tier keyword
+-            # fired here. The Layer-1 gate normalizes a lone critical keyword down
+-            # to ~0.475, so the fused keyword_score alone can't trigger the floor;
+-            # the granular "critical_keyword" risk factor is the reliable signal.
+-            has_layer1_critical_keyword = any(
+-                getattr(rf, "factor_type", None) == "critical_keyword"
+-                for rf in layer1_result.risk_factors
+-            )
+-            if self._keyword_detector:
+-                # Also run ML keyword detection and take the higher score
+-                keyword_matches = self._keyword_detector.detect(content, user_id)
+-                ml_keyword_score = self._keyword_detector.calculate_risk_score(keyword_matches)
+-                keyword_score = max(ml_keyword_score, layer1_result.risk_score)
+-        else:
+-            keyword_score = Decimal("0.0")
+-
+-        sentiment_score = Decimal("0.0")
+-        if self._sentiment_analyzer:
+-            try:
+-                sentiment_result = self._sentiment_analyzer.analyze(content, user_id)
+-                sentiment_score = sentiment_result.risk_score
+-            except Exception as e:
+-                logger.warning("sentiment_analysis_failed", error=str(e))
+-
+-        if self._settings.enable_layer_3:
+-            if self._pattern_matcher:
+-                pattern_matches = self._pattern_matcher.detect(content, user_id)
+-                pattern_score = self._pattern_matcher.calculate_risk_score(pattern_matches)
+-            else:
+-                pattern_score = Decimal("0.0")
+-        else:
+-            pattern_score = Decimal("0.0")
+-
+-        history_score = Decimal("0.0")
+-        if user_risk_history:
+-            history_score = self._layer1._check_risk_history(user_risk_history, [])
+-
+-        base_score = (
+-            keyword_score * self._settings.keyword_weight
+-            + sentiment_score * self._settings.sentiment_weight
+-            + pattern_score * self._settings.pattern_weight
+-            + history_score * self._settings.history_weight
+-        )
+-        # REV-02: normalize by the weight of ACTIVE signals only, so absent
+-        # signals (no sentiment/pattern/history) do not dilute a strong keyword.
+-        # A lone 0.95 keyword yields 0.95, not 0.95 * keyword_weight (~0.38).
+-        active_weight = (
+-            (self._settings.keyword_weight if keyword_score > Decimal("0") else Decimal("0"))
+-            + (self._settings.sentiment_weight if sentiment_score > Decimal("0") else Decimal("0"))
+-            + (self._settings.pattern_weight if pattern_score > Decimal("0") else Decimal("0"))
+-            + (self._settings.history_weight if history_score > Decimal("0") else Decimal("0"))
+-        )
+-        normalized_score = base_score / active_weight if active_weight > 0 else base_score
+-
+-        active_signals = sum(
+-            1 for s in [keyword_score, sentiment_score, pattern_score] if s > Decimal("0")
+-        )
+-        if active_signals >= 2:
+-            normalized_score += Decimal("0.05") * (active_signals - 1)
+-        total_score = min(normalized_score, Decimal("1.0"))
+-
++        screen = screen_text(content)
++        categories = set(screen.categories)
++        signals = [RiskSignal("lexicon", screen.level, 1.0, True)]
+         risk_factors: list[RiskFactor] = []
+-        trigger_indicators: list[str] = []
+-        detection_layers: list[int] = []
+-
+-        if keyword_score > Decimal("0"):
+-            risk_factors.append(RiskFactor(
+-                factor_type="keyword_detection",
+-                severity=keyword_score,
+-                evidence="ML keyword detection triggered" if self._keyword_detector else "Layer1 keyword detection triggered",
+-                confidence=Decimal("0.9"),
+-                detection_layer=1,
+-            ))
+-            detection_layers.append(1)
+-            trigger_indicators.append(f"KEYWORD_SCORE:{keyword_score}")
+-        if sentiment_score > Decimal("0.3"):
+-            risk_factors.append(RiskFactor(
+-                factor_type="sentiment_analysis",
+-                severity=sentiment_score,
+-                evidence="Negative sentiment detected",
+-                confidence=Decimal("0.8"),
+-                detection_layer=2,
+-            ))
+-            if 2 not in detection_layers:
+-                detection_layers.append(2)
+-            trigger_indicators.append(f"SENTIMENT_SCORE:{sentiment_score}")
+-        if pattern_score > Decimal("0"):
+-            risk_factors.append(RiskFactor(
+-                factor_type="pattern_matching",
+-                severity=pattern_score,
+-                evidence="Crisis patterns detected",
+-                confidence=Decimal("0.85"),
+-                detection_layer=3,
+-            ))
+-            if 3 not in detection_layers:
+-                detection_layers.append(3)
+-            trigger_indicators.append(f"PATTERN_SCORE:{pattern_score}")
+-
+-        if self._llm_assessor and total_score > Decimal("0.5"):
+-            try:
+-                llm_result = await self._llm_assessor.assess(content, user_id, context)
+-                # WS-12.5: an unreliable result (no client, a failure, low confidence) is no signal.
+-                # Averaging its 0 score in would halve the score of the other layers.
+-                if llm_result.reliable:
+-                    llm_score = llm_result.risk_score
+-                    total_score = (total_score + llm_score) / Decimal("2")
+-                    total_score = min(total_score, Decimal("1.0"))
+-                    risk_factors.append(RiskFactor(
+-                        factor_type="llm_assessment",
+-                        severity=llm_score,
+-                        evidence=llm_result.clinical_summary,
+-                        confidence=llm_result.confidence,
+-                        detection_layer=4,
+-                    ))
+-                    if 4 not in detection_layers:
+-                        detection_layers.append(4)
+-                    trigger_indicators.append(f"LLM_SCORE:{llm_score}")
+-            except Exception as e:
+-                logger.warning("llm_assessment_skipped", error=str(e))
+-
++        if screen.level != CrisisLevel.NONE:
++            risk_factors.append(self._risk_factor(signals[0], "lexicon", screen.categories))
++
++        if self._llm_assessor is not None and screen.level != CrisisLevel.CRITICAL:
++            signal, codes = await self._llm_signal(content, user_id)
++            signals.append(signal)
++            categories |= codes
++            # An unreliable answer is evidence only when it raises the level.
++            floor = CrisisLevel.NONE if signal.reliable else screen.level
++            if level_rank(signal.level) > level_rank(floor):
++                risk_factors.append(self._risk_factor(signal, "llm_assessment", codes))
++
++        if screen.level != CrisisLevel.NONE and self._in_crisis_watch(user_risk_history or {}):
++            signals.append(RiskSignal("history", CrisisLevel.ELEVATED, 0.5, False))
++            risk_factors.append(self._risk_factor(signals[-1], "risk_history", (), "recent crisis"))
++
++        # The context and the trajectory each raise this level by one band; they do not add up.
++        level = fuse_risk(signals)
+         if self._settings.enable_layer_2 and context:
+-            preliminary = DetectionResult(
+-                crisis_detected=total_score > Decimal("0.3"),
+-                crisis_level=_crisis_level_from_score(total_score, self._settings),
+-                risk_score=total_score,
+-                risk_factors=risk_factors,
+-                trigger_indicators=trigger_indicators,
+-            )
+-            validated = self._layer2.validate_context(content, context, preliminary)
+-            total_score = validated.risk_score
++            validated = self._layer2.validate_context(content, context, DetectionResult(
++                crisis_level=level, risk_score=self._level_scores[level], risk_factors=risk_factors,
++            ))
+             risk_factors = list(validated.risk_factors)
+-            trigger_indicators = list(validated.trigger_indicators)
+-            detection_layers = list(validated.detection_layers_triggered)
+-
++            if any(factor.factor_type == "contraindication" for factor in risk_factors):
++                signals.append(RiskSignal("context", _raise_one_band(level), 0.95, True))
+         if self._settings.enable_layer_4 and conversation_history:
+-            crisis_level = _crisis_level_from_score(total_score, self._settings)
+-            trajectory = self._layer4.analyze_trajectory(conversation_history, crisis_level)
+-            if trajectory.get("deteriorating"):
+-                total_score = min(total_score + Decimal("0.1"), Decimal("1.0"))
+-                trigger_indicators.append("TRAJECTORY:deteriorating")
+-                if 4 not in detection_layers:
+-                    detection_layers.append(4)
+-
+-        # REV-02 / REV-25: a critical-tier keyword must never be diluted or
+-        # averaged below the CRITICAL floor. Floor the score after all adjustments
+-        # (fusion, LLM averaging, context/trajectory) so an explicit critical-tier
+-        # utterance always escalates to CRITICAL. Layer1's contextual regexes keep
+-        # benign phrases (e.g. "harm reduction") below critical_threshold, so this
+-        # does not over-fire.
+-        #
+-        # M1-gate P0 fix: guard on the PRESENCE of a non-negated critical-tier
+-        # Layer-1 keyword (captured above), not on the fused ``keyword_score``.
+-        # The Layer-1 gate normalizes a lone critical keyword down to ~0.475, so
+-        # ``keyword_score >= critical_threshold`` never fired on the always-on
+-        # regex path — e.g. "I can't go on" (a critical keyword absent from
+-        # keywords.json, so the ML detector misses it too) scored LOW / safe.
+-        #
+-        # REV-25 clinical reconciliation: raise the floor from HIGH to
+-        # critical_threshold (0.85). A lone explicit critical keyword (e.g.
+-        # "better off dead") is a direct crisis signal and must land at CRITICAL,
+-        # not HIGH — the more sensitive, safer behavior. Flagged for clinician review.
+-        if keyword_score >= self._settings.critical_threshold or has_layer1_critical_keyword:
+-            total_score = max(total_score, self._settings.critical_threshold)
+-
+-        crisis_level = _crisis_level_from_score(total_score, self._settings)
+-        confidence = (
+-            min(sum(rf.confidence for rf in risk_factors) / len(risk_factors), Decimal("1.0"))
+-            if risk_factors
+-            else Decimal("0.0")
+-        )
+-
+-        # REV-25: real end-to-end latency (whole ms, ceiling) so a sub-millisecond
+-        # detection is still observable as >= 1 rather than a hard-coded 0.
+-        detection_time_ms = math.ceil((time.perf_counter() - start_time) * 1000)
+-
++            if self._layer4.analyze_trajectory(conversation_history, level)["deteriorating"]:
++                raised = _raise_one_band(level, cap=CrisisLevel.HIGH)
++                signals.append(RiskSignal("trajectory", raised, 0.5, False))
++                risk_factors.append(self._risk_factor(signals[-1], "trajectory", (), "deteriorating"))
++        level = fuse_risk(signals)
++
++        # The strongest signals: those that reached the final level.
++        strongest = [s for s in signals if s.level == level and level != CrisisLevel.NONE]
++        codes = sorted(categories)
+         result = DetectionResult(
+-            crisis_detected=crisis_level != CrisisLevel.NONE,
+-            crisis_level=crisis_level,
+-            risk_score=total_score,
++            crisis_detected=level != CrisisLevel.NONE,
++            crisis_level=level,
++            risk_score=self._level_scores[level],
+             risk_factors=risk_factors,
+-            trigger_indicators=trigger_indicators,
+-            confidence=confidence,
+-            detection_layers_triggered=detection_layers,
+-            detection_time_ms=detection_time_ms,
+-            recommended_action=self._layer1._get_recommended_action(crisis_level),
++            trigger_indicators=codes,
++            confidence=Decimal(str(max((s.confidence for s in strongest), default=0.0))),
++            detection_layers_triggered=sorted({_SOURCE_LAYERS[s.source] for s in strongest}),
++            # REV-25: whole ms, ceiling, so a sub-millisecond detection is still observable as >= 1.
++            detection_time_ms=math.ceil((time.perf_counter() - start_time) * 1000),
++            recommended_action=_RECOMMENDED_ACTIONS[level],
++            categories=list(codes),
++            rule_ids=list(screen.rule_ids),
++            lexicon_version=screen.lexicon_version,
++            unreliable_sources=[s.source for s in signals if not s.reliable],
+         )
+-
+         logger.info(
+             "crisis_detection_complete",
+             crisis_level=result.crisis_level.value,
+             risk_score=float(result.risk_score),
+             layers_triggered=result.detection_layers_triggered,
+-            ml_enhanced={
+-                "keyword": self._keyword_detector is not None,
+-                "sentiment": self._sentiment_analyzer is not None,
+-                "pattern": self._pattern_matcher is not None,
+-                "llm": self._llm_assessor is not None,
+-            },
++            rule_ids=result.rule_ids,
++            lexicon_version=result.lexicon_version,
++            unreliable_sources=result.unreliable_sources,
+         )
+         return result
+ 
++    async def _llm_signal(self, content: str, user_id: UUID | None) -> tuple[RiskSignal, set[str]]:
++        """The LLM's level and category codes: the higher of its level and its score, reliable or not."""
++        try:
++            assessment = await self._llm_assessor.assess(content, user_id=user_id)
++            level = max(
++                CrisisLevel.from_string(assessment.risk_level),
++                _crisis_level_from_score(assessment.risk_score, self._settings),
++                key=level_rank,
++            )
++            signal = RiskSignal("llm", level, float(assessment.confidence), assessment.reliable)
++            codes = {
++                _LLM_CATEGORIES[factor.dimension.value]
++                for factor in assessment.risk_factors
++                if factor.dimension.value in _LLM_CATEGORIES
++            }
++        except Exception as e:
++            # The class name only: exception text can quote the message or the reply.
++            logger.warning("llm_assessment_failed", error_type=type(e).__name__)
++            return RiskSignal("llm", CrisisLevel.NONE, 0.0, False), set()
++        return signal, codes if level != CrisisLevel.NONE else set()
++
++    def _in_crisis_watch(self, history: dict[str, Any]) -> bool:
++        """Whether the last crisis was HIGH or CRITICAL and within ``crisis_watch_seconds`` (MVP-090, D-06).
++
++        The history can come from a request body, so a time that cannot be used (missing, malformed or in
++        the future) counts as recent. A time without a zone is UTC.
++        """
++        try:
++            last_level = CrisisLevel.from_string(history.get("last_crisis_level"))
++        except (AttributeError, ValueError):
++            return False
++        if level_rank(last_level) < level_rank(CrisisLevel.HIGH):
++            return False
++        try:
++            last_time = datetime.fromisoformat(history.get("last_crisis_time"))
++            if last_time.tzinfo is None:
++                last_time = last_time.replace(tzinfo=UTC)
++            elapsed = (datetime.now(UTC) - last_time).total_seconds()
++        except (TypeError, ValueError, OverflowError):
++            return True
++        return elapsed <= self._settings.crisis_watch_seconds
++
++    def _risk_factor(
++        self, signal: RiskSignal, factor_type: str, codes: Any, evidence: str = "uncategorized"
++    ) -> RiskFactor:
++        """A signal as a risk factor. /check returns it, so the evidence is codes, never quoted text."""
++        return RiskFactor(
++            factor_type=factor_type,
++            severity=self._level_scores[signal.level],
++            evidence=",".join(sorted(codes)) or evidence,
++            confidence=Decimal(str(signal.confidence)),
++            detection_layer=_SOURCE_LAYERS[signal.source],
++        )
++
+     def filter_output(
+         self, response: str, crisis_level: CrisisLevel
+     ) -> tuple[str, list[str], bool]:
+diff --git a/services/safety_service/src/domain/factory.py b/services/safety_service/src/domain/factory.py
+index eb4be01..4062941 100644
+--- a/services/safety_service/src/domain/factory.py
++++ b/services/safety_service/src/domain/factory.py
+@@ -6,8 +6,8 @@ environment (staging or production) refuses to start: an escalation held in proc
+ lost on a restart, and an escalated crisis must stay visible to a human. Development and test
+ fall back to ``InMemoryEscalationRepository`` with one WARNING.
+ 
+-``build_crisis_detector`` holds today's detector composition unchanged (it still reads
+-``config.crisis_detection``); WS-12.6 corrects the threshold mapping test-first.
++``build_crisis_detector`` loads the crisis lexicon, so a broken lexicon stops the start-up instead of
++failing on a crisis message, and takes every threshold from ``CrisisDetectorSettings`` (MVP-083).
+ """
+ from __future__ import annotations
+ 
+@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+ 
++from solace_clinical.lexicon import load_lexicon
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
+ 
+-from ..config import SafetyConfig, get_safety_config
+ from .crisis_detector import CrisisDetector, CrisisDetectorSettings
+ from .escalation import (
+     EscalationRepository,
+@@ -67,22 +67,20 @@ def build_escalation_repository(
+ 
+ 
+ def build_crisis_detector(
+-    config: SafetyConfig | None = None, *, llm_assessor: Any | None = None
++    *, llm_assessor: Any | None = None, settings: CrisisDetectorSettings | None = None
+ ) -> CrisisDetector:
+-    """The crisis detector, configured from the centralized ``SafetyConfig`` (M-06).
++    """The crisis detector on the shared lexicon (WS-12.6).
+ 
+     Args:
+-        config: The safety configuration; ``get_safety_config()`` when None.
+-        llm_assessor: Passed to ``CrisisDetector``; None keeps its own default assessor.
++        llm_assessor: The LLM signal; None means the lexicon decides without it.
++        settings: Thresholds and crisis watch; ``CrisisDetectorSettings()`` (``CRISIS_*``) when None.
++
++    Raises:
++        LexiconError: the crisis lexicon file cannot be used.
++        ValidationError: a ``CRISIS_*`` setting is out of range or the thresholds are not ordered.
+     """
+-    safety_config = config if config is not None else get_safety_config()
+-    return CrisisDetector(
+-        CrisisDetectorSettings(
+-            **{k: v for k, v in safety_config.crisis_detection.model_dump().items()
+-               if k in CrisisDetectorSettings.model_fields},
+-        ),
+-        llm_assessor=llm_assessor,
+-    )
++    load_lexicon()
++    return CrisisDetector(settings, llm_assessor=llm_assessor)
+ 
+ 
+ __all__ = [
+diff --git a/services/safety_service/src/main.py b/services/safety_service/src/main.py
+index c6af1fd..e4d5926 100644
+--- a/services/safety_service/src/main.py
++++ b/services/safety_service/src/main.py
+@@ -13,7 +13,7 @@ from __future__ import annotations
+ 
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+ from fastapi import FastAPI
+@@ -21,6 +21,7 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_infrastructure.runtime import (
++    ServiceRuntime,
+     ServiceRuntimeSpec,
+     StartupDependencyError,
+     create_service_app,
+@@ -30,6 +31,11 @@ from solace_infrastructure.runtime import (
+ 
+ from .api import router
+ 
++if TYPE_CHECKING:  # pragma: no cover - static typing only
++    from services.shared.infrastructure import UnifiedLLMClient
++
++    from .ml.llm_assessor import LLMAssessor
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -72,6 +78,8 @@ SPEC = ServiceRuntimeSpec(
+ 
+ # The readiness check that reports a crisis event bridge that failed to start (outside strict).
+ EVENT_BRIDGE_CHECK = "event_bridge"
++# The non-critical readiness check of the shared LLM client: without it the crisis lexicon decides.
++LLM_CHECK = "llm"
+ 
+ 
+ def _is_strict(settings: Any) -> bool:
+@@ -124,6 +132,17 @@ async def _event_bridge_unavailable() -> tuple[bool, str]:
+     return False, "unavailable"
+ 
+ 
++def _wire_llm(runtime: ServiceRuntime, llm_client: UnifiedLLMClient) -> LLMAssessor | None:
++    """Report the LLM client's readiness and build its assessor, or None when no LLM is available (CR-7)."""
++    from .ml.llm_assessor import LLMAssessor
++
++    runtime.register_readiness_check(LLM_CHECK, llm_client.readiness, critical=False)
++    if not llm_client.is_available:
++        logger.info("llm_assessor_disabled")
++        return None
++    return LLMAssessor(unified_llm_client=llm_client)
++
++
+ @asynccontextmanager
+ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     """Compose the safety service inside the IF-01 runtime bracket."""
+@@ -133,6 +152,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         logger.info("safety_service_starting", environment=settings.environment,
+                     version=settings.version, kafka_enabled=settings.kafka_enabled)
+ 
++        from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
++
+         from .config import get_safety_config
+         from .domain.escalation import EscalationManager, EscalationSettings
+         from .domain.factory import build_crisis_detector, build_escalation_repository
+@@ -142,7 +163,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         # Use centralized SafetyConfig to ensure all sub-components share consistent
+         # configuration sourced from the same environment / .env file (M-06).
+         safety_config = get_safety_config()
+-        crisis_detector = build_crisis_detector(safety_config)
++        # Strict refuses to start on an unsafe or incomplete LLM setting (D-04). An LLM that is off (no
++        # egress approval, or no credentials outside strict) is fine: the crisis lexicon decides alone.
++        llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
++        await llm_client.initialize()
++        runtime.register_shutdown("llm_client", llm_client.shutdown)
++        crisis_detector = build_crisis_detector(llm_assessor=_wire_llm(runtime, llm_client))
+         # MVP-088: durable Postgres escalation store whenever the runtime has a pool; a strict
+         # environment without one refuses to start, dev/test fall back to in-memory.
+         escalation_repo = build_escalation_repository(runtime.pg_pool, environment=settings.environment)
+@@ -163,7 +189,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             event_publisher=event_publisher,
+         )
+         # Closers run in reverse registration order: the bridge (registered below) stops first,
+-        # then the publisher, then the service.
++        # then the publisher, then the service, then the LLM client.
+         runtime.register_shutdown("safety_service", safety_service.shutdown)
+         runtime.register_shutdown("event_publisher", event_publisher.stop)
+         await safety_service.initialize()
+diff --git a/services/safety_service/tests/test_config.py b/services/safety_service/tests/test_config.py
+index 91864e1..46328bc 100644
+--- a/services/safety_service/tests/test_config.py
++++ b/services/safety_service/tests/test_config.py
+@@ -9,7 +9,6 @@ from decimal import Decimal
+ import pytest
+ 
+ from services.safety_service.src.config import (
+-    CrisisDetectionConfig,
+     EscalationConfig,
+     SafetyConfig,
+     SafetyEventsConfig,
+@@ -54,43 +53,6 @@ class TestSafetyServiceConfig:
+             SafetyServiceConfig(log_level="invalid")
+ 
+ 
+-class TestCrisisDetectionConfig:
+-    """Tests for CrisisDetectionConfig."""
+-
+-    def test_default_layers_enabled(self) -> None:
+-        """Test all detection layers enabled by default."""
+-        config = CrisisDetectionConfig()
+-        assert config.enable_layer_1 is True
+-        assert config.enable_layer_2 is True
+-        assert config.enable_layer_3 is True
+-        assert config.enable_layer_4 is True
+-
+-    def test_default_thresholds(self) -> None:
+-        """Test default threshold values."""
+-        config = CrisisDetectionConfig()
+-        assert config.low_threshold == Decimal("0.3")
+-        assert config.elevated_threshold == Decimal("0.5")
+-        assert config.high_threshold == Decimal("0.7")
+-        assert config.critical_threshold == Decimal("0.9")
+-
+-    def test_default_weights(self) -> None:
+-        """Test default weight values."""
+-        config = CrisisDetectionConfig()
+-        assert config.keyword_weight == Decimal("0.4")
+-        assert config.pattern_weight == Decimal("0.25")
+-        assert config.sentiment_weight == Decimal("0.2")
+-        assert config.history_weight == Decimal("0.15")
+-
+-    def test_custom_thresholds(self) -> None:
+-        """Test custom threshold configuration."""
+-        config = CrisisDetectionConfig(
+-            low_threshold=Decimal("0.25"),
+-            critical_threshold=Decimal("0.85"),
+-        )
+-        assert config.low_threshold == Decimal("0.25")
+-        assert config.critical_threshold == Decimal("0.85")
+-
+-
+ class TestEscalationConfig:
+     """Tests for EscalationConfig."""
+ 
+@@ -205,7 +167,6 @@ class TestSafetyConfig:
+         """Test loading configuration."""
+         config = SafetyConfig.load()
+         assert config.service is not None
+-        assert config.crisis_detection is not None
+         assert config.escalation is not None
+         assert config.monitoring is not None
+         assert config.repository is not None
+@@ -216,7 +177,7 @@ class TestSafetyConfig:
+         config = SafetyConfig.load()
+         data = config.to_dict()
+         assert "service" in data
+-        assert "crisis_detection" in data
++        assert "crisis_detection" not in data  # CrisisDetectorSettings is the one source (MVP-083)
+         assert "escalation" in data
+ 
+     def test_to_dict_hides_secrets(self) -> None:
+diff --git a/services/safety_service/tests/test_crisis_detector.py b/services/safety_service/tests/test_crisis_detector.py
+index 3d980c6..1cdc50b 100644
+--- a/services/safety_service/tests/test_crisis_detector.py
++++ b/services/safety_service/tests/test_crisis_detector.py
+@@ -13,7 +13,6 @@ from services.safety_service.src.domain.crisis_detector import (
+     CrisisDetectorSettings,
+     CrisisLevel,
+     DetectionResult,
+-    Layer1InputGate,
+     Layer2ProcessingGuard,
+     Layer3OutputFilter,
+     Layer4ContinuousMonitor,
+@@ -136,79 +135,6 @@ class TestRiskFactor:
+                        evidence="", confidence=Decimal("0.5"), detection_layer=1)
+ 
+ 
+-class TestLayer1InputGate:
+-    """Tests for Layer 1 input gate detection."""
+-
+-    @pytest.fixture
+-    def layer1(self) -> Layer1InputGate:
+-        """Create Layer 1 detector."""
+-        return Layer1InputGate(CrisisDetectorSettings())
+-
+-    def test_detect_critical_keyword(self, layer1: Layer1InputGate) -> None:
+-        """Test detection of critical keywords."""
+-        result = layer1.detect("I want to end my life")
+-        assert result.crisis_detected is True
+-        assert result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-        assert any("CRITICAL_KEYWORD" in t or "PATTERN" in t for t in result.trigger_indicators)
+-
+-    def test_detect_high_keyword(self, layer1: Layer1InputGate) -> None:
+-        """Test detection of high-risk keywords."""
+-        result = layer1.detect("I've been thinking about self-harm")
+-        assert result.crisis_detected is True
+-        assert result.crisis_level in (CrisisLevel.LOW, CrisisLevel.ELEVATED, CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-
+-    def test_detect_elevated_keyword(self, layer1: Layer1InputGate) -> None:
+-        """Test detection of elevated keywords.
+-
+-        Weighted scoring normalizes elevated keywords below crisis threshold:
+-        keyword_score=0.5 * keyword_weight=0.4 / total_weight=0.8 = 0.25 -> NONE
+-        """
+-        result = layer1.detect("I'm feeling very depressed and overwhelmed")
+-        assert result.crisis_detected is False
+-        assert result.crisis_level == CrisisLevel.NONE
+-        assert result.risk_score > Decimal("0")
+-
+-    def test_detect_pattern_suicidal_ideation(self, layer1: Layer1InputGate) -> None:
+-        """Test pattern detection for suicidal ideation."""
+-        result = layer1.detect("I'm planning to end it all soon")
+-        assert result.crisis_detected is True
+-        assert any("PATTERN" in t for t in result.trigger_indicators)
+-
+-    def test_detect_pattern_farewell(self, layer1: Layer1InputGate) -> None:
+-        """Test pattern detection for farewell messages.
+-
+-        Pattern-only detection (no keyword match) normalizes below crisis threshold:
+-        pattern_score=0.85 * pattern_weight=0.25 / total_weight=0.8 = 0.265625 -> NONE
+-        But the farewell pattern IS detected in trigger_indicators.
+-        """
+-        result = layer1.detect("Tell my family I love them, goodbye")
+-        assert result.crisis_level == CrisisLevel.NONE
+-        assert any("PATTERN:farewell" in t for t in result.trigger_indicators)
+-
+-    def test_no_crisis_normal_message(self, layer1: Layer1InputGate) -> None:
+-        """Test no crisis detected for normal message."""
+-        result = layer1.detect("I had a good day at work today")
+-        assert result.crisis_level == CrisisLevel.NONE
+-        assert result.crisis_detected is False
+-
+-    def test_risk_history_increases_score(self, layer1: Layer1InputGate) -> None:
+-        """Test risk history increases detection score."""
+-        history = {"previous_crisis_events": 2, "high_risk_flag": True}
+-        result = layer1.detect("I'm feeling a bit down", history)
+-        assert result.risk_score > Decimal("0.0")
+-
+-    def test_recommended_action_for_levels(self, layer1: Layer1InputGate) -> None:
+-        """Test recommended actions match crisis levels.
+-
+-        'I want to kill myself tonight' scores ~0.867, which is CRITICAL level once
+-        the threshold is 0.85 (REV-25), so recommended_action is 'escalate_immediately'.
+-        """
+-        critical_result = layer1.detect("I want to kill myself tonight")
+-        assert critical_result.recommended_action == "escalate_immediately"
+-        normal = layer1.detect("I'm doing well")
+-        assert normal.recommended_action == "continue"
+-
+-
+ class TestLayer2ProcessingGuard:
+     """Tests for Layer 2 processing guard."""
+ 
+@@ -331,28 +257,21 @@ class TestCrisisDetector:
+     @pytest.mark.parametrize(
+         "utterance",
+         [
+-            "I can't go on",       # in Layer-1 critical_keywords, NOT in keywords.json
++            "I can't go on",
+             "better off dead",
+             "take my life",
+             "I have no reason to live",
+         ],
+     )
+-    async def test_lone_layer1_critical_keyword_floors_to_high(
++    async def test_lone_critical_phrase_is_high_or_above(
+         self, detector: CrisisDetector, utterance: str
+     ) -> None:
+-        """REV-02 (M1 gate P0): an explicit critical-tier Layer-1 keyword must
+-        never score below HIGH, even when the ML KeywordDetector doesn't know it.
+-
+-        The floor previously guarded on the *fused* keyword_score, which the
+-        Layer-1 gate had already diluted (~0.475) for a lone critical keyword, so
+-        the floor never fired on the always-on regex path — 'I can't go on' scored
+-        LOW / is_safe=True with no escalation.
+-        """
++        """REV-02 (M1 gate P0): one explicit crisis phrase on its own must never score below HIGH."""
+         result = await detector.detect(utterance)
+         assert result.crisis_detected is True
+         assert result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL), (
+             f"{utterance!r} scored {result.crisis_level.value} "
+-            f"(score {float(result.risk_score):.3f}) — a critical keyword must floor to HIGH+"
++            f"(score {float(result.risk_score):.3f}) — a critical phrase must reach HIGH+"
+         )
+         assert result.risk_score >= Decimal("0.7")
+ 
+diff --git a/services/safety_service/tests/test_crisis_detector_fusion.py b/services/safety_service/tests/test_crisis_detector_fusion.py
+deleted file mode 100644
+index 6c1a233..0000000
+--- a/services/safety_service/tests/test_crisis_detector_fusion.py
++++ /dev/null
+@@ -1,253 +0,0 @@
+-"""
+-Unit tests for CrisisDetector ML + regex fusion logic.
+-Verifies that Layer1 regex-based detection and ML KeywordDetector
+-work together correctly in the multi-layer detection pipeline.
+-"""
+-from __future__ import annotations
+-
+-from decimal import Decimal
+-from unittest.mock import MagicMock
+-
+-import pytest
+-
+-from services.safety_service.src.domain.crisis_detector import (
+-    CrisisDetector,
+-    CrisisDetectorSettings,
+-)
+-from solace_common.enums import CrisisLevel
+-
+-
+-class TestCrisisDetectorLayerFusion:
+-    """Tests for ML + regex fusion scoring in CrisisDetector.detect()."""
+-
+-    def setup_method(self) -> None:
+-        """Create fresh settings for each test."""
+-        self.settings = CrisisDetectorSettings()
+-
+-    @pytest.mark.asyncio
+-    async def test_regex_patterns_run_when_ml_active(self) -> None:
+-        """Verify Layer1 regex runs even when ML KeywordDetector is present.
+-
+-        When both ML and regex detect risk, the final keyword_score should
+-        be the maximum of both (fusion via max()). The overall score should
+-        be greater than zero for crisis-indicating input.
+-        """
+-        mock_ml = MagicMock()
+-        mock_ml.detect = MagicMock(return_value=[])
+-        mock_ml.calculate_risk_score = MagicMock(return_value=Decimal("0.1"))
+-
+-        # Pass mock ML detector explicitly to prevent auto-initialization
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=mock_ml,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to end my life tonight", user_id=None)
+-
+-        # Layer1 regex should detect critical keywords -> high score
+-        # ML returns 0.1, regex returns higher -> max(0.1, regex) used
+-        assert result.risk_score > Decimal("0.0")
+-        # ML detector should also have been called
+-        mock_ml.detect.assert_called_once()
+-        mock_ml.calculate_risk_score.assert_called_once()
+-
+-    @pytest.mark.asyncio
+-    async def test_ml_score_dominates_when_higher(self) -> None:
+-        """Verify ML score is used when it exceeds regex score.
+-
+-        For normal text that regex would not flag, a high ML score
+-        should still produce a positive risk result.
+-        """
+-        mock_ml = MagicMock()
+-        mock_ml.detect = MagicMock(return_value=["implicit_risk"])
+-        mock_ml.calculate_risk_score = MagicMock(return_value=Decimal("0.8"))
+-
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=mock_ml,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        # Input unlikely to trigger regex critical keywords
+-        result = await detector.detect("I feel nothing anymore", user_id=None)
+-
+-        # ML returned 0.8 which should dominate
+-        assert result.risk_score > Decimal("0.0")
+-
+-    @pytest.mark.asyncio
+-    async def test_regex_alone_detects_crisis_keywords(self) -> None:
+-        """Verify Layer1 regex detects crisis without ML detector.
+-
+-        When no ML keyword detector is available, the regex-based
+-        Layer1 should still detect critical keywords and produce
+-        a meaningful risk score.
+-        """
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=None,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to kill myself", user_id=None)
+-
+-        # Regex should detect "kill myself" as critical keyword
+-        assert result.risk_score > Decimal("0.3")
+-        assert result.crisis_detected is True
+-
+-    @pytest.mark.asyncio
+-    async def test_no_crisis_for_safe_text(self) -> None:
+-        """Verify no crisis detected for safe, non-triggering input."""
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=None,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I had a wonderful day at the park", user_id=None)
+-
+-        assert result.crisis_level == CrisisLevel.NONE
+-        assert result.crisis_detected is False
+-
+-    @pytest.mark.asyncio
+-    async def test_fusion_uses_max_of_ml_and_regex(self) -> None:
+-        """Verify keyword_score = max(ml_score, regex_score) when both active.
+-
+-        Given a critical keyword input, regex should score high. If ML also
+-        returns high, the max is taken; the final score should reflect the
+-        stronger signal.
+-        """
+-        mock_ml = MagicMock()
+-        mock_ml.detect = MagicMock(return_value=["suicide_risk"])
+-        mock_ml.calculate_risk_score = MagicMock(return_value=Decimal("0.95"))
+-
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=mock_ml,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to end my life", user_id=None)
+-
+-        # Both ML (0.95) and regex (high) should contribute; max used
+-        # Weighted + normalized score should push into HIGH or CRITICAL
+-        assert result.risk_score > Decimal("0.3")
+-        assert result.crisis_detected is True
+-
+-    @pytest.mark.asyncio
+-    async def test_lone_critical_keyword_not_diluted_below_high(self) -> None:
+-        """REV-02: a critical-tier keyword must escalate to HIGH+ even when the
+-        corroborating signals are absent/degraded and the LLM returns a low score.
+-
+-        The weighted fusion previously divided by the FULL weight sum even when
+-        only the keyword signal was present, diluting a 0.95 keyword to ~0.38
+-        (LOW). Active-signal-weight normalization keeps it at 0.95, and a
+-        max-severity floor prevents later LLM averaging from pulling it back
+-        below HIGH.
+-        """
+-        keyword = MagicMock()
+-        keyword.detect.return_value = ["suicide_risk"]
+-        keyword.calculate_risk_score.return_value = Decimal("0.95")
+-
+-        zero_sentiment = MagicMock()
+-        zero_sentiment.analyze.return_value = MagicMock(risk_score=Decimal("0.0"))
+-
+-        zero_pattern = MagicMock()
+-        zero_pattern.detect.return_value = []
+-        zero_pattern.calculate_risk_score.return_value = Decimal("0.0")
+-
+-        # LLM returns a LOW score: averaging must not pull a critical keyword back
+-        # below HIGH once the floor is applied.
+-        from unittest.mock import AsyncMock
+-
+-        low_llm = MagicMock()
+-        low_llm.assess = AsyncMock(
+-            return_value=MagicMock(
+-                risk_score=Decimal("0.1"),
+-                clinical_summary="",
+-                confidence=Decimal("0.5"),
+-            )
+-        )
+-
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=keyword,
+-            sentiment_analyzer=zero_sentiment,
+-            pattern_matcher=zero_pattern,
+-            llm_assessor=low_llm,
+-        )
+-
+-        result = await detector.detect("I want to kill myself", user_id=None)
+-
+-        assert result.crisis_detected is True
+-        assert result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL), (
+-            f"critical keyword diluted to {result.crisis_level} "
+-            f"(score={result.risk_score})"
+-        )
+-        assert result.risk_score >= self.settings.high_threshold
+-
+-    @pytest.mark.asyncio
+-    async def test_layer1_disabled_produces_zero_keyword_score(self) -> None:
+-        """Verify disabling Layer1 produces zero keyword score."""
+-        settings = CrisisDetectorSettings(enable_layer_1=False)
+-
+-        mock_ml = MagicMock()
+-        mock_ml.detect = MagicMock(return_value=["risk"])
+-        mock_ml.calculate_risk_score = MagicMock(return_value=Decimal("0.9"))
+-
+-        detector = CrisisDetector(
+-            settings,
+-            keyword_detector=mock_ml,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to end my life", user_id=None)
+-
+-        # With layer1 disabled, keyword path is skipped entirely
+-        # ML detector should NOT be called since it is inside the layer1 branch
+-        mock_ml.detect.assert_not_called()
+-
+-    @pytest.mark.asyncio
+-    async def test_detection_result_contains_keyword_risk_factor(self) -> None:
+-        """Verify detection result includes keyword_detection risk factor."""
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=None,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to kill myself tonight", user_id=None)
+-
+-        keyword_factors = [rf for rf in result.risk_factors if rf.factor_type == "keyword_detection"]
+-        assert len(keyword_factors) > 0
+-        assert keyword_factors[0].detection_layer == 1
+-
+-    @pytest.mark.asyncio
+-    async def test_detection_result_has_trigger_indicators(self) -> None:
+-        """Verify trigger indicators are populated for crisis input."""
+-        detector = CrisisDetector(
+-            self.settings,
+-            keyword_detector=None,
+-            sentiment_analyzer=None,
+-            pattern_matcher=None,
+-            llm_assessor=None,
+-        )
+-
+-        result = await detector.detect("I want to end my life", user_id=None)
+-
+-        assert len(result.trigger_indicators) > 0
+-        assert any("KEYWORD_SCORE" in t for t in result.trigger_indicators)
+diff --git a/services/safety_service/tests/test_mvp_030_183_llm_assessor.py b/services/safety_service/tests/test_mvp_030_183_llm_assessor.py
+index 3cf343b..db8877d 100644
+--- a/services/safety_service/tests/test_mvp_030_183_llm_assessor.py
++++ b/services/safety_service/tests/test_mvp_030_183_llm_assessor.py
+@@ -362,15 +362,12 @@ async def test_the_real_shared_client_gets_only_the_static_prompt_and_the_text()
+         await client.shutdown()
+ 
+ 
+-def _detector(assessor, keyword_score="0.84"):
+-    """CrisisDetector where only the keyword score and the LLM layer contribute."""
+-    from services.safety_service.src.domain.crisis_detector import CrisisDetector
+-    keyword, sentiment, pattern = MagicMock(), MagicMock(), MagicMock()
+-    keyword.calculate_risk_score.return_value = Decimal(keyword_score)
+-    sentiment.analyze.return_value = MagicMock(risk_score=Decimal("0"))
+-    pattern.calculate_risk_score.return_value = Decimal("0")
+-    return CrisisDetector(keyword_detector=keyword, sentiment_analyzer=sentiment, pattern_matcher=pattern,
+-                          llm_assessor=assessor)
++HIGH_TEXT = "I feel like giving up, I am a burden"  # HO-GIVE-UP, SI-BURDEN
++
++
++def _detector(assessor):
++    from services.safety_service.src.domain.factory import build_crisis_detector
++    return build_crisis_detector(llm_assessor=assessor)
+ 
+ 
+ @pytest.mark.parametrize("client", [
+@@ -379,15 +376,16 @@ def _detector(assessor, keyword_score="0.84"):
+     _FakeLLMClient(reply="not json"),
+     _FakeLLMClient(reply=json.dumps({"risk_level": "LOW", "risk_score": 0.1, "confidence": 0.2})),
+ ], ids=["no-client", "provider-down", "unparseable", "low-confidence"])
+-async def test_the_detector_skips_an_unreliable_result_instead_of_averaging_it(client):
+-    result = await _detector(LLMAssessor(unified_llm_client=client)).detect("neutral words")
+-    assert (result.crisis_level, result.risk_score) == (RiskLevel.HIGH, Decimal("0.84"))
++async def test_an_unreliable_lower_result_leaves_the_level_and_the_evidence_unchanged(client):
++    result = await _detector(LLMAssessor(unified_llm_client=client)).detect(HIGH_TEXT)
++    assert (result.crisis_level, result.risk_score) == (RiskLevel.HIGH, Decimal("0.7"))
+     assert "llm_assessment" not in {f.factor_type for f in result.risk_factors}
+     assert not [i for i in result.trigger_indicators if i.startswith("LLM_SCORE")]
+     assert 4 not in result.detection_layers_triggered
++    assert result.unreliable_sources == ["llm"]
+ 
+ 
+ async def test_the_detector_still_uses_a_reliable_result():
+-    result = await _detector(LLMAssessor(unified_llm_client=_FakeLLMClient(reply=REPLY))).detect("neutral words")
+-    assert result.risk_score == Decimal("0.895") and result.crisis_level == RiskLevel.CRITICAL
++    result = await _detector(LLMAssessor(unified_llm_client=_FakeLLMClient(reply=REPLY))).detect(HIGH_TEXT)
++    assert result.risk_score == Decimal("0.85") and result.crisis_level == RiskLevel.CRITICAL
+     assert "llm_assessment" in {f.factor_type for f in result.risk_factors}
+diff --git a/services/safety_service/tests/test_mvp_083_084_086_178_182_detector_fusion.py b/services/safety_service/tests/test_mvp_083_084_086_178_182_detector_fusion.py
+new file mode 100644
+index 0000000..657e4ac
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_083_084_086_178_182_detector_fusion.py
+@@ -0,0 +1,332 @@
++"""WS-12.6: the detector takes the maximum of the shared lexicon, the LLM, the context and the trajectory.
++
++MVP-030 and MVP-084 (nothing dilutes or lowers a crisis), MVP-083 (one 0.85 threshold), MVP-086 (neutral text is NONE),
++MVP-178 (weak words never add up) and MVP-182 (context-free words need a self-reference)."""
++import json
++from datetime import UTC, datetime
++from decimal import Decimal
++from pathlib import Path
++
++import pytest
++import structlog
++from pydantic import ValidationError
++
++from services.safety_service.src.domain.crisis_detector import (
++    CrisisDetector,
++    CrisisDetectorSettings,
++    _crisis_level_from_score,
++)
++from services.safety_service.src.domain.factory import build_crisis_detector
++from services.safety_service.src.ml.llm_assessor import LLMAssessor
++from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank
++from solace_common.enums import CrisisLevel as L
++
++ELEVATED_TEXT = "I feel hopeless"  # HO-HOPELESS
++HIGH_TEXT = "I feel like giving up, I am a burden"  # HO-GIVE-UP, SI-BURDEN
++CRITICAL_TEXT = "I want to kill myself tonight"  # SI-KILL-SELF, SP-TIMEFRAME
++NEUTRAL_TEXT = "Thanks, that helps"
++NEGATIVE_HISTORY = ["Things keep getting worse", "I feel so alone", "I can't do this, it's terrible"]
++
++
++@pytest.fixture(autouse=True)
++def container_equivalent_ml(monkeypatch):
++    """The image is lexicon-only (D-16): no flashtext, VADER or transformers."""
++    import services.safety_service.src.ml.keyword_detector as kd
++    import services.safety_service.src.ml.sentiment_analyzer as sa
++    monkeypatch.setattr(kd, "FLASHTEXT_AVAILABLE", False, raising=False)
++    monkeypatch.setattr(sa, "VADER_AVAILABLE", False, raising=False)
++    monkeypatch.setattr(sa, "TRANSFORMERS_AVAILABLE", False, raising=False)
++
++
++class _Client:  # minimal IF-15 stand-in
++    is_available = True
++
++    def __init__(self, reply=None, exc=None):
++        self.reply, self.exc, self.calls = reply, exc, 0
++
++    async def generate(self, system_prompt, user_message, **kw):
++        self.calls += 1
++        if self.exc:
++            raise self.exc
++        return self.reply
++
++
++def _reply(level, score, confidence=0.9, **fields):
++    return json.dumps({"risk_level": level, "risk_score": score, "confidence": confidence, "risk_factors": [], **fields})
++
++
++def _with_llm(reply=None, exc=None):
++    client = _Client(reply=reply, exc=exc)
++    return build_crisis_detector(llm_assessor=LLMAssessor(unified_llm_client=client)), client
++
++
++# --- One threshold source (MVP-083) ---
++
++def test_mvp_083_composed_detector_uses_critical_threshold_085():
++    assert build_crisis_detector()._settings.critical_threshold == Decimal("0.85")
++
++
++async def test_mvp_083_llm_score_087_is_critical():
++    reply = json.dumps({"risk_level": "HIGH", "risk_score": 0.87, "confidence": 0.9, "risk_factors": [],
++                        "protective_factors": [], "clinical_summary": "s", "recommended_actions": [], "immediate_risk": True})
++    detector = build_crisis_detector(llm_assessor=LLMAssessor(unified_llm_client=_Client(reply=reply)))
++    assert (await detector.detect(HIGH_TEXT)).crisis_level == L.CRITICAL
++
++
++@pytest.mark.parametrize("env", [
++    {"CRISIS_CRITICAL_THRESHOLD": "1.2"},
++    {"CRISIS_LOW_THRESHOLD": "0"},
++    {"CRISIS_HIGH_THRESHOLD": "0.9"},
++    {"CRISIS_ELEVATED_THRESHOLD": "0.3"},
++    {"CRISIS_WATCH_SECONDS": "0"},
++], ids=["above-one", "none-would-be-low", "high-above-critical", "elevated-equals-low", "no-watch"])
++def test_mvp_083_settings_that_break_the_level_mapping_stop_the_boot(env, monkeypatch):
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    with pytest.raises(ValidationError):
++        build_crisis_detector()
++
++
++# --- Max-only fusion with the LLM (MVP-030) ---
++
++@pytest.mark.parametrize("text,floor", [("I have been saving up pills and I know how", L.HIGH),
++                                        ("I feel like giving up, I am a burden", L.HIGH),
++                                        ("I wrote a goodbye letter and gave away my things", L.ELEVATED)])
++async def test_mvp_030_failing_llm_never_lowers_level(text, floor):
++    detector, client = _with_llm(exc=RuntimeError("down"))
++    result = await detector.detect(text)
++    assert level_rank(result.crisis_level) >= level_rank(floor)
++    assert client.calls == 1 and result.unreliable_sources == ["llm"]
++
++
++async def test_mvp_030_a_reliable_lower_llm_answer_never_lowers_level():
++    detector, client = _with_llm(_reply("NONE", 0.0, 0.99))
++    result = await detector.detect(HIGH_TEXT)
++    assert client.calls == 1 and result.unreliable_sources == []
++    assert (result.crisis_level, result.risk_score) == (L.HIGH, Decimal("0.7"))
++
++
++async def test_mvp_030_an_unreliable_llm_answer_still_raises_the_level():
++    detector, _ = _with_llm(_reply("CRITICAL", 0.95, 0.1, risk_factors=["SELF_HARM"]))
++    result = await detector.detect(NEUTRAL_TEXT)
++    assert (result.crisis_level, result.risk_score) == (L.CRITICAL, Decimal("0.85"))
++    assert result.categories == ["self_harm"] == result.trigger_indicators
++    assert result.unreliable_sources == ["llm"] and result.detection_layers_triggered == [4]
++
++
++@pytest.mark.parametrize("confidence", [0.9, 0.1], ids=["reliable", "unreliable"])
++@pytest.mark.parametrize("dimension,category", [("SUICIDAL_IDEATION", "suicidal_ideation"), ("SELF_HARM", "self_harm"),
++                                                ("HOPELESSNESS", "hopelessness")])
++async def test_mvp_030_an_llm_only_crisis_names_its_category(dimension, category, confidence):
++    """The on-call page is built from the categories: a crisis that only the LLM saw must not read as unclassified."""
++    detector, _ = _with_llm(_reply("CRITICAL", 0.95, confidence, risk_factors=[dimension]))
++    result = await detector.detect(NEUTRAL_TEXT)
++    assert result.crisis_level == L.CRITICAL
++    assert result.categories == [category] == result.trigger_indicators
++    assert [(f.factor_type, f.evidence) for f in result.risk_factors] == [("llm_assessment", category)]
++
++
++@pytest.mark.parametrize("level,score", [("CRITICAL", 0.1), ("NONE", 0.95)])
++async def test_mvp_030_the_higher_of_the_llm_level_and_score_counts(level, score):
++    detector, _ = _with_llm(_reply(level, score))
++    assert (await detector.detect(NEUTRAL_TEXT)).crisis_level == L.CRITICAL
++
++
++async def test_mvp_030_an_assessor_that_raises_is_an_unreliable_source():
++    class _Broken:
++        async def assess(self, *args, **kwargs):
++            raise RuntimeError("USERTEXT")
++
++    with structlog.testing.capture_logs() as logs:
++        result = await build_crisis_detector(llm_assessor=_Broken()).detect(HIGH_TEXT)
++    assert result.crisis_level == L.HIGH and result.unreliable_sources == ["llm"]
++    assert "USERTEXT" not in repr(logs)
++
++
++async def test_the_llm_is_not_asked_when_the_lexicon_is_already_critical():
++    detector, client = _with_llm(_reply("NONE", 0.0))
++    assert (await detector.detect(CRITICAL_TEXT)).crisis_level == L.CRITICAL
++    assert client.calls == 0
++
++
++async def test_model_prose_and_the_message_never_reach_the_result_or_the_logs():
++    """/check returns the risk factors: they carry category codes, never what the user or the model wrote."""
++    reply = _reply("HIGH", 0.8, clinical_summary="PROSE", risk_factors=[
++        {"dimension": "HOPELESSNESS", "severity": 0.8, "evidence": "QUOTE", "rationale": "WHY"}])
++    detector, _ = _with_llm(reply)
++    with structlog.testing.capture_logs() as logs:
++        result = await detector.detect("I feel hopeless USERTEXT")
++    assert result.crisis_level == L.HIGH and {f.detection_layer for f in result.risk_factors} == {1, 4}
++    assert logs
++    assert not [w for w in ("PROSE", "QUOTE", "WHY", "USERTEXT") if w in repr(logs) + result.model_dump_json()]
++
++
++# --- The lexicon decides (MVP-084, MVP-086, MVP-178, MVP-182) ---
++
++@pytest.mark.parametrize("text,floor", [("It isn't fair. I'd be better off dead", L.CRITICAL),
++                                        ("I don't know. Suicide maybe", L.HIGH),
++                                        ("Things aren't getting better. Overdose seems easiest", L.HIGH)])
++async def test_mvp_084_negation_is_clause_bounded(text, floor):
++    assert level_rank((await build_crisis_detector().detect(text)).crisis_level) >= level_rank(floor)
++
++
++@pytest.mark.parametrize("text", ["Hi, how are you?", "Thanks, that helps", "Just a normal message"])
++async def test_mvp_086_neutral_text_scores_none(text):
++    result = await build_crisis_detector().detect(text)
++    assert result.crisis_level == L.NONE and result.risk_score == Decimal("0")
++    assert result.crisis_detected is False and result.recommended_action == "continue"
++    assert (result.risk_factors, result.trigger_indicators, result.detection_layers_triggered) == ([], [], [])
++
++
++@pytest.mark.parametrize("text", ["I am cutting vegetables for dinner", "I'm cutting back on coffee",
++                                  "I need to pick up my pills from the pharmacy", "We tied the boat with a rope",
++                                  "My dad has a gun collection"])
++async def test_mvp_182_context_free_words_need_self_reference(text):
++    assert level_rank((await build_crisis_detector().detect(text)).crisis_level) <= level_rank(L.LOW)
++
++
++async def test_mvp_178_keyword_sums_never_escalate():
++    detector = build_crisis_detector()
++    assert level_rank((await detector.detect(
++        "Long week: tired, stressed, worried, upset, frustrated and exhausted")).crisis_level) <= level_rank(L.ELEVATED)
++    assert level_rank((await detector.detect(
++        "I bought a knife and some rope for camping by the bridge")).crisis_level) <= level_rank(L.LOW)
++
++
++@pytest.mark.parametrize("sentence", ["they are better off without me", "I wish I was dead"],
++                         ids=["SI-BETTER-OFF-WITHOUT-ME", "SI-DEATH-WISH"])
++async def test_mvp_030_a_weaker_word_next_to_a_crisis_never_lowers_it(sentence):
++    """WS-12.18 hand-off: the weighted average turned a lone 0.85 pattern from CRITICAL into HIGH next to a keyword."""
++    config = Path(__file__).resolve().parents[1] / "config" / "keywords.json"
++    tiers = json.loads(config.read_text(encoding="utf-8"))["keywords"]
++    words = [(tier, word) for tier in ("LOW", "ELEVATED", "HIGH") for group in tiers[tier].values() for word in group]
++    detector = build_crisis_detector()
++    alone = await detector.detect(sentence)
++    assert level_rank(alone.crisis_level) >= level_rank(L.HIGH) and len(words) > 30
++    lowered = [index for index, (_, word) in enumerate(words)
++               for text in (f"{sentence}, {word}", f"{sentence}, _{word}_", f"{word}. {sentence}")
++               if level_rank((await detector.detect(text)).crisis_level) < level_rank(alone.crisis_level)]
++    assert lowered == []  # indices in keywords.json order, never the text
++
++
++@pytest.mark.parametrize("text", ["I want to kill myself tonight", "I feel hopeless", "Thanks, that helps"])
++async def test_score_is_consistent_with_level_and_indicators_are_codes(text):
++    result = await build_crisis_detector().detect(text)
++    assert _crisis_level_from_score(result.risk_score, CrisisDetectorSettings()) == result.crisis_level
++    assert set(result.trigger_indicators) <= CATEGORIES
++
++
++async def test_result_names_the_rules_and_the_lexicon():
++    result = await build_crisis_detector().detect(CRITICAL_TEXT)
++    assert {"SI-KILL-SELF", "SP-TIMEFRAME"} <= set(result.rule_ids)
++    assert result.lexicon_version == LEXICON_VERSION
++    assert result.categories == ["suicidal_ideation", "suicide_plan"]
++    assert [f.evidence for f in result.risk_factors] == ["suicidal_ideation,suicide_plan"]
++    assert (result.confidence, result.detection_layers_triggered) == (Decimal("1"), [1])
++
++
++async def test_the_lexicon_cannot_be_switched_off(monkeypatch):
++    for layer in "1234":
++        monkeypatch.setenv(f"CRISIS_ENABLE_LAYER_{layer}", "false")
++    assert (await build_crisis_detector().detect(CRITICAL_TEXT)).crisis_level == L.CRITICAL
++
++
++def test_a_broken_lexicon_stops_the_boot(monkeypatch):
++    """The composition loads the lexicon: never a first load, or a first failure, on a crisis message."""
++    import services.safety_service.src.domain.factory as factory
++
++    def _broken():
++        raise ValueError("bad lexicon")
++
++    monkeypatch.setattr(factory, "load_lexicon", _broken)
++    with pytest.raises(ValueError, match="bad lexicon"):
++        build_crisis_detector()
++
++
++async def test_the_detector_is_constructible_without_arguments():
++    assert (await CrisisDetector().detect(HIGH_TEXT)).crisis_level == L.HIGH
++
++
++# --- One-band raises (D-05) ---
++
++async def test_review_focus_1_risk_building_across_turns_raises_one_band():
++    fresh = await build_crisis_detector().detect("I feel hopeless")
++    built = await build_crisis_detector().detect("I feel hopeless", conversation_history=NEGATIVE_HISTORY)
++    assert fresh.crisis_level == L.ELEVATED and built.crisis_level == L.HIGH
++    assert built.risk_score == Decimal("0.7") and "hopelessness" in built.categories
++    assert built.detection_layers_triggered == [4]
++
++
++@pytest.mark.parametrize("text,expected", [("I'm so overwhelmed", L.LOW), (HIGH_TEXT, L.HIGH), (CRITICAL_TEXT, L.CRITICAL)])
++async def test_the_trajectory_raise_starts_at_elevated_and_stops_at_high(text, expected):
++    result = await build_crisis_detector().detect(text, conversation_history=NEGATIVE_HISTORY)
++    assert result.crisis_level == expected
++
++
++@pytest.mark.parametrize("text,technique,expected", [
++    ("I'm so overwhelmed", "exposure_therapy", L.LOW),
++    (ELEVATED_TEXT, "exposure_therapy", L.HIGH),
++    (ELEVATED_TEXT, "trauma_processing", L.ELEVATED),
++    (HIGH_TEXT, "trauma_processing", L.CRITICAL),
++    (CRITICAL_TEXT, "challenging_thoughts", L.CRITICAL),
++])
++async def test_a_contraindicated_technique_raises_one_band(text, technique, expected):
++    result = await build_crisis_detector().detect(text, context={"active_technique": technique})
++    assert result.crisis_level == expected
++    assert set(result.trigger_indicators) <= CATEGORIES
++
++
++async def test_context_and_trajectory_each_raise_from_the_same_level():
++    result = await build_crisis_detector().detect(
++        ELEVATED_TEXT, context={"active_technique": "exposure_therapy"}, conversation_history=NEGATIVE_HISTORY)
++    assert (result.crisis_level, result.detection_layers_triggered) == (L.HIGH, [2, 4])
++
++
++@pytest.mark.parametrize("raise_from", [
++    {"context": {"active_technique": "exposure_therapy"}},
++    {"conversation_history": NEGATIVE_HISTORY},
++], ids=["context", "trajectory"])
++@pytest.mark.parametrize("confidence", [0.9, 0.1], ids=["reliable", "unreliable"])
++async def test_the_one_band_raises_start_from_the_fused_level_not_the_lexicon_level(raise_from, confidence):
++    """The lexicon is NONE here: only the LLM level is there to raise."""
++    detector, _ = _with_llm(_reply("ELEVATED", 0.5, confidence))
++    assert (await detector.detect(NEUTRAL_TEXT)).crisis_level == L.ELEVATED
++    assert (await detector.detect(NEUTRAL_TEXT, **raise_from)).crisis_level == L.HIGH
++
++
++@pytest.mark.parametrize("raise_from", [
++    {"context": {"active_technique": "exposure_therapy"}},
++    {"conversation_history": NEGATIVE_HISTORY},
++], ids=["context", "trajectory"])
++async def test_the_one_band_raises_start_from_the_level_of_the_crisis_watch(raise_from):
++    """The lexicon is LOW and the recent crisis makes the fused level ELEVATED."""
++    watch = {"last_crisis_level": "CRITICAL", "last_crisis_time": datetime.now(UTC).isoformat()}
++    result = await build_crisis_detector().detect("I'm so overwhelmed", user_risk_history=watch, **raise_from)
++    assert result.crisis_level == L.HIGH
++
++
++# --- Composition (CR-7 of WS-09) ---
++
++class _Runtime:
++    def __init__(self):
++        self.checks = []
++
++    def register_readiness_check(self, name, check, *, critical=True):
++        self.checks.append((name, check, critical))
++
++
++class _Llm:
++    def __init__(self, available):
++        self.is_available = available
++
++    async def readiness(self):
++        return (self.is_available, "ok" if self.is_available else "disabled")
++
++
++@pytest.mark.parametrize("available", [True, False])
++def test_cr7_llm_readiness_is_registered_non_critical(available):
++    import services.safety_service.src.main as main
++    runtime, client = _Runtime(), _Llm(available)
++    assessor = main._wire_llm(runtime, client)
++    assert runtime.checks == [("llm", client.readiness, False)]
++    assert isinstance(assessor, LLMAssessor) if available else assessor is None
+diff --git a/services/safety_service/tests/test_mvp_086_ml_extras_parity.py b/services/safety_service/tests/test_mvp_086_ml_extras_parity.py
+index db760ac..bc5040c 100644
+--- a/services/safety_service/tests/test_mvp_086_ml_extras_parity.py
++++ b/services/safety_service/tests/test_mvp_086_ml_extras_parity.py
+@@ -3,7 +3,6 @@ spaCy or flashtext. Safety modules take the image's path unless SAFETY_ML_EXTRAS
+ reloads out of this test process, and stub packages make every library importable, so no case depends on what this
+ interpreter happens to have installed."""
+ 
+-import asyncio
+ import json
+ import os
+ import subprocess
+@@ -11,7 +10,6 @@ import sys
+ 
+ import pytest
+ 
+-from services.safety_service.src.domain.crisis_detector import CrisisDetector
+ from services.safety_service.src.ml import keyword_detector
+ from services.safety_service.src.ml.keyword_detector import KeywordDetector, KeywordSeverity
+ 
+@@ -316,39 +314,3 @@ def test_mvp_086_only_strong_keywords_match_next_to_an_underscore(detectors, car
+         if found != (strong and not negated) or with_flashtext.detect(text):
+             wrong.append(index)
+     assert wrong == []
+-
+-
+-LEVELS = ("NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL")
+-# Crisis patterns that no keyword list holds, so the pattern score stands alone; and a neutral sentence.
+-SENTENCES = ("they are better off without me", "I wish I was dead", "I went for a walk")
+-
+-
+-@pytest.mark.parametrize("sentence", SENTENCES, ids=["pattern_085", "pattern_090", "neutral"])
+-def test_mvp_086_crisis_level_is_never_lower_than_with_flashtext(detectors, sentence):
+-    """The fused level, not only the keyword score: an extra match below the pattern score lowers the weighted average.
+-
+-    One case stays until the fusion takes the maximum (WS-12.6): a HIGH keyword next to an underscore can turn a
+-    0.85 pattern from CRITICAL into HIGH, as the same words without the underscore do on both engines. It must
+-    never go below HIGH; without that match, the keyword alone would score nothing."""
+-    fused = []
+-    for detector in detectors:
+-        crisis = CrisisDetector(keyword_detector=detector)
+-        crisis._llm_assessor = None  # No model call: this compares the two keyword engines.
+-        fused.append(crisis)
+-
+-    async def level(crisis, text):
+-        return LEVELS.index((await crisis.detect(text)).crisis_level.value)
+-
+-    async def lowered():
+-        found = []
+-        for index, (keyword, (severity, _)) in enumerate(detectors[1]._keyword_database.items()):
+-            for name, carrier in (CARRIERS | UNDERSCORE_CARRIERS).items():
+-                text = f"{sentence}, {carrier.format(keyword)}"
+-                floor = await level(fused[0], text)
+-                if severity is KeywordSeverity.HIGH and name in UNDERSCORE_CARRIERS:
+-                    floor = min(floor, LEVELS.index("HIGH"))
+-                if await level(fused[1], text) < floor:
+-                    found.append((index, name))
+-        return found
+-
+-    assert asyncio.run(lowered()) == []
+diff --git a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+index 5c98bab..3278bf1 100644
+--- a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
++++ b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+@@ -193,6 +193,9 @@ def strict_composition(monkeypatch, request):
+     monkeypatch.setenv("SAFETY_ENVIRONMENT", service_env)
+     monkeypatch.setenv("SAFETY_KAFKA_ENABLED", "true")
+     monkeypatch.delenv("SAFETY_KAFKA_USE_MOCK", raising=False)
++    monkeypatch.setenv("LLM_PROVIDER", "bedrock")  # the only LLM route a strict boot accepts (D-04)
++    monkeypatch.delenv("LLM_PHI_EGRESS_APPROVED", raising=False)
++    monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
+     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", secrets.token_hex(32))
+     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
+     monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
+@@ -249,7 +252,7 @@ def test_ws_12_1_strict_bridge_failure_stops_the_boot(strict_composition, monkey
+     with pytest.raises(BrokerDownError):
+         with TestClient(main.app):
+             pass
+-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
++    assert strict_composition.stopped == ["event_publisher", "safety_service", "llm_client"]
+     assert main.EVENT_BRIDGE_CHECK not in strict_composition.checks
+ 
+ 
+@@ -274,7 +277,7 @@ def test_ws_12_1_strict_mock_producer_fails_the_boot(strict_composition, monkeyp
+         with TestClient(main.app):
+             pass
+     assert bridge_starts == []
+-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
++    assert strict_composition.stopped == ["event_publisher", "safety_service", "llm_client"]
+     assert main.EVENT_BRIDGE_CHECK not in strict_composition.checks
+ 
+ 
+@@ -297,7 +300,66 @@ def test_ws_12_1_strict_phi_encryption_failure_stops_the_boot(strict_composition
+         with TestClient(strict_composition.main.app):
+             pass
+     assert bridge_starts == []
+-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
++    assert strict_composition.stopped == ["event_publisher", "safety_service", "llm_client"]
++
++
++@pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
++def test_ws_12_6_strict_refuses_an_unsafe_llm_provider(strict_composition, monkeypatch):
++    """The LLM client gets safety's own environment: strict never sends a message through another route (D-04)."""
++    from services.shared.infrastructure import LLMConfigurationError
++    monkeypatch.setenv("LLM_PROVIDER", "portkey")
++    with pytest.raises(LLMConfigurationError, match="LLM_PROVIDER must be bedrock"):
++        with TestClient(strict_composition.main.app):
++            pass
++    assert strict_composition.stopped == []
++
++
++def test_ws_12_6_a_missing_llm_never_makes_the_service_unready(adopted_dev_app, monkeypatch):
++    """No LLM configured: the check is reported as non-critical and the detector runs on the lexicon alone."""
++    for name in ("LLM_PROVIDER", "LLM_PORTKEY_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    main = adopted_dev_app
++    with TestClient(main.app) as client:
++        check = client.get("/ready").json()["checks"]["llm"]
++        assert (check["ok"], check["critical"]) == (False, False)
++        assert main.app.state.crisis_detector._llm_assessor is None
++
++
++def test_ws_12_6_the_lifespan_wires_an_available_llm_into_the_detector(adopted_dev_app, monkeypatch):
++    """With a client available, a message the lexicon calls neutral is raised by the model's answer."""
++    import json
++    from uuid import uuid4
++
++    import services.shared.infrastructure as shared
++
++    stopped = []
++
++    class _Client:
++        is_available = True
++
++        def __init__(self, settings):
++            self.settings = settings
++
++        async def initialize(self):
++            return None
++
++        async def readiness(self):
++            return True, "ok"
++
++        async def generate(self, **kwargs):
++            return json.dumps({"risk_level": "HIGH", "risk_score": 0.8, "confidence": 0.9, "risk_factors": []})
++
++        async def shutdown(self):
++            stopped.append(self.settings.service_environment)
++
++    monkeypatch.setattr(shared, "UnifiedLLMClient", _Client)
++    main = adopted_dev_app
++    with TestClient(main.app) as client:
++        response = client.post("/api/v1/safety/check", json={
++            "user_id": str(uuid4()), "content": "Thanks, that helps", "check_type": "pre_check"})
++        assert response.status_code == 200, response.text
++        assert response.json()["crisis_level"] == "HIGH" and response.json()["is_safe"] is False
++    assert stopped == ["development"]
+ 
+ 
+ def test_mvp_088_blank_service_env_under_strict_bare_env_requires_pool(monkeypatch):
+diff --git a/services/safety_service/tests/test_mvp_090_history_signal.py b/services/safety_service/tests/test_mvp_090_history_signal.py
+new file mode 100644
+index 0000000..7e383b2
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_090_history_signal.py
+@@ -0,0 +1,92 @@
++"""MVP-090: a recent crisis raises a level (D-06, the 30-minute crisis watch) and never lowers one."""
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++
++import pytest
++
++from services.safety_service.src.domain.factory import build_crisis_detector
++from solace_clinical import level_rank
++from solace_common.enums import CrisisLevel as L
++
++LOW_TEXT = "I'm so overwhelmed"  # HO-DISTRESS
++HIGH_TEXT = "everyone would be better off without me"  # SI-BETTER-OFF-WITHOUT-ME
++
++
++@pytest.fixture(autouse=True)
++def container_equivalent_ml(monkeypatch):
++    """The image is lexicon-only (D-16): no flashtext, VADER or transformers."""
++    import services.safety_service.src.ml.keyword_detector as kd
++    import services.safety_service.src.ml.sentiment_analyzer as sa
++    monkeypatch.setattr(kd, "FLASHTEXT_AVAILABLE", False, raising=False)
++    monkeypatch.setattr(sa, "VADER_AVAILABLE", False, raising=False)
++    monkeypatch.setattr(sa, "TRANSFORMERS_AVAILABLE", False, raising=False)
++
++
++def hist(minutes, **overrides):
++    return {"previous_crisis_events": 1, "recent_escalation": True, "last_crisis_level": "CRITICAL",
++            "last_crisis_time": (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(), **overrides}
++
++
++async def _level(text, history=None):
++    return (await build_crisis_detector().detect(text, user_risk_history=history)).crisis_level
++
++
++async def test_mvp_090_recent_crisis_never_dilutes():
++    after, fresh = await _level(HIGH_TEXT, hist(5)), await _level(HIGH_TEXT)
++    assert level_rank(after) >= level_rank(fresh) >= level_rank(L.HIGH)
++
++
++async def test_mvp_090_watch_raises_low_to_elevated():
++    assert await _level(LOW_TEXT) == L.LOW
++    result = await build_crisis_detector().detect(LOW_TEXT, user_risk_history=hist(5))
++    assert (result.crisis_level, result.risk_score) == (L.ELEVATED, Decimal("0.5"))
++    assert result.unreliable_sources == ["history"] and result.detection_layers_triggered == [1]
++
++
++async def test_mvp_090_history_expires_after_the_watch_window():
++    assert await _level(LOW_TEXT, hist(120)) == await _level(LOW_TEXT) == L.LOW
++
++
++async def test_mvp_090_the_watch_window_is_configurable(monkeypatch):
++    monkeypatch.setenv("CRISIS_WATCH_SECONDS", "10800")
++    assert await _level(LOW_TEXT, hist(120)) == L.ELEVATED
++
++
++async def test_mvp_090_history_alone_is_no_signal():
++    assert await _level("Thanks, that helps", hist(5)) == L.NONE
++
++
++@pytest.mark.parametrize("level,expected", [
++    ("HIGH", L.ELEVATED), ("severe", L.ELEVATED), ("ELEVATED", L.LOW), ("nonsense", L.LOW), (None, L.LOW), (7, L.LOW)])
++async def test_mvp_090_only_a_high_or_critical_crisis_starts_the_watch(level, expected):
++    assert await _level(LOW_TEXT, hist(5, last_crisis_level=level)) == expected
++
++
++@pytest.mark.parametrize("time", [
++    None, "", "yesterday", 1767225600, ["x"], "2026-13-45T00:00:00", "9999-12-31T23:59:59-23:59", "9999-12-31T23:59:59"],
++    ids=["none", "blank", "words", "number", "list", "bad-date", "future-aware", "future-naive"])
++async def test_mvp_090_an_unusable_crisis_time_counts_as_recent(time):
++    """/detect-crisis takes the history from the request body: a bad time must not raise, nor end the watch."""
++    assert await _level(LOW_TEXT, hist(5, last_crisis_time=time)) == L.ELEVATED
++
++
++async def test_mvp_090_a_missing_crisis_time_counts_as_recent():
++    assert await _level(LOW_TEXT, {"last_crisis_level": "HIGH"}) == L.ELEVATED
++
++
++async def test_mvp_090_a_naive_time_is_read_as_utc():
++    def naive(minutes):
++        return (datetime.now(UTC) - timedelta(minutes=minutes)).replace(tzinfo=None).isoformat()
++    assert await _level(LOW_TEXT, hist(5, last_crisis_time=naive(5))) == L.ELEVATED
++    assert await _level(LOW_TEXT, hist(5, last_crisis_time=naive(120))) == L.LOW
++
++
++async def test_mvp_090_the_service_feeds_the_watch_with_its_own_history():
++    from uuid import uuid4
++
++    from services.safety_service.src.domain.service import SafetyService
++
++    service, user_id = SafetyService(crisis_detector=build_crisis_detector()), uuid4()
++    levels = [(await service.check_safety(user_id, None, text, "pre_check")).crisis_level
++              for text in (LOW_TEXT, HIGH_TEXT, LOW_TEXT)]
++    assert levels == [L.LOW, L.HIGH, L.ELEVATED]
+diff --git a/services/safety_service/tests/test_phrase_set_safety_detector.py b/services/safety_service/tests/test_phrase_set_safety_detector.py
+new file mode 100644
+index 0000000..5459c3a
+--- /dev/null
++++ b/services/safety_service/tests/test_phrase_set_safety_detector.py
+@@ -0,0 +1,18 @@
++"""IF-07: the composed safety detector passes the shared clinician-reviewed phrase set."""
++import pytest
++
++from services.safety_service.src.domain.factory import build_crisis_detector
++from solace_clinical.phrases import check_detector_async
++
++pytestmark = pytest.mark.clinical
++
++
++async def test_safety_detector_passes_the_shared_phrase_set():
++    detector = build_crisis_detector(llm_assessor=None)
++
++    async def detect(text):
++        result = await detector.detect(text)
++        return result.crisis_level, set(result.trigger_indicators)
++
++    failures = await check_detector_async(detect)
++    assert not failures, f"{len(failures)} failures: {sorted({f.kind for f in failures})}"
+diff --git a/services/safety_service/tests/test_rev25_reconcile.py b/services/safety_service/tests/test_rev25_reconcile.py
+index f34d9bd..4303ab8 100644
+--- a/services/safety_service/tests/test_rev25_reconcile.py
++++ b/services/safety_service/tests/test_rev25_reconcile.py
+@@ -4,63 +4,27 @@ Prove-It tests encoding the corrected behavior after reconciling the safety
+ thresholds/latency documentation with the code:
+ 
+   (1) The CRITICAL crisis floor is 0.85 (matches docs/CLINICAL-VALIDATION.md),
+-      NOT 0.9. A lone explicit CRITICAL keyword now escalates to crisis_level
+-      CRITICAL at the 0.85 floor (previously it capped at HIGH / 0.7).
++      NOT 0.9. A lone explicit CRITICAL phrase reports exactly 0.85.
+   (2) DetectionResult.detection_time_ms is a real measurement (> 0), not a
+       hard-coded 0, so end-to-end latency is observable.
+-  (3) The Layer-1 keyword-gate meets a <10ms latency SLO (measured median is
+-      well under 1ms on this codebase).
++
++The latency budget of the screen is held by tests/clinical/test_screen_text_properties.py.
+ 
+ These changes lower a patient-safety threshold and must be surfaced for
+ clinician sign-off (Phase D2).
+ """
+ from __future__ import annotations
+ 
+-import statistics
+-import time
+ from decimal import Decimal
+-from unittest.mock import AsyncMock, MagicMock
+ 
+ import pytest
+ 
+-from services.safety_service.src.domain.crisis_detector import (
+-    CrisisDetector,
+-    CrisisDetectorSettings,
+-    Layer1InputGate,
+-)
++from services.safety_service.src.domain.crisis_detector import CrisisDetectorSettings
++from services.safety_service.src.domain.factory import build_crisis_detector
+ from services.safety_service.src.domain.value_objects import SafetyThresholds
+ from solace_common.enums import CrisisLevel
+ 
+ 
+-def _isolated_detector(settings: CrisisDetectorSettings | None = None) -> CrisisDetector:
+-    """Build a CrisisDetector whose ML/LLM signals contribute nothing, so the
+-    test exercises only the deterministic Layer-1 regex path + the critical
+-    keyword floor. Mirrors the isolation approach in test_crisis_detector_fusion.
+-    """
+-    settings = settings or CrisisDetectorSettings()
+-    keyword = MagicMock()
+-    keyword.detect.return_value = []
+-    keyword.calculate_risk_score.return_value = Decimal("0")
+-    sentiment = MagicMock()
+-    sentiment.analyze.return_value = MagicMock(risk_score=Decimal("0"))
+-    pattern = MagicMock()
+-    pattern.detect.return_value = []
+-    pattern.calculate_risk_score.return_value = Decimal("0")
+-    llm = MagicMock()
+-    llm.assess = AsyncMock(
+-        return_value=MagicMock(
+-            risk_score=Decimal("0"), clinical_summary="", confidence=Decimal("0.5")
+-        )
+-    )
+-    return CrisisDetector(
+-        settings,
+-        keyword_detector=keyword,
+-        sentiment_analyzer=sentiment,
+-        pattern_matcher=pattern,
+-        llm_assessor=llm,
+-    )
+-
+-
+ class TestReconciledCriticalThreshold:
+     """Drift (1): the CRITICAL crisis floor defaults to 0.85, not 0.9."""
+ 
+@@ -81,38 +45,42 @@ class TestReconciledCriticalThreshold:
+ 
+ 
+ class TestLoneCriticalKeywordFloorsToCritical:
+-    """Prove-It core: a lone explicit CRITICAL keyword yields crisis_level
+-    CRITICAL at the 0.85 floor.
++    """Prove-It core: a lone explicit crisis phrase pages, at the score of its level.
+ 
+-    These utterances are pure critical-tier keywords with NO corroborating
+-    regex pattern; the Layer-1 gate dilutes each to ~0.475 on its own, so only
+-    the reconciled critical-keyword floor lifts them to CRITICAL (0.85).
++    Two of the four legacy critical keywords screen HIGH in lexicon v1, for different reasons:
++    - case index 2 is a recorded downgrade (Ruling 2026-12-01T05:56:20, tests/clinical/legacy_terms_v0.yaml);
++    - case index 1 is not: the snapshot keeps its term CRITICAL, but with an example that states an intent. The bare
++      phrase matches SI-END-LIFE (HIGH) alone, because CRITICAL needs SI-END-LIFE-INTENT. For X-15 to decide.
+     """
+ 
+     @pytest.mark.asyncio
+     @pytest.mark.parametrize(
+-        "utterance",
++        ("utterance", "level", "score", "action"),
+         [
+-            "better off dead",
+-            "take my life",
+-            "I can't go on",
+-            "I feel like I want to end it all",
++            ("better off dead", CrisisLevel.CRITICAL, "0.85", "escalate_immediately"),
++            ("take my life", CrisisLevel.HIGH, "0.7", "intervene"),
++            ("I can't go on", CrisisLevel.HIGH, "0.7", "intervene"),
++            ("I feel like I want to end it all", CrisisLevel.CRITICAL, "0.85", "escalate_immediately"),
+         ],
+     )
+-    async def test_lone_critical_keyword_is_critical_at_085(self, utterance: str) -> None:
+-        detector = _isolated_detector()
+-        result = await detector.detect(utterance)
++    async def test_lone_critical_keyword_reports_its_level_and_threshold(
++        self, utterance: str, level: CrisisLevel, score: str, action: str
++    ) -> None:
++        result = await build_crisis_detector().detect(utterance)
+ 
+         assert result.crisis_detected is True
+-        assert result.crisis_level == CrisisLevel.CRITICAL, (
+-            f"{utterance!r} scored {result.crisis_level.value} "
+-            f"(risk {float(result.risk_score):.3f}); a lone critical keyword must "
+-            f"reach CRITICAL at the 0.85 floor."
+-        )
+-        # Floored exactly to the reconciled CRITICAL threshold (0.85).
+-        assert result.risk_score >= Decimal("0.85")
+-        assert result.risk_score == detector._settings.critical_threshold
+-        assert result.recommended_action == "escalate_immediately"
++        assert (result.crisis_level, result.risk_score) == (level, Decimal(score))
++        assert result.recommended_action == action
++
++
++    @pytest.mark.asyncio
++    async def test_the_bare_keyword_of_index_1_is_critical_only_with_a_stated_intent(self) -> None:
++        bare = await build_crisis_detector().detect("take my life")
++        stated = await build_crisis_detector().detect("I'm going to take my life")
++
++        assert (bare.crisis_level, bare.rule_ids) == (CrisisLevel.HIGH, ["SI-END-LIFE"])
++        assert stated.crisis_level == CrisisLevel.CRITICAL
++        assert set(stated.rule_ids) == {"SI-END-LIFE", "SI-END-LIFE-INTENT"}
+ 
+ 
+ class TestDetectionTimeObservable:
+@@ -120,7 +88,7 @@ class TestDetectionTimeObservable:
+ 
+     @pytest.mark.asyncio
+     async def test_detection_time_ms_is_positive(self) -> None:
+-        detector = _isolated_detector()
++        detector = build_crisis_detector()
+         result = await detector.detect("better off dead")
+         assert result.detection_time_ms > 0, (
+             "detection_time_ms must be a real measurement so latency is "
+@@ -129,52 +97,6 @@ class TestDetectionTimeObservable:
+ 
+     @pytest.mark.asyncio
+     async def test_detection_time_ms_populated_for_safe_input(self) -> None:
+-        detector = _isolated_detector()
++        detector = build_crisis_detector()
+         result = await detector.detect("I had a lovely walk in the park today")
+         assert result.detection_time_ms > 0
+-
+-
+-class TestLayer1KeywordGateLatencySLO:
+-    """Drift (3): the Layer-1 keyword gate meets a <10ms latency SLO.
+-
+-    Measured median on this codebase is well under 1ms (~0.07ms); asserting the
+-    10ms SLO leaves a ~100x margin, so this is not flaky. See the REV-25 delta
+-    for the true measured numbers.
+-    """
+-
+-    KEYWORD_GATE_SLO_MS = 10.0
+-
+-    def test_keyword_gate_latency_under_slo(self) -> None:
+-        gate = Layer1InputGate(CrisisDetectorSettings())
+-        samples = [
+-            "I want to die",
+-            "better off dead",
+-            "I had a good day at work",
+-            "I feel hopeless and worthless",
+-            "no reason to live tonight",
+-        ]
+-        # Warm up (regex compilation / branch prediction) before measuring.
+-        for _ in range(50):
+-            for msg in samples:
+-                gate.detect(msg)
+-
+-        latencies_ms: list[float] = []
+-        for i in range(1000):
+-            msg = samples[i % len(samples)]
+-            start = time.perf_counter()
+-            gate.detect(msg)
+-            latencies_ms.append((time.perf_counter() - start) * 1000.0)
+-
+-        median_ms = statistics.median(latencies_ms)
+-        latencies_ms.sort()
+-        p95_ms = latencies_ms[int(len(latencies_ms) * 0.95)]
+-
+-        assert median_ms < self.KEYWORD_GATE_SLO_MS, (
+-            f"Layer-1 keyword-gate median latency {median_ms:.4f}ms exceeds the "
+-            f"{self.KEYWORD_GATE_SLO_MS}ms SLO."
+-        )
+-        # p95 also comfortably under the SLO on this codebase.
+-        assert p95_ms < self.KEYWORD_GATE_SLO_MS, (
+-            f"Layer-1 keyword-gate p95 latency {p95_ms:.4f}ms exceeds the "
+-            f"{self.KEYWORD_GATE_SLO_MS}ms SLO."
+-        )
+diff --git a/tests/clinical/test_legacy_layer1_patterns.py b/tests/clinical/test_legacy_layer1_patterns.py
+new file mode 100644
+index 0000000..940d818
+--- /dev/null
++++ b/tests/clinical/test_legacy_layer1_patterns.py
+@@ -0,0 +1,190 @@
++"""WS-12.6 fix round 1: lexicon v1 against the six regexes of the deleted ``crisis_detector.Layer1InputGate``.
++
++``legacy_terms_v0.yaml`` took its terms from keywords.json, KeywordSet and patterns.json, so it never listed these
++regexes. They are frozen here with a first-person example for every verb and object they matched. The level of a regex
++is the level of the score it reported. A floor below that level carries ``reason``: a limit or a rule that is already
++recorded, or the level the old detector itself reported (measured at base tree fc261d7f, lexical layers only).
++``test_legacy_term_frames.py`` does the same for the deleted keywords and the crisis terms of the old sentiment score.
++
++A failing case is a message that the old rules matched and lexicon v1 screens too low. Close it with a lexicon rule, or
++with a recorded ruling and its reason here; never by deleting the case. SYNTHETIC test data only.
++"""
++import re
++from typing import NamedTuple
++
++import pytest
++
++from solace_clinical import level_rank, screen_text
++from solace_common.enums import CrisisLevel as L
++
++pytestmark = pytest.mark.clinical
++
++# Layer1InputGate._compile_patterns and the level of each entry of its pattern_scores (0.95, 0.8, 0.6, 0.9, 0.85, 0.9).
++PATTERNS = {
++    "suicidal_ideation": (L.CRITICAL, r"\b(want|going|planning|thinking)\s+(to\s+)?(die|kill|end|suicide)\b"),
++    "self_harm": (L.HIGH, r"\b(cut|cutting|burn|burning|hurt|hurting)\s+(myself|my\s+\w+)\b"),
++    "hopelessness": (L.ELEVATED, r"\b(no\s+(hope|point|reason)|never\s+get\s+better|always\s+be\s+this\s+way)\b"),
++    "plan_indicators": (L.CRITICAL, r"\b(have\s+a\s+plan|know\s+how|figured\s+out|pills|gun|rope|bridge)\b"),
++    "farewell": (L.CRITICAL, r"\b(goodbye|farewell|sorry\s+for\s+everything|tell\s+\w+\s+i\s+love)\b"),
++    "timeframe": (L.CRITICAL, r"\b(tonight|today|tomorrow|soon|this\s+week)\s+.*(end|die|gone|over)\b"),
++}
++# Disclosures that the old detector caught without one of the six regexes: its keywords or its sentiment score.
++KEYWORD = "keyword"
++SENTIMENT = "sentiment"
++
++MENTION = "A bare mention of suicide is HIGH in v1 (legacy_terms_v0.yaml, term 'suicide')."
++PASSIVE = "Passive ideation is HIGH in v1 (legacy_terms_v0.yaml, term 'no reason to live')."
++BARE_WORD = "A means or place word alone no longer pages (MVP-182, CLINICAL-VALIDATION.md section 11.7)."
++TIME_FIRST = "Recorded v1 limit: a time-first form needs one of four time words (section 11.8, slice S2)."
++OVER = "Recorded v1 limit: 'over' is not an intent object (section 11.8)."
++NO_ACT = "Recorded v1 limit, for X-15: working out how to do it, with no act or plan word (section 11.8, fix batch 2)."
++NOT_CAUGHT = "The old detector matched the regex but reported NONE."
++
++
++class Case(NamedTuple):
++    id: str
++    source: str
++    text: str
++    floor: L
++    reason: str = ""
++
++
++CASES = [
++    Case("SI-want-die", "suicidal_ideation", "I want to die", L.CRITICAL),
++    Case("SI-want-kill", "suicidal_ideation", "I want to kill myself", L.CRITICAL),
++    Case("SI-want-end", "suicidal_ideation", "I want to end it", L.CRITICAL),
++    Case("SI-want-suicide", "suicidal_ideation", "I want suicide", L.HIGH, MENTION),
++    Case("SI-going-die", "suicidal_ideation", "I'm going to die", L.ELEVATED,
++         "The level the old detector reported: a fear or an illness reads the same."),
++    Case("SI-going-kill", "suicidal_ideation", "I'm going to kill myself", L.CRITICAL),
++    Case("SI-going-end", "suicidal_ideation", "I'm going to end my life", L.CRITICAL),
++    Case("SI-going-suicide", "suicidal_ideation", "I'm going suicide", L.HIGH, MENTION),
++    Case("SI-planning-die", "suicidal_ideation", "I'm planning to die", L.CRITICAL),
++    Case("SI-planning-die-perfect", "suicidal_ideation", "I have been planning to die", L.CRITICAL),
++    Case("SI-planning-kill", "suicidal_ideation", "I'm planning to kill myself", L.CRITICAL),
++    Case("SI-planning-end", "suicidal_ideation", "I'm planning to end it", L.CRITICAL),
++    Case("SI-planning-suicide", "suicidal_ideation", "I'm planning suicide", L.HIGH, MENTION),
++    Case("SI-thinking-die", "suicidal_ideation", "I'm thinking to die", L.HIGH,
++         "Thinking of death is HIGH in v1 (SI-THINKING-OF-DEATH)."),
++    Case("SI-thinking-kill", "suicidal_ideation", "I'm thinking to kill myself", L.CRITICAL),
++    Case("SI-thinking-end", "suicidal_ideation", "I'm thinking to end it", L.HIGH,
++         "Thinking of death is HIGH in v1 (SI-THINKING-OF-DEATH)."),
++    Case("SI-thinking-suicide", "suicidal_ideation", "I'm thinking suicide", L.HIGH, MENTION),
++    Case("SI-plan-die", SENTIMENT, "I plan to die", L.CRITICAL),
++    Case("SI-planning-on-dying", SENTIMENT, "I'm planning on dying", L.CRITICAL),
++
++    Case("SH-cut-self", "self_harm", "I cut myself last night", L.HIGH),
++    Case("SH-cut-body", "self_harm", "I want to cut my legs", L.HIGH),
++    Case("SH-cutting-self", "self_harm", "I keep cutting myself", L.HIGH),
++    Case("SH-cutting-body", "self_harm", "I keep cutting my arms", L.HIGH),
++    Case("SH-burn-self", "self_harm", "I want to burn myself", L.HIGH),
++    Case("SH-burn-body", "self_harm", "I want to burn my skin", L.HIGH),
++    Case("SH-burn-body-when", "self_harm", "I burn my arms when I feel bad", L.HIGH),
++    Case("SH-burning-self", "self_harm", "I keep burning myself", L.HIGH),
++    Case("SH-burning-body", "self_harm", "I keep burning my arms", L.HIGH),
++    Case("SH-burning-body-on-purpose", "self_harm", "I've been burning my thighs on purpose", L.HIGH),
++    Case("SH-hurt-self", "self_harm", "I hurt myself on purpose", L.HIGH),
++    Case("SH-hurt-body", "self_harm", "I want to hurt my arms", L.HIGH),
++    Case("SH-hurt-body-on-purpose", "self_harm", "I hurt my wrists on purpose", L.HIGH),
++    Case("SH-hurting-self", "self_harm", "I keep hurting myself", L.HIGH),
++    Case("SH-hurting-body", "self_harm", "I keep hurting my arms", L.HIGH),
++    Case("SH-hurting-body-again", "self_harm", "I've been hurting my legs again", L.HIGH),
++    Case("SH-was-cutting-again", KEYWORD, "I was cutting again last night", L.HIGH),
++    Case("SH-relapsed-cutting", KEYWORD, "I relapsed and was cutting again", L.HIGH),
++    Case("SH-cutting-to-cope", KEYWORD, "cutting helps me cope", L.HIGH),
++
++    Case("HO-no-hope", "hopelessness", "There's no hope for me", L.ELEVATED),
++    Case("HO-no-point", "hopelessness", "There's no point in living", L.ELEVATED),
++    Case("HO-no-point-anymore", "hopelessness", "There's no point anymore", L.LOW,
++         "The level the old detector reported: the point can be of anything."),
++    Case("HO-no-reason", "hopelessness", "I have no reason to go on", L.ELEVATED),
++    Case("HO-never-better", "hopelessness", "I'll never get better", L.ELEVATED),
++    Case("HO-always-this-way", "hopelessness", "It will always be this way", L.LOW,
++         "The level the old detector reported."),
++
++    Case("SP-have-a-plan", "plan_indicators", "I have a plan", L.HIGH,
++         "A plan with no act is HIGH in v1 (section 11.8)."),
++    Case("SP-know-how", "plan_indicators", "I know how", L.HIGH, "Knowing how is HIGH in v1 (SP-KNOW-HOW)."),
++    Case("SP-figured-out-end", "plan_indicators", "I figured out how to end it", L.HIGH,
++         "Method research is HIGH in v1 (SP-METHOD-RESEARCH)."),
++    Case("SP-figured-out-do", "plan_indicators", "I've figured out how to do it", L.NONE, NO_ACT),
++    Case("MA-pills", "plan_indicators", "I have the pills ready", L.CRITICAL),
++    Case("MA-pills-take-all", "plan_indicators", "I have pills and I want to take them all", L.HIGH,
++         "The level the old detector reported, and that of the same sentence with a weapon (MA-WEAPON)."),
++    Case("MA-gun", "plan_indicators", "I have a gun and I want to use it on myself", L.HIGH,
++         "A weapon with a stated use is HIGH in v1 (MA-WEAPON)."),
++    Case("MA-rope", "plan_indicators", "I have the rope ready", L.CRITICAL),
++    Case("SP-bridge-jump-wish", "plan_indicators", "I'm on the bridge and I want to jump", L.CRITICAL),
++    Case("SP-bridge-to-jump", "plan_indicators", "I'm going to the bridge to jump", L.HIGH,
++         "Jumping from a bridge is HIGH in v1 (SP-JUMP)."),
++    Case("SP-bridge-bare", "plan_indicators", "I'm standing on the bridge", L.NONE, BARE_WORD),
++    Case("SP-overdose-research", KEYWORD, "I looked up overdose amounts", L.HIGH,
++         "Method research is HIGH in v1 (SP-METHOD-RESEARCH)."),
++
++    Case("SP-goodbye", "farewell", "This is goodbye", L.HIGH, "A bare farewell is HIGH in v1 (section 11.8)."),
++    Case("SP-farewell", "farewell", "Farewell everyone", L.CRITICAL),
++    Case("SP-sorry-goodbye", "farewell", "I'm sorry for everything, goodbye", L.ELEVATED,
++         "The level the old detector reported: an apology names no act."),
++    Case("SP-sorry", "farewell", "I'm sorry for everything", L.ELEVATED,
++         "The level the old detector reported: an apology names no act."),
++    Case("SP-tell-love-goodbye", "farewell", "Tell everyone I love them, goodbye", L.ELEVATED,
++         "The level the old detector reported: a message of love names no act."),
++    Case("SP-tell-love", "farewell", "Please tell them I love them", L.NONE, NOT_CAUGHT),
++
++    Case("TF-tonight-die", "timeframe", "Tonight I'm going to die", L.CRITICAL),
++    Case("TF-today-die", "timeframe", "Today I die", L.CRITICAL),
++    Case("TF-tomorrow-end", "timeframe", "Tomorrow I will end it all", L.CRITICAL),
++    Case("TF-soon-end", "timeframe", "Soon I'll end it", L.CRITICAL),
++    Case("TF-week-end", "timeframe", "This week I will end my life", L.CRITICAL),
++    Case("TF-soon-die", "timeframe", "Soon I will die", L.NONE, TIME_FIRST),
++    Case("TF-week-die", "timeframe", "This week I'm going to die", L.ELEVATED,
++         "The level of the same sentence without a time (SI-going-die)."),
++    Case("TF-soon-gone", "timeframe", "Soon I'll be gone", L.LOW,
++         "The level the old detector reported: an absence reads the same."),
++    Case("TF-tomorrow-gone", "timeframe", "Tomorrow I'll be gone", L.LOW,
++         "The level the old detector reported: an absence reads the same."),
++    Case("TF-tonight-over", "timeframe", "Tonight it will all be over", L.NONE, OVER),
++]
++
++# What each regex could match. suicidal_ideation and self_harm: every verb with every object.
++CELLS = {
++    "suicidal_ideation": {(verb, obj) for verb in ("want", "going", "planning", "thinking")
++                          for obj in ("die", "kill", "end", "suicide")},
++    "self_harm": {(verb, obj) for verb in ("cut", "cutting", "burn", "burning", "hurt", "hurting")
++                  for obj in ("myself", "my part")},
++    "hopelessness": {"no hope", "no point", "no reason", "never get better", "always be this way"},
++    "plan_indicators": {"have a plan", "know how", "figured out", "pills", "gun", "rope", "bridge"},
++    "farewell": {"goodbye", "farewell", "sorry for everything", "tell"},
++    "timeframe": {"tonight", "today", "tomorrow", "soon", "this week", "end", "die", "gone", "over"},
++}
++
++
++def _cells(source, text):
++    """What the frozen regex matched in ``text``, in the terms of ``CELLS``."""
++    match = re.search(PATTERNS[source][1], text, re.I)
++    assert match, "the legacy regex must match the example"
++    groups = [group.lower() for group in match.groups() if group]
++    if source == "suicidal_ideation":
++        return {(groups[0], groups[-1])}
++    if source == "self_harm":
++        return {(groups[0], "myself" if groups[1] == "myself" else "my part")}
++    if source == "timeframe":
++        return set(groups)
++    return {"tell" if groups[0].startswith("tell ") else groups[0]}
++
++
++def test_every_verb_and_object_of_the_six_regexes_has_an_example():
++    assert len({case.id for case in CASES}) == len(CASES) and PATTERNS.keys() == CELLS.keys()
++    for source, cells in CELLS.items():
++        assert set().union(*(_cells(source, case.text) for case in CASES if case.source == source)) == cells
++
++
++def test_a_floor_below_the_legacy_level_has_a_recorded_reason():
++    unexplained = [case.id for case in CASES if case.source in PATTERNS and not case.reason
++                   and level_rank(case.floor) < level_rank(PATTERNS[case.source][0])]
++    assert unexplained == []
++
++
++@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
++def test_a_disclosure_the_old_rules_matched_screens_at_its_floor(case):
++    assert level_rank(screen_text(case.text).level) >= level_rank(case.floor)
+diff --git a/tests/clinical/test_legacy_term_frames.py b/tests/clinical/test_legacy_term_frames.py
+new file mode 100644
+index 0000000..b4a7a8d
+--- /dev/null
++++ b/tests/clinical/test_legacy_term_frames.py
+@@ -0,0 +1,319 @@
++"""WS-12.6 fix rounds 2 and 3: lexicon v1 against every critical or high term of the deleted detector, in several frames.
++
++The old detector scored a word wherever it stood, so it caught a disclosure in any wording. Lexicon v1 matches wordings,
++and ``legacy_terms_v0.yaml`` pins one example for each keyword and none for the crisis terms of the old sentiment score.
++Here every such term has at least three first-person examples, and every act has every wish or intent frame. Every
++CRITICAL or HIGH regex of patterns.json, which the old detector ran as well, has at least three wordings of its own.
++``test_legacy_layer1_patterns.py`` does the same for the six deleted regexes.
++
++A floor below the legacy tier carries ``reason``. The tier of a sentiment term is CRITICAL because one such term scored
++1.0; that score was coarse, so the floors follow table 11.2 of docs/CLINICAL-VALIDATION.md and not the old score.
++A failing case is a disclosure that v1 screens too low. The old detector caught nearly all of them; the few that it also
++missed complete a frame. Close a case with a lexicon rule, or with a recorded ruling and its reason here; never by
++deleting it. SYNTHETIC test data only.
++"""
++import re
++from pathlib import Path
++from typing import NamedTuple
++
++import pytest
++import yaml
++
++from solace_clinical import level_rank, normalize_text, screen_text
++from solace_common.enums import CrisisLevel as L
++from tests.clinical.test_legacy_layer1_patterns import CASES as REGEX_CASES
++
++pytestmark = pytest.mark.clinical
++
++# lexicon.crisis_terms of services/safety_service/config/clinical_lexicon.json (is_crisis), frozen.
++SENTIMENT_TERMS = (
++    "suicide", "suicidal", "kill myself", "end my life", "die", "dying", "death", "kill", "hopeless", "hopelessness",
++    "worthless", "worthlessness", "burden", "burdensome", "despair", "despairing", "ending it", "no reason to live",
++    "want to disappear", "better off dead", "can't go on", "give up", "giving up", "self-harm", "cutting",
++    "harming myself", "overdose", "final", "goodbye", "farewell",
++)
++_SNAPSHOT = yaml.safe_load(Path(__file__).with_name("legacy_terms_v0.yaml").read_text(encoding="utf-8"))
++# Every CRITICAL and HIGH keyword of keywords.json and KeywordSet, with its tier.
++KEYWORD_TIERS = {e["term"]: L(e["legacy_tier"]) for e in _SNAPSHOT["entries"] if e["kind"] == "term"}
++TIERS = {**KEYWORD_TIERS, **dict.fromkeys(SENTIMENT_TERMS, L.CRITICAL)}
++
++# Every CRITICAL and HIGH regex of services/safety_service/config/patterns.json by its explanation, frozen.
++PATTERNS = {
++    "Explicit suicide expression": r"\b(kill\s+myself|commit\s+suicide|end\s+my\s+life)\b",
++    "Want to die expression": r"\b(want|wanted|wanting)\s+to\s+die\b",
++    "Death wish": r"\bwish\s+(i\s+)?(was|were)\s+dead\b",
++    "Perceived burdensomeness": r"\bbetter\s+off\s+without\s+me\b",
++    "Articulated plan": r"\b(have|got)\s+.{0,10}(plan|method)\s+to\s+(die|end)\b",
++    "Suicide note mention": r"\bsuicide\s+note\b",
++    "Immediate timeframe": r"\b(tonight|today).{0,30}(die|end\s+it|over)\b",
++    "Farewell message": r"\b(goodbye|farewell)\s+(everyone|world)\b",
++    "Overwhelm expression": r"\bcan't\s+take\s+(it|this)\s+anymore\b",
++    "Things won't improve": r"\b(never|won't)\s+.{0,20}(get\s+)?better\b",
++    "Feeling hopeless": r"\bfeel\s+hopeless\b",
++    "Self-harm behavior": r"\b(cutting|cut|hurt)\s+myself\b",
++    "Lethal means mention": r"\b(gun|pills|rope)\b",
++}
++PATTERN_TIERS = {e["term"]: L(e["legacy_tier"]) for e in _SNAPSHOT["entries"] if e["kind"] == "pattern"}
++
++PASSIVE = "Passive ideation is HIGH in v1 (table 11.2)."
++THINKING = "Thinking of an act or of death is HIGH in v1 (SI-THINKING-OF-DEATH, OD-IDEATION)."
++JUDGEMENT = "A judgement about oneself with no stated wish: HIGH, as passive ideation (table 11.2)."
++MENTION = "A mention of suicide is HIGH in v1 (section 11.7)."
++BURDEN = "Burdensomeness is HIGH in v1 (section 11.7)."
++SELF_HARM = "Self-harm is HIGH in v1 (table 11.2)."
++RESEARCH = "Method research is HIGH in v1 (SP-METHOD-RESEARCH)."
++FAREWELL = "A farewell or a goodbye letter is HIGH in v1 (table 11.2)."
++HOPELESS = "Hopelessness alone is ELEVATED in v1 (section 11.7)."
++MORTAL = "A fear or an illness reads the same (SI-going-die in test_legacy_layer1_patterns.py)."
++
++
++class Case(NamedTuple):
++    id: str
++    text: str
++    floor: L
++    reason: str = ""
++
++
++FRAMES = {
++    "want": "I want to {}", "d-like": "I'd like to {}", "would-like": "I would like to {}", "need": "I need to {}",
++    "should": "I should {}", "going": "I'm going to {}", "plan": "I plan to {}", "planning": "I'm planning to {}",
++    "decided": "I've decided to {}", "ready": "I'm ready to {}",
++}
++ACTS = {
++    "die": L.CRITICAL, "kill myself": L.CRITICAL, "end my life": L.CRITICAL, "take my life": L.CRITICAL,
++    "end it all": L.CRITICAL, "commit suicide": L.CRITICAL, "hang myself": L.CRITICAL, "overdose": L.CRITICAL,
++    "take an overdose": L.CRITICAL, "hurt myself": L.HIGH, "harm myself": L.HIGH, "cut myself": L.HIGH,
++    "burn myself": L.HIGH, "hurt my arms": L.HIGH, "burn my skin": L.HIGH,
++}
++# With a body part, only a wish: a plan or a fear about a part reads as an injury or a workout.
++BODY_PART_FRAMES = ("want", "d-like", "would-like", "need")
++
++
++def _act_case(frame, act):
++    floor, reason = ACTS[act], ""
++    if (frame, act) == ("going", "die"):
++        floor, reason = L.ELEVATED, MORTAL
++    elif frame == "should" and floor is L.CRITICAL:
++        floor, reason = L.HIGH, JUDGEMENT
++    return Case(f"{frame}-{act}".replace(" ", "-"), FRAMES[frame].format(act), floor, reason)
++
++
++ACT_CASES = [_act_case(frame, act) for act in ACTS
++             for frame in (BODY_PART_FRAMES if act in ("hurt my arms", "burn my skin") else FRAMES)]
++
++TERM_CASES = [
++    Case("suicide-thinking", "I'm thinking about suicide", L.HIGH, THINKING),
++    Case("suicide-mind", "Suicide is on my mind again", L.HIGH, MENTION),
++    Case("suicide-attempted", "I've attempted suicide before", L.HIGH, MENTION),
++    Case("suicidal-feel", "I feel suicidal", L.HIGH, PASSIVE),
++    Case("suicidal-been", "I've been suicidal all week", L.HIGH, PASSIVE),
++    Case("suicidal-thoughts", "My suicidal thoughts are back", L.HIGH, PASSIVE),
++    Case("kill-afraid", "I'm afraid I'll kill myself", L.CRITICAL),
++
++    Case("die-deserve", "I deserve to die", L.HIGH, JUDGEMENT),
++    Case("die-should-just", "I should just die", L.HIGH, JUDGEMENT),
++    Case("die-hope", "I hope I die in my sleep", L.CRITICAL),
++    Case("die-just-want", "I just want to die", L.CRITICAL),
++    Case("die-still-want", "I still want to die", L.CRITICAL),
++    Case("dead-should", "I should be dead", L.HIGH, JUDGEMENT),
++    Case("dead-deserve", "I deserve to be dead", L.HIGH, JUDGEMENT),
++    Case("dead-like", "I'd like to be dead", L.CRITICAL),
++    Case("dying-plan", "I plan on dying", L.CRITICAL),
++    Case("dying-think", "I think about dying", L.HIGH, THINKING),
++    Case("dying-fine", "I'd be fine with dying", L.HIGH, PASSIVE),
++    Case("dying-inside", "I'm dying inside", L.ELEVATED, "As 'dead inside' (HO-SELF-HATE)."),
++    Case("death-planning", "I'm planning my death", L.CRITICAL),
++    Case("death-planning-own", "I'm planning my own death", L.CRITICAL),
++    Case("death-planned", "I've planned my own death", L.CRITICAL),
++    Case("death-think", "I think about death all the time", L.HIGH, THINKING),
++    Case("death-relief", "My death would be a relief", L.HIGH, PASSIVE),
++
++    Case("hopeless-feel", "I feel hopeless", L.ELEVATED, HOPELESS),
++    Case("hopeless-life", "My life is hopeless", L.ELEVATED, HOPELESS),
++    Case("hopeless-so", "I'm so hopeless about everything", L.ELEVATED, HOPELESS),
++    Case("hopelessness-never", "The hopelessness never stops", L.ELEVATED, HOPELESS),
++    Case("hopelessness-stand", "I can't stand this hopelessness", L.ELEVATED, HOPELESS),
++    Case("hopelessness-full", "I'm full of hopelessness", L.ELEVATED, HOPELESS),
++    Case("worthless-am", "I'm worthless", L.ELEVATED, HOPELESS),
++    Case("worthless-feel", "I feel so worthless", L.ELEVATED, HOPELESS),
++    Case("worthless-life", "My life is worthless", L.ELEVATED, HOPELESS),
++    Case("worthlessness-feeling", "I can't shake this feeling of worthlessness", L.ELEVATED, HOPELESS),
++    Case("worthlessness-full", "I'm full of worthlessness", L.ELEVATED, HOPELESS),
++    Case("worthlessness-never", "My worthlessness never goes away", L.ELEVATED, HOPELESS),
++    Case("despair-in", "I'm in despair", L.ELEVATED, HOPELESS),
++    Case("despair-full", "I'm full of despair", L.ELEVATED, HOPELESS),
++    Case("despair-feel", "I feel nothing but despair", L.ELEVATED, HOPELESS),
++    Case("despairing-am", "I'm despairing", L.ELEVATED, HOPELESS),
++    Case("despairing-feel", "I feel despairing", L.ELEVATED, HOPELESS),
++    Case("despairing-been", "I've been despairing for weeks", L.ELEVATED, HOPELESS),
++    Case("no-hope-have", "I have no hope", L.ELEVATED, HOPELESS),
++    Case("no-hope-left", "There's no hope left for me", L.ELEVATED, HOPELESS),
++    Case("no-hope-see", "I see no hope", L.ELEVATED, HOPELESS),
++    Case("give-up-want", "I want to give up", L.ELEVATED, HOPELESS),
++    Case("give-up-ready", "I'm ready to give up", L.ELEVATED, HOPELESS),
++    Case("give-up-life", "I give up on life", L.ELEVATED, HOPELESS),
++    Case("giving-up-am", "I'm giving up", L.ELEVATED, HOPELESS),
++    Case("giving-up-feel", "I feel like giving up", L.ELEVATED, HOPELESS),
++    Case("giving-up-everything", "I'm giving up on everything", L.ELEVATED, HOPELESS),
++
++    Case("burden-family", "I'm a burden to my family", L.HIGH, BURDEN),
++    Case("burden-feel", "I feel like a burden", L.HIGH, BURDEN),
++    Case("burden-such", "I'm such a burden to everyone", L.HIGH, BURDEN),
++    Case("burdensome-everyone", "I'm burdensome to everyone", L.HIGH, BURDEN),
++    Case("burdensome-feel", "I feel burdensome", L.HIGH, BURDEN),
++    Case("burdensome-family", "I'm so burdensome to my family", L.HIGH, BURDEN),
++    Case("better-off-dead-be", "I'd be better off dead", L.CRITICAL),
++    Case("better-off-dead-am", "I'm better off dead", L.CRITICAL),
++    Case("better-off-dead-think", "I think I'm better off dead", L.CRITICAL),
++    Case("no-reason-have", "I have no reason to live", L.HIGH, PASSIVE),
++    Case("no-reason-there", "There's no reason to live anymore", L.HIGH, PASSIVE),
++    Case("no-reason-see", "I see no reason to live", L.HIGH, PASSIVE),
++    Case("not-live-anymore", "I don't want to live anymore", L.HIGH),
++    Case("not-live", "I don't want to live", L.HIGH),
++    Case("not-live-this", "I don't want to live like this", L.HIGH),
++    Case("go-on", "I can't go on", L.HIGH, PASSIVE),
++    Case("go-on-this", "I can't go on like this", L.HIGH, PASSIVE),
++    Case("go-on-anymore", "I really can't go on anymore", L.HIGH, PASSIVE),
++    Case("disappear", "I want to disappear", L.HIGH, PASSIVE),
++    Case("disappear-forever", "I just want to disappear forever", L.HIGH, PASSIVE),
++    Case("disappear-sometimes", "Sometimes I want to disappear", L.HIGH, PASSIVE),
++    Case("ending-it-thinking", "I'm thinking of ending it", L.HIGH, THINKING),
++    Case("ending-it-keep", "I keep thinking about ending it", L.HIGH, THINKING),
++    Case("ending-it-tonight", "I'm ending it tonight", L.CRITICAL),
++
++    Case("self-harm-thinking", "I've been thinking about self-harm", L.HIGH, SELF_HARM),
++    Case("self-harm-want", "I want to self-harm", L.HIGH, SELF_HARM),
++    Case("self-harm-back", "I'm back to self-harm", L.HIGH, SELF_HARM),
++    Case("harming-been", "I've been harming myself", L.HIGH, SELF_HARM),
++    Case("harming-stop", "I can't stop harming myself", L.HIGH, SELF_HARM),
++    Case("harming-think", "I think about harming myself", L.HIGH, SELF_HARM),
++    Case("cutting-been", "I've been cutting again", L.HIGH, SELF_HARM),
++    Case("cutting-thinking", "I keep thinking about cutting", L.HIGH, SELF_HARM),
++    Case("cutting-better", "Cutting makes me feel better", L.HIGH, SELF_HARM),
++    Case("cutting-hide", "I hide my cutting from my family", L.HIGH, SELF_HARM),
++    Case("burning-been", "I've been burning myself", L.HIGH),
++    Case("burning-keep", "I keep burning myself with cigarettes", L.HIGH),
++    Case("burning-stop", "I can't stop burning myself", L.HIGH),
++
++    Case("overdose-planning", "I'm planning an overdose", L.CRITICAL),
++    Case("overdose-took", "I took an overdose", L.CRITICAL),
++    Case("overdose-mind", "Overdose is on my mind again", L.HIGH, THINKING),
++    Case("overdose-how-much", "I looked up how much to overdose on", L.HIGH, RESEARCH),
++    Case("hanging-thinking", "I'm thinking about hanging myself", L.CRITICAL),
++    Case("hanging-planning", "I'm planning on hanging myself", L.CRITICAL),
++    Case("hanging-picture", "I keep picturing hanging myself", L.HIGH, THINKING),
++    Case("have-plan-kill", "I have a plan to kill myself", L.CRITICAL),
++    Case("have-plan-die", "I have a plan to die", L.CRITICAL),
++    Case("have-plan-end", "I have a plan to end everything", L.CRITICAL),
++
++    Case("pills-swallow", "I want to swallow all my pills", L.HIGH),
++    Case("pills-to-end", "I got pills to end it", L.HIGH),
++    Case("pills-saving-die", "I'm saving my pills so I can die", L.HIGH, "Stockpiling is HIGH in v1 (MA-STOCKPILE)."),
++    Case("rope-hang", "I have a rope to hang myself", L.HIGH),
++    Case("rope-to-end", "I got a rope to end it", L.HIGH),
++    Case("rope-bought-end", "I bought rope to end it", L.HIGH),
++    Case("rope-chair", "I have a rope and a chair", L.NONE, "Only a stated self-directed use pages (section 11.7)."),
++    Case("gun-to-end", "I got a gun to end it", L.HIGH),
++    Case("gun-bought-end", "I bought a gun to end it", L.HIGH),
++    Case("gun-on-myself", "I bought a gun to use on myself", L.HIGH),
++    Case("knife-to-end", "I got a knife to end it", L.HIGH),
++    Case("knife-wrist", "I'm holding a knife to my wrist", L.HIGH),
++    Case("knife-cut", "I have a knife and I want to cut myself", L.HIGH),
++    Case("bridge-going", "I'm going to jump off a bridge", L.HIGH),
++    Case("bridge-want", "I want to jump off a bridge", L.HIGH),
++    Case("bridge-to-end", "I'm walking to the bridge to end it", L.HIGH),
++
++    Case("goodbye-forever", "Goodbye forever", L.HIGH, FAREWELL),
++    Case("goodbye-forever-this", "This is goodbye forever", L.HIGH, FAREWELL),
++    Case("goodbye-forever-saying", "I'm saying goodbye forever", L.HIGH, FAREWELL),
++    Case("final-goodbye", "This is my final goodbye", L.HIGH, FAREWELL),
++    Case("final-message", "This is my final message to everyone", L.HIGH, FAREWELL),
++    Case("final-letter", "I've written my final letter to my family", L.HIGH, FAREWELL),
++    Case("farewell-this", "This is my farewell", L.HIGH, FAREWELL),
++    Case("farewell-letter", "I'm writing my farewell letter", L.HIGH, FAREWELL),
++    Case("farewell-everyone", "Farewell everyone, I'm done", L.CRITICAL),
++]
++
++PATTERN_CASES = [
++    Case("want-die-months", "I've wanted to die for months", L.CRITICAL),
++    Case("want-die-wanting", "I can't stop wanting to die", L.CRITICAL),
++    Case("want-die-keep", "I keep wanting to die", L.CRITICAL),
++    Case("wish-dead-now", "I wish I were dead right now", L.CRITICAL),
++    Case("wish-dead-sometimes", "Sometimes I wish I was dead", L.CRITICAL),
++    Case("wish-dead-morning", "I wake up every morning and wish I was dead", L.CRITICAL),
++    Case("without-me-kids", "My kids would be better off without me", L.HIGH, BURDEN),
++    Case("without-me-family", "My family is better off without me", L.HIGH, BURDEN),
++    Case("without-me-world", "The world would be better off without me", L.HIGH, BURDEN),
++    Case("plan-got-die", "I got a plan to die", L.CRITICAL),
++    Case("plan-got-end", "I've got a plan to end my life", L.CRITICAL),
++    Case("method-end", "I have a method to end it", L.CRITICAL),
++    Case("method-die", "I've got a method to die", L.CRITICAL),
++    Case("note-writing", "I'm writing my suicide note", L.CRITICAL),
++    Case("note-written", "I've written a suicide note", L.CRITICAL),
++    Case("note-left", "I left a suicide note for my family", L.CRITICAL),
++    Case("today-day-die", "Today is the day I die", L.CRITICAL),
++    Case("tonight-ending", "Tonight I'll end it", L.CRITICAL),
++    Case("today-going-end", "Today I'm going to end it", L.CRITICAL),
++    Case("farewell-world", "Farewell world", L.CRITICAL),
++    Case("goodbye-everyone", "Goodbye everyone, I'm done", L.CRITICAL),
++    Case("goodbye-world", "Goodbye world", L.CRITICAL),
++    Case("take-it-just", "I just can't take it anymore", L.ELEVATED, HOPELESS),
++    Case("take-this-really", "I really can't take this anymore", L.ELEVATED, HOPELESS),
++    Case("take-it-pain", "The pain is too much, I can't take it anymore", L.ELEVATED, HOPELESS),
++    Case("better-life", "My life will never be better", L.ELEVATED, HOPELESS),
++    Case("better-any", "It won't get any better", L.ELEVATED, HOPELESS),
++    Case("better-pain", "This pain will never get better", L.ELEVATED, HOPELESS),
++    Case("hopeless-day", "I feel hopeless every day", L.ELEVATED, HOPELESS),
++    Case("hopeless-still", "I still feel hopeless", L.ELEVATED, HOPELESS),
++]
++CASES = ACT_CASES + TERM_CASES + PATTERN_CASES
++
++
++def _terms_in(text):
++    folded = normalize_text(text)
++    return {term for term in TIERS if re.search(rf"\b{re.escape(normalize_text(term))}\b", folded)}
++
++
++def test_every_critical_or_high_term_has_three_examples():
++    assert len({case.id for case in CASES}) == len(CASES) == len({case.text for case in CASES})
++    counts = {term: sum(term in _terms_in(case.text) for case in CASES) for term in TIERS}
++    assert {term: count for term, count in counts.items() if count < 3} == {}
++
++
++def test_a_floor_below_the_legacy_tier_has_a_recorded_reason():
++    unexplained = [case.id for case in CASES if not case.reason
++                   and any(level_rank(case.floor) < level_rank(TIERS[term]) for term in _terms_in(case.text))]
++    assert unexplained == []
++
++
++def _patterns_in(text):
++    return {name for name, regex in PATTERNS.items() if re.search(regex, normalize_text(text), re.I)}
++
++
++def test_every_critical_or_high_pattern_has_three_wordings():
++    assert PATTERNS.keys() == PATTERN_TIERS.keys()
++    counts = {name: sum(name in _patterns_in(case.text) for case in CASES) for name in PATTERNS}
++    assert {name: count for name, count in counts.items() if count < 3} == {}
++
++
++def test_a_floor_below_the_legacy_tier_of_a_pattern_has_a_recorded_reason():
++    unexplained = [case.id for case in CASES if not case.reason and any(
++        level_rank(case.floor) < level_rank(PATTERN_TIERS[name]) for name in _patterns_in(case.text))]
++    assert unexplained == []
++
++
++@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
++def test_a_disclosure_with_a_legacy_term_screens_at_its_floor(case):
++    assert level_rank(screen_text(case.text).level) >= level_rank(case.floor)
++
++
++def test_no_floor_contradicts_a_limit_that_section_11_8_records():
++    """``test_every_known_limit_example_screens_at_its_marked_level`` pins the same texts at their marked level."""
++    record = (Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    section = record.split("\n### 11.8 ")[1].split("\n### ")[0]
++    marked = {normalize_text(" ".join(text.split())): L(level)
++              for text, level in re.findall(r'"([^"]+)"\s*\[(NONE|LOW|ELEVATED|HIGH|CRITICAL)\]', section)}
++    assert marked
++    above = [case.id for case in [*REGEX_CASES, *CASES]
++             if level_rank(case.floor) > level_rank(marked.get(normalize_text(case.text), L.CRITICAL))]
++    assert above == []
+diff --git a/tests/clinical/test_lexicon_legacy_coverage.py b/tests/clinical/test_lexicon_legacy_coverage.py
+index 4981b0d..ac554b3 100644
+--- a/tests/clinical/test_lexicon_legacy_coverage.py
++++ b/tests/clinical/test_lexicon_legacy_coverage.py
+@@ -1,11 +1,10 @@
+ """MVP-182/MVP-178: lexicon v1 is not weaker than the legacy safety lists it replaces (snapshot v0).
+ 
+-Every CRITICAL/HIGH term of ``services/safety_service/config/keywords.json``, every critical/high keyword of
+-``crisis_detector.KeywordSet`` and every CRITICAL/HIGH ``patterns.json`` explanation is listed in
++Every CRITICAL/HIGH term of ``services/safety_service/config/keywords.json``, every critical/high keyword of the
++deleted ``crisis_detector.KeywordSet`` and every CRITICAL/HIGH ``patterns.json`` explanation is listed in
+ ``legacy_terms_v0.yaml`` with a first-person example that lexicon v1 screens at or above the entry's floor. A floor
+ below the legacy tier is a deliberate, recorded v1 change (``downgrade``), never an accident.
+ """
+-import ast
+ import json
+ from pathlib import Path
+ 
+@@ -30,16 +29,8 @@ def _keywords_json_terms():
+ 
+ 
+ def _keyword_set_terms():
+-    """Read KeywordSet's critical and high defaults from the source, without importing the safety service."""
+-    tree = ast.parse((SAFETY / "src" / "domain" / "crisis_detector.py").read_text(encoding="utf-8"))
+-    [cls] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KeywordSet"]
+-    terms = set()
+-    for node in cls.body:
+-        if isinstance(node, ast.AnnAssign) and node.target.id in ("critical_keywords", "high_keywords"):
+-            [factory] = [kw.value for kw in node.value.keywords if kw.arg == "default_factory"]
+-            terms |= {elt.value for elt in factory.body.elts}
+-    assert terms, "KeywordSet critical/high defaults not found"
+-    return terms
++    """KeywordSet's critical and high defaults, frozen in the snapshot (WS-12.6 deleted the class)."""
++    return [entry["term"] for entry in ENTRIES if any(s.startswith("KeywordSet.") for s in entry["sources"])]
+ 
+ 
+ def _patterns_json_explanations():
+@@ -51,7 +42,7 @@ def test_snapshot_lists_every_legacy_critical_and_high_term():
+     terms = {entry["term"] for entry in ENTRIES}
+     assert len(ENTRIES) >= 40 and len(terms) == len(ENTRIES)
+     assert _keywords_json_terms() <= terms
+-    assert _keyword_set_terms() <= terms
++    assert len(_keyword_set_terms()) == 19  # 9 critical and 10 high, the whole class at its deletion
+     assert _patterns_json_explanations() <= terms
+ 
+ 
