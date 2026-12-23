@@ -1,0 +1,516 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.8-report.md b/docs/mvp/exec-state/reports/WS-09.8-report.md
+new file mode 100644
+index 0000000..106b093
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.8-report.md
+@@ -0,0 +1,68 @@
++# WS-09.8 report: retired keys, rotation without data loss (MVP-351)
++
++Base tree `01acd8752d57e0886132c978bffa180a53d3410a`. Head tree: printed by the `WS-09.8:head` checkpoint (`snapshots/snapshots.log`).
++
++## Files
++- `src/solace_security/phi_codec.py`: `PHICodec.from_settings` adds the retired keys to the keyring; new private `_parse_retired_keys` and `_refuse_duplicate_ids`; rotation steps in the module docstring. No public signature changed.
++- `src/solace_security/encryption.py`: `EncryptionSettings.retired_keys_json` (`ENCRYPTION_RETIRED_KEYS_JSON`, default `{}`); the docstring says that `enable_key_rotation` and `key_rotation_days` are advisory and that the search salt never rotates.
++- `tests/solace_security/test_mvp_351_codec_rotation.py` (new): the brief's tests plus the readiness addenda, 81 cases.
++
++## RED
++The final test file against the base sources (on a copy): 66 failed, 15 passed.
++- 4 x `PHIDecryptError: unknown key id k1` (the data loss of MVP-351)
++- 61 x `DID NOT RAISE PHIConfigError`
++- 1 x `'EncryptionSettings' object has no attribute 'retired_keys_json'`
++
++The 15 that pass on the base are the 12 blank-value cases, the missing retired key, "retired keys only decrypt" and the unchanged search hash. They guard behaviour that must stay.
++
++## GREEN
++- `test_mvp_351_codec_rotation.py`: 81 passed.
++- Mutations on a copy: 19 of 19 killed, unchanged control green. They cover blank value, duplicate id, overlap, the strict rule, error text, chained error, and dropped keys.
++- `ruff check` is clean on the three files.
++
++## Regression
++- `tests/solace_security`: 3935 passed.
++- `tests/bootstrap`: 383 passed, 23 skipped (the same count as in WS-09.7).
++- `tests/integration`: 297 passed.
++- `tests/deploy`: 229 passed, 23 skipped. The skip reasons were not looked at.
++
++## Proposed rulings
++1. A blank or whitespace value means no retired key, in strict too. - `docker-compose.yml` passes the empty string when no key is retired, so the brief's `json.loads` would stop every PHI service. - Cost if wrong: one line.
++2. The same retired id twice is a config error, also when both keys are equal. - `json.loads` keeps the last one, and the rows of the other key cannot be read, without a sign. - Cost if wrong: one check to remove.
++3. The map is checked when the codec is built, not when the settings are built. - The legacy encryptor in safety-service builds the same settings and uses no retired key. - Cost if wrong: a bad map shows up only at the codec load (WS-04.8), not earlier.
++4. No message says which entry is wrong. - A swapped id and key puts the key in the id place, and a raw 32-character key can look like a valid id. - Cost if wrong: the operator checks each entry by hand.
++
++## Hand-offs
++- WS-04.8: no new call. A bad map surfaces as `PHIConfigError` from `get_phi_codec(strict=...)`; the text is safe to log.
++- WS-03 (rotation runbook, D-07):
++  - A new master key always needs a new key id. The code cannot see a new key under the old id; the old rows then fail with "ciphertext authentication failed".
++  - Remove a retired pair only when no stored row (backups included) carries `enc:v1:<id>:`.
++  - For a rolling deployment, first give every instance the new pair in `ENCRYPTION_RETIRED_KEYS_JSON` (decrypt-only), then switch the active key. Otherwise an instance that still runs with the old settings cannot read new rows.
++  - `ENCRYPTION_SEARCH_HASH_SALT` never rotates.
++- WS-12.12 and the runbook: the legacy `Encryptor` / `FieldEncryptor` (still activated in `services/safety_service/src/main.py` through `configure_phi_encryption`) knows only the active master key and ignores retired keys. Any row it wrote cannot be read after a rotation. Do not rotate before those rows are moved to the codec, or confirmed absent.
++
++## Not verified
++- No rotation was run on a live stack or database, and no service uses the codec yet.
++- Whether any legacy-encrypted row exists in a deployed database.
++- Types: `mypy` was not run (WS-09.7 found it is not in the venv).
++
++## Fix round 1
++
++**WS-09.8-R0-CRITICAL-1: closed.** `ENCRYPTION_RETIRED_KEYS_JSON` may no longer repeat a master key under another id, in strict and in lax. `_parse_retired_keys` now gets the active master key and compares the decoded bytes, so hex, upper-case hex, `base64:` and (lax) raw spellings of one key count as equal. Two messages, neither with an id or value:
++- "holds the active master key: a retired id needs its own old key"
++- "holds the same master key twice: each retired id needs its own old key"
++
++Files: `phi_codec.py` and `test_mvp_351_codec_rotation.py`. `encryption.py` did not change in this round.
++
++**RED:** 18 new cases on the round 0 code: 18 failed (all `DID NOT RAISE PHIConfigError`), 81 passed.
++**GREEN:** `test_mvp_351_codec_rotation.py` 99 passed; `test_mvp_055_phi_codec.py` 108 passed. 7 of 7 mutations of the new checks killed on a copy, unchanged control green. `ruff check` and `ruff format` are clean on both files.
++**Regression:**
++- `tests/solace_security`: 3952 passed, 1 failed: `test_ws09_f3_escaped_phi.py::test_a_long_line_is_scanned_in_linear_time[form-pluses-twelve]`. It is a time limit on `phi_protection.py`, which this task does not touch; the machine had a load of about 8. Re-run of that file once, after two minutes: 1320 passed. The full suite was not run again.
++- `tests/bootstrap`: 383 passed, 23 skipped.
++- `tests/integration` and `tests/deploy` were not run again. No file in them names `phi_codec`.
++
++**Proposed rulings**
++5. A key id cannot be renamed while its master key stays. - It looks like a rotation, but the old key still protects every new row; a warning would be missed. - Cost if wrong: one check to relax; until then a rename needs a new key.
++6. The check is in `from_settings`, not in the `PHICodec` constructor. - The WS-09.7 test `test_mvp_055_key_ids_do_not_share_a_data_key` builds one key under two ids on purpose, and services build the codec only from settings. - Cost if wrong: code that calls the constructor directly is not checked.
++
++**Still not detected** (for the runbook, WS-03): a wrong old key that differs from every other key, and a new master key under the unchanged active id. Nothing at start can show either; the old rows fail with "ciphertext authentication failed".
+diff --git a/src/solace_security/encryption.py b/src/solace_security/encryption.py
+index fc905c5..3e54da9 100644
+--- a/src/solace_security/encryption.py
++++ b/src/solace_security/encryption.py
+@@ -99,6 +99,11 @@ class EncryptionSettings(BaseSettings):
+     ``base64:<base64 of 32 bytes>``; a raw 32-character value is accepted only outside
+     staging/production (see ``parse_master_key``). The decoded bytes are exposed as
+     ``master_key_bytes``.
++
++    Rotation is by key id and applies to the PHI codec (``phi_codec``) only: set a new master_key
++    with a new key_id and move the old pair into retired_keys_json, or the old rows cannot be read.
++    ``enable_key_rotation`` and ``key_rotation_days`` are advisory: nothing rotates a key on a
++    schedule. ``search_hash_salt`` never rotates: a new salt breaks every stored search hash.
+     """
+ 
+     master_key: SecretStr = Field(
+@@ -120,8 +125,15 @@ class EncryptionSettings(BaseSettings):
+         pattern=r"^[A-Za-z0-9_-]{1,32}$",
+         description="Id of the active master key, stored in every PHI codec envelope. Set via ENCRYPTION_KEY_ID env var.",
+     )
+-    enable_key_rotation: bool = Field(default=True)
+-    key_rotation_days: int = Field(default=90)
++    retired_keys_json: SecretStr = Field(
++        default=SecretStr("{}"),
++        description=(
++            "JSON object {key_id: master key} of retired keys, decrypt-only; blank means none. Checked when "
++            "the PHI codec is built. Set via ENCRYPTION_RETIRED_KEYS_JSON env var."
++        ),
++    )
++    enable_key_rotation: bool = Field(default=True, description="Advisory only; see the class docstring.")
++    key_rotation_days: int = Field(default=90, description="Advisory only; see the class docstring.")
+     # hide_input_in_errors: defence in depth for str()/repr() of any ValidationError built from
+     # this model; __init__ below keeps the ValidationError (whose errors()/json() still carry
+     # the input, i.e. the key material) from escaping at all.
+diff --git a/src/solace_security/phi_codec.py b/src/solace_security/phi_codec.py
+index ed0a4ac..ba4852e 100644
+--- a/src/solace_security/phi_codec.py
++++ b/src/solace_security/phi_codec.py
+@@ -10,6 +10,12 @@ A stored value is ``enc:v1:<key_id>:<base64url(nonce || ciphertext || tag), no p
+ always ``table.column``: field and owner are authenticated, so a value copied to another column or
+ another user's row does not decrypt.
+ 
++Rotation is by key id (MVP-351): set a new ``ENCRYPTION_MASTER_KEY`` with a new ``ENCRYPTION_KEY_ID``
++and move the old pair into ``ENCRYPTION_RETIRED_KEYS_JSON`` (``{key_id: master_key}``). Retired keys only
++decrypt; a pair may be removed only when no stored row carries its id. One master key under two ids is
++refused, so an id cannot be renamed without a new key. ``ENCRYPTION_SEARCH_HASH_SALT`` does not rotate:
++a new salt breaks every stored search hash.
++
+ No exception raised here carries a plaintext, key, salt or ciphertext value, in its text or in its
+ exception chain. A ``PHIDecryptError`` means the row could not be read; callers must let it surface
+ and never turn it into an empty result.
+@@ -20,6 +26,7 @@ from __future__ import annotations
+ import base64
+ import hashlib
+ import hmac
++import json
+ import os
+ import re
+ import threading
+@@ -43,6 +50,7 @@ from solace_security.production_guards import is_strict_environment
+ 
+ MIN_SEARCH_SALT_SIZE = 16
+ 
++_RETIRED_KEYS_VAR = "ENCRYPTION_RETIRED_KEYS_JSON"
+ _PREFIX = "enc:v1:"
+ _KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
+ _ENVELOPE_PATTERN = re.compile(r"enc:v1:([A-Za-z0-9_-]{1,32}):([A-Za-z0-9_-]+)")
+@@ -64,6 +72,69 @@ def _derive_data_key(master: bytes, key_id: str) -> bytes:
+     ).derive(master)
+ 
+ 
++def _refuse_duplicate_ids(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    """``object_pairs_hook``: plain ``json.loads`` keeps the last duplicate and loses the other key."""
++    result = dict(pairs)
++    if len(result) != len(pairs):
++        raise PHIConfigError(f"{_RETIRED_KEYS_VAR} holds the same key id twice")
++    return result
++
++
++def _parse_retired_keys(
++    text: str, *, active_key_id: str, active_master: bytes, strict: bool
++) -> dict[str, bytes]:
++    """Decode ``ENCRYPTION_RETIRED_KEYS_JSON``; blank means no retired key.
++
++    A key repeated under another id is refused: the new key was pasted over the old one, whose rows
++    are then unreadable, or only the id was changed and the master key was never rotated.
++
++    No message quotes an id or a value, and nothing is raised inside an ``except`` block:
++    ``JSONDecodeError`` keeps the whole document in ``.doc``.
++    """
++    if not text.strip():
++        return {}
++    try:
++        entries = json.loads(text, object_pairs_hook=_refuse_duplicate_ids)
++        valid_json = True
++    except (ValueError, RecursionError):
++        valid_json = False
++    if not valid_json:
++        raise PHIConfigError(f"{_RETIRED_KEYS_VAR} is not valid JSON")
++    if not isinstance(entries, dict):
++        raise PHIConfigError(f"{_RETIRED_KEYS_VAR} must be a JSON object of key id to master key")
++    keys: dict[str, bytes] = {}
++    for key_id, value in entries.items():
++        if not _KEY_ID_PATTERN.fullmatch(key_id):
++            raise PHIConfigError(
++                f"{_RETIRED_KEYS_VAR} holds an invalid key id: it must match ^[A-Za-z0-9_-]{{1,32}}$"
++            )
++        if key_id == active_key_id:
++            raise PHIConfigError(
++                f"{_RETIRED_KEYS_VAR} holds the active key id: a new master key needs a new ENCRYPTION_KEY_ID"
++            )
++        master = None
++        if isinstance(value, str):
++            try:
++                master = parse_master_key(value, strict=strict)
++            except ValueError:
++                pass  # its text names ENCRYPTION_MASTER_KEY, the wrong variable to repair
++        if master is None:
++            raise PHIConfigError(
++                f"{_RETIRED_KEYS_VAR} holds an invalid master key: use 64 hex characters or 'base64:' "
++                "followed by base64 of 32 bytes (a raw 32-character value only in development and test)"
++            )
++        if master == active_master:
++            raise PHIConfigError(
++                f"{_RETIRED_KEYS_VAR} holds the active master key: a retired id needs its own old key"
++            )
++        if master in keys.values():
++            raise PHIConfigError(
++                f"{_RETIRED_KEYS_VAR} holds the same master key twice: each retired id needs its own old key"
++            )
++        keys[key_id] = master
++    return keys
++
++
+ def _utf8(text: str, what: str) -> bytes:
+     """Encode ``text``; the UnicodeEncodeError, which holds the whole text, does not escape."""
+     try:
+@@ -143,9 +214,16 @@ class PHICodec:
+         except ValueError as exc:
+             failure = str(exc)  # both raise a fixed text that never holds the value
+         else:
++            # Parsed here and not in the settings, which the legacy encryptor builds too.
++            retired = _parse_retired_keys(
++                settings.retired_keys_json.get_secret_value(),
++                active_key_id=settings.key_id,
++                active_master=master,
++                strict=strict,
++            )
+             return cls(
+                 active_key_id=settings.key_id,
+-                keys={settings.key_id: master},
++                keys={settings.key_id: master} | retired,
+                 search_salt=search_salt,
+                 allow_plaintext=not strict,
+             )
+diff --git a/tests/solace_security/test_mvp_351_codec_rotation.py b/tests/solace_security/test_mvp_351_codec_rotation.py
+new file mode 100644
+index 0000000..8c34ec7
+--- /dev/null
++++ b/tests/solace_security/test_mvp_351_codec_rotation.py
+@@ -0,0 +1,281 @@
++"""MVP-351: rotating ENCRYPTION_MASTER_KEY keeps old rows readable through key ids and retired keys."""
++
++from __future__ import annotations
++
++import base64
++import json
++import traceback
++import uuid
++
++import pytest
++
++from solace_security.encryption import EncryptionSettings, create_encryptor
++from solace_security.phi_codec import (
++    PHICodec,
++    PHIConfigError,
++    PHIDecryptError,
++    get_phi_codec,
++    reset_phi_codec,
++)
++
++M1 = "11" * 32
++M2 = "22" * 32
++M3 = "33" * 32
++M1_BASE64 = "base64:" + base64.b64encode(bytes.fromhex(M1)).decode()
++M2_BASE64 = "base64:" + base64.b64encode(bytes.fromhex(M2)).decode()
++MIXED = "ab" * 32
++RAW = "raw-key-for-tests-of-32-bytes!!!"
++RAW_LIKE_AN_ID = "raw_key_for_tests_of_32_bytes_ok"
++SALT = "search-salt-for-tests-0123456789"
++OWNER = uuid.UUID("11111111-2222-4333-8444-555555555555")
++FIELD = "therapy_sessions.notes"
++RETIRED = "ENCRYPTION_RETIRED_KEYS_JSON"
++
++
++def _settings(**kwargs):
++    return EncryptionSettings(_env_file=None, search_hash_salt=SALT, **kwargs)
++
++
++def _rotated(retired, *, strict=True):
++    return PHICodec.from_settings(
++        _settings(master_key=M2, key_id="k2", retired_keys_json=retired), strict=strict
++    )
++
++
++def _written_by(master, key_id, text="old note"):
++    """A row stored before the rotation, whatever ENCRYPTION_RETIRED_KEYS_JSON holds now."""
++    settings = _settings(master_key=master, key_id=key_id, retired_keys_json="{}")
++    codec = PHICodec.from_settings(settings, strict=True)
++    return codec.encrypt(text, field=FIELD, owner_id=OWNER)
++
++
++def _rendered(exc: BaseException) -> str:
++    """Everything a logger could print: the traceback text plus each linked exception's attributes."""
++    parts = ["".join(traceback.format_exception(exc))]
++    current: BaseException | None = exc
++    while current is not None:
++        parts.append(repr(current.args) + repr(vars(current)) + repr(getattr(current, "doc", "")))
++        current = current.__cause__ or current.__context__
++    return "\n".join(parts)
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file is read
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    for name in (
++        "ENCRYPTION_MASTER_KEY",
++        "ENCRYPTION_KEY_ID",
++        "ENCRYPTION_RETIRED_KEYS_JSON",
++        "ENCRYPTION_SEARCH_HASH_SALT",
++    ):
++        monkeypatch.delenv(name, raising=False)
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
++
++
++def test_mvp_351_rotated_master_still_decrypts_old_rows():
++    old = PHICodec.from_settings(_settings(master_key=M1, key_id="k1"), strict=True)
++    ciphertext = old.encrypt("old note", field=FIELD, owner_id=OWNER)
++    new = PHICodec.from_settings(
++        _settings(master_key=M2, key_id="k2", retired_keys_json=json.dumps({"k1": M1})), strict=True
++    )
++    assert new.decrypt(ciphertext, field=FIELD, owner_id=OWNER) == "old note"
++    assert new.encrypt("new note", field=FIELD, owner_id=OWNER).startswith("enc:v1:k2:")
++    assert new.active_key_id == "k2"
++
++
++def test_mvp_351_missing_retired_key_is_explicit():
++    old = PHICodec.from_settings(_settings(master_key=M1, key_id="k1"), strict=True)
++    ciphertext = old.encrypt("old note", field=FIELD, owner_id=OWNER)
++    new = PHICodec.from_settings(_settings(master_key=M2, key_id="k2"), strict=True)
++    with pytest.raises(PHIDecryptError, match="unknown key id"):
++        new.decrypt(ciphertext, field=FIELD, owner_id=OWNER)
++
++
++@pytest.mark.parametrize(
++    "retired",
++    ["not-json", json.dumps({"bad:id": M1}), json.dumps({"k1": "short"}), json.dumps({"k2": M1})],
++)
++def test_mvp_351_invalid_retired_keys_are_config_errors(retired):
++    with pytest.raises(PHIConfigError) as exc:
++        PHICodec.from_settings(
++            _settings(master_key=M2, key_id="k2", retired_keys_json=retired), strict=True
++        )
++    assert M1 not in str(exc.value)
++
++
++def test_mvp_351_retired_keys_never_rendered():
++    settings = _settings(master_key=M2, key_id="k2", retired_keys_json=json.dumps({"k1": M1}))
++    assert settings.retired_keys_json.get_secret_value() == json.dumps({"k1": M1})
++    for text in (repr(settings), str(settings.model_dump()), settings.model_dump_json()):
++        assert M1 not in text
++
++
++# --- addenda from W2-readiness.md ---
++
++
++@pytest.mark.parametrize("strict", [True, False])
++@pytest.mark.parametrize("blank", [None, "", "  ", "\n", "{}", " {} "])
++def test_mvp_351_blank_means_no_retired_key(monkeypatch, blank, strict):
++    """docker-compose.yml passes the empty string when no key is retired."""
++    monkeypatch.setenv("ENVIRONMENT", "production" if strict else "development")
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", M2)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "k2")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    if blank is not None:
++        monkeypatch.setenv(RETIRED, blank)
++    codec = get_phi_codec()
++    ciphertext = codec.encrypt("x", field=FIELD, owner_id=OWNER)
++    assert codec.decrypt(ciphertext, field=FIELD, owner_id=OWNER) == "x"
++    with pytest.raises(PHIDecryptError, match="unknown key id k1"):
++        codec.decrypt(_written_by(M1, "k1"), field=FIELD, owner_id=OWNER)
++
++
++def test_mvp_351_two_rotations_through_the_environment(monkeypatch):
++    """The deployed path: every value from ENCRYPTION_*, two retired keys, both accepted formats."""
++    m2_base64 = "base64:" + base64.b64encode(bytes.fromhex(M2)).decode()
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", M3)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "k3")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    monkeypatch.setenv(RETIRED, json.dumps({"k1": M1, "k2": m2_base64}))
++    codec = get_phi_codec()
++    for ciphertext, note in (
++        (_written_by(M1, "k1", "first"), "first"),
++        (_written_by(M2, "k2", "second"), "second"),
++        (codec.encrypt("third", field=FIELD, owner_id=OWNER), "third"),
++    ):
++        assert codec.decrypt(ciphertext, field=FIELD, owner_id=OWNER) == note
++
++
++def test_mvp_351_retired_keys_only_decrypt():
++    codec = _rotated(json.dumps({"k1": M1}))
++    assert codec.active_key_id == "k2"
++    row = codec.encrypt_fields({"notes": "x"}, ["notes"], owner_id=OWNER)
++    assert row["notes"].startswith("enc:v1:k2:")
++    without_retired = PHICodec.from_settings(_settings(master_key=M2, key_id="k2"), strict=True)
++    assert without_retired.decrypt_fields(row, ["notes"], owner_id=OWNER) == {"notes": "x"}
++
++
++def test_mvp_351_wrong_key_under_a_retired_id_does_not_decrypt():
++    codec = _rotated(json.dumps({"k1": M3}))
++    with pytest.raises(PHIDecryptError, match="authentication failed"):
++        codec.decrypt(_written_by(M1, "k1"), field=FIELD, owner_id=OWNER)
++
++
++def test_mvp_351_search_hash_survives_a_rotation():
++    old = PHICodec.from_settings(_settings(master_key=M1, key_id="k1"), strict=True)
++    new = _rotated(json.dumps({"k1": M1}))
++    assert new.search_hash("a@b.test", purpose="users.email") == old.search_hash(
++        "a@b.test", purpose="users.email"
++    )
++
++
++BAD_MAPS = {
++    "not-json": ("not-json " + M1, "is not valid JSON"),
++    "unclosed": ('{"k1": "' + M1 + '"', "is not valid JSON"),
++    "trailing-text": ('{"k1": "' + M1 + '"} trailing', "is not valid JSON"),
++    "too-deep": ("[" * 200_000, "is not valid JSON"),
++    "list-of-pairs": (json.dumps([["k1", M1]]), "must be a JSON object"),
++    "empty-list": ("[]", "must be a JSON object"),
++    "bare-key": (json.dumps(M1), "must be a JSON object"),
++    "null": ("null", "must be a JSON object"),
++    "duplicate-id": (f'{{"k1": "{M1}", "k1": "{M3}"}}', "the same key id twice"),
++    "duplicate-pair": (f'{{"k1": "{M1}", "k1": "{M1}"}}', "the same key id twice"),
++    "duplicate-escaped-id": (f'{{"k1": "{M1}", "\\u006b1": "{M3}"}}', "the same key id twice"),
++    "id-with-colon": (json.dumps({"bad:id": M1}), "an invalid key id"),
++    "id-empty": (json.dumps({"": M1}), "an invalid key id"),
++    "id-newline": (json.dumps({"k1\n": M1}), "an invalid key id"),
++    "id-too-long": (json.dumps({"k" * 33: M1}), "an invalid key id"),
++    "id-and-hex-key-swapped": (json.dumps({M1: "k1"}), "an invalid key id"),
++    "id-and-raw-key-swapped": (json.dumps({RAW_LIKE_AN_ID: "k1"}), "an invalid master key"),
++    "key-too-short": (json.dumps({"k1": M1[:-1]}), "an invalid master key"),
++    "key-bad-base64": (json.dumps({"k1": "base64:" + M1}), "an invalid master key"),
++    "key-not-unicode": (json.dumps({"k1": M1 + "\ud800"}), "an invalid master key"),
++    "key-empty": (json.dumps({"k1": ""}), "an invalid master key"),
++    "key-null": (json.dumps({"k1": None}), "an invalid master key"),
++    "key-number": ('{"k1": ' + "1" * 64 + "}", "an invalid master key"),
++    "key-list": (json.dumps({"k1": [M1]}), "an invalid master key"),
++    "key-object": (json.dumps({"k1": {"k9": M1}}), "an invalid master key"),
++    "second-key-bad": (json.dumps({"k1": M1, "k3": "short"}), "an invalid master key"),
++    "active-id": (json.dumps({"k2": M1}), "the active key id"),
++    "active-pair": (json.dumps({"k1": M1, "k2": M2}), "the active key id"),
++    "active-key": (json.dumps({"k1": M2}), "the active master key"),
++    "active-key-base64": (json.dumps({"k1": M2_BASE64}), "the active master key"),
++    "active-key-second": (json.dumps({"k1": M1, "k3": M2}), "the active master key"),
++    "equal-keys": (json.dumps({"k0": M1, "k1": M1}), "the same master key twice"),
++    "equal-keys-hex-base64": (json.dumps({"k0": M1, "k1": M1_BASE64}), "the same master key twice"),
++    "equal-keys-hex-case": (
++        json.dumps({"k0": MIXED, "k1": MIXED.upper()}),
++        "the same master key twice",
++    ),
++    "equal-keys-apart": (json.dumps({"k0": M1, "k1": M3, "k3": M1}), "the same master key twice"),
++}
++
++
++@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lax"])
++@pytest.mark.parametrize("case", BAD_MAPS)
++def test_mvp_351_bad_map_names_its_own_variable_and_never_a_value(monkeypatch, case, strict):
++    """The operator must repair the right variable, and no key may reach a log or a chained error."""
++    monkeypatch.setenv("ENVIRONMENT", "production" if strict else "development")
++    retired, reason = BAD_MAPS[case]
++    with pytest.raises(PHIConfigError, match=f"^{RETIRED} (holds )?{reason}") as exc:
++        _rotated(retired, strict=strict)
++    assert "ENCRYPTION_MASTER_KEY" not in str(exc.value)
++    assert exc.value.__cause__ is None and exc.value.__context__ is None
++    for value in (
++        *(M1, M1[:-1], M2, M3, M1_BASE64, M2_BASE64, MIXED, MIXED.upper()),
++        *(RAW_LIKE_AN_ID, "bad:id"),
++    ):
++        assert value not in _rendered(exc.value)
++
++
++def test_mvp_351_raw_retired_key_follows_the_strict_rule(monkeypatch):
++    """A service that is strict on its own, under a lax bare ENVIRONMENT, refuses a raw key too."""
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    raw = json.dumps({"k1": RAW})
++    old = PHICodec.from_settings(_settings(master_key=RAW, key_id="k1"), strict=False)
++    ciphertext = old.encrypt("old note", field=FIELD, owner_id=OWNER)
++    codec = _rotated(raw, strict=False)
++    assert codec.decrypt(ciphertext, field=FIELD, owner_id=OWNER) == "old note"
++    with pytest.raises(PHIConfigError, match=RETIRED) as exc:
++        _rotated(raw, strict=True)
++    assert RAW not in _rendered(exc.value)
++
++
++def test_mvp_351_renaming_the_id_without_a_new_key_is_refused(monkeypatch):
++    """It looks like a rotation, and the old key would still protect every new row."""
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", M1)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "k2")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", SALT)
++    monkeypatch.setenv(RETIRED, json.dumps({"k1": M1}))
++    with pytest.raises(PHIConfigError, match=f"^{RETIRED} holds the active master key") as exc:
++        get_phi_codec()
++    assert M1 not in _rendered(exc.value)
++
++
++@pytest.mark.parametrize(
++    ("active", "retired", "reason"),
++    [
++        (RAW, {"k1": RAW.encode().hex()}, "the active master key"),
++        (RAW.encode().hex(), {"k1": RAW}, "the active master key"),
++        (M2, {"k0": RAW, "k1": RAW.encode().hex()}, "the same master key twice"),
++    ],
++)
++def test_mvp_351_raw_and_hex_spellings_of_one_key_are_equal(monkeypatch, active, retired, reason):
++    """The decoded bytes are compared, so the raw development format cannot hide a repeated key."""
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    settings = _settings(master_key=active, key_id="k2", retired_keys_json=json.dumps(retired))
++    with pytest.raises(PHIConfigError, match=f"^{RETIRED} holds {reason}") as exc:
++        PHICodec.from_settings(settings, strict=False)
++    for value in (RAW, RAW.encode().hex()):
++        assert value not in _rendered(exc.value)
++
++
++def test_mvp_351_bad_map_fails_the_codec_and_not_the_legacy_encryptor():
++    """The legacy encryptor builds the same settings and never uses a retired key."""
++    settings = _settings(master_key=M2, key_id="k2", retired_keys_json="not-json")
++    assert create_encryptor(settings) is not None
++    with pytest.raises(PHIConfigError, match=RETIRED):
++        PHICodec.from_settings(settings, strict=True)
