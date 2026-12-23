@@ -228,7 +228,9 @@ def _rate_limiting_disabled() -> bool:
 def _register_rate_limiting(app: FastAPI) -> None:
     """Wire per-user/per-IP rate limiting with Retry-After (REV-24); W0 only.
 
-    WS-11.3 deletes this once the runtime installs the limiter (``install_rate_limiting``).
+    This limiter replaces the one that ``create_service_app`` has just installed: that one allows
+    30 chat messages a minute instead of 60, and nothing screens a refused message for a crisis
+    yet. WS-11.3 adds the screening and deletes this function.
     The limiter is Redis-backed when ``REDIS_URL`` is set (a lazy client: it connects on first
     use, with ``RATE_LIMIT_REDIS_TIMEOUT_SECONDS`` connect and command timeouts, and the lifespan
     closes it). A Redis error at request time fails open (``RateLimitMiddleware`` logs
@@ -237,10 +239,12 @@ def _register_rate_limiting(app: FastAPI) -> None:
     The URL is never logged. Disabled only under a test harness (``_rate_limiting_disabled``),
     so the shared in-memory counter cannot bleed across tests.
     """
-    if _rate_limiting_disabled():
-        return
     from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
     from solace_security.rate_limit import RateLimitMiddleware
+
+    app.user_middleware[:] = [entry for entry in app.user_middleware if entry.cls is not RateLimitMiddleware]
+    if _rate_limiting_disabled():
+        return
 
     redis_url = os.environ.get("REDIS_URL", "").strip()
     if not redis_url and _strict():
@@ -281,7 +285,7 @@ def _register_rate_limiting(app: FastAPI) -> None:
 def _insert_inside_request_context(app: FastAPI, middleware: Middleware) -> None:
     """Put ``middleware`` just inside the runtime's ``RequestContextMiddleware``.
 
-    That is where WS-04.6's ``install_rate_limiting`` puts the runtime's limiter: inside edge
+    That is where ``create_service_app`` puts the runtime's limiter: inside edge
     CORS, so a 429 still carries the CORS headers a cross-origin client needs to read it and its
     Retry-After, and inside the request context, so the 429 carries the request ids.
     ``app.user_middleware`` lists the middleware outermost first.

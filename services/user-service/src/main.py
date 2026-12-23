@@ -33,8 +33,6 @@ from solace_infrastructure.runtime import (
     create_service_app,
     service_runtime,
 )
-from solace_security.auth import AuthSettings
-from solace_security.service_auth import ServiceAuthSettings, initialize_service_auth
 
 from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
 from .api import router as api_router
@@ -170,31 +168,6 @@ class ServiceState:
 _state: ServiceState | None = None
 
 
-def _start_service_auth() -> None:
-    """Initialise this process's service identity and mint one token to prove that it works (MVP-035).
-
-    Without it every verification email is refused by notification-service. A strict environment does not
-    start; dev and test log one ``service_auth_unavailable`` warning.
-    """
-    try:
-        manager = initialize_service_auth(
-            auth_settings=AuthSettings(),
-            service_settings=ServiceAuthSettings(service_name=SPEC.service_name),
-        )
-        manager.get_or_create_token(SPEC.service_name, "notification-service")
-    except Exception as exc:
-        # ``from None`` and the class name only: a settings error quotes its input.
-        if _is_strict(SPEC.environment):
-            raise StartupDependencyError(
-                "service_auth", "no service token could be minted; check AUTH_SECRET_KEY"
-            ) from None
-        logger.warning(
-            "service_auth_unavailable",
-            error_type=type(exc).__name__,
-            hint="Set AUTH_SECRET_KEY; verification emails are not sent without it",
-        )
-
-
 async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     """Compose the user service from the runtime's datastores and store it on ``app.state.service``.
 
@@ -204,8 +177,8 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
-        StartupDependencyError: in a strict environment when ``runtime.redis`` is None,
-            ``USER_SERVICE_FRONTEND_URL`` is a local address or no service token can be minted.
+        StartupDependencyError: in a strict environment when ``runtime.redis`` is None or
+            ``USER_SERVICE_FRONTEND_URL`` is a local address.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
         RuntimeError: when ``FERNET_TOKEN_KEY`` or ``FERNET_FIELD_KEY`` is unset.
     """
@@ -228,13 +201,13 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     await start_identity(runtime, app)
     password_service = state.password_service
 
-    # MVP-035: a verification email needs a link its reader can open and a service token.
+    # MVP-035: a verification email needs a link its reader can open and a service token. The runtime
+    # has already minted one (start_service_tokens), or refused a strict start.
     integration_settings = ServiceIntegrationSettings()
     try:
         integration_settings.validate_for_environment(SPEC.environment)
     except ValueError as exc:
         raise StartupDependencyError("verification_links", str(exc)) from None
-    _start_service_auth()
 
     # REV-12: PHI-encryption exemption (documented). This service persists no
     # ClinicalBase entities — its User/Preferences/Consent models are its own and

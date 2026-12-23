@@ -98,11 +98,17 @@ entries:
     profiles: [dev, strict]
     reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_w1_crisis_faults.py::test_kafka_down_at_boot_ready_503_then_recovery_and_delivery"
-    expected_failing_hop: ready_503
-    cause: '^TimeoutError: orchestrator-service: /ready is not 503 after \S+s \(last: (ConnectionError|ComposeError)\)$'
+    expected_failing_hop: ready_recovers
+    cause: '^TimeoutError: notification-service: /ready is not 200 after \S+s \(last: HTTP 503\)$'
     target_wave: 1
-    profiles: [dev, strict]
-    reason: "MVP-039: booted without Kafka, the orchestrator does not answer for over 60 s and /ready never reports the broker; safety and notification do not reconnect by themselves. W1 owners: WS-06 (event plane) and WS-11 (honest readiness). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+    profiles: [dev]
+    reason: "MVP-039: since WS-04.6 all three services report 503 without Kafka and orchestrator and safety reconnect; notification does not. W1 owner: WS-13.8 (crisis consumer on the event plane). Observed by WS-04.6 in a dev run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_kafka_down_at_boot_ready_503_then_recovery_and_delivery"
+    expected_failing_hop: ready_503
+    cause: '^TimeoutError: notification-service: /ready is not 503 after \S+s \(last: (ConnectionError|ComposeError)\)$'
+    target_wave: 1
+    profiles: [strict]
+    reason: "MVP-039: since WS-04.6 orchestrator and safety report 503 without Kafka; notification exits at start-up in strict and restarts until the broker is back. W1 owner: WS-13.8 (crisis consumer on the event plane). Observed by WS-04.6 in a strict run; move to the newly observed hop by ledger note"
   - test_id: "tests/e2e/test_w1_crisis_faults.py::test_llm_failure_still_gives_resources_and_a_page[error]"
     expected_failing_hop: rest_crisis_object
     cause: '^AssertionError: chat: HTTP 422'

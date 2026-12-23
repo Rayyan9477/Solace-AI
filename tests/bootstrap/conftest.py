@@ -13,7 +13,8 @@ Fixtures:
   and debug variables, and returns the mapping it set.
 - ``calls`` and ``fakes`` (WS-04.4): ``fakes`` replaces the guards, logging, the Postgres pool
   manager, the schema-head check and the Redis client with fakes that append to ``calls``, sets
-  ``REDIS_URL``, and returns the fake pool. The runtime modules are imported inside the fixture
+  ``REDIS_URL`` and a random ``AUTH_SECRET_KEY`` (the runtime mints a service token), and returns
+  the fake pool. The runtime modules are imported inside the fixture
   body, so collection never breaks before they exist.
 """
 from __future__ import annotations
@@ -149,6 +150,9 @@ def fakes(monkeypatch, calls):
     monkeypatch.setattr(ds, "_schema_head_check", head)
     monkeypatch.setattr(ds.redis_asyncio, "from_url", lambda url, **kw: Redis())
     monkeypatch.setenv("REDIS_URL", "redis://:p4ss@redis:6379/0")
+    monkeypatch.setenv("AUTH_SECRET_KEY", secrets.token_urlsafe(48))
+    # The runtime replaces the process's token manager; put the old one back afterwards.
+    monkeypatch.setattr("solace_security.service_auth._service_token_manager", None)
     monkeypatch.setattr(bs.ProductionGuards, "assert_startup",
                         classmethod(lambda cls, env, **kw: calls.append(("guards", tuple(sorted(kw["required_vars"]))))))
     monkeypatch.setattr(bs, "configure_service_logging", lambda spec: calls.append("logging"))

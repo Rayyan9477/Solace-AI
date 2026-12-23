@@ -384,11 +384,13 @@ def test_crisis_entries_pin_the_observed_w0_cause():
     refused = "AssertionError: chat: HTTP 422\nassert 422 == 200"
     observed = {"rest_crisis_object": refused, "benign_no_page": refused,
                 "ws_connect": "InvalidStatus: server rejected WebSocket connection: HTTP 403",
-                "ready_503": "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)"}
+                "ready_recovers": "TimeoutError: notification-service: /ready is not 200 after 166.2s (last: HTTP 503)",
+                "ready_503": "TimeoutError: notification-service: /ready is not 503 after 48.831s (last: ComposeError)"}
     observed["agents_reported"] = refused
-    special = {"::test_ws_": "ws_connect", "::test_kafka_down_at_boot_": "ready_503", "::test_benign_": "benign_no_page",
+    special = {"::test_ws_": "ws_connect", "::test_benign_": "benign_no_page",
                "::test_agents_down_are_reported_": "agents_reported"}
-    suites = {"test_crisis_alert_e2e": 8, "test_w1_crisis_faults": 14, "test_w1_negative_phrases": 2}
+    suites = {"test_crisis_alert_e2e": 8, "test_w1_crisis_faults": 15, "test_w1_negative_phrases": 2}
+    kafka_hops = {("dev",): "ready_recovers", ("strict",): "ready_503"}         # the profiles fail apart since WS-04.6
     crisis = []
     for suite, count in suites.items():
         found = [e for e in entries if e.test_id.startswith(f"tests/e2e/{suite}.py::") and e.expected_failing_hop in observed]
@@ -396,8 +398,12 @@ def test_crisis_entries_pin_the_observed_w0_cause():
         crisis += found
     for entry in crisis:
         wave = 2 if "::test_agents_down_are_reported_" in entry.test_id else 1      # the agent codes come with WS-11.13
-        assert entry.profiles == ("dev", "strict") and entry.target_wave == wave, entry.test_id
-        hop_name = next((name for part, name in special.items() if part in entry.test_id), "rest_crisis_object")
+        assert entry.target_wave == wave, entry.test_id
+        if "::test_kafka_down_at_boot_" in entry.test_id:
+            hop_name = kafka_hops.pop(entry.profiles)                            # one entry for each profile
+        else:
+            assert entry.profiles == ("dev", "strict"), entry.test_id
+            hop_name = next((name for part, name in special.items() if part in entry.test_id), "rest_crisis_object")
         assert entry.expected_failing_hop == hop_name, entry.test_id
         assert entry.cause and entry.cause_matches(observed[hop_name]), entry.test_id
         for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
@@ -409,11 +415,17 @@ def test_crisis_entries_pin_the_observed_w0_cause():
                       "KeyError: 'crisis'",
                       "AssertionError: chat: HTTP 500\nassert 500 == 200",
                       "TimeoutError: safety-service: /ready is not 200 after 180s (last: HTTP 503)",
-                      # up without Kafka: reporting ready, or broken
+                      # up without Kafka: not answering, reporting ready, or broken
+                      "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)",
                       "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 200)",
                       "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 500)",
+                      "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 200)",
+                      "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 500)",
+                      "TimeoutError: notification-service: /ready is not 200 after 180s (last: ConnectionError)",
+                      "TimeoutError: notification-service: /ready is not 200 after 180s (last: HTTP 500)",
                       "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
             assert not entry.cause_matches(other), (entry.test_id, other)
+    assert not kafka_hops
 
 
 @pytest.mark.parametrize("value", ["'('", "''", "1", "' '"])

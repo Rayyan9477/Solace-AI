@@ -89,7 +89,8 @@ def adopted_dev_app(monkeypatch):
     """The real safety app in a non-strict environment, with no Postgres or Redis reachable.
 
     The runtime degrades both datastores (``/ready`` 503), so ``runtime.pg_pool`` is None and the
-    bridge's outbox is the in-memory store scoped to ``safety-service``. The module-level event
+    outbox of its event plane, which the bridge uses, is the in-memory store scoped to
+    ``safety-service``. That plane is given a mock broker. The module-level event
     publisher and bridge singletons are reset so this lifespan builds them on its own event loop.
     """
     monkeypatch.setenv("SAFETY_ENVIRONMENT", "development")
@@ -102,6 +103,11 @@ def adopted_dev_app(monkeypatch):
 
     monkeypatch.setattr(
         "solace_infrastructure.database.connection_manager.ConnectionPoolManager.get_pool", _unreachable)
+    from functools import partial
+
+    from solace_infrastructure.runtime import bootstrap
+    monkeypatch.setattr(bootstrap, "start_service_event_plane",
+                        partial(bootstrap.start_service_event_plane, use_mock=True))
     import services.safety_service.src.events as events
     import services.safety_service.src.infrastructure.event_bridge as event_bridge
     monkeypatch.setattr(events, "_publisher", None)

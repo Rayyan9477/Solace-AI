@@ -58,7 +58,7 @@ DEFAULT_BODY_LIMIT = 1_048_576
 def _spec(env: str = "development", **overrides: Any) -> ServiceRuntimeSpec:
     fields: dict[str, Any] = {"uses_postgres": True, "uses_redis": True}
     fields.update(overrides)
-    return ServiceRuntimeSpec(service_name="probe-service", environment=env, **fields)
+    return ServiceRuntimeSpec(service_name="memory-service", environment=env, **fields)
 
 
 def _strict_spec() -> ServiceRuntimeSpec:
@@ -588,12 +588,12 @@ async def test_lif5_ready_is_503_while_stopping_and_after_stop(fakes, calls):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://probe") as client:
         assert (await client.get("/ready")).status_code == 200
-        assert REGISTRY.get_sample_value("solace_service_ready", {"service": "probe-service"}) == 1.0
+        assert REGISTRY.get_sample_value("solace_service_ready", {"service": "memory-service"}) == 1.0
 
         async def drain_probe():
             during.append((await client.get("/ready")).status_code)
             during.append(int(REGISTRY.get_sample_value(
-                "solace_service_ready", {"service": "probe-service"})))
+                "solace_service_ready", {"service": "memory-service"})))
 
         rt.register_shutdown("drain_probe", drain_probe)
         await stop_service_runtime(rt)
@@ -601,7 +601,7 @@ async def test_lif5_ready_is_503_while_stopping_and_after_stop(fakes, calls):
     assert during == [503, 0]
     assert after.status_code == 503 and after.json()["status"] == "not_ready"
     assert getattr(app.state, "runtime", None) is None
-    SERVICE_READY.labels(service="probe-service").set(0)
+    SERVICE_READY.labels(service="memory-service").set(0)
 
 
 def test_lif5_ready_after_a_testclient_lifespan_is_503(fakes, calls):

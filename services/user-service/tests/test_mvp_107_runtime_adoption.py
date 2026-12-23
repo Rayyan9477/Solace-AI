@@ -65,6 +65,7 @@ async def test_mvp_107_dev_without_redis_warns_and_uses_memory() -> None:
 def test_mvp_328_status_is_gone_and_docs_follow_the_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     # An edge service in strict needs an explicit CORS origin list (IF-01) before the app exists.
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
+    monkeypatch.setenv("REDIS_URL", "redis://:synthetic@redis:6379/0")  # and a shared rate-limit store (WS-04.6)
     paths = {getattr(r, "path", None) for r in main.app.routes}
     assert "/status" not in paths
     assert {"/live", "/ready", "/health", "/metrics", "/.well-known/jwks.json"} <= paths

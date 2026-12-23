@@ -8,12 +8,13 @@ FastAPI app the same way:
   it is None and the environment is not strict;
 - the uniform exception handlers, ``/live``, ``/ready``, ``/health`` and ``/metrics`` (the
   runtime routes are registered before the service routers, so a router cannot shadow them);
-- middleware, outer to inner: CORS when ``spec.edge``, ``RequestContextMiddleware``, (from W1,
-  WS-04.6) the rate limiter, then ``RequestBodyLimitMiddleware``, which answers 413
-  ``REQUEST_TOO_LARGE`` for a body over ``spec.max_request_body_bytes`` (1 MiB by default).
+- middleware, outer to inner: CORS when ``spec.edge``, ``RequestContextMiddleware``, the rate
+  limiter when ``spec.rate_limited`` (not in a test environment), then
+  ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a body over
+  ``spec.max_request_body_bytes`` (1 MiB by default).
 
 ``ServiceRuntime`` is the registry the lifespan fills: datastore clients, readiness checks,
-background tasks and shutdown closers.
+the service token manager, the event plane, background tasks and shutdown closers.
 
 Every lifespan is bracketed by the runtime (MVP-332). The canonical shape is
 ``service_runtime``, which starts the runtime on entry and stops it on every exit: after the
@@ -30,8 +31,8 @@ cancelled::
 The ``async with`` is the first and only statement of the lifespan: all composition and the
 ``yield`` are inside it, and no service stop code follows the ``yield``. Service-owned stops are
 closers registered with ``runtime.register_shutdown``; they run in reverse registration order,
-before the runtime's own (refresher, Redis, Postgres), and a closer that raises or hangs does
-not stop the rest. The only other accepted shape is ``runtime = await
+before the runtime's own (refresher, event plane, Redis, Postgres), and a closer that raises or
+hangs does not stop the rest. The only other accepted shape is ``runtime = await
 start_service_runtime(app, SPEC)`` immediately followed by a ``try`` (composition and the
 ``yield`` inside) whose ``finally`` is exactly ``await stop_service_runtime(runtime)``;
 ``tests/bootstrap/test_service_conformance.py`` accepts these two shapes and nothing else.
@@ -49,9 +50,18 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, FastAPI
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_common.request_context import get_correlation_headers
-from solace_infrastructure.runtime.datastores import start_postgres, start_redis
+from solace_events.config import KafkaSettings
+from solace_events.errors import EventPlaneConfigError
+from solace_events.service_plane import ServiceEventPlane, start_service_event_plane
+from solace_events.service_plane import _events_enabled as events_enabled
+from solace_infrastructure.runtime.datastores import (
+    component_start_failed,
+    start_postgres,
+    start_redis,
+)
 from solace_infrastructure.runtime.health import (
     CheckResult,
     ReadinessReport,
@@ -72,8 +82,15 @@ from solace_infrastructure.runtime.metrics import (
     SERVICE_READY,
     register_metrics_route,
 )
-from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
+from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
+from solace_security.auth import AuthSettings
 from solace_security.production_guards import ProductionGuards
+from solace_security.rate_limit import install_rate_limiting
+from solace_security.service_auth import (
+    ServiceAuthSettings,
+    ServiceTokenManager,
+    initialize_service_auth,
+)
 
 ReadinessCheck = Callable[[], Awaitable[tuple[bool, str]]]
 ShutdownCloser = Callable[[], Awaitable[None]]
@@ -93,6 +110,10 @@ SHUTDOWN_STEP_TIMEOUT_SECONDS = 5.0
 SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 
 READINESS_REFRESHER_TASK = "readiness_refresher"
+SERVICE_TOKENS_COMPONENT = "service_tokens"
+EVENT_PLANE_COMPONENT = "event_plane"
+
+_FALSE_VALUES = frozenset({"", "0", "false", "f", "no", "n", "off"})
 
 # A check's returned detail is shown on /ready, so it is capped and any URL is removed.
 _MAX_DETAIL_LENGTH = 200
@@ -117,17 +138,18 @@ class ServiceRuntime:
     """What one service process started, and what ``/live`` and ``/ready`` report on.
 
     The component attributes start as ``None`` and are set by ``start_service_runtime``:
-    ``pg_pool`` (asyncpg pool) and ``redis`` (redis.asyncio client), each left ``None`` when
-    the spec does not use it or it failed to start outside strict; from W1 to W3 also
-    ``event_plane``, ``service_tokens`` and ``phi_codec``.
+    ``pg_pool`` (asyncpg pool), ``redis`` (redis.asyncio client) and ``event_plane``
+    (``ServiceEventPlane``), each left ``None`` when the spec does not use it or it failed to
+    start outside strict; ``service_tokens`` (``ServiceTokenManager``) for every service, ``None``
+    only when no token could be minted outside strict; and, from W3, ``phi_codec``.
     """
 
     def __init__(self, spec: ServiceRuntimeSpec) -> None:
         self.spec = spec
         self.pg_pool: Any = None
         self.redis: Any = None
-        self.event_plane: Any = None
-        self.service_tokens: Any = None
+        self.event_plane: ServiceEventPlane | None = None
+        self.service_tokens: ServiceTokenManager | None = None
         self.phi_codec: Any = None
         self._readiness_checks: dict[str, _RegisteredCheck] = {}
         self._background_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -357,8 +379,11 @@ def create_service_app(
     """Build a service's FastAPI app with the shared routes, handlers and middleware.
 
     Raises:
-        StartupDependencyError: for an edge service in a strict environment when
-            ``CORS_ALLOWED_ORIGINS`` is empty or holds ``*``.
+        StartupDependencyError: in a strict environment, for an edge service when
+            ``CORS_ALLOWED_ORIGINS`` is empty or holds ``*``, and for a rate-limited one without
+            ``REDIS_URL``.
+        ValueError: for a rate-limited service when ``TRUSTED_PROXY_HOPS`` or
+            ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
     """
     # Resolve the CORS policy first, so a bad strict configuration fails before any app exists.
     cors_origins = cors_allowed_origins(spec) if spec.edge else None
@@ -383,9 +408,13 @@ def create_service_app(
 
     # Starlette puts each added middleware outside the ones added before it, so add them
     # innermost first. The body limit is innermost: inside the request context, so its 413
-    # carries the request ids. WS-04.6 (W1): install_rate_limiting(app, spec) when
-    # spec.rate_limited goes between the two, so the limiter also runs inside the request context.
+    # carries the request ids. The rate limiter goes between the two, for the same reason.
     app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=spec.max_request_body_bytes)
+    if spec.rate_limited:
+        try:
+            install_rate_limiting(app, spec)
+        except RuntimeError as exc:  # its text is fixed and names REDIS_URL, never the value
+            raise StartupDependencyError("rate_limiting", str(exc)) from None
     app.add_middleware(RequestContextMiddleware, service_name=spec.service_name)
     if cors_origins is not None:
         install_cors(app, cors_origins)
@@ -419,7 +448,9 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     2. ``configure_service_logging(spec)``;
     3. the Postgres ``default`` pool when ``spec.uses_postgres`` (plus the schema-head check in
        strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
-    4. the readiness refresher: a registered background task that re-evaluates readiness every
+    4. the service token manager (``start_service_tokens``), then the event plane on the
+       ``default`` pool unless ``spec.event_plane`` is ``"none"``;
+    5. the readiness refresher: a registered background task that re-evaluates readiness every
        ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
 
     Sets ``app.state.runtime`` once everything has started. In a strict environment a component
@@ -432,7 +463,7 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     Raises:
         ProductionSecurityError: when the strict start-up guards find a violation.
         StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
-            (pool or schema head) or Redis fails to start.
+            (pool or schema head), Redis, the service tokens or the event plane fails to start.
     """
     ProductionGuards.assert_startup(
         spec.environment,
@@ -446,6 +477,9 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
             runtime.pg_pool = await start_postgres(spec, runtime)
         if spec.uses_redis:
             runtime.redis = await start_redis(spec, runtime)
+        runtime.service_tokens = start_service_tokens(spec, runtime)
+        if spec.event_plane != "none":
+            runtime.event_plane = await _start_event_plane(spec, runtime)
         _start_readiness_refresher(runtime)
     except BaseException:
         # No caller holds this runtime, so a later stop could never finish an interrupted
@@ -460,6 +494,141 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
         strict=spec_is_strict(spec),
     )
     return runtime
+
+
+def start_service_tokens(
+    spec: ServiceRuntimeSpec, runtime: ServiceRuntime
+) -> ServiceTokenManager | None:
+    """Give this process its service identity, and mint one token to prove that it works.
+
+    The returned manager is also the process's own (``get_service_token_manager``), so
+    ``service_auth_headers`` works from here on. The ``service_tokens`` readiness check mints a
+    new token when the last one is about to expire. Outside strict a failure logs one warning,
+    makes that check fail, and returns None.
+
+    Raises:
+        StartupDependencyError: in strict, when no token can be minted.
+    """
+    try:
+        # Settings built here, not by the manager on first use: it logs a settings error with its
+        # text, which quotes the rejected key.
+        manager = initialize_service_auth(
+            auth_settings=AuthSettings(),
+            service_settings=ServiceAuthSettings(service_name=spec.service_name),
+        )
+        manager.get_or_create_token(spec.service_name)
+    except Exception as exc:
+        error = type(exc).__name__
+    else:
+
+        async def _mint() -> tuple[bool, str]:
+            manager.get_or_create_token(spec.service_name)
+            return True, "ok"
+
+        runtime.register_readiness_check(SERVICE_TOKENS_COMPONENT, _mint, critical=True)
+        return manager
+    if spec_is_strict(spec):
+        _log.error("service_auth_unavailable", error_type=error)
+        raise StartupDependencyError(
+            SERVICE_TOKENS_COMPONENT, "no service token could be minted; check AUTH_SECRET_KEY"
+        ) from None
+    _log.warning(
+        "service_auth_unavailable",
+        error_type=error,
+        hint="Set AUTH_SECRET_KEY; calls to other services fail without it",
+    )
+
+    async def _failed() -> tuple[bool, str]:
+        return False, error
+
+    runtime.register_readiness_check(SERVICE_TOKENS_COMPONENT, _failed, critical=True)
+    return None
+
+
+class _KafkaVariables(BaseSettings):
+    """The broker variables under one prefix, as text, from where the services' settings read them."""
+
+    kafka_use_mock: str = ""
+    kafka_bootstrap_servers: str = ""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+
+def _warn_about_kafka_settings(spec: ServiceRuntimeSpec) -> None:
+    """Warn about a broker setting that does not decide which broker the plane uses.
+
+    The plane reads ``KAFKA_*`` only. The service's own ``<SERVICE>_KAFKA_BOOTSTRAP_SERVERS`` and
+    the mock switches decided it before the runtime started the plane (WS-04.6), so a setting that
+    is left over must not be dropped in silence. The warnings name a variable, never its value.
+    With ``EVENTS_ENABLED=false`` the plane uses no broker, so there is nothing to warn about.
+    """
+    if not events_enabled():
+        return
+    kafka = KafkaSettings()
+    prefix = spec.service_name.removesuffix("-service").replace("-", "_").upper() + "_"
+    own = _KafkaVariables(_env_prefix=prefix)
+    ignored = [
+        f"{name}KAFKA_USE_MOCK"
+        for name, found in ((prefix, own), ("", _KafkaVariables()))
+        if found.kafka_use_mock.strip().lower() not in _FALSE_VALUES
+    ]
+    if own.kafka_bootstrap_servers.strip() not in ("", kafka.bootstrap_servers):
+        ignored.append(f"{prefix}KAFKA_BOOTSTRAP_SERVERS")
+    for variable in ignored:
+        _log.warning(
+            "event_plane_ignores_setting",
+            variable=variable,
+            hint="The event plane uses KAFKA_BOOTSTRAP_SERVERS; in development "
+            "EVENTS_ENABLED=false runs it without a broker",
+        )
+    if "bootstrap_servers" not in kafka.model_fields_set:
+        _log.warning(
+            "event_plane_default_broker",
+            variable="KAFKA_BOOTSTRAP_SERVERS",
+            hint="Not set, so localhost:9092 is used; the compose broker is localhost:29092 "
+            "on the host",
+        )
+
+
+async def _start_event_plane(
+    spec: ServiceRuntimeSpec, runtime: ServiceRuntime
+) -> ServiceEventPlane | None:
+    """Start the service's event plane, on the broker that the ``KAFKA_*`` variables name.
+
+    Closers run in reverse order: ``plane.stop`` first, which lets the flush and the handlers in
+    hand finish, then the cancel of any plane task that is left, then Redis and Postgres.
+
+    Raises:
+        StartupDependencyError: in strict, when the plane cannot be started. A broker that is
+            down is not such a failure: the plane retries it, and its readiness says so.
+    """
+    try:
+        _warn_about_kafka_settings(spec)
+    except Exception as exc:
+        # Only a diagnosis: whether the plane can run on these settings is for its own start to say.
+        _log.warning("event_plane_settings_check_failed", error_type=type(exc).__name__)
+    try:
+        plane = await start_service_event_plane(
+            spec.service_name, pool=runtime.pg_pool, strict=spec_is_strict(spec)
+        )
+    except Exception as exc:
+        failure: Exception = exc
+    else:
+        # Only the tasks that run until the stop: /live reports 503 for a task that has ended.
+        for name, task in plane.long_running_tasks().items():
+            runtime.register_background_task(name, task)
+        runtime.register_shutdown(EVENT_PLANE_COMPONENT, plane.stop)
+
+        async def _plane_ready() -> tuple[bool, str]:
+            return plane.readiness()
+
+        runtime.register_readiness_check(EVENT_PLANE_COMPONENT, _plane_ready, critical=True)
+        return plane
+    if isinstance(failure, EventPlaneConfigError):
+        # Its text names the variable to fix, never a value.
+        _log.error("event_plane_config_refused", reason=str(failure))
+    component_start_failed(runtime, EVENT_PLANE_COMPONENT, failure)
+    return None
 
 
 def _start_readiness_refresher(runtime: ServiceRuntime) -> None:
@@ -569,10 +738,12 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
 
 
 __all__ = [
+    "EVENT_PLANE_COMPONENT",
     "READINESS_CACHE_SECONDS",
     "READINESS_CHECK_TIMEOUT_SECONDS",
     "READINESS_REFRESHER_TASK",
     "READINESS_REFRESH_SECONDS",
+    "SERVICE_TOKENS_COMPONENT",
     "SHUTDOWN_CANCEL_GRACE_SECONDS",
     "SHUTDOWN_STEP_TIMEOUT_SECONDS",
     "ServiceRuntime",
@@ -580,5 +751,6 @@ __all__ = [
     "required_secrets_for",
     "service_runtime",
     "start_service_runtime",
+    "start_service_tokens",
     "stop_service_runtime",
 ]

@@ -20,6 +20,7 @@ import src.domain.service as service_module
 import src.main as main
 from runtime_fakes import fake_runtime
 from solace_infrastructure.runtime import StartupDependencyError
+from solace_infrastructure.runtime.bootstrap import start_service_tokens
 from solace_security import service_auth
 from src.domain.service import ServiceIntegrationSettings, UserService
 from src.domain.value_objects import AccountStatus
@@ -280,6 +281,12 @@ def test_mvp_035_link_guard_follows_the_bare_environment_too(monkeypatch) -> Non
     ServiceIntegrationSettings().validate_for_environment("production")
 
 
+async def _boot(runtime):
+    """The two start-up steps of the lifespan: the runtime mints a service token, then the service is composed."""
+    runtime.service_tokens = start_service_tokens(main.SPEC, runtime)
+    return await main.build_user_service_state(runtime, FastAPI())
+
+
 @pytest.fixture
 def strict_boot(monkeypatch):
     """A strict composition whose Redis, link base and signing key are all good."""
@@ -287,8 +294,8 @@ def strict_boot(monkeypatch):
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
     monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
-    return lambda: main.build_user_service_state(
-        fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment="production"), FastAPI())
+    return lambda: _boot(
+        fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment="production"))
 
 
 @pytest.mark.asyncio
@@ -299,6 +306,16 @@ async def test_mvp_035_startup_wires_tokens_and_service_auth(strict_boot) -> Non
     checked = service_auth.get_service_token_manager().validate_service_token(
         headers["Authorization"].removeprefix("Bearer "), ["service:write:notification"])
     assert (checked.authenticated, checked.service_name) == (True, "user-service")
+
+
+@pytest.mark.asyncio
+async def test_mvp_035_the_service_keeps_the_token_manager_of_the_runtime(monkeypatch) -> None:
+    """WS-04.6: a second ``initialize_service_auth`` would leave ``runtime.service_tokens`` unused by the senders."""
+    monkeypatch.setattr(service_auth, "_service_token_manager", None)
+    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
+    runtime = fake_runtime(redis=None, environment="development")
+    await _boot(runtime)
+    assert service_auth.get_service_token_manager() is runtime.service_tokens
 
 
 @pytest.mark.asyncio
@@ -324,6 +341,6 @@ async def test_mvp_035_strict_startup_refuses_without_a_service_token(strict_boo
 async def test_mvp_035_dev_boots_without_a_signing_key_and_warns(monkeypatch, logs) -> None:
     monkeypatch.setattr(service_auth, "_service_token_manager", None)
     monkeypatch.delenv("AUTH_SECRET_KEY", raising=False)
-    state = await main.build_user_service_state(fake_runtime(redis=None, environment="development"), FastAPI())
+    state = await _boot(fake_runtime(redis=None, environment="development"))
     assert state.initialized is True
     assert [entry["log_level"] for entry in logs if entry["event"] == "service_auth_unavailable"] == ["warning"]

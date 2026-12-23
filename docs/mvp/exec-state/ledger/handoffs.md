@@ -93,13 +93,13 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.5) WS-06.6: the WS-06.1 guard test requires the only INSERT INTO event_outbox to stay inside PostgresOutboxStore.save, so do not move that SQL to a helper.
 - [ ] (from WS-06.5) WS-12, WS-14, WS-06.8: publish(conn=) now refuses a connection without an open transaction. Use ConnectionPoolManager.transaction(), or acquire() plus conn.transaction(), publish inside the block, and let EventPublishError leave the block.
 - [ ] (from WS-06.5) WS-06.4, WS-06.6, WS-06.8, WS-12, WS-14: any test fake passed as conn needs is_in_transaction(). No signature or public name changed in this round.
-- [ ] (from WS-07.7) WS-04.6: call install_rate_limiting(app, spec) between adding RequestBodyLimitMiddleware and RequestContextMiddleware. It keeps itself inside CORS and uses app.state.runtime.redis, but it does not correct its position relative to the request context.
+- [x] (from WS-07.7) WS-04.6: call install_rate_limiting(app, spec) between adding RequestBodyLimitMiddleware and RequestContextMiddleware. It keeps itself inside CORS and uses app.state.runtime.redis, but it does not correct its position relative to the request context.
 - [ ] (from WS-07.7) WS-14.7: delete user-service's _register_rate_limiting; only then does login answer 503 on a Redis outage.
 - [ ] (from WS-07.7) WS-04.7: add an alert rule on solace_rate_limit_backend_errors_total{service} (D-26).
 - [ ] (from WS-07.7) WS-05.21 / env contract: RATE_LIMIT_OVERRIDES_JSON has no row in deploy/env/env-contract.yaml. Unknown route names or limits below 1 stop the boot.
 - [ ] (from WS-07.7) WS-11.3: when the orchestrator adopts install_rate_limiting, drop the old event name rate_limiter_backend_error and ORCHESTRATOR_TRUSTED_PROXY_HOPS, and update test_mvp_016_runtime_adoption.py.
 - [ ] (from WS-07.7) WS-11.3 or WS-11.17 (REST half of crisis-review F3): add a hook in RateLimitMiddleware for refused /chat and /batch requests that calls crisis_for_refused_message, so HIGH and CRITICAL page.
-- [ ] (from WS-07.7) WS-04.6: do not let install_rate_limiting go live on the orchestrator before that hook exists.
+- [x] (from WS-07.7) WS-04.6: do not let install_rate_limiting go live on the orchestrator before that hook exists.
 - [ ] (from WS-07.7) WS-11 and docs/API-HANDOFF.md: a 429 on /chat and /batch carries top-level crisis_resources and resources_version; clients must show them.
 - [ ] (from WS-07.7) WS-11.21 / WS-07.12: the 429 serves the en-US resources until the access token carries the loc claim.
 - [ ] (from WS-01.F5) Controller: when no lane is running pytest, run `uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock` from /home/user/Solace-AI. A dry run changes exactly filelock and orjson.
@@ -212,7 +212,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.6) WS-05 (R-14-6): set USER_SERVICE_FRONTEND_URL=http://app.e2e.invalid in docker-compose.test.yml for both profiles. The strict E2E stack cannot start user-service without it. make_user already parses this link format.
 - [x] (from WS-14.6; landed in 9c2ccce) WS-13.7: the link holds an ampersand (?user_id=...&token=...). Render the plain-text email part without autoescape, or it becomes &amp;token= and the copied link is broken. Keep autoescape on for the HTML part.
 - [ ] (from WS-14.6) WS-13.12: POST /api/v1/notifications/email must accept a plain (not on-behalf-of) service token from user-service, which holds service:write:notification. That route also logs to=request.to_email, an address in the logs.
-- [ ] (from WS-14.6) WS-04.6: when the runtime initialises service auth, delete _start_service_auth from user-service main.py, because a second initialize_service_auth replaces the process singleton. Keep the check that mints a token at startup: ServiceTokenManager reads the key lazily.
+- [x] (from WS-14.6) WS-04.6: when the runtime initialises service auth, delete _start_service_auth from user-service main.py, because a second initialize_service_auth replaces the process singleton. Keep the check that mints a token at startup: ServiceTokenManager reads the key lazily.
 - [ ] (from WS-14.6) WS-14.9: use issue(user_id, 'account_setup', timedelta(hours=72)) and consume(token, 'account_setup').
 - [ ] (from WS-14.6) WS-14 erasure task: register account_tokens with delete_for_user. The rows outlive a soft delete today; verify_email already refuses them.
 - [ ] (from WS-14.6) WS-08: UserService.verify_email(None, token) is ready for the {token} body.
@@ -311,8 +311,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.8) WS-11.4: 21 manifest entries are now pinned at chat HTTP 422, not 20. Move each to the newly observed hop; the new one (test_agents_down_are_reported_on_a_normal_turn) stays at target wave 2.
 - [ ] (from WS-05.8) WS-11.13: remove the manifest entry of test_agents_down_are_reported_on_a_normal_turn when the test is green.
 - [ ] (from WS-05.8) WS-12.6: in dev, safety-service must ask the LLM about a HIGH message, or three fault cases fail at llm_was_asked.
-- [ ] (from WS-06.8) WS-04.6: register each plane.long_running_tasks() entry with register_background_task, then plane.stop with register_shutdown. Never register background_tasks(): the connector ends normally and /live would go 503. readiness() is synchronous, so wrap it. plane.stop unregisters the plane by itself. start_service_event_plane raises when the service already has a started plane.
-- [ ] (from WS-06.8) WS-04.6: dispatch it soon, because without it a broker outage at boot is no longer visible on /ready.
+- [x] (from WS-06.8) WS-04.6: register each plane.long_running_tasks() entry with register_background_task, then plane.stop with register_shutdown. Never register background_tasks(): the connector ends normally and /live would go 503. readiness() is synchronous, so wrap it. plane.stop unregisters the plane by itself. start_service_event_plane raises when the service already has a started plane.
+- [x] (from WS-06.8) WS-04.6: dispatch it soon, because without it a broker outage at boot is no longer visible on /ready.
 - [ ] (from WS-06.8) WS-06.9: get_or_create_service_event_plane ignores its other arguments when a plane is already registered. A failed plane.start() cleans up and unregisters by itself, plane.stop() works in any state, and a stopped plane can start again. Count failures only through plane.publish_failures.
 - [ ] (from WS-06.8) WS-06.10: metrics_interval_seconds is stored as _metrics_interval_seconds. Add the sampler to long_running_tasks(). The lag sampler should show an outage that no event runs into. Also available: publisher.topics_not_accepting_sends() and poller.consecutive_failures.
 - [ ] (from WS-06.8) WS-06.14: create the topics before self._publisher.start() in ServiceEventPlane.start(), and list the task in background_tasks() only.
@@ -320,7 +320,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.8) WS-12 and WS-14: on a plane without a Postgres outbox (development and test only), publish(conn=) ignores conn with one WARNING; with a pool, conn still needs an open transaction.
 - [ ] (from WS-06.8) WS-18.9: analytics in strict without a pool now gets EventPlaneConfigError from create_dead_letter_handler and only warns.
 - [ ] (from WS-06.8) WS-06.9: pass the same pool, kafka_settings and use_mock to get_or_create_service_event_plane as the runtime passes to start_service_event_plane. A mismatch now raises EventPlaneConfigError and the service does not boot.
-- [ ] (from WS-06.8) WS-04.6: start_service_event_plane now starts and returns a plane that a bridge created and subscribed first. plane.start() raises EventPlaneConfigError if the service has another registered plane by then.
+- [x] (from WS-06.8) WS-04.6: start_service_event_plane now starts and returns a plane that a bridge created and subscribed first. plane.start() raises EventPlaneConfigError if the service has another registered plane by then.
 - [ ] (from WS-06.8) WS-13.8: the CR-2 line (handoffs.md:65) is met on the plane's side. plane.readiness() returns 'consumer <group> cut off from the broker' about 30 s into an outage, also without any event.
 - [ ] (from WS-06.8) WS-06.10: readiness now shows an idle outage, so the lag sampler no longer has to. New: broker_silent_seconds() on both adapter base classes (default 0.0), EventPublisher and EventConsumer.
 - [ ] (from WS-06.8) New readiness detail for the producer: 'kafka producer cut off from the broker', after 'kafka sends failing' in the order.
@@ -332,8 +332,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.F3) 04-17-1990 with ASCII hyphens stays readable, as before: the MM/DD pattern takes only a slash or a typographic dash.
 - [ ] (from WS-09.F3) An address whose domain has letters outside ASCII (jane@b\u00fccher.example) stays readable, raw or escaped, as before.
 - [ ] (from WS-09.F3) 555 - 867 - 5309 with blanks around each dash and no country code stays readable, as before.
-- [ ] (from WS-06.9) WS-04.6: start the plane before the bridge is constructed. The bridge then reuses it, never stops it, and ignores its own pool, kafka_settings and use_mock, so pass the runtime what the main.py files pass today (safety: SAFETY_KAFKA_BOOTSTRAP_SERVERS and SAFETY_KAFKA_USE_MOCK; therapy: kafka_use_mock).
-- [ ] (from WS-06.9) WS-04.6: get_or_create_service_event_plane reads only the bare ENVIRONMENT. A service that is strict only by its own variable is not refused by the bridge. Pass strict= from the runtime, and keep the guards in main.py until then.
+- [x] (from WS-06.9) WS-04.6: start the plane before the bridge is constructed. The bridge then reuses it, never stops it, and ignores its own pool, kafka_settings and use_mock, so pass the runtime what the main.py files pass today (safety: SAFETY_KAFKA_BOOTSTRAP_SERVERS and SAFETY_KAFKA_USE_MOCK; therapy: kafka_use_mock).
+- [x] (from WS-06.9) WS-04.6: get_or_create_service_event_plane reads only the bare ENVIRONMENT. A service that is strict only by its own variable is not refused by the bridge. Pass strict= from the runtime, and keep the guards in main.py until then.
 - [ ] (from WS-06.9) WS-06.10: decide whether a conversion failure in a bridge counts as a publish failure. That needs a public method on the plane; the bridges do not write to the counter.
 - [ ] (from WS-06.9) WS-10.3: services/orchestrator_service/tests/test_mvp_014_event_bridge_plane.py builds EventFactory.crisis_detected with the four old arguments in _event(); pass the new payload there when the signature changes.
 - [ ] (from WS-06.9) WS-10.3: orchestrator to_kafka_event still imports src.solace_events; if that import fails, the crisis event is dropped with only a debug log.
@@ -347,7 +347,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.9) WS-13.8: use the consumer group solace-group-notifications and put a message that is not JSON in that group's dead-letter store. Otherwise DLQUnresolved, NotificationConsumerLag and CrisisConsumerStalled never see the crisis consumer.
 - [ ] (from WS-05.9) WS-05.22 and the W1 barrier: once green, the alerting suite waits for real alert windows. Plan about 30 more minutes per profile (an estimate).
 - [ ] (from WS-05.9) WS-05.8 owner: `_restore` in tests/e2e/test_w1_crisis_faults.py waits only for the services' /ready after a Kafka fault, never for the broker. The file is not declared for WS-05.9. The alerting suite now does its own broker wait.
-- [ ] (from WS-06.10) WS-04.6: register metrics_sampler with the runtime; it is in long_running_tasks().
+- [x] (from WS-06.10) WS-04.6: register metrics_sampler with the runtime; it is in long_running_tasks().
 - [ ] (from WS-06.10) WS-13.8: move notification-service to the group solace-group-notifications. Do not change CRISIS_LAG_WATCH or the alert rules to silence the alerts before that.
 - [ ] (from WS-06.10) WS-06.9: gauges appear only for a started plane, and its service name must be the scrape name (safety-service). Do not count publish failures in a bridge.
 - [ ] (from WS-06.10) WS-12.9 and WS-10.3: call record_publish_failure(service_name) only for a transaction that fails around publish, or for a publish call you gave up. An error raised by publish has already counted itself.
@@ -355,3 +355,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.10) Owner of any Kafka ACLs: every service needs Describe on the group solace-group-notifications and on the topic solace.safety.
 - [ ] (from WS-06.10) Dev databases already past slot 010 must be recreated to get the new ix_event_outbox_claimable.
 - [ ] (from WS-06.10) Owner of the outbox stores: bound the release (not the acquire) of a pool connection in the remaining PostgresOutboxStore, PostgresDLQStore and PostgresIdempotencyStore methods, so that a silent connection cannot hang the poller, the reaper or a publish for about 15 minutes.
+- [ ] (from WS-04.6) WS-14.7: run it straight after this task; until then user-service counts each login twice.
+- [ ] (from WS-04.6) WS-13.8: register the crisis consumer's plane task after register_safety_handlers, then register plane.stop again after it, or the cancel cuts off a page in hand. It also replaces the consumer that keeps notification from booting or recovering without Kafka.
+- [ ] (from WS-04.6) WS-11.3: delete the line that removes the runtime's limiter together with _register_rate_limiting.
+- [ ] (from WS-04.6) WS-03.15: SAFETY_KAFKA_BOOTSTRAP_SERVERS, SAFETY_KAFKA_USE_MOCK, THERAPY_KAFKA_USE_MOCK and, for publishing, KAFKA_USE_MOCK have no effect on a plane that the runtime started.
+- [ ] (from WS-04.6) WS-03.15: retire SAFETY_KAFKA_BOOTSTRAP_SERVERS, SAFETY_KAFKA_USE_MOCK and THERAPY_KAFKA_USE_MOCK, and KAFKA_USE_MOCK for publishing (notification's own consumer still reads it until WS-13.8). Then delete _warn_about_kafka_settings from bootstrap.py.
+- [ ] (from WS-04.6) WS-06.10: keep _events_enabled in src/solace_events/service_plane.py, or make it public and change the import in bootstrap.py in the same step.
+- [ ] (from WS-04.6) WS-13.8: when notification's crisis consumer moves to the event plane, update or remove both entries and the matching kafka_hops check in test_mvp_039_manifest_plugin.py.
