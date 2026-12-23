@@ -1,0 +1,64 @@
+{
+  "consumer": "notification",
+  "provider": "user",
+  "interaction": "on-call",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/internal/clinicians/on-call",
+    "headers_required": [
+      "Authorization",
+      "X-Request-ID",
+      "X-Correlation-ID"
+    ],
+    "body_example": null
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "type": "object",
+      "required": [
+        "clinicians"
+      ],
+      "properties": {
+        "clinicians": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "user_id",
+              "display_name",
+              "email",
+              "phone_e164",
+              "role",
+              "is_backup"
+            ],
+            "properties": {
+              "user_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "email": {
+                "type": "string"
+              },
+              "phone_e164": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": "string"
+              },
+              "is_backup": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

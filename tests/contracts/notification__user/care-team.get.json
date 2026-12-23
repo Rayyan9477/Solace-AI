@@ -1,0 +1,118 @@
+{
+  "consumer": "notification",
+  "provider": "user",
+  "interaction": "care-team",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/internal/users/{user_id}/care-team",
+    "headers_required": [
+      "Authorization",
+      "X-Request-ID",
+      "X-Correlation-ID"
+    ],
+    "body_example": null,
+    "path_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "description": "The provider test seeds the user in path_example. Identity fields are null without crisis-contact consent (D-12, D-23).",
+      "type": "object",
+      "required": [
+        "user_id",
+        "display_name",
+        "contact_email",
+        "contact_phone_e164",
+        "crisis_contact_consent",
+        "clinicians"
+      ],
+      "properties": {
+        "user_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contact_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contact_phone_e164": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "crisis_contact_consent": {
+          "type": "boolean"
+        },
+        "clinicians": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "user_id",
+              "display_name",
+              "email",
+              "phone_e164",
+              "role",
+              "is_backup"
+            ],
+            "properties": {
+              "user_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "email": {
+                "type": "string"
+              },
+              "phone_e164": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": "string"
+              },
+              "is_backup": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "crisis_contact_consent": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "display_name": {
+            "type": "null"
+          },
+          "contact_email": {
+            "type": "null"
+          },
+          "contact_phone_e164": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}

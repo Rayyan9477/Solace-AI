@@ -1,0 +1,33 @@
+{
+  "consumer": "notification",
+  "provider": "user",
+  "interaction": "care-team-unknown-user",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/internal/users/{user_id}/care-team",
+    "headers_required": [
+      "Authorization",
+      "X-Request-ID",
+      "X-Correlation-ID"
+    ],
+    "body_example": null,
+    "path_example": {
+      "user_id": "00000000-0000-4000-a000-0000000004f4"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body_schema": {
+      "description": "The id in path_example belongs to no user: never seed it.",
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "const": "USER_NOT_FOUND"
+        }
+      }
+    }
+  }
+}

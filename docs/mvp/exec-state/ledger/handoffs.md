@@ -143,3 +143,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.18) WS-01 or the environment owner: the shared venv has aiosmtplib 3.0.2 while the lock has 5.1.3.
 - [ ] (from WS-12.18) WS-12.6: the max-only fusion must remove the dilution, which also affects plain text without underscores on both engines. Test it with a lone 0.85 or 0.90 pattern plus one LOW, ELEVATED or HIGH keyword; the level must not drop.
 - [ ] (from WS-12.18) WS-12.6 removes the keyword_detector parameter of CrisisDetector, so it must delete test_mvp_086_crisis_level_is_never_lower_than_with_flashtext in the same change.
+- [ ] (from WS-13.5) WS-14.8: answer an unknown care-team user with the top-level body {"code": "USER_NOT_FOUND"} (e.g. JSONResponse). HTTPException(detail={"code": ...}) yields {"detail": {...}}, which the client accepts but the contract file does not.
+- [ ] (from WS-13.5) WS-14.12: seed care-team user 00000000-0000-4000-a000-000000000001; never seed 00000000-0000-4000-a000-0000000004f4 (the unknown user). verify_provider calls auth_headers("notification"), so map it to notification-service.
+- [ ] (from WS-13.5) WS-13.6: skip clinicians whose email is None, and count a tier with no address as no clinician recipient.
+- [ ] (from WS-13.5) WS-13.8: pass lambda: service_auth_headers("user-service") as RosterClient headers and call AlertSettings().validate_for(SPEC.environment) in the lifespan. Strict deployments then need NOTIFICATION_FALLBACK_ONCALL_EMAIL, NOTIFICATION_ACK_BASE_URL and SERVICE_USER_SERVICE_URL.
+- [ ] (from WS-13.5) No new hand-offs; those in the first report (WS-13.6, WS-13.8, WS-14.8, WS-14.12) stand.
+- [ ] (from WS-13.5) No new hand-offs. The ones in the report for WS-14.8, WS-14.12, WS-13.6 and WS-13.8 still stand.
