@@ -187,7 +187,8 @@ def test_mvp_039_stack_config_defaults_to_the_dev_profile_of_lane_a(clean_e2e_en
     assert (cfg.profile, cfg.environment, cfg.lane, cfg.keep, cfg.reuse) == ("dev", "development", "a", False, False)
     assert cfg.project == "solace-e2e-a"
     assert cfg.run_dir == tmp_path / "solace-e2e" / "solace-e2e-a"
-    assert [Path(f).name for f in cfg.compose_files] == ["docker-compose.yml", "docker-compose.test.yml"]
+    assert [Path(f).relative_to(REPO).as_posix() for f in cfg.compose_files] == [
+        "docker-compose.yml", "docker-compose.test.yml", "infrastructure/test/compose/llm-dev.yml"]
     assert all(Path(f).is_absolute() for f in cfg.compose_files)
 
 
@@ -363,13 +364,18 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
     caddy_env = set(services["caddy"]["environment"])
     assert app_service_keys == {"secrets"}                     # the e2e CA mount, the one non-env key
     assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
-    # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting)
-    assert e2e.OVERLAY_USER_ENV_KEYS == {"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS"}
+    # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
+    # builds its account links on the harness's app host (WS-14.6)
+    assert e2e.OVERLAY_USER_ENV_KEYS == {"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"}
     for name in e2e.MVP_SERVICES:
         extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
         assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
     assert services["user-service"]["environment"]["USER_EMAIL_ALLOW_SPECIAL_USE_TLDS"] == "invalid"
-    assert services["user-service"]["environment"]["LLM_PORTKEY_GATEWAY_URL"] == "http://fake-llm:8080/v1"
+    # D-04 (WS-05.21): Bedrock with the LLM off, and none of the dev-only names (infrastructure/test/compose/llm-dev.yml)
+    assert {k: v for k, v in services["user-service"]["environment"].items() if k.startswith(("LLM_", "BEDROCK_"))} == {
+        "LLM_PROVIDER": "bedrock", "LLM_PHI_EGRESS_APPROVED": "false", "LLM_ENABLE_CACHING": "false"}
+    assert services["user-service"]["environment"]["USER_SERVICE_FRONTEND_URL"] == "http://app.e2e.invalid"
+    assert e2e.OVERLAY_CADDY_ENV_KEYS == caddy_env == {"CADDY_API_SITE", "CADDY_AUTH_SITE", "DOMAIN"}
     assert services["notification-service"]["environment"]["EMAIL_SMTP_HOST"] == "mailpit"
 
 

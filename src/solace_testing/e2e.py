@@ -3,7 +3,10 @@
 The stack is the real images, built from this checkout and started by ``docker compose``:
 
     docker compose -p solace-e2e-<lane> --project-directory <repo> --env-file <run dir>/e2e.env \\
-        -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml up -d --build
+        -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml \\
+        [-f infrastructure/test/compose/llm-dev.yml] up -d --build
+
+``llm-dev.yml`` (dev profile only) points the LLM services at fake-llm as Bedrock; strict runs with the LLM off.
 
 * ``<run dir>`` (``SOLACE_E2E_RUN_DIR``, default ``%TEMP%/solace-e2e/<project>``) holds ``e2e.env`` and
   ``secrets/`` from ``python -m scripts.test.gen_e2e_env``: fresh secrets every run, never printed.
@@ -58,6 +61,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_FILE = ROOT / "docker-compose.yml"
 PROD_FILE = ROOT / "docker-compose.prod.yml"
 TEST_FILE = ROOT / "docker-compose.test.yml"
+LLM_DEV_FILE = ROOT / "infrastructure" / "test" / "compose" / "llm-dev.yml"  # dev profile only: strict refuses it
 ENV_FILE_NAME = "e2e.env"
 # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
 # ever deleted by the harness.
@@ -74,13 +78,14 @@ OVERLAY_RESET_KEYS = ("container_name", "ports", "env_file")  # reset on every s
 OVERLAY_APP_ENV_KEYS = frozenset({
     "EMAIL_ENABLED", "EMAIL_SMTP_HOST", "EMAIL_SMTP_PORT", "EMAIL_SMTP_TLS_MODE", "SSL_CERT_FILE",
     "SMS_ENABLED", "PUSH_ENABLED",
-    "LLM_PORTKEY_GATEWAY_URL", "LLM_PHI_EGRESS_APPROVED", "LLM_ANTHROPIC_API_KEY", "LLM_ENABLE_CACHING",
+    "LLM_PROVIDER", "LLM_PHI_EGRESS_APPROVED", "LLM_ENABLE_CACHING", "RATE_LIMIT_OVERRIDES_JSON",
     "NOTIFICATION_FALLBACK_ONCALL_EMAIL", "NOTIFICATION_ACK_BASE_URL",
     "WEAVIATE_ENABLED",
 })
-# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register.
-OVERLAY_USER_ENV_KEYS = frozenset({"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS"})
-OVERLAY_CADDY_ENV_KEYS = frozenset({"CADDY_API_SITE", "CADDY_AUTH_SITE"})
+# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, and the
+# base of its account links.
+OVERLAY_USER_ENV_KEYS = frozenset({"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"})
+OVERLAY_CADDY_ENV_KEYS = frozenset({"CADDY_API_SITE", "CADDY_AUTH_SITE", "DOMAIN"})
 # The one service key the overlay adds to the app services: ``secrets: [e2e-ca.crt]``, the per-run CA that
 # SSL_CERT_FILE names in strict, mounted at /run/secrets/e2e-ca.crt (both profiles, so one overlay serves both).
 OVERLAY_APP_SECRET = "e2e-ca.crt"  # noqa: S105 - a compose secret name, not a secret value
@@ -196,7 +201,7 @@ class StackConfig:
         project = self.project or f"solace-e2e-{self.lane}"
         object.__setattr__(self, "project", project)
         if not self.compose_files:
-            files = [BASE_FILE, *([PROD_FILE] if self.profile == "strict" else []), TEST_FILE]
+            files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE, LLM_DEV_FILE]
             object.__setattr__(self, "compose_files", [str(f) for f in files])
         run_dir = self.run_dir if self.run_dir is not None else Path(tempfile.gettempdir()) / "solace-e2e" / project
         object.__setattr__(self, "run_dir", _check_run_dir(Path(run_dir)))

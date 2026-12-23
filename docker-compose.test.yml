@@ -1,28 +1,32 @@
 # Solace-AI end-to-end test overlay (MVP-039; owner WS-05). TEST ONLY: never deploy it.
 #
-# Applied last, over the dev files or the strict files, by src/solace_testing/e2e.py (the e2e_stack fixture and
+# Applied over the dev files or the strict files by src/solace_testing/e2e.py (the e2e_stack fixture and
 # scripts/test/e2e_stack.ps1):
 #   docker compose -p solace-e2e-<lane> --env-file <run dir>/e2e.env \
-#       -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml up -d --build
+#       -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml \
+#       [-f infrastructure/test/compose/llm-dev.yml] up -d --build      (llm-dev.yml: the dev profile only)
 # <run dir>/e2e.env and <run dir>/secrets/ come from python -m scripts.test.gen_e2e_env (fresh per-run secrets,
 # never committed, never printed). Compose reads only that env file, from a cleaned shell environment.
 #
 # What it changes, and nothing else (tests/e2e/test_mvp_039_stack_selftest.py renders the strict profile with
 # and without it; solace_testing.e2e.OVERLAY_ALLOWED_KEYS lists the keys it may add or change):
-#   - adds fake-llm (the D-04 test double; W0 reaches it through the Portkey gateway URL) and mailpit;
+#   - adds fake-llm (the D-04 test double; only the dev stack uses it, through llm-dev.yml) and mailpit;
 #   - every service of the base and prod files: no fixed container name, no published port, no env_file, so
 #     several lanes run side by side and no internal port reaches the host;
-#   - caddy: published only on ephemeral 127.0.0.1 ports, as plain-HTTP sites :8080 (api) and :8081 (auth);
-#   - every app service: mail to mailpit (STARTTLS with the per-run CA in strict), no SMS or push, the fake LLM,
-#     test-only notification addresses, Weaviate off, and the per-run CA mounted at /run/secrets/e2e-ca.crt
-#     (the file SSL_CERT_FILE names in strict; mounted in both profiles, unused in dev).
-#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers.
+#   - caddy: published only on ephemeral 127.0.0.1 ports, as plain-HTTP sites :8080 (api) and :8081 (auth), with
+#     a .localhost DOMAIN so that it never asks a public CA for a certificate;
+#   - every app service: mail to mailpit (STARTTLS with the per-run CA in strict), no SMS or push, Bedrock with the
+#     LLM off (D-04), high auth rate limits, test-only notification addresses, Weaviate off, and the per-run CA
+#     mounted at /run/secrets/e2e-ca.crt (the file SSL_CERT_FILE names in strict; mounted in both profiles, unused
+#     in dev).
+#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, and
+#     a link base on the harness's app host.
 # It never touches build or image of a base service, nor any other strict setting.
 #
 # Ports are written "127.0.0.1::<container port>": Docker picks the host port; the harness reads it with
 # docker compose port. `ports: []` would not clear the base file's ports (compose appends lists), hence !reset.
 
-# Every app service (WS-05.21 replaces the LLM block with the D-04 Bedrock wiring in W1).
+# Every app service.
 x-e2e-app-environment: &e2e-app-env
   # mail: mailpit; the TLS mode is none in dev and starttls in strict (IF-02 allows none only in development/test)
   EMAIL_ENABLED: "true"
@@ -34,11 +38,14 @@ x-e2e-app-environment: &e2e-app-env
   # channels
   SMS_ENABLED: "false"
   PUSH_ENABLED: "false"
-  # LLM (W0): the fake LLM only, so nothing reaches a real provider
-  LLM_PORTKEY_GATEWAY_URL: http://fake-llm:8080/v1
-  LLM_PHI_EGRESS_APPROVED: "true"
-  LLM_ANTHROPIC_API_KEY: ""
+  # LLM (D-04): Bedrock, switched off, so nothing reaches a real provider and strict gives template replies. The dev
+  # stack turns it on against the fake LLM (infrastructure/test/compose/llm-dev.yml). Never set a dev-only name here
+  # (BEDROCK_ENDPOINT_URL, LLM_PORTKEY_*, LLM_ANTHROPIC_API_KEY): the prod file removes them from strict containers.
+  LLM_PROVIDER: bedrock
+  LLM_PHI_EGRESS_APPROVED: "false"
   LLM_ENABLE_CACHING: "false"
+  # auth rate limits (D-26, test traffic only): behind Caddy every test client shares one address, so one bucket
+  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500}'
   # notification
   NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
   NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
@@ -88,6 +95,8 @@ services:
     env_file: !reset []
     ports: !override ["127.0.0.1::8080", "127.0.0.1::8081"]
     environment:
+      # the grafana., jaeger. and apex sites: .localhost names get Caddy's internal CA, any other name goes to ACME
+      DOMAIN: e2e.localhost
       CADDY_API_SITE: ":8080"
       CADDY_AUTH_SITE: ":8081"
 
@@ -110,6 +119,8 @@ services:
       <<: *e2e-app-env
       # test-only (WS-14.1): the harness registers users at @test.invalid, a special-use TLD
       USER_EMAIL_ALLOW_SPECIAL_USE_TLDS: invalid
+      # the base of verification links; strict refuses a local address (WS-14.6)
+      USER_SERVICE_FRONTEND_URL: http://app.e2e.invalid
     secrets: [e2e-ca.crt]
 
   safety-service:

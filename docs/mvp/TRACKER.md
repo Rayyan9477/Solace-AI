@@ -13,12 +13,12 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 232 | 5 | 0 | 1 | 96 | 0 | 0 | 334 |
+| Tasks | 232 | 4 | 0 | 1 | 97 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
 | W0 | 39 / 39 | 16 / 16 | 0 | 0 |
-| W1 | 21 / 34 | 9 / 35 | 6 | 0 |
+| W1 | 22 / 34 | 9 / 35 | 5 | 0 |
 | W2 | 0 / 16 | 1 / 61 | 0 | 0 |
 | W3 | 0 / 24 | 0 / 40 | 0 | 0 |
 | W4 | 0 / 19 | 0 / 7 | 0 | 0 |
@@ -30,7 +30,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-02 | 7 / 9 |
 | WS-03 | 8 / 21 |
 | WS-04 | 8 / 17 |
-| WS-05 | 9 / 23 |
+| WS-05 | 10 / 23 |
 | WS-06 | 6 / 14 |
 | WS-07 | 6 / 12 |
 | WS-08 | 0 / 21 |
@@ -163,7 +163,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-09.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-09-phi-codec-audit-llm.md#task-ws-0918-bedrock-converse-provider-the-only-real-user-llm-route-in-staging-and-production) | Bedrock Converse provider, the only real-user LLM route in staging and production | high | security-critical | Opus | no | WS-09.3 | MVP-057, MVP-199 | `done` | ffae041; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-09.18-report.md; review PASS/APPROVED, PASS/CHANGES_REQUESTED; 3 raised, 2 confirmed, 1 fix round(s), 0 parked |
 | [WS-12.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-122-solace_clinical-core-normalization-max-only-fusion-and-versioned-crisis-resources) | solace_clinical core: normalization, max-only fusion and versioned crisis resources | blocker | safety-critical | Opus | no | - | MVP-030 | `done` | 86ed747; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-12.2-report.md; review PASS/APPROVED, PASS/APPROVED; 3 raised, 3 confirmed, 2 fix round(s), 0 parked |
 | [WS-03.6](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-036-notification-delivery-env-contract-the-crisis-acknowledgement-route-and-the-w1w2-env-sync) | Notification delivery env contract, the crisis acknowledgement route and the W1/W2 env sync | high | safety-critical | Opus | yes | - | MVP-042 | `done` | tree ad5b8cc; 3 fix round(s); tests/deploy with real infra 241, scripts and alignment 299, config, security and e2e helpers 600 passed |
-| [WS-05.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0521-w1-overlay-env-sync-the-d-04-bedrock-wiring-to-the-fake-llm-and-test-traffic-auth-rate-limits) | W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits | high | security-critical | Sonnet | no | - | MVP-039 | `in-progress` | cloud lane 2026-12-23 (worktree) |
+| [WS-05.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0521-w1-overlay-env-sync-the-d-04-bedrock-wiring-to-the-fake-llm-and-test-traffic-auth-rate-limits) | W1 overlay env sync: the D-04 Bedrock wiring to the fake LLM and test-traffic auth rate limits | high | security-critical | Sonnet | no | - | MVP-039 | `done` | tree cec12b9; 0 fix round(s); strict boot smoke production 48 and staging 48, dev 38 passed (lane run); solace_testing 317, deploy 229, scripts 282 passed |
 | [WS-05.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-058-w1-crisis-fault-suite-and-negative-phrase-e2e-written-red) | W1 crisis fault suite and negative-phrase E2E written red | high | safety-critical | Opus | yes | - | MVP-039 | `todo` | From WS-05.2: exactly-once assertions against a retrying producer must pass consume_until(settle=...) longer than the retry interval; tests/realinfra conftests must import _realinfra_isolate |
 | [WS-06.10](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0610-backlog-lag-and-dlq-signals-for-the-crisis-pipeline) | Backlog, lag and DLQ signals for the crisis pipeline | blocker | safety-critical | Sonnet | yes | WS-06.9 | MVP-353 | `todo` |  |
 | [WS-07.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-07-service-auth-authz.md#task-ws-072-malformed-claim-tokens-give-401-and-the-if-17-identity-claims-reach-authenticateduser) | Malformed-claim tokens give 401, and the IF-17 identity claims reach AuthenticatedUser | low | security-critical | Sonnet | no | - | MVP-317 | `done` | daa2d08; report D:/Repo/Contextual-Chatbot/docs/mvp/exec-state/reports/WS-07.2-report.md; review PASS/APPROVED, PASS/APPROVED; 0 raised, 0 confirmed, 0 fix round(s), 0 parked |

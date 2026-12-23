@@ -233,4 +233,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-03.19) WS-09 or WS-03.8: add a strict startup or deploy check that refuses the placeholder model id (REPLACE_AT_DEPLOY_FROM_LIST_FOUNDATION_MODELS) or an id that does not exist.
 - [ ] (from WS-03.19) WS-03.20: DENIED_NAMES covers environment names only, not AWS credentials files or volume mounts.
 - [ ] (from WS-03.19) WS-04.7: once docker-compose.observability.yml lands, the strict guards in tests/deploy/test_d04_llm_provider_env.py render it too, so its containers may not receive static AWS credentials, dev-only LLM names or LLM provider settings. Re-run tests/deploy after merging both lanes.
-- [ ] (from WS-03.19) The three hand-offs in the first round of the report (WS-05.21, WS-09 or WS-03.8, WS-03.20) still stand.
+- [ ] (from WS-05.21) WS-04.7 and any later compose fragment: do not rely on `!reset null` for an environment key in the third or a later file; it is ignored without an error. Keep docker-compose.prod.yml second.
+- [ ] (from WS-05.21) WS-14.7 and WS-04.6: the auth rate-limit overrides start to work only when user-service drops its private limiter for the shared one.
+- [ ] (from WS-05.21) WS-13.12: POST /api/v1/notifications/email must accept the user-service token. Verification mail does not arrive on a live stack, so keep the verify_email_via_sql shortcut until it does.
+- [ ] (from WS-05.21) WS-05.9 (edits the generator): stale text in scripts/test/gen_e2e_env.py (it says the overlay pins LLM_ANTHROPIC_API_KEY empty, and it still generates an unused LLM_PORTKEY_API_KEY), in the env-contract.yaml note on LLM_PORTKEY_GATEWAY_URL, and in the header of scripts/test/e2e_stack.ps1.
+- [ ] (from WS-05.21) WS-06.14: notification and analytics log Kafka errors at start-up (group coordinator not available; in one run solace.safety was missing from the cluster metadata). The services were ready and the smoke passed.

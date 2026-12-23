@@ -1,0 +1,30 @@
+# The dev e2e stack's LLM: the fake LLM, reached as Bedrock (D-04; owner WS-05). TEST ONLY: never deploy it.
+#
+# src/solace_testing/e2e.py adds this file after docker-compose.test.yml, in the dev profile only. Strict services
+# refuse BEDROCK_ENDPOINT_URL, so the strict stack keeps the overlay's LLM_PHI_EGRESS_APPROVED=false and answers
+# with template replies, as a strict deployment does until the AWS BAA is recorded.
+#
+# No credential: with the endpoint override the client sends unsigned requests. BEDROCK_MODEL_ID is synthetic, never
+# a real AWS model id. The Portkey and direct Anthropic settings are blanked, because the base file defaults the
+# gateway URL to the real provider. They are blank and not `!reset null`: compose (v5.8.1) drops an environment key
+# only from the second file of a render, and silently ignores the reset here, in the third.
+
+x-llm-dev-environment: &llm-dev-env
+  BEDROCK_ENDPOINT_URL: http://fake-llm:8080
+  BEDROCK_MODEL_ID: fake-llm-model
+  LLM_PHI_EGRESS_APPROVED: "true"
+  LLM_PORTKEY_API_KEY: ""
+  LLM_PORTKEY_GATEWAY_URL: ""
+  LLM_ANTHROPIC_API_KEY: ""
+
+services:
+  orchestrator-service:
+    environment: *llm-dev-env
+  safety-service:
+    environment: *llm-dev-env
+  therapy-service:
+    environment: *llm-dev-env
+  diagnosis-service:
+    environment: *llm-dev-env
+  personality-service:
+    environment: *llm-dev-env

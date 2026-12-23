@@ -1,0 +1,112 @@
+"""The W1 environment of the e2e stack (MVP-039, WS-05.21): the fake LLM as Bedrock in dev and no LLM in strict
+(D-04), auth rate limits for test traffic, a link base strict accepts, and an edge that never calls a public CA.
+
+Each test renders exactly the files the e2e fixture uses (``StackConfig.compose_files``); no container starts. The
+renders hold generated secrets, so messages name services and variables, never values.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from solace_security.rate_limit import AUTH_ROUTE_LIMITS
+from solace_testing.e2e import MVP_SERVICES, StackConfig, compose_config
+
+REPO = Path(__file__).resolve().parents[2]
+LLM_DEV = "infrastructure/test/compose/llm-dev.yml"
+LLM_SERVICES = ("orchestrator-service", "safety-service", "therapy-service", "diagnosis-service", "personality-service")
+DEV_ONLY_LLM_KEYS = ("BEDROCK_ENDPOINT_URL", "LLM_PORTKEY_API_KEY", "LLM_PORTKEY_GATEWAY_URL", "LLM_ANTHROPIC_API_KEY")
+NO_LLM_KEYS = ("LLM_PORTKEY_API_KEY", "LLM_PORTKEY_GATEWAY_URL", "LLM_ANTHROPIC_API_KEY",
+               "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
+               "AWS_BEARER_TOKEN_BEDROCK")
+AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify")
+STACKS = (("dev", "development"), ("strict", "staging"), ("strict", "production"))
+
+
+@pytest.fixture(scope="module")
+def render(tmp_path_factory):
+    """``render(profile, environment)``: the rendered services of that stack, from a fresh generated env file."""
+    cache: dict[tuple[str, str], dict] = {}
+
+    def _render(profile: str, environment: str) -> dict:
+        if (profile, environment) not in cache:
+            run = tmp_path_factory.mktemp("e2e") / environment
+            subprocess.run([sys.executable, "-m", "scripts.test.gen_e2e_env", "--profile", profile,  # noqa: S603
+                            "--environment", environment, "--out", str(run)], cwd=REPO, check=True, capture_output=True,
+                           timeout=300)
+            config = StackConfig(profile, environment, run_dir=run)
+            cache[profile, environment] = compose_config(config.compose_files, config.env_file)["services"]
+        return cache[profile, environment]
+
+    return _render
+
+
+def _differs(env: dict, expected: dict) -> list[str]:
+    """The names whose value is not the expected one."""
+    return sorted(name for name, value in expected.items() if env.get(name) != value)
+
+
+def _set(env: dict, names: tuple[str, ...]) -> list[str]:
+    """The names (or their ``_FILE`` form) that hold a value."""
+    return [key for name in names for key in (name, f"{name}_FILE") if env.get(key)]
+
+
+def test_d04_dev_stacks_reach_the_fake_llm_as_bedrock(render):
+    services = render("dev", "development")
+    for svc in LLM_SERVICES:
+        env = services[svc]["environment"]
+        assert _differs(env, {"LLM_PROVIDER": "bedrock", "BEDROCK_ENDPOINT_URL": "http://fake-llm:8080",
+                              "BEDROCK_MODEL_ID": "fake-llm-model", "LLM_PHI_EGRESS_APPROVED": "true"}) == [], svc
+        assert _set(env, NO_LLM_KEYS) == [], svc
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_d04_strict_stacks_run_bedrock_with_the_llm_off_and_no_override(render, environment):
+    services = render("strict", environment)
+    for svc in LLM_SERVICES:
+        env = services[svc]["environment"]
+        assert _differs(env, {"LLM_PROVIDER": "bedrock", "LLM_PHI_EGRESS_APPROVED": "false"}) == [], svc
+        assert _set(env, NO_LLM_KEYS) == [], svc
+    # the prod file removes the dev-only names; the overlay must not bring one back, not even empty
+    returned = {svc: sorted({*DEV_ONLY_LLM_KEYS} & set(services[svc]["environment"])) for svc in MVP_SERVICES}
+    assert {svc: names for svc, names in returned.items() if names} == {}
+
+
+def test_d04_the_dev_llm_fragment_is_never_part_of_a_strict_stack():
+    def files(profile: str, environment: str) -> list[str]:
+        return [Path(f).relative_to(REPO).as_posix() for f in StackConfig(profile, environment).compose_files]
+
+    assert files("dev", "development")[-1] == LLM_DEV          # last, so it wins over the overlay
+    assert LLM_DEV not in files("strict", "staging") + files("strict", "production")
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_039_auth_buckets_are_raised_for_test_traffic(render, profile, environment):
+    services = render(profile, environment)
+    assert set(AUTH_ROUTES) <= set(AUTH_ROUTE_LIMITS)         # an unknown route name stops the boot
+    for svc in MVP_SERVICES:
+        overrides = json.loads(services[svc]["environment"]["RATE_LIMIT_OVERRIDES_JSON"])
+        assert set(overrides) == set(AUTH_ROUTES), svc        # the auth buckets only: no other limit is loosened
+        assert all(limit >= 500 for limit in overrides.values()), svc
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_035_account_links_use_the_harness_link_base(render, profile, environment):
+    """user-service refuses a local link base in strict (WS-14.6); the harness reads these links from mailpit."""
+    services = render(profile, environment)
+    assert services["user-service"]["environment"]["USER_SERVICE_FRONTEND_URL"] == "http://app.e2e.invalid"
+    assert [s for s in MVP_SERVICES if s != "user-service" and "USER_SERVICE_FRONTEND_URL" in services[s]["environment"]] == []
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_039_the_edge_never_asks_a_public_ca_for_a_certificate(render, profile, environment):
+    """Caddy uses ACME for every site host that a public CA could sign; ``.localhost`` names get its internal CA."""
+    env = render(profile, environment)["caddy"]["environment"]
+    assert env["DOMAIN"].endswith(".localhost") or env["DOMAIN"] == "localhost"
+    for site in ("CADDY_API_SITE", "CADDY_AUTH_SITE"):         # plain-HTTP port sites: no host, so no certificate
+        assert urlsplit(f"//{env[site]}").hostname is None, site
