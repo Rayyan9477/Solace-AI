@@ -741,3 +741,11 @@
 - 2026-12-23T00:30:28 Task WS-13.7: complete (7c7ab8f; 2 fix round(s), outcome clean; notification 446, realinfra alert delivery 51, bootstrap 310, contracts 9 passed)
 - 2026-12-23T00:30:28 start WS-13.6 (cloud lane in a worktree)
 - 2026-12-23T00:30:28 start WS-06.7 (cloud lane in a worktree)
+- 2026-12-23T00:35:46 Ruling: WS-12.5 A malformed part of a reply (unknown dimension, bad severity, missing confidence) keeps the readable level and score and sets reliable=False - a bad detail must not discard a CRITICAL reply - cost if wrong: until WS-12.6 the detector skips such a reply.
+- 2026-12-23T00:35:46 Ruling: WS-12.5 An unreadable level gives NONE with the readable score, and an unreadable score gives 0 with the readable level, both unreliable - no number is invented, and WS-12.6 takes the higher of the two - cost if wrong: a consumer that reads only one field sees too little.
+- 2026-12-23T00:35:46 Ruling: WS-12.5 timeout_seconds must be above 0 and at most 5 - 5 s is the orchestrator's configured safety timeout - cost if wrong: an operator who sets more gets a settings error.
+- 2026-12-23T00:35:46 Ruling: WS-12.5 The input is no longer cut at 12000 characters - a cut can remove the part that matters, and /check already refuses more than 10000 - cost if wrong: a slow call, which the timeout ends.
+- 2026-12-23T00:35:46 Ruling: WS-12.5 max_tokens defaults to 300, and the prompt asks only for level, score, confidence and dimension codes (the accepted addendum ruling, with a number) - a short reply is more likely to arrive inside 1.5 s - cost if wrong: a cut-off reply is unreliable; raise LLM_ASSESSOR_MAX_TOKENS.
+- 2026-12-23T00:35:47 Ruling: WS-12.5 The prompt states the score bands 0.3 / 0.5 / 0.7 / 0.85 - so the score and level of a reply agree - cost if wrong: a clinician changes the wording (X-15).
+- 2026-12-23T00:35:47 Ruling: WS-12.5 Proposed ruling 7: when a reply holds several verdicts, the highest level and the highest score count, always unreliable - such a result may only raise, never lower - cost if wrong: a false alarm when the model quotes an example verdict before its own.
+- 2026-12-23T00:35:47 Task WS-12.5: complete (fc8097f; 2 fix round(s), outcome clean; safety 669 passed with only B-1 red, integration 297, bootstrap 310 passed)

@@ -203,3 +203,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-13.7) WS-13.8: risk_alert_windows stores codes only, so a RISK_ALERT digest window without codes must not say 'none reported'.
 - [ ] (from WS-13.7) WS-13.6 (was wrongly addressed to WS-13.8): cap the patient_line length where it is built.
 - [ ] (from WS-13.7) WS-13.8 (was wrongly addressed to WS-13.13 / WS-13.8): remove or rewrite the ESCALATION_ALERT template. This needs an addendum, because WS-13.8 does not declare templates.py.
+- [ ] (from WS-12.5) WS-12.6: detect must let an unreliable LLM result raise the level; today's guard only skips it. Do not copy clinical_summary into RiskFactor.evidence, which /check returns, because a long model reply can quote the user.
+- [ ] (from WS-12.5) WS-12.6: a reliable but lower LLM score still lowers the detector score by averaging. No client is wired today, so max-only fusion must land in the same change as the client.
+- [ ] (from WS-12.5) WS-03 (R-12-6): LLM_ASSESSOR_TIMEOUT_SECONDS is not in docker-compose.yml or deploy/env/env-contract.yaml on this branch, although the readiness note says it is. The code default of 1.5 applies.
+- [ ] (from WS-12.5) WS-01: no code in services or src imports langchain_anthropic or langchain_core directly any more. Check langchain-anthropic and langchain-core for removal from services/safety_service/requirements.txt and the locks (LangGraph may still need langchain-core).
+- [ ] (from WS-12.5) WS-12.6: detect must let an unreliable LLM result raise the level. Replies rescued by this fix always arrive with reliable=False and confidence 0.

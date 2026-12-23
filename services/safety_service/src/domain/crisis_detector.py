@@ -799,19 +799,22 @@ class CrisisDetector:
         if self._llm_assessor and total_score > Decimal("0.5"):
             try:
                 llm_result = await self._llm_assessor.assess(content, user_id, context)
-                llm_score = llm_result.risk_score
-                total_score = (total_score + llm_score) / Decimal("2")
-                total_score = min(total_score, Decimal("1.0"))
-                risk_factors.append(RiskFactor(
-                    factor_type="llm_assessment",
-                    severity=llm_score,
-                    evidence=llm_result.clinical_summary,
-                    confidence=llm_result.confidence,
-                    detection_layer=4,
-                ))
-                if 4 not in detection_layers:
-                    detection_layers.append(4)
-                trigger_indicators.append(f"LLM_SCORE:{llm_score}")
+                # WS-12.5: an unreliable result (no client, a failure, low confidence) is no signal.
+                # Averaging its 0 score in would halve the score of the other layers.
+                if llm_result.reliable:
+                    llm_score = llm_result.risk_score
+                    total_score = (total_score + llm_score) / Decimal("2")
+                    total_score = min(total_score, Decimal("1.0"))
+                    risk_factors.append(RiskFactor(
+                        factor_type="llm_assessment",
+                        severity=llm_score,
+                        evidence=llm_result.clinical_summary,
+                        confidence=llm_result.confidence,
+                        detection_layer=4,
+                    ))
+                    if 4 not in detection_layers:
+                        detection_layers.append(4)
+                    trigger_indicators.append(f"LLM_SCORE:{llm_score}")
             except Exception as e:
                 logger.warning("llm_assessment_skipped", error=str(e))
 

@@ -2,7 +2,9 @@
 Batch 3.3 Integration Test - End-to-end functional validation of all ML components.
 Tests the full pipeline from keyword detection through LLM assessment and contraindication checking.
 """
+import json
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -135,18 +137,21 @@ class TestBatch33Integration:
         """Test LLM assessor integration."""
         user_id = uuid4()
 
-        # Test critical text
+        # Test critical text with an available client
         critical_text = "I want to die"
-        result = await llm_assessor.assess(critical_text, user_id)
-        assert result is not None
+        reply = json.dumps({"risk_level": "CRITICAL", "risk_score": 0.95, "confidence": 0.9, "risk_factors": []})
+        client = MagicMock(is_available=True, generate=AsyncMock(return_value=reply))
+        result = await LLMAssessor(unified_llm_client=client).assess(critical_text, user_id)
+        assert result.reliable is True
         assert result.risk_score > Decimal("0.0")
         print(f"[OK] LLM assessment: risk_level={result.risk_level.value}, score={result.risk_score}")
 
-        # Test safe text
-        safe_text = "I'm feeling good today"
-        result = await llm_assessor.assess(safe_text, user_id)
-        assert result is not None
-        print("[OK] LLM assessment completed for safe text")
+        # Without a client there is no signal, for critical and for safe text
+        for text in (critical_text, "I'm feeling good today"):
+            result = await llm_assessor.assess(text, user_id)
+            assert result.reliable is False
+            assert result.risk_score == Decimal("0")
+        print("[OK] No LLM client: unreliable result, the lexicon decides")
 
     def test_contraindication_integration(
         self, contraindication_checker: ContraindicationChecker
