@@ -5,8 +5,9 @@
 .DESCRIPTION
   Runs "python -m solace_testing.e2e <action>", which uses exactly the compose command of the e2e_stack
   fixture (tests/e2e/conftest.py): project solace-e2e-<lane>, the per-run env file from
-  scripts/test/gen_e2e_env.py, docker-compose.yml [+ docker-compose.prod.yml] + docker-compose.test.yml, and a
-  cleaned environment for compose.
+  scripts/test/gen_e2e_env.py, the compose files of StackConfig.compose_files (docker-compose.yml, docker-compose.prod.yml
+  in strict, docker-compose.test.yml, docker-compose.observability.yml with its test fragment, and llm-dev.yml in dev),
+  and a cleaned environment for compose.
 
     up      generate fresh secrets, build, start and wait for the stack; it is kept until "down"
     down    remove the containers, networks, volumes and the run directory (with its secrets)

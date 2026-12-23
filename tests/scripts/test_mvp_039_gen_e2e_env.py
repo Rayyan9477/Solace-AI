@@ -179,3 +179,31 @@ def test_mvp_039_posix_run_files_have_the_documented_modes(tmp_path):
     assert mode["secrets"] == 0o700 and mode["e2e.env"] == 0o600 and stat.S_IMODE(run.stat().st_mode) == 0o700
     assert mode["secrets/e2e-ca.crt"] == mode["secrets/postgres-ca.crt"] == mode["secrets/server.crt"] == 0o644
     assert mode["secrets/mailpit.crt"] == 0o644 and mode["secrets/mailpit.key"] == mode["secrets/server.key"] == 0o600
+
+
+def test_mvp_039_alert_mail_settings_exist_in_both_profiles(tmp_path):
+    # docker-compose.observability.yml stops the render without a recipient and a relay, also in dev
+    certs = _fake_certs_cmd(tmp_path)
+    registry = REGISTRY + "".join(
+        f"- {{name: {name}, source: {name}, services: [alertmanager], secret: false, required_in_strict: true, "
+        f"dev_default: '', example: '{example}', notes: '', retired: false}}\n"
+        for name, example in (("ALERTMANAGER_EMAIL_TO", "ops@solace.example.invalid"),
+                              ("ALERTMANAGER_SMTP_SMARTHOST", "smtp.ops-mail.example.invalid:587")))
+    for profile, environment in (("dev", "development"), ("strict", "production")):
+        lane = tmp_path / profile
+        lane.mkdir()
+        assert _gen(lane, "--certs-cmd", certs, registry=registry, profile=profile, environment=environment).returncode == 0
+        alert = {k: v.strip('"') for k, v in _env(lane).items() if k.startswith("ALERTMANAGER_")}
+        expected = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
+                    "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025"}
+        if profile == "dev":        # strict keeps the deployed default, STARTTLS
+            expected["ALERTMANAGER_SMTP_REQUIRE_TLS"] = "false"
+        assert alert == expected, profile
+
+
+def test_d04_no_provider_key_is_generated(tmp_path):
+    registry = REGISTRY + "".join(
+        f"- {{name: {name}, services: [x], secret: true, dev_default: null, notes: '', retired: false}}\n"
+        for name in ("LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"))
+    assert _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=registry).returncode == 0
+    assert [name for name in _env(tmp_path) if name.startswith("LLM_")] == []

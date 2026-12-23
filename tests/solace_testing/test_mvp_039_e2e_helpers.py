@@ -188,7 +188,8 @@ def test_mvp_039_stack_config_defaults_to_the_dev_profile_of_lane_a(clean_e2e_en
     assert cfg.project == "solace-e2e-a"
     assert cfg.run_dir == tmp_path / "solace-e2e" / "solace-e2e-a"
     assert [Path(f).relative_to(REPO).as_posix() for f in cfg.compose_files] == [
-        "docker-compose.yml", "docker-compose.test.yml", "infrastructure/test/compose/llm-dev.yml"]
+        "docker-compose.yml", "docker-compose.test.yml", "docker-compose.observability.yml",
+        "infrastructure/test/compose/alertmanager-e2e.yml", "infrastructure/test/compose/llm-dev.yml"]
     assert all(Path(f).is_absolute() for f in cfg.compose_files)
 
 
@@ -199,9 +200,19 @@ def test_mvp_039_stack_config_strict_defaults_to_production_and_adds_the_prod_fi
     cfg = e2e.StackConfig.from_env()
     assert (cfg.profile, cfg.environment, cfg.project, cfg.keep, cfg.reuse) == ("strict", "production", "solace-e2e-b2", True, False)
     assert cfg.run_dir == tmp_path / "rd"
-    assert [Path(f).name for f in cfg.compose_files] == ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.test.yml"]
+    # the prod file stays second: compose silently ignores `!reset null` in the third or a later file (WS-05.21)
+    assert [Path(f).name for f in cfg.compose_files] == [
+        "docker-compose.yml", "docker-compose.prod.yml", "docker-compose.test.yml", "docker-compose.observability.yml",
+        "alertmanager-e2e.yml"]
     clean_e2e_env.setenv("SOLACE_E2E_ENVIRONMENT", "staging")
     assert e2e.StackConfig.from_env().environment == "staging"
+
+
+def test_mvp_039_the_alert_files_are_added_together_or_not_at_all(clean_e2e_env, tmp_path):
+    # the test fragment alone would be a service without an image, and no stack would render
+    clean_e2e_env.setattr(e2e, "OBSERVABILITY_FILE", tmp_path / "docker-compose.observability.yml")
+    files = [Path(f).name for f in e2e.StackConfig("dev", "development", run_dir=tmp_path / "rd").compose_files]
+    assert files == ["docker-compose.yml", "docker-compose.test.yml", "llm-dev.yml"]
 
 
 @pytest.mark.parametrize("env", [

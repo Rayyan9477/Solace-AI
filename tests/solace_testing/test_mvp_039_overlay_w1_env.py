@@ -1,6 +1,6 @@
 """The W1 environment of the e2e stack (MVP-039, WS-05.21 and WS-05.8): the fake LLM as Bedrock in dev and no LLM in
 strict (D-04), auth rate limits for test traffic, a link base strict accepts, an edge that never calls a public CA, and
-re-pages a test can wait for.
+re-pages a test can wait for. Alert mails go to mailpit (WS-05.9).
 
 Each test renders exactly the files the e2e fixture uses (``StackConfig.compose_files``); no container starts. The
 renders hold generated secrets, so messages name services and variables, never values.
@@ -119,3 +119,29 @@ def test_mvp_039_only_the_repage_delay_is_shortened_for_the_crisis_suites(render
     env = render(profile, environment)["notification-service"]["environment"]
     assert _differs(env, {"NOTIFICATION_REPAGE_AFTER_SECONDS": "30", "NOTIFICATION_ALERT_COALESCE_SECONDS": "900",
                           "NOTIFICATION_MAX_REPAGES": "3"}) == []
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_039_alert_mails_go_to_the_ops_mailbox_in_mailpit(render, profile, environment):
+    services = render(profile, environment)
+    alertmanager, strict = services["alertmanager"], profile == "strict"
+    env = alertmanager["environment"]
+    # strict: STARTTLS checked against the per-run CA, as deployed. dev: mailpit offers no TLS
+    assert _differs(env, {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
+                          "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025", "ALERTMANAGER_SMTP_USERNAME": "",
+                          "ALERTMANAGER_SMTP_REQUIRE_TLS": "true" if strict else "false",
+                          "SSL_CERT_FILE": "/run/secrets/e2e-ca.crt" if strict else ""}) == []
+    assert [s["source"] for s in alertmanager["secrets"]] == ["e2e-ca.crt"]
+    assert set(alertmanager["networks"]) & set(services["mailpit"]["networks"]) & set(services["prometheus"]["networks"])
+    assert not alertmanager.get("ports") and not alertmanager.get("container_name")
+    assert alertmanager["image"].startswith("prom/alertmanager:")
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_039_no_service_of_the_stack_has_a_fixed_name_or_a_public_port(render, profile, environment):
+    """The resets of the overlay still work with the alert files in the list."""
+    services = render(profile, environment)
+    ports = [(name, p) for name, spec in services.items() for p in spec.get("ports") or []]
+    assert {name for name, _ in ports} == {"caddy", "mailpit", "fake-llm"}
+    assert all(p.get("host_ip") == "127.0.0.1" and not p.get("published") for _, p in ports)
+    assert [name for name, spec in services.items() if spec.get("container_name")] == []

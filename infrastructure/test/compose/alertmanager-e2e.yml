@@ -1,0 +1,16 @@
+# The e2e stack's Alertmanager trusts the per-run CA of mailpit (MVP-039; owner WS-05). TEST ONLY: never deploy it.
+#
+# src/solace_testing/e2e.py adds this file after docker-compose.observability.yml, in both profiles, and only together
+# with it: that file defines the service. For the same reason none of this is in docker-compose.test.yml, which must
+# also render without the observability file.
+#
+# The mail settings (mailbox ops-alerts@test.invalid, sender alerts@test.invalid, relay mailpit:1025) are not here but
+# in the generated e2e.env (scripts/test/gen_e2e_env.py), because docker-compose.observability.yml reads them from there
+# and compose interpolates each file before it merges them. Strict keeps the deployed default, STARTTLS with a checked
+# certificate, and mailpit requires it. The dev mailpit has no TLS, so dev switches it off.
+services:
+  alertmanager:
+    environment:
+      # strict: the CA that signed mailpit's certificate; empty in dev
+      SSL_CERT_FILE: ${E2E_SSL_CERT_FILE:-}
+    secrets: [e2e-ca.crt]

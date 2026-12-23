@@ -3,6 +3,7 @@
 # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
 version: 1
 # WS-05.6: the crisis alert suite. WS-05.8: the crisis fault suite and the benign phrases, and strict for all of them.
+# WS-05.9: the alerting suite.
 # Each entry pins the hop and the cause observed in a dev and in a strict run (WS-05.F1, CR-3), so another failure
 # inside the hop is not hidden.
 entries:
@@ -150,5 +151,37 @@ entries:
     target_wave: 1
     profiles: [dev, strict]
     reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owner: WS-11. Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_crisis_alert_delivery_failure_fires"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-13.8 (the crisis event reaches the pager; solace_crisis_alert_delivery_total). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_single_crisis_turn_with_a_stalled_consumer_fires_crisis_consumer_stalled"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_consumer_lag of the crisis group) and WS-13.8 (consumer group solace-group-notifications and the page). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_notification_stopped_fires_service_not_ready_and_consumer_lag"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_consumer_lag of the crisis group) and WS-13.8 (consumer group solace-group-notifications). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_outbox_backlog_fires_when_kafka_is_down"
+    expected_failing_hop: rest_crisis_object
+    cause: '^AssertionError: chat: HTTP 422'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_outbox_oldest_pending_seconds). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+  # The same mail path is green in test_mvp_036_alert_delivery.py, and the broker acknowledged the bad message (hop
+  # bad_message), so this timeout means that the alert never fired.
+  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_dlq_unresolved_alert_reaches_the_ops_mailbox"
+    expected_failing_hop: alert_email
+    cause: '^TimeoutError: no DLQUnresolved alert mail to the ops mailbox within 360s$'
+    target_wave: 1
+    profiles: [dev, strict]
+    reason: "MVP-039, MVP-353: no service exports solace_dlq_unresolved. W1 owners: WS-06.10 (the gauge) and WS-13.8 (consumer group solace-group-notifications, which must put a bad message in the dead-letter store). Observed by WS-05.9 in a dev and a strict run"
 shortcuts:
   - {name: verify_email_via_sql, remove_by_wave: 1, reason: "verification email arrives with WS-14 MVP-035 in W1"}

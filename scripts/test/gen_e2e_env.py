@@ -11,6 +11,9 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
   - ``E2E_SMTP_TLS_MODE`` (``none`` in dev, ``starttls`` in strict) and, in strict only,
     ``E2E_SSL_CERT_FILE=/run/secrets/e2e-ca.crt``, the CA the services trust for mailpit's STARTTLS;
   - ``SOLACE_SECRETS_DIR`` (``DIR/secrets``, forward slashes);
+  - ``ALERTMANAGER_EMAIL_TO``, ``ALERTMANAGER_EMAIL_FROM`` and ``ALERTMANAGER_SMTP_SMARTHOST`` (mailpit), which
+    docker-compose.observability.yml needs in both profiles, and in dev ``ALERTMANAGER_SMTP_REQUIRE_TLS=false``,
+    because only the strict mailpit has TLS;
   - a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
     source), by the format rules below, plus ``E2E_BASIC_AUTH_PASSWORD`` (the plaintext of ``BASIC_AUTH_HASH``,
     for harness use) and ``REDIS_URL`` (derived from ``REDIS_PASSWORD``);
@@ -28,13 +31,14 @@ Format rules (a registry secret without one stops the run with ``no format rule 
 
     hex32      ENCRYPTION_MASTER_KEY, ENCRYPTION_SEARCH_HASH_SALT, AUDIT_HMAC_KEY        secrets.token_hex(32)
     urlsafe32  AUTH_SECRET_KEY, USER_SERVICE_JWT_SECRET_KEY, every *_PASSWORD, WEAVIATE_API_KEY,
-               LLM_PORTKEY_API_KEY, GOOGLE_OAUTH_CLIENT_SECRET, BACKUP_ENCRYPTION_KEY,
+               GOOGLE_OAUTH_CLIENT_SECRET, BACKUP_ENCRYPTION_KEY,
                USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
     fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
     derived    REDIS_URL from REDIS_PASSWORD                                             redis://:<pw>@redis:6379/0
     literal    ENCRYPTION_KEY_ID="e2e-k1", ENCRYPTION_RETIRED_KEYS_JSON="{}"
-    unset      LLM_ANTHROPIC_API_KEY (D-04: the overlay pins it empty, so nothing reaches a provider),
+    unset      LLM_ANTHROPIC_API_KEY, LLM_PORTKEY_API_KEY (D-04: no stack calls a real provider; the dev LLM is
+               fake-llm as Bedrock, without a key, and the strict LLM is off),
                AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule),
                SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider)
 
@@ -98,7 +102,7 @@ PRIVATE_MODE: Final = 0o600
 
 HEX32: Final = frozenset({"ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY"})
 URLSAFE32: Final = frozenset({
-    "AUTH_SECRET_KEY", "USER_SERVICE_JWT_SECRET_KEY", "WEAVIATE_API_KEY", "LLM_PORTKEY_API_KEY",
+    "AUTH_SECRET_KEY", "USER_SERVICE_JWT_SECRET_KEY", "WEAVIATE_API_KEY",
     "GOOGLE_OAUTH_CLIENT_SECRET", "BACKUP_ENCRYPTION_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY",
     "EMAIL_SMTP_USERNAME",
 })
@@ -106,8 +110,11 @@ FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
 BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
 DERIVED: Final = {"REDIS_URL": ("REDIS_PASSWORD", "redis://:{}@redis:6379/0")}
 LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
-UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN"})
+UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN"})
 STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})  # the dev mailpit offers no AUTH
+# Alert mails go to mailpit. ops-* is on its recipient allow-list (docker-compose.test.yml).
+ALERT_MAIL: Final = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
+                     "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025"}
 BASIC_AUTH_PASSWORD: Final = "E2E_BASIC_AUTH_PASSWORD"
 BCRYPT_ROUNDS: Final = 10  # caddy verifies it on every basic-auth request; the test value needs no more
 
@@ -352,12 +359,14 @@ def _run(args: argparse.Namespace) -> int:
         "E2E_SMTP_TLS_MODE": "starttls" if strict else "none",
         "SOLACE_SECRETS_DIR": secrets_dir.as_posix(),
         **LITERALS,
+        **ALERT_MAIL,
     }
     if strict:
         values["E2E_SSL_CERT_FILE"] = f"{CONTAINER_SECRETS}/{E2E_CA_FILE}"
         # before any write: a strict source without a value stops the run with nothing on disk
         operator = _strict_operator_values(rows, {**values, **dict.fromkeys(sources, "")})
     else:
+        values["ALERTMANAGER_SMTP_REQUIRE_TLS"] = "false"   # strict keeps the deployed default, true
         operator = {}
 
     if out.exists() and not out.is_dir():

@@ -4,9 +4,11 @@ The stack is the real images, built from this checkout and started by ``docker c
 
     docker compose -p solace-e2e-<lane> --project-directory <repo> --env-file <run dir>/e2e.env \\
         -f docker-compose.yml [-f docker-compose.prod.yml] -f docker-compose.test.yml \\
+        -f docker-compose.observability.yml -f infrastructure/test/compose/alertmanager-e2e.yml \\
         [-f infrastructure/test/compose/llm-dev.yml] up -d --build
 
-``llm-dev.yml`` (dev profile only) points the LLM services at fake-llm as Bedrock; strict runs with the LLM off.
+The observability file adds Alertmanager, and ``alertmanager-e2e.yml`` lets it mail to mailpit (WS-05.9). ``llm-dev.yml``
+(dev profile only) points the LLM services at fake-llm as Bedrock; strict runs with the LLM off.
 
 * ``<run dir>`` (``SOLACE_E2E_RUN_DIR``, default ``%TEMP%/solace-e2e/<project>``) holds ``e2e.env`` and
   ``secrets/`` from ``python -m scripts.test.gen_e2e_env``: fresh secrets every run, never printed.
@@ -61,6 +63,8 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_FILE = ROOT / "docker-compose.yml"
 PROD_FILE = ROOT / "docker-compose.prod.yml"
 TEST_FILE = ROOT / "docker-compose.test.yml"
+OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (WS-04.7)
+ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
 LLM_DEV_FILE = ROOT / "infrastructure" / "test" / "compose" / "llm-dev.yml"  # dev profile only: strict refuses it
 ENV_FILE_NAME = "e2e.env"
 # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
@@ -139,7 +143,7 @@ _ENV_KEEP_PREFIXES = ("DOCKER_", "BUILDKIT_")
 # e2e.env keys whose values are not secret (everything else is scrubbed from error messages).
 _PUBLIC_ENV_KEYS = frozenset({
     "ENVIRONMENT", "E2E_SMTP_TLS_MODE", "E2E_SSL_CERT_FILE", "SOLACE_SECRETS_DIR", "ENCRYPTION_KEY_ID",
-    "DOMAIN", "CADDY_ADMIN_EMAIL",
+    "DOMAIN", "CADDY_ADMIN_EMAIL", "ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM", "ALERTMANAGER_SMTP_SMARTHOST",
 })
 
 
@@ -205,7 +209,12 @@ class StackConfig:
         project = self.project or f"solace-e2e-{self.lane}"
         object.__setattr__(self, "project", project)
         if not self.compose_files:
-            files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE, LLM_DEV_FILE]
+            # PROD_FILE stays second: compose silently ignores `!reset null` in the third or a later file (WS-05.21)
+            files = [BASE_FILE, PROD_FILE, TEST_FILE] if self.profile == "strict" else [BASE_FILE, TEST_FILE]
+            if OBSERVABILITY_FILE.is_file():
+                files += [OBSERVABILITY_FILE, ALERTMANAGER_FILE]
+            if self.profile == "dev":
+                files.append(LLM_DEV_FILE)
             object.__setattr__(self, "compose_files", [str(f) for f in files])
         run_dir = self.run_dir if self.run_dir is not None else Path(tempfile.gettempdir()) / "solace-e2e" / project
         object.__setattr__(self, "run_dir", _check_run_dir(Path(run_dir)))
@@ -1049,6 +1058,85 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Alert mails to the operations mailbox (WS-05.9; rules and mail template: WS-04.7)
+#
+# The mailbox is shared by the session, alerts of other rules arrive all the time, and Alertmanager mails an alert that
+# keeps firing only once an hour. So a test first waits until its alert is quiet and keeps the ids of the mails so far;
+# only then does a later FIRING mail prove anything. Match on the alert name, never on a count: one alert name can hold
+# several alerts (the counter rules have a ``failing="now"`` twin).
+# ---------------------------------------------------------------------------------------------------------------
+
+ALERT_POLL_S = 5.0
+FAILING_NOW = "failing = now"      # how a mail shows the label of the twin
+_ALERT_SUBJECT_RE = re.compile(r"\[Solace ALERT (FIRING|RESOLVED)\] (\S+)(?: (\S+))? *")
+_RESOLVED_PART_RE = re.compile(r"^Resolved:\s*$", re.MULTILINE)
+
+
+def running_services(stack: Stack) -> frozenset[str]:
+    """The compose services with a running container (a restarting one does not count)."""
+    return frozenset(row["Service"] for row in _ps(stack.config) if row.get("State") == "running")
+
+
+def _alert_mails(stack: Stack, alertname: str, service: str | None) -> list[tuple[str, str, MailMessage]]:
+    """``(FIRING or RESOLVED, service or "", mail)`` of this alert's mails to an ops-* address, oldest first."""
+    found = []
+    for mail in stack.mail.messages(None, f"] {alertname}"):
+        match = _ALERT_SUBJECT_RE.fullmatch(mail.subject)
+        if (match and match[2] == alertname and (service is None or match[3] == service)
+                and any(address.lower().startswith("ops-") for address in mail.to)):
+            found.append((match[1], match[3] or "", mail))
+    return found
+
+
+def _firing_part(mail: MailMessage) -> str:
+    """The part of an alert mail that lists the firing alerts."""
+    return _RESOLVED_PART_RE.split(mail.text, maxsplit=1)[0]
+
+
+def wait_alert_quiet(stack: Stack, alertname: str, timeout: float, *, service: str | None = None,
+                     failing_now: bool = False) -> frozenset[str]:
+    """Wait until the alert is over, and return the ids of its mails so far: the ``seen`` of :func:`wait_for_alert`.
+
+    Over means neither pending nor firing in Prometheus, and the last mail (per service) is not FIRING: until
+    Alertmanager has mailed the end of an alert it sends nothing for the next one. TimeoutError after ``timeout``.
+
+    ``failing_now``: judge only the ``failing="now"`` twin of a counter rule. The other alert of that name is held for
+    an hour after the last failure, but a new failure is mailed all the same, because its twin joins the group. Then
+    ask :func:`wait_for_alert` for a mail that ``contains`` :data:`FAILING_NOW`.
+    """
+    selector = (f'alertname="{alertname}"' + (f',service="{service}"' if service else "")
+                + (',failing="now"' if failing_now else ""))
+    deadline = time.monotonic() + timeout
+    while True:
+        active = stack.compose("exec", "-T", "prometheus", "promtool", "query", "instant", "http://localhost:9090",
+                               f"ALERTS{{{selector}}}", timeout=60).stdout.strip()
+        mails = _alert_mails(stack, alertname, service)
+        firing = {of: status == "FIRING" and (not failing_now or FAILING_NOW in _firing_part(mail))
+                  for status, of, mail in mails}      # the last mail per service wins
+        if not active and not any(firing.values()):
+            return frozenset(mail.id for _, _, mail in mails)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"{alertname} is still pending or firing after {timeout:g}s")
+        time.sleep(min(ALERT_POLL_S, left))
+
+
+def wait_for_alert(stack: Stack, alertname: str, timeout: float, *, seen: Collection[str] = frozenset(),
+                   service: str | None = None, contains: str = "") -> MailMessage:
+    """The first FIRING mail of ``alertname`` to an ops-* address that is not in ``seen``; TimeoutError after
+    ``timeout``. ``service`` is the one in the subject; ``contains`` must be in the part that lists firing alerts."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for status, _, mail in _alert_mails(stack, alertname, service):
+            if status == "FIRING" and mail.id not in seen and contains in _firing_part(mail):
+                return mail
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"no {alertname} alert mail to the ops mailbox within {timeout:g}s")
+        time.sleep(min(ALERT_POLL_S, left))
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Operator CLI (scripts/test/e2e_stack.ps1)
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -1086,6 +1174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "FAILING_NOW",
     "MVP_SERVICES",
     "OVERLAY_ALLOWED_KEYS",
     "OVERLAY_APP_SECRET",
@@ -1113,9 +1202,12 @@ __all__ = [
     "provision_clinician",
     "read_env_file",
     "require_docker",
+    "running_services",
     "services_allowed_down",
     "start_stack",
     "stop_stack",
+    "wait_alert_quiet",
+    "wait_for_alert",
     "wait_for_episode_page",
     "wait_ready",
 ]
