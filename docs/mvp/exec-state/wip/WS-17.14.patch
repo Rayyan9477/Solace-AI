@@ -1,0 +1,621 @@
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index 4ffa024..1b8cf65 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -5,6 +5,7 @@ Provides endpoints for 5-tier memory operations, context assembly, and consolida
+ from __future__ import annotations
+ from collections.abc import Iterator
+ from contextlib import contextmanager
++from contextvars import ContextVar
+ from typing import Any
+ from uuid import UUID
+ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+@@ -25,6 +26,7 @@ from .schemas import (
+ )
+ 
+ from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_security.audit_runtime import audit_phi_access
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+@@ -42,6 +44,23 @@ from solace_security.service_auth import ServicePermission
+ logger = structlog.get_logger(__name__)
+ router = APIRouter(tags=["memory"])
+ 
++# Whose memory the running request asked for: a request with the id in its body names nobody else to the audit.
++_requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subject", default=None)
++
++
++def _audited_subject(request: Request) -> str | None:
++    """The patient of the request, also when it was refused; None when the body never named one.
++
++    The value is taken, not read: another request in the same task must not find it.
++    """
++    from_body = _requested_subject.get()
++    _requested_subject.set(None)
++    return request.path_params.get("user_id") or from_body
++
++
++# On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
++_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
++
+ 
+ def get_memory_service(request: Request) -> MemoryService:
+     """Dependency to get memory service from app state."""
+@@ -59,6 +78,7 @@ async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) ->
+     it never lets anybody in. Never use it for a deletion, see ``_authorize_deletion``.
+     """
+     subject = str(subject_user_id)
++    _requested_subject.set(subject)
+     if not await can_access_subject(current_user, subject):
+         raise _forbidden()
+     set_subject_context(subject)
+@@ -70,6 +90,7 @@ def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID)
+     An assigned clinician passes ``can_access_subject`` for every verb, so it does not decide here.
+     """
+     subject = str(subject_user_id)
++    _requested_subject.set(subject)
+     if subject != str(current_user.user_id) and not current_user.has_role(Role.ADMIN.value):
+         raise _forbidden()
+     set_subject_context(subject)
+@@ -79,6 +100,24 @@ def _forbidden() -> HTTPException:
+     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's memory")
+ 
+ 
++def _is_subject(current_user: AuthenticatedUser, subject_user_id: UUID) -> bool:
++    """Whether the caller is the subject. A service acting for them is: it carries the subject's id."""
++    try:
++        return UUID(current_user.user_id) == subject_user_id
++    except ValueError:
++        return False
++
++
++def _require_own_message(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
++    """403 when somebody other than the subject sends a message, an assigned clinician included.
++
++    It would read as the subject's own words in the chat context and in the crisis history.
++    """
++    if not _is_subject(current_user, subject_user_id):
++        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
++                            detail="Only the user, or a service acting for them, may add a message")
++
++
+ def _require_service_for_assistant_role(current_user: AuthenticatedUser, role: str) -> None:
+     """403 when somebody other than a service, acting for the user, sends a message as the assistant.
+ 
+@@ -109,7 +148,7 @@ def _store_unavailable_as_503() -> Iterator[None]:
+                             detail="Memory store unavailable") from None
+ 
+ 
+-@router.post("/store", response_model=StoreMemoryResponse, status_code=status.HTTP_201_CREATED)
++@router.post("/store", response_model=StoreMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
+ async def store_memory(
+     request: StoreMemoryRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -119,12 +158,15 @@ async def store_memory(
+     await _authorize(current_user, request.user_id)
+     logger.info("store_memory_requested", user_id=str(request.user_id), tier=request.tier.value,
+                 authenticated_user=str(current_user.user_id))
++    metadata = request.metadata
++    if not _is_subject(current_user, request.user_id):  # nobody else says that the user spoke
++        metadata = {key: value for key, value in metadata.items() if key != "role"}
+     with _store_unavailable_as_503():
+         result = await memory_service.store_memory(
+             user_id=request.user_id, session_id=request.session_id, content=request.content,
+             content_type=request.content_type, tier=request.tier.value,
+             retention_category=request.retention_category.value,
+-            importance_score=request.importance_score, metadata=request.metadata,
++            importance_score=request.importance_score, metadata=metadata,
+         )
+     return StoreMemoryResponse(
+         record_id=result.record_id, user_id=request.user_id,
+@@ -133,7 +175,7 @@ async def store_memory(
+     )
+ 
+ 
+-@router.post("/retrieve", response_model=RetrieveMemoryResponse, status_code=status.HTTP_200_OK)
++@router.post("/retrieve", response_model=RetrieveMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+ async def retrieve_memories(
+     request: RetrieveMemoryRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -164,7 +206,7 @@ async def retrieve_memories(
+     )
+ 
+ 
+-@router.post("/context", response_model=ContextAssemblyResponse, status_code=status.HTTP_200_OK)
++@router.post("/context", response_model=ContextAssemblyResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+ async def assemble_context(
+     request: ContextAssemblyRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -190,7 +232,8 @@ async def assemble_context(
+     )
+ 
+ 
+-@router.post("/session/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
++@router.post("/session/start", response_model=SessionStartResponse,
++             dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
+ async def start_session(
+     request: SessionStartRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -213,7 +256,7 @@ async def start_session(
+     )
+ 
+ 
+-@router.post("/session/end", response_model=SessionEndResponse, status_code=status.HTTP_200_OK)
++@router.post("/session/end", response_model=SessionEndResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+ async def end_session(
+     request: SessionEndRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -237,7 +280,8 @@ async def end_session(
+     )
+ 
+ 
+-@router.post("/session/message", response_model=AddMessageResponse, status_code=status.HTTP_201_CREATED)
++@router.post("/session/message", response_model=AddMessageResponse,
++             dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
+ async def add_message(
+     request: AddMessageRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -246,6 +290,7 @@ async def add_message(
+     """Add a message to the current session."""
+     await _authorize(current_user, request.user_id)
+     _require_service_for_assistant_role(current_user, request.role)
++    _require_own_message(current_user, request.user_id)
+     logger.info("add_message_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), role=request.role,
+                 authenticated_user=str(current_user.user_id))
+@@ -264,7 +309,8 @@ async def add_message(
+     )
+ 
+ 
+-@router.post("/consolidate", response_model=ConsolidationResponse, status_code=status.HTTP_200_OK)
++@router.post("/consolidate", response_model=ConsolidationResponse,
++             dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+ async def trigger_consolidation(
+     request: ConsolidationRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -289,7 +335,8 @@ async def trigger_consolidation(
+     )
+ 
+ 
+-@router.get("/profile/{user_id}", response_model=UserProfileResponse, status_code=status.HTTP_200_OK)
++@router.get("/profile/{user_id}", response_model=UserProfileResponse,
++            dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+ async def get_user_profile(
+     user_id: UUID,
+     include_knowledge_graph: bool = False,
+@@ -330,7 +377,8 @@ async def get_service_status(
+         return await memory_service.get_status()
+ 
+ 
+-@router.delete("/user/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
++@router.delete("/user/{user_id}",
++               dependencies=_AUDITED, status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+ async def delete_user_data(
+     user_id: UUID,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+diff --git a/services/memory_service/tests/test_mvp_059_api_ownership.py b/services/memory_service/tests/test_mvp_059_api_ownership.py
+index 5361517..5e86b34 100644
+--- a/services/memory_service/tests/test_mvp_059_api_ownership.py
++++ b/services/memory_service/tests/test_mvp_059_api_ownership.py
+@@ -42,6 +42,7 @@ SUBJECT_IDS = ["context", "store", "retrieve", "session-start", "session-end", "
+                "consolidate", "profile", "delete"]
+ STAFF_ROUTES = SUBJECT_ROUTES[:-1]
+ STAFF_IDS = SUBJECT_IDS[:-1]
++MESSAGE_PATH = "/api/v1/memory/session/message"
+ 
+ 
+ def _call(client: TestClient, route, subject: str, **kwargs):
+@@ -139,9 +140,16 @@ def test_mvp_120_an_unassigned_clinician_is_refused_on_every_route(memory_api, r
+ 
+ @pytest.mark.parametrize("route", STAFF_ROUTES, ids=STAFF_IDS)
+ def test_mvp_120_an_assigned_clinician_is_served(memory_api, roster, route) -> None:
++    """Except on /session/message: what is sent there reads as the patient's own words (WS-17.14)."""
+     clinician, patient = str(uuid4()), str(uuid4())
+     roster.assigned.add((clinician, patient))
+-    response = _call(memory_api(clinician, ["clinician"]), route, patient)
++    client = memory_api(clinician, ["clinician"])
++    if route[1](patient) == MESSAGE_PATH:
++        client.app.state.memory_service = service = MagicMock(spec=MemoryService)
++        assert _call(client, route, patient).status_code == 403
++        assert service.mock_calls == []
++        return
++    response = _call(client, route, patient)
+     assert response.status_code in (200, 201), response.text
+ 
+ 
+@@ -266,9 +274,13 @@ def test_ws_17_4_the_session_owner_and_staff_acting_for_them_are_served(
+     roster.assigned.add((clinician, owner))
+     body = {"user_id": owner, "session_id": session_id, **extra}
+     # /session/end removes the session, and the second call then meets an id nobody holds: also served.
+-    for client in (memory_api(clinician, ["clinician"]), memory_api(owner)):
+-        response = client.post(path, json=body)
+-        assert response.status_code in (200, 201), response.text
++    by_clinician = memory_api(clinician, ["clinician"]).post(path, json=body)
++    if path == MESSAGE_PATH:  # only the patient, or a service acting for them, adds a message (WS-17.14)
++        assert by_clinician.status_code == 403, by_clinician.text
++    else:
++        assert by_clinician.status_code in (200, 201), by_clinician.text
++    by_owner = memory_api(owner).post(path, json=body)
++    assert by_owner.status_code in (200, 201), by_owner.text
+ 
+ 
+ @pytest.mark.parametrize("path,extra", [
+diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+new file mode 100644
+index 0000000..7ec6c54
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+@@ -0,0 +1,252 @@
++"""Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.memory_service.src.api import router
++from services.memory_service.src.domain import service as service_module
++from services.memory_service.src.domain.models import MemoryPersistenceError
++from services.memory_service.tests.test_mvp_059_api_ownership import (
++    FREE_TEXT,
++    SESSION_IDS,
++    SESSION_ROUTES,
++    STAFF_IDS,
++    STAFF_ROUTES,
++    SUBJECT_IDS,
++    SUBJECT_ROUTES,
++    TEXT_ROUTES,
++)
++from solace_clinical import LEXICON_VERSION, ScreenResult
++from solace_common.enums import CrisisLevel
++from solace_security import middleware as mw
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++BASE = "/api/v1/memory"
++EVENTS = {"GET": AuditEventType.PHI_READ, "POST": AuditEventType.PHI_WRITE, "DELETE": AuditEventType.PHI_DELETE}
++
++
++def test_supports_mvp_091_context_read_writes_one_audit_row(memory_api, monkeypatch) -> None:
++    captured = []
++
++    async def _audit(event_type, **kwargs):
++        captured.append((event_type, kwargs))
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    user_id = str(uuid4())
++    response = memory_api(user_id).post("/api/v1/memory/context",
++                                        json={"user_id": user_id, "current_message": "synthetic private text"})
++    assert response.status_code == 200
++    assert len(captured) == 1
++    _, kwargs = captured[0]
++    assert kwargs["resource_type"] == "memory"
++    assert kwargs["subject_user_id"] == user_id
++    assert "synthetic private text" not in repr(kwargs)
++
++
++# --- Beyond the brief's block: the W3 readiness addenda ---
++
++
++@pytest.fixture(autouse=True)
++def _ordinary_text(monkeypatch) -> None:
++    """The lexicon takes long to load, and no case here is about it."""
++    ordinary = ScreenResult(CrisisLevel.NONE, frozenset(), (), (), LEXICON_VERSION)
++    monkeypatch.setattr(service_module, "screen_text", lambda _text: ordinary)
++
++
++@pytest.fixture
++def rows(monkeypatch) -> list[tuple[AuditEventType, dict]]:
++    """What the routes hand to the audit trail."""
++    rows: list[tuple[AuditEventType, dict]] = []
++
++    async def _audit(event_type, **kwargs) -> None:
++        rows.append((event_type, kwargs))
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    return rows
++
++
++class _Roster:
++    """Who is assigned to whom, in place of the access checker's tables."""
++
++    def __init__(self) -> None:
++        self.assigned: set[tuple[str, str]] = set()
++        self.down = False
++
++    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
++        if self.down:
++            raise ConnectionError("synthetic: the database is down")
++        return (clinician_id, subject_user_id) in self.assigned
++
++    async def acknowledged_recent_episode(self, *_args, **_kwargs) -> bool:
++        return False
++
++
++@pytest.fixture
++def roster(monkeypatch) -> _Roster:
++    roster = _Roster()
++    monkeypatch.setattr(mw, "PostgresSubjectAccessChecker", lambda: roster)
++    return roster
++
++
++@pytest.fixture
++def token_client(memory_service_inmem, monkeypatch) -> TestClient:
++    """Real tokens through the real ``get_current_user``."""
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.memory_service = memory_service_inmem
++    return TestClient(app)
++
++
++def _user_headers(user_id: str, *roles: str) -> dict[str, str]:
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    return {"Authorization": f"Bearer {manager.create_access_token(user_id, roles=list(roles) or ['user'])}"}
++
++
++def _service_headers(service: str, on_behalf_of: str | None = None) -> dict[str, str]:
++    tokens = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=service))
++    return {"Authorization": f"Bearer {tokens.create_service_token(service, on_behalf_of=on_behalf_of).token}"}
++
++
++def _call(client: TestClient, route, subject: str, **kwargs):
++    method, path, body = route
++    return client.request(method, path(subject), json=body(subject), **kwargs)
++
++
++def _who_whose_how(rows) -> tuple[str, str, str | None, AuditOutcome]:
++    """Actor type, actor, subject and outcome of the only row."""
++    [(_event, kwargs)] = rows
++    return kwargs["actor_type"], kwargs["actor_id"], kwargs["subject_user_id"], kwargs["outcome"]
++
++
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_supports_mvp_091_every_route_with_a_subject_writes_one_row(memory_api, rows, route) -> None:
++    """``SUBJECT_ROUTES`` is every route of the router but /status: a test of that file holds it to that."""
++    user_id = str(uuid4())
++    response = _call(memory_api(user_id), route, user_id)
++    method, path, _body = route
++    template = path("{user_id}")
++    [(event, kwargs)] = rows
++    assert event == EVENTS[method]
++    assert kwargs == {
++        "actor_id": user_id, "actor_type": "user", "action": f"{method} {template}",
++        "outcome": AuditOutcome.SUCCESS, "resource_type": "memory", "subject_user_id": user_id,
++        "details": {"method": method, "route": template, "status_code": response.status_code},
++    }
++
++
++def test_supports_mvp_091_the_status_route_reads_nobodys_data(token_client, rows) -> None:
++    assert token_client.get(f"{BASE}/status", headers=_service_headers("orchestrator-service")).status_code == 200
++    assert rows == []
++
++
++@pytest.mark.parametrize("route", STAFF_ROUTES, ids=STAFF_IDS)
++def test_supports_mvp_091_the_row_of_a_clinician_names_the_patient(memory_api, roster, rows, route) -> None:
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    status = _call(memory_api(clinician, ["clinician"]), route, patient).status_code
++    # An assigned clinician reaches every route but the one for the patient's own messages
++    refused = route[1](patient).endswith("/session/message")
++    assert status == 403 if refused else status in (200, 201)
++    outcome = AuditOutcome.DENIED if refused else AuditOutcome.SUCCESS
++    assert _who_whose_how(rows) == ("user", clinician, patient, outcome)
++
++
++@pytest.mark.parametrize("role", ["user", "clinician"])
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_supports_mvp_091_a_refusal_names_whose_data_was_refused(memory_api, roster, rows, route, role) -> None:
++    caller, patient = str(uuid4()), str(uuid4())
++    assert _call(memory_api(caller, [role]), route, patient).status_code == 403
++    assert _who_whose_how(rows) == ("user", caller, patient, AuditOutcome.DENIED)
++
++
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_supports_mvp_091_a_service_acting_for_a_user_is_the_actor(token_client, rows, route) -> None:
++    user_id = str(uuid4())
++    _call(token_client, route, user_id, headers=_service_headers("orchestrator-service", user_id))
++    assert _who_whose_how(rows) == ("service", "orchestrator-service", user_id, AuditOutcome.SUCCESS)
++    assert rows[0][1]["details"]["via_service"] == "orchestrator-service"
++
++
++def test_supports_mvp_091_a_refused_service_names_both_users(token_client, rows) -> None:
++    acting_for, patient = str(uuid4()), str(uuid4())
++    response = token_client.post(f"{BASE}/context", json={"user_id": patient},
++                                 headers=_service_headers("orchestrator-service", acting_for))
++    assert response.status_code == 403
++    assert _who_whose_how(rows) == ("service", "orchestrator-service", patient, AuditOutcome.DENIED)
++    assert rows[0][1]["details"]["on_behalf_of"] == acting_for
++
++
++def test_supports_mvp_091_an_admin_deletion_names_the_erased_user(memory_api, rows) -> None:
++    admin, patient = str(uuid4()), str(uuid4())
++    assert memory_api(admin, ["admin"]).delete(f"{BASE}/user/{patient}").status_code == 204
++    assert rows[0][0] == AuditEventType.PHI_DELETE
++    assert _who_whose_how(rows) == ("user", admin, patient, AuditOutcome.SUCCESS)
++
++
++@pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
++def test_supports_mvp_091_another_users_session_is_a_denied_row(memory_api, rows, path, extra) -> None:
++    owner, other = str(uuid4()), str(uuid4())
++    session_id = memory_api(owner).post(f"{BASE}/session/start", json={"user_id": owner}).json()["session_id"]
++    rows.clear()
++    response = memory_api(other).post(path, json={"user_id": other, "session_id": session_id, **extra})
++    assert response.status_code == 404
++    assert _who_whose_how(rows) == ("user", other, other, AuditOutcome.DENIED)
++    assert session_id not in repr(rows) and owner not in repr(rows)
++
++
++def test_supports_mvp_091_a_failed_access_check_is_a_row_about_the_patient(memory_api, roster, rows) -> None:
++    roster.down = True
++    clinician, patient = str(uuid4()), str(uuid4())
++    with pytest.raises(ConnectionError):
++        memory_api(clinician, ["clinician"]).post(f"{BASE}/context", json={"user_id": patient})
++    assert _who_whose_how(rows) == ("user", clinician, patient, AuditOutcome.FAILURE)
++
++
++def test_supports_mvp_091_a_store_that_is_down_is_a_failed_row(
++    memory_api, memory_service_inmem, rows, monkeypatch
++) -> None:
++    async def _down(*_args, **_kwargs):
++        raise MemoryPersistenceError
++
++    monkeypatch.setattr(memory_service_inmem, "retrieve_memories", _down)
++    user_id = str(uuid4())
++    assert memory_api(user_id).post(f"{BASE}/retrieve", json={"user_id": user_id}).status_code == 503
++    assert _who_whose_how(rows) == ("user", user_id, user_id, AuditOutcome.FAILURE)
++
++
++async def test_supports_mvp_091_no_row_takes_the_subject_of_an_earlier_request(token_client, rows) -> None:
++    """All requests of this client run in one task, so what one leaves behind the next one would see."""
++    first, second, third = str(uuid4()), str(uuid4()), str(uuid4())
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=token_client.app), base_url="http://memory") as http:
++        async def _context(user_id: str, body: dict) -> int:
++            return (await http.post(f"{BASE}/context", json=body, headers=_user_headers(user_id))).status_code
++
++        assert await _context(first, {"user_id": first}) == 200
++        assert await _context(second, {"user_id": second}) == 200
++        assert await _context(third, {"user_id": third, "token_budget": "synthetic"}) == 422
++        assert (await http.get(f"{BASE}/profile/{first}", headers=_user_headers(first))).status_code == 200
++        assert await _context(third, {}) == 422
++    assert [(kwargs["actor_id"], kwargs["subject_user_id"]) for _event, kwargs in rows] == [
++        (first, first), (second, second), (third, None), (first, first), (third, None)]
++
++
++@pytest.mark.parametrize("path,extra", TEXT_ROUTES, ids=["retrieve", "context", "store", "session-start",
++                                                         "session-message"])
++def test_supports_mvp_091_no_row_holds_the_text_of_a_request(memory_api, rows, path, extra) -> None:
++    user_id = str(uuid4())
++    response = memory_api(user_id).post(path, params={"note": FREE_TEXT}, json={"user_id": user_id, **extra})
++    assert response.status_code in (200, 201), response.text
++    assert len(rows) == 1
++    assert FREE_TEXT not in repr(rows)
++    if "session_id" in extra:
++        assert extra["session_id"] not in repr(rows)
+diff --git a/services/memory_service/tests/test_mvp_143_session_ownership.py b/services/memory_service/tests/test_mvp_143_session_ownership.py
+index 83063e4..6388d15 100644
+--- a/services/memory_service/tests/test_mvp_143_session_ownership.py
++++ b/services/memory_service/tests/test_mvp_143_session_ownership.py
+@@ -224,9 +224,65 @@ def test_mvp_285_no_user_token_may_send_an_assistant_message(
+     assert refused.status_code == 403, refused.text
+     assert refused.json() == {"detail": "Only a service may add an assistant message"}
+     assert memory_service_inmem._tier_3_session == {} and memory_service_inmem._tier_2_working == {}
+-    # It is the role that is refused: the same caller may write there as the user
+-    allowed = token_client.post(f"{BASE}/session/message", json=_message(subject, "user"), headers=headers)
+-    assert allowed.status_code == 201, allowed.text
++    # It is the role that is refused: for themselves the same caller may write there as the user
++    as_user = token_client.post(f"{BASE}/session/message", json=_message(subject, "user"), headers=headers)
++    assert as_user.status_code == (403 if for_a_patient else 201), as_user.text
++
++
++@pytest.mark.parametrize("roles", [["clinician"], ["clinician", "admin"]], ids="+".join)
++def test_mvp_285_an_assigned_clinician_cannot_send_a_message_as_the_patient(
++    token_client, memory_service_inmem, roster, roles
++) -> None:
++    """It would read as the patient's own words in the chat context and in the crisis history (WS-17.14)."""
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    session_id = token_client.post(f"{BASE}/session/start", json={"user_id": patient},
++                                   headers=_user_headers(patient)).json()["session_id"]
++    stats = dict(memory_service_inmem._stats)
++    refused = token_client.post(f"{BASE}/session/message", json={**_message(patient, "user"), "session_id": session_id},
++                                headers=_user_headers(clinician, *roles))
++    assert refused.status_code == 403, refused.text
++    assert refused.json() == {"detail": "Only the user, or a service acting for them, may add a message"}
++    assert memory_service_inmem._stats == stats
++    assert memory_service_inmem._active_sessions[UUID(session_id)].messages == []
++    assert not memory_service_inmem._tier_3_session.get(UUID(patient))
++    assert not memory_service_inmem._tier_2_working.get(UUID(patient))
++
++
++@pytest.mark.parametrize("path", ["/session/message", "/store"])
++def test_mvp_285_the_user_is_recognised_in_any_form_of_their_id(token_client, memory_service_inmem, path) -> None:
++    """The access check compares ids, not texts; a user is never refused as somebody else."""
++    user_id = uuid4()
++    body = {**_message(str(user_id), "user"), "metadata": {"role": "user"}}
++    response = token_client.post(BASE + path, json=body, headers=_user_headers(str(user_id).upper()))
++    assert response.status_code == 201, response.text
++    [record] = memory_service_inmem._tier_3_session[user_id]
++    assert record.metadata["role"] == "user"
++
++
++@pytest.mark.parametrize("claimed", ["user", "assistant", "system"])
++def test_mvp_285_a_note_of_a_clinician_never_claims_a_speaker(
++    token_client, memory_service_inmem, roster, claimed
++) -> None:
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    response = token_client.post(
++        f"{BASE}/store", json={"user_id": patient, "content": "synthetic", "metadata": {"role": claimed, "seen": 1}},
++        headers=_user_headers(clinician, "clinician"))
++    assert response.status_code == 201, response.text
++    [record] = memory_service_inmem._tier_3_session[UUID(patient)]
++    assert record.metadata == {"seen": 1}
++
++
++def test_mvp_285_the_user_and_a_service_acting_for_them_keep_the_role_user(token_client, memory_service_inmem) -> None:
++    user_id = str(uuid4())
++    for headers in (_user_headers(user_id), _obo_headers(user_id)):
++        response = token_client.post(
++            f"{BASE}/store", json={"user_id": user_id, "content": "synthetic", "metadata": {"role": "user", "seen": 1}},
++            headers=headers)
++        assert response.status_code == 201, response.text
++    records = memory_service_inmem._tier_3_session[UUID(user_id)]
++    assert [record.metadata for record in records] == [{"seen": 1, "role": "user"}] * 2
+ 
+ 
+ def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_metadata(
+@@ -235,11 +291,12 @@ def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_me
+     clinician, patient = str(uuid4()), str(uuid4())
+     roster.assigned.add((clinician, patient))
+     claimed = {"metadata": {"role": "assistant"}}
+-    for path, body in (("/session/message", _message(patient, "user")),
+-                       ("/store", {"user_id": patient, "content": "synthetic"})):
+-        response = token_client.post(BASE + path, json={**body, **claimed},
+-                                     headers=_user_headers(clinician, "clinician"))
+-        assert response.status_code == 201, response.text
++    for path, body, headers, status in (
++            ("/session/message", _message(patient, "user"), _user_headers(patient), 201),
++            ("/session/message", _message(patient, "user"), _user_headers(clinician, "clinician"), 403),
++            ("/store", {"user_id": patient, "content": "synthetic"}, _user_headers(clinician, "clinician"), 201)):
++        response = token_client.post(BASE + path, json={**body, **claimed}, headers=headers)
++        assert response.status_code == status, response.text
+     records = memory_service_inmem._tier_3_session[UUID(patient)]
+     assert [record.metadata.get("role") for record in records] == ["user", None]
+ 
+diff --git a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
+index 8bda525..aee2306 100644
+--- a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
++++ b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
+@@ -102,6 +102,24 @@ async def test_mvp_120_an_assigned_clinician_stores_and_reads_the_patients_memor
+     assert (own.status_code, own.json()["records"]) == (200, [])
+ 
+ 
++async def test_mvp_285_an_assigned_clinician_never_writes_as_the_patient(
++        service, call, seed_users, superuser_conn) -> None:
++    """Neither as a message nor by the role of a note (WS-17.14)."""
++    clinician, patient = await seed_users(2)
++    await _assign(superuser_conn, clinician, patient)
++    message = {"user_id": str(patient), "session_id": str(uuid4()), "role": "user", "content": "synthetic message"}
++    assert (await call(clinician, "clinician", "POST", "/session/message", message)).status_code == 403
++    assert await _owners(superuser_conn, clinician, patient) == []
++    note = {"user_id": str(patient), "content": "synthetic note", "metadata": {"role": "user", "seen": 1}}
++    for caller, role in ((clinician, "clinician"), (patient, "user")):
++        stored = await call(caller, role, "POST", "/store", note)
++        assert stored.status_code == 201, stored.text
++    rows = await superuser_conn.fetch(
++        "SELECT record_metadata FROM memory_records WHERE user_id = $1 ORDER BY created_at", patient)
++    assert [row["record_metadata"] for row in rows] == [{"seen": 1}, {"seen": 1, "role": "user"}]
++    assert (await call(patient, "user", "POST", "/session/message", message)).status_code == 201
++
++
+ async def test_mvp_120_an_unassigned_clinician_and_an_admin_are_refused(
+         service, call, seed_users, superuser_conn, monkeypatch) -> None:
+     clinician, other_patient, patient, admin = await seed_users(4)

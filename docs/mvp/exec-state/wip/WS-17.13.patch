@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-17.13-report.md b/docs/mvp/exec-state/reports/WS-17.13-report.md
 new file mode 100644
-index 0000000..8caf570
+index 0000000..414ad90
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-17.13-report.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,116 @@
 +# WS-17.13 report: no text to an embedding API, and no query or stored text in the logs
 +
 +Status: DONE_WITH_CONCERNS (one PHI log line in a file I may not edit). Base tree `5dc52f806a869fa0f48cde569e36f2d459538fa7`; the head tree is in `snapshots/snapshots.log` (label `WS-17.13:head`). Early W3 lane, held until W1 and W2 close.
@@ -76,6 +76,50 @@ index 0000000..8caf570
 +| `tests/deploy/test_mvp_002_weaviate_health.py`, `test_env_contract.py` | 23 passed, 1 skipped |
 +
 +**Hand-off (replaces the `semantic_memory.py` line above), WS-17.15 or 17.16:** declare `semantic_memory.py` and `test_mvp_145_no_phi_egress.py`; drop `subject` and `predicate` from `triple_stored`; change the pinned list to `[]`.
++
++## Fix round 2
++Only `tests/test_mvp_145_no_phi_egress.py` changed (now 56 cases). No source file changed.
++
++- **WS-17.13-R0-SPEC-1: still open.** `triple_stored` is in `src/domain/semantic_memory.py`, which this task may not edit, and the finding gives the line to the next memory task. The hand-off of fix round 1 stands; the controller still has to put it in `handoffs.md`. The two entries stay pinned in the guard.
++- **WS-17.13-R1-SPEC-1: closed.** `retrieval_query` is in `TEXT_NAMES`. The class was wider: 11 free-text fields of `schemas.py` were unknown to the guard. All are in now, with the names the modules use for the same texts. A new test reads `schemas.py`: every `str` or `Any` field must be in `TEXT_NAMES` or in the short list `NOT_TEXT` (`role`, `sources_used`, `token_breakdown`).
++- **WS-17.13-R1-CRITICAL-1: closed.** `_text_in` now takes a string key among the arguments of any call: `.get`, `.pop`, `getattr`, `key="content"`, `itemgetter`. A length, a comparison or another key is still allowed.
++- **RED:** 12 failed, 8 passed on the old guard: 9 cases that read the text by key, 2 with `retrieval_query`, and the field test (11 unknown fields).
++- **GREEN:** 56 passed. The list of offenders in the service is unchanged.
++- **Mutations** on a copy (deleted): 11 of 11 killed, among them log lines with `.get`, `.pop`, `getattr`, `retrieval_query` and `priority_topics`, and a new `str` field in `schemas.py`.
++
++**Limits:** the guard still goes by name. It does not see a whole `row`, `item` or `msg` that is logged (these names would also flag `row["id"]`), a key held in a variable, text inside a `**dict` under another name, or a text first copied to a local name that is not listed.
++
++**For later memory tasks:** a new `str` or `Any` field in `schemas.py` fails `test_mvp_279_the_guard_knows_every_free_text_field_of_the_api` until it is added to one of the two lists.
++
++| Suite | Result |
++|---|---|
++| `services/memory_service/tests` | 2293 passed |
++| `tests/integration/test_session_lifecycle.py` | 9 passed |
++| `tests/deploy/test_mvp_002_weaviate_health.py`, `test_env_contract.py` | 23 passed, 1 skipped |
++
++## Fix round 3
++**WS-17.13-R0-SPEC-1: still open. No source or test file changed in this round; only this report.**
++
++- **Why open:** `triple_stored` is in `src/domain/semantic_memory.py`. This task may not edit it, and the finding itself gives the line to the next memory task. A further fix round of WS-17.13 cannot close it: either the controller declares the file, or the hand-off is recorded.
++- **The hand-off needs an explicit declaration.** Neither WS-17.15 nor WS-17.16 lists `semantic_memory.py` in the plan, and `handoffs.md` has no line for it yet.
++- **The rest of the class:** I listed the fields of all log calls of the service again. The others are ids, counts, fixed words, types or settings. `triple_stored` (`subject` and `predicate`) is the only offender. The guard of fix round 1 pins it, so a new one fails.
++- **The change, tried on a copy (deleted):**
++  - RED: pinned list replaced by `[]`, line as it is: `test_mvp_279_no_log_call_carries_a_field_of_user_text` fails.
++  - GREEN: `logger.debug("triple_stored", user_id=str(user_id))` as well: `test_mvp_145_no_phi_egress.py`, `test_tiers.py` and `test_batch_4_comprehensive.py`, 196 passed.
++
++**Line for `handoffs.md`:** (from WS-17.13) WS-17.15: declare `domain/semantic_memory.py` and `tests/test_mvp_145_no_phi_egress.py`; drop `subject` and `predicate` from `triple_stored`; change the pinned list to `[]` and delete the comment above it.
++
++| Suite (worktree, unchanged code) | Result |
++|---|---|
++| `services/memory_service/tests` | 2293 passed |
++| `tests/integration/test_session_lifecycle.py` | 9 passed |
++| `tests/deploy/test_mvp_002_weaviate_health.py`, `test_env_contract.py` | 23 passed, 1 skipped |
++
++## Controller's closing fix (2026-12-24)
++
++WS-17.13-R0-SPEC-1 is closed: `triple_stored` in `services/memory_service/src/domain/semantic_memory.py` (file added to the task by the
++controller) logs the user id only, without subject and predicate, and the pinned list in
++`test_mvp_279_no_log_call_carries_a_field_of_user_text` is now empty. RED: the test failed on the old line. The hand-off to WS-17.15 falls away.
 diff --git a/services/memory_service/src/domain/consolidation.py b/services/memory_service/src/domain/consolidation.py
 index c35677a..7269265 100644
 --- a/services/memory_service/src/domain/consolidation.py
@@ -114,6 +158,19 @@ index fe66924..55715d4 100644
          return triple.triple_id
  
      def _ensure_entity(self, name: str, entity_type: EntityType) -> None:
+diff --git a/services/memory_service/src/domain/semantic_memory.py b/services/memory_service/src/domain/semantic_memory.py
+index 454aaf4..da187d2 100644
+--- a/services/memory_service/src/domain/semantic_memory.py
++++ b/services/memory_service/src/domain/semantic_memory.py
+@@ -237,7 +237,7 @@ class SemanticMemoryManager:
+         self._enforce_triple_limit(user_id)
+         self._ensure_entity(user_id, subject)
+         self._ensure_entity(user_id, object_value)
+-        logger.debug("triple_stored", user_id=str(user_id), subject=subject, predicate=predicate)
++        logger.debug("triple_stored", user_id=str(user_id))
+         return triple
+ 
+     def query_knowledge_graph(self, query: KnowledgeGraphQuery) -> list[MemoryTriple]:
 diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
 index 46ea99c..dbe4f86 100644
 --- a/services/memory_service/src/domain/service.py
@@ -457,10 +514,10 @@ index d8a12e0..a2c7f82 100644
      await service.store_memory(content="while it is down", **stored)
 diff --git a/services/memory_service/tests/test_mvp_145_no_phi_egress.py b/services/memory_service/tests/test_mvp_145_no_phi_egress.py
 new file mode 100644
-index 0000000..e1fde7d
+index 0000000..5371c20
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_145_no_phi_egress.py
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,433 @@
 +"""MVP-145/277/279: no direct embedding egress, honest settings, no query or stored text in logs (WS-17.13)."""
 +from __future__ import annotations
 +
@@ -835,9 +892,7 @@ index 0000000..e1fde7d
 +    """A log call may count, compare or name the type of a text, but never carry the text itself."""
 +    offenders = [(name, ast.unparse(node.args[0]), text) for name, tree in _modules() for node in _log_calls(tree)
 +                 for value in (*node.args, *(kw.value for kw in node.keywords)) for text in sorted(_text_in(value))]
-+    # Still open, in a file WS-17.13 may not edit: the task that fixes the line deletes both entries (hand-off)
-+    assert offenders == [("domain/semantic_memory.py", "'triple_stored'", "subject"),
-+                         ("domain/semantic_memory.py", "'triple_stored'", "predicate")]
++    assert offenders == []
 +
 +
 +@pytest.mark.parametrize("expression", [

@@ -2857,7 +2857,7 @@ index 0000000..be7cbea
 +
 +Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index fda5051..7aa3cc8 100644
+index fda5051..f0176a1 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -10,7 +10,10 @@ import re
@@ -2871,14 +2871,16 @@ index fda5051..7aa3cc8 100644
  from itertools import groupby
  from typing import Any, Literal
  from uuid import UUID, uuid4
-@@ -22,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator
+@@ -22,7 +25,8 @@ from pydantic import BaseModel, Field, field_validator
  from starlette.websockets import WebSocketState
  import structlog
  
+-from .langgraph import CrisisInfo, OrchestratorGraphBuilder
 +from .infrastructure.thread_registry import ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
- from .langgraph import CrisisInfo, OrchestratorGraphBuilder
++from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
  from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
  from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
+ from .websocket import (
 @@ -41,6 +45,7 @@ from .websocket import (
  )
  from solace_clinical import crisis_resource_set, resolve_locale
@@ -2903,7 +2905,23 @@ index fda5051..7aa3cc8 100644
  # From the parsed body to the answer of a message that gets no turn, or whose turn failed: the search for its risk and
  # the wait for its page share this. The page itself goes on after the answer.
  CRISIS_ANSWER_SECONDS = 2.8
-@@ -80,6 +88,8 @@ _LARGE_FRAME = 65_536
+@@ -70,8 +78,14 @@ PART_OVERLAP = 1000
+ # A text that pages (HIGH or CRITICAL) waits at most until this long after the search began for the rest of it: more
+ # urgent text, and the other categories of the same message.
+ PAGE_SEARCH_SECONDS = 1.0
+-# How long the messages of a WebSocket client that is gone are read, to screen them.
++# How long the server waits for a message of a WebSocket client that is gone, or whose socket it closes, to screen it.
+ UNREAD_FRAMES_SECONDS = 1.0
++# What such a client sent within this time after the first message is screened with it, for one page and not many.
++UNREAD_BATCH_SECONDS = 0.1
++# A client that never stops writing is not listened to for longer than this and the page that is awaited then.
++UNREAD_LIMIT_SECONDS = 10.0
++# How many frames are read ahead while a page is awaited. The rest waits in the socket.
++_UNREAD_FRAMES_HELD = 64
+ # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
+ _LARGE_FRAME = 65_536
+ 
+@@ -80,6 +94,8 @@ _LARGE_FRAME = 65_536
  _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused-screen")
  # Work that outlives its request. asyncio itself keeps only a weak reference to a task.
  _background: set[asyncio.Task[Any]] = set()
@@ -2912,7 +2930,7 @@ index fda5051..7aa3cc8 100644
  
  _PART_SEPARATOR = " . "
  
-@@ -178,6 +188,11 @@ def get_graph_builder(request: Request) -> OrchestratorGraphBuilder:
+@@ -178,6 +194,11 @@ def get_graph_builder(request: Request) -> OrchestratorGraphBuilder:
      return request.app.state.graph_builder
  
  
@@ -2924,7 +2942,7 @@ index fda5051..7aa3cc8 100644
  async def _answer_by() -> float:
      """When a crisis answer to this request is due. The same value for every dependency of the request."""
      return time.monotonic() + CRISIS_ANSWER_SECONDS
-@@ -360,16 +375,16 @@ async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) ->
+@@ -360,16 +381,16 @@ async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) ->
      return sent
  
  
@@ -2946,7 +2964,7 @@ index fda5051..7aa3cc8 100644
      if not task.cancelled():
          task.exception()  # retrieved, so that asyncio does not log an error that may quote the message
  
-@@ -447,99 +462,180 @@ async def _refusal(
+@@ -447,99 +468,214 @@ async def _refusal(
      """The IF-12 error body of a request whose messages get no turn, after they are screened."""
      crisis = await _crisis_of_refused(graph_builder, user_id, [(m.message, m.session_id) for m in messages], answer_by)
      logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
@@ -3064,7 +3082,7 @@ index fda5051..7aa3cc8 100644
 +        # Only a slow lookup costs a second screen, and not on the event loop.
 +        if late and not await asyncio.to_thread(_shows_risk, texts):
 +            await _wait_until(late, started + THREAD_CHECK_TIMEOUT_SECONDS)
-+            _refuse_foreign(calls)
++        _refuse_foreign(calls)  # again: an answer that came during the screen or the longer wait counts too
 +        failures = {_failure(call) for call in calls} - {None}
 +        if failures:
 +            logger.error("thread_registry_unavailable", error_types=sorted(failures))
@@ -3073,16 +3091,13 @@ index fda5051..7aa3cc8 100644
 +        for call in calls:
 +            call.cancel()  # nothing happens to a call that is done
 +
- 
++
 +def _refuse_foreign(calls: Iterable[asyncio.Task[Any]]) -> None:
 +    for call in calls:
 +        if call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned):
 +            raise ThreadNotOwned
- 
--async def _owned_threads(
--    graph_builder: OrchestratorGraphBuilder, user_id: str, messages: list[ChatMessageRequest], answer_by: float
--) -> list[tuple[str, list[str]]]:
 +
+ 
 +def _failure(call: asyncio.Task[Any]) -> str | None:
 +    """The class of what went wrong, for the log: the text of an exception can quote an id."""
 +    if not call.done():
@@ -3102,7 +3117,10 @@ index fda5051..7aa3cc8 100644
 +    @property
 +    def degraded(self) -> list[str]:
 +        return [] if self.verified else [THREAD_REGISTRY_UNAVAILABLE]
-+
+ 
+-async def _owned_threads(
+-    graph_builder: OrchestratorGraphBuilder, user_id: str, messages: list[ChatMessageRequest], answer_by: float
+-) -> list[tuple[str, list[str]]]:
 +
 +async def _places(
 +    graph_builder: OrchestratorGraphBuilder,
@@ -3142,10 +3160,49 @@ index fda5051..7aa3cc8 100644
 +            for thread_id, session_id in wanted]
 +
 +
-+def _record_turn(registry: ThreadRegistry | None, thread_id: str, user_id: str, turn_id: UUID) -> None:
-+    """Note the turn in the registry. The answer does not wait for it."""
-+    if registry is not None:
-+        _in_background(registry.record_turn(thread_id, user_id, turn_id), _registry_calls)
++async def _run_turn(
++    graph_builder: OrchestratorGraphBuilder,
++    registry: ThreadRegistry | None,
++    user_id: str,
++    place: _Place,
++    message: str,
++    turn_id: UUID,
++    channel: _Channel,
++) -> TurnResult:
++    """Run the turn of a message at its place, and note it in the registry. The answer does not wait for the note."""
++    answered = False
++    try:
++        result = await graph_builder.run_turn(
++            user_id=user_id, thread_id=place.thread_id, session_id=place.session_id, message=message, turn_id=turn_id,
++            channel=channel,
++        )
++        answered = True
++        return result
++    finally:
++        # A turn that failed, or whose client left, has a checkpoint too.
++        if registry is not None and not place.verified:
++            _in_background(_bind_stand_in(registry, user_id, place, channel, turn_id if answered else None),
++                           _registry_calls)
++        elif registry is not None and answered:
++            _in_background(registry.record_turn(place.thread_id, user_id, turn_id), _registry_calls)
++
++
++async def _bind_stand_in(
++    registry: ThreadRegistry, user_id: str, place: _Place, channel: _Channel, turn_id: UUID | None
++) -> None:
++    """
++    Make the thread that stood in for an unverified one the user's. Without this they could not read its history, and an
++    erasure that goes by the registry would miss its checkpoint. One try only.
++    """
++    try:
++        await registry.bind_or_verify(
++            thread_id=place.thread_id, user_id=user_id, session_id=place.session_id, channel=channel
++        )
++    except Exception as e:
++        logger.warning("thread_stand_in_not_bound", error_type=type(e).__name__)
++        return
++    if turn_id is not None:
++        await registry.record_turn(place.thread_id, user_id, turn_id)
  
  
  async def _answer(
@@ -3163,15 +3220,14 @@ index fda5051..7aa3cc8 100644
 -    session_id = sent.session_id or str(uuid4())
 +    thread_id, session_id = place.thread_id, place.session_id
      try:
-         result = await graph_builder.run_turn(
-             user_id=user_id, thread_id=thread_id, session_id=session_id, message=sent.message, turn_id=turn_id,
-             channel="rest",
-         )
+-        result = await graph_builder.run_turn(
+-            user_id=user_id, thread_id=thread_id, session_id=session_id, message=sent.message, turn_id=turn_id,
+-            channel="rest",
+-        )
++        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest")
          response, crisis, agents = result.response_text, result.crisis, result.agents
 -        degraded = [*degraded, *result.degraded]
 +        degraded = [*place.degraded, *result.degraded]
-+        if place.verified:
-+            _record_turn(registry, thread_id, user_id, turn_id)
      except Exception:
          logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
          crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
@@ -3181,7 +3237,7 @@ index fda5051..7aa3cc8 100644
      return ChatMessageResponse(
          response=response,
          thread_id=thread_id,
-@@ -559,6 +655,7 @@ async def process_chat_message(
+@@ -559,6 +695,7 @@ async def process_chat_message(
      answer_by: float = Depends(_answer_by),
      current_user: AuthenticatedUser = Depends(get_current_user),
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
@@ -3189,7 +3245,7 @@ index fda5051..7aa3cc8 100644
  ) -> Any:
      """
      Process a message of the authenticated user through the multi-agent orchestration system.
-@@ -569,11 +666,11 @@ async def process_chat_message(
+@@ -569,11 +706,11 @@ async def process_chat_message(
      start_time = time.perf_counter()
      logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
      try:
@@ -3204,7 +3260,7 @@ index fda5051..7aa3cc8 100644
      logger.info(
          "chat_request_completed",
          turn_id=answer.turn_id,
-@@ -590,15 +687,18 @@ async def create_session(
+@@ -590,15 +727,18 @@ async def create_session(
      request_data: SessionCreateRequest,
      request: Request,
      current_user: AuthenticatedUser = Depends(get_current_user),
@@ -3224,7 +3280,7 @@ index fda5051..7aa3cc8 100644
      logger.info("session_created", session_id=session_id, user_id=current_user.user_id)
      return SessionCreateResponse(
          session_id=session_id,
-@@ -615,45 +715,47 @@ async def get_conversation_history(
+@@ -615,45 +755,47 @@ async def get_conversation_history(
      limit: int = Query(default=50, ge=1, le=200, description="Maximum messages to return"),
      current_user: AuthenticatedUser = Depends(get_current_user),
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
@@ -3300,7 +3356,7 @@ index fda5051..7aa3cc8 100644
  def _ws_thread_id(user_id: str, session_id: str) -> str:
      """API-1: derive a STABLE, user-scoped LangGraph thread id for a WS session.
  
-@@ -682,18 +784,95 @@ async def _ws_refused(
+@@ -682,18 +824,91 @@ async def _ws_refused(
      return [safety_alert_frame(crisis)] if crisis else []
  
  
@@ -3339,11 +3395,11 @@ index fda5051..7aa3cc8 100644
 +
 +    def __init__(self, registry: ThreadRegistry | None, user_id: str, session_id: str, thread_id: str) -> None:
 +        """Start to bind the socket's own thread."""
-+        self._registry, self._user_id, self._session_id, self._own = registry, user_id, session_id, thread_id
++        self.registry, self._user_id, self._session_id, self._own = registry, user_id, session_id, thread_id
 +        self._own_lookup = self._look_up(thread_id)
 +
 +    def _look_up(self, thread_id: str) -> _Lookup:
-+        return _look_up(self._registry, self._user_id, thread_id, self._session_id, "ws")
++        return _look_up(self.registry, self._user_id, thread_id, self._session_id, "ws")
 +
 +    async def handshake(self) -> None:
 +        """
@@ -3376,10 +3432,6 @@ index fda5051..7aa3cc8 100644
 +        [verified] = await _verified([lookup], [text])
 +        return _Place(thread_id if verified else str(uuid4()), self._session_id, verified)
 +
-+    def record(self, place: _Place, turn_id: UUID) -> None:
-+        if place.verified:
-+            _record_turn(self._registry, place.thread_id, self._user_id, turn_id)
-+
 +    def close(self) -> None:
 +        self._own_lookup.call.cancel()
  
@@ -3402,11 +3454,14 @@ index fda5051..7aa3cc8 100644
      except ClientFrameError as refusal:
          alert = await _ws_refused(graph_builder, user_id, session_id, refusal.texts, answer_by)
          logger.info("websocket_frame_refused", code=refusal.code, crisis=bool(alert))
-@@ -701,9 +880,17 @@ async def _ws_answer(
-     if frame.type == "ping":
+@@ -702,48 +917,151 @@ async def _ws_answer(
          return [{"type": "pong"}]
      turn_id = UUID(mint_id())
-+    try:
+     try:
+-        result = await graph_builder.run_turn(
+-            user_id=user_id, thread_id=thread_id, session_id=session_id, message=frame.content, turn_id=turn_id,
+-            channel="ws",
+-        )
 +        place = await threads.place(named, frame.content)
 +    except ThreadNotOwned:
 +        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
@@ -3414,66 +3469,173 @@ index fda5051..7aa3cc8 100644
 +    except asyncio.CancelledError:
 +        _in_background(_page_refused(graph_builder, user_id, [(frame.content, session_id)], answer_by, turn_id, "ws"))
 +        raise
-     try:
-         result = await graph_builder.run_turn(
--            user_id=user_id, thread_id=thread_id, session_id=session_id, message=frame.content, turn_id=turn_id,
-+            user_id=user_id, thread_id=place.thread_id, session_id=session_id, message=frame.content, turn_id=turn_id,
-             channel="ws",
-         )
++    try:
++        result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws")
      except Exception as e:
-@@ -711,7 +898,9 @@ async def _ws_answer(
+         # The type only: an exception can quote the message.
          logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
          alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
          return [*alert, error_frame("INTERNAL", "The message could not be processed")]
 -    reply = chat_response_frame(result, thread_id=thread_id, client_message_id=frame.client_message_id)
-+    threads.record(place, turn_id)
 +    result = replace(result, degraded=[*place.degraded, *result.degraded])
 +    reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
      return [*([safety_alert_frame(result.crisis)] if result.crisis else []), reply]
  
  
-@@ -722,7 +911,8 @@ async def _ws_left_behind(
-     Screen the messages that a client had sent before it was gone, and page once for the most urgent one.
- 
-     They waited for the turn before them, and nobody is there for an answer. Returns the ``safety.alert`` frame for a
--    client that comes back, when there is one.
-+    client that comes back, when there is one. Also called before the server itself closes a socket for a foreign
-+    thread: what still waits then is dropped with the socket.
-     """
-     unread: list[str] = []
-     try:
-@@ -735,7 +925,7 @@ async def _ws_left_behind(
-     messages = 0
-     for raw in unread:
-         try:
--            content = (await _parsed_frame(raw)).content
-+            content = (await _parsed_frame(raw))[0].content
-             written = [content] if content else []
-         except ClientFrameError as refusal:
-             written = refusal.texts
-@@ -746,6 +936,21 @@ async def _ws_left_behind(
-     return await _ws_refused(graph_builder, user_id, session_id, texts, time.monotonic() + CRISIS_ANSWER_SECONDS)
- 
- 
++async def _texts_of(raw: str) -> list[str]:
++    """What the user may have written in a frame that gets no answer."""
++    try:
++        content = (await _parsed_frame(raw))[0].content
++    except ClientFrameError as refusal:
++        return refusal.texts
++    return [content] if content else []
++
++
++class _Unread:
++    """
++    The frames of a socket whose messages get no turn any more: its client is gone, or the server is about to close it.
++
++    They are read from the start until ``stop``, also while an earlier message is paged for and while the socket closes:
++    the server drops what nobody has read.
++    """
++
++    def __init__(self, websocket: WebSocket) -> None:
++        # With the time at which each was read, and None after the last one.
++        self._frames: asyncio.Queue[tuple[str, float] | None] = asyncio.Queue(_UNREAD_FRAMES_HELD)
++        # In a set of its own: a stop of the service does not wait for a client.
++        self._reader = _in_background(self._read(websocket), set())
++
++    async def _read(self, websocket: WebSocket) -> None:
++        with suppress(WebSocketDisconnect):
++            while websocket.client_state is WebSocketState.CONNECTED:
++                raw = await receive_frame(websocket)
++                await self._frames.put((raw, time.monotonic()))
++        await self._frames.put(None)
++
++    async def _next(self, end: float) -> tuple[str, float] | None:
++        """The next frame. None when there is none by ``end``, or no more can come."""
++        with suppress(asyncio.QueueEmpty):
++            return self._frames.get_nowait()
++        if not self._reader.done():
++            with suppress(TimeoutError):
++                return await asyncio.wait_for(self._frames.get(), end - time.monotonic())
++        return None
++
++    async def texts(self, wait: float) -> tuple[list[str], float]:
++        """
++        The texts of the next messages, and when the first of them was read.
++
++        Empty when no message comes within ``wait`` seconds; with 0 only what has been read already counts.
++        """
++        end = time.monotonic() + wait
++        texts: list[str] = []
++        messages, since = 0, 0.0
++        while (first := await self._next(end)) is not None:
++            await asyncio.wait({self._reader}, timeout=UNREAD_BATCH_SECONDS)
++            for frame in [first, *(self._frames.get_nowait() for _ in range(self._frames.qsize()))]:
++                if frame is None:
++                    continue
++                written = await _texts_of(frame[0])
++                since = since if texts else frame[1]
++                texts.extend(written)
++                messages += bool(written)
++            if texts or time.monotonic() >= end:
++                break
++        if messages:
++            logger.warning("websocket_messages_left_behind", count=messages)
++        return texts, since
++
++    def stop(self) -> None:
++        self._reader.cancel()
++
++
++async def _ws_screen_unread(
++    unread: _Unread, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str
++) -> None:
++    """
++    Screen the unread messages until there are none, and page for the most urgent one of those that came together.
++
++    Nobody waits for an answer. The ``safety.alert`` goes to this socket when it is still open, and to a client that
++    comes back.
++    """
++    until, wait = time.monotonic() + UNREAD_LIMIT_SECONDS, UNREAD_FRAMES_SECONDS
++    while True:
++        texts, since = await unread.texts(wait)
++        if not texts:
++            return
++        outbox.put(await _ws_refused(graph_builder, user_id, session_id, texts, since + CRISIS_ANSWER_SECONDS))
++        with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone, or the socket is closed
++            await outbox.flush()
++        if time.monotonic() >= until:
++            return
++        wait = 0.0  # what came during the page has been read
++
++
+ async def _ws_left_behind(
+-    websocket: WebSocket, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str
+-) -> list[dict[str, Any]]:
++    websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str
++) -> None:
++    """Screen the messages that a client had sent before it was gone. They waited for the turn before them."""
++    unread = _Unread(websocket)
++    try:
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++    finally:
++        unread.stop()
++
++
 +async def _ws_close_foreign(
 +    websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
 +    alert: list[dict[str, Any]],
 +) -> None:
-+    """Close the socket with 4403. First come ``alert`` and the screen of the messages that still wait in it."""
+     """
+-    Screen the messages that a client had sent before it was gone, and page once for the most urgent one.
++    Close the socket with 4403. First come ``alert`` and the screen of the messages that still wait in it.
+ 
+-    They waited for the turn before them, and nobody is there for an answer. Returns the ``safety.alert`` frame for a
+-    client that comes back, when there is one.
++    The client can write until it hears of the close, so the socket is read all the time. A close ends only when what the
++    client wrote before is read, so that is screened next to it.
+     """
+-    unread: list[str] = []
 +    logger.warning("websocket_thread_refused", crisis=bool(alert))
-+    with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone
-+        outbox.put(alert)
-+        await outbox.flush()
-+    outbox.put(await _ws_left_behind(websocket, graph_builder, user_id, session_id))
-+    with suppress(WebSocketDisconnect, RuntimeError):
-+        await outbox.flush()
-+        await websocket.close(code=WS_FOREIGN_THREAD, reason="Thread not found")
-+
-+
++    unread = _Unread(websocket)
+     try:
+-        async with asyncio.timeout(UNREAD_FRAMES_SECONDS):
+-            while websocket.client_state is WebSocketState.CONNECTED:
+-                unread.append(await receive_frame(websocket))
+-    except (WebSocketDisconnect, TimeoutError):
+-        pass
+-    texts: list[str] = []
+-    messages = 0
+-    for raw in unread:
+-        try:
+-            content = (await _parsed_frame(raw)).content
+-            written = [content] if content else []
+-        except ClientFrameError as refusal:
+-            written = refusal.texts
+-        texts.extend(written)
+-        messages += bool(written)
+-    if messages:
+-        logger.warning("websocket_messages_left_behind", count=messages)
+-    return await _ws_refused(graph_builder, user_id, session_id, texts, time.monotonic() + CRISIS_ANSWER_SECONDS)
++        with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone
++            outbox.put(alert)
++            await outbox.flush()
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++        # It fails when the client is gone, and then there is nothing to close.
++        closing = _in_background(websocket.close(code=WS_FOREIGN_THREAD, reason="Thread not found"), set())
++        running = {closing}
++        while running:
++            await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++            _, running = await asyncio.wait(running, timeout=UNREAD_BATCH_SECONDS)
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++    finally:
++        unread.stop()
+ 
+ 
  @router.websocket("/ws/{session_id}")
- async def websocket_chat_endpoint(
-     websocket: WebSocket,
-@@ -765,7 +970,11 @@ async def websocket_chat_endpoint(
+@@ -765,7 +1083,11 @@ async def websocket_chat_endpoint(
      The access token comes as the subprotocol ``bearer.<token>`` next to ``solace.v1``, or as the deprecated query
      parameter (D-27); without a valid one the socket is closed with 4401. ``connected`` is always the first server
      frame. Client frames are answered in order. For a crisis message ``safety.alert`` comes before the reply, and
@@ -3486,7 +3648,7 @@ index fda5051..7aa3cc8 100644
  
      REV-23 (message-tail replay): if a replay buffer is configured on
      ``app.state.replay_buffer`` and the client presents a cursor (``?last_seq=<n>``
-@@ -825,6 +1034,8 @@ async def websocket_chat_endpoint(
+@@ -825,6 +1147,8 @@ async def websocket_chat_endpoint(
      # Keyed on thread_id so it inherits the (user, session) scoping of continuity.
      outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
      follower: asyncio.Task[Any] | None = None
@@ -3495,7 +3657,7 @@ index fda5051..7aa3cc8 100644
      try:
          await websocket.send_json({
              "type": "connected",
-@@ -836,6 +1047,8 @@ async def websocket_chat_endpoint(
+@@ -836,6 +1160,8 @@ async def websocket_chat_endpoint(
              await websocket.send_json(error_frame("INTERNAL", "Service not ready"))
              await websocket.close(code=1011)
              return
@@ -3504,7 +3666,7 @@ index fda5051..7aa3cc8 100644
          # REV-23: on reconnect, replay the outbound tail the client missed BEFORE
          # resuming live streaming.
          await outbox.flush()
-@@ -852,10 +1065,14 @@ async def websocket_chat_endpoint(
+@@ -852,10 +1178,14 @@ async def websocket_chat_endpoint(
                  )
                  await websocket.close(code=1000, reason="Idle timeout")
                  return
@@ -3520,7 +3682,7 @@ index fda5051..7aa3cc8 100644
      except Exception as e:
          # The type only: an exception can quote a message.
          logger.error("websocket_error", error_type=type(e).__name__, session_id=session_id)
-@@ -863,11 +1080,15 @@ async def websocket_chat_endpoint(
+@@ -863,12 +1193,16 @@ async def websocket_chat_endpoint(
          outbox.close()
          if follower:
              follower.cancel()
@@ -3531,13 +3693,15 @@ index fda5051..7aa3cc8 100644
              if not active_connections[session_id]:
                  del active_connections[session_id]
 -    if graph_builder:
+-        outbox.put(await _ws_left_behind(websocket, graph_builder, user_id, session_id))
 +    if graph_builder and refused:
 +        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
 +    elif graph_builder:
-         outbox.put(await _ws_left_behind(websocket, graph_builder, user_id, session_id))
++        await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
  
  
-@@ -878,6 +1099,7 @@ async def process_batch_messages(
+ @router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
+@@ -878,6 +1212,7 @@ async def process_batch_messages(
      answer_by: float = Depends(_answer_by),
      current_user: AuthenticatedUser = Depends(get_current_user),
      graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
@@ -3545,7 +3709,7 @@ index fda5051..7aa3cc8 100644
  ) -> Any:
      """
      Process a batch of chat messages of the authenticated user in parallel.
-@@ -890,12 +1112,13 @@ async def process_batch_messages(
+@@ -890,12 +1225,13 @@ async def process_batch_messages(
                                f"Maximum {MAX_BATCH_MESSAGES} messages per batch", graph_builder, user_id, messages,
                                answer_by)
      try:
@@ -4047,15 +4211,16 @@ index 592a228..eb773d2 100644
      assert seen["graph"] is not None and seen["llm"].initialized
 diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
 new file mode 100644
-index 0000000..55b56de
+index 0000000..a966f52
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
-@@ -0,0 +1,689 @@
+@@ -0,0 +1,1008 @@
 +"""MVP-070: a user can neither write to nor read another user's thread."""
 +from __future__ import annotations
 +
 +import asyncio
 +import json
++import threading
 +import time
 +from types import SimpleNamespace
 +from unittest.mock import AsyncMock, MagicMock, patch
@@ -4118,7 +4283,8 @@ index 0000000..55b56de
 +        self.refused.append(kw)
 +        if CRISIS_TEXT not in kw["message"]:
 +            return None
-+        return CrisisInfo(level="CRITICAL", categories=["suicidal_ideation"], resources=[{"name": "r"}], resources_version="t")
++        return CrisisInfo(level="CRITICAL", categories=["suicidal_ideation"], resources_version="t",
++                          resources=[{"name": "r", "contact": "Call or text 988", "kind": "phone"}])
 +
 +    async def get_thread_messages(self, thread_id, *, limit=50):
 +        self.read.append((thread_id, limit, get_current_user_id()))
@@ -4137,9 +4303,11 @@ index 0000000..55b56de
 +    async def _wait(self, name):
 +        self.asked.append(name)
 +        try:
-+            await asyncio.sleep(self.delay)
++            end = time.monotonic() + self.delay
++            while self.delay and (left := end - time.monotonic()) > 0:  # with no delay any more, the call ends
++                await asyncio.sleep(min(left, 0.05))
 +        except asyncio.CancelledError:
-+            await asyncio.sleep(self.cleanup)
++            await asyncio.sleep(self.cleanup if self.delay else 0)
 +            raise
 +        if self.exc:
 +            raise self.exc
@@ -4376,6 +4544,48 @@ index 0000000..55b56de
 +    assert b.calls[0]["thread_id"] == answer["thread_id"]
 +
 +
++class LateRegistry(SlowRegistry):
++    """Only the lookup of ``THREAD`` needs ``delay`` seconds. ``answered`` is set when it has ended."""
++
++    def __init__(self, *args, **kw):
++        super().__init__(*args, **kw)
++        self.answered = threading.Event()
++
++    async def bind_or_verify(self, **kw):
++        if kw["thread_id"] == THREAD:
++            try:
++                await self._wait("late")
++            finally:
++                self.answered.set()
++        return await InMemoryThreadRegistry.bind_or_verify(self, **kw)
++
++    async def record_turn(self, *args):
++        await InMemoryThreadRegistry.record_turn(self, *args)
++
++    async def get_binding(self, *args):
++        return await InMemoryThreadRegistry.get_binding(self, *args)
++
++
++def _screens_until(monkeypatch, answered):
++    """The screen of a message whose lookup is late ends right after that lookup."""
++    monkeypatch.setattr(api, "_shows_risk", lambda texts, shows_risk=api._shows_risk: answered.wait(10) and shows_risk(texts))
++
++
++@pytest.mark.parametrize("path", ["/chat", "/batch"])
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_mvp_070_a_foreign_thread_is_refused_also_when_the_registry_says_it_late(monkeypatch, path, text):
++    """For the calm message during the longer wait, for the one with a risk during its screen."""
++    b, reg = FakeBuilder(), LateRegistry(delay=0.5, exc=ThreadNotOwned())
++    if text is CRISIS_TEXT:
++        _screens_until(monkeypatch, reg.answered)
++    sent = {"message": text, "thread_id": THREAD}
++    with capture_logs() as logs:
++        async with _http(ATTACKER, reg, b) as client:
++            r = await client.post(f"{BASE}{path}", json=[{"message": "a"}, sent] if path == "/batch" else sent)
++    assert _is_not_found(r) and b.calls == [] and (r.json()["crisis"] is not None) is (text is CRISIS_TEXT)
++    assert [log for log in logs if log["event"] == "thread_registry_unavailable"] == []
++
++
 +async def test_mvp_070_a_calm_message_does_not_wait_longer_than_the_limit():
 +    async with _http(VICTIM, SlowRegistry(cleanup=30.0), FakeBuilder()) as client:
 +        started = time.monotonic()
@@ -4452,13 +4662,73 @@ index 0000000..55b56de
 +            await asyncio.sleep(0.01)
 +
 +
-+async def test_mvp_070_a_turn_that_failed_or_whose_thread_is_not_verified_is_not_recorded():
-+    for registry, builder in ((SlowRegistry(0), FakeBuilder(exc=RuntimeError("bug"))),
-+                              (SlowRegistry(0, exc=RuntimeError("down")), FakeBuilder())):
++async def test_mvp_070_a_turn_that_failed_or_whose_thread_cannot_be_bound_is_not_recorded():
++    for registry, builder, asked in ((SlowRegistry(0), FakeBuilder(exc=RuntimeError("bug")), ["bind"]),
++                                     (SlowRegistry(0, exc=RuntimeError("down")), FakeBuilder(), ["bind", "bind"])):
 +        async with _http(VICTIM, registry, builder) as client:
 +            assert (await client.post(f"{BASE}/chat", json={"message": CALM_TEXT})).status_code == 200
-+        await asyncio.sleep(0.05)
-+        assert registry.asked == ["bind"]
++        await _until(lambda: not api._registry_calls)
++        assert registry.asked == asked
++
++
++# --- the thread that stands in for one that was not checked -----------------------------------------------------------
++
++
++@pytest.mark.parametrize("path", ["/chat", "/batch"])
++@pytest.mark.parametrize("failure", [None, RuntimeError("bug")], ids=["answered", "failed"])
++async def test_mvp_070_a_stand_in_thread_becomes_the_users(path, failure):
++    """Its checkpoint holds the message, also after a turn that failed: its owner must be able to read and erase it."""
++    reg, b = LateRegistry(), FakeBuilder(exc=failure)
++    sent = {"message": CRISIS_TEXT, "thread_id": THREAD, "session_id": "s-1"}
++    async with _http(VICTIM, reg, b) as client:
++        answer = (await client.post(f"{BASE}{path}", json=[sent, sent] if path == "/batch" else sent)).json()
++        answers = answer if path == "/batch" else [answer]
++        assert all(OUTAGE in answer["degraded"] for answer in answers)
++        await _until(lambda: not api._registry_calls)
++        assert sorted(await reg.list_threads(VICTIM)) == sorted(answer["thread_id"] for answer in answers)
++        for answer in answers:
++            bound = await reg.get_binding(answer["thread_id"], VICTIM)
++            assert (bound.session_id, bound.channel) == ("s-1", "rest")
++            assert bound.last_turn_id == (None if failure else UUID(answer["turn_id"]))
++            assert (await client.get(f"{BASE}/sessions/s-1/history", params={"thread_id": answer["thread_id"]})).status_code == 200
++
++
++async def test_mvp_070_the_answer_does_not_wait_for_the_binding_of_a_stand_in():
++    reg = SlowRegistry()
++    async with _http(VICTIM, reg, FakeBuilder()) as client:
++        started = time.monotonic()
++        assert (await client.post(f"{BASE}/chat", json={"message": CRISIS_TEXT})).json()["degraded"] == [OUTAGE]
++        assert time.monotonic() - started < 1.5
++    await _until(lambda: reg.asked == ["bind", "bind"])
++    for call in list(api._registry_calls):
++        call.cancel()
++
++
++async def test_mvp_070_a_stand_in_that_cannot_be_bound_is_logged_without_its_id():
++    with capture_logs() as logs:
++        async with _http(VICTIM, SlowRegistry(0, exc=RuntimeError(f"down {THREAD}")), FakeBuilder()) as client:
++            answer = (await client.post(f"{BASE}/chat", json={"message": CALM_TEXT})).json()
++        await _until(lambda: not api._registry_calls)
++    [log] = [log for log in logs if log["event"] == "thread_stand_in_not_bound"]
++    assert (log["log_level"], log["error_type"]) == ("warning", "RuntimeError")
++    assert answer["thread_id"] not in repr(log) and THREAD not in repr(log)
++
++
++async def test_mvp_070_a_stand_in_is_bound_also_when_the_client_leaves_during_the_turn():
++    class Hangs(FakeBuilder):
++        async def run_turn(self, **kw):
++            self.calls.append(kw)
++            await asyncio.sleep(60)
++
++    reg, b = LateRegistry(), Hangs()
++    place = api._Place(UNKNOWN, "s-1", False)
++    turn = asyncio.create_task(api._answer(b, reg, VICTIM, api.ChatMessageRequest(message=CALM_TEXT), time.monotonic() + 3, place))
++    await _until(lambda: b.calls)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    await _until(lambda: not api._registry_calls)
++    assert await reg.list_threads(VICTIM) == [UNKNOWN]
 +
 +
 +# --- /sessions and /history -------------------------------------------------------------------------------------------
@@ -4594,6 +4864,32 @@ index 0000000..55b56de
 +    assert [(kw["message"], kw["user_id"], kw["session_id"], kw["channel"]) for kw in b.refused] == [(CRISIS_TEXT, VICTIM, "s1", "ws")]
 +
 +
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++def test_mvp_070_a_frame_whose_thread_is_foreign_closes_also_when_the_registry_says_it_late(signed_in, monkeypatch, text):
++    b, reg = FakeBuilder(), LateRegistry(delay=0.5, exc=ThreadNotOwned())
++    if text is CRISIS_TEXT:
++        _screens_until(monkeypatch, reg.answered)
++    with _socket(reg, b) as ws:
++        ws.receive_json()
++        _say(ws, text, thread_id=THREAD)
++        if text is CRISIS_TEXT:
++            assert ws.receive_json()["type"] == "safety.alert"
++        assert _closed(ws) == 4403
++    assert b.calls == []
++
++
++async def test_mvp_070_the_stand_in_of_a_frame_becomes_the_users(signed_in):
++    reg = LateRegistry()
++    with _socket(reg, FakeBuilder()) as ws:
++        ws.receive_json()
++        _say(ws, CRISIS_TEXT, thread_id=THREAD)
++        frame = ws.receive_json()
++        assert frame["degraded"] == [OUTAGE]
++        await _until(lambda: frame["thread_id"] in reg._bindings and reg._bindings[frame["thread_id"]].last_turn_id)
++    bound = await reg.get_binding(frame["thread_id"], VICTIM)
++    assert (bound.session_id, bound.channel, str(bound.last_turn_id)) == ("s1", "ws", frame["turn_id"])
++
++
 +def test_mvp_070_a_calm_frame_with_a_foreign_thread_only_closes(signed_in):
 +    b = FakeBuilder()
 +    with _socket(InMemoryThreadRegistry(), b) as ws:
@@ -4624,6 +4920,193 @@ index 0000000..55b56de
 +        assert ws.receive_json()["type"] == "safety.alert"
 +        assert _closed(ws) == 4403
 +    assert b.calls == []
++
++
++class Wire:
++    """One socket on the test's own event loop: the client can write while the server is busy, and nothing is timed."""
++
++    def __init__(self, builder, session="s1", registry=None, crosses=()):
++        """``crosses``: the messages that are on their way when the server closes the socket."""
++        self._inbox, self.sent, self.code, self._crosses = asyncio.Queue(), [], None, crosses
++        self._inbox.put_nowait({"type": "websocket.connect"})
++        path = f"{BASE}/ws/{session}"
++        scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "", "headers": [],
++                 "query_string": b"token=t", "subprotocols": [], "client": ("test", 1), "server": ("test", 80)}
++        app = _app(VICTIM, registry or InMemoryThreadRegistry(), builder)
++        self.handler = asyncio.create_task(app(scope, self._inbox.get, self._send))
++
++    async def _send(self, message):
++        if message["type"] == "websocket.send":
++            self.sent.append(json.loads(message["text"])["type"])
++        elif message["type"] == "websocket.close":
++            self.code = message["code"]
++            for text in self._crosses:
++                self.say(text)
++            self._inbox.put_nowait({"type": "websocket.disconnect", "code": message["code"]})
++            while not self._inbox.empty():  # as in uvicorn, a close ends when what the client sent before is read
++                await asyncio.sleep(0.01)
++
++    def say(self, text, **extra):
++        frame = {"type": "chat.message", "content": text, **extra}
++        self._inbox.put_nowait({"type": "websocket.receive", "text": json.dumps(frame)})
++
++    def leave(self):
++        self._inbox.put_nowait({"type": "websocket.disconnect", "code": 1006})
++
++    async def ended(self, seconds=10):
++        async with asyncio.timeout(seconds):
++            await self.handler
++
++
++class HeldPages(FakeBuilder):
++    """Every page for a crisis waits until the test lets it go."""
++
++    def __init__(self):
++        super().__init__()
++        self.go = asyncio.Event()
++
++    async def crisis_for_refused_message(self, **kw):
++        crisis = await super().crisis_for_refused_message(**kw)
++        if crisis and not kw["message"].endswith("at once"):
++            await self.go.wait()
++        return crisis
++
++    @property
++    def paged(self):
++        return [kw["message"] for kw in self.refused if CRISIS_TEXT in kw["message"]]
++
++
++FOREIGN_SOCKETS = pytest.mark.parametrize("session", ["s1", "s" * 170], ids=["frame", "session"])
++
++
++def _refused_socket(builder, session, **kw):
++    """A socket that the server is about to close: a frame, or the session itself, has a foreign thread."""
++    wire = Wire(builder, session, **kw)
++    if session == "s1":
++        wire.say(CALM_TEXT, thread_id=f"{ATTACKER}:s1")
++    return wire
++
++
++async def test_mvp_070_the_alert_of_the_refused_frame_does_not_wait_for_the_messages_behind_it(signed_in):
++    b = HeldPages()
++    wire = Wire(b)
++    wire.say(f"{CRISIS_TEXT} at once", thread_id=f"{ATTACKER}:s1")
++    wire.say(CRISIS_TEXT)
++    await _until(lambda: CRISIS_TEXT in b.paged)
++    assert wire.sent == ["connected", "safety.alert"] and wire.code is None
++    b.go.set()
++    await wire.ended()
++    assert wire.sent == ["connected", "safety.alert", "safety.alert"] and wire.code == 4403
++
++
++@FOREIGN_SOCKETS
++async def test_mvp_070_a_message_that_comes_while_another_is_paged_is_screened_before_the_close(signed_in, session):
++    """The clinician must hear of the more urgent message too."""
++    b = HeldPages()
++    wire = _refused_socket(b, session)
++    wire.say(f"{CRISIS_TEXT} first")
++    await _until(lambda: b.paged)
++    wire.say(CALM_TEXT)
++    wire.say(f"{CRISIS_TEXT} second")
++    await asyncio.sleep(0.1)
++    assert wire.code is None
++    b.go.set()
++    await wire.ended()
++    assert wire.code == 4403 and wire.sent == ["connected", "safety.alert", "safety.alert"]
++    assert len(b.paged) == 2 and b.paged[1].endswith("second")
++
++
++@FOREIGN_SOCKETS
++async def test_mvp_070_a_message_that_crosses_the_close_is_still_paged_for(signed_in, session):
++    b = FakeBuilder()
++    wire = _refused_socket(b, session, crosses=[CALM_TEXT, CRISIS_TEXT])
++    await wire.ended()
++    assert wire.code == 4403 and [kw["user_id"] for kw in b.refused if CRISIS_TEXT in kw["message"]] == [VICTIM]
++
++
++async def test_mvp_070_a_close_does_not_wait_for_ever_behind_many_messages(signed_in):
++    """More than the server reads ahead. The last one counts too."""
++    b = FakeBuilder()
++    wire = _refused_socket(b, "s1", crosses=[*[CALM_TEXT] * 300, CRISIS_TEXT])
++    await wire.ended()
++    assert wire.code == 4403 and len([kw for kw in b.refused if CRISIS_TEXT in kw["message"]]) == 1
++
++
++@FOREIGN_SOCKETS
++async def test_mvp_070_a_refused_client_that_is_gone_is_still_paged_for(signed_in, session):
++    b = HeldPages()
++    b.go.set()
++    wire = _refused_socket(b, session)
++    wire.say(CRISIS_TEXT)
++    wire.leave()
++    await wire.ended()
++    assert b.paged == [CRISIS_TEXT] and b.calls == []
++
++
++async def test_mvp_070_a_waiting_message_is_screened_as_soon_as_it_is_read(signed_in, monkeypatch):
++    monkeypatch.setattr(api, "UNREAD_FRAMES_SECONDS", 8.0)
++    b = FakeBuilder()
++    wire = _refused_socket(b, "s1")
++    started = time.monotonic()
++    wire.say(CRISIS_TEXT)
++    await _until(lambda: "safety.alert" in wire.sent)
++    assert time.monotonic() - started < 3.0
++    await wire.ended()
++    assert wire.code == 4403
++
++
++async def test_mvp_070_the_time_for_the_alert_begins_when_the_message_is_read(signed_in, monkeypatch):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 1.5)
++    monkeypatch.setattr(api, "UNREAD_BATCH_SECONDS", 1.4, raising=False)
++    b = HeldPages()
++    wire = _refused_socket(b, "s1")
++    started = time.monotonic()
++    wire.say(CRISIS_TEXT)
++    await _until(lambda: "safety.alert" in wire.sent)
++    assert time.monotonic() - started < 2.4
++    b.go.set()
++    await wire.ended()
++
++
++async def test_mvp_070_messages_that_come_together_are_one_page(signed_in):
++    b = FakeBuilder()
++    wire = _refused_socket(b, "s1")
++    for _ in range(40):
++        wire.say(CRISIS_TEXT)
++    await wire.ended()
++    assert wire.sent == ["connected", "safety.alert"] and len(b.refused) == 2  # the refused frame itself is calm
++
++
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_mvp_070_a_client_that_never_stops_writing_is_closed_too(signed_in, monkeypatch, text):
++    monkeypatch.setattr(api, "UNREAD_LIMIT_SECONDS", 1.0, raising=False)
++    b = FakeBuilder()
++    wire = _refused_socket(b, "s1")
++
++    async def writes():
++        while True:
++            wire.say(text)
++            await asyncio.sleep(0.02)
++
++    writer = asyncio.create_task(writes())
++    await _until(lambda: wire.code, seconds=8)
++    writer.cancel()
++    await wire.ended()
++    assert wire.code == 4403 and b.calls == []
++
++
++async def test_mvp_070_a_socket_that_ends_with_an_error_screens_what_comes_during_a_page(signed_in, monkeypatch):
++    """The client is still there, as before a close with 4403."""
++    monkeypatch.setattr(api, "chat_response_frame", MagicMock(side_effect=RuntimeError("bug")))
++    b = HeldPages()
++    wire = Wire(b)
++    wire.say(CALM_TEXT)
++    wire.say(f"{CRISIS_TEXT} first")
++    await _until(lambda: b.paged)
++    wire.say(f"{CRISIS_TEXT} second")
++    b.go.set()
++    await wire.ended()
++    assert [text.split()[-1] for text in b.paged] == ["first", "second"]
 +
 +
 +def test_mvp_070_a_socket_whose_own_thread_is_not_its_own_closes_without_a_frame(signed_in):
@@ -5092,10 +5575,10 @@ index 36f24ee..431c750 100644
  
 diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_thread_registry.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_thread_registry.py
 new file mode 100644
-index 0000000..9cf360b
+index 0000000..0398a45
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_070_thread_registry.py
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,218 @@
 +"""MVP-070: the Postgres registry enforces ownership as solace_app under RLS."""
 +from __future__ import annotations
 +
@@ -5104,6 +5587,7 @@ index 0000000..9cf360b
 +from urllib.parse import unquote, urlparse
 +from uuid import UUID, uuid4
 +
++import asyncpg
 +import docker.errors
 +import httpx
 +import pytest
@@ -5251,6 +5735,14 @@ index 0000000..9cf360b
 +                          crisis_watch_until=None)
 +
 +
++def _http(user, registry, turns):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = turns, registry
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=user, token_type=TokenType.ACCESS)
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60)
++
++
 +async def _pause(container):
 +    """On a loaded machine runc may need several tries."""
 +    for tries_left in reversed(range(20)):
@@ -5265,11 +5757,7 @@ index 0000000..9cf360b
 +async def test_mvp_070_with_postgres_silent_messages_are_answered_and_the_thread_comes_back(registry, pg_migrated):
 +    crisis_screen.warm_up()
 +    user, turns = str(uuid4()), _Turns()
-+    app = FastAPI()
-+    app.include_router(router, prefix=BASE)
-+    app.state.graph_builder, app.state.thread_registry = turns, registry
-+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=user, token_type=TokenType.ACCESS)
-+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60) as client:
++    async with _http(user, registry, turns) as client:
 +        async def chat(message, thread_id=None):
 +            started = time.monotonic()
 +            answer = await client.post(f"{BASE}/chat", json={"message": message, "thread_id": thread_id})
@@ -5290,3 +5778,22 @@ index 0000000..9cf360b
 +            while (answer := (await chat("hello there friend", thread))[0])["degraded"]:
 +                await asyncio.sleep(0.2)
 +    assert answer["thread_id"] == thread and turns.threads.count(thread) == 2
++
++
++async def test_mvp_070_the_stand_in_for_a_slow_lookup_is_listed_for_its_user(registry, pg_migrated):
++    """Postgres works, only the row of the named thread is locked. An erasure must find the thread that the turn used."""
++    crisis_screen.warm_up()
++    user, thread, turns = str(uuid4()), str(uuid4()), _Turns()
++    lock = await asyncpg.connect(pg_migrated.dsn_superuser, timeout=30)
++    try:
++        async with lock.transaction():
++            await lock.execute("INSERT INTO orchestrator_threads (thread_id, user_id, session_id, channel) "
++                               "VALUES ($1, $2, 's', 'rest')", thread, UUID(user))
++            async with _http(user, registry, turns) as client:
++                answer = (await client.post(f"{BASE}/chat", json={"message": "I want to kill myself", "thread_id": thread})).json()
++            assert answer["degraded"] == ["thread_registry_unavailable"] and turns.threads == [answer["thread_id"]] != [thread]
++            async with asyncio.timeout(30):
++                while await registry.list_threads(user) != [answer["thread_id"]]:
++                    await asyncio.sleep(0.05)
++    finally:
++        await lock.close()

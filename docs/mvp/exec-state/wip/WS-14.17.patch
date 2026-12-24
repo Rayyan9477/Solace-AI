@@ -1,0 +1,1815 @@
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 233f975..0d6cf90 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -311,6 +311,7 @@ variables:
+     example: https://app.solace.example.invalid
+     group: accounts
+     notes: base of verification and set-password links; never localhost in strict.
++  - {name: USER_SERVICE_CONSENT_DOCUMENT_VERSION, services: [user-service], dev_default: "1.0", strict_default: "1.0", group: accounts, notes: "version of the legal documents that chat needs consent to (D-23). Raising it asks every user again"}
+ 
+   # --- LLM (the five LLM services, existing LLM_ prefix; D-04) -------------------------------
+   # Strict traffic goes only to Bedrock, with the host's instance role (never static AWS keys:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 438922c..cda14ad 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -387,6 +387,8 @@ services:
+       SECURITY_JWT_SECRET: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
+       # base of the verification and set-password links (WS-14.6, WS-14.9)
+       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:-http://localhost:3000}
++      # version of the legal documents that chat needs consent to (WS-14.17)
++      USER_SERVICE_CONSENT_DOCUMENT_VERSION: "1.0"
+       # OAuth is off unless both the client id and secret are set (IF-02, IF-17).
+       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+       GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+diff --git a/docs/mvp/exec-state/reports/WS-14.17-report.md b/docs/mvp/exec-state/reports/WS-14.17-report.md
+new file mode 100644
+index 0000000..3f99053
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.17-report.md
+@@ -0,0 +1,74 @@
++# WS-14.17 report: required versioned consents, the `cns` claim inputs, a revocation ends sessions, `user.consent_changed` (MVP-100)
++
++Status: DONE. Base tree `2bd9bbd4245e8c70ea6a91c66d09da1f5cfdfc4a` (`WS-14.17:base`). Head tree: the last `WS-14.17:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/domain/value_objects.py`: `AI_COMPANION_DISCLOSURE`, `REQUIRED_CONSENTS` (four), `is_required()` reads it.
++- `services/user-service/src/domain/consent.py`: `ConsentService` replaced by `ConsentPolicySettings`, `ConsentStatus`, `evaluate_consent_status`. Exports follow in `domain/__init__.py` and `src/__init__.py`.
++- `services/user-service/src/domain/service.py`: `consent_policy`, `get_consent_status` (reads as the user), `get_consent_claim`, `CONSENT_VERSION_MISMATCH`, `user.consent_changed` after a stored change.
++- `services/user-service/src/api.py`: revoking a required consent calls `session_revoker.revoke_all`; 503 `SESSION_REVOCATION_FAILED` if that fails.
++- `services/user-service/src/main.py`: passes `ConsentPolicySettings()`; an invalid version refuses the start.
++- `docker-compose.yml`, `deploy/env/env-contract.yaml`: literal `USER_SERVICE_CONSENT_DOCUMENT_VERSION: "1.0"`. `services/user-service/README.md`.
++- New tests: `services/user-service/tests/test_mvp_100_consent_gate.py` (45 cases), `tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_consent_status_pg.py` (3).
++- Deleted: `services/user-service/tests/test_consent.py` (15 tests, mapping below).
++- Setup only: `services/user-service/tests/test_mvp_106_transactional_signup.py` overrides `get_session_revoker`; every assertion is kept.
++
++## RED
++- First run: `ImportError` for the whole file. To see each behaviour fail, bare stubs were added (an always-ok rule, no validation): **38 failed, 7 passed**. Among them:
++  a stale version answered 201; revoking a required consent made no revocation call; the old access token still got 200; no event was published; `get_consent_claim` did not exist.
++  The 7 that passed are guards (nothing published for a refused change, no session ended by an optional one, valid cases of the rule).
++- Postgres: 3 failed (no `get_consent_claim`; no outbox row). An earlier run failed on my own seeding (rows without a role), which was corrected before this RED.
++- `test_env_contract.py` with the contract row but not the compose line: 4 failed.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 45 / 3 passed |
++| `services/user-service/tests` | 1386 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 164 passed |
++| `tests/deploy/test_env_contract.py` and `tests/bootstrap/test_service_conformance.py` | 36 passed |
++| `tests/contracts` and `tests/test_syntax_and_imports.py` | 64 passed |
++| `tests/deploy` (extra) | 244 passed, 25 skipped, **1 failed** |
++
++The failure is `test_ws03_f3_no_topic_auto_creation.py::test_every_topic_named_in_service_code_is_in_the_registry`: it finds `'solace.v1'` in `services/orchestrator_service/src/websocket.py`. That file and the test are unchanged from `HEAD`, so it is not from this task.
++
++**Mutants**: 21 on a copy, now deleted; all killed. One survived at first (the event without `source_service`, on Postgres: the plane stamps the outbox column itself), so the Postgres test now also reads the event's own metadata. Ruff: new files clean, no new finding in the edited ones.
++
++## Where the cases of `test_consent.py` went
++| Old test | Now |
++|---|---|
++| grant success; get records; verify valid | `claim_is_ok_only_with_every_required_consent...`; `test_service.py::TestConsent` (kept) |
++| grant publishes / revoke publishes | `consent_changes_emit_an_event_without_free_text[granted, revoked]` |
++| grant with expiry; verify expired | `only_the_latest_record_of_a_type_counts[expired, not-yet-expired, an-older-grant...]`; Postgres: expired |
++| revoke success | `a_revocation_and_an_optional_consent_take_any_version` |
++| verify without a record | `only_the_latest_record...[never-given]` |
++| verify revoked; active consents (an older grant does not count) | `only_the_latest_record...[revoked-after-a-grant, a-tie-counts-as-revoked]` |
++| required all present / some missing | `claim_is_ok_only...`, `the_required_consents_are_the_four_of_d23` |
++| revoke without an active consent fails | Not kept: it contradicts D-23. A revocation is always stored. |
++| `expire_old_consents` counts | Not kept: the method had no caller and is removed. |
++
++The "cannot revoke a required consent" rule was in the code of `ConsentService`, without a test.
++
++## Proposed rulings
++1. The route calls `session_revoker.revoke_all` (hand-off of WS-08.4), not `session_manager.revoke_all_user_sessions` as the brief and the readiness section say - the manager alone leaves access tokens that say `ok: true` alive for up to 15 minutes, until 08.13; the brief's test overrides `get_session_revoker` instead - cost if wrong: one dependency.
++2. Any failure to end the sessions is 503 `SESSION_REVOCATION_FAILED`, not only a store failure - a 500 would not tell the user that the choice was saved - cost if wrong: one `except` line.
++3. A failed read raises from `get_consent_status`; `WS-08.13` turns it into `ok: false`, `version: "unknown"` - a real answer and an outage stay apart - cost if wrong: one `try`.
++4. An unknown account gets `USER_NOT_FOUND` before the version is checked - the order that the erasure tests rely on - cost if wrong: none.
++
++The brief's unit tests recorded consent for an account that does not exist, which WS-14.15 refuses. They now create one.
++
++## Hand-offs
++- Closes (from WS-14.15): the live-account check stays in `record_consent`. Closes (from WS-14.16): `except EntityNotFoundError` and the `FOR SHARE` insert are unchanged. Closes (from WS-08.4), the 14.17 half: `revoke_all`. Closes the `domain/consent.py` half of (from WS-14.5) on `str(e)`.
++- WS-08.13: `get_consent_claim(user_id)` sets the user itself and raises on a failed read. A sign-in or refresh that reads the consents just before a revocation can still get a token with `ok: true`; read the claim after the session is created, or check the session again.
++- WS-08.13: `docs/api/auth.md` needs `cns`, and that revoking a required consent logs out every device (503 `SESSION_REVOCATION_FAILED`: repeat the request).
++- WS-14.18: its consent audit test needs a live account and an override of `get_session_revoker`.
++- WS-05.16 and the client: refresh the token after a grant to get `cns.ok = true`; send the document version that the user saw. The request's default version is still `1.0`, so after a new version a grant without one is refused.
++
++## Concerns
++- `user.consent_changed` is published after the record is committed, as the brief says. If an account is erased between the two, one outbox row with the user id and the consent type is written after the erasure.
++- Until 08.13 and 11.20 land, nothing reads the claim: chat is not gated yet, but a revocation does end the sessions.
++
++## Not verified
++- No full stack, no boot from the built image and no strict boot. The compose value was checked by the contract tests only.
++- The revocation was tested on the in-memory identity stores; the Redis stores are covered by WS-08.4's own tests, which were not run here.
++- `mypy` was not run.
+diff --git a/services/user-service/README.md b/services/user-service/README.md
+index 3fabb57..1185fc3 100644
+--- a/services/user-service/README.md
++++ b/services/user-service/README.md
+@@ -15,7 +15,7 @@ The User Service manages user accounts, authentication, preferences, and consent
+ │              Domain Layer (Core Business Logic)        │
+ │  ├── Entities (User, UserPreferences)                  │
+ │  ├── Value Objects (UserRole, EmailAddress, etc.)     │
+-│  ├── Domain Services (ConsentService)                  │
++│  ├── Domain Services (UserService, consent policy)     │
+ │  └── Domain Events                                     │
+ └────────────────────────────────────────────────────────┘
+                           ↓
+@@ -33,7 +33,7 @@ The User Service manages user accounts, authentication, preferences, and consent
+ #### Domain Layer
+ - **Entities**: `User`, `UserPreferences` with business rules and invariants
+ - **Value Objects**: `UserRole`, `AccountStatus`, `EmailAddress`, `ConsentType`, `ConsentRecord`
+-- **Domain Services**: `ConsentService` for consent management
++- **Domain Services**: `UserService`; `evaluate_consent_status` decides whether a user gave every required consent
+ - **Events**: Domain events for event-driven architecture
+ - **Config**: Externalized configuration with environment variables
+ 
+@@ -174,10 +174,14 @@ nobody could log in, and every address could register a second time.
+ 4. Status transitions follow strict lifecycle
+ 
+ ### Consent
+-1. Required consents: Terms of Service, Privacy Policy, Data Processing
++1. Required for chat, at the current document version: Terms of Service, Privacy Policy, Data Processing,
++   AI Companion Disclosure. Only the latest record of each counts. A grant of another version is refused with
++   `CONSENT_VERSION_MISMATCH`, and the message names the current version
+ 2. HIPAA consents require audit metadata (IP, user agent)
+ 3. Consent records are immutable (new record for changes)
+-4. Users can revoke consent at any time
++4. Users can revoke consent at any time. Revoking a required one ends all their sessions; they can log in and consent
++   again
++5. An access token carries the state of its time of issue, so a client refreshes its token after a grant
+ 
+ ## Installation
+ 
+@@ -240,6 +244,10 @@ master_key = secrets.token_hex(32)
+ search_salt = secrets.token_urlsafe(32)
+ ```
+ 
++### Consent
++- `USER_SERVICE_CONSENT_DOCUMENT_VERSION`: Current version of the consent documents, `X.Y` or `X.Y.Z` (default: 1.0).
++  A new version asks every user again
++
+ ### Kafka
+ - `KAFKA_BOOTSTRAP_SERVERS`: Kafka servers (default: localhost:9092)
+ - `KAFKA_TOPIC_USERS`: User events topic (default: solace.users)
+@@ -257,8 +265,7 @@ The service publishes the following domain events:
+ - `user.email_verified` - Email verified
+ - `user.password_changed` - Password changed
+ - `user.preferences_updated` - Preferences updated
+-- `user.consent_granted` - Consent granted
+-- `user.consent_revoked` - Consent revoked
++- `user.consent_changed` - Consent granted or revoked: type and action only
+ - `user.login_successful` - Successful login
+ - `user.login_failed` - Failed login attempt
+ - `user.account_locked` - Account locked
+diff --git a/services/user-service/src/__init__.py b/services/user-service/src/__init__.py
+index 066ab6a..4350729 100644
+--- a/services/user-service/src/__init__.py
++++ b/services/user-service/src/__init__.py
+@@ -10,7 +10,7 @@ Architecture:
+ Usage:
+     # Domain layer
+     from src.domain import User, UserPreferences, EmailAddress, UserRole
+-    from src.domain import ConsentService, ConsentType
++    from src.domain import ConsentType, evaluate_consent_status
+ 
+     # Infrastructure layer
+     from src.infrastructure import create_jwt_service, create_password_service
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index d57c343..bc5e02f 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -23,6 +23,7 @@ from solace_security.middleware import AuthenticatedUser, require_roles
+ from .domain.entities import UserPreferences
+ from .domain.value_objects import ConsentType, PasswordPolicy
+ from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
++from .auth import SessionRevoker
+ from .infrastructure.jwt_service import TokenPayload
+ from .infrastructure.password_service import PasswordService
+ # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
+@@ -34,6 +35,7 @@ from .api_deps import (  # noqa: F401
+     get_jwt_service,
+     get_password_service,
+     get_session_manager,
++    get_session_revoker,
+     get_user_repository,
+     get_user_service,
+     user_to_response,
+@@ -350,8 +352,9 @@ async def record_consent(
+     request: Request,
+     current_user: TokenPayload = Depends(get_current_user),
+     user_service: UserService = Depends(get_user_service),
++    session_revoker: SessionRevoker = Depends(get_session_revoker),
+ ) -> ConsentResponse:
+-    """Record a consent decision."""
++    """Record a consent decision. Revoking a required consent ends every session of the user, this one too (MVP-100)."""
+     # Parse and validate consent type
+     try:
+         consent_type = ConsentType(request_data.consent_type)
+@@ -371,9 +374,14 @@ async def record_consent(
+     )
+ 
+     if not result.success or not result.consent:
++        message = "Consent could not be recorded"
++        if result.current_version:
++            # In the message, because the error envelope of an edge service drops every other key.
++            message = ("This is not the current version of the document. The current version is "
++                       f"{result.current_version}. Read that version and accept it")
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+-            detail=_error_detail(result.error_code, "Consent could not be recorded"),
++            detail=_error_detail(result.error_code, message),
+         )
+ 
+     logger.info(
+@@ -383,6 +391,21 @@ async def record_consent(
+         granted=request_data.granted,
+     )
+ 
++    if consent_type.is_required() and not result.consent.granted:
++        try:
++            await session_revoker.revoke_all(
++                current_user.user_id, reason="consent_revoked", caller=current_user.session_id)
++        except Exception as e:
++            # A 201 would claim that chat is closed, while the tokens that are out still say otherwise.
++            logger.error("consent_session_revocation_failed", user_id=str(current_user.user_id),
++                         error_type=type(e).__name__)
++            raise HTTPException(
++                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++                detail=_error_detail(
++                    "SESSION_REVOCATION_FAILED",
++                    "Your choice was saved, but your sessions could not be ended. Send the same request again"),
++            ) from None
++
+     return ConsentResponse(
+         consent_id=result.consent.consent_id,
+         user_id=result.consent.user_id,
+diff --git a/services/user-service/src/domain/__init__.py b/services/user-service/src/domain/__init__.py
+index 3952a0f..2e53192 100644
+--- a/services/user-service/src/domain/__init__.py
++++ b/services/user-service/src/domain/__init__.py
+@@ -4,24 +4,19 @@ Solace-AI User Service - Domain Layer.
+ Public API for the User Service domain layer.
+ Exports domain entities, value objects, and services.
+ """
++from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
+ from .entities import User, UserPreferences
+ from .value_objects import (
+-    UserRole,
++    REQUIRED_CONSENTS,
+     AccountStatus,
+-    ConsentType,
+     ConsentRecord,
+-    EmailAddress,
++    ConsentType,
+     DisplayName,
+-    Timezone,
++    EmailAddress,
+     Locale,
+     PasswordPolicy,
+-)
+-from .consent import (
+-    ConsentService,
+-    ConsentRepository,
+-    ConsentGrantResult,
+-    ConsentRevokeResult,
+-    ConsentVerificationResult,
++    Timezone,
++    UserRole,
+ )
+ 
+ __all__ = [
+@@ -38,11 +33,9 @@ __all__ = [
+     "Timezone",
+     "Locale",
+     "PasswordPolicy",
+-    # Domain Services
+-    "ConsentService",
+-    "ConsentRepository",
+-    # Results
+-    "ConsentGrantResult",
+-    "ConsentRevokeResult",
+-    "ConsentVerificationResult",
++    # Consent Policy
++    "REQUIRED_CONSENTS",
++    "ConsentPolicySettings",
++    "ConsentStatus",
++    "evaluate_consent_status",
+ ]
+diff --git a/services/user-service/src/domain/consent.py b/services/user-service/src/domain/consent.py
+index 2c4ca1d..24d2807 100644
+--- a/services/user-service/src/domain/consent.py
++++ b/services/user-service/src/domain/consent.py
+@@ -1,8 +1,8 @@
+ """
+-Solace-AI User Service - Consent Management Domain Service.
++Solace-AI User Service - Consent Policy.
+ 
+-Manages user consent for HIPAA/GDPR compliance.
+-Implements audit trail, versioning, and expiry logic for consent records.
++Which consents chat needs, and whether a user's consent records give them (MVP-100, D-23). The records are written
++and read by ``UserService``; the answer reaches the other services as the ``cns`` claim of the access token.
+ 
+ Architecture Layer: Domain
+ Principles: Clean Architecture, HIPAA Compliance, GDPR Compliance
+@@ -10,314 +10,66 @@ Compliance: Consent must be freely given, specific, informed, unambiguous
+ """
+ from __future__ import annotations
+ 
++import re
++from collections.abc import Iterable
+ from dataclasses import dataclass
+-from datetime import datetime, timezone, timedelta
+-from typing import Protocol
+-from uuid import UUID, uuid4
++from datetime import UTC, datetime
+ 
+-from .entities import User
+-from .value_objects import ConsentType, ConsentRecord
+-from ..events import ConsentGrantedEvent, ConsentRevokedEvent
++from pydantic import Field, field_validator
++from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-import structlog
++from .value_objects import REQUIRED_CONSENTS, ConsentRecord, ConsentType
+ 
+-logger = structlog.get_logger(__name__)
++# The versions a consent record can hold; use it with ``fullmatch``.
++_DOCUMENT_VERSION = re.compile(r"[0-9]+\.[0-9]+(\.[0-9]+)?")
+ 
+ 
+-class ConsentRepository(Protocol):
+-    """Port for consent persistence (Hexagonal Architecture adapter)."""
+-    async def save(self, consent: ConsentRecord) -> ConsentRecord: ...
+-    async def get_by_id(self, consent_id: UUID) -> ConsentRecord | None: ...
+-    async def get_by_user(self, user_id: UUID) -> list[ConsentRecord]: ...
+-    async def get_by_user_and_type(self, user_id: UUID, consent_type: ConsentType) -> list[ConsentRecord]: ...
+-    async def get_active_consent(self, user_id: UUID, consent_type: ConsentType) -> ConsentRecord | None: ...
++class ConsentPolicySettings(BaseSettings):
++    """The version of the legal documents that users have to accept."""
+ 
++    # At most 20 characters: the column of the consent records holds no more.
++    document_version: str = Field(default="1.0", max_length=20, description="Current version of the consent documents")
+ 
+-class EventPublisher(Protocol):
+-    """Port for event publishing (Hexagonal Architecture adapter)."""
+-    async def publish(self, event: ConsentGrantedEvent | ConsentRevokedEvent) -> None: ...
++    model_config = SettingsConfigDict(env_prefix="USER_SERVICE_CONSENT_", env_file=".env", extra="ignore")
+ 
++    @field_validator("document_version")
++    @classmethod
++    def _is_a_version(cls, v: str) -> str:
++        """No record could match another format, so chat would stay closed for everybody."""
++        if not _DOCUMENT_VERSION.fullmatch(v):
++            raise ValueError("USER_SERVICE_CONSENT_DOCUMENT_VERSION must be X.Y or X.Y.Z")
++        return v
+ 
+-@dataclass
+-class ConsentGrantResult:
+-    """Result of consent granting operation."""
+-    consent: ConsentRecord | None = None
+-    error: str | None = None
+ 
++@dataclass(frozen=True)
++class ConsentStatus:
++    """Whether a user gave every required consent at ``version``, and which types are ``missing``."""
+ 
+-@dataclass
+-class ConsentRevokeResult:
+-    """Result of consent revocation operation."""
+-    success: bool = False
+-    error: str | None = None
++    ok: bool
++    version: str
++    missing: tuple[str, ...]
+ 
+ 
+-@dataclass
+-class ConsentVerificationResult:
+-    """Result of consent verification."""
+-    is_valid: bool = False
+-    consent: ConsentRecord | None = None
+-    reason: str | None = None
+-
+-
+-class ConsentService:
++def evaluate_consent_status(
++    records: Iterable[ConsentRecord], *, document_version: str, now: datetime | None = None,
++) -> ConsentStatus:
+     """
+-    Domain service for consent management (HIPAA/GDPR compliance).
++    Judge one user's consent records, in any order.
+ 
+-    Business Rules: Consent must be explicit, documented, and revocable.
+-    HIPAA consents require audit metadata. Records are immutable.
++    Of each required type only the latest record counts, and of two with the same time the revocation. It has to be
++    a grant of ``document_version`` that has not expired; an older one never comes back.
+     """
+-
+-    def __init__(
+-        self,
+-        repository: ConsentRepository | None = None,
+-        event_publisher: EventPublisher | None = None,
+-    ) -> None:
+-        self._repository = repository
+-        self._event_publisher = event_publisher
+-
+-    async def grant_consent(
+-        self,
+-        user_id: UUID,
+-        consent_type: ConsentType,
+-        version: str,
+-        ip_address: str | None = None,
+-        user_agent: str | None = None,
+-        expires_in_days: int | None = None,
+-    ) -> ConsentGrantResult:
+-        """Grant user consent. HIPAA consents require audit metadata."""
+-        if not self._repository:
+-            return ConsentGrantResult(error="Repository not configured")
+-
+-        if consent_type.is_hipaa_protected():
+-            if not ip_address:
+-                logger.warning(
+-                    "hipaa_consent_without_ip",
+-                    user_id=str(user_id),
+-                    consent_type=consent_type.value
+-                )
+-
+-        expires_at = None
+-        if expires_in_days:
+-            expires_at = datetime.now(timezone.utc) + timedelta(days=expires_in_days)
+-
+-        consent = ConsentRecord(
+-            consent_id=uuid4(),
+-            user_id=user_id,
+-            consent_type=consent_type,
+-            granted=True,
+-            version=version,
+-            ip_address=ip_address,
+-            user_agent=user_agent,
+-            expires_at=expires_at,
+-        )
+-
+-        try:
+-            saved_consent = await self._repository.save(consent)
+-
+-            if self._event_publisher:
+-                event = ConsentGrantedEvent(
+-                    aggregate_id=user_id,
+-                    consent_type=consent_type.value,
+-                    version=version,
+-                    ip_address=ip_address,
+-                )
+-                await self._event_publisher.publish(event)
+-
+-            logger.info(
+-                "consent_granted",
+-                user_id=str(user_id),
+-                consent_type=consent_type.value,
+-                version=version,
+-                expires_at=expires_at.isoformat() if expires_at else None,
+-            )
+-
+-            return ConsentGrantResult(consent=saved_consent)
+-
+-        except Exception as e:
+-            logger.error("consent_grant_failed", user_id=str(user_id), error=str(e))
+-            return ConsentGrantResult(error=f"Failed to grant consent: {str(e)}")
+-
+-    async def revoke_consent(
+-        self,
+-        user_id: UUID,
+-        consent_type: ConsentType,
+-        reason: str | None = None,
+-    ) -> ConsentRevokeResult:
+-        """Revoke user consent. Creates revocation record and publishes event."""
+-        if not self._repository:
+-            return ConsentRevokeResult(error="Repository not configured")
+-
+-        if consent_type.is_required():
+-            logger.warning(
+-                "attempted_revoke_required_consent",
+-                user_id=str(user_id),
+-                consent_type=consent_type.value,
+-            )
+-            return ConsentRevokeResult(error=f"Cannot revoke required consent: {consent_type.value}")
+-
+-        active_consent = await self._repository.get_active_consent(user_id, consent_type)
+-        if not active_consent:
+-            return ConsentRevokeResult(error="No active consent to revoke")
+-
+-        revocation = ConsentRecord(
+-            consent_id=uuid4(),
+-            user_id=user_id,
+-            consent_type=consent_type,
+-            granted=False,
+-            version=active_consent.version,
+-        )
+-
+-        try:
+-            await self._repository.save(revocation)
+-
+-            if self._event_publisher:
+-                event = ConsentRevokedEvent(
+-                    aggregate_id=user_id,
+-                    consent_type=consent_type.value,
+-                    reason=reason,
+-                )
+-                await self._event_publisher.publish(event)
+-
+-            logger.info(
+-                "consent_revoked",
+-                user_id=str(user_id),
+-                consent_type=consent_type.value,
+-                reason=reason,
+-            )
+-
+-            return ConsentRevokeResult(success=True)
+-
+-        except Exception as e:
+-            logger.error("consent_revoke_failed", user_id=str(user_id), error=str(e))
+-            return ConsentRevokeResult(error=f"Failed to revoke consent: {str(e)}")
+-
+-    async def verify_consent(
+-        self,
+-        user_id: UUID,
+-        consent_type: ConsentType,
+-    ) -> ConsentVerificationResult:
+-        """Verify if user has valid active consent (granted and not expired)."""
+-        if not self._repository:
+-            return ConsentVerificationResult(
+-                is_valid=False,
+-                reason="Repository not configured"
+-            )
+-
+-        try:
+-            # Get all consent records for this type and find the most recent one
+-            all_consents = await self._repository.get_by_user_and_type(user_id, consent_type)
+-
+-            if not all_consents:
+-                return ConsentVerificationResult(
+-                    is_valid=False,
+-                    reason=f"No consent records for {consent_type.value}"
+-                )
+-
+-            # Get the most recent consent record (latest granted_at)
+-            latest_consent = max(all_consents, key=lambda c: c.granted_at)
+-
+-            if not latest_consent.granted:
+-                return ConsentVerificationResult(
+-                    is_valid=False,
+-                    consent=latest_consent,
+-                    reason="Consent has been revoked"
+-                )
+-
+-            if latest_consent.is_expired():
+-                return ConsentVerificationResult(
+-                    is_valid=False,
+-                    consent=latest_consent,
+-                    reason="Consent has expired"
+-                )
+-
+-            return ConsentVerificationResult(
+-                is_valid=True,
+-                consent=latest_consent
+-            )
+-
+-        except Exception as e:
+-            logger.error("consent_verification_failed", user_id=str(user_id), error=str(e))
+-            return ConsentVerificationResult(
+-                is_valid=False,
+-                reason=f"Verification failed: {str(e)}"
+-            )
+-
+-    async def get_consent_records(self, user_id: UUID) -> list[ConsentRecord]:
+-        """Get all consent records for user (audit trail, sorted by granted_at desc)."""
+-        if not self._repository:
+-            return []
+-
+-        records = await self._repository.get_by_user(user_id)
+-        return sorted(records, key=lambda r: r.granted_at, reverse=True)
+-
+-    async def get_active_consents(self, user_id: UUID) -> dict[ConsentType, ConsentRecord]:
+-        """Get all active consents for user (dict mapping type to record)."""
+-        if not self._repository:
+-            return {}
+-
+-        all_records = await self._repository.get_by_user(user_id)
+-
+-        # Group by consent type and get the latest record
+-        # If timestamps are equal, prefer revocation (granted=False)
+-        latest_records: dict[ConsentType, ConsentRecord] = {}
+-        for record in all_records:
+-            if record.consent_type not in latest_records:
+-                latest_records[record.consent_type] = record
+-            else:
+-                current_latest = latest_records[record.consent_type]
+-                # Replace if this record is newer, or if same time but this is a revocation
+-                if (record.granted_at > current_latest.granted_at or
+-                    (record.granted_at == current_latest.granted_at and not record.granted)):
+-                    latest_records[record.consent_type] = record
+-
+-        # Filter to only include active (granted and not expired) consents
+-        active_consents: dict[ConsentType, ConsentRecord] = {}
+-        for consent_type, record in latest_records.items():
+-            if record.is_active():
+-                active_consents[consent_type] = record
+-
+-        return active_consents
+-
+-    async def check_required_consents(self, user: User) -> tuple[bool, list[ConsentType]]:
+-        """Check if user has all required consents. Returns (has_all, missing_types)."""
+-        required_consents = [
+-            ConsentType.TERMS_OF_SERVICE,
+-            ConsentType.PRIVACY_POLICY,
+-            ConsentType.DATA_PROCESSING,
+-        ]
+-
+-        missing_consents: list[ConsentType] = []
+-
+-        for consent_type in required_consents:
+-            result = await self.verify_consent(user.user_id, consent_type)
+-            if not result.is_valid:
+-                missing_consents.append(consent_type)
+-
+-        has_all = len(missing_consents) == 0
+-
+-        if not has_all:
+-            logger.warning(
+-                "missing_required_consents",
+-                user_id=str(user.user_id),
+-                missing=[ ct.value for ct in missing_consents]
+-            )
+-
+-        return has_all, missing_consents
+-
+-    async def expire_old_consents(self, user_id: UUID) -> int:
+-        """Utility to count expired consents (called by background jobs). Returns count."""
+-        if not self._repository:
+-            return 0
+-
+-        all_records = await self._repository.get_by_user(user_id)
+-        expired_count = 0
+-
+-        for record in all_records:
+-            if record.granted and record.is_expired():
+-                expired_count += 1
+-
+-        if expired_count > 0:
+-            logger.info("consents_expired", user_id=str(user_id), count=expired_count)
+-
+-        return expired_count
++    now = now or datetime.now(UTC)
++    latest: dict[ConsentType, ConsentRecord] = {}
++    for record in records:
++        known = latest.get(record.consent_type)
++        if known is None or (record.granted_at, not record.granted) > (known.granted_at, not known.granted):
++            latest[record.consent_type] = record
++
++    def _is_given(consent_type: ConsentType) -> bool:
++        record = latest.get(consent_type)
++        return (record is not None and record.granted and record.version == document_version
++                and (record.expires_at is None or record.expires_at > now))
++
++    missing = tuple(consent_type.value for consent_type in REQUIRED_CONSENTS if not _is_given(consent_type))
++    return ConsentStatus(ok=not missing, version=document_version, missing=missing)
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index abd5464..0795626 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -26,10 +26,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_common.request_context import acting_as_user
+ from solace_events.errors import NonRetryableEventError
+-from solace_events.schemas import BaseEvent, EventMetadata, UserDeletedKafkaEvent, UserErasureCompletedKafkaEvent
++from solace_events.schemas import (
++    BaseEvent,
++    ConsentChangedKafkaEvent,
++    EventMetadata,
++    UserDeletedKafkaEvent,
++    UserErasureCompletedKafkaEvent,
++)
+ from solace_infrastructure.runtime import is_strict_environment
+ from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+ 
++from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
+ from .entities import User, UserPreferences
+ from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure
+ from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
+@@ -68,6 +75,7 @@ PROVISIONING_FAILED = "The account could not be created"
+ ACCOUNT_SETUP_FAILED = "Account setup failed"
+ PREFERENCES_UPDATE_FAILED = "Preferences update failed"
+ CONSENT_RECORD_FAILED = "Consent could not be recorded"
++CONSENT_VERSION_MISMATCH = "This is not the current version of the document"
+ ON_CALL_UPDATE_FAILED = "On-call update failed"
+ CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
+ 
+@@ -241,6 +249,7 @@ class ConsentResult:
+     consent: ConsentRecord | None = None
+     error: str | None = None
+     error_code: str | None = None
++    current_version: str | None = None  # of the document, when the grant was for another one
+ 
+ 
+ @dataclass
+@@ -295,6 +304,7 @@ class UserService:
+         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+         oauth_account_repository: Any = None,
+         strict: bool = False,
++        consent_policy: ConsentPolicySettings | None = None,
+     ) -> None:
+         """
+         Initialize user service.
+@@ -312,10 +322,12 @@ class UserService:
+             account_token_repository: One-time tokens; without it no verification link can be issued
+             http_client_factory: Builds the client that sends verification emails
+             erasure_request_repository: Erasure requests and what each service reported (MVP-029)
+-            event_plane: Publishes ``user.deleted`` in the transaction of the erasure request
++            event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
++                ``user.consent_changed``
+             erase_events: Deletes this service's event rows about a user
+             oauth_account_repository: The links to external accounts, erased with the user
+             strict: Refuse an erasure that the other services would not hear of
++            consent_policy: The document version that the required consents must have
+         """
+         self._user_repo = user_repository
+         self._prefs_repo = preferences_repository
+@@ -333,6 +345,7 @@ class UserService:
+         self._erase_events = erase_events
+         self._oauth_accounts = oauth_account_repository
+         self._strict = strict
++        self._consent_policy = consent_policy or ConsentPolicySettings()
+ 
+         # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
+         self._user_data_erasure: UserDataErasure | None = None
+@@ -1342,6 +1355,24 @@ class UserService:
+             return []
+         return await self._consent_repo.get_by_user_id(user_id)
+ 
++    async def get_consent_status(self, user_id: UUID) -> ConsentStatus:
++        """
++        Whether the user gave every consent that chat needs, at the current document version (MVP-100).
++
++        The records are read as the user: at login and refresh no user is set, and row level security would then
++        show none. Without a consent store nothing was given; a failed read raises.
++        """
++        records: list[ConsentRecord] = []
++        if self._consent_repo:
++            with acting_as_user(user_id):
++                records = await self._consent_repo.get_by_user_id(user_id)
++        return evaluate_consent_status(records, document_version=self._consent_policy.document_version)
++
++    async def get_consent_claim(self, user_id: UUID) -> dict[str, object]:
++        """The ``cns`` claim of the user's access tokens (IF-08): see :meth:`get_consent_status`."""
++        status = await self.get_consent_status(user_id)
++        return {"ok": status.ok, "version": status.version}
++
+     async def record_consent(
+         self,
+         user_id: UUID,
+@@ -1358,6 +1389,8 @@ class UserService:
+         - Creates immutable consent record
+         - Supports both grant and revoke
+         - Includes audit metadata
++        - A required consent is granted at the current document version only; a revocation takes any version
++        - A stored change is published as ``user.consent_changed``; if that fails, the record stays
+         - Refused for an account that is deleted or does not exist: see :meth:`_account_exists`
+ 
+         Args:
+@@ -1384,6 +1417,10 @@ class UserService:
+             if not await self._account_exists(user_id):
+                 return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
+ 
++            if granted and consent_type.is_required() and version != self._consent_policy.document_version:
++                return ConsentResult(error=CONSENT_VERSION_MISMATCH, error_code="CONSENT_VERSION_MISMATCH",
++                                     current_version=self._consent_policy.document_version)
++
+             consent = ConsentRecord(
+                 consent_id=uuid4(),
+                 user_id=user_id,
+@@ -1402,6 +1439,7 @@ class UserService:
+                 consent_type=consent_type.value,
+                 granted=granted,
+             )
++            await self._publish_consent_changed(saved_consent)
+ 
+             return ConsentResult(success=True, consent=saved_consent)
+ 
+@@ -1415,6 +1453,21 @@ class UserService:
+                 error_code="RECORD_FAILED",
+             )
+ 
++    async def _publish_consent_changed(self, consent: ConsentRecord) -> None:
++        """Tell the other services about a stored record. A failure is logged and nothing else."""
++        if self._event_plane is None:
++            return
++        try:
++            await self._event_plane.publish(ConsentChangedKafkaEvent(
++                user_id=consent.user_id,
++                consent_type=consent.consent_type.value,
++                action="granted" if consent.granted else "revoked",
++                metadata=EventMetadata(source_service="user-service"),
++            ))
++        except Exception as e:
++            logger.error("consent_event_publish_failed", user_id=str(consent.user_id),
++                         consent_id=str(consent.consent_id), error_type=type(e).__name__)
++
+     async def check_consent(
+         self,
+         user_id: UUID,
+diff --git a/services/user-service/src/domain/value_objects.py b/services/user-service/src/domain/value_objects.py
+index 2532b20..068c839 100644
+--- a/services/user-service/src/domain/value_objects.py
++++ b/services/user-service/src/domain/value_objects.py
+@@ -110,6 +110,7 @@ class ConsentType(str, Enum):
+     - MARKETING_COMMUNICATIONS: Marketing email consent
+     - ANALYTICS_TRACKING: Analytics and telemetry consent
+     - CRISIS_CONTACT: The care team may see the user's name and contact details in a crisis (optional)
++    - AI_COMPANION_DISCLOSURE: The user knows that the companion is an AI and not a clinician
+ 
+     Immutable: Consent types are predefined and immutable.
+     """
+@@ -122,14 +123,11 @@ class ConsentType(str, Enum):
+     MARKETING_COMMUNICATIONS = "marketing_communications"
+     ANALYTICS_TRACKING = "analytics_tracking"
+     CRISIS_CONTACT = "crisis_contact"
++    AI_COMPANION_DISCLOSURE = "ai_companion_disclosure"
+ 
+     def is_required(self) -> bool:
+-        """Check if consent is required for platform usage."""
+-        return self in {
+-            ConsentType.TERMS_OF_SERVICE,
+-            ConsentType.PRIVACY_POLICY,
+-            ConsentType.DATA_PROCESSING,
+-        }
++        """Check if chat needs this consent (``REQUIRED_CONSENTS``)."""
++        return self in REQUIRED_CONSENTS
+ 
+     def is_hipaa_protected(self) -> bool:
+         """Check if consent involves HIPAA-protected health data."""
+@@ -139,6 +137,15 @@ class ConsentType(str, Enum):
+         }
+ 
+ 
++# Chat needs each of these at the current document version (D-23). A user can revoke them; that ends their sessions.
++REQUIRED_CONSENTS: tuple[ConsentType, ...] = (
++    ConsentType.TERMS_OF_SERVICE,
++    ConsentType.PRIVACY_POLICY,
++    ConsentType.DATA_PROCESSING,
++    ConsentType.AI_COMPANION_DISCLOSURE,
++)
++
++
+ class ConsentRecord(BaseModel):
+     """
+     Consent record value object representing user consent audit trail.
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index ef5ea8f..336db13 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -52,6 +52,7 @@ from .infrastructure.repository import (
+     ConsentRepository,
+     reset_repositories,
+ )
++from .domain.consent import ConsentPolicySettings
+ from .domain.erasure import ERASURE_TRACKER_GROUP
+ from .domain.service import ServiceIntegrationSettings, UserService
+ from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
+@@ -255,6 +256,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+         erase_events=erase_user_events if runtime.event_plane is not None else None,
+         oauth_account_repository=getattr(state, "oauth_account_repository", None),  # set by identity (WS-08.12)
+         strict=_is_strict(SPEC.environment),
++        consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
+     )
+ 
+     # --- Store in App State ---
+diff --git a/services/user-service/tests/test_consent.py b/services/user-service/tests/test_consent.py
+deleted file mode 100644
+index f0a9a69..0000000
+--- a/services/user-service/tests/test_consent.py
++++ /dev/null
+@@ -1,420 +0,0 @@
+-"""
+-Unit tests for Consent Management Domain Service.
+-
+-Tests cover consent granting, revocation, verification, and HIPAA compliance.
+-"""
+-import pytest
+-from datetime import datetime, timezone, timedelta
+-from uuid import uuid4
+-from typing import List
+-
+-from src.domain.consent import (
+-    ConsentService,
+-    ConsentRepository,
+-    EventPublisher,
+-    ConsentGrantResult,
+-    ConsentRevokeResult,
+-    ConsentVerificationResult,
+-)
+-from src.domain.value_objects import ConsentType, ConsentRecord
+-from src.domain.entities import User
+-from src.events import ConsentGrantedEvent, ConsentRevokedEvent
+-
+-
+-class MockConsentRepository:
+-    """Mock consent repository for testing."""
+-
+-    def __init__(self):
+-        self.consents: List[ConsentRecord] = []
+-
+-    async def save(self, consent: ConsentRecord) -> ConsentRecord:
+-        """Save consent record."""
+-        self.consents.append(consent)
+-        return consent
+-
+-    async def get_by_id(self, consent_id) -> ConsentRecord | None:
+-        """Get consent by ID."""
+-        for consent in self.consents:
+-            if consent.consent_id == consent_id:
+-                return consent
+-        return None
+-
+-    async def get_by_user(self, user_id) -> List[ConsentRecord]:
+-        """Get all consents for user."""
+-        return [c for c in self.consents if c.user_id == user_id]
+-
+-    async def get_by_user_and_type(self, user_id, consent_type) -> List[ConsentRecord]:
+-        """Get consents by user and type."""
+-        return [
+-            c for c in self.consents
+-            if c.user_id == user_id and c.consent_type == consent_type
+-        ]
+-
+-    async def get_active_consent(self, user_id, consent_type) -> ConsentRecord | None:
+-        """Get active consent for user and type."""
+-        consents = await self.get_by_user_and_type(user_id, consent_type)
+-        for consent in reversed(consents):
+-            if consent.is_active():
+-                return consent
+-        return None
+-
+-
+-class MockEventPublisher:
+-    """Mock event publisher for testing."""
+-
+-    def __init__(self):
+-        self.published_events = []
+-
+-    async def publish(self, event) -> None:
+-        """Publish event."""
+-        self.published_events.append(event)
+-
+-
+-@pytest.fixture
+-def consent_repository():
+-    """Create mock consent repository."""
+-    return MockConsentRepository()
+-
+-
+-@pytest.fixture
+-def event_publisher():
+-    """Create mock event publisher."""
+-    return MockEventPublisher()
+-
+-
+-@pytest.fixture
+-def consent_service(consent_repository, event_publisher):
+-    """Create consent service with mocks."""
+-    return ConsentService(
+-        repository=consent_repository,
+-        event_publisher=event_publisher,
+-    )
+-
+-
+-class TestConsentService:
+-    """Test cases for ConsentService."""
+-
+-    @pytest.mark.asyncio
+-    async def test_grant_consent_success(self, consent_service):
+-        """Test successfully granting consent."""
+-        user_id = uuid4()
+-
+-        result = await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-            ip_address="192.168.1.1",
+-            user_agent="Mozilla/5.0",
+-        )
+-
+-        assert result.consent is not None
+-        assert result.error is None
+-        assert result.consent.user_id == user_id
+-        assert result.consent.consent_type == ConsentType.TERMS_OF_SERVICE
+-        assert result.consent.granted is True
+-
+-    @pytest.mark.asyncio
+-    async def test_grant_consent_publishes_event(self, consent_service, event_publisher):
+-        """Test that granting consent publishes domain event."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.PRIVACY_POLICY,
+-            version="1.0",
+-        )
+-
+-        assert len(event_publisher.published_events) == 1
+-        event = event_publisher.published_events[0]
+-        assert isinstance(event, ConsentGrantedEvent)
+-        assert event.aggregate_id == user_id
+-
+-    @pytest.mark.asyncio
+-    async def test_grant_consent_with_expiry(self, consent_service):
+-        """Test granting consent with expiry."""
+-        user_id = uuid4()
+-
+-        result = await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-            expires_in_days=30,
+-        )
+-
+-        assert result.consent is not None
+-        assert result.consent.expires_at is not None
+-
+-    @pytest.mark.asyncio
+-    async def test_revoke_consent_success(self, consent_service):
+-        """Test successfully revoking consent."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-        )
+-
+-        result = await consent_service.revoke_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            reason="User opted out",
+-        )
+-
+-        assert result.success is True
+-        assert result.error is None
+-
+-    @pytest.mark.asyncio
+-    async def test_revoke_consent_publishes_event(self, consent_service, event_publisher):
+-        """Test that revoking consent publishes domain event."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-        )
+-
+-        event_publisher.published_events.clear()
+-
+-        await consent_service.revoke_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        assert len(event_publisher.published_events) == 1
+-        event = event_publisher.published_events[0]
+-        assert isinstance(event, ConsentRevokedEvent)
+-
+-    @pytest.mark.asyncio
+-    async def test_revoke_consent_without_active_consent_fails(self, consent_service):
+-        """Test that revoking non-existent consent fails."""
+-        user_id = uuid4()
+-
+-        result = await consent_service.revoke_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        assert result.success is False
+-        assert result.error is not None
+-        assert "No active consent" in result.error
+-
+-    @pytest.mark.asyncio
+-    async def test_verify_consent_valid(self, consent_service):
+-        """Test verifying valid consent."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-        )
+-
+-        result = await consent_service.verify_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-        )
+-
+-        assert result.is_valid is True
+-        assert result.consent is not None
+-        assert result.reason is None
+-
+-    @pytest.mark.asyncio
+-    async def test_verify_consent_no_active_consent(self, consent_service):
+-        """Test verifying consent when none exists."""
+-        user_id = uuid4()
+-
+-        result = await consent_service.verify_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-        )
+-
+-        assert result.is_valid is False
+-        assert result.reason is not None
+-        assert "No consent" in result.reason
+-
+-    @pytest.mark.asyncio
+-    async def test_verify_consent_revoked(self, consent_service):
+-        """Test verifying revoked consent."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-        )
+-
+-        # Small delay to ensure different timestamps
+-        import asyncio
+-        await asyncio.sleep(0.001)
+-
+-        await consent_service.revoke_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        result = await consent_service.verify_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        assert result.is_valid is False
+-        assert "revoked" in result.reason.lower()
+-
+-    @pytest.mark.asyncio
+-    async def test_verify_consent_expired(self, consent_service):
+-        """Test verifying expired consent."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-            expires_in_days=-1,
+-        )
+-
+-        result = await consent_service.verify_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        assert result.is_valid is False
+-        assert "expired" in result.reason.lower()
+-
+-    @pytest.mark.asyncio
+-    async def test_get_consent_records(self, consent_service):
+-        """Test getting all consent records for user."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.PRIVACY_POLICY,
+-            version="1.0",
+-        )
+-
+-        records = await consent_service.get_consent_records(user_id)
+-
+-        assert len(records) == 2
+-
+-    @pytest.mark.asyncio
+-    async def test_get_active_consents(self, consent_service):
+-        """Test getting all active consents for user."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.PRIVACY_POLICY,
+-            version="1.0",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-        )
+-
+-        await consent_service.revoke_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-        )
+-
+-        active_consents = await consent_service.get_active_consents(user_id)
+-
+-        assert len(active_consents) == 2
+-        assert ConsentType.TERMS_OF_SERVICE in active_consents
+-        assert ConsentType.PRIVACY_POLICY in active_consents
+-        assert ConsentType.MARKETING_COMMUNICATIONS not in active_consents
+-
+-    @pytest.mark.asyncio
+-    async def test_check_required_consents_all_present(self, consent_service):
+-        """Test checking required consents when all are present."""
+-        user_id = uuid4()
+-        user = User(
+-            user_id=user_id,
+-            email="test@example.com",
+-            password_hash="hashed",
+-            display_name="Test User",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.PRIVACY_POLICY,
+-            version="1.0",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.DATA_PROCESSING,
+-            version="1.0",
+-        )
+-
+-        has_all, missing = await consent_service.check_required_consents(user)
+-
+-        assert has_all is True
+-        assert len(missing) == 0
+-
+-    @pytest.mark.asyncio
+-    async def test_check_required_consents_some_missing(self, consent_service):
+-        """Test checking required consents when some are missing."""
+-        user_id = uuid4()
+-        user = User(
+-            user_id=user_id,
+-            email="test@example.com",
+-            password_hash="hashed",
+-            display_name="Test User",
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.TERMS_OF_SERVICE,
+-            version="1.0",
+-        )
+-
+-        has_all, missing = await consent_service.check_required_consents(user)
+-
+-        assert has_all is False
+-        assert len(missing) == 2
+-        assert ConsentType.PRIVACY_POLICY in missing
+-        assert ConsentType.DATA_PROCESSING in missing
+-
+-    @pytest.mark.asyncio
+-    async def test_expire_old_consents(self, consent_service):
+-        """Test expiring old consents."""
+-        user_id = uuid4()
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.MARKETING_COMMUNICATIONS,
+-            version="1.0",
+-            expires_in_days=-1,
+-        )
+-
+-        await consent_service.grant_consent(
+-            user_id=user_id,
+-            consent_type=ConsentType.ANALYTICS_TRACKING,
+-            version="1.0",
+-            expires_in_days=-5,
+-        )
+-
+-        expired_count = await consent_service.expire_old_consents(user_id)
+-
+-        assert expired_count == 2
+diff --git a/services/user-service/tests/test_mvp_100_consent_gate.py b/services/user-service/tests/test_mvp_100_consent_gate.py
+new file mode 100644
+index 0000000..710385b
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_100_consent_gate.py
+@@ -0,0 +1,382 @@
++"""MVP-100: required consents gate chat through the cns claim; revoking one ends sessions and emits an event."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from fixtures import (
++    InMemoryConsentRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++from identity_testkit import bearer, build_identity_app, client_for, login, seed_user
++from pydantic import ValidationError
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++import src.domain as domain
++import src.main as main
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.errors import EventPublishError
++from solace_infrastructure.runtime.http import install_exception_handlers
++from src.api import router as api_router
++from src.api_deps import get_current_user, get_session_revoker
++from src.domain.consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import REQUIRED_CONSENTS, ConsentRecord, ConsentType
++from src.infrastructure.jwt_service import IdentityBackendUnavailable
++
++CONSENT = "/api/v1/users/me/consent"
++VERSION_VARIABLE = "USER_SERVICE_CONSENT_DOCUMENT_VERSION"
++SECRET_TEXT = "postgresql://solace:hunter2@db alice@example.com"
++NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
++ALL_REQUIRED = {"terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure"}
++
++
++class _Plane:
++    def __init__(self, error: Exception | None = None) -> None:
++        self.published, self.error = [], error
++
++    async def publish(self, event, *, conn=None):
++        if self.error is not None:
++            raise self.error
++        self.published.append(event)
++        return event.metadata.event_id
++
++
++class _Revoker:
++    def __init__(self, *errors: Exception) -> None:
++        self.calls, self.errors = [], list(errors)
++
++    async def revoke_all(self, user_id, *, reason, caller=None) -> int:
++        self.calls.append((user_id, reason, caller))
++        if self.errors:
++            raise self.errors.pop(0)
++        return 1
++
++
++async def _svc(plane=None, **kwargs) -> tuple[UserService, UUID]:
++    """A service and the id of one live account in it."""
++    users = InMemoryUserRepository()
++    user = await users.save(User(email="alice@example.com", password_hash="h", display_name="Alice"))
++    kwargs.setdefault("consent_repository", InMemoryConsentRepository())
++    return UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                       event_plane=plane, **kwargs), user.user_id
++
++
++async def _grant_all(svc: UserService, uid: UUID, version: str = "1.0") -> None:
++    for consent in REQUIRED_CONSENTS:
++        assert (await svc.record_consent(uid, consent, True, version)).success is True
++
++
++def _record(consent_type=ConsentType.PRIVACY_POLICY, granted=True, version="1.0", *, days_ago=1.0, expires_at=None):
++    return ConsentRecord(consent_id=uuid4(), user_id=uuid4(), consent_type=consent_type, granted=granted,
++                         version=version, granted_at=NOW - timedelta(days=days_ago), expires_at=expires_at)
++
++
++def _others() -> list[ConsentRecord]:
++    """A valid grant of every required type but the privacy policy."""
++    return [_record(kind) for kind in REQUIRED_CONSENTS if kind is not ConsentType.PRIVACY_POLICY]
++
++
++# --- The rule ---
++
++
++def test_mvp_100_the_required_consents_are_the_four_of_d23() -> None:
++    assert {c.value for c in REQUIRED_CONSENTS} == ALL_REQUIRED
++    assert {c for c in ConsentType if c.is_required()} == set(REQUIRED_CONSENTS)
++    assert ConsentType.CRISIS_CONTACT.is_required() is False
++
++
++@pytest.mark.parametrize(("privacy", "ok"), [
++    pytest.param([], False, id="never-given"),
++    pytest.param([_record()], True, id="granted"),
++    pytest.param([_record(granted=False)], False, id="only-a-revocation"),
++    pytest.param([_record(days_ago=3), _record(granted=False, days_ago=2)], False, id="revoked-after-a-grant"),
++    pytest.param([_record(granted=False, days_ago=3), _record(days_ago=2)], True, id="granted-again"),
++    pytest.param([_record(days_ago=2), _record(granted=False, days_ago=2)], False, id="a-tie-counts-as-revoked"),
++    pytest.param([_record(version="0.9")], False, id="older-document"),
++    pytest.param([_record(version="1.1")], False, id="newer-document"),
++    pytest.param([_record(version="1.0", days_ago=3), _record(version="0.9", days_ago=2)], False,
++                 id="the-latest-grant-is-for-another-document"),
++    pytest.param([_record(expires_at=NOW)], False, id="expired"),
++    pytest.param([_record(expires_at=NOW + timedelta(seconds=1))], True, id="not-yet-expired"),
++    pytest.param([_record(days_ago=3), _record(days_ago=2, expires_at=NOW - timedelta(days=1))], False,
++                 id="an-older-grant-does-not-come-back-after-the-latest-expired"),
++])
++def test_mvp_100_only_the_latest_record_of_a_type_counts(privacy, ok) -> None:
++    expected = ConsentStatus(ok=ok, version="1.0", missing=() if ok else ("privacy_policy",))
++    for records in (privacy + _others(), _others() + privacy[::-1]):  # whatever order they come in
++        assert evaluate_consent_status(iter(records), document_version="1.0", now=NOW) == expected
++
++
++def test_mvp_100_expiry_is_judged_now_unless_a_time_is_given() -> None:
++    lapsed = [_record(kind, expires_at=datetime.now(UTC) - timedelta(seconds=1)) for kind in REQUIRED_CONSENTS]
++    assert evaluate_consent_status(lapsed, document_version="1.0").ok is False
++    assert evaluate_consent_status(lapsed, document_version="1.0", now=NOW - timedelta(days=30)).ok is True
++
++
++# --- The document version ---
++
++
++@pytest.mark.parametrize("version", ["1.0", "2.1.3", "1." + "1" * 18])
++def test_mvp_100_the_document_version_comes_from_the_environment(monkeypatch, version) -> None:
++    monkeypatch.setenv(VERSION_VARIABLE, version)
++    assert ConsentPolicySettings().document_version == version
++
++
++@pytest.mark.parametrize("version", ["", "2", "v1.0", "1.0\n", " 1.0", "2026-10", "1.0.0.0", "1." + "1" * 19])
++def test_mvp_100_a_version_no_record_can_hold_is_refused(monkeypatch, version) -> None:
++    monkeypatch.setenv(VERSION_VARIABLE, version)
++    with pytest.raises(ValidationError):
++        ConsentPolicySettings()
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_the_service_starts_with_the_configured_version_and_refuses_an_invalid_one(monkeypatch) -> None:
++    monkeypatch.setenv(VERSION_VARIABLE, "2.0")
++    state = await main.build_user_service_state(fake_runtime(), FastAPI())
++    assert state.user_service._consent_policy.document_version == "2.0"
++    monkeypatch.setenv(VERSION_VARIABLE, "latest")
++    with pytest.raises(ValidationError):
++        await main.build_user_service_state(fake_runtime(), FastAPI())
++
++
++# --- UserService ---
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_claim_is_ok_only_with_every_required_consent_at_the_current_version() -> None:
++    svc, uid = await _svc()
++    status = await svc.get_consent_status(uid)
++    assert status.ok is False and set(status.missing) == ALL_REQUIRED
++    stale = await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, True, "0.9")
++    assert (stale.success, stale.error_code) == (False, "CONSENT_VERSION_MISMATCH")
++    assert await svc.get_consent_records(uid) == []
++    for consent in REQUIRED_CONSENTS:
++        assert await svc.get_consent_claim(uid) == {"ok": False, "version": "1.0"}
++        assert (await svc.record_consent(uid, consent, True, "1.0")).success is True
++    assert await svc.get_consent_claim(uid) == {"ok": True, "version": "1.0"}
++    await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, False, "1.0")
++    assert await svc.get_consent_claim(uid) == {"ok": False, "version": "1.0"}
++    assert (await svc.get_consent_status(uid)).missing == ("privacy_policy",)
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_new_document_version_asks_everyone_again() -> None:
++    consents = InMemoryConsentRepository()
++    svc, uid = await _svc(consent_repository=consents)
++    await _grant_all(svc, uid)
++    svc._consent_policy = ConsentPolicySettings(document_version="2.0")
++    assert await svc.get_consent_claim(uid) == {"ok": False, "version": "2.0"}
++    assert (await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, True, "1.0")).error_code == (
++        "CONSENT_VERSION_MISMATCH")
++    await _grant_all(svc, uid, "2.0")
++    assert await svc.get_consent_claim(uid) == {"ok": True, "version": "2.0"}
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_revocation_and_an_optional_consent_take_any_version() -> None:
++    svc, uid = await _svc()
++    await _grant_all(svc, uid)
++    assert (await svc.record_consent(uid, ConsentType.CRISIS_CONTACT, True, "0.9")).success is True
++    assert (await svc.get_consent_status(uid)).ok is True
++    assert (await svc.record_consent(uid, ConsentType.DATA_PROCESSING, False, "0.9")).success is True
++    assert (await svc.get_consent_status(uid)).missing == ("data_processing",)
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_the_status_is_read_as_the_user_even_when_nobody_is_signed_in() -> None:
++    """Row level security shows no rows to an unset or another user, so login would mint ``ok: false`` for everybody."""
++    class _Consents(InMemoryConsentRepository):
++        def __init__(self) -> None:
++            super().__init__()
++            self.read_as = []
++
++        async def get_by_user_id(self, user_id):
++            self.read_as.append(get_current_user_id())
++            return await super().get_by_user_id(user_id)
++
++    consents, other = _Consents(), uuid4()
++    svc, uid = await _svc(consent_repository=consents)
++    await svc.get_consent_claim(uid)
++    with acting_as_user(other):
++        await svc.get_consent_status(uid)
++        assert get_current_user_id() == str(other)
++    assert consents.read_as == [str(uid)] * 2 and get_current_user_id() is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_no_consent_store_is_no_consent_and_a_failed_read_is_an_error() -> None:
++    svc, uid = await _svc(consent_repository=None)
++    assert await svc.get_consent_claim(uid) == {"ok": False, "version": "1.0"}
++
++    class _Down(InMemoryConsentRepository):
++        async def get_by_user_id(self, user_id):
++            raise ConnectionError("down")
++
++    svc, uid = await _svc(consent_repository=_Down())
++    with pytest.raises(ConnectionError):
++        await svc.get_consent_claim(uid)
++
++
++# --- Events ---
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("granted", "action"), [(False, "revoked"), (True, "granted")])
++async def test_mvp_100_consent_changes_emit_an_event_without_free_text(granted, action) -> None:
++    plane = _Plane()
++    svc, uid = await _svc(plane)
++    assert (await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, granted, "1.0", ip_address="192.0.2.1",
++                                     user_agent="synthetic-agent")).success is True
++    [event] = plane.published
++    assert (event.event_type, event.user_id, event.consent_type, event.action) == (
++        "user.consent_changed", uid, "privacy_policy", action)
++    assert event.metadata.source_service == "user-service"
++    assert "192.0.2.1" not in repr(event) and "synthetic-agent" not in repr(event)
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_change_that_was_not_stored_emits_nothing() -> None:
++    class _ReadOnly(InMemoryConsentRepository):
++        async def save(self, consent):
++            raise ConnectionError(SECRET_TEXT)
++
++    plane = _Plane()
++    svc, uid = await _svc(plane, consent_repository=_ReadOnly())
++    assert (await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, False, "1.0")).error_code == "RECORD_FAILED"
++    svc, uid = await _svc(plane)
++    await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, True, "0.9")
++    assert (await svc.record_consent(uuid4(), ConsentType.PRIVACY_POLICY, True, "1.0")).error_code == "USER_NOT_FOUND"
++    assert plane.published == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_failed_publish_keeps_the_record_and_logs_ids_only() -> None:
++    svc, uid = await _svc(_Plane(EventPublishError(SECRET_TEXT)))
++    with capture_logs() as logs:
++        result = await svc.record_consent(uid, ConsentType.PRIVACY_POLICY, False, "1.0")
++    assert result.success is True and result.consent is not None
++    assert [r.granted for r in await svc.get_consent_records(uid)] == [False]
++    [line] = [entry for entry in logs if entry["event"] == "consent_event_publish_failed"]
++    assert line == {"event": "consent_event_publish_failed", "log_level": "error", "user_id": str(uid),
++                    "consent_id": str(result.consent.consent_id), "error_type": "EventPublishError"}
++    assert SECRET_TEXT not in repr(logs)
++
++
++# --- POST /users/me/consent ---
++
++
++async def _client(revoker: _Revoker) -> tuple[TestClient, UserService, UUID, UUID]:
++    svc, uid = await _svc()
++    sid = uuid4()
++    app = FastAPI()
++    app.include_router(api_router, prefix="/api/v1")
++    app.state.service = SimpleNamespace(user_service=svc)
++    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=uid, role="user", session_id=sid)
++    app.dependency_overrides[get_session_revoker] = lambda: revoker
++    return TestClient(app), svc, uid, sid
++
++
++def _body(consent_type: str, granted: bool, version: str = "1.0") -> dict[str, object]:
++    return {"consent_type": consent_type, "granted": granted, "version": version}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("consent_type", sorted(ALL_REQUIRED))
++async def test_mvp_100_revoking_a_required_consent_ends_sessions(consent_type) -> None:
++    revoker = _Revoker()
++    client, _, uid, sid = await _client(revoker)
++    assert client.post(CONSENT, json=_body(consent_type, False)).status_code == 201
++    assert revoker.calls == [(uid, "consent_revoked", sid)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_grant_an_optional_consent_and_a_refused_change_end_no_session() -> None:
++    revoker = _Revoker()
++    client, _, _, _ = await _client(revoker)
++    assert client.post(CONSENT, json=_body("privacy_policy", True)).status_code == 201
++    assert client.post(CONSENT, json=_body("marketing_communications", False)).status_code == 201
++    assert client.post(CONSENT, json=_body("crisis_contact", False)).status_code == 201
++    assert client.post(CONSENT, json=_body("privacy_policy", False, "not a version")).status_code == 400
++    assert revoker.calls == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("sent", "current"), [("0.9", "1.0"), ("1.0", "2.0"), (None, "2.0.1"), ("not a version", "2.0")])
++async def test_mvp_100_a_stale_grant_is_refused_and_told_the_current_version(sent, current) -> None:
++    """Without the version in the answer, a client that was built before a new one could never consent again."""
++    client, svc, uid, _ = await _client(_Revoker())
++    install_exception_handlers(client.app, main.SPEC)  # the envelope of the running service drops unknown keys
++    svc._consent_policy = ConsentPolicySettings(document_version=current)
++    body = _body("terms_of_service", True)
++    body.pop("version") if sent is None else body.update(version=sent)
++    refused = client.post(CONSENT, json=body)
++    assert refused.status_code == 400
++    error = refused.json()["error"]
++    assert (error["code"], error["message"]) == (
++        "CONSENT_VERSION_MISMATCH",
++        f"This is not the current version of the document. The current version is {current}. "
++        "Read that version and accept it")
++    assert await svc.get_consent_records(uid) == []
++    assert client.post(CONSENT, json=_body("terms_of_service", True, current)).status_code == 201
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("error", [IdentityBackendUnavailable("session_revocation", "RedisError"),
++                                   ConnectionError(SECRET_TEXT)])
++async def test_mvp_100_a_failed_revocation_says_the_change_is_stored_and_can_be_repeated(error) -> None:
++    revoker = _Revoker(error)
++    client, svc, uid, sid = await _client(revoker)
++    with capture_logs() as logs:
++        failed = client.post(CONSENT, json=_body("privacy_policy", False))
++    assert failed.status_code == 503
++    assert failed.json() == {"detail": {
++        "code": "SESSION_REVOCATION_FAILED",
++        "message": "Your choice was saved, but your sessions could not be ended. Send the same request again"}}
++    [line] = [entry for entry in logs if entry["event"] == "consent_session_revocation_failed"]
++    assert line == {"event": "consent_session_revocation_failed", "log_level": "error", "user_id": str(uid),
++                    "error_type": type(error).__name__}
++    assert SECRET_TEXT not in repr(logs)
++    assert client.post(CONSENT, json=_body("privacy_policy", False)).status_code == 201
++    assert [r.granted for r in await svc.get_consent_records(uid)] == [False, False]
++    assert revoker.calls == [(uid, "consent_revoked", sid)] * 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_100_a_revocation_stops_every_device_and_the_user_can_sign_in_and_consent_again() -> None:
++    """The access tokens that are already out stop too; without that, chat would go on until they expire."""
++    app, state = build_identity_app()
++    app.include_router(api_router, prefix="/api/v1")
++    user = await seed_user(state)
++    await _grant_all(state.user_service, user.user_id)
++    async with client_for(app) as client:
++        phone, laptop = await login(client), await login(client)
++        revoked = await client.post(CONSENT, json=_body("ai_companion_disclosure", False),
++                                    headers=bearer(phone["access_token"]))
++        assert revoked.status_code == 201, revoked.text
++        for tokens in (phone, laptop):
++            assert (await client.get(CONSENT, headers=bearer(tokens["access_token"]))).status_code == 401
++            refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
++            assert refresh.status_code == 401
++        assert (await state.user_service.get_consent_status(user.user_id)).missing == ("ai_companion_disclosure",)
++        again = bearer((await login(client))["access_token"])
++        assert (await client.post(CONSENT, json=_body("ai_companion_disclosure", True), headers=again)).status_code == 201
++        assert (await client.get(CONSENT, headers=again)).status_code == 200
++    assert await state.user_service.get_consent_claim(user.user_id) == {"ok": True, "version": "1.0"}
++
++
++# --- What is gone ---
++
++
++def test_mvp_100_the_domain_package_exports_the_rule_and_not_the_unused_service() -> None:
++    assert {"ConsentStatus", "ConsentPolicySettings", "evaluate_consent_status", "REQUIRED_CONSENTS"} <= set(domain.__all__)
++    assert all(hasattr(domain, name) for name in domain.__all__)
++    assert not [name for name in ("ConsentService", "ConsentRepository", "ConsentGrantResult", "ConsentRevokeResult",
++                                  "ConsentVerificationResult") if hasattr(domain, name)]
+diff --git a/services/user-service/tests/test_mvp_106_transactional_signup.py b/services/user-service/tests/test_mvp_106_transactional_signup.py
+index f147dce..be00479 100644
+--- a/services/user-service/tests/test_mvp_106_transactional_signup.py
++++ b/services/user-service/tests/test_mvp_106_transactional_signup.py
+@@ -20,7 +20,7 @@ from solace_common.request_context import get_current_user_id
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+ from solace_security import middleware as security_middleware
+ from src.api import router
+-from src.api_deps import get_current_user, get_user_service
++from src.api_deps import get_current_user, get_session_revoker, get_user_service
+ from src.domain.entities import User, UserPreferences
+ from src.domain.service import ConsentResult, UpdatePreferencesResult, UpdateUserResult, UserService
+ from src.domain.value_objects import ConsentType
+@@ -279,6 +279,7 @@ def test_mvp_327_routes_answer_with_a_code_and_a_fixed_message(method, path, bod
+     app.include_router(router)
+     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=uid, role="clinician")
+     app.dependency_overrides[get_user_service] = lambda: svc
++    app.dependency_overrides[get_session_revoker] = lambda: None  # a failed change ends no session (WS-14.17)
+     app.dependency_overrides[security_middleware.get_current_user] = lambda: security_middleware.AuthenticatedUser(
+         user_id=str(uid), token_type="access", roles=["admin"])  # the on-call route is admin-only (WS-14.8)
+     with TestClient(app) as client:
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_consent_status_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_consent_status_pg.py
+new file mode 100644
+index 0000000..1df678e
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_consent_status_pg.py
+@@ -0,0 +1,88 @@
++"""MVP-100: the consent claim is right on real Postgres, where row level security hides the records of everybody else."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++LIVE = {"role": "user", "status": "active", "locale": "en-US"}
++
++
++def _service(us, plane=None):
++    repo = us.mod("infrastructure.postgres_repository")
++    return us.mod("domain.service").UserService(
++        user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
++        consent_repository=repo.PostgresConsentRepository(), event_plane=plane)
++
++
++async def _grant_all(us, svc, uid) -> None:
++    with acting_as_user(uid):  # as the authenticated route does
++        for consent in us.mod("domain.value_objects").REQUIRED_CONSENTS:
++            assert (await svc.record_consent(uid, consent, True, "1.0")).success is True
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(cpm_default):
++    yield await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    await shutdown_service_event_plane("user-service")
++
++
++async def test_mvp_100_the_claim_is_read_without_a_request_context(us, cpm_default, seed_user) -> None:
++    svc, types = _service(us), us.mod("domain.value_objects")
++    owner, other = await seed_user(**LIVE), await seed_user(**LIVE)
++    await _grant_all(us, svc, owner)
++    assert get_current_user_id() is None  # as at login and refresh
++    assert await svc.get_consent_claim(owner) == {"ok": True, "version": "1.0"}
++    assert await svc.get_consent_claim(other) == {"ok": False, "version": "1.0"}
++    with acting_as_user(other):
++        assert await svc.get_consent_claim(owner) == {"ok": True, "version": "1.0"}
++    with acting_as_user(owner):
++        assert await svc.get_consent_claim(other) == {"ok": False, "version": "1.0"}
++        assert (await svc.record_consent(owner, types.ConsentType.AI_COMPANION_DISCLOSURE, False, "0.9")).success is True
++    status = await svc.get_consent_status(owner)
++    assert (status.ok, status.version, status.missing) == (False, "1.0", ("ai_companion_disclosure",))
++
++
++async def test_mvp_100_a_tie_an_expired_and_a_stale_record_are_no_consent(us, cpm_default, seed_user) -> None:
++    svc, types = _service(us), us.mod("domain.value_objects")
++    consents, now = us.mod("infrastructure.postgres_repository").PostgresConsentRepository(), datetime.now(UTC)
++    kind = types.ConsentType.PRIVACY_POLICY
++    cases = {
++        "tie": [{"granted": False}, {}],
++        "expired": [{"expires_at": now - timedelta(minutes=1)}],
++        "stale": [{"version": "0.9"}],
++    }
++    for name, records in cases.items():
++        owner = await seed_user(**LIVE)
++        await _grant_all(us, svc, owner)
++        assert (await svc.get_consent_claim(owner))["ok"] is True, name
++        at = datetime.now(UTC)
++        with acting_as_user(owner):
++            for fields in records:
++                await consents.save(types.ConsentRecord(**{
++                    "consent_id": uuid4(), "user_id": owner, "consent_type": kind, "granted": True, "version": "1.0",
++                    "granted_at": at, **fields}))
++        assert (await svc.get_consent_status(owner)).missing == ("privacy_policy",), name
++
++
++async def test_mvp_100_a_change_reaches_the_outbox_under_this_services_name(us, plane, seed_user, superuser_conn) -> None:
++    svc, types = _service(us, plane), us.mod("domain.value_objects")
++    owner = await seed_user(**LIVE)
++    with acting_as_user(owner):
++        for granted in (True, False):
++            assert (await svc.record_consent(owner, types.ConsentType.PRIVACY_POLICY, granted, "1.0",
++                                             ip_address="192.0.2.1")).success is True
++    rows = await superuser_conn.fetch(
++        "SELECT source_service, event_payload FROM event_outbox WHERE event_type = 'user.consent_changed' "
++        "AND aggregate_id = $1 ORDER BY created_at", owner)
++    assert [(r["source_service"], r["event_payload"]["consent_type"], r["event_payload"]["action"]) for r in rows] == [
++        ("user-service", "privacy_policy", "granted"), ("user-service", "privacy_policy", "revoked")]
++    assert {r["event_payload"]["metadata"]["source_service"] for r in rows} == {"user-service"}
++    assert "192.0.2.1" not in repr(rows)

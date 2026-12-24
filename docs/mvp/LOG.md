@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (11:07 UTC): live runs on the joined W1 code pass in dev (steps 1 to 4); WS-13.F3 and WS-08.10 held
+- At 11:07 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 102 held in `exec-state/pending/`; 15 in progress; 100 not started.
+- Held since 10:10: WS-13.F3 (W1; crisis pages accept every address they accepted before) and WS-08.10 (W3). Reviewed, check running: WS-04.11 and WS-17.13 (W3).
+- Live runs in `w1live` (controller's report; joined W1 code, lexicon A to C with the faster loading, WS-05.F2, WS-13.F3): dev steps 1 to 4 green (step 4: 68 passed, 1 xfailed as expected, 42 minutes); strict steps 1 to 3 green, step 4 running. Step 5 (phrase recall, 920 phrases) waits for the final word list; then all steps run again in dev and strict.
+- WS-12.3: E3 and E5 done and clean (loading 9 to 17 s of processor time instead of 28 to 44). Part D's second fix round (7 findings) in `lexm`; E1 and E2 in `lexe1` (base `bbaf942`).
+- Started (all W3): WS-14.17, WS-06.12, WS-12.12, WS-08.11 with WS-08.12 (one run), WS-05.14, WS-14.19 with WS-14.22 (one run), WS-17.14.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (10:10 UTC): first live run of the W1 code; WS-13.F3 added; WS-17.12, WS-03.8, WS-08.9, WS-15.7, WS-16.5, WS-12.F3 and WS-05.F2 held
 - At 10:10 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 101 held in `exec-state/pending/`; 7 in progress; 109 not started.
 - Held since 09:06 after the controller's final check: WS-17.12, WS-03.8, WS-08.9 (W3); WS-15.7, WS-16.5 (W2); WS-12.F3 and WS-05.F2 (W1; WS-05.F2 only after its live runs are green on the final word list).

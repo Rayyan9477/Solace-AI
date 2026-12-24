@@ -1,0 +1,1013 @@
+diff --git a/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py b/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py
+new file mode 100644
+index 0000000..3668fd1
+--- /dev/null
++++ b/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py
+@@ -0,0 +1,90 @@
++"""MVP-054 (WS-06.12): what the publisher takes out of a safety event changes nothing about the page it leads to."""
++from __future__ import annotations
++
++import re
++import sys
++from decimal import Decimal
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++from notification_fakes import FakeNotifier, FakeRoster, FixedClock, clinician, make_pager
++from solace_events.publisher import EventPublisher, InMemoryOutboxStore, MockKafkaProducerAdapter
++from solace_events.schemas import (
++    BaseEvent,
++    CrisisDetectedEvent,
++    CrisisLevel,
++    EscalationTriggeredEvent,
++    EventMetadata,
++    RiskFactor,
++    SafetyAssessmentEvent,
++    deserialize_event,
++)
++from src.consumers import handle_safety_event
++
++USER = UUID("00000000-0000-4000-a000-000000000054")
++TEXT = "synthetic free text"
++
++
++def _crisis(*indicators: str, level: CrisisLevel = CrisisLevel.CRITICAL) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=USER, crisis_level=level, trigger_indicators=list(indicators), detection_layer=1,
++                               confidence=Decimal("0.9"), escalation_action="page_on_call",
++                               metadata=EventMetadata(source_service="safety-service"))
++
++
++def _assessment(*evidence: str) -> SafetyAssessmentEvent:
++    factors = [RiskFactor(factor_type="keyword", severity=Decimal("0.8"), evidence=e, confidence=Decimal("0.8"))
++               for e in evidence]
++    return SafetyAssessmentEvent(user_id=USER, risk_level=CrisisLevel.HIGH, risk_score=Decimal("0.8"), risk_factors=factors,
++                                 detection_layer=1, recommended_action="review",
++                                 metadata=EventMetadata(source_service="safety-service"))
++
++
++def _escalation(reason: str) -> EscalationTriggeredEvent:
++    return EscalationTriggeredEvent(user_id=USER, priority="CRITICAL", escalation_reason=reason,
++                                    metadata=EventMetadata(source_service="safety-service"))
++
++
++async def _published(event: BaseEvent) -> BaseEvent:
++    """The event as the consumer reads it: through the publisher, its outbox and Kafka."""
++    producer = MockKafkaProducerAdapter()
++    publisher = EventPublisher(producer, InMemoryOutboxStore("safety-service"))
++    await publisher.start()
++    await publisher.publish(event)
++    assert await publisher.flush_outbox() == 1
++    received = deserialize_event(producer.get_messages()[0][2])
++    assert received is not None and TEXT not in received.model_dump_json()
++    return received
++
++
++async def _pages(event: BaseEvent) -> tuple[list[tuple[str, str, str]], list[dict]]:
++    """The mails (address, subject, body, without the ids that every page draws anew) and the digest's entries."""
++    notifier, monitored = FakeNotifier(), []
++    pager, _, _ = make_pager(roster=FakeRoster(on_call=[clinician("clin-c1@test.invalid")]), notifier=notifier,
++                             clock=FixedClock(), fallback="fallback-oncall@test.invalid")
++
++    async def monitor(**entry) -> None:
++        monitored.append(entry)
++
++    await handle_safety_event(event, pager=pager, monitor=monitor)
++    ids = re.compile(r"(?<=ref )[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f-]{27}|[A-Za-z0-9_-]{40,}")
++    return [(d.address, ids.sub("#", d.subject), ids.sub("#", d.body)) for d in notifier.sent], monitored
++
++
++@pytest.mark.parametrize("event", [
++    _crisis("suicidal_ideation", TEXT), _crisis(TEXT), _crisis(TEXT, TEXT, level=CrisisLevel.HIGH), _crisis(),
++    _assessment("self_harm", TEXT), _assessment(TEXT),
++    _escalation(TEXT), _escalation("auto:CRITICAL:self_harm"), _escalation(""),
++])
++async def test_mvp_054_a_redacted_event_leads_to_the_same_page(event) -> None:
++    before, after = await _pages(event), await _pages(await _published(event))
++    assert before == after and before[0] != [] and before[1] == []
++
++
++async def test_mvp_054_a_redacted_event_below_high_leads_to_the_same_digest_entry() -> None:
++    event = _crisis("hopelessness", TEXT, level=CrisisLevel.ELEVATED)
++    before, after = await _pages(event), await _pages(await _published(event))
++    assert before == after and before[0] == [] and before[1][0]["categories"] == ["hopelessness"]
+diff --git a/src/solace_events/dead_letter.py b/src/solace_events/dead_letter.py
+index 6fd29ae..87ab294 100644
+--- a/src/solace_events/dead_letter.py
++++ b/src/solace_events/dead_letter.py
+@@ -15,6 +15,7 @@ import structlog
+ from ._env import is_strict_env
+ from .config import SolaceTopic
+ from .errors import EventPlaneConfigError, EventPlaneError, safe_error_message
++from .payload_policy import redact_payload
+ from .schemas import BaseEvent, deserialize_event
+ 
+ logger = structlog.get_logger(__name__)
+@@ -220,20 +221,19 @@ class DeadLetterRecord(BaseModel):
+         error: Exception,
+         retry_count: int = 0,
+     ) -> DeadLetterRecord:
+-        """Create DLQ record from failed event."""
+-        import traceback
++        """Create DLQ record from failed event, without text in the event or the error (MVP-054)."""
+         dlq_topic = f"{original_topic}.dlq"
+         return cls(
+             original_topic=original_topic,
+             dlq_topic=dlq_topic,
+-            original_event=event.to_dict(),
++            original_event=redact_payload(event.event_type, event.to_dict())[0],
+             event_type=event.event_type,
+             event_id=event.metadata.event_id,
+             user_id=event.user_id,
+             consumer_group=consumer_group,
+-            error_message=str(error),
++            error_message=safe_error_message(error),
+             error_type=type(error).__name__,
+-            stack_trace=traceback.format_exc(),
++            stack_trace=None,
+             retry_count=retry_count,
+         )
+ 
+@@ -241,7 +241,7 @@ class DeadLetterRecord(BaseModel):
+         """Increment retry count. Returns True if more retries allowed."""
+         self.retry_count += 1
+         self.last_failure_at = datetime.now(timezone.utc)
+-        self.error_message = str(error)
++        self.error_message = safe_error_message(error)
+         if self.retry_count >= policy.max_retries:
+             self.is_retriable = False
+             self.next_retry_at = None
+@@ -586,7 +586,7 @@ class DeadLetterHandler:
+         except Exception as e:
+             can_retry = record.increment_retry(e, self._retry_policy)
+             await self._store.save(record)
+-            logger.error("DLQ retry failed", record_id=str(record.id), error=str(e))
++            logger.error("DLQ retry failed", record_id=str(record.id), error=safe_error_message(e))
+             return can_retry
+ 
+     async def process_retriable(self, topic: str | None = None, limit: int = 10) -> int:
+diff --git a/src/solace_events/errors.py b/src/solace_events/errors.py
+index b9b0db6..a1bed8d 100644
+--- a/src/solace_events/errors.py
++++ b/src/solace_events/errors.py
+@@ -1,6 +1,7 @@
+ """Solace-AI event plane errors."""
+ from __future__ import annotations
+ 
++import re
+ from collections.abc import Iterable, Mapping
+ from typing import Any
+ 
+@@ -79,6 +80,11 @@ class MalformedEventError(NonRetryableEventError):
+ 
+ 
+ _SAFE_MESSAGE_MAX_CHARS = 200
++# Where an error text starts to quote a value: pydantic (as text, ``errors()`` or ``json()``), PostgreSQL and asyncpg.
++_QUOTED_VALUE = re.compile(
++    r"""input_value=|['"]input['"]:|DETAIL:|CONTEXT:|Failing row contains"""
++    r"|invalid input for query argument|invalid input syntax for"
++)
+ 
+ 
+ def _text_safe(text: str) -> str:
+@@ -91,9 +97,11 @@ def safe_error_message(exc: BaseException) -> str:
+ 
+     A pydantic ``ValidationError`` renders the rejected input values (``input_value=...``), which can be PHI, so it
+     is reduced to ``"ValidationError: <n> error(s) at <loc>[, <loc>]"``: the error count and the field locations
+-    only. Any other exception gives ``"<type name>: <first 200 characters of str(exc)>"`` (``<unprintable>`` when
+-    ``str(exc)`` raises). A location can carry a key taken from the payload, so NUL and lone surrogates are escaped
+-    (``\\x00``, ``\\ud800``): a DLQ row whose message TEXT cannot hold would never be written (W063-CRI-3).
++    only. Any other exception gives ``"<type name>: <str(exc)>"`` (``<unprintable>`` when ``str(exc)`` raises), cut where
++    it starts to quote a value, as an error that wraps a ``ValidationError`` or a database error does (MVP-054). What
++    follows the type name is at most 200 characters, the locations included. A location can carry a key taken from the
++    payload, so NUL and lone surrogates are escaped (``\\x00``, ``\\ud800``): a DLQ row whose message TEXT cannot hold
++    would never be written (W063-CRI-3).
+     """
+     from pydantic import ValidationError
+ 
+@@ -101,9 +109,10 @@ def safe_error_message(exc: BaseException) -> str:
+         errors = exc.errors(include_url=False, include_context=False, include_input=False)
+         locations = list(dict.fromkeys(".".join(str(part) for part in err.get("loc", ())) or "<root>"
+                                        for err in errors))
+-        return _text_safe(f"ValidationError: {len(errors)} error(s) at {', '.join(locations)}")
++        return _text_safe(f"ValidationError: {len(errors)} error(s) at {', '.join(locations)[:_SAFE_MESSAGE_MAX_CHARS]}")
+     try:
+         text = str(exc)
+     except Exception:  # a message that cannot be rendered must not stop the dead letter
+         text = "<unprintable>"
++    text = _QUOTED_VALUE.split(text, maxsplit=1)[0]
+     return _text_safe(f"{type(exc).__name__}: {text[:_SAFE_MESSAGE_MAX_CHARS]}")
+diff --git a/src/solace_events/metrics.py b/src/solace_events/metrics.py
+index d1a6dab..901f345 100644
+--- a/src/solace_events/metrics.py
++++ b/src/solace_events/metrics.py
+@@ -42,6 +42,10 @@ DLQ_UNRESOLVED = _metric(
+ EVENT_PUBLISH_FAILURES = _metric(
+     Counter, "solace_event_publish_failures_total", "Events the service failed to publish: they were not captured.",
+     ("service",))
++EVENT_PAYLOAD_REDACTIONS = _metric(
++    Counter, "solace_event_payload_redactions_total",
++    "Events the service published with text in them, which was taken out: a defect of the producer.",
++    ("service", "event_type"))
+ CONSUMER_HANDLER_FAILURES = _metric(
+     Counter, "solace_consumer_handler_failures_total", "Failed attempts to handle an event, by group and event type.",
+     ("group", "event_type"))
+@@ -50,6 +54,7 @@ __all__ = [
+     "CONSUMER_HANDLER_FAILURES",
+     "CONSUMER_LAG",
+     "DLQ_UNRESOLVED",
++    "EVENT_PAYLOAD_REDACTIONS",
+     "EVENT_PUBLISH_FAILURES",
+     "OUTBOX_OLDEST_PENDING_SECONDS",
+     "OUTBOX_PENDING",
+diff --git a/src/solace_events/payload_policy.py b/src/solace_events/payload_policy.py
+new file mode 100644
+index 0000000..4036b43
+--- /dev/null
++++ b/src/solace_events/payload_policy.py
+@@ -0,0 +1,126 @@
++"""What an event payload may carry: ids and category codes, never text that a person wrote (D-24, MVP-054).
++
++Producers send codes. This is the net below them: ``EventPublisher`` runs every payload through ``redact_payload`` before
++it is stored or sent. It is no validation, because a refused event could be a crisis page: a value that is not allowed is
++replaced by a fixed one, and the event goes out. A redaction is a defect of the producer, so it is counted and logged.
++
++An event type without a rule passes unchanged. The string fields of all registered types are listed in
++``tests/solace_events/test_mvp_054_payload_redaction.py``, so a new one needs a decision: a rule here, or a place in that list.
++"""
++from __future__ import annotations
++
++import re
++from collections.abc import Callable
++from typing import Any, TypeVar
++
++from solace_clinical import CATEGORIES, parse_escalation_reason
++
++from .schemas import BaseEvent
++
++# Gives the value itself if it may stay, else what replaces it. Never raises, for any value.
++_Rule = Callable[[Any], Any]
++_Event = TypeVar("_Event", bound=BaseEvent)
++
++_CODE = re.compile(r"[a-z0-9_.:-]{1,64}")
++
++
++def _category(value: Any) -> Any:
++    return value if isinstance(value, str) and value in CATEGORIES else "uncategorized"
++
++
++def _escalation_reason(value: Any) -> Any:
++    """A blank reason stays: the pager tells "no reason" from "a reason that was dropped"."""
++    if isinstance(value, str) and (not value.strip() or parse_escalation_reason(value) is not None):
++        return value
++    return "unspecified"
++
++
++def _deletion_reason(value: Any) -> Any:
++    return value if value is None or isinstance(value, str) and _CODE.fullmatch(value) else _redacted(value)
++
++
++def _text(replacement: str | None) -> _Rule:
++    """A field for text: only an empty one stays."""
++    return lambda value: value if isinstance(value, str) and not value else replacement
++
++
++_redacted, _blank, _none = _text("redacted"), _text(""), _text(None)
++
++# Event type -> (path, rule). ``a[*]`` is every element of the list ``a``.
++_RULES: dict[str, tuple[tuple[str, _Rule], ...]] = {
++    "safety.crisis.detected": (("trigger_indicators[*]", _category),),
++    "safety.assessment.completed": (("risk_factors[*].evidence", _category), ("protective_factors[*]", _category)),
++    "safety.escalation.triggered": (("escalation_reason", _escalation_reason),),
++    "safety.escalation.resolved": (("resolution_notes", _redacted),),
++    "safety.crisis.resolved": (("resolution_notes", _none),),
++    "safety.incident.created": (("description", _redacted),),
++    "safety.incident.resolved": (("resolution_notes", _redacted),),
++    "safety.plan.activated": (("activation_reason", _redacted),),
++    "safety.plan.updated": (("update_reason", _blank),),
++    "safety.output.filtered": (("filter_reason", _redacted),),
++    "safety.risk.level_changed": (("change_reason", _none),),
++    "diagnosis.completed": tuple(
++        (f"{hypothesis}.{field}", _redacted) for hypothesis in ("primary_hypothesis", "differential_hypotheses[*]")
++        for field in ("condition_code", "condition_name", "evidence_summary")),
++    "therapy.progress.milestone": (("milestone_description", _redacted),),
++    "homework.assigned": (("homework_description", _redacted),),
++    "treatment.response": (("notes", _blank),),
++    # The memory service has its own classes for these two types.
++    "memory.retrieved": (("query_text", _redacted),),
++    "memory.knowledge_graph.updated": (("entities_affected[*]", _redacted),),
++    "notification.failed": (("error_message", _redacted),),
++    "user.created": (("email", _blank), ("display_name", _blank)),
++    "user.deleted": (("reason", _deletion_reason),),
++    "system.error": (("message", _redacted), ("stack_trace", _none)),
++}
++
++
++def _apply(payload: dict[str, Any], keys: list[str], rule: _Rule) -> dict[str, Any]:
++    """``payload`` with ``rule`` applied at ``keys``; the same object if nothing had to change.
++
++    A part of the wrong shape on the way could hold text anywhere, so it goes: a list element is dropped, and a single
++    object becomes None. What is left can still be read with the schema of the event.
++    """
++    name, inner = keys[0].removesuffix("[*]"), keys[1:]
++    if name not in payload:
++        return payload
++    value = list(payload[name]) if isinstance(payload[name], tuple) else payload[name]
++    if keys[0].endswith("[*]"):
++        items = value if isinstance(value, list) else [value]
++        clean: Any = ([_apply(item, inner, rule) for item in items if _holds(item, inner)] if inner
++                      else [rule(item) for item in items])
++    elif inner:
++        clean = _apply(value, inner, rule) if _holds(value, inner) else None
++    else:
++        clean = rule(value)
++    return payload if clean == value else {**payload, name: clean}
++
++
++def _holds(value: Any, keys: list[str]) -> bool:
++    return isinstance(value, dict) and keys[0].removesuffix("[*]") in value
++
++
++def redact_payload(event_type: str, payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
++    """``payload`` without text, and the paths of the fields that had to be replaced (``[*]`` for any index).
++
++    ``payload`` itself is not changed. Never raises: a value of the wrong type is replaced as well.
++    """
++    paths = []
++    for path, rule in _RULES.get(event_type, ()):
++        clean = _apply(payload, path.split("."), rule)
++        if clean is not payload:
++            payload = clean
++            paths.append(path)
++    return payload, paths
++
++
++def redact_free_text(event: _Event) -> tuple[_Event, list[str]]:
++    """``event`` without text, and the paths of the fields that had to be replaced.
++
++    The publisher uses ``redact_payload``, because it also gets events that are no model of this package.
++    """
++    payload, paths = redact_payload(event.event_type, event.to_dict())
++    return (type(event).model_validate(payload), paths) if paths else (event, [])
++
++
++__all__ = ["redact_free_text", "redact_payload"]
+diff --git a/src/solace_events/publisher.py b/src/solace_events/publisher.py
+index 1e988c7..b99e99a 100644
+--- a/src/solace_events/publisher.py
++++ b/src/solace_events/publisher.py
+@@ -25,7 +25,8 @@ from .consumer import (
+     _KafkaClientTasks,
+ )
+ from .errors import EventPlaneConfigError, EventPublishError
+-from .metrics import EVENT_PUBLISH_FAILURES
++from .metrics import EVENT_PAYLOAD_REDACTIONS, EVENT_PUBLISH_FAILURES
++from .payload_policy import redact_payload
+ from .schemas import BaseEvent, get_topic_for_event
+ 
+ if TYPE_CHECKING:
+@@ -801,9 +802,8 @@ class EventPublisher:
+         # MVP-353. Made here, so that it is scraped at 0 first: an alert on increase() misses the first
+         # failure of a series that is born at 1. A store stand-in need not have the attribute.
+         service = source_service or getattr(self._outbox_store, "source_service", None)
+-        self._publish_failures = EVENT_PUBLISH_FAILURES.labels(
+-            service=service if isinstance(service, str) else "unknown"
+-        )
++        self._service = service if isinstance(service, str) else "unknown"
++        self._publish_failures = EVENT_PUBLISH_FAILURES.labels(service=self._service)
+ 
+     @property
+     def is_connected(self) -> bool:
+@@ -909,6 +909,9 @@ class EventPublisher:
+         With ``conn`` the outbox row is written on that connection, so it commits or rolls
+         back with the caller's transaction (MVP-132), which must already be open.
+ 
++        Text in the payload is replaced before it is stored or sent (``payload_policy``, MVP-054); the event is
++        published all the same.
++
+         Raises:
+             EventPublishError: the outbox write failed (the store's error is the cause), the
+                 producer is not connected yet (direct mode only), or ``conn`` was given and the event cannot join its transaction (none is open
+@@ -937,13 +940,22 @@ class EventPublisher:
+             raise EventPublishError("transactional publish requires the outbox (use_outbox=True)")
+         return await self._publish_direct(event, resolved_topic)
+ 
++    def _without_text(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
++        """``payload`` as it may leave the service; counts and logs what had to be taken out (MVP-054)."""
++        payload, paths = redact_payload(event_type, payload)
++        if paths:
++            EVENT_PAYLOAD_REDACTIONS.labels(service=self._service, event_type=event_type).inc()
++            logger.warning("event_payload_redacted", event_type=event_type, fields=paths)
++        return payload
++
+     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
+         """Publish event directly to Kafka."""
+         if not self._connected:
+             raise EventPublishError("the Kafka producer is not connected, and there is no outbox")
+         partition_key = str(event.user_id)
++        payload = self._without_text(event.event_type, event.to_dict())
+         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+-            await self._producer.send(topic, partition_key, event.to_dict())
++            await self._producer.send(topic, partition_key, payload)
+         logger.info(
+             "Event published directly",
+             event_id=str(event.metadata.event_id),
+@@ -957,6 +969,7 @@ class EventPublisher:
+     ) -> UUID:
+         """Publish event via outbox pattern."""
+         record = OutboxRecord.from_event(event, topic)
++        record.event_payload = self._without_text(record.event_type, record.event_payload)
+         try:
+             await self._outbox_store.save(record, conn=conn)
+         except EventPublishError:
+diff --git a/tests/realinfra/event-plane/test_mvp_054_no_free_text_at_rest.py b/tests/realinfra/event-plane/test_mvp_054_no_free_text_at_rest.py
+new file mode 100644
+index 0000000..086c6a0
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_mvp_054_no_free_text_at_rest.py
+@@ -0,0 +1,59 @@
++"""MVP-054 (WS-06.12) on real PostgreSQL: ``event_outbox`` holds category codes, never the user's words."""
++from __future__ import annotations
++
++from decimal import Decimal
++from typing import Any
++from uuid import uuid4
++
++import pytest
++
++from solace_events.postgres_stores import PostgresOutboxStore
++from solace_events.publisher import EventPublisher, MockKafkaProducerAdapter
++from solace_events.schemas import CrisisDetectedEvent, CrisisLevel, UserCreatedKafkaEvent
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++TEXT = "Synthetic words of a patient"
++
++
++def _crisis(*indicators: str) -> CrisisDetectedEvent:
++    return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
++                               trigger_indicators=list(indicators), detection_layer=1, confidence=Decimal("0.9"),
++                               escalation_action="page_on_call")
++
++
++async def _started_publisher(pg: Any, service: str) -> EventPublisher:
++    pub = EventPublisher(MockKafkaProducerAdapter(), PostgresOutboxStore(pg.app_pool, source_service=service),
++                         use_outbox=True)
++    await pub.start()
++    return pub
++
++
++async def _stored(pg: Any, event_id: Any) -> str:
++    (row,) = await pg.superuser_fetch("SELECT event_payload::text AS p FROM event_outbox WHERE event_id = $1", event_id)
++    return row["p"]
++
++
++async def test_mvp_054_outbox_rows_hold_codes_not_text(pg_migrated):
++    pub = await _started_publisher(pg_migrated, f"svc-054r-{uuid4().hex[:6]}")
++    ev = _crisis(TEXT, "self_harm")
++    await pub.publish(ev)
++    stored = await _stored(pg_migrated, ev.metadata.event_id)
++    assert TEXT not in stored and '["uncategorized", "self_harm"]' in stored
++
++
++async def test_mvp_054_the_callers_transaction_writes_no_text_either(pg_migrated):
++    pub = await _started_publisher(pg_migrated, f"svc-054r-{uuid4().hex[:6]}")
++    created = UserCreatedKafkaEvent(user_id=uuid4(), email="person@example.invalid", display_name=TEXT, role="user")
++    async with pg_migrated.app_pool.acquire() as conn, conn.transaction():
++        await pub.publish(created, conn=conn)
++    stored = await _stored(pg_migrated, created.metadata.event_id)
++    assert TEXT not in stored and "example.invalid" not in stored
++
++
++async def test_mvp_054_text_that_jsonb_refuses_does_not_lose_the_crisis_event(pg_migrated):
++    """PostgreSQL refuses a NUL in JSONB, so this event used to be lost with its page."""
++    pub = await _started_publisher(pg_migrated, f"svc-054r-{uuid4().hex[:6]}")
++    ev = _crisis(f"{TEXT}\x00")
++    await pub.publish(ev)
++    assert '["uncategorized"]' in await _stored(pg_migrated, ev.metadata.event_id)
+diff --git a/tests/realinfra/event-plane/test_mvp_132_outbox_same_transaction.py b/tests/realinfra/event-plane/test_mvp_132_outbox_same_transaction.py
+index fdf333b..5ec6dbd 100644
+--- a/tests/realinfra/event-plane/test_mvp_132_outbox_same_transaction.py
++++ b/tests/realinfra/event-plane/test_mvp_132_outbox_same_transaction.py
+@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+ 
+ def _crisis() -> CrisisDetectedEvent:
+     return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
+-                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               trigger_indicators=["suicidal_ideation"], detection_layer=1,
+                                confidence=Decimal("0.9"), escalation_action="page_on_call")
+ 
+ 
+@@ -90,7 +90,7 @@ async def test_mvp_132_failed_outbox_write_aborts_the_domain_write(pg_migrated,
+     """The other direction: a domain row never commits without its event."""
+     pub = await _started_publisher(pg_migrated, "svc-132")
+     rid, ev = uuid4(), _crisis()
+-    ev = ev.model_copy(update={"trigger_indicators": ["nul\x00byte"]})  # valid JSON that JSONB refuses
++    ev = ev.model_copy(update={"escalation_action": "nul\x00byte"})  # valid JSON that JSONB refuses
+     async with pg_migrated.app_pool.acquire() as conn:
+         with pytest.raises(EventPublishError) as exc:
+             async with conn.transaction():
+diff --git a/tests/solace_events/test_dead_letter.py b/tests/solace_events/test_dead_letter.py
+index 48dad22..60faf86 100644
+--- a/tests/solace_events/test_dead_letter.py
++++ b/tests/solace_events/test_dead_letter.py
+@@ -128,7 +128,7 @@ class TestDeadLetterRecord:
+         assert record.event_id == event.metadata.event_id
+         assert record.event_type == "session.started"
+         assert record.dlq_topic == "solace.sessions.dlq"
+-        assert record.error_message == "Test error"
++        assert record.error_message == "ValueError: Test error"
+         assert record.error_type == "ValueError"
+ 
+     def test_increment_retry_allows_more(self) -> None:
+diff --git a/tests/solace_events/test_mvp_051_dlq_reaper.py b/tests/solace_events/test_mvp_051_dlq_reaper.py
+index 424b42b..e24e108 100644
+--- a/tests/solace_events/test_mvp_051_dlq_reaper.py
++++ b/tests/solace_events/test_mvp_051_dlq_reaper.py
+@@ -35,7 +35,7 @@ CRISIS = "safety.crisis.detected"
+ 
+ def _crisis() -> CrisisDetectedEvent:
+     return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
+-                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
++                               trigger_indicators=["suicidal_ideation"], detection_layer=1,
+                                confidence=Decimal("0.9"), escalation_action="page_on_call")
+ 
+ 
+diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
+new file mode 100644
+index 0000000..2887951
+--- /dev/null
++++ b/tests/solace_events/test_mvp_054_payload_redaction.py
+@@ -0,0 +1,455 @@
++"""MVP-054 (WS-06.12): events carry ids and category codes only (D-24), and dead-letter errors carry no input values.
++
++The producers send codes already. ``solace_events.payload_policy`` is the net below them: it acts on the payload that the
++publisher stores or sends, and it never refuses an event, because a crisis page must not be lost over a payload defect.
++"""
++from __future__ import annotations
++
++import json
++import types
++import typing
++from copy import deepcopy
++from decimal import Decimal
++from typing import Any
++from uuid import uuid4
++
++import pytest
++from prometheus_client import REGISTRY
++from pydantic import BaseModel, ValidationError
++from structlog.testing import capture_logs
++
++from solace_clinical import CATEGORIES
++from solace_events.dead_letter import DeadLetterHandler, DeadLetterRecord, RetryPolicy
++from solace_events.errors import safe_error_message
++from solace_events.payload_policy import redact_free_text, redact_payload
++from solace_events.publisher import EventPublisher, InMemoryOutboxStore, MockKafkaProducerAdapter
++from solace_events.schemas import (
++    EVENT_REGISTRY,
++    BaseEvent,
++    ClinicalHypothesis,
++    Confidence,
++    CrisisDetectedEvent,
++    CrisisLevel,
++    CrisisResolvedEvent,
++    DiagnosisCompletedEvent,
++    ErrorOccurredEvent,
++    EscalationResolvedEvent,
++    EscalationTriggeredEvent,
++    HomeworkAssignedEvent,
++    IncidentCreatedEvent,
++    IncidentResolvedEvent,
++    NotificationFailedKafkaEvent,
++    OutputFilteredEvent,
++    ProgressMilestoneEvent,
++    RiskFactor,
++    RiskLevelChangedEvent,
++    SafetyAssessmentEvent,
++    SafetyPlanActivatedEvent,
++    SafetyPlanUpdatedEvent,
++    SessionStartedEvent,
++    TreatmentResponseEvent,
++    UserCreatedKafkaEvent,
++    UserDeletedKafkaEvent,
++)
++
++TEXT = "Synthetic words of a patient"
++REDACTIONS = "solace_event_payload_redactions_total"
++
++
++def _crisis(**fields: Any) -> CrisisDetectedEvent:
++    values: dict[str, Any] = {
++        "user_id": uuid4(), "session_id": uuid4(), "crisis_level": CrisisLevel.CRITICAL,
++        "trigger_indicators": ["suicidal_ideation"], "detection_layer": 1, "confidence": Decimal("0.9"),
++        "escalation_action": "page_on_call"}
++    return CrisisDetectedEvent(**{**values, **fields})
++
++
++def _escalation(reason: str) -> EscalationTriggeredEvent:
++    return EscalationTriggeredEvent(user_id=uuid4(), escalation_reason=reason, priority="CRITICAL")
++
++
++def _hypothesis(text: str = TEXT) -> ClinicalHypothesis:
++    return ClinicalHypothesis(condition_code=text, condition_name=text, confidence=Confidence.HIGH,
++                              evidence_summary=text, severity="SEVERE")
++
++
++def _assessment(evidence: str, protective: str) -> SafetyAssessmentEvent:
++    return SafetyAssessmentEvent(
++        user_id=uuid4(), risk_level=CrisisLevel.HIGH, risk_score=Decimal("0.8"),
++        risk_factors=[RiskFactor(factor_type="keyword", severity=Decimal("0.8"), evidence=evidence,
++                                 confidence=Decimal("0.7"))],
++        protective_factors=[protective], detection_layer=1, recommended_action="review")
++
++
++def _at(payload: Any, path: str) -> list[Any]:
++    """Every value of ``payload`` at ``path`` (``a.b``, ``a[*].b``)."""
++    found = [payload]
++    for part in path.split("."):
++        found = [value[part.removesuffix("[*]")] for value in found]
++        if part.endswith("[*]"):
++            found = [item for value in found for item in value]
++    return found
++
++
++async def _publisher(service: str = "svc-054r", **options: Any) -> tuple[EventPublisher, InMemoryOutboxStore]:
++    store = InMemoryOutboxStore(source_service=service)
++    pub = EventPublisher(MockKafkaProducerAdapter(), store, **options)
++    await pub.start()
++    return pub, store
++
++
++def _redactions(service: str, event_type: str) -> float:
++    return REGISTRY.get_sample_value(REDACTIONS, {"service": service, "event_type": event_type}) or 0.0
++
++
++# --- The table ------------------------------------------------------------------------------------------------------
++
++_U = {"user_id": uuid4()}
++# event with text in every field of the rule, {path: what is stored instead}
++TABLE: list[tuple[BaseEvent, dict[str, Any]]] = [
++    (_crisis(trigger_indicators=[TEXT]), {"trigger_indicators[*]": "uncategorized"}),
++    (_assessment(TEXT, TEXT), {"risk_factors[*].evidence": "uncategorized", "protective_factors[*]": "uncategorized"}),
++    (_escalation(f"Triggers: {TEXT}"), {"escalation_reason": "unspecified"}),
++    (UserCreatedKafkaEvent(**_U, email="person@example.invalid", display_name=TEXT, role="user"),
++     {"email": "", "display_name": ""}),
++    (UserDeletedKafkaEvent(**_U, reason=TEXT), {"reason": "redacted"}),
++    (ErrorOccurredEvent(**_U, error_code="E1", error_category="application", severity="HIGH", message=TEXT,
++                        stack_trace=TEXT), {"message": "redacted", "stack_trace": None}),
++    (IncidentCreatedEvent(**_U, incident_id=uuid4(), severity="HIGH", crisis_level=CrisisLevel.HIGH, description=TEXT),
++     {"description": "redacted"}),
++    (IncidentResolvedEvent(**_U, incident_id=uuid4(), resolution_notes=TEXT), {"resolution_notes": "redacted"}),
++    (EscalationResolvedEvent(**_U, escalation_id=uuid4(), resolved_by=uuid4(), resolution_notes=TEXT),
++     {"resolution_notes": "redacted"}),
++    (CrisisResolvedEvent(**_U, crisis_level=CrisisLevel.HIGH, resolution_notes=TEXT), {"resolution_notes": None}),
++    (RiskLevelChangedEvent(**_U, previous_level=CrisisLevel.LOW, new_level=CrisisLevel.HIGH, change_reason=TEXT),
++     {"change_reason": None}),
++    (SafetyPlanActivatedEvent(**_U, plan_id=uuid4(), activation_reason=TEXT), {"activation_reason": "redacted"}),
++    (SafetyPlanUpdatedEvent(**_U, plan_id=uuid4(), update_reason=TEXT), {"update_reason": ""}),
++    (OutputFilteredEvent(**_U, filter_reason=TEXT), {"filter_reason": "redacted"}),
++    (DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), primary_hypothesis=_hypothesis(),
++                             differential_hypotheses=[_hypothesis(), _hypothesis()], stepped_care_level=2),
++     {f"{where}.{field}": "redacted" for where in ("primary_hypothesis", "differential_hypotheses[*]")
++      for field in ("condition_code", "condition_name", "evidence_summary")}),
++    (ProgressMilestoneEvent(**_U, milestone_type="goal", milestone_description=TEXT, sessions_to_milestone=1),
++     {"milestone_description": "redacted"}),
++    (HomeworkAssignedEvent(**_U, homework_description=TEXT, technique_name="journaling"),
++     {"homework_description": "redacted"}),
++    (TreatmentResponseEvent(**_U, technique_name="journaling", response_rating=3, notes=TEXT), {"notes": ""}),
++    (NotificationFailedKafkaEvent(**_U, notification_id=uuid4(), channel="email", error_message=TEXT),
++     {"error_message": "redacted"}),
++]
++_table = pytest.mark.parametrize(("event", "stored"), TABLE, ids=lambda v: getattr(v, "event_type", ""))
++
++
++@_table
++async def test_mvp_054_no_text_of_the_table_reaches_the_outbox(event, stored):
++    service = f"svc-{uuid4().hex[:6]}"
++    pub, store = await _publisher(service)
++    with capture_logs() as logs:
++        await pub.publish(event)
++    (record,) = store._records.values()
++    assert TEXT not in json.dumps(record.event_payload) and "example.invalid" not in json.dumps(record.event_payload)
++    assert {path: set(_at(record.event_payload, path)) for path in stored} == {p: {v} for p, v in stored.items()}
++    # Consumers read it with the same schema, and nothing else changed.
++    parsed = type(event).model_validate(json.loads(json.dumps(record.event_payload)))
++    touched = {path.split(".")[0].removesuffix("[*]") for path in stored}
++    assert parsed.model_dump(exclude=touched) == event.model_dump(exclude=touched)
++    # Counted and logged once for the event: the type and the field paths, never a value.
++    assert _redactions(service, event.event_type) == 1
++    (line,) = (line for line in logs if line["event"] == "event_payload_redacted")
++    assert line["event_type"] == event.event_type and sorted(line["fields"]) == sorted(stored)
++    assert TEXT not in repr(logs) and "example.invalid" not in repr(logs)
++
++
++@_table
++def test_mvp_054_redaction_is_done_once_and_leaves_the_callers_payload_alone(event, stored):
++    payload = event.to_dict()
++    before = deepcopy(payload)
++    clean, paths = redact_payload(event.event_type, payload)
++    assert payload == before and sorted(paths) == sorted(stored)
++    assert redact_payload(event.event_type, clean) == (clean, [])
++
++
++async def test_mvp_054_raw_trigger_text_never_reaches_the_outbox():
++    pub, store = await _publisher("diagnosis-service")
++    await pub.publish(_crisis(trigger_indicators=[TEXT, "suicidal_ideation"]))
++    (record,) = store._records.values()
++    assert record.event_payload["trigger_indicators"] == ["uncategorized", "suicidal_ideation"]
++
++
++async def test_mvp_054_a_direct_publish_sends_no_text_either():
++    pub, _ = await _publisher("svc-direct", use_outbox=False)
++    await pub.publish(_crisis(trigger_indicators=[TEXT]))
++    ((_, _, sent),) = pub._producer.get_messages()
++    assert sent["trigger_indicators"] == ["uncategorized"]
++    assert _redactions("svc-direct", "safety.crisis.detected") == 1
++
++
++@pytest.mark.parametrize("use_outbox", [True, False])
++async def test_mvp_054_an_event_of_another_import_root_is_redacted_too(use_outbox):
++    """It is no pydantic model of this package: only ``to_dict()`` and the three attributes are there (WS-10.3)."""
++    real = _crisis(trigger_indicators=[TEXT])
++
++    class _OtherRoot:
++        event_type, user_id, metadata = real.event_type, real.user_id, real.metadata
++
++        def to_dict(self) -> dict[str, Any]:
++            return real.to_dict()
++
++    pub, store = await _publisher(use_outbox=use_outbox)
++    await pub.publish(_OtherRoot())  # type: ignore[arg-type]
++    payload = (next(iter(store._records.values())).event_payload if use_outbox
++               else pub._producer.get_messages()[0][2])
++    assert payload["trigger_indicators"] == ["uncategorized"]
++
++
++# --- What stays -----------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("event", [
++    _crisis(trigger_indicators=sorted(CATEGORIES)),
++    _crisis(trigger_indicators=[]),
++    _assessment("self_harm", "hopelessness"),
++    _escalation("auto:CRITICAL:suicidal_ideation"),
++    _escalation("manual:HIGH"),
++    _escalation("unspecified"),
++    _escalation(""),  # the pager reads a blank reason as "none", any other unknown one as text it dropped
++    UserDeletedKafkaEvent(**_U, reason="user_request"),
++    UserDeletedKafkaEvent(**_U),
++    UserCreatedKafkaEvent(**_U, email="", display_name="", role="user"),
++    CrisisResolvedEvent(**_U, crisis_level=CrisisLevel.HIGH),
++    DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), stepped_care_level=2),
++    OutputFilteredEvent(**_U),
++    SessionStartedEvent(**_U, session_number=1),
++], ids=lambda e: e.event_type)
++async def test_mvp_054_a_payload_without_text_is_stored_as_it_is(event):
++    service = f"svc-{uuid4().hex[:6]}"
++    pub, store = await _publisher(service)
++    with capture_logs() as logs:
++        await pub.publish(event)
++    (record,) = store._records.values()
++    assert record.event_payload == event.to_dict()
++    assert _redactions(service, event.event_type) == 0
++    assert "event_payload_redacted" not in [line["event"] for line in logs]
++
++
++async def test_crisis_review_f10_escalation_reason_codes_survive_and_text_does_not():
++    pub, store = await _publisher("safety-service")
++    for reason in ("auto:CRITICAL:suicidal_ideation", f"Triggers: {TEXT}", "auto:CRITICAL:not_a_category",
++                   "auto:CRITICAL:suicidal_ideation\n"):
++        await pub.publish(_escalation(reason))
++    assert [r.event_payload["escalation_reason"] for r in store._records.values()] == [
++        "auto:CRITICAL:suicidal_ideation", "unspecified", "unspecified", "unspecified"]
++
++
++@pytest.mark.parametrize(("reason", "stored"), [
++    ("user_request", "user_request"), ("gdpr:art-17", "gdpr:art-17"), ("a" * 64, "a" * 64),
++    ("a" * 65, "redacted"), ("user_request\n", "redacted"), ("Moved away", "redacted"), (None, None), ("", ""),
++])
++def test_mvp_054_only_a_code_is_kept_as_the_reason_of_a_deletion(reason, stored):
++    clean, _ = redact_payload("user.deleted", {"reason": reason})
++    assert clean == {"reason": stored}
++
++
++def test_mvp_054_an_unknown_event_type_is_unchanged():
++    payload = {"event_type": "custom.event", "message": TEXT}
++    assert redact_payload("custom.event", payload) == (payload, [])
++
++
++def test_mvp_054_the_memory_services_own_event_classes_have_rules_as_well():
++    """They are not in ``EVENT_REGISTRY``: the names of a query and of a knowledge graph entity are the user's words."""
++    assert redact_payload("memory.retrieved", {"query_text": TEXT}) == ({"query_text": "redacted"}, ["query_text"])
++    assert redact_payload("memory.knowledge_graph.updated", {"entities_affected": [TEXT, TEXT]}) == (
++        {"entities_affected": ["redacted", "redacted"]}, ["entities_affected[*]"])
++
++
++# --- No payload can stop an event -----------------------------------------------------------------------------------
++
++_WRONG = [None, 7, True, {}, {"a": TEXT}, [], [{"a": TEXT}], [[TEXT]], [None, 7], TEXT, (TEXT,)]
++
++
++def _put(payload: dict[str, Any], keys: list[str], value: Any) -> None:
++    """Set ``value`` at the end of ``keys``, in every element of a list on the way."""
++    name = keys[0].removesuffix("[*]")
++    if len(keys) == 1:
++        payload[name] = value
++        return
++    for child in payload[name] if keys[0].endswith("[*]") else [payload[name]]:
++        _put(child, keys[1:], value)
++
++
++def _wrong_payloads() -> list[Any]:
++    cases = []
++    for event, stored in TABLE:
++        for path in stored:
++            keys = path.split(".")
++            for depth in range(1, len(keys) + 1):
++                cases += [pytest.param(event, keys[:depth], wrong, id=f"{event.event_type}-{'.'.join(keys[:depth])}-{i}")
++                          for i, wrong in enumerate(_WRONG)]
++    return cases
++
++
++@pytest.mark.parametrize(("event", "keys", "wrong"), _wrong_payloads())
++def test_mvp_054_a_value_of_the_wrong_type_is_replaced_and_never_raises(event, keys, wrong):
++    payload = event.to_dict()
++    _put(payload, keys, wrong)
++    clean, _ = redact_payload(event.event_type, payload)
++    assert TEXT not in json.dumps(clean)
++    # Still an event that its consumers can read: a crisis page is not lost over it.
++    assert type(event).model_validate(clean).event_type == event.event_type
++
++
++def test_mvp_054_a_payload_without_the_field_is_unchanged():
++    for event_type in {event.event_type for event, _ in TABLE}:
++        assert redact_payload(event_type, {"event_type": event_type}) == ({"event_type": event_type}, [])
++
++
++# --- redact_free_text -----------------------------------------------------------------------------------------------
++
++
++def test_mvp_054_redact_free_text_gives_an_event_back():
++    event = _assessment(TEXT, "hopelessness")
++    clean, paths = redact_free_text(event)
++    assert paths == ["risk_factors[*].evidence"]
++    assert isinstance(clean, SafetyAssessmentEvent) and clean.risk_factors[0].evidence == "uncategorized"
++    assert clean.metadata == event.metadata and event.risk_factors[0].evidence == TEXT
++    assert redact_free_text(clean) == (clean, [])
++    assert redact_free_text(event.model_copy(update={"event_type": "custom.event"}))[1] == []
++
++
++# --- A new text field is a decision ---------------------------------------------------------------------------------
++
++# The string fields that pass unchanged: codes, names of our own things and ids of a provider. A field that a user or a
++# clinician can fill with words must not be added here; it needs a rule in ``payload_policy``.
++CODES_ONLY: dict[str, set[str]] = {
++    "session.started": {"channel", "client_info"},
++    "session.message.received": {"content_hash", "detected_language"},
++    "session.response.generated": {"model_used"},
++    "safety.assessment.completed": {"recommended_action", "risk_factors[*].factor_type"},
++    "safety.crisis.detected": {"escalation_action"},
++    "safety.plan.created": {"plan_components[*]"},
++    "safety.plan.updated": {"updated_components[*]"},
++    "safety.trajectory.alert": {"alert_type"},
++    "diagnosis.completed": {"assessment_instruments_used[*]"},
++    "diagnosis.assessment.completed": {"instrument_code", "severity_category", "subscale_scores", "clinical_flags[*]"},
++    "therapy.session.started": {"planned_focus[*]"},
++    "therapy.intervention.delivered": {"technique", "selection_rationale"},
++    "therapy.progress.milestone": {"milestone_type", "improvement_metrics"},
++    "memory.stored": {"content_type"},
++    "memory.context.assembled": {"sources_used[*]"},
++    "personality.style.generated": {"target_module"},
++    "personality.trait.changed": {"trait_name"},
++    "notification.sent": {"channel", "category", "external_message_id", "provider"},
++    "notification.delivered": {"channel"},
++    "notification.failed": {"channel", "error_code"},
++    "user.created": {"role"},
++    "user.erasure.completed": {"service_name", "stores"},
++    "user.consent_changed": {"consent_type"},
++    "system.health": {"service_name"},
++    "system.error": {"error_code"},
++    "homework.assigned": {"technique_name", "due_date"},
++    "treatment.response": {"technique_name"},
++}
++
++
++def _string_paths(annotation: Any, path: str) -> set[str]:
++    """The paths below ``annotation`` that can hold any string."""
++    if annotation is str or annotation is Any:
++        return {path}
++    origin, args = typing.get_origin(annotation), typing.get_args(annotation)
++    if origin in (typing.Union, types.UnionType):
++        return set().union(*(_string_paths(arg, path) for arg in args))
++    if origin in (list, set, tuple):
++        return set().union(*(_string_paths(arg, f"{path}[*]") for arg in args))
++    if origin is dict:
++        return {path}  # its keys are strings
++    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
++        return set().union(*(_string_paths(field.annotation, f"{path}.{name}" if path else name)
++                             for name, field in annotation.model_fields.items()))
++    return set()
++
++
++def test_mvp_054_every_string_field_of_the_registry_has_a_rule_or_is_a_code():
++    ruled = {event.event_type: set(stored) for event, stored in TABLE}
++    without_rule = {
++        event_type: free for event_type, cls in EVENT_REGISTRY.items()
++        if (free := _string_paths(cls, "") - {"event_type", "metadata.source_service"} - ruled.get(event_type, set()))}
++    assert without_rule == CODES_ONLY
++    assert set(ruled) <= set(EVENT_REGISTRY)
++
++
++# --- Errors ---------------------------------------------------------------------------------------------------------
++
++
++class _Note(BaseModel):
++    layer: int
++
++
++def _validation_error() -> ValidationError:
++    """Its text is short: the value stands within the first 200 characters."""
++    with pytest.raises(ValidationError) as caught:
++        _Note.model_validate({"layer": TEXT})
++    assert TEXT in str(caught.value)[:200]
++    return caught.value
++
++
++def test_mvp_054_validation_errors_lose_their_input_values():
++    assert safe_error_message(_validation_error()) == "ValidationError: 1 error(s) at layer"
++
++
++@pytest.mark.parametrize("error", [
++    RuntimeError(f"rejected: {_validation_error()}"),
++    RuntimeError(f"rejected: {_validation_error().errors()}"),
++    RuntimeError("rejected: " + _validation_error().json(indent=None)),
++    RuntimeError(f"rejected: duplicate key\nDETAIL:  Key (note)=({TEXT}) already exists."),
++    RuntimeError(f"rejected: null value\nCONTEXT:  COPY notes, line 1: {TEXT}"),
++    RuntimeError(f"rejected: Failing row contains ({TEXT})."),
++    RuntimeError(f"rejected: invalid input for query argument $1: {TEXT!r} (expected int)"),
++    RuntimeError(f'rejected: invalid input syntax for type uuid: "{TEXT}"'),
++], ids=["pydantic", "errors()", "json()", "detail", "context", "failing-row", "asyncpg-argument", "pg-syntax"])
++def test_mvp_054_an_error_text_is_cut_before_the_value_it_quotes(error):
++    message = safe_error_message(error)
++    assert TEXT not in message and "patient" not in message
++    assert message.startswith("RuntimeError: rejected:")
++
++
++def test_mvp_054_the_error_message_is_cut_after_200_characters_of_what_is_left():
++    assert safe_error_message(RuntimeError("x" * 150 + "input_value=" + TEXT)) == "RuntimeError: " + "x" * 150
++    assert safe_error_message(RuntimeError("x" * 500)) == "RuntimeError: " + "x" * 200
++
++
++def test_mvp_054_the_locations_of_a_validation_error_are_bounded():
++    """A location can hold a key of the payload."""
++    class _Scores(BaseModel):
++        scores: dict[str, int]
++
++    with pytest.raises(ValidationError) as caught:
++        _Scores.model_validate({"scores": {"k" * 500: "x"}})
++    assert len(safe_error_message(caught.value)) <= 260
++
++
++def test_mvp_054_a_dead_letter_of_a_failed_event_holds_no_text():
++    event, error = _crisis(trigger_indicators=[TEXT]), RuntimeError(f"rejected: {_validation_error()}")
++    try:
++        raise error
++    except RuntimeError as raised:
++        record = DeadLetterRecord.from_failed_event(event, "solace.safety", "g-054", raised)
++        assert record.stack_trace is None and TEXT not in record.model_dump_json()
++        record.increment_retry(raised, RetryPolicy())
++    assert TEXT not in record.model_dump_json()
++    assert record.error_message.startswith("RuntimeError: rejected:")
++    assert record.original_event is not None and record.original_event["trigger_indicators"] == ["uncategorized"]
++
++
++async def test_mvp_054_a_failed_retry_logs_no_text():
++    handler = DeadLetterHandler(consumer_group="g-054")
++
++    async def fails(_event: BaseEvent) -> bool:
++        raise RuntimeError(f"rejected: {_validation_error()}")
++
++    handler.register_retry_handler("safety.crisis.detected", fails)
++    record = await handler.handle_failure(_crisis(), "solace.safety", RuntimeError("synthetic"))
++    with capture_logs() as logs:
++        await handler.retry_record(record)
++    assert "DLQ retry failed" in [line["event"] for line in logs]
++    assert TEXT not in repr(logs) and TEXT not in record.model_dump_json()
+diff --git a/tests/solace_events/test_mvp_353_event_metrics.py b/tests/solace_events/test_mvp_353_event_metrics.py
+index fab8e1f..10b9a2b 100644
+--- a/tests/solace_events/test_mvp_353_event_metrics.py
++++ b/tests/solace_events/test_mvp_353_event_metrics.py
+@@ -710,7 +710,8 @@ def test_mvp_353_the_metric_names_and_labels_are_the_ones_the_alert_rules_use():
+ 
+     # name -> labels, as Prometheus stores them (IF-05, frozen)
+     exported = {PENDING: {"service"}, OLDEST: {"service"}, LAG: {"group", "topic"}, DLQ: {"group"},
+-                PUBLISH_FAILURES: {"service"}, HANDLER_FAILURES: {"group", "event_type"}}
++                PUBLISH_FAILURES: {"service"}, HANDLER_FAILURES: {"group", "event_type"},
++                "solace_event_payload_redactions_total": {"service", "event_type"}}  # WS-06.12, beyond the IF-05 six
+     built = {}
+     for metric in vars(metrics).values():
+         if hasattr(metric, "_labelnames"):

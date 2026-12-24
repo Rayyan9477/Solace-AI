@@ -292,10 +292,10 @@ index 0000000..dfb143d
 +No containers, volumes or images of this task are left.
 diff --git a/docs/mvp/exec-state/reports/WS-04.11-report.md b/docs/mvp/exec-state/reports/WS-04.11-report.md
 new file mode 100644
-index 0000000..790b78f
+index 0000000..6cbd9fa
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.11-report.md
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,82 @@
 +# WS-04.11 report: strict refuses known dev values, low entropy and secrets that did not come from a file (MVP-349)
 +
 +Base tree `9136d004bee3ffbd36545654c3a3f03885cb8651`. Head tree: the `WS-04.11:head` line in `snapshots/snapshots.log`.
@@ -358,6 +358,26 @@ index 0000000..790b78f
 +- Known values are found only when they stand alone or as a URL password, not inside a JSON list such as `AUDIT_HMAC_RETIRED_KEYS_JSON`.
 +- A readable text of 35 or more characters can pass the entropy floors; the check stops mistakes, not a chosen phrase. A person who sets `<NAME>_FILE` by hand beside a value gets past the file rule outside the entry script.
 +- `mypy` was not run.
++
++## Fix round 1
++Finding `WS-04.11-R0-CRITICAL-2` (published keys missing from the set, comment untrue): closed.
++
++- **Sweep:** I searched the tree (pending and wip patches included) and all 633 commits of this clone for literals under a key, secret, salt, password or token name that pass both entropy floors. The class was wider than the six listed values: 47 readable literals and 5 generated `FERNET_*` or field-encryption keys of an earlier `ci.yml` and `conftest.py`.
++- **Guard:** these 52 digests are added to `KNOWN_DEV_VALUE_SHA256` (now 73). The comment says what the set covers, and that no test enforces the CI, docs and tests part. No other code changed.
++- **Tests:** `PUBLISHED_LITERALS` (47 cases, each must give exactly the known-value violation) and one digest test for the 5 generated keys, which are not repeated in clear. They are in a list of their own, beside `KNOWN_DEV`. The file now has 137 cases.
++- **RED:** 45 failed, 89 passed; then 3 failed, 134 passed for three literals added in a second step. Every new case failed without its digest.
++- **GREEN:** 137 passed. `ruff` clean on both files; `scripts/ci/secret_scan.py`: 0 findings. A second sweep leaves only references, paths, URLs, names, a JWT header, a cache key and a synthetic bcrypt placeholder.
++
++| Suite | Result |
++|---|---|
++| tests/bootstrap, with Docker | 640 passed |
++| tests/deploy, with Docker | 634 passed |
++| tests/solace_security, tests/security | 4347; 65 passed |
++| memory `test_env_consistency_startup.py`; user-service | 2; 627 passed |
++
++**Hand-off, changed (controller, landing WS-14.10):** `strict_shell` also needs a random `POSTGRES_PASSWORD`; its present literal is now a known value.
++
++**Not verified:** the clone is shallow, so older commits were not searched. A literal built at run time, or under a name without key, secret, salt, password or token, is not found unless it reads like a key. A key literal committed later is refused only after someone adds its digest. The other service suites were not run again; only digests changed.
 diff --git a/docs/mvp/exec-state/reports/WS-05.10-report.md b/docs/mvp/exec-state/reports/WS-05.10-report.md
 new file mode 100644
 index 0000000..190b882

@@ -1,0 +1,2044 @@
+diff --git a/services/safety_service/src/domain/escalation.py b/services/safety_service/src/domain/escalation.py
+index 43e94de..092573f 100644
+--- a/services/safety_service/src/domain/escalation.py
++++ b/services/safety_service/src/domain/escalation.py
+@@ -24,9 +24,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_clinical import CATEGORIES, crisis_resources, format_escalation_reason, level_rank
+ from solace_common.enums import CrisisLevel
++from solace_security.phi_codec import PHICodec, PHIDecryptError, crisis_pseudonym, get_phi_codec
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# The encrypted column, as IF-13 names it. The owner that the text is bound to is the ``user_id`` of its row.
++_REASON_FIELD = "escalations.reason"
++# Stored in clear in place of a reason that could not be encrypted, or not be read when the user was erased.
++REASON_UNAVAILABLE = "reason_unavailable"
++
+ 
+ class EscalationPriority(str, Enum):
+     """Escalation priority levels."""
+@@ -118,6 +124,17 @@ class EscalationNotRecordedError(RuntimeError):
+     """It is not confirmed that an escalation and its event were stored, so the caller must not count on a page."""
+ 
+ 
++def _is_of_the_user(stored: EscalationRecord, user_id: UUID) -> bool:
++    """Whether ``stored`` belongs to ``user_id``, also when an erasure gave it the pseudonym since (WS-12.12)."""
++    if stored.user_id == user_id:
++        return True
++    try:
++        return stored.user_id == crisis_pseudonym(user_id)
++    except Exception as e:  # without the salt it is somebody else's, which pages once too often and never too little
++        logger.error("escalation_pseudonym_unavailable", error_type=type(e).__name__)
++        return False
++
++
+ class EscalationRepository(ABC):
+     """Repository interface for escalation storage."""
+ 
+@@ -149,7 +166,7 @@ class EscalationRepository(ABC):
+         stored = await self._insert_or_get(record, conn)
+         if stored is None:
+             return record, True
+-        if stored.user_id != record.user_id:
++        if not _is_of_the_user(stored, record.user_id):
+             own_id = uuid5(record.correlation_id, str(record.user_id))
+             logger.critical("safety_crisis_correlation_reused", correlation_id=str(record.correlation_id),
+                             user_id=str(record.user_id), new_correlation_id=str(own_id))
+@@ -177,7 +194,16 @@ class EscalationRepository(ABC):
+ 
+     @abstractmethod
+     async def delete_user_data(self, user_id: UUID) -> int:
+-        """Delete ALL of a user's escalation rows (GDPR Art. 17 / REV-17)."""
++        """Delete ALL of a user's escalation rows (GDPR Art. 17 / REV-17). An erasure uses ``pseudonymize_user``."""
++        ...
++
++    @abstractmethod
++    async def pseudonymize_user(self, user_id: UUID | str) -> int:
++        """Keep the user's records for the duty of care, but no longer as theirs (D-24). Returns how many changed.
++
++        ``user_id`` becomes ``crisis_pseudonym(user_id)``, and the session and the context go. The level, the codes,
++        the turn and the times stay. Safe to repeat: a second call finds nothing.
++        """
+         ...
+ 
+ 
+@@ -236,6 +262,15 @@ class InMemoryEscalationRepository(EscalationRepository):
+                 del self._records[eid]
+         return len(to_remove)
+ 
++    async def pseudonymize_user(self, user_id: UUID | str) -> int:
++        uid = UUID(str(user_id))
++        pseudonym = crisis_pseudonym(uid)
++        async with self._writing:
++            records = [record for record in self._records.values() if record.user_id == uid]
++            for record in records:
++                self._records[record.escalation_id] = replace(record, user_id=pseudonym, session_id=None, context={})
++        return len(records)
++
+ 
+ # Limits on a silent database connection. A transaction that failed or was given up is rolled back, and a connection
+ # that does not answer that is closed, so it does not hold a place in the pool until TCP gives up (about 15 minutes).
+@@ -276,21 +311,58 @@ class PostgresEscalationRepository(EscalationRepository):
+             correlation_id UUID NULL,            -- slot 014_safety from here
+             source VARCHAR(16) NOT NULL DEFAULT 'auto',
+             categories TEXT[] NOT NULL DEFAULT '{}',
+-            detection_layer SMALLINT NULL
++            detection_layer SMALLINT NULL,
++            encryption_key_id VARCHAR(64) NULL,
++            pseudonymized_at TIMESTAMPTZ NULL
+         )
+         UNIQUE (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL
+ 
+     The table has no row level security (IF-03), so no call needs a user context. JSONB parameters are Python objects:
+     the codec of the pool encodes them.
++
++    ``reason`` is encrypted (IF-13), with the id of its key in ``encryption_key_id``. ``context`` is PHI that nothing
++    reads, so it is never stored.
+     """
+ 
+     _TABLE = "escalations"
+ 
+-    def __init__(self, pool: Any) -> None:
++    def __init__(self, pool: Any, *, strict: bool | None = None) -> None:
+         """Args:
+             pool: an ``asyncpg.Pool`` (or anything exposing ``acquire()``).
++            strict: the service is strict by its own environment, see ``get_phi_codec``.
+         """
+         self._pool = pool
++        self._strict = strict
++
++    def _codec(self) -> PHICodec:
++        """The codec of the process. Not at construction: a missing key must not stop the crisis path."""
++        return get_phi_codec(strict=self._strict)
++
++    def _sealed_reason(self, record: EscalationRecord) -> tuple[str, str | None]:
++        """The stored form of ``reason`` and the id of its key. Never raises: a page must not depend on encryption.
++
++        The record and its page are one transaction, and ``reason`` only repeats codes that are stored in clear.
++        """
++        try:
++            codec = self._codec()
++            sealed = codec.encrypt(record.reason, field=_REASON_FIELD, owner_id=record.user_id)
++            if sealed is None:
++                raise ValueError("no reason")
++            return sealed, codec.active_key_id
++        except Exception as e:
++            logger.critical("escalation_reason_not_encrypted", error_type=type(e).__name__,
++                            escalation_id=str(record.escalation_id))
++            return REASON_UNAVAILABLE, None
++
++    def _open_reason(self, row: Any) -> str:
++        """The reason of ``row``.
++
++        Raises:
++            PHIDecryptError: it cannot be read. In strict that includes a clear text from before WS-12.12.
++        """
++        if row["reason"] == REASON_UNAVAILABLE:
++            return REASON_UNAVAILABLE
++        return self._codec().decrypt(row["reason"], field=_REASON_FIELD, owner_id=row["user_id"]) or ""
+ 
+     # {_TABLE} and {_INSERT} are class-level constants; all values bind via $N parameters.
+     _INSERT = f"""
+@@ -299,25 +371,28 @@ class PostgresEscalationRepository(EscalationRepository):
+             priority, status, reason, assigned_clinician_id,
+             notifications_sent, actions_taken, context,
+             created_at, acknowledged_at, resolved_at,
+-            correlation_id, source, categories, detection_layer
++            correlation_id, source, categories, detection_layer, encryption_key_id
+         )
+         VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8,
+             $9::jsonb, $10::jsonb, $11::jsonb,
+-            $12, $13, $14, $15, $16, $17::text[], $18
++            $12, $13, $14, $15, $16, $17::text[], $18, $19
+         )
+         """  # noqa: S608
+ 
+-    @staticmethod
+-    def _values(record: EscalationRecord) -> tuple[Any, ...]:
++    def _values(self, record: EscalationRecord) -> tuple[Any, ...]:
+         """The parameters of ``_INSERT``."""
++        reason, key_id = self._sealed_reason(record)
++        if record.context:
++            logger.warning("escalation_context_dropped", keys=len(record.context),
++                           escalation_id=str(record.escalation_id))
+         return (
+             record.escalation_id, record.user_id, record.session_id, record.crisis_level,
+             record.priority.value if isinstance(record.priority, Enum) else str(record.priority),
+-            record.status.value, record.reason, record.assigned_clinician_id,
+-            [n.value for n in record.notifications_sent], list(record.actions_taken), dict(record.context),
++            record.status.value, reason, record.assigned_clinician_id,
++            [n.value for n in record.notifications_sent], list(record.actions_taken), {},
+             record.created_at, record.acknowledged_at, record.resolved_at,
+-            record.correlation_id, record.source, list(record.categories), record.detection_layer,
++            record.correlation_id, record.source, list(record.categories), record.detection_layer, key_id,
+         )
+ 
+     @contextlib.asynccontextmanager
+@@ -368,14 +443,23 @@ class PostgresEscalationRepository(EscalationRepository):
+         )
+         if row is None:
+             raise EscalationNotRecordedError("the decision of this turn was deleted meanwhile")
+-        return self._row_to_record(row)
++        # The caller does not use the stored reason: a raise writes a new one. So one that cannot be read, or a
++        # codec that is broken, must not hold up the page.
++        try:
++            reason = self._open_reason(row)
++        except Exception as e:
++            logger.error("escalation_reason_unreadable", error_type=type(e).__name__,
++                         escalation_id=str(row["escalation_id"]))
++            reason = REASON_UNAVAILABLE
++        return self._row_to_record(row, reason)
+ 
+     async def _raise_level(self, record: EscalationRecord, conn: Any) -> None:
++        reason, key_id = self._sealed_reason(record)
+         await conn.execute(
+             f"""UPDATE {self._TABLE} SET crisis_level = $2, priority = $3, reason = $4, categories = $5::text[],
+-                detection_layer = $6 WHERE escalation_id = $1""",  # noqa: S608
+-            record.escalation_id, record.crisis_level, record.priority.value, record.reason, record.categories,
+-            record.detection_layer,
++                detection_layer = $6, encryption_key_id = $7 WHERE escalation_id = $1""",  # noqa: S608
++            record.escalation_id, record.crisis_level, record.priority.value, reason, record.categories,
++            record.detection_layer, key_id,
+         )
+ 
+     async def save_escalation(self, record: EscalationRecord) -> None:
+@@ -401,7 +485,7 @@ class PostgresEscalationRepository(EscalationRepository):
+                 f"SELECT * FROM {self._TABLE} WHERE escalation_id = $1",  # noqa: S608
+                 escalation_id,
+             )
+-            return self._row_to_record(row) if row else None
++        return self._read(row) if row else None
+ 
+     async def get_active_escalations(
+         self, user_id: UUID | None = None
+@@ -431,7 +515,7 @@ class PostgresEscalationRepository(EscalationRepository):
+                         ORDER BY created_at ASC""",  # noqa: S608
+                     active_statuses,
+                 )
+-            return [self._row_to_record(r) for r in rows]
++        return [self._read(row) for row in rows]
+ 
+     async def update_status(
+         self, escalation_id: UUID, status: EscalationStatus
+@@ -464,8 +548,47 @@ class PostgresEscalationRepository(EscalationRepository):
+         logger.info("escalations_user_data_deleted", user_id=str(uid), deleted=deleted)
+         return deleted
+ 
++    async def pseudonymize_user(self, user_id: UUID | str) -> int:
++        """See ``EscalationRepository``. One transaction; ``reason`` is encrypted again, bound to the pseudonym.
++
++        Raises:
++            PHIConfigError: the codec or the salt cannot be loaded. Nothing has changed then, so try it again.
++        """
++        uid = UUID(str(user_id))
++        pseudonym, codec = crisis_pseudonym(uid, strict=self._strict), self._codec()
++        async with self.transaction() as conn:
++            rows = await conn.fetch(
++                f"SELECT escalation_id, user_id, reason FROM {self._TABLE} WHERE user_id = $1 FOR UPDATE",  # noqa: S608
++                uid,
++            )
++            if rows:
++                await conn.executemany(
++                    f"""UPDATE {self._TABLE} SET user_id = $2, session_id = NULL, context = '{{}}'::jsonb,
++                        reason = $3, encryption_key_id = $4, pseudonymized_at = now()
++                        WHERE escalation_id = $1""",  # noqa: S608
++                    [(row["escalation_id"], pseudonym, *self._resealed_reason(codec, row, pseudonym)) for row in rows],
++                )
++        # The user and the pseudonym never stand in one log line: that would undo the pseudonym.
++        logger.info("escalations_pseudonymized", records=len(rows))
++        return len(rows)
++
++    def _resealed_reason(self, codec: PHICodec, row: Any, owner: UUID) -> tuple[str, str | None]:
++        """The reason of ``row`` for its new owner, and the id of its key. One that is unreadable is given up."""
++        try:
++            reason = self._open_reason(row)
++        except PHIDecryptError:
++            logger.error("escalation_reason_lost", escalation_id=str(row["escalation_id"]))
++            reason = REASON_UNAVAILABLE
++        if reason == REASON_UNAVAILABLE:
++            return REASON_UNAVAILABLE, None
++        return codec.encrypt(reason, field=_REASON_FIELD, owner_id=owner) or "", codec.active_key_id
++
++    def _read(self, row: Any) -> EscalationRecord:
++        """The record of ``row``. A reason that cannot be read is an error, never an empty text."""
++        return self._row_to_record(row, self._open_reason(row))
++
+     @staticmethod
+-    def _row_to_record(row: Any) -> EscalationRecord:
++    def _row_to_record(row: Any, reason: str) -> EscalationRecord:
+         import json
+ 
+         def _loads(v: Any, default: Any) -> Any:
+@@ -486,7 +609,7 @@ class PostgresEscalationRepository(EscalationRepository):
+             crisis_level=row["crisis_level"],
+             priority=EscalationPriority(row["priority"]),
+             status=EscalationStatus(row["status"]),
+-            reason=row["reason"],
++            reason=reason,
+             assigned_clinician_id=row["assigned_clinician_id"],
+             notifications_sent=[NotificationType(n) for n in notifications_raw],
+             actions_taken=list(actions_raw),
+diff --git a/services/safety_service/src/domain/factory.py b/services/safety_service/src/domain/factory.py
+index 4062941..a1dd90c 100644
+--- a/services/safety_service/src/domain/factory.py
++++ b/services/safety_service/src/domain/factory.py
+@@ -45,19 +45,20 @@ def build_escalation_repository(
+         environment: The service's resolved environment.
+ 
+     Returns:
+-        ``PostgresEscalationRepository(pg_pool)`` whenever a pool exists, otherwise
++        ``PostgresEscalationRepository`` on ``pg_pool`` whenever a pool exists, otherwise
+         ``InMemoryEscalationRepository()`` (development and test only).
+ 
+     Raises:
+         StartupDependencyError: no pool in a strict environment, that is when ``environment``
+             or the bare ``ENVIRONMENT`` is staging or production.
+     """
+-    if pg_pool is not None:
+-        logger.info("escalation_repository_postgres")
+-        return PostgresEscalationRepository(pg_pool)
+     # The runtime's strictness rule: the service's environment OR the bare ENVIRONMENT
+     # (WS121F1-CLO-1), so a blank service environment under a strict deploy stays strict.
+-    if is_strict_environment(environment or "") or is_strict_environment():
++    strict = is_strict_environment(environment or "") or is_strict_environment()
++    if pg_pool is not None:
++        logger.info("escalation_repository_postgres")
++        return PostgresEscalationRepository(pg_pool, strict=strict)
++    if strict:
+         raise StartupDependencyError(
+             ESCALATION_STORE_DEPENDENCY,
+             "escalation records require Postgres in strict environments",
+diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
+index 53ee0fc..1a9e1ea 100644
+--- a/services/safety_service/src/domain/service.py
++++ b/services/safety_service/src/domain/service.py
+@@ -716,6 +716,44 @@ class SafetyService(ServiceBase):
+             del self._pending_records[key]
+         return recorded
+ 
++    # ------------------------------------------------------------------ the erasure of a user (WS-12.12)
++
++    async def purge_user(self, user_id: UUID) -> None:
++        """``purge_user_count`` for the erasure consumer, which purges the caches last."""
++        await self.purge_user_count(user_id)
++
++    async def purge_user_count(self, user_id: UUID | str) -> int:
++        """Drop what this process holds about ``user_id``: the messages, the risk history, the turns, the cache.
++
++        A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
++        never dropped. Returns the number of dropped entries. Safe to repeat.
++
++        Raises:
++            EscalationNotRecordedError: such a record is still open. The erasure must be tried again: the record
++                would be stored after it with the real id, and dropping it would lose a page.
++        """
++        uid = UUID(str(user_id))
++        # First, because the records wait for the database, and the erasure cuts off a store that hangs.
++        dropped = sum(state.pop(uid, None) is not None for state in (
++            self._conversation_history, self._recent_turns, self._user_risk_history, self._assessment_cache))
++        for key in [key for key in self._turn_readings if key[1] == uid]:
++            del self._turn_readings[key]
++            dropped += 1
++        attempts = []
++        for entry in self._open_records_of(uid):
++            if not entry.attempting:
++                entry.attempting = True
++                attempts.append(self._keep(asyncio.create_task(self._attempt(entry))))
++        if attempts:
++            await asyncio.wait(attempts)
++        if still_open := len(self._open_records_of(uid)):
++            logger.warning("safety_erasure_waits_for_records", records=still_open)
++            raise EscalationNotRecordedError("a crisis record of the user is not stored yet")
++        return dropped
++
++    def _open_records_of(self, user_id: UUID) -> list[_PendingRecord]:
++        return [entry for (_, owner), entry in self._pending_records.items() if owner == user_id]
++
+     async def _flush_pending_records(self) -> None:
+         """The last attempts, whatever the backoff says and without slots. Names every decision that is still open.
+ 
+diff --git a/services/safety_service/src/infrastructure/gdpr.py b/services/safety_service/src/infrastructure/gdpr.py
+index 6321ad3..f35d3e1 100644
+--- a/services/safety_service/src/infrastructure/gdpr.py
++++ b/services/safety_service/src/infrastructure/gdpr.py
+@@ -1,105 +1,83 @@
+-"""REV-17 / GDPR right-to-erasure wiring for the safety service.
+-
+-The shared orchestrator (``src/solace_infrastructure/gdpr/erasure.py``) is store
+-agnostic: services register a named async deleter per store, then drive them all
+-through :meth:`UserDataErasure.erase` under a fail-loud contract (every store is
+-attempted; any failure raises :class:`ErasureIncomplete` with the partial report;
+-a completion audit fires only on full success).
+-
+-This module builds the safety service's OWN ``UserDataErasure``, registering each
+-of the four PHI stores this service owns — safety assessments, incidents, user
+-risk profiles, and safety plans — and exposes :func:`erase_user_data` as the
+-entry point that erases all of a single user's safety data.
++"""GDPR right to erasure for the safety service (REV-17, MVP-089).
++
++The shared orchestrator (``src/solace_infrastructure/gdpr/erasure.py``) runs every registered store and fails loud when
++one of them fails. This module registers what safety holds about a user. ``main`` hands the result to the erasure
++consumer (IF-16), which runs it as that user on ``user.deleted``.
++
++Crisis records are kept for the duty of care under a pseudonym (D-24); everything else is deleted.
+ """
+ from __future__ import annotations
+ 
+-from typing import Callable, Optional
++from collections.abc import Callable
++from contextlib import AbstractAsyncContextManager
++from typing import Any
+ from uuid import UUID
+ 
+-import structlog
+-
+ from solace_common.request_context import acting_as_user
+-from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.gdpr import UserDataErasure
++from solace_infrastructure.gdpr.erasure import StoreDeleter
+ 
+ from ..domain.escalation import EscalationRepository
+-from .repository import (
+-    SafetyAssessmentRepository,
+-    SafetyIncidentRepository,
+-    SafetyPlanRepository,
+-    UserRiskProfileRepository,
+-)
+ 
+-logger = structlog.get_logger(__name__)
+-
+-# Store names each safety PHI store registers under. Stable and table-aligned so
+-# the erasure audit report / structured logs read self-documenting.
++# The names in the erasure report and the audit trail: the table, where the store is one.
++STORE_IN_MEMORY_STATE = "safety_in_memory_state"
+ STORE_SAFETY_ASSESSMENTS = "safety_assessments"
+-STORE_SAFETY_INCIDENTS = "safety_incidents"
+-STORE_USER_RISK_PROFILES = "user_risk_profiles"
+ STORE_SAFETY_PLANS = "safety_plans"
++STORE_SAFETY_EVENTS = "safety_events"
++STORE_CONTRAINDICATION_CHECKS = "contraindication_checks"
+ STORE_ESCALATIONS = "escalations"
+ 
+ 
++class SafetyClinicalTablesEraser:
++    """Deletes a user's rows from the clinical tables of safety. The rows of ``risk_factors`` go with their assessment.
++
++    The tables are under FORCE RLS: in the context of anybody else a DELETE removes nothing and raises nothing, so each
++    call acts as the user itself. An id that is not a UUID raises ``ValueError`` before a connection is taken.
++    """
++
++    def __init__(self, acquire: Callable[[], AbstractAsyncContextManager[Any]] = ConnectionPoolManager.acquire) -> None:
++        self._acquire = acquire
++
++    async def delete_assessments(self, user_id: UUID | str) -> int:
++        return await self._delete(STORE_SAFETY_ASSESSMENTS, user_id)
++
++    async def delete_plans(self, user_id: UUID | str) -> int:
++        return await self._delete(STORE_SAFETY_PLANS, user_id)
++
++    async def delete_events(self, user_id: UUID | str) -> int:
++        """``safety_events``. One row left would also keep the account: its key to ``users`` is ON DELETE RESTRICT."""
++        return await self._delete(STORE_SAFETY_EVENTS, user_id)
++
++    async def delete_contraindication_checks(self, user_id: UUID | str) -> int:
++        """``contraindication_checks``. Its key to ``users`` is ON DELETE RESTRICT too."""
++        return await self._delete(STORE_CONTRAINDICATION_CHECKS, user_id)
++
++    async def _delete(self, table: str, user_id: UUID | str) -> int:
++        """``table`` is one of the constants above, never input."""
++        uid = UUID(str(user_id))
++        with acting_as_user(uid):
++            async with self._acquire() as conn:
++                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", uid)  # noqa: S608
++        return int(result.split()[-1])
++
++
+ def build_user_data_erasure(
+     *,
+-    assessment_repo: SafetyAssessmentRepository,
+-    incident_repo: SafetyIncidentRepository,
+-    profile_repo: UserRiskProfileRepository,
+-    plan_repo: SafetyPlanRepository,
+     escalation_repo: EscalationRepository,
++    clinical_tables: SafetyClinicalTablesEraser,
++    purge_in_memory: StoreDeleter,
+ ) -> UserDataErasure:
+-    """Build a :class:`UserDataErasure` with all FIVE safety PHI stores registered.
+-
+-    Each registered deleter is that repo's ``delete_user_data``, which removes
+-    ALL of a user's rows from exactly one store keyed on ``user_id``.
+-    ``register`` rejects duplicate names fail-loud, so a wiring mistake surfaces
+-    at construction time rather than silently skipping a store during erasure.
++    """The erasure of everything that safety holds about a user, one store per part.
+ 
+-    ``escalation_repo`` is a REQUIRED store: the ``escalations`` table holds crisis
+-    PHI (crisis_level, free-text reason, session_id, context JSONB) keyed on
+-    ``user_id`` — omitting it would leave crisis records behind while falsely
+-    attesting a complete Art. 17 erasure, so it must be provided at wiring time.
++    ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
++    a record that is stored after the pseudonymization would keep the real id.
+     """
+     erasure = UserDataErasure()
+-    erasure.register(STORE_SAFETY_ASSESSMENTS, assessment_repo.delete_user_data)
+-    erasure.register(STORE_SAFETY_INCIDENTS, incident_repo.delete_user_data)
+-    erasure.register(STORE_USER_RISK_PROFILES, profile_repo.delete_user_data)
+-    erasure.register(STORE_SAFETY_PLANS, plan_repo.delete_user_data)
+-    erasure.register(STORE_ESCALATIONS, escalation_repo.delete_user_data)
++    erasure.register(STORE_IN_MEMORY_STATE, purge_in_memory)
++    erasure.register(STORE_SAFETY_ASSESSMENTS, clinical_tables.delete_assessments)
++    erasure.register(STORE_SAFETY_PLANS, clinical_tables.delete_plans)
++    erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)
++    erasure.register(STORE_CONTRAINDICATION_CHECKS, clinical_tables.delete_contraindication_checks)
++    erasure.register(STORE_ESCALATIONS, escalation_repo.pseudonymize_user)
+     return erasure
+-
+-
+-async def erase_user_data(
+-    user_id: UUID | str,
+-    *,
+-    assessment_repo: SafetyAssessmentRepository,
+-    incident_repo: SafetyIncidentRepository,
+-    profile_repo: UserRiskProfileRepository,
+-    plan_repo: SafetyPlanRepository,
+-    escalation_repo: EscalationRepository,
+-    audit_emit: Optional[Callable[[ErasureReport], object]] = None,
+-) -> ErasureReport:
+-    """Erase all of a user's safety data (GDPR Art. 17 / REV-17).
+-
+-    Drives every registered safety store through the shared fail-loud
+-    orchestrator: all stores are attempted, and if ANY fails an
+-    :class:`ErasureIncomplete` is raised carrying the partial report — a partial
+-    erasure is never reported complete and a failure is never swallowed.
+-    ``audit_emit`` fires only on full success.
+-
+-    Every store runs as ``user_id`` and the caller's own context comes back
+-    afterwards, also on failure. The safety tables are under FORCE RLS: in any
+-    other context a delete removes nothing and raises nothing, so the erasure
+-    would report complete with crisis data still stored. An id that is not a
+-    UUID raises ``ValueError`` before any store is touched.
+-    """
+-    uid = UUID(str(user_id))
+-    erasure = build_user_data_erasure(
+-        assessment_repo=assessment_repo,
+-        incident_repo=incident_repo,
+-        profile_repo=profile_repo,
+-        plan_repo=plan_repo,
+-        escalation_repo=escalation_repo,
+-    )
+-    with acting_as_user(uid):
+-        return await erasure.erase(str(uid), audit_emit=audit_emit)
+diff --git a/services/safety_service/src/main.py b/services/safety_service/src/main.py
+index f7945b7..48d9406 100644
+--- a/services/safety_service/src/main.py
++++ b/services/safety_service/src/main.py
+@@ -24,6 +24,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
++    StartupDependencyError,
+     create_service_app,
+     is_strict_environment,
+     service_runtime,
+@@ -34,6 +35,7 @@ from .api import router
+ if TYPE_CHECKING:  # pragma: no cover - static typing only
+     from services.shared.infrastructure import UnifiedLLMClient
+ 
++    from .domain.escalation import EscalationRepository
+     from .domain.service import SafetyService
+     from .ml.llm_assessor import LLMAssessor
+ 
+@@ -110,6 +112,32 @@ def _wire_llm(runtime: ServiceRuntime, llm_client: UnifiedLLMClient) -> LLMAsses
+     return LLMAssessor(unified_llm_client=llm_client)
+ 
+ 
++def _register_erasure(
++    runtime: ServiceRuntime, escalation_repo: EscalationRepository, safety_service: SafetyService, *, strict: bool
++) -> None:
++    """Erase the safety data of every user whose account is deleted (IF-16, MVP-089)."""
++    from solace_infrastructure.gdpr import consumer
++
++    from .infrastructure.gdpr import SafetyClinicalTablesEraser, build_user_data_erasure
++
++    if runtime.event_plane is None:
++        if strict:
++            raise StartupDependencyError("event_plane", "the erasure of a deleted user needs a running event plane")
++        logger.warning("user_erasure_unavailable", hint="no event plane; allowed in development and test only")
++        return
++    consumer.register_user_erasure_consumer(
++        runtime.event_plane,
++        service_name=SPEC.service_name,
++        erasure=build_user_data_erasure(
++            escalation_repo=escalation_repo,
++            clinical_tables=SafetyClinicalTablesEraser(),
++            purge_in_memory=safety_service.purge_user_count,
++        ),
++        purge_caches=safety_service.purge_user,
++    )
++    consumer.watch_late_consumer(runtime, consumer.erasure_group_id(SPEC.service_name))
++
++
+ async def _retry_records_forever(safety_service: SafetyService) -> None:
+     """Retry the open crisis records every second, without waiting for the attempts before: one may hang for 10 s.
+ 
+@@ -168,6 +196,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             escalation_manager=escalation_manager,
+             event_publisher=event_publisher,
+         )
++        # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
++        # after the service has written its open crisis records (closers run in reverse order).
++        _register_erasure(runtime, escalation_repo, safety_service, strict=strict)
+         # Closers run in reverse registration order: the bridge (registered below) stops first. It leaves the
+         # runtime's event plane running, so the service can still write the open crisis records. Then the retry
+         # task is cancelled, and the LLM client stops.
+@@ -177,20 +208,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         runtime.register_shutdown("event_publisher", event_publisher.stop)
+         await safety_service.initialize()
+ 
+-        # Activate PHI encryption for ClinicalBase entities
+-        try:
+-            from solace_infrastructure.database.base_models import configure_phi_encryption
+-            from solace_security.encryption import EncryptionSettings, Encryptor, FieldEncryptor
+-            encryption_settings = EncryptionSettings()
+-            encryptor = Encryptor(encryption_settings)
+-            field_encryptor = FieldEncryptor(encryptor, encryption_settings)
+-            configure_phi_encryption(field_encryptor)
+-            logger.info("phi_encryption_activated")
+-        except Exception as e:
+-            if strict:
+-                raise RuntimeError(f"PHI encryption is required in production: {e}") from e
+-            logger.warning("phi_encryption_not_configured", error=str(e))
+-
+         app.state.settings = settings
+         app.state.safety_service = safety_service
+         app.state.crisis_detector = crisis_detector
+diff --git a/services/safety_service/tests/test_gdpr_erasure.py b/services/safety_service/tests/test_gdpr_erasure.py
+index 4d3b5fe..ea9867c 100644
+--- a/services/safety_service/tests/test_gdpr_erasure.py
++++ b/services/safety_service/tests/test_gdpr_erasure.py
+@@ -8,16 +8,18 @@ Covers three layers:
+    asserting the SQL/params CONSTRUCTED and the parsed count.
+ 2. The in-memory fakes' ``delete_user_data`` removes ALL of one user's rows and
+    NONE of another user's.
+-3. ``build_user_data_erasure`` registers all four safety stores, and
+-   ``erase_user_data`` fans out through the shared orchestrator: full success
+-   reports complete + emits audit; any store raising fails loud with
+-   ErasureIncomplete AFTER still attempting the healthy stores.
++3. ``build_user_data_erasure`` registers the six safety stores and fans out
++   through the shared orchestrator: full success reports complete + emits
++   audit; any store raising fails loud with ErasureIncomplete AFTER still
++   attempting the healthy stores. Escalations get a pseudonym, not a delete
++   (WS-12.12, D-24).
+ 4. WS-12.F1 (MVP-041): the safety tables are under FORCE RLS, where a DELETE without the
+    owner's context removes nothing and reports no error. The erase and the owner-keyed
+    writes therefore act as the data owner, and give the caller's context back.
+ """
+ from __future__ import annotations
+ 
++import contextlib
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+@@ -41,13 +43,14 @@ from services.safety_service.src.domain.escalation import (
+     InMemoryEscalationRepository,
+ )
+ from services.safety_service.src.infrastructure.gdpr import (
++    STORE_CONTRAINDICATION_CHECKS,
+     STORE_ESCALATIONS,
++    STORE_IN_MEMORY_STATE,
+     STORE_SAFETY_ASSESSMENTS,
+-    STORE_SAFETY_INCIDENTS,
++    STORE_SAFETY_EVENTS,
+     STORE_SAFETY_PLANS,
+-    STORE_USER_RISK_PROFILES,
++    SafetyClinicalTablesEraser,
+     build_user_data_erasure,
+-    erase_user_data,
+ )
+ from services.safety_service.tests.fixtures import (
+     InMemorySafetyAssessmentRepository,
+@@ -56,7 +59,8 @@ from services.safety_service.tests.fixtures import (
+     InMemoryUserRiskProfileRepository,
+ )
+ from solace_common.request_context import acting_as_user, get_current_user_id
+-from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_infrastructure.gdpr import ErasureIncomplete, UserDataErasure
++from solace_security.phi_codec import crisis_pseudonym
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -236,20 +240,40 @@ async def test_inmemory_delete_absent_user_returns_zero() -> None:
+ # ---------------------------------------------------------------------------
+ # Factory registration + orchestrated erase entry point
+ # ---------------------------------------------------------------------------
+-def _fresh_repos() -> tuple[
+-    InMemorySafetyAssessmentRepository,
+-    InMemorySafetyIncidentRepository,
+-    InMemoryUserRiskProfileRepository,
+-    InMemorySafetyPlanRepository,
+-    InMemoryEscalationRepository,
+-]:
+-    return (
+-        InMemorySafetyAssessmentRepository(),
+-        InMemorySafetyIncidentRepository(),
+-        InMemoryUserRiskProfileRepository(),
+-        InMemorySafetyPlanRepository(),
+-        InMemoryEscalationRepository(),
+-    )
++class _Tables:
++    """The clinical tables as in-memory repositories. ``events`` and ``checks`` are only counted."""
++
++    def __init__(self) -> None:
++        self.assessments = InMemorySafetyAssessmentRepository()
++        self.plans = InMemorySafetyPlanRepository()
++        self.events: list[UUID] = []
++        self.checks: list[UUID] = []
++
++    async def delete_assessments(self, user_id: str) -> int:
++        return await self.assessments.delete_user_data(UUID(user_id))
++
++    async def delete_plans(self, user_id: str) -> int:
++        return await self.plans.delete_user_data(UUID(user_id))
++
++    async def delete_events(self, user_id: str) -> int:
++        return self._drop(self.events, user_id)
++
++    async def delete_contraindication_checks(self, user_id: str) -> int:
++        return self._drop(self.checks, user_id)
++
++    @staticmethod
++    def _drop(rows: list[UUID], user_id: str) -> int:
++        before = len(rows)
++        rows[:] = [owner for owner in rows if str(owner) != user_id]
++        return before - len(rows)
++
++
++async def _purge_one(user_id: str) -> int:
++    return 1
++
++
++def _build(tables: Any, escalations: InMemoryEscalationRepository) -> UserDataErasure:
++    return build_user_data_erasure(escalation_repo=escalations, clinical_tables=tables, purge_in_memory=_purge_one)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -267,77 +291,67 @@ async def test_inmemory_escalation_delete_scoped_to_user() -> None:
+     assert len(await repo.get_active_escalations(ub)) == 1
+ 
+ 
+-def test_build_user_data_erasure_registers_all_five_stores() -> None:
+-    a, i, p, pl, e = _fresh_repos()
+-    erasure = build_user_data_erasure(
+-        assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
+-        escalation_repo=e,
+-    )
++def test_build_user_data_erasure_registers_the_six_stores() -> None:
++    erasure = _build(_Tables(), InMemoryEscalationRepository())
+     assert set(erasure.store_names) == {
++        STORE_IN_MEMORY_STATE,
+         STORE_SAFETY_ASSESSMENTS,
+-        STORE_SAFETY_INCIDENTS,
+-        STORE_USER_RISK_PROFILES,
+         STORE_SAFETY_PLANS,
++        STORE_SAFETY_EVENTS,
++        STORE_CONTRAINDICATION_CHECKS,
+         STORE_ESCALATIONS,
+     }
+-    assert len(erasure.store_names) == 5
++    assert len(erasure.store_names) == 6
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_erase_user_data_fans_out_across_all_stores() -> None:
+-    a, i, p, pl, e = _fresh_repos()
++async def test_erasure_fans_out_across_all_stores() -> None:
++    t, e = _Tables(), InMemoryEscalationRepository()
+     ua, ub = uuid4(), uuid4()
+     # user A rows across every store
+-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+-    await a.save(SafetyAssessment(user_id=ua, content_assessed="y"))
+-    await i.save(SafetyIncident(
+-        user_id=ua, severity=IncidentSeverity.HIGH, crisis_level="HIGH", description="d"
+-    ))
+-    await p.save(UserRiskProfile(user_id=ua))
+-    await pl.save(SafetyPlan(user_id=ua))
++    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
++    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="y"))
++    await t.plans.save(SafetyPlan(user_id=ua))
++    t.events += [ua, ub]
++    t.checks += [ua, ub]
+     await e.save_escalation(EscalationRecord(user_id=ua, crisis_level="HIGH", reason="crisis"))
+     # user B must survive
+-    await a.save(SafetyAssessment(user_id=ub, content_assessed="z"))
+-    await p.save(UserRiskProfile(user_id=ub))
++    await t.assessments.save(SafetyAssessment(user_id=ub, content_assessed="z"))
++    await t.plans.save(SafetyPlan(user_id=ub))
+     await e.save_escalation(EscalationRecord(user_id=ub, crisis_level="HIGH", reason="keep"))
+ 
+-    report = await erase_user_data(
+-        ua, assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
+-        escalation_repo=e,
+-    )
++    report = await _build(t, e).erase(str(ua))
+ 
+     assert report.complete is True
+-    assert report.total_deleted == 6
++    assert report.total_deleted == 7
+     assert report.deleted == {
++        STORE_IN_MEMORY_STATE: 1,
+         STORE_SAFETY_ASSESSMENTS: 2,
+-        STORE_SAFETY_INCIDENTS: 1,
+-        STORE_USER_RISK_PROFILES: 1,
+         STORE_SAFETY_PLANS: 1,
++        STORE_SAFETY_EVENTS: 1,
++        STORE_CONTRAINDICATION_CHECKS: 1,
+         STORE_ESCALATIONS: 1,
+     }
+     # user B untouched
+-    assert len(await a.get_by_user(ub)) == 1
+-    assert await p.get_by_user(ub) is not None
++    assert len(await t.assessments.get_by_user(ub)) == 1
++    assert len(await t.plans.get_by_user(ub)) == 1
++    assert (t.events, t.checks) == ([ub], [ub])
+     assert len(await e.get_active_escalations(ub)) == 1
+-    # user A gone everywhere
+-    assert await a.get_by_user(ua) == []
+-    assert await i.get_by_user(ua) == []
+-    assert await pl.get_by_user(ua) == []
+-    assert await p.get_by_user(ua) is None
++    # user A gone everywhere, and the crisis record kept under the pseudonym
++    assert await t.assessments.get_by_user(ua) == []
++    assert await t.plans.get_by_user(ua) == []
+     assert await e.get_active_escalations(ua) == []
++    assert len(await e.get_active_escalations(crisis_pseudonym(ua))) == 1
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_erase_user_data_emits_audit_only_on_full_success() -> None:
+-    a, i, p, pl, e = _fresh_repos()
++async def test_erasure_emits_audit_only_on_full_success() -> None:
++    t = _Tables()
+     ua = uuid4()
+-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
++    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+     events: list[Any] = []
+ 
+-    report = await erase_user_data(
+-        ua, assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
+-        escalation_repo=e, audit_emit=lambda r: events.append(r),
+-    )
++    report = await _build(t, InMemoryEscalationRepository()).erase(str(ua), audit_emit=lambda r: events.append(r))
+ 
+     assert report.complete is True
+     assert report.audit_emitted is True
+@@ -345,34 +359,32 @@ async def test_erase_user_data_emits_audit_only_on_full_success() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_erase_user_data_fails_loud_but_still_erases_healthy_stores() -> None:
+-    a, i, _p, pl, e = _fresh_repos()
+-    ua = uuid4()
+-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+-    await pl.save(SafetyPlan(user_id=ua))
++async def test_erasure_fails_loud_but_still_erases_healthy_stores() -> None:
++    class _BoomTables(_Tables):
++        async def delete_events(self, user_id: str) -> int:
++            raise RuntimeError("event store down")
+ 
+-    class _BoomProfileRepo(InMemoryUserRiskProfileRepository):
+-        async def delete_user_data(self, user_id: UUID) -> int:
+-            raise RuntimeError("profile store down")
+-
+-    boom_profile = _BoomProfileRepo()
++    t, e = _BoomTables(), InMemoryEscalationRepository()
++    ua = uuid4()
++    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
++    await t.plans.save(SafetyPlan(user_id=ua))
++    await e.save_escalation(EscalationRecord(user_id=ua, crisis_level="HIGH", reason="crisis"))
+     audit_calls: list[Any] = []
+ 
+     with pytest.raises(ErasureIncomplete) as excinfo:
+-        await erase_user_data(
+-            ua, assessment_repo=a, incident_repo=i, profile_repo=boom_profile,
+-            plan_repo=pl, escalation_repo=e, audit_emit=lambda r: audit_calls.append(r),
+-        )
++        await _build(t, e).erase(str(ua), audit_emit=lambda r: audit_calls.append(r))
+ 
+     report = excinfo.value.report
+     assert report.complete is False
+-    assert STORE_USER_RISK_PROFILES in report.failed
++    assert set(report.failed) == {STORE_SAFETY_EVENTS}
+     # Fail-loud, NOT fail-fast: the healthy stores were still attempted...
+     assert report.deleted.get(STORE_SAFETY_ASSESSMENTS) == 1
+     assert report.deleted.get(STORE_SAFETY_PLANS) == 1
++    assert report.deleted.get(STORE_ESCALATIONS) == 1
+     # ...and their rows really are gone.
+-    assert await a.get_by_user(ua) == []
+-    assert await pl.get_by_user(ua) == []
++    assert await t.assessments.get_by_user(ua) == []
++    assert await t.plans.get_by_user(ua) == []
++    assert await e.get_active_escalations(ua) == []
+     # No completion audit on a partial erasure.
+     assert audit_calls == []
+ 
+@@ -453,39 +465,35 @@ async def test_mvp_041_id_only_methods_keep_the_callers_context(legacy_client_pa
+     assert pool.acquired_as == [str(caller)] * 3
+ 
+ 
+-class _ContextRepo:
+-    """A store that records the RLS user its deleter runs under, and may fail."""
+-
+-    def __init__(self, seen: list[str | None], error: Exception | None = None) -> None:
+-        self._seen, self._error = seen, error
++def _context_tables(seen: list[str | None], error: Exception | None = None) -> SafetyClinicalTablesEraser:
++    """The real eraser on connections that record the RLS user and may fail."""
+ 
+-    async def delete_user_data(self, user_id: UUID) -> int:
+-        self._seen.append(get_current_user_id())
+-        if self._error is not None:
+-            raise self._error
+-        return 1
++    class _Conn:
++        async def execute(self, sql: str, *args: Any) -> str:
++            seen.append(get_current_user_id())
++            if error is not None and "safety_plans" in sql:
++                raise error
++            return "DELETE 1"
+ 
++    @contextlib.asynccontextmanager
++    async def acquire():
++        yield _Conn()
+ 
+-def _context_repos(seen: list[str | None], error: Exception | None = None) -> dict[str, Any]:
+-    return {
+-        "assessment_repo": _ContextRepo(seen), "incident_repo": _ContextRepo(seen),
+-        "profile_repo": _ContextRepo(seen, error), "plan_repo": _ContextRepo(seen),
+-        "escalation_repo": _ContextRepo(seen),
+-    }
++    return SafetyClinicalTablesEraser(acquire=acquire)
+ 
+ 
+ @pytest.mark.parametrize("caller", [None, UUID("11111111-1111-4111-8111-111111111111")])
+ @pytest.mark.asyncio
+-async def test_mvp_041_erase_runs_every_store_as_the_target_user(caller) -> None:
++async def test_mvp_041_erase_runs_every_table_as_the_target_user(caller) -> None:
+     target = uuid4()
+     seen: list[str | None] = []
+ 
+     with acting_as_user(caller):
+-        report = await erase_user_data(target, **_context_repos(seen))
++        report = await _build(_context_tables(seen), InMemoryEscalationRepository()).erase(str(target))
+         assert get_current_user_id() == (str(caller) if caller else None)
+ 
+     assert report.complete is True
+-    assert seen == [str(target)] * 5
++    assert seen == [str(target)] * 4
+ 
+ 
+ @pytest.mark.asyncio
+@@ -495,10 +503,11 @@ async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -
+ 
+     with acting_as_user(caller):
+         with pytest.raises(ErasureIncomplete):
+-            await erase_user_data(target, **_context_repos(seen, RuntimeError("store down")))
++            await _build(_context_tables(seen, RuntimeError("store down")),
++                         InMemoryEscalationRepository()).erase(str(target))
+         assert get_current_user_id() == str(caller)
+ 
+-    assert seen == [str(target)] * 5
++    assert seen == [str(target)] * 4
+ 
+ 
+ @pytest.mark.parametrize("bad_id", ["", "not-a-uuid", None])
+@@ -506,6 +515,6 @@ async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -
+ async def test_mvp_041_erase_refuses_an_id_that_is_not_a_uuid(bad_id) -> None:
+     """No RLS user means every DELETE matches nothing, which would read as a completed erasure."""
+     seen: list[str | None] = []
+-    with pytest.raises(ValueError):
+-        await erase_user_data(bad_id, **_context_repos(seen))
++    with pytest.raises((ValueError, ErasureIncomplete)):
++        await _build(_context_tables(seen), InMemoryEscalationRepository()).erase(bad_id)
+     assert seen == []
+diff --git a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+index 1afacc6..31581fc 100644
+--- a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
++++ b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+@@ -205,8 +205,6 @@ def strict_composition(monkeypatch, request):
+     monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
+     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", secrets.token_hex(32))
+     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
+-    monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
+-                        lambda field_encryptor: None)
+     import services.safety_service.src.events as events
+     import services.safety_service.src.infrastructure.event_bridge as event_bridge
+     import services.safety_service.src.main as main
+@@ -215,9 +213,19 @@ def strict_composition(monkeypatch, request):
+ 
+     stopped: list[str] = []
+     checks: dict[str, bool] = {}
++    subscriptions: list[str] = []
++
++    class _Plane:
++        """What ``register_user_erasure_consumer`` and ``watch_late_consumer`` use of a plane."""
++
++        def subscribe(self, topic, event_types, handler, **options) -> None:
++            subscriptions.append(options["group_id"])
++
++        def long_running_tasks(self) -> dict:
++            return {}
+ 
+     class _Runtime:
+-        event_plane = object()
++        event_plane = _Plane()
+ 
+         def __init__(self) -> None:
+             self.pg_pool = composition.pg_pool
+@@ -247,7 +255,8 @@ def strict_composition(monkeypatch, request):
+                 stopped.append(name)
+ 
+     monkeypatch.setattr(main, "service_runtime", _service_runtime)
+-    composition = SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks, pg_pool=object())
++    composition = SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks, pg_pool=object(),
++                                  subscriptions=subscriptions, runtime_class=_Runtime)
+     yield composition
+ 
+ 
+@@ -357,25 +366,25 @@ async def test_ws_12_9_the_retry_loop_survives_an_error(monkeypatch):
+ 
+ 
+ @pytest.mark.parametrize("strict_composition", STRICT_CASES[1:], indirect=True)
+-def test_ws_12_1_strict_phi_encryption_failure_stops_the_boot(strict_composition, monkeypatch):
+-    """Strict: PHI encryption that cannot be activated fails the boot, never a warning."""
+-    def _no_encryptor(field_encryptor):
+-        raise RuntimeError("encryptor unavailable")
+-
+-    monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
+-                        _no_encryptor)
+-    bridge_starts: list[dict] = []
++def test_ws_12_12_strict_without_an_event_plane_stops_the_boot(strict_composition, monkeypatch):
++    """Without a plane no deleted user would ever be erased here, and nothing would say so."""
++    seen = []
+ 
+     async def _record(**kwargs):
+-        bridge_starts.append(kwargs)
+-        raise AssertionError("the boot must stop at PHI encryption, before the bridge")
++        seen.append(kwargs)
++        raise ConnectionError("synthetic")
+ 
+     monkeypatch.setattr(strict_composition.event_bridge, "initialize_notification_bridge", _record)
+-    with pytest.raises(RuntimeError, match="PHI encryption is required"):
++    with pytest.raises(ConnectionError):
+         with TestClient(strict_composition.main.app):
+             pass
+-    assert bridge_starts == []
+-    assert strict_composition.stopped == _COMPOSED
++    assert strict_composition.subscriptions == ["solace-group-erasure-safety-service"] and len(seen) == 1
++
++    strict_composition.runtime_class.event_plane = None
++    with pytest.raises(StartupDependencyError, match="event plane"):
++        with TestClient(strict_composition.main.app):
++            pass
++    assert len(seen) == 1
+ 
+ 
+ @pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
+diff --git a/services/safety_service/tests/test_mvp_089_erasure_wiring.py b/services/safety_service/tests/test_mvp_089_erasure_wiring.py
+new file mode 100644
+index 0000000..334bf0b
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_089_erasure_wiring.py
+@@ -0,0 +1,418 @@
++"""MVP-089 (WS-12.12): what an erasure does with the data of this service, and how the lifespan wires it (IF-16).
++
++Crisis records are kept under a pseudonym (D-24), the other stores lose their rows, and ``reason`` is encrypted (IF-13).
++"""
++from __future__ import annotations
++
++import ast
++import asyncio
++import contextlib
++from decimal import Decimal
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from services.safety_service.src.domain.crisis_detector import CrisisDetector, DetectionResult
++from services.safety_service.src.domain.escalation import (
++    REASON_UNAVAILABLE,
++    EscalationManager,
++    EscalationNotRecordedError,
++    EscalationPriority,
++    EscalationRecord,
++    InMemoryEscalationRepository,
++    PostgresEscalationRepository,
++)
++from services.safety_service.src.domain.factory import build_escalation_repository
++from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
++from services.safety_service.src.infrastructure.gdpr import (
++    SafetyClinicalTablesEraser,
++    build_user_data_erasure,
++)
++from services.safety_service.tests.test_mvp_088_strict_escalation_repository import (  # noqa: F401 - a fixture
++    adopted_dev_app,
++)
++from services.safety_service.tests.test_postgres_escalation_repo import FakeAsyncpgPool
++from solace_common.enums import CrisisLevel as L
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.errors import RetryableEventError
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_infrastructure.gdpr.consumer import erasure_group_id
++from solace_security.phi_codec import (
++    PHIConfigError,
++    PHIDecryptError,
++    crisis_pseudonym,
++    get_phi_codec,
++    reset_phi_codec,
++)
++
++U, V = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
++FIELD = "escalations.reason"
++STORES = ("safety_in_memory_state", "safety_assessments", "safety_plans", "safety_events", "contraindication_checks",
++          "escalations")
++
++
++@pytest.fixture(autouse=True)
++def _codec(monkeypatch):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
++    monkeypatch.delenv("ENCRYPTION_RETIRED_KEYS_JSON", raising=False)
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
++
++
++@pytest.fixture
++def no_codec(monkeypatch, _codec):
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "")
++    reset_phi_codec()
++
++
++# ---------------------------------------------------------------------------------------------- the registered stores
++
++
++class _Tables:
++    async def _none(self, user_id):
++        return 0
++
++    delete_assessments = delete_plans = delete_events = delete_contraindication_checks = _none
++
++
++def _erasure(repo, purge):
++    return build_user_data_erasure(escalation_repo=repo, clinical_tables=_Tables(), purge_in_memory=purge)
++
++
++def test_mvp_089_only_stores_that_exist_are_registered():
++    async def _purge(user_id):
++        return 1
++
++    erasure = _erasure(InMemoryEscalationRepository(), _purge)
++    # The open crisis records first, the escalations last: a record stored after the pseudonymization keeps the real id.
++    assert erasure.store_names == STORES
++
++
++class _Connection:
++    def __init__(self, seen):
++        self._seen = seen
++
++    async def execute(self, sql, *args):
++        self._seen.append((sql, args, get_current_user_id()))
++        return "DELETE 3"
++
++
++@pytest.mark.parametrize("method, table", [
++    ("delete_assessments", "safety_assessments"), ("delete_plans", "safety_plans"), ("delete_events", "safety_events"),
++    ("delete_contraindication_checks", "contraindication_checks")])
++async def test_mvp_089_a_clinical_table_is_erased_as_the_user(method, table):
++    """The tables are under FORCE RLS, where a DELETE in another context finds nothing and looks fine."""
++    seen, acquired_as = [], []
++
++    @contextlib.asynccontextmanager
++    async def acquire():
++        acquired_as.append(get_current_user_id())
++        yield _Connection(seen)
++
++    delete = getattr(SafetyClinicalTablesEraser(acquire=acquire), method)
++    with acting_as_user(V):
++        assert await delete(str(U)) == 3
++        assert get_current_user_id() == str(V)
++    assert acquired_as == [str(U)]
++    assert seen == [(f"DELETE FROM {table} WHERE user_id = $1", (U,), str(U))]
++    for bad in ("", "not-a-uuid", None):
++        with pytest.raises(ValueError):
++            await delete(bad)
++    assert len(acquired_as) == 1
++
++
++# ---------------------------------------------------------------------------------------------- the state in memory
++
++
++class _Detector(CrisisDetector):
++    async def detect(self, content, **kwargs):
++        return DetectionResult(crisis_detected=True, crisis_level=L.CRITICAL, risk_score=Decimal("0.85"),
++                               categories=["suicidal_ideation"], trigger_indicators=["suicidal_ideation"],
++                               detection_layers_triggered=[1])
++
++
++class _Publisher:
++    def __init__(self):
++        self.events = []
++
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++
++    def pages(self):
++        return [e.user_id for e in self.events if e.event_type.value == "safety.escalation.triggered"]
++
++
++class _DownRepo(InMemoryEscalationRepository):
++    """The database is down for the users in ``down``."""
++
++    down: frozenset[UUID] = frozenset()
++
++    async def insert_decision(self, record, *, conn=None):
++        if record.user_id in self.down:
++            raise ConnectionError("synthetic")
++        return await super().insert_decision(record, conn=conn)
++
++
++@pytest.fixture(scope="module")
++def detector():
++    return _Detector()
++
++
++@pytest.fixture
++def repo():
++    return _DownRepo()
++
++
++@pytest.fixture
++def publisher():
++    return _Publisher()
++
++
++@pytest.fixture
++def service(repo, publisher, detector, monkeypatch):
++    # Protective factors need the lexicon, which takes many seconds of processor time to load, and play no part here.
++    monkeypatch.setattr("services.safety_service.src.domain.service._evidenced_factors", lambda text: set())
++    return SafetyService(SafetyServiceSettings(), detector, EscalationManager(repository=repo), publisher)
++
++
++def _users_in_memory(service):
++    return {
++        "history": set(service._conversation_history), "risk": set(service._user_risk_history),
++        "cache": set(service._assessment_cache), "turns": set(service._recent_turns),
++        "readings": {user for _, user, _ in service._turn_readings},
++    }
++
++
++async def test_mvp_089_in_memory_state_is_purged(service):
++    for user in (U, V):
++        await service.check_safety(user, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
++    assert all(users == {U, V} for users in _users_in_memory(service).values())
++    assert await service.purge_user_count(str(U)) == 5
++    assert all(users == {V} for users in _users_in_memory(service).values()), _users_in_memory(service)
++    assert await service.purge_user_count(str(U)) == 0
++    assert await service.purge_user(V) is None
++    assert not any(_users_in_memory(service).values())
++
++
++async def test_mvp_089_an_open_crisis_record_blocks_the_erasure_until_it_is_stored(service, repo, publisher):
++    """Without it the page would be lost, or the record would come after the erasure with the real id."""
++    repo.down = frozenset({U})
++    await service.check_safety(U, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
++    assert service.pending_record_retries() == 1 and publisher.pages() == []
++    erasure = _erasure(repo, service.purge_user_count)
++    with pytest.raises(ErasureIncomplete) as failure:
++        await erasure.erase(str(U))
++    assert set(failure.value.failed) == {"safety_in_memory_state"}
++    with pytest.raises(EscalationNotRecordedError):
++        await service.purge_user(U)
++    # The record waits, and the rest of the state is gone already.
++    assert service.pending_record_retries() == 1 and not any(_users_in_memory(service).values())
++
++    repo.down = frozenset()  # the record is in its backoff now, and the erasure does not wait for that
++    assert (await erasure.erase(str(U))).complete is True
++    assert service.pending_record_retries() == 0 and publisher.pages() == [U]
++    [record] = repo._records.values()
++    assert (record.user_id, record.crisis_level) == (crisis_pseudonym(U), "CRITICAL")
++
++
++async def test_mvp_089_the_open_record_of_somebody_else_does_not_block(service, repo):
++    repo.down = frozenset({V})
++    await service.check_safety(V, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
++    assert await service.purge_user_count(str(U)) == 0
++    assert service.pending_record_retries() == 1
++
++
++async def test_mvp_089_a_hanging_database_leaves_no_history_behind(service, repo, monkeypatch):
++    """The erasure cuts a store off after about 2.5 s, so what needs no database goes first."""
++    repo.down = frozenset({U})
++    await service.check_safety(U, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
++
++    async def hang(*args, **kwargs):
++        await asyncio.sleep(60)
++
++    monkeypatch.setattr(repo, "insert_decision", hang)
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(service.purge_user_count(str(U)), 0.05)
++    assert not any(_users_in_memory(service).values())
++
++
++# ---------------------------------------------------------------------------------------------- the pseudonym
++
++
++def test_mvp_089_the_pseudonym_is_the_one_of_notification_service():
++    """13.14 uses the same function, so an escalation and its alert carry one id."""
++    assert crisis_pseudonym(str(U).upper()) == UUID(
++        hex=get_phi_codec().search_hash(str(U), purpose="crisis_pseudonym")[:32])
++
++
++def _record(user, level="CRITICAL", **fields):
++    return EscalationRecord(user_id=user, session_id=uuid4(), crisis_level=level,
++                            priority=EscalationPriority.from_crisis_level(level), reason=f"auto:{level}:self_harm",
++                            categories=["self_harm"], correlation_id=uuid4(), **fields)
++
++
++async def test_mvp_089_in_memory_records_get_the_pseudonym_too():
++    repo = InMemoryEscalationRepository()
++    mine, other = [_record(U, context={"turn": 1}), _record(U)], _record(V)
++    for record in (*mine, other):
++        await repo.insert_decision(record)
++    assert await repo.pseudonymize_user(str(U)) == 2
++    for record in mine:
++        kept = await repo.get_escalation(record.escalation_id)
++        assert (kept.user_id, kept.session_id, kept.context) == (crisis_pseudonym(U), None, {})
++        assert (kept.reason, kept.categories, kept.correlation_id) == (
++            record.reason, record.categories, record.correlation_id)
++    assert await repo.get_escalation(other.escalation_id) == other
++    assert await repo.pseudonymize_user(U) == 0
++
++
++async def test_mvp_089_a_late_attempt_of_an_erased_turn_stays_that_turn():
++    """An attempt can commit and seem to fail; its retry must not page again, nor store the real id again."""
++    repo = InMemoryEscalationRepository()
++    first = _record(U, "HIGH")
++    await repo.insert_decision(first)
++    await repo.pseudonymize_user(U)
++    again = _record(U, "HIGH")
++    again.correlation_id = first.correlation_id
++    stored, changed = await repo.insert_decision(again)
++    assert (stored.escalation_id, changed) == (first.escalation_id, False)
++    higher = _record(U, "CRITICAL")
++    higher.correlation_id = first.correlation_id
++    raised, changed = await repo.insert_decision(higher)
++    assert (raised.escalation_id, raised.user_id, changed) == (first.escalation_id, crisis_pseudonym(U), True)
++    assert len(repo._records) == 1
++
++
++async def test_mvp_089_without_a_pseudonym_a_reused_turn_id_still_pages(monkeypatch):
++    def broken(*args, **kwargs):
++        raise PHIConfigError("synthetic")
++
++    monkeypatch.setattr("services.safety_service.src.domain.escalation.crisis_pseudonym", broken)
++    repo = InMemoryEscalationRepository()
++    first, second = _record(U), _record(V)
++    second.correlation_id = first.correlation_id
++    await repo.insert_decision(first)
++    _, changed = await repo.insert_decision(second)
++    assert changed is True and len(repo._records) == 2
++
++
++# ---------------------------------------------------------------------------------------------- reason (IF-13)
++
++
++async def test_mvp_089_reason_is_stored_encrypted_with_its_key_id():
++    pool = FakeAsyncpgPool()
++    record = _record(U)
++    await PostgresEscalationRepository(pool).save_escalation(record)
++    row = pool._rows[record.escalation_id]
++    assert row["reason"].startswith("enc:v1:test-k1:") and row["encryption_key_id"] == "test-k1"
++    assert get_phi_codec().decrypt(row["reason"], field=FIELD, owner_id=U) == record.reason
++
++
++async def test_mvp_089_an_encryption_failure_never_loses_the_record(no_codec):
++    """Record and page are one transaction, and the codes of ``reason`` are stored in clear beside it."""
++    pool, record = FakeAsyncpgPool(), _record(U)
++    repo = PostgresEscalationRepository(pool)
++    with capture_logs() as logs:
++        await repo.save_escalation(record)
++    row = pool._rows[record.escalation_id]
++    assert (row["reason"], row["encryption_key_id"], row["crisis_level"]) == (REASON_UNAVAILABLE, None, "CRITICAL")
++    [line] = [entry for entry in logs if entry["log_level"] == "critical"]
++    assert line["event"] == "escalation_reason_not_encrypted" and record.reason not in str(logs)
++    assert (await repo.get_escalation(record.escalation_id)).reason == REASON_UNAVAILABLE
++
++
++async def test_mvp_089_a_reason_that_cannot_be_read_is_an_error():
++    pool, record = FakeAsyncpgPool(), _record(U)
++    repo = PostgresEscalationRepository(pool)
++    await repo.save_escalation(record)
++    pool._rows[record.escalation_id]["user_id"] = V  # the text belongs to its row
++    with pytest.raises(PHIDecryptError):
++        await repo.get_escalation(record.escalation_id)
++    with pytest.raises(PHIDecryptError):
++        await repo.get_active_escalations(V)
++
++
++async def test_mvp_089_a_strict_service_refuses_a_clear_reason(monkeypatch):
++    """Strict by its own environment, whatever the bare ENVIRONMENT says."""
++    pool, record = FakeAsyncpgPool(), _record(U)
++    repo = build_escalation_repository(pool, environment="production")
++    await repo.save_escalation(record)
++    pool._rows[record.escalation_id]["reason"] = record.reason
++    with pytest.raises(PHIDecryptError):
++        await repo.get_escalation(record.escalation_id)
++
++
++async def test_mvp_089_context_is_never_stored():
++    """IF-13 lists it as PHI, and nothing reads it."""
++    pool = FakeAsyncpgPool()
++    record = _record(U, context={"note": "synthetic free text"})
++    with capture_logs() as logs:
++        await PostgresEscalationRepository(pool).save_escalation(record)
++    assert pool._rows[record.escalation_id]["context"] == {}
++    [line] = [entry for entry in logs if entry["event"] == "escalation_context_dropped"]
++    assert line["keys"] == 1 and "synthetic" not in str(logs) and "note" not in str(logs)
++
++
++# ---------------------------------------------------------------------------------------------- the lifespan
++
++
++def test_mvp_089_safety_does_not_use_the_retired_phi_listeners():
++    """The runtime loads the codec (``handles_phi``, WS-04.8), which stops a strict start without a key."""
++    legacy = {"configure_phi_encryption", "get_phi_encryptor", "FieldEncryptor", "create_field_encryptor", "Encryptor"}
++    used = {}
++    for path in (Path(__file__).resolve().parents[1] / "src").rglob("*.py"):
++        nodes = list(ast.walk(ast.parse(path.read_text(encoding="utf-8"))))
++        names = {alias.name for node in nodes if isinstance(node, ast.ImportFrom) for alias in node.names}
++        names |= {node.attr for node in nodes if isinstance(node, ast.Attribute)}
++        if found := names & legacy:
++            used[path.name] = found
++    assert used == {}
++
++
++def test_mvp_089_the_service_erases_a_deleted_user(adopted_dev_app):  # noqa: F811 - the fixture
++    """The real app on a mock broker. It has no Postgres, so the four tables fail and the erasure is not reported."""
++    main = adopted_dev_app
++    group = erasure_group_id("safety-service")
++    with TestClient(main.app) as client:
++        runtime = main.app.state.runtime
++        plane = runtime.event_plane
++        assert group in plane.consumer_groups()
++        assert f"consumer:{group}" in runtime._background_tasks and client.get("/live").status_code == 200
++        closers = [name for name, _ in runtime._shutdown_closers]
++        # In reverse order: the service writes its open crisis records before anything stops the plane.
++        assert closers.index("safety_service") > closers.index("event_plane_drain")
++
++        for user in (U, V):
++            response = client.post("/api/v1/safety/check", json={
++                "user_id": str(user), "content": "synthetic", "check_type": "pre_check"})
++            assert response.status_code == 200, response.text
++        event = UserDeletedKafkaEvent(user_id=U, metadata=EventMetadata(source_service="user-service"))
++        [handler] = plane._groups[group].handlers["user.deleted"]
++        with pytest.raises(RetryableEventError) as failure:
++            client.portal.call(handler, event)
++        text = str(failure.value)
++        assert all(name in text for name in STORES[1:5]), text
++        assert not any(name in text for name in ("escalations", "in_memory", "caches", "event_tables")), text
++        assert set(main.app.state.safety_service._conversation_history) == {V}
++
++
++def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture
++    from solace_infrastructure.gdpr import consumer
++
++    registered = []
++    monkeypatch.setattr(consumer, "register_user_erasure_consumer",
++                        lambda plane, **parts: registered.append((plane, parts)))
++    with TestClient(adopted_dev_app.app):
++        state = adopted_dev_app.app.state
++        [(plane, parts)] = registered
++        assert plane is state.runtime.event_plane and parts["service_name"] == "safety-service"
++        assert parts["purge_caches"] == state.safety_service.purge_user
++        assert parts["erasure"].store_names == STORES
++
+diff --git a/services/safety_service/tests/test_postgres_escalation_repo.py b/services/safety_service/tests/test_postgres_escalation_repo.py
+index 3cf18d9..a0474b8 100644
+--- a/services/safety_service/tests/test_postgres_escalation_repo.py
++++ b/services/safety_service/tests/test_postgres_escalation_repo.py
+@@ -32,6 +32,18 @@ from services.safety_service.src.domain.escalation import (
+     NotificationType,
+     PostgresEscalationRepository,
+ )
++from solace_security.phi_codec import reset_phi_codec
++
++
++@pytest.fixture(autouse=True)
++def _codec(monkeypatch):
++    """``reason`` is encrypted (WS-12.12). Test values only."""
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
+ 
+ 
+ class FakeAsyncpgConnection:
+@@ -77,6 +89,7 @@ class FakeAsyncpgConnection:
+                 "source": args[15],
+                 "categories": args[16],
+                 "detection_layer": args[17],
++                "encryption_key_id": args[18],
+             }
+             existing = self._rows.get(args[0])
+             if existing:
+@@ -148,7 +161,7 @@ def _make_record(**overrides: Any) -> EscalationRecord:
+         "assigned_clinician_id": uuid4(),
+         "notifications_sent": [NotificationType.EMAIL, NotificationType.SMS],
+         "actions_taken": ["HIGH workflow initiated", "Clinician assigned"],
+-        "context": {"session_phase": "assessment", "turn": 7},
++        "context": {},  # never stored (WS-12.12)
+         "created_at": datetime.now(UTC),
+         "acknowledged_at": None,
+         "resolved_at": None,
+@@ -271,9 +284,7 @@ class TestPostgresEscalationRepository:
+         self, pool: FakeAsyncpgPool, repo: PostgresEscalationRepository
+     ) -> None:
+         """IF-03: the codec of the pool encodes JSONB. ``json.dumps`` here would encode it twice."""
+-        record = _make_record(
+-            context={"session_phase": "closing", "turn_count": 12}
+-        )
++        record = _make_record()
+         await repo.save_escalation(record)
+         stored_row = pool._rows[record.escalation_id]
+         assert stored_row["notifications_sent"] == ["EMAIL", "SMS"]
+diff --git a/tests/integration/test_phi_encryption_activation.py b/tests/integration/test_phi_encryption_activation.py
+index a94d06b..79a52fa 100644
+--- a/tests/integration/test_phi_encryption_activation.py
++++ b/tests/integration/test_phi_encryption_activation.py
+@@ -7,7 +7,8 @@ installs a *process-global* encryptor that the SQLAlchemy ``ClinicalBase`` event
+ listeners consult, so it only matters in a service process that persists
+ ClinicalBase clinical rows.
+ 
+-The six clinical services do call it; the four flagged services persist **no**
++The six clinical services encrypt their PHI (today through the runtime's PHI codec, IF-13;
++the last legacy call went with WS-12.12); the four flagged services persist **no**
+ ClinicalBase PHI and are exempt with a specific, documented reason:
+   * user-service   — own non-ClinicalBase models + dedicated Fernet EncryptionService.
+   * notification   — Postgres used only for the operational event outbox.
+@@ -21,7 +22,7 @@ cosmetic call, this test locks the real state:
+   1. every service is *explicitly classified* as PHI-encrypting (legacy), PHI via
+      the runtime, or exempt — a new service forces a conscious decision here;
+   2. two activation routes exist: the legacy route (``_PHI_ENCRYPTING``: the service
+-     *calls* configure_phi_encryption) and the IF-01 route (``_PHI_VIA_RUNTIME``: the
++     *calls* configure_phi_encryption; no service is left on it) and the IF-01 route (``_PHI_VIA_RUNTIME``: the
+      service declares ``ServiceRuntimeSpec(..., handles_phi=True)``, or still has the
+      legacy call until its adoption lands). Both are detected via AST, so comments
+      and non-literal values do not count;
+@@ -36,8 +37,9 @@ import pathlib
+ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+ _SERVICES_DIR = _REPO_ROOT / "services"
+ 
+-# Services that persist ClinicalBase PHI and MUST activate encryption at startup.
+-_PHI_ENCRYPTING = {"safety_service"}
++# Services on the legacy route: they persist ClinicalBase PHI and MUST activate encryption at startup.
++# None since WS-12.12; every PHI service takes the runtime route.
++_PHI_ENCRYPTING: set[str] = set()
+ 
+ # Services that activate PHI handling through the IF-01 runtime SPEC
+ # (``handles_phi=True``) or, until their adoption lands, the legacy call.
+@@ -46,6 +48,7 @@ _PHI_VIA_RUNTIME = {
+     "memory_service",
+     "orchestrator_service",
+     "personality_service",
++    "safety_service",
+     "therapy_service",
+ }
+ 
+diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py b/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
+index 810bb07..97c6ef1 100644
+--- a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
++++ b/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
+@@ -14,18 +14,21 @@ import asyncpg
+ import pytest
+ import pytest_asyncio
+ 
+-from services.safety_service.src.domain.escalation import EscalationRecord, PostgresEscalationRepository
+-from services.safety_service.src.infrastructure.gdpr import erase_user_data
++from services.safety_service.src.domain.escalation import (
++    EscalationRecord,
++    PostgresEscalationRepository,
++)
++from services.safety_service.src.infrastructure.gdpr import (
++    SafetyClinicalTablesEraser,
++    build_user_data_erasure,
++)
+ from services.safety_service.src.infrastructure.repository import (
+     PostgresSafetyAssessmentRepository,
+     PostgresSafetyPlanRepository,
+ )
+-from services.safety_service.tests.fixtures import (
+-    InMemorySafetyIncidentRepository,
+-    InMemoryUserRiskProfileRepository,
+-)
+ from solace_common.request_context import acting_as_user
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.phi_codec import crisis_pseudonym, reset_phi_codec
+ 
+ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+ 
+@@ -179,24 +182,31 @@ async def test_mvp_041_delete_user_data_removes_the_owners_rows_for_any_caller(
+     assert await _owner_rows(pg_migrated, table, users.b) == 1
+ 
+ 
+-async def test_mvp_041_erase_user_data_leaves_no_crisis_row_behind(users, pg_migrated) -> None:
+-    """The incident and risk profile tables exist in no migration, so those two stores are the in-memory ones."""
++async def test_mvp_041_the_erasure_leaves_no_row_of_the_user_behind(users, pg_migrated, monkeypatch) -> None:
++    """The escalation is kept under the pseudonym (D-24, WS-12.12); the rows of the other tables are gone."""
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
++    reset_phi_codec()
+     for uid in users:
+-        await _seed("safety_assessments", uid)
+-        await _seed("safety_plans", uid)
++        for table in TABLES:
++            if table != "safety_assessments":  # the row of risk_factors brings its own
++                await _seed(table, uid)
+     escalations = PostgresEscalationRepository(pg_migrated.app_pool)
+     await escalations.save_escalation(EscalationRecord(user_id=users.a, crisis_level="CRITICAL", reason="synthetic"))
+-    report = await erase_user_data(
+-        users.a,
+-        assessment_repo=PostgresSafetyAssessmentRepository(),
+-        incident_repo=InMemorySafetyIncidentRepository(),
+-        profile_repo=InMemoryUserRiskProfileRepository(),
+-        plan_repo=PostgresSafetyPlanRepository(),
+-        escalation_repo=escalations,
+-    )
++
++    async def nothing(user_id: str) -> int:
++        return 0
++
++    erasure = build_user_data_erasure(
++        escalation_repo=escalations, clinical_tables=SafetyClinicalTablesEraser(), purge_in_memory=nothing)
++    with acting_as_user(users.a):
++        report = await erasure.erase(str(users.a))
+     assert report.complete is True
+-    assert (report.deleted["safety_assessments"], report.deleted["safety_plans"], report.deleted["escalations"]) == (1, 1, 1)
+-    for table in ("safety_assessments", "safety_plans", "escalations"):
++    assert report.deleted == {"safety_in_memory_state": 0, "safety_assessments": 1, "safety_plans": 1,
++                              "safety_events": 1, "contraindication_checks": 1, "escalations": 1}
++    for table in (*TABLES, "escalations"):
+         assert await _owner_rows(pg_migrated, table, users.a) == 0
+-    for table in ("safety_assessments", "safety_plans"):
++    for table in TABLES:
+         assert await _owner_rows(pg_migrated, table, users.b) == 1
++    assert await _owner_rows(pg_migrated, "escalations", crisis_pseudonym(users.a)) == 1
++    reset_phi_codec()
+diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
+index 68a6e57..2327c9c 100644
+--- a/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
++++ b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
+@@ -25,6 +25,7 @@ from services.safety_service.src.events import SafetyEventPublisher
+ from solace_common.enums import CrisisLevel as L
+ from solace_events.errors import EventPublishError
+ from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
+ 
+ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+ 
+@@ -32,6 +33,22 @@ SERVICE = "safety-service"
+ EVENTS = Counter(["safety.crisis.detected", "safety.escalation.triggered", "safety.assessment.completed"])
+ 
+ 
++@pytest.fixture(autouse=True)
++def _codec(monkeypatch):
++    """``reason`` is encrypted (WS-12.12). Test values only."""
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
++    reset_phi_codec()
++    yield
++    reset_phi_codec()
++
++
++def _reason(row) -> str | None:
++    assert row["encryption_key_id"] == "test-k1" and row["reason"].startswith("enc:v1:test-k1:")
++    return get_phi_codec().decrypt(row["reason"], field="escalations.reason", owner_id=row["user_id"])
++
++
+ class _Detector(CrisisDetector):
+     """Answers the given levels, one per call; the last one is repeated. The lexicon takes too long to load here."""
+ 
+@@ -79,7 +96,7 @@ async def test_mvp_081_row_and_outbox_commit_together(pg_migrated, plane) -> Non
+         [row] = await _rows(pg_migrated, turn)
+         assert await _events(pg_migrated, turn) == EVENTS
+     assert (row["user_id"], row["source"], row["status"], row["detection_layer"]) == (user, "auto", "PENDING", 1)
+-    assert row["reason"] == "auto:CRITICAL:suicidal_ideation" and row["categories"] == ["suicidal_ideation"]
++    assert _reason(row) == "auto:CRITICAL:suicidal_ideation" and row["categories"] == ["suicidal_ideation"]
+     [types] = await pg_migrated.superuser_fetch(
+         "SELECT jsonb_typeof(actions_taken) AS actions, jsonb_typeof(notifications_sent) AS sent, "
+         "jsonb_typeof(context) AS context FROM escalations WHERE correlation_id = $1", turn)
+@@ -119,7 +136,7 @@ async def test_a_higher_level_raises_the_row_and_pages_again(pg_migrated, plane)
+         await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
+     [row] = await _rows(pg_migrated, turn)
+     assert (row["crisis_level"], row["priority"]) == ("CRITICAL", "CRITICAL")
+-    assert row["reason"] == "auto:CRITICAL:suicidal_ideation"
++    assert _reason(row) == "auto:CRITICAL:suicidal_ideation"
+     assert await _events(pg_migrated, turn) == EVENTS + EVENTS
+ 
+ 
+diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_088_slot014_escalations.py b/tests/realinfra/safety-detection-lexicon/test_mvp_088_slot014_escalations.py
+index 489e495..820ba5b 100644
+--- a/tests/realinfra/safety-detection-lexicon/test_mvp_088_slot014_escalations.py
++++ b/tests/realinfra/safety-detection-lexicon/test_mvp_088_slot014_escalations.py
+@@ -79,9 +79,12 @@ async def test_mvp_177_on_conflict_infers_the_auto_decision_index(pg_migrated) -
+         assert await conn.fetchval("SELECT escalation_id FROM escalations WHERE correlation_id = $1", turn) == first
+ 
+ 
+-async def test_mvp_088_todays_writer_still_saves_every_escalation(pg_migrated) -> None:
++async def test_mvp_088_todays_writer_still_saves_every_escalation(pg_migrated, monkeypatch) -> None:
+     """The current repository names none of the new columns. Its rows must never collide or be refused:
+     EscalationManager.escalate swallows a failed save, so the crisis record would be lost."""
++    # Without a PHI key, whatever the environment has: also then no row is lost, and no key id is claimed (WS-12.12).
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "")
++    monkeypatch.setattr("solace_security.phi_codec._codec", None)
+     repo, user = PostgresEscalationRepository(pg_migrated.app_pool), uuid.uuid4()
+     records = [EscalationRecord(user_id=user, crisis_level="CRITICAL", reason="synthetic") for _ in range(2)]
+     for record in records:
+diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py b/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py
+new file mode 100644
+index 0000000..073d918
+--- /dev/null
++++ b/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py
+@@ -0,0 +1,324 @@
++"""MVP-089 (WS-12.12) on a real Postgres: ``escalations.reason`` is ciphertext, and an erasure keeps the crisis record
++under a pseudonym (D-24) while every other safety row of the user goes."""
++from __future__ import annotations
++
++import uuid
++from datetime import UTC, datetime
++from decimal import Decimal
++from typing import Any
++
++import pytest
++import pytest_asyncio
++from structlog.testing import capture_logs
++
++from services.safety_service.src.domain.crisis_detector import CrisisDetector, DetectionResult
++from services.safety_service.src.domain.escalation import (
++    REASON_UNAVAILABLE,
++    EscalationManager,
++    PostgresEscalationRepository,
++)
++from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
++from services.safety_service.src.events import SafetyEventPublisher
++from services.safety_service.src.infrastructure.gdpr import (
++    SafetyClinicalTablesEraser,
++    build_user_data_erasure,
++)
++from solace_common.enums import CrisisLevel as L
++from solace_common.request_context import acting_as_user
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.gdpr.consumer import handle_user_deleted
++from solace_security.phi_codec import (
++    PHIDecryptError,
++    crisis_pseudonym,
++    get_phi_codec,
++    reset_phi_codec,
++)
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++SERVICE = "safety-service"
++FIELD = "escalations.reason"
++REASON = "auto:CRITICAL:suicidal_ideation"
++K1, K2 = "ab" * 32, "cd" * 32
++_NOW = datetime.now(UTC)
++
++
++@pytest.fixture(autouse=True)
++def _codec(monkeypatch):
++    _use_key(monkeypatch, "test-k1", K1)
++    yield
++    reset_phi_codec()
++
++
++def _use_key(monkeypatch, key_id: str, key: str, retired: str = "") -> None:
++    """Start over with this key, as a restarted service does."""
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", key)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", key_id)
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
++    monkeypatch.setenv("ENCRYPTION_RETIRED_KEYS_JSON", retired)
++    reset_phi_codec()
++
++
++@pytest.fixture
++def manager(pg_migrated) -> EscalationManager:
++    return EscalationManager(repository=PostgresEscalationRepository(pg_migrated.app_pool))
++
++
++async def _decide(manager: EscalationManager, user: uuid.UUID, turn: uuid.UUID, level: str = "CRITICAL"):
++    return await manager.record_decision(
++        user_id=user, session_id=uuid.uuid4(), crisis_level=level, categories=["suicidal_ideation"],
++        correlation_id=turn, source="auto")
++
++
++async def _row(pg_migrated, turn: uuid.UUID) -> dict[str, Any]:
++    [row] = await pg_migrated.superuser_fetch("SELECT * FROM escalations WHERE correlation_id = $1", turn)
++    return dict(row)
++
++
++async def _purge_nothing(user_id: str) -> int:
++    return 0
++
++
++def _erasure(manager: EscalationManager, purge=_purge_nothing):
++    return build_user_data_erasure(escalation_repo=manager._repository, clinical_tables=SafetyClinicalTablesEraser(),
++                                   purge_in_memory=purge)
++
++
++# ------------------------------------------------------------------------------------------ ciphertext at rest
++
++
++async def test_mvp_089_reason_is_ciphertext_at_rest(pg_migrated, manager) -> None:
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn)
++    row = await _row(pg_migrated, turn)
++    assert row["reason"].startswith("enc:v1:") and row["encryption_key_id"] == get_phi_codec().active_key_id == "test-k1"
++    [record] = await manager.get_active_escalations(user)
++    assert record.reason == REASON
++
++
++async def test_mvp_089_a_raised_row_and_old_rows_survive_a_key_rotation(pg_migrated, manager, monkeypatch) -> None:
++    user, turn, old = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn, "HIGH")
++    await _decide(manager, user, old)
++    _use_key(monkeypatch, "test-k2", K2, retired=f'{{"test-k1": "{K1}"}}')
++    assert {r.reason for r in await manager.get_active_escalations(user)} == {REASON, "auto:HIGH:suicidal_ideation"}
++    _, changed = await _decide(manager, user, turn)
++    row = await _row(pg_migrated, turn)
++    assert changed and row["encryption_key_id"] == "test-k2" and row["reason"].startswith("enc:v1:test-k2:")
++    assert (await _row(pg_migrated, old))["encryption_key_id"] == "test-k1"
++    assert {r.reason for r in await manager.get_active_escalations(user)} == {REASON}
++
++
++async def test_mvp_089_a_stored_reason_that_cannot_be_read_never_holds_up_a_page(pg_migrated, manager, monkeypatch) -> None:
++    """The raise of a turn reads its row. It writes a new reason, so it does not need the old one."""
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn, "HIGH")
++    _use_key(monkeypatch, "test-k2", K2)  # the old key is lost
++    with pytest.raises(PHIDecryptError):
++        await manager.get_active_escalations(user)
++    record, changed = await _decide(manager, user, turn, "HIGH")
++    assert changed is False and record.correlation_id == turn
++    record, changed = await _decide(manager, user, turn)
++    assert changed is True and record.reason == REASON
++    assert get_phi_codec().decrypt((await _row(pg_migrated, turn))["reason"], field=FIELD, owner_id=user) == REASON
++
++
++# ------------------------------------------------------------------------------------------ the crisis path
++
++
++class _Detector(CrisisDetector):
++    async def detect(self, content, **kwargs):
++        return DetectionResult(crisis_detected=True, crisis_level=L.CRITICAL, risk_score=Decimal("0.85"),
++                               categories=["suicidal_ideation"], trigger_indicators=["suicidal_ideation"],
++                               detection_layers_triggered=[1])
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(pg_migrated):
++    yield await start_service_event_plane(SERVICE, pool=pg_migrated.app_pool, strict=False, use_mock=True)
++    await shutdown_service_event_plane(SERVICE)
++
++
++@pytest.fixture
++def service(manager, plane) -> SafetyService:
++    service = SafetyService(SafetyServiceSettings(), _Detector(), manager, SafetyEventPublisher(plane=plane))
++    service._record_timeout_seconds = 20.0  # a loaded machine
++    return service
++
++
++async def _outbox(pg_migrated, turn: uuid.UUID) -> list[dict[str, Any]]:
++    return [dict(row) for row in await pg_migrated.superuser_fetch(
++        "SELECT event_type, event_payload::text AS payload FROM event_outbox "
++        "WHERE event_payload->'metadata'->>'correlation_id' = $1", str(turn))]
++
++
++async def test_mvp_089_the_message_is_in_no_row_and_no_log_line(pg_migrated, service) -> None:
++    user, turn, text = uuid.uuid4(), uuid.uuid4(), "synthetic-marker-message"
++    with capture_logs() as logs:
++        await service.check_safety(user, None, text, "pre_check", turn_id=turn)
++    events = await _outbox(pg_migrated, turn)
++    assert len(events) == 3 and logs
++    assert text not in str(await _row(pg_migrated, turn)) + str(events) + str(logs)
++
++
++async def test_mvp_089_a_broken_codec_still_records_and_pages(pg_migrated, service, monkeypatch) -> None:
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    _use_key(monkeypatch, "test-k1", "")
++    with capture_logs() as logs:
++        await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    assert service.pending_record_retries() == 0
++    row = await _row(pg_migrated, turn)
++    assert (row["reason"], row["encryption_key_id"], row["crisis_level"]) == (REASON_UNAVAILABLE, None, "CRITICAL")
++    assert row["categories"] == ["suicidal_ideation"]
++    assert "safety.escalation.triggered" in {event["event_type"] for event in await _outbox(pg_migrated, turn)}
++    assert "escalation_reason_not_encrypted" in {line["event"] for line in logs if line["log_level"] == "critical"}
++
++
++# ------------------------------------------------------------------------------------------ the erasure
++
++
++async def test_mvp_089_erasure_completes_and_pseudonymizes(pg_migrated, manager) -> None:
++    user, other = uuid.uuid4(), uuid.uuid4()
++    turns, other_turn = [uuid.uuid4(), uuid.uuid4()], uuid.uuid4()
++    for turn in turns:
++        await _decide(manager, user, turn)
++    await _decide(manager, other, other_turn)
++    await pg_migrated.superuser_fetch(  # a row from before this task can hold one
++        "UPDATE escalations SET context = '{\"turn\": 1}'::jsonb WHERE correlation_id = $1", turns[0])
++    before, other_before = {turn: await _row(pg_migrated, turn) for turn in turns}, await _row(pg_migrated, other_turn)
++
++    with acting_as_user(user):
++        report = await _erasure(manager).erase(str(user))
++    assert report.complete is True and report.deleted["escalations"] == 2
++
++    pseudonym = crisis_pseudonym(user)
++    assert await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE user_id = $1", user) == []
++    changed = {"user_id", "session_id", "context", "reason", "pseudonymized_at"}
++    for turn in turns:
++        row = await _row(pg_migrated, turn)
++        assert (row["user_id"], row["session_id"]) == (pseudonym, None) and row["pseudonymized_at"] is not None
++        [context] = await pg_migrated.superuser_fetch(
++            "SELECT context::text AS text FROM escalations WHERE correlation_id = $1", turn)
++        assert context["text"] == "{}"
++        assert row["categories"] == ["suicidal_ideation"]
++        assert {k: v for k, v in row.items() if k not in changed} == {
++            k: v for k, v in before[turn].items() if k not in changed}
++        assert get_phi_codec().decrypt(row["reason"], field=FIELD, owner_id=pseudonym) == REASON
++        with pytest.raises(PHIDecryptError):
++            get_phi_codec().decrypt(row["reason"], field=FIELD, owner_id=user)
++    assert await _row(pg_migrated, other_turn) == other_before
++    assert {r.reason for r in await manager.get_active_escalations(pseudonym)} == {REASON}
++
++    stamped = await _row(pg_migrated, turns[0])
++    assert (await _erasure(manager).erase(str(user))).deleted["escalations"] == 0
++    assert await _row(pg_migrated, turns[0]) == stamped
++
++
++async def test_mvp_089_a_repeated_attempt_after_the_erasure_is_the_same_turn(pg_migrated, manager) -> None:
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn, "HIGH")
++    await manager._repository.pseudonymize_user(user)
++    record, changed = await _decide(manager, user, turn, "HIGH")
++    assert (record.user_id, changed) == (crisis_pseudonym(user), False)
++    record, changed = await _decide(manager, user, turn)
++    row = await _row(pg_migrated, turn)
++    assert changed is True and record.user_id == row["user_id"] == crisis_pseudonym(user)
++    assert get_phi_codec().decrypt(row["reason"], field=FIELD, owner_id=row["user_id"]) == REASON
++    assert await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE user_id = $1", user) == []
++
++
++async def test_mvp_089_an_unreadable_reason_does_not_stop_the_erasure(pg_migrated, manager, monkeypatch) -> None:
++    user, lost, good = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, lost)
++    _use_key(monkeypatch, "test-k2", K2)  # the key of the first row is lost
++    await _decide(manager, user, good)
++    assert await manager._repository.pseudonymize_user(str(user)) == 2
++    reasons = {r.correlation_id: r.reason for r in await manager.get_active_escalations(crisis_pseudonym(user))}
++    assert reasons == {lost: REASON_UNAVAILABLE, good: REASON}
++
++
++async def test_mvp_089_a_broken_codec_stops_the_erasure_and_changes_nothing(pg_migrated, manager, monkeypatch) -> None:
++    """The key comes back; a reason that was thrown away does not. The erasure is tried again."""
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn)
++    before = await _row(pg_migrated, turn)
++    _use_key(monkeypatch, "test-k1", "")
++    with pytest.raises(Exception, match="ENCRYPTION_"):
++        await manager._repository.pseudonymize_user(user)
++    assert await _row(pg_migrated, turn) == before
++
++
++_CLINICAL: dict[str, dict[str, Any]] = {
++    "safety_assessments": {"encryption_key_id": "none", "assessment_type": "SYNTHETIC", "risk_level": "LOW",
++                           "assessed_at": _NOW},
++    "safety_plans": {"encryption_key_id": "none", "effective_from": _NOW},
++    "safety_events": {"severity_level": 1, "event_type": "synthetic"},
++    "contraindication_checks": {"severity_level": 1, "event_type": "synthetic", "check_type": "synthetic",
++                                "subject_identifier": "synthetic", "contraindications_found": False,
++                                "risk_assessment": "LOW", "recommended_action": "none", "checked_at": _NOW,
++                                "checked_by_system": "test", "check_version": "1"},
++    "risk_factors": {"encryption_key_id": "none", "factor_type": "synthetic", "factor_description": "synthetic",
++                     "severity_level": 1, "identified_at": _NOW},
++}
++
++
++async def _seed_clinical(pg_migrated, user: uuid.UUID) -> None:
++    await pg_migrated.superuser_fetch(
++        "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++        "VALUES ($1, $2, $2, 'none', $3, 'synthetic', 'Synthetic')", user, _NOW, f"{user}@test.invalid")
++    with acting_as_user(user):
++        for table, columns in _CLINICAL.items():
++            row = {"id": uuid.uuid4(), "user_id": user, "created_at": _NOW, "updated_at": _NOW, **columns}
++            if table == "safety_assessments":
++                assessment = row["id"]
++            elif table == "risk_factors":
++                row["assessment_id"] = assessment
++            names, params = ", ".join(row), ", ".join(f"${i}" for i in range(1, len(row) + 1))
++            async with ConnectionPoolManager.acquire("default") as conn:
++                await conn.execute(f"INSERT INTO {table} ({names}) VALUES ({params})", *row.values())  # noqa: S608
++
++
++async def _clinical_rows(pg_migrated, user: uuid.UUID) -> dict[str, int]:
++    return {table: (await pg_migrated.superuser_fetch(
++        f"SELECT count(*) AS n FROM {table} WHERE user_id = $1", user))[0]["n"] for table in _CLINICAL}  # noqa: S608
++
++
++async def test_mvp_089_a_deleted_user_leaves_only_pseudonymized_records(pg_migrated, service, plane) -> None:
++    """``user.deleted`` through the consumer of IF-16: every table, the memory and the event rows, and the report."""
++    user, other, turn = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
++    for uid in (user, other):
++        await _seed_clinical(pg_migrated, uid)
++    await service.check_safety(user, uuid.uuid4(), "synthetic", "pre_check", turn_id=turn)
++    event = UserDeletedKafkaEvent(user_id=user, metadata=EventMetadata(source_service="user-service"))
++
++    report = await handle_user_deleted(
++        event, plane=plane, service_name=SERVICE, purge_caches=service.purge_user,
++        erasure=_erasure(service._escalation_manager, service.purge_user_count))
++
++    assert report is not None and report.erasure_request_id == event.metadata.correlation_id
++    stores = dict(report.stores)
++    stores.pop("event_tables")
++    assert stores.pop("safety_in_memory_state") > 0
++    assert stores == {"safety_assessments": 1, "safety_plans": 1, "safety_events": 1, "contraindication_checks": 1,
++                      "escalations": 1}
++    assert set((await _clinical_rows(pg_migrated, user)).values()) == {0}  # risk_factors went with its assessment
++    assert set((await _clinical_rows(pg_migrated, other)).values()) == {1}
++    assert (await _row(pg_migrated, turn))["user_id"] == crisis_pseudonym(user)
++    await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", user)  # no RESTRICT row is left
++    # cleanup of the other user
++    for table in ("safety_events", "contraindication_checks"):
++        await pg_migrated.superuser_fetch(f"DELETE FROM {table} WHERE user_id = $1", other)  # noqa: S608
++    await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", other)
++
++
++@pytest.mark.parametrize("caller", ["nobody", "other_user"])
++async def test_mvp_089_the_clinical_tables_are_erased_for_any_caller(pg_migrated, manager, caller) -> None:
++    user = uuid.uuid4()
++    await _seed_clinical(pg_migrated, user)
++    with acting_as_user(uuid.uuid4() if caller == "other_user" else None):
++        report = await _erasure(manager).erase(str(user))
++    assert report.total_deleted == 4
++    assert set((await _clinical_rows(pg_migrated, user)).values()) == {0}
++    await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = $1", user)
