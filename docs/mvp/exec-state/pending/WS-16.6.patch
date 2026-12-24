@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.6-report.md b/docs/mvp/exec-state/reports/WS-16.6-report.md
 new file mode 100644
-index 0000000..53dc34c
+index 0000000..bb84883
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.6-report.md
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,124 @@
 +# WS-16.6 report: CRISIS is server-side and lasts for the crisis watch; a crisis turn asks the safety question
 +
 +Covers MVP-122, MVP-123. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `bd865354b404530d59f89c23900f11407395b6b9`; the head tree
@@ -108,7 +108,13 @@ index 0000000..53dc34c
 +
 +**Regression:**
 +
-+@@REG@@
++| Suite | Result |
++|---|---|
++| new file | 60 cases, all green inside the diagnosis suite |
++| `services/diagnosis_service/tests` | 2919 passed |
++| vignette, event flow, `tests/contracts` | 118 passed, 6 xfailed (as before) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| lint gate, import roots | 18 passed |
 +
 +**Proposed rulings**
 +

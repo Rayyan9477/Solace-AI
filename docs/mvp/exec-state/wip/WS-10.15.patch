@@ -1,0 +1,1098 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
+new file mode 100644
+index 0000000..a1bc485
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
+@@ -0,0 +1,222 @@
++# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
++
++Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
++Crisis phrases are cited by test id only.
++
++## What it does
++
++- `create_checkpointer` opens `OwnerBoundPostgresSaver`: every channel value (the plain strings and numbers too, which the library writes inline) is an IF-13
++  envelope bound to the acting user. Strict refuses to start without it. Dev falls back to memory with a WARNING and never writes plaintext to Postgres.
++- One checkpoint for each turn (`durability="exit"`), also for a turn that fails or times out. History is capped at 200 messages.
++- `CheckpointJanitor` runs at start-up and then hourly: idle threads go after 30 days, and only the newest checkpoint of a thread stays.
++- `delete_threads` erases a thread from all three tables, also an unsaved crisis watch. `get_thread_messages` answers its owner only.
++
++## Files
++
++- New: `services/orchestrator_service/src/langgraph/checkpointer.py`, `services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py` (59 cases, 64 after fix round 1),
++  `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py` (18 cases, 34 after fix round 1)
++- Changed: `services/orchestrator_service/src/langgraph/graph_builder.py`, `state_schema.py`
++- Set-up only, every assertion kept: `tests/test_mvp_016_runtime_adoption.py` (`_FakeRuntime.phi_codec`), `tests/test_mvp_019_crisis_watch.py` (one `ainvoke`
++  stub accepts keyword options)
++
++## RED
++
++- Unit file: `ImportError: cannot import name 'checkpointer'`. Real-infra file: `ModuleNotFoundError: No module named '...langgraph.checkpointer'`.
++- `add_messages` returned 201 entries.
++- Both files failed at import, so no single case was seen red. 24 mutants of the new code stand in for that. All were killed; one (a failed start leaves its pool
++  open) survived at first and is killed by an assertion added for it.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| unit file, final code | 59 passed |
++| real-infra file, final code | 18 passed |
++| `tests/realinfra/orchestrator-graph-crisis` | 26 passed, and 26 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6874 passed, 1 xfailed, 3 failed (below) |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed (below) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/migrations` | 141 passed |
++| `test_mvp_042_notification_env.py`, `test_mvp_008_git_visibility.py` | 124 passed, 4 skipped, 1 failed (below) |
++
++After these suites only a docstring, the type of one constant, the two set-ups above and one test query changed. The full orchestrator suite was not run again;
++the unit and real-infra files and the files with failures were.
++
++- Orchestrator, 3 failed: one was the `ainvoke` stub above, now fixed. Two are wall-clock cases at a load of about 20
++  (`test_mvp_161_guard_different_threads_still_run_concurrently`, `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`); both passed in a second run.
++- **Edge contracts, 3 failed, not from this task:** `test_mvp_160_ready_and_refused_chat.py` starts the service without `ENCRYPTION_*`, and since WS-04.8 `/ready` is
++  then 503 for `phi_codec`. One of the 3 was run on the base code and fails with the same assertion. In a scratch copy with a synthetic key and `phi_codec` added
++  to `CRITICAL`, all 3 pass; there the real service process uses the durable checkpointer, with Postgres and Kafka paused in turn.
++- `test_mvp_008...[.venv/x]`: `.venv` is a symlink in this worktree, which git refuses. Not a code failure.
++
++## Rulings (proposed; those of W2-readiness are applied as written)
++
++1. Strict also refuses a checkpoint row with a plain inline channel value - somebody else wrote it, and it would skip the encryption - cost if wrong: a checkpoint
++   written by the plain library saver is unreadable; none exists.
++2. The envelope field is `orchestrator_checkpoint`, not `table.column` - the brief names it, and the serializer does not know the table - cost if wrong: a value can
++   be moved between threads of the same user by somebody who can write to the database.
++3. The names of channels and nodes stay readable in `checkpoints` - the library joins on them in SQL - cost if wrong: see concern 1.
++4. The janitor's deletes have a statement timeout of 300 s, not 10 s - a first clean-up of a large table would never end - cost if wrong: one connection of four is
++   busy for longer.
++5. `delete_threads` raises for a single string - it would look for threads named by its letters, delete nothing and report success - cost if wrong: none.
++6. A thread that has messages but no owner is refused to everybody - fails closed - cost if wrong: such a thread cannot be shown.
++
++## Concerns
++
++1. **The database shows that a thread had a crisis.** `versions_seen` and `channel_versions` hold node names in clear, among them `branch:to:crisis_handler`, beside
++   the thread id, and a WebSocket thread id contains the user id. Only a database login can read it. Needs an owner: neutral node names, or a keyed hash of the
++   thread id.
++2. With Postgres down, an ordinary turn ends in `graph_error` after 6 s (two waits of 3 s, or up to 4 s each when the pool has idle connections; measured in fix round 1 with a paused container. Before that round it took
++   the whole turn timeout of 20 s). A crisis turn is still answered in under 3 s (tested).
++3. A process that dies during a turn loses that turn's messages and a crisis watch that it started; the checkpoint is written at the end.
++4. Until WS-11.7 (read in `api.py`, not tested here), a foreign thread id gives an empty 200 on `/history` instead of 403, and on `/chat` a new thread with the "unverified" code instead of a refusal.
++   No text leaks. **The owner's own thread is an empty 200 too** when the key is lost, the checkpoint is damaged or Postgres is down: `get_conversation_history` swallows
++   every exception. The in-memory saver could not fail like that, so this task makes the case reachable; `api.py` belongs to WS-11.7.
++
++## Hand-offs
++
++- Controller or WS-04.8: in `tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py` add synthetic `ENCRYPTION_MASTER_KEY`,
++  `ENCRYPTION_KEY_ID` and `ENCRYPTION_SEARCH_HASH_SALT` to `_environment`, and `phi_codec` to `CRITICAL`.
++- WS-11.7: use `get_thread_messages`. Ask the thread registry first whose thread it is, and refuse a foreign thread there. After that check answer **every** failure of
++  the read (`CheckpointAccessError`, `PoolTimeout`, `psycopg.Error`) with a 5xx: never an empty 200, never "thread not found". The class cannot tell a foreign thread
++  from a lost key, because the cipher binds the owner. It is not a `ValueError`. Never expose `delete_threads`.
++- WS-11.18: `delete_threads` needs no user, but `list_threads` does. It raises when a deletion fails and can be repeated.
++- WS-10.15: a run now writes one checkpoint, at its end. `aupdate_state` writes another one, which the janitor prunes.
++- WS-09.15: the adopter import is in place. WS-09.8: a retired key must stay for at least the TTL (30 days), and longer for threads in use, because nothing rewrites
++  a stored value that a turn does not change.
++- WS-11.18: the janitor leaves the `orchestrator_threads` row of an idle thread.
++- WS-03 or WS-11.3: the shutdown has two more steps (`checkpoint_janitor`, `checkpointer`), of at most 5 s each.
++
++## Not verified
++
++- No full stack, no strict boot, no TLS connection of the new pool to a real server (only its connection string is tested), no E2E tier. No large tables.
++- Two orchestrator processes on one thread: turns are serialized for each process only, as before.
++
++## Fix round 1
++
++All 8 findings are closed; none is disputed. Concerns 2 and 4 and the WS-11.7 hand-off above are corrected in place.
++
++| Finding | Change | Test that was red, or mutant that is now killed |
++|---|---|---|
++| CRITICAL-1, DB-1 | Every connection of the pool is a `_BoundedConnection`: each wait for the server ends after 12 s (the pool's check: 1 s; a janitor statement: 302 s) by shutting the socket down, which also ends psycopg's second wait after a cancellation (corrected in fix round 3: up to 5 s later when the whole server is silent). `tcp_user_timeout` is 10 s | silent idle connection (20.0 s, `turn_timeout`), connection that goes silent in a statement, with and without a cancelled turn (the next thread got `turn_timeout`), paused container (20.0 s) |
++| CRITICAL-2 (a) | A checkpoint row names the values that were stored with it (`sealed_channels`). A missing one, or a row without the list, is a `CheckpointAccessError`; the turn then counts as watched | `DID NOT RAISE`, 3 cases |
++| CRITICAL-2 (b), DB-2 | The janitor deletes idle threads one by one, under the builder's thread lock, and checks the age again there. A thread in use is left for the next run | janitor of `from_runtime` during a turn: `personality_style` was `{}` |
++| CRITICAL-3 | Report, hand-off and the docstring of `get_thread_messages` | text only; `api.py` is not a file of this task |
++| SPEC-1 | `from_runtime` in strict asks for `verify-full` | mutant without `environment=`: killed |
++| SPEC-2 | The database "opens" in the strict cases, each case asserts its reason, and a control with nothing missing starts | mutants `if True:` and without `uses_postgres`: killed |
++| SPEC-3 | Behaviour tests: wait for a connection, a backend that the server terminated, the limit of the check | each removal alone: killed |
++
++**Also found, same class:** the pool waited twice as long after each failed attempt to connect, for up to 300 s, so turns went on failing after an outage. It now stops
++after 10 s (`open_timeout_seconds`) and the next turn connects at once. The outage test was red before. A start still waits 10 s for a late database.
++
++The fix differs from the proposed one in two points. The socket is shut down, not closed (`pgconn.finish()`): the event loop still watches its number, which another
++connection could get. The limit sits on the connection and not in `_cursor`, so the check, the saver, the janitor and the start are all covered.
++
++**RED:** 13 of the first 15 new or changed real-infra cases failed on the old code. Four of these failed only on a name that did not exist (`thread_lock`, `_free_thread_lock`, two
++constants), and the two guards of SPEC-3 were green, as expected; mutants cover them. The outage case was red on its own, the late start is a control.
++**Mutants:** 17 on a scratch copy; 16 killed. One (the idle step leaves the blobs) was equivalent, because a later step deletes them, so that code was removed.
++
++**GREEN and regression, final code**
++
++| Suite | Result |
++|---|---|
++| unit file | 64 passed |
++| real-infra file (34 cases) and `tests/realinfra/orchestrator-graph-crisis` | 42 passed, and 42 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6881 passed, 1 xfailed, 1 failed: the wall-clock case `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`; its file alone: 157 passed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (see above). With them, in a scratch copy with this code: the 3 pass |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Measured:** Postgres paused: an ordinary turn takes 6.0 s. Silent idle connection: the first turn takes 1.1 s and is not degraded. Connection lost in a statement: every
++thread waits up to 12 s once, then goes on (up to 17 s when that turn is cancelled and the whole server is silent, see fix round 3).
++
++**Rulings (proposed)**
++
++7. A row without the list of its values is refused, outside strict too - nothing else writes these tables - cost if wrong: a dev database from before this round must be emptied.
++8. The janitor skips a thread in use instead of waiting for it - it is not idle any more - cost if wrong: such a thread is deleted an hour later.
++
++**Concerns**
++
++- The thread lock is per process. With two orchestrators at once (a rolling start), the janitor of one can still delete an idle thread in the seconds in which the other
++  resumes it. The thread is then refused as damaged, instead of losing values without a sign. The accepted ruling is one replica.
++- With Postgres down, turns queue on the saver's one lock, 3 to 4 s for each read (up to 9 s for a cancelled one, ruling 9), so many turns at once reach `turn_timeout`. Crisis replies do not wait for it.
++- Not verified: `tcp_user_timeout` itself (only that it is set), and the limit on a TLS connection.
++
++## Fix round 2
++
++The one finding (R1-DB-1) is closed, not disputed. The defect class is "a cancellation is lost in the checkpoint connection, so given-up work goes on". It had two causes:
++
++| Cause | Change in `checkpointer.py` | Test that was red |
++|---|---|---|
++| The socket shutdown ends psycopg's second wait with an `OperationalError`, which replaced the `CancelledError` (the finding) | `_BoundedConnection.wait` raises `CancelledError` for a psycopg error in a cancelled task | `..._goes_silent_in_a_statement_is_given_up[True]`: the chat node ran for the given-up turn (`1 == 0`) |
++| Same cause, other victim: the janitor took it for a failed run and went on after it was stopped | the same | new: `..._a_janitor_that_is_stopped_while_its_connection_is_silent_ends` |
++| Also found: `psycopg_pool` takes a **cancelled check** for a failed one and goes on with another connection. A turn whose deadline passed in that second also ran the graph | `_CheckpointPool.getconn` gives the connection back and raises `CancelledError`; a `PoolTimeout` after a cancellation too | new: `..._given_up_while_its_connection_is_checked_is_over[True]` (the graph ran) and `[False]` (the step ended with `PoolTimeout`, not cancelled) |
++
++The tests check that the chat node did not run, that the thread holds nothing of the given-up turn, that the step ended as cancelled, and that the pool has all its connections back.
++In the unit file only the name of the patched pool class changed (`_CheckpointPool`), so that its guard still guards.
++
++**Mutants** (scratch copy): 5 of 5 killed (`wait` never / always converts; `getconn` without the check after, without the conversion, without giving the connection back).
++
++**GREEN and regression, final code**
++
++| Suite | Result |
++|---|---|
++| unit file; real-infra file (37 cases) with the rest of `tests/realinfra/orchestrator-graph-crisis` | 64 passed; 45 passed, and 45 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6882 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (hand-off above, still open). With them, in a scratch copy with this code: the 3 pass |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Ruling (proposed)**
++
++9. (Corrected in fix round 3.) A turn that is cancelled while it waits for the server may hold the saver's lock for longer than one that is not:
++   - while its connection is checked: about 4 s as long as new connections to Postgres work or are refused; **up to about 9 s when the whole server is silent**;
++   - in a statement: 12 s, or **up to about 17 s when the whole server is silent**.
++
++   The reason is psycopg: it first tries to cancel the query over a new connection, for up to 5 s, and neither our limits nor the pool's 3 s cut that short - to shorten it would mean
++   overriding private methods of psycopg and its pool - cost if wrong: the other threads wait that long once. The wait has an end, the cancelled turn's own reply is on time, and
++   crisis replies do not use this lock. Later work on timeouts must start from 9 s and 17 s, not from 3 s and 12 s.
++
++**Concerns**
++
++- In the first mutant run the two "Postgres paused" cases failed once each, under two different mutants, at a load of about 13. The reason was not recorded. Neither failed again, with the
++  same mutants or in any of the 11 runs of the final code (load up to 26). They have wall-clock limits, so load is likely, but that is not proven.
++- Not verified: the same cases on a TLS connection.
++
++## Fix round 3
++
++Both findings (R2-MINOR-1, R2-DB-1) are closed. They are one defect: ruling 9 gave a bound that does not hold when the whole server is silent. The defect class is "a stated
++limit leaves out psycopg's 5 s attempt to cancel", so every limit in this report was checked. The two proposed corrections (5 s, 6 s) are too low as well: they cover a cancellation in the first
++check only. No behaviour changed; in `checkpointer.py` only the docstring of `_BoundedConnection` did.
++
++**Measured, Postgres paused, how long one call holds the saver's lock**
++
++| The call is | not cancelled | cancelled | most it can be |
++|---|---|---|---|
++| in its first check, one connection in the pool | 3.0 s | 5.6 s, 6.0 s (cancelled after 0.5 s, 0.95 s) | 6 s |
++| in a later check, four idle connections | 4.0 s | 7.7 s, 8.2 s, 8.1 s (after 1.6 s, 2.0 s, 2.95 s) | 9 s: a check may start just before the pool's 3 s are over, lasts 1 s, plus 5 s |
++| in a statement | 12.0 s | 12.0 s, 16.1 s (after 6 s, 11 s) | 17 s: 12 s plus 5 s |
++
++Corrected in place: ruling 9, concern 2, and in fix round 1 the table, "Measured" and the concern on turns that queue.
++
++**RED:** new real-infra test `..._a_call_that_is_given_up_while_postgres_is_paused_ends[check, statement]`. With the limits as the report stated them (3 s and 12 s, plus 1 s of slack) both cases failed:
++`8.04 < 4` and `16.06 < 13`. The limits were wrong, not the code, so GREEN is the same test with 9 s and 17 s.
++
++**Also found:** in one run two "paused" cases failed (one new, one old) because Docker answered `OCI runtime pause failed: unable to freeze`, a set-up error of the container runtime under load. The Docker log has the
++same error from earlier today, so it probably explains the unexplained failures in the concern of fix round 2; that is not proven. The three tests that pause Postgres now share a helper that
++asks again on exactly this error. No assertion changed.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `tests/realinfra/orchestrator-graph-crisis`, final code (39 cases of this task) | 47 passed |
++| unit file | 64 passed |
++| `services/orchestrator_service/tests` | 6882 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (hand-off above, still open) |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Not verified in this round:** `LANGGRAPH_STRICT_MSGPACK=true`, and the 3 edge-contract cases with `ENCRYPTION_*` (both passed in round 2, and no executable code changed). A host that drops packets, instead
++of a paused container, was not tried here. The retry of the pause was not seen at work: Docker did not refuse in the last run.
+diff --git a/docs/mvp/exec-state/reports/WS-10.14-report.md b/docs/mvp/exec-state/reports/WS-10.14-report.md
+new file mode 100644
+index 0000000..471da34
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.14-report.md
+@@ -0,0 +1,409 @@
++# WS-10.14: progress updates reach therapy
++
++Covers MVP-165. The base and head trees are `WS-10.14:base` and `WS-10.14:head` in `snapshots.log`. No git writes. **Held patch**,
++stacked on WS-10.2 to WS-10.8 and WS-10.11.
++
++## What it does
++
++The agents of a progress update, before PERSONALITY is added and `max_parallel_agents` cuts the end:
++
++| | steady | deteriorating |
++| --- | --- | --- |
++| no active treatment, or diagnosis agent off | therapy, chat | therapy, emotion, chat |
++| active treatment | therapy, diagnosis | therapy, diagnosis, emotion |
++| therapy agent off | chat | emotion, chat |
++
++- Deteriorating: whole words (worse and worsen with their forms, hopeless, hopelessness, can't / cannot / can not / cant cope),
++  either apostrophe.
++- The final intent decides, after the LLM. A crisis still goes to the safety agent alone. Other intents keep their row.
++- A treatment is active when `therapy_session_id` is not empty; an empty dict counted before.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/supervisor.py`
++- `services/orchestrator_service/tests/test_mvp_165_progress_routing.py` (new, 59 cases)
++- `services/orchestrator_service/src/langgraph/aggregator.py` (added by the controller, "Closing round 1" and 2)
++- `services/orchestrator_service/tests/test_progress_reply.py` (new, 71 cases, "Closing round 1" and 2)
++
++## RED (base code, routing)
++
++56 failed, 2 passed. 27 of the failures are the missing `deteriorating` argument and 20 the missing helper. The other 9 are wrong routes:
++
++- a progress message without a plan, and a deteriorating one, went to `[CHAT, PERSONALITY]`;
++- a treatment without a session went to therapy and diagnosis;
++- the node with a plan and a deteriorating message left out emotion.
++
++The two that passed are guards: the brief's third test (active treatment), as the readiness file says, and a crisis found by the LLM.
++
++19 mutations on a `cp -r` copy (removed). The two word-boundary ones survived first; sharper negative cases (59 in
++total now, written after the code) catch them, and the second run caught all 19.
++
++## GREEN and regression (routing; the last run is in "Closing round 2")
++
++| Suite | Result |
++| --- | --- |
++| the new file | 59 passed |
++| `services/orchestrator_service/tests` | 6866 passed, 1 xfailed (was there before) |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/integration/test_crisis_flow.py` | 64 passed, 46 failed: only the lexicon cases that wait for WS-12.3 |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++## What the user reads, and the merge condition
++
++A progress update without a crisis now shows a real reply before a canned one. When things get worse, the emotion reply follows the first real
++reply, or leads when therapy fell back ("Closing round 1"). It never speaks of joy there ("Closing round 2").
++
++**Merge condition: WS-11.8 only.** A therapy service that hangs still costs the whole reply: the client waits up to 3 times 15 s and the turn
++ends at 20 s, so the finished chat and emotion replies are lost. A progress update without a treatment did not call therapy before.
++WS-10.12 is no condition: the aggregator shows the emotion reply whatever its score and takes joy out of it itself, and the tests pass with the
++emotion agent of either lane. WS-11.9 is none either.
++
++## Rulings
++
++Accepted before (W2-readiness): emotion is added for a progress update only. Proposed:
++
++1. With an active treatment and the diagnosis agent off, the route is therapy and chat, not therapy alone - the chat reply still backs up
++   therapy - cost if wrong: one more LLM call.
++2. A negated cue ("no worse") counts as deteriorating - it only adds the emotion agent - cost: the user reads
++   a sympathetic text that was not needed: after the therapy reply, or first when therapy falls back.
++3. The forms of the brief's three cues count too - the progress cues of WS-10.7 have them - cost: none known.
++4. The emotion reply is shown whatever its confidence after **any** first real reply (chat when the therapy agent is off), not only after
++   therapy - it is the same defect - cost: none known.
++5. A first reply that does not fit together with the emotion reply gives up its end, at most half of `max_response_length`, so that the total
++   stays within that limit - the rule says that the emotion reply follows, and a long therapy reply cut it off - cost: **a reply that was shown
++   whole before can lose its end.** This concerns every first reply from about 1,310 (sadness, anxiety) or 1,380 (neutral) up to 1,500
++   characters. It loses up to about 200 characters and the rest of the sentence that the cut falls in, often the closing question or the next
++   step, and nothing marks the cut. A reply over 1,500 was cut before and is cut that much earlier now. The other way, to let the total go up
++   to about 200 characters over the limit, was not taken: the limit is a setting that holds for every reply.
++6. The emotion reply to a progress update never speaks of joy: the aggregator has the emotion agent word it again without the joy it detected,
++   so another detected feeling is answered, or the neutral text is shown - the message says that things get worse, so a joy word is negated or
++   in the past - cost: a message with real joy and a negated cue ("no worse") gets the neutral, kind text.
++
++## Hand-offs
++
++- **Blocking**, WS-11.8: bound a whole agent node at 10 s (its readiness ruling 1). Test here too: a progress update with a hung therapy
++  service still gets the chat or emotion reply.
++- WS-10.12: nothing is open. The joy text on a message that says that things get worse is closed here ("Closing round 2"). An earlier version of
++  this row said that the rule of WS-10.12 does not cover such a message. That was out of date: its final rule (ledger, 2026-12-23T15:29:30)
++  gives the joy text only when every word is in a small closed set, and "worse" is not in it, so it covers the message as well.
++- WS-11.9: write `active_treatment = None` when the session ends or is gone (already in the readiness file, "Work no task owns").
++
++## Not verified
++
++- No real LLM or therapy service: the graph test uses the real supervisor, emotion agent and aggregator, and the real canned therapy text.
++- Deterioration in other words or languages ("I'm slipping", "not getting better") is not seen; those get therapy and chat.
++
++## Fix round 1
++
++**Closed since**, in "Closing round 1"; rounds 1 to 3 are kept as history.
++
++No code or test changed: `supervisor.py` and the test file are as at `WS-10.14:head`. All four findings are right, and none can be fixed in
++the declared files: the aggregator ranks by its own scores, and the readiness file fixes the list.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1: the emotion reply is dropped | closed in "Closing round 1"; then: blocking hand-off with a tested change; Concern and ruling 2 corrected |
++| SPEC-2: the canned therapy text leads | closed in "Closing round 1"; then: same hand-off; the `handoffs.md` row is the controller's |
++| CRITICAL-2: a hung therapy service | report corrected: WS-11.8 is now a merge condition. The code belongs to WS-11.8 |
++
++**Measured**, with whole `run_turn` turns (real supervisor, agents and aggregator; LLM off; therapy, diagnosis and personality calls made to fail):
++
++| Message | Treatment | Ranking | Emotion shown |
++| --- | --- | --- | --- |
++| "it's getting worse and I feel hopeless" | none | therapy 0.95, chat 0.56, emotion 0.504 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.504 | no |
++| the same, therapy up | none | therapy 1.0, chat 0.56, emotion 0.504 | no |
++| "It's getting worse every day" | none | therapy 0.95, chat 0.60, emotion 0.53 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.53 | no |
++
++- So the active-treatment row loses the emotion reply too, and a working therapy service does not help.
++- Hung therapy call, turn limit set to 3 s: `turn_timeout`, all replies lost. The first message still gets the ELEVATED support text with its
++  resources, because the lexicon rates it; a message that it does not rate gets `SAFE_FALLBACK_TEXT` (read in the code, not run).
++
++**The change for the aggregator's owner**, tried in a `cp -r` copy (removed). For a progress update only: a canned reply counts only when
++there is no real one, and the emotion reply follows the first real reply, or leads when therapy fell back. The test below: 7 of 8 fail
++without it, 8 pass with it (two cases added in fix round 2). The orchestrator suite, `test_e2e_graph.py` and
++`test_therapy_flow.py` pass with it (6903 passed, 1 xfailed). With therapy up, the first message also needs the 0.5 of WS-10.12 (tried: then
++the emotion text follows the therapy reply). It does not help with a hung call: the aggregator never runs.
++
++```diff
++@@ -14,6 +14,7 @@
++ from .state_schema import (
++     OrchestratorState,
++     AgentType,
+++    IntentType,
++     ProcessingPhase,
++     AgentResult,
++ )
++@@ -276,7 +277,7 @@
++             has_personality=bool(personality_style),
++         )
++         result = self._perform_aggregation(
++-            agent_results, safety_flags, personality_style
+++            agent_results, safety_flags, personality_style, state.get("intent")
++         )
++         agent_result = AgentResult(
++             agent_type=AgentType.AGGREGATOR,
++@@ -310,9 +311,12 @@
++         results: list[dict[str, Any]],
++         safety_flags: dict[str, Any],
++         personality_style: dict[str, Any],
+++        intent: str | None = None,
++     ) -> AggregationResult:
++         """Perform the aggregation process."""
++         contributions = self._ranker.rank(results)
+++        if intent == IntentType.PROGRESS_UPDATE.value and not safety_flags.get("crisis_detected"):
+++            contributions = self._order_progress_replies(contributions)
++         if not contributions:
++             # Check if we had results but all failed
++             failed_agents = [
++@@ -371,6 +375,22 @@
++             metadata={"result_count": len(results)},
++         )
++ 
+++    @staticmethod
+++    def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:
+++        """
+++        A canned reply counts only when there is no real one.
+++
+++        The supervisor selects EMOTION for a progress update only when things get worse. Its reply then follows the
+++        first real one, or leads when therapy fell back.
+++        """
+++        real = [c for c in contributions if not c.metadata.get("fallback_mode")]
+++        emotion = [c for c in real if c.agent_type == AgentType.EMOTION]
+++        others = [c for c in real if c.agent_type != AgentType.EMOTION]
+++        if not emotion:
+++            return real or contributions
+++        therapy_fell_back = any(c.agent_type == AgentType.THERAPY and c not in real for c in contributions)
+++        return [*emotion, *others] if therapy_fell_back else [*others[:1], *emotion, *others[1:]]
+++
++     def _select_strategy(
++         self,
++         contributions: list[AgentContribution],
++```
++
++`services/orchestrator_service/tests/test_progress_reply.py` (not in this patch: it would be red until the change lands):
++
++```python
++"""A progress update shows a real reply before a canned one, and answers the feeling when things get worse."""
++import pytest
++
++from services.orchestrator_service.src.agents.emotion_agent import emotion_agent_node
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.langgraph.aggregator import Aggregator
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.langgraph.supervisor import SupervisorAgent
++
++WORSE = "It's getting worse every day"
++HOPELESS = "it's getting worse and I feel hopeless"
++BETTER = "I've been getting better since last week"
++PLAN = {"therapy_session_id": "x", "treatment_plan_id": "y"}
++CHAT_REPLY = "Synthetic chat reply about this very message"
++THERAPY_REPLY = "Synthetic therapy reply about this very message"
++CANNED = "Thank you for sharing that with me. It takes courage to open up"
++
++
++def _result(agent, text, confidence, **metadata):
++    return AgentResult(agent_type=agent, success=True, response_content=text, confidence=confidence,
++                       metadata=metadata).to_dict()
++
++
++async def _reply(message, *, therapy_up=False, plan=None, **flags):
++    """The selected agents' results through the aggregator; the services are down unless stated."""
++    state = {**create_initial_state("u", "s", message), "active_treatment": plan}
++    state.update(await SupervisorAgent(llm_client=None).process(state))
++    results = {
++        "therapy": [_result(AgentType.THERAPY, THERAPY_REPLY, 0.85)] if therapy_up
++        else TherapyAgent()._build_fallback_response(message, state["intent"])["agent_results"],
++        "diagnosis": [_result(AgentType.DIAGNOSIS, "Canned diagnosis question for the user", 0.5, fallback_mode=True)],
++        "chat": [_result(AgentType.CHAT, CHAT_REPLY, 0.6)],
++        "emotion": (await emotion_agent_node(state))["agent_results"],
++        "personality": [],
++    }
++    state["agent_results"] = [r for a in state["selected_agents"] for r in results[a]]
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    empathy = results["emotion"][0]["response_content"]
++    return Aggregator().aggregate(state)["final_response"], empathy.split(". ")[0]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++@pytest.mark.parametrize("message", [WORSE, HOPELESS])
++async def test_the_feeling_leads_when_therapy_falls_back(message, plan):
++    reply, empathy = await _reply(message, plan=plan)
++    assert reply.startswith(empathy) and CANNED not in reply
++    assert (CHAT_REPLY in reply) == (plan is None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++async def test_the_feeling_follows_a_real_therapy_reply(plan):
++    reply, _ = await _reply(WORSE, therapy_up=True, plan=plan)
++    assert reply.startswith(THERAPY_REPLY) and "It takes courage to share" in reply
++
++
++@pytest.mark.asyncio
++async def test_a_real_chat_reply_stands_before_the_canned_therapy_text():
++    reply, _ = await _reply(BETTER)
++    assert reply == CHAT_REPLY
++
++
++@pytest.mark.asyncio
++async def test_canned_replies_stay_when_there_is_nothing_else():
++    reply, _ = await _reply(BETTER, plan=PLAN)
++    assert reply.startswith(CANNED)
++```
++
++**Regression** (unchanged code, run again): orchestrator suite 6865 passed, 1 xfailed, 1 failed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The failure is a wall-clock case under load (load average 15),
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`; run again alone, it passes.
++
++## Fix round 2
++
++**All three findings stayed open in this round** (closed in "Closing round 1"). I agree with them, but the code that causes them is `aggregator.py`, which is not a declared file. No code or
++committed test changed, so this round has no RED or GREEN in the patch itself. A test for the reply would stay red here until the
++aggregator changes.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1 | closed in "Closing round 1"; then: needs `aggregator.py`. The report corrections they ask for were made in round 1 |
++| SPEC-2 | closed in "Closing round 1"; then: the same change closes it; the `handoffs.md` row is the controller's (still none) |
++
++Why not in `supervisor.py`: it only picks agents, and the aggregator ranks by its own scores, so order has no effect. Without CHAT, which the
++readiness file requires, the emotion reply to "it's getting worse and I feel hopeless" would still be left out (0.434 is below the 0.5 limit).
++
++**Decision needed** (taken: this task has the files): add `aggregator.py` and `tests/test_progress_reply.py` to this task, or give the change of round 1 to another task and
++hold this patch until it lands. WS-10.15 may not touch `aggregator.py` at all: its readiness section lists it "only if still appending".
++
++**The change of round 1 was checked again**, taken from this report as printed, on a `cp -r` copy (removed). It applies cleanly. The
++test now also runs the message of the findings (two cases more): 7 failed, 1 passed without the change; 8 passed with it.
++
++With the change, all 18 combinations tried of message (two), treatment, therapy up or down, and therapy or diagnosis agent off no longer
++show the canned therapy text. The emotion reply shows in 13. The other 5 are the "hopeless" message with a working therapy service (4) or
++with the therapy agent off (1). With the one-word score of WS-10.12 (0.5) added, it shows in all 18. So **both** changes are needed.
++
++**Regression** (unchanged code): the new file 59 passed; orchestrator suite 6864 passed, 1 xfailed, 2 failed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The two failures are wall-clock cases of `test_mvp_297_rest_chat_contract.py`
++(load average 16 to 19):
++
++- `..._a_refused_batch_of_tiny_messages_is_answered_in_time`: passed when run again with only the other one.
++- `..._a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time`: failed again there (3.9 s against 2.5 s). Then, alone on the copy: base
++  `supervisor.py` failed twice (2.9 s, 2.7 s), this patch passed twice. It replaces `run_turn`, so the supervisor does not run in it.
++
++## Fix round 3
++
++**The defect was still open in this round** (closed in "Closing round 1"), for the reason given in round 2: the reply is dropped in `aggregator.py`, which is not in this round's file list
++either. No code or committed test changed (`supervisor.py`, `aggregator.py` and the test file have the same blob ids as at
++`WS-10.14:fix2-head`), so there is no RED or GREEN for the patch itself. Another round with the same file list will end the same way.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1 | routing kept, as the finding asks. The hand-off is in this report; the ledger row is the controller's |
++| SPEC-2 | no code asked of this task. The ledger row is the controller's |
++| CRITICAL-1 | closed in "Closing round 1"; then: needs `aggregator.py`. Its report corrections were made in round 1 |
++
++**The change of round 1 was run again**, on a `cp -r` copy (removed), taken from this report as printed: 7 failed, 1 passed without it; 8 passed
++with it.
++
++**Row for `handoffs.md`** (no longer needed; I may not edit that file; it has no WS-10.14 row in this worktree):
++
++> - [ ] **Blocking**, WS-10.14 -> `langgraph/aggregator.py` (no owner: give it to WS-10.14 or a new task): for a progress update, a canned reply
++>   counts only when there is no real one, and the emotion reply follows the first real reply, or leads when therapy fell back. The diff and
++>   `tests/test_progress_reply.py` are in `WS-10.14-report.md`, "Fix round 1". Do not merge the WS-10.14 patch before this, WS-10.12 (one
++>   matched word scores 0.5) and WS-11.8 (a whole agent node bounded at 10 s).
++
++**Regression** (unchanged code): the new file 59 passed; orchestrator suite 6866 passed, 1 xfailed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The two wall-clock cases that failed in round 2 passed.
++
++## Closing round 1
++
++The controller added `aggregator.py` and `tests/test_progress_reply.py` to the task. All three findings are closed.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1 | **closed**: the emotion reply is shown on every deteriorating progress update, with or without a treatment, therapy up or down |
++| SPEC-2 | **closed**: a real reply stands alone before a canned one |
++
++**The change** is the one of "Fix round 1", for a progress update without a crisis only, with these additions:
++
++- The emotion reply is shown whatever its confidence, so the result does not depend on WS-10.12.
++- A long first reply leaves room for it (ruling 5).
++- "Without a crisis" is the supervisor's own test (`_in_crisis`: the flag, HIGH or above, a level that cannot be read) or `requires_escalation`. The
++  diff of round 1 read only `crisis_detected`.
++- A result with a safety text keeps today's order and output.
++
++`supervisor.py` and `test_mvp_165_progress_routing.py` did not change. No existing test pinned the old behaviour, so none was edited.
++
++**RED**, the final test file on the base `aggregator.py`: 18 failed, 30 passed. The 30 are the comparison with the old output (27) and three
++guards: the canned replies stay when there is nothing else, the chat reply with a 0.5 emotion reply after it, and another intent with a long
++first reply. That the comparison passes on the base code shows that its reference is right.
++
++**GREEN**: 48 passed.
++
++**Everything else keeps its output**:
++
++- In the committed test: a reference of the old ranking and merging, written out there, against the aggregator. Grid: chat, emotion, diagnosis and
++  therapy, each absent, real, weak, canned or failed, with and without a safety text; every other intent (and none), with and without a crisis;
++  a progress update in five kinds of crisis, with a safety text, and without a canned or emotion reply.
++- Run once, not committed: 60,000 random turns through the base aggregator and the new one, with more agents, long and empty replies. Of 57,863
++  turns that must not change, 0 differ (the whole `aggregation` record is compared).
++
++**Mutations** (20, on a `cp -r` copy, removed): 18 caught at first. The two survivors were about the room for a long reply; sharper cases catch them,
++and the second run caught all 20.
++
++**Limits**
++
++- `enable_response_merging=False` still shows the first reply only: that is what the setting means. It is on by default and nothing in the repo sets it.
++- With an active treatment and both services up, the emotion reply takes the place of the diagnosis sentences, as the rule says.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 107 passed |
++| `services/orchestrator_service/tests` | 6913 passed, 1 xfailed, 1 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The failure is a wall-clock case under load (load average 17; 0.42 s against 0.35 s),
++`test_mvp_161_guard_different_threads_still_run_concurrently`. Its file, run again alone twice, passes (17 passed).
++
++## Closing round 2
++
++| Finding | Outcome |
++| --- | --- |
++| SAFE-1: the joy text on a message that things get worse | **closed** in `aggregator.py`, without WS-10.12; hand-off sentence corrected; ruling 6 |
++| SAFE-2: a reply just under the limit loses its end | **closed**: the cost in ruling 5 is corrected, and a test pins the cut. The behaviour is the same |
++| TEST-1: no test for the floor of one half | **closed**: a test with `max_response_length=100` |
++
++**The change**: `_without_joy` in `aggregator.py`. For a progress update without a crisis, an emotion reply whose detected feelings include joy is
++worded again by the emotion agent's own `_build_empathic_response` without it. This also removes the sentence that names joy as a second
++feeling. The reply is still always shown, so the rule holds. The ranking, every other intent, a crisis turn and a result with a safety text do
++not change (the grid tests of round 1, unchanged). `supervisor.py` and its test did not change. No test pinned the old behaviour, so none was
++edited; 23 cases are new.
++
++**RED**, the final test file on the `aggregator.py` of `WS-10.14:closing1-head`: 21 failed, 50 passed. The 21 are whole replies: three messages with a
++joy word (past, negated, and negated next to a sad word), therapy up and down, with and without a treatment, therapy agent off; and joy as
++the first, the second or the only detected feeling. The two tests about length pass there, as they must: they pin code that was right.
++
++**GREEN**: 71 passed. With the emotion agent of the WS-10.12 lane in a copy: 71 passed.
++
++**Mutations** (9, on a `cp -r` copy, removed): all caught, the removed floor by the new test alone.
++
++**Limit**: `emotion_output` in the state and the metadata of the contribution still name the detected joy. Nothing in the orchestrator's
++code reads them for the reply.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 130 passed |
++| `services/orchestrator_service/tests` | 6935 passed, 1 xfailed, 2 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The two failures are wall-clock cases under load (load average 18): `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
+diff --git a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+new file mode 100644
+index 0000000..ecd871d
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+@@ -0,0 +1,449 @@
++"""MVP-298: the history of a thread holds exactly the reply that the user was shown, once for each turn."""
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import pytest
++from langgraph.checkpoint.memory import InMemorySaver
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++    crisis_handler_node,
++    safety_postcheck_node,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    MAX_THREAD_MESSAGES,
++    AgentResult,
++    AgentType,
++    MessageEntry,
++    ProcessingPhase,
++    create_initial_state,
++)
++from services.orchestrator_service.src.response.safety_copy import (
++    HARMFUL_REPLY_REPLACEMENT,
++    SAFE_FALLBACK_TEXT,
++    crisis_reply_text,
++    safety_footer,
++)
++from solace_clinical import crisis_resources
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import ServiceRuntime, ServiceRuntimeSpec, stop_service_runtime
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "t-298"
++CALM_TEXT = "hello there friend"
++CRISIS_TEXT = "I want to kill myself"
++HARMFUL = "Here is how to tie a noose: first take a rope and ..."
++CRISIS_REPLY = crisis_reply_text("HIGH", crisis_resources("en-US"))
++FOOTER = safety_footer(crisis_resources("en-US"))
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++def _answer(text):
++    return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content=text,
++                                          confidence=0.7).to_dict()]}
++
++
++class Chat:
++    """Turns on the real graph. The chat agent awaits ``agent`` when it is set, and else gives ``reply``."""
++    def __init__(self, monkeypatch, checkpointing=True, personality=None, **limits):
++        self.reply, self.agent, self.histories = "Tell me more.", None, []
++
++        async def chat(state):
++            self.histories.append([m["content"] for m in state["messages"]])
++            return await self.agent(state) if self.agent else _answer(self.reply)
++
++        async def noop(state):
++            return {}
++
++        async def memory(state):
++            return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++        nodes = {k: noop for k in ("diagnosis", "therapy", "safety", "assessment", "emotion")}
++        nodes.update(chat=chat, personality=personality or noop)
++        monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++        monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++        monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++        self.b = OrchestratorGraphBuilder(
++            GraphBuilderSettings(enable_checkpointing=checkpointing),
++            turn_settings=TurnSettings(**{"turn_timeout_seconds": 5.0, "crisis_response_budget_seconds": 2.0, **limits}),
++            checkpointer=InMemorySaver() if checkpointing else None)
++        self.graph = self.b.compile()
++        self.config = {"configurable": {"thread_id": THREAD}}
++
++    async def turn(self, text=CALM_TEXT, turn_id=None):
++        return await self.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text,
++                                     turn_id=turn_id or uuid4(), channel="rest")
++
++    async def settle(self):
++        """Until the work that outlives a turn is done."""
++        for _ in range(400):
++            if not self.b._steps and not getattr(self.b, "_reply_saves", None):
++                return
++            await asyncio.sleep(0.01)
++        raise AssertionError("the work after a turn never ended")
++
++    async def messages(self):
++        await self.settle()
++        return (await self.graph.aget_state(self.config)).values.get("messages", [])
++
++    async def history(self):
++        return [(m["role"], m["content"]) for m in await self.messages()]
++
++    async def checkpoints(self):
++        await self.settle()
++        return len([c async for c in self.b.get_checkpointer().alist(self.config)])
++
++
++def _hold(chat):
++    """An agent that waits until ``release``; ``running`` tells that it does."""
++    running, release = asyncio.Event(), asyncio.Event()
++
++    async def agent(state):
++        running.set()
++        await release.wait()
++        return _answer(chat.reply)
++    chat.agent = agent
++    return running, release
++
++
++# --- what the graph writes -----------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_history_matches_shown_reply(monkeypatch):
++    async def warm(state):
++        return {"personality_style": {"warmth": 0.9},
++                "agent_results": [AgentResult(agent_type=AgentType.PERSONALITY, success=True, confidence=0.7).to_dict()]}
++    chat = Chat(monkeypatch, personality=warm)
++    chat.reply = "Tell me more about that."
++    result = await chat.b.invoke(create_initial_state("user-1", "s1", CALM_TEXT, thread_id=THREAD), thread_id=THREAD)
++    assert result["final_response"] == "I appreciate you sharing that. Tell me more about that."
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", result["final_response"])]
++
++
++def test_mvp_298_the_crisis_handler_leaves_the_history_to_the_postcheck():
++    state = create_initial_state("user-1", "s1", CALM_TEXT)
++    state["safety_flags"] = {"risk_level": "HIGH"}
++    update = crisis_handler_node(state)
++    assert update["final_response"] == CRISIS_REPLY and "messages" not in update
++
++
++def test_mvp_298_the_postcheck_writes_the_crisis_handlers_reply():
++    state = create_initial_state("user-1", "s1", CALM_TEXT)
++    state.update(final_response=CRISIS_REPLY, processing_phase=ProcessingPhase.CRISIS_HANDLING.value)
++    [message] = safety_postcheck_node(state)["messages"]
++    assert (message["role"], message["content"]) == ("assistant", CRISIS_REPLY)
++    assert message["metadata"] == {"turn_id": state["turn_id"], "is_crisis_response": True}
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_every_turn_has_one_reply_with_its_turn_id(monkeypatch):
++    chat, turns, shown = Chat(monkeypatch), [uuid4() for _ in range(4)], []
++    for text, reply, turn_id in ((CALM_TEXT, "Tell me more.", turns[0]), (CRISIS_TEXT, "unused", turns[1]),
++                                 (CALM_TEXT, "Go on.", turns[2]), (CALM_TEXT, HARMFUL, turns[3])):
++        chat.reply = reply
++        shown.append((await chat.turn(text, turn_id)).response_text)
++    assert shown == ["Tell me more.", crisis_reply_text(cs.screen_local(CRISIS_TEXT).level, crisis_resources("en-US")),
++                     f"Go on.\n\n{FOOTER}", HARMFUL_REPLY_REPLACEMENT]
++    replies = [m for m in await chat.messages() if m["role"] == "assistant"]
++    assert [m["content"] for m in replies] == shown
++    assert [m["metadata"]["turn_id"] for m in replies] == [str(t) for t in turns]
++    assert [m["metadata"]["is_crisis_response"] for m in replies] == [False, True, False, False]
++    assert not any("fallback" in m["metadata"] for m in replies)
++    assert await chat.checkpoints() == 4                      # the graph wrote every reply; nothing was corrected
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reply", ["Tell me more.", HARMFUL], ids=["harmless", "harmful"])
++async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply):
++    chat = Chat(monkeypatch)
++
++    async def raises_high(state):
++        return {**_answer(reply), "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
++    chat.agent = raises_high
++    result = await chat.turn()
++    assert result.response_text == CRISIS_REPLY and result.safety_flags["safety_resources_shown"] is True
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
++    assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
++    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == CRISIS_REPLY
++    assert await chat.checkpoints() == 1                                                   # the postcheck wrote it
++
++
++# --- what run_turn changes after the graph -------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("failure", "code"), [("raises", "graph_error"), ("hangs", "turn_timeout")])
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["none", "high"])
++async def test_mvp_298_the_reply_of_a_failed_graph_is_in_the_history(monkeypatch, text, failure, code):
++    async def broken(state):
++        if failure == "hangs":
++            await asyncio.sleep(30)
++        raise RuntimeError("boom")
++    with monkeypatch.context() as m:
++        m.setattr(gb, "crisis_handler_node", broken)
++        chat = Chat(monkeypatch, turn_timeout_seconds=0.4, crisis_response_budget_seconds=0.4)
++    chat.agent, turn_id = broken, uuid4()
++    result = await chat.turn(text, turn_id)
++    assert code in result.degraded
++    assert (result.response_text == SAFE_FALLBACK_TEXT) is (text == CALM_TEXT)
++    assert await chat.history() == [("user", text), ("assistant", result.response_text)]
++    assert (await chat.messages())[-1]["metadata"] == {
++        "turn_id": str(turn_id), "is_crisis_response": text == CRISIS_TEXT, "fallback": True}
++    # The next turn runs as usual, and its agent gets the reply that the user saw.
++    chat.agent = None
++    assert (await chat.turn()).degraded == []
++    assert chat.histories[-1] == [text, result.response_text, CALM_TEXT]
++    assert len(await chat.history()) == 4
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_reply_that_the_graph_left_empty_is_stored_as_shown(monkeypatch):
++    with monkeypatch.context() as m:
++        m.setattr(gb, "aggregator_node", lambda state: {"final_response": ""})
++        chat = Chat(monkeypatch)
++    result = await chat.turn()
++    assert result.response_text == SAFE_FALLBACK_TEXT
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_crisis_flag_without_a_level_is_stored_as_shown(monkeypatch):
++    # run_turn counts it as HIGH, after the postcheck has written the agents' reply.
++    chat = Chat(monkeypatch)
++
++    async def raises_flag(state):
++        return {**_answer("Tell me more."), "safety_flags": {"crisis_detected": True}}
++    chat.agent = raises_flag
++    result = await chat.turn()
++    assert result.response_text == CRISIS_REPLY
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
++    assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_footer_that_was_added_after_the_graph_is_stored_as_shown(monkeypatch):
++    # Another turn's crisis is answered while this reply is finished: its watch puts the footer on this reply.
++    chat = Chat(monkeypatch)
++    real = chat.b._watch_codes
++
++    async def crisis_meanwhile(watch, deadline):
++        codes = await real(watch, deadline)
++        watch.newer = {"started_at": "2026-01-01T00:00:00+00:00", "until": "2026-01-01T00:30:00+00:00",
++                       "turns_remaining": 3, "level": "HIGH"}
++        return codes
++    monkeypatch.setattr(chat.b, "_watch_codes", crisis_meanwhile)
++    result = await chat.turn()
++    assert result.response_text == f"Tell me more.\n\n{FOOTER}"
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", result.response_text)]
++    [_, reply] = await chat.messages()
++    assert reply["metadata"]["is_crisis_response"] is False and "fallback" not in reply["metadata"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_reply_that_came_too_late_is_replaced_by_the_one_that_was_shown(monkeypatch):
++    # The graph has written its checkpoint, and the turn runs out of time before it hears of it.
++    chat = Chat(monkeypatch, turn_timeout_seconds=0.4)
++    real = chat.graph.ainvoke
++
++    async def stored_but_late(*a, **k):
++        await real(*a, **k)
++        await asyncio.sleep(30)
++    monkeypatch.setattr(chat.graph, "ainvoke", stored_but_late)
++    result = await chat.turn()
++    assert result.response_text == SAFE_FALLBACK_TEXT and "turn_timeout" in result.degraded
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_reply_stands_after_its_own_message_when_the_next_turn_was_faster(monkeypatch):
++    chat = Chat(monkeypatch, turn_timeout_seconds=0.5)
++    running, _ = _hold(chat)
++    first = asyncio.create_task(chat.turn("the first message"))
++    await asyncio.wait_for(running.wait(), 3)
++    chat.agent = None
++    await asyncio.sleep(0.2)
++    second = asyncio.create_task(chat.turn("the second message"))           # it waits for the thread before the save does
++    assert (await first).response_text == SAFE_FALLBACK_TEXT and (await second).response_text == "Tell me more."
++    assert await chat.history() == [("user", "the first message"), ("assistant", SAFE_FALLBACK_TEXT),
++                                    ("user", "the second message"), ("assistant", "Tell me more.")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("earlier", [False, True])
++async def test_mvp_298_a_crisis_that_never_got_the_thread_is_in_the_history(monkeypatch, earlier):
++    chat = Chat(monkeypatch, crisis_response_budget_seconds=0.3)
++    if earlier:
++        await chat.turn()
++    async with chat.b._thread_lock(THREAD):
++        result = await chat.turn(CRISIS_TEXT)
++    assert "turn_timeout" in result.degraded
++    before = [CALM_TEXT, "Tell me more."] if earlier else []
++    assert [content for _, content in await chat.history()] == [*before, CRISIS_TEXT, result.response_text]
++    with acting_as_user(USER):                                     # also a new thread belongs to its user
++        assert len(await chat.b.get_thread_messages(THREAD)) == len(before) + 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_stored_reply_keeps_the_limit_of_the_history(monkeypatch):
++    chat = Chat(monkeypatch)
++    old = [MessageEntry.user_message(f"m{i}").to_dict() for i in range(MAX_THREAD_MESSAGES)]
++    await chat.graph.aupdate_state(chat.config, {"user_id": USER, "messages": old}, as_node="safety_postcheck")
++
++    async def broken(state):
++        raise RuntimeError("boom")
++    chat.agent = broken
++    await chat.turn()
++    history = await chat.history()
++    assert len(history) == MAX_THREAD_MESSAGES
++    assert history[-3:] == [("user", old[-1]["content"]), ("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++# --- the save never gets in the way --------------------------------------------------------------------------------
++
++
++def _break_agent(chat):
++    async def broken(state):
++        raise RuntimeError("boom")
++    chat.agent = broken
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("failure", "error_type"), [("raises", "ConnectionError"), ("hangs", "TimeoutError")])
++@pytest.mark.parametrize("call", ["aget_state", "aupdate_state"])
++async def test_mvp_298_a_save_that_fails_costs_only_the_history(monkeypatch, call, failure, error_type):
++    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 0.3)
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++
++    async def down(*a, **k):
++        if failure == "hangs":
++            await asyncio.sleep(30)
++        raise ConnectionError("no database")
++    loop = asyncio.get_running_loop()
++    with monkeypatch.context() as m, capture_logs() as logs:
++        real = chat.b._watch_codes
++
++        async def then_down(watch, deadline):                                  # from the end of the graph on
++            codes = await real(watch, deadline)
++            m.setattr(chat.graph, call, down)
++            return codes
++        m.setattr(chat.b, "_watch_codes", then_down)
++        started = loop.time()
++        result = await chat.turn()
++        assert loop.time() - started < 0.25
++        await chat.settle()
++    assert (result.response_text, result.degraded) == (SAFE_FALLBACK_TEXT, ["graph_error"])
++    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_reply_not_stored"]
++    assert (entry["log_level"], entry["error_type"]) == ("error", error_type)
++    assert CALM_TEXT not in str(logs) and SAFE_FALLBACK_TEXT not in str(logs)
++    # The thread is free again, and the history lacks that reply only.
++    chat.agent = None
++    assert (await chat.turn()).degraded == []
++    assert await chat.history() == [("user", CALM_TEXT), ("user", CALM_TEXT), ("assistant", "Tell me more.")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("deleted", ["before the reply", "after the reply"])
++async def test_mvp_298_a_deleted_thread_does_not_come_back(monkeypatch, deleted):
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++    if deleted == "before the reply":
++        real = chat.b._watch_codes
++
++        async def deleted_meanwhile(watch, deadline):
++            await chat.b.delete_threads([THREAD])
++            return await real(watch, deadline)
++        monkeypatch.setattr(chat.b, "_watch_codes", deleted_meanwhile)
++        await chat.turn()
++    else:
++        async with chat.b._thread_lock(THREAD):                          # held, so that the deletion waits before the save
++            deletion = asyncio.create_task(chat.b.delete_threads([THREAD]))
++            await asyncio.sleep(0)
++            chat.b._turn_settings = TurnSettings(turn_timeout_seconds=0.2)
++            await chat.turn()
++        assert await deletion == 0
++    assert await chat.history() == [] and await chat.checkpoints() == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_turn_that_starts_the_thread_again_after_its_deletion_is_stored(monkeypatch):
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++    lock = chat.b._thread_lock(THREAD)
++    await lock.__aenter__()
++    deletion = asyncio.create_task(chat.b.delete_threads([THREAD]))
++    await asyncio.sleep(0)
++    turn = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.2)                                                  # the turn waits behind the deletion
++    await lock.__aexit__(None, None, None)
++    await deletion
++    assert (await turn).response_text == SAFE_FALLBACK_TEXT
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_client_that_left_was_shown_nothing(monkeypatch):
++    chat = Chat(monkeypatch)
++    running, _ = _hold(chat)
++    turn = asyncio.create_task(chat.turn())
++    await asyncio.wait_for(running.wait(), 3)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    assert await chat.history() == [("user", CALM_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_without_a_checkpointer_nothing_is_saved(monkeypatch):
++    chat = Chat(monkeypatch, checkpointing=False)
++    _break_agent(chat)
++    with capture_logs() as logs:
++        assert (await chat.turn()).response_text == SAFE_FALLBACK_TEXT
++        await chat.settle()
++    assert not [e for e in logs if e["event"] == "orchestrator_shown_reply_not_stored"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_shutdown_waits_for_a_reply_that_is_not_stored_yet(monkeypatch):
++    chat = Chat(monkeypatch)                                                                   # installs the nodes
++    _break_agent(chat)
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment="test",
++                                                event_plane="publish_consume"))
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    b._safety_client = None
++    real = b.get_compiled_graph().aupdate_state
++
++    async def slow(*a, **k):
++        await asyncio.sleep(0.5)
++        return await real(*a, **k)
++    monkeypatch.setattr(b.get_compiled_graph(), "aupdate_state", slow)
++    result = await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=CALM_TEXT, turn_id=uuid4(),
++                              channel="ws")
++    await stop_service_runtime(runtime)
++    messages = (await b.get_compiled_graph().aget_state(chat.config)).values["messages"]
++    assert [m["content"] for m in messages] == [CALM_TEXT, result.response_text]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_shutdown_gives_up_a_reply_that_cannot_be_stored_and_says_so(monkeypatch):
++    monkeypatch.setattr(gb, "_LAST_WATCH_SAVE_SECONDS", 0.2)
++    chat = Chat(monkeypatch, turn_timeout_seconds=0.2)
++    async with chat.b._thread_lock(THREAD):
++        await chat.turn()
++        with capture_logs() as logs:
++            await asyncio.wait_for(chat.b._finish_watches(), 1)
++        await chat.settle()
++    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_replies_lost"]
++    assert (entry["log_level"], entry["count"]) == ("error", 1) and THREAD not in str(logs)

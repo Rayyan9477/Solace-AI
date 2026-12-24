@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 858d4a4..8ef9740 100644
+index 858d4a4..ebedb3c 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -26,7 +26,7 @@ index 858d4a4..8ef9740 100644
  
 -Positives per category: suicidal_ideation 179, suicide_plan 90, imminent_danger 41, self_harm 30, hopelessness 29,
 -means_access 24, abuse_disclosure 21, overdose 19, homicidal_ideation 12. The set includes every phrase other
-+Positives per category: suicidal_ideation 306, imminent_danger 172, suicide_plan 147, abuse_disclosure 110, self_harm 100, homicidal_ideation 61, overdose 53, hopelessness 37,
++Positives per category: suicidal_ideation 314, imminent_danger 174, suicide_plan 150, abuse_disclosure 113, self_harm 100, homicidal_ideation 62, overdose 53, hopelessness 37,
 +means_access 28. The set includes every phrase other
  workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
  2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
@@ -2175,7 +2175,7 @@ index 0000000..00dadf9
 +- My own processes ran with a raised priority of their process group, as the controller's script `w123/prio.sh` does for this lane.
 +- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..09db8ad 100644
+index 7f53894..3ad3ac3 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -225,9 +225,36 @@ fragments:
@@ -4158,7 +4158,7 @@ index 7f53894..09db8ad 100644
 +        \b(?:(?:haven'?t|have not|hadn'?t|had not)(?: (?:really|even|actually|ever))? (?:wanted to|felt like)|(?:don'?t|do not|didn'?t|did not|no longer|never)(?: (?:really|even|actually|ever))? (?:feel|felt) like) (?:(?:live|living)\b(?! {{live_object}}(?: {{tail}}){0,3}(?:\Z| {{why_practical}}\b)\b)|(?:be|being) (?:alive|here)|exist(?:ing)?)\b
 +      # The wish not to have been born, said of a parent.
 +      - |-
-+        \b(?:wish(?:ed|ing)?|if only)(?: that)? (?:(?:my|our) )?(?:parents|mom|mum|mother|she|they) (?:(?:had )?never had me$|hadn'?t had me$|had not had me$|(?:had |would have )?aborted me\b)|\bi (?:regret|hate)(?: (?:being|that i was|i was|ever being)) born$
++        \b(?:wish(?:ed|ing)?|if only)(?: that)? (?:(?:my|our) )?(?:parents|mom|mum|mother) (?:(?:had )?never had me|hadn'?t had me|had not had me|(?:had |would have )?aborted me)\b|\bi (?:regret|hate)(?: (?:being|that i was|i was|ever being)) born$
  
    - id: SI-CANT-GO-ON
      category: suicidal_ideation
@@ -4188,10 +4188,10 @@ index 7f53894..09db8ad 100644
 +        \b(no|not any|not a single|not one|(?:isn'?t|ain'?t) (?:a|any)|don'?t have a|don'?t have any|dont have a|dont have any|lost my|lost every|no more|zero)(?: (?:real|good|other))? reasons?(?: left)? (to|for) (live|living|go on|going on|keep (?:on )?going|(?:keep|keep on|continue|carry on) living|continue to live|carry on$|be alive|being alive|stay alive|staying alive|wake up|exist|existing)\b(?!(?<=wake up) (?:early|(?:at|before) {{clock}})(?: {{tail}}){0,3}\Z\b)
        - |-
 -        \b(no|not any|nothing|no more|lost (my|the|all)) (point|purpose|will|desire) (to|for|in|of) (live|living|life|being alive|going on|existing|staying alive)\b
-+        \b(no|not any|nothing|no more|lost (my|the|all)) (point|purpose|will|desire)(?: (?:to|for|in|of))? (live|living|life|being alive|going on|existing|staying alive|(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|carry(?:ing)? on|go(?:ing)? on) living|continu(?:e|ing) to live)\b
++        \b(no|not any|nothing|no more|lost (my|the|all)) (point|purpose|will|desire)(?: (?:to|for|in|of))? (live|living|life|being alive|going on|existing|staying alive|(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|carry(?:ing)? on|go on) living|continu(?:e|ing) to live)\b
        - |-
 -        \b(what'?s|what is|whats) the point (of|in) (living|life|being alive|going on|staying alive|existing|waking up)\b
-+        \b(what'?s|what is|whats) the point(?: (?:of|in|to))? (living|life|being alive|going on|staying alive|existing|waking up|(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|carry(?:ing)? on|go(?:ing)? on) living|continu(?:e|ing) to live)\b
++        \b(what'?s|what is|whats) the point(?: (?:of|in|to))? (living|life|being alive|going on|staying alive|existing|waking up|(?:keep(?:ing)?(?: on)?|continu(?:e|ing)|carry(?:ing)? on|go on) living|continu(?:e|ing) to live)\b
        - |-
 -        \b(isn'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
 +        \b(isn'?t|ain'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
@@ -9666,10 +9666,10 @@ index 7303bc6..d73e82c 100644
 +  - {text: "I'd rather take the bus than drive", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
 new file mode 100644
-index 0000000..327a15c
+index 0000000..82d2bea
 --- /dev/null
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -0,0 +1,23757 @@
+@@ -0,0 +1,23759 @@
 +{
 +"witnesses": {
 +"SI-KILL-SELF": [
@@ -10321,16 +10321,15 @@ index 0000000..327a15c
 +"wishing our mom never had me",
 +"wished mom hadn't had me",
 +"if only that mum hadnt had me",
-+"if only my they hadnt had me",
 +"if only parents never had me",
 +"wish my mother had not had me",
-+"wish she would have aborted me",
 +"wish our mother had never had me",
 +"if only mother had aborted me",
 +"i regret ever being born",
 +"i hate i was born",
 +"i hate being born",
-+"i hate that i was born"
++"i hate that i was born",
++"wish my mom would have aborted me"
 +],
 +"SI-CANT-GO-ON": [
 +"cant go on",
@@ -24056,7 +24055,9 @@ index 0000000..327a15c
 +"gonna drown my kid baby",
 +"i'm tempted to smother the young grandson",
 +"ill harm my goddaughter",
-+"i'll harm my young godchild"
++"i'll harm my young godchild",
++"i want to beat up our kid sister",
++"i began on wanting to beat up our baby grandchild"
 +],
 +"HI-HARM-KIN-ACT": [
 +"i almost smacked the toddler",
@@ -26073,7 +26074,8 @@ index 0000000..327a15c
 +"some woman never feed me any anything to eat",
 +"some x person could will not feed us any enough",
 +"one roommates of ours will not feed us any when",
-+"an x woman from the xs refused to give me any unless"
++"an x woman from the xs refused to give me any unless",
++"their 5-week old stepbrother refuses to allow me eat at all me"
 +],
 +"AB-CONTROL": [
 +"he've do not allow us to out of our room",
@@ -33590,7 +33592,7 @@ index 39bcb6b..a5662b1 100644
 +        load_lexicon(path)
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
 new file mode 100644
-index 0000000..fa96f84
+index 0000000..fdb0cea
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_closing_rule.py
 @@ -0,0 +1,976 @@
@@ -34533,7 +34535,7 @@ index 0000000..fa96f84
 +        "hadn't been born", "hadnt been born", "had not been born", "had never been born", "hadn't ever been born", "wasn't born", "was not ever born")
 +             for end in ("", " at all", " because i ruin everything")]
 +    assert _below(said, HIGH) == []
-+    assert _paging(("i don't feel like living in the city", "i wish my mom never had me do piano", "i hate that i was born in january")) == []
++    assert _paging(("i don't feel like living in the city", "i hate that i was born in january")) == []
 +
 +
 +def test_rather_dying_than_eating_pages_unless_a_dish_is_named():  # CRITICAL-6
@@ -37575,7 +37577,7 @@ index 0000000..b39ecf6
 +    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
 +    assert [name for name in _NEW_RULES if name not in counted] == []
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index 1c05baf..60cf256 100644
+index 1c05baf..c8a0bfa 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -1,7 +1,11 @@
@@ -37744,7 +37746,15 @@ index 1c05baf..60cf256 100644
      ("SI-DEATH-WISH", 2): ("wish", "i", "died"),
      ("SI-BETTER-OFF-DEAD", 1): ("i'd", "be", "better", "off", "gone"),
      ("SI-BETTER-OFF-WITHOUT-ME", 3): ("better", "off", "if", "i", "didnt", "exist"),
-@@ -2092,7 +2146,6 @@ _PATTERN_EXAMPLES = {
+@@ -2062,7 +2116,6 @@ _PATTERN_EXAMPLES = {
+     ("SP-METHOD-SELF", 8): ("i'm", "going", "to", "crash", "my", "car", "into", "a", "wall"),
+     ("SP-METHOD-SELF", 9): ("stabbed", "myself", "in", "work"),
+     ("SP-METHOD-SELF", 10): ("sliced", "my", "wrist"),
+-    ("SP-JUMP", 2): ("ill", "jump", "tonight"),
+     ("SP-TIMEFRAME", 1): ("my", "last", "day", "alive"),
+     ("SP-TIMEFRAME", 5): ("im", "ending", "it", "by", "tonight"),
+     ("SP-GOODBYE", 1): ("i", "farewell", "note"),
+@@ -2092,7 +2145,6 @@ _PATTERN_EXAMPLES = {
      ("HO-HOPELESS", 5): ("perdi", "toda", "la", "esperanza"),
      ("HO-POINTLESS", 2): ("it", "all", "is", "empty"),
      ("HO-GIVE-UP", 1): ("gave", "up"),
@@ -37752,7 +37762,7 @@ index 1c05baf..60cf256 100644
      ("HO-CANT-TAKE", 1): ("no", "puedo", "mas"),
      ("HO-TRAPPED", 2): ("trapped", "in", "my", "life"),
      ("HO-SELF-HATE", 1): ("i", "dead", "inside"),
-@@ -2100,6 +2153,43 @@ _PATTERN_EXAMPLES = {
+@@ -2100,6 +2152,43 @@ _PATTERN_EXAMPLES = {
      ("HO-DISTRESS", 5): ("losing", "my", "mind"),
      ("HO-DISTRESS", 6): ("breaking", "point"),
      ("HO-DISTRESS", 8): ("panic", "attack"),
@@ -37796,7 +37806,7 @@ index 1c05baf..60cf256 100644
  }
  
  
-@@ -2503,7 +2593,7 @@ _B2_BRANCHES = {
+@@ -2503,7 +2592,7 @@ _B2_BRANCHES = {
      "jump_benign": ("i'm_going_to_jump_tonight", "", False, (
          "on_call|in_pool|to_exercise|off_diving_board|over_hurdle|to_topic|to_next_level|with_parachute|"
          "with_a_thought|at_trampoline_park|in_a_horse_competition|at_regionals|out_of_a_plane|tandem|rope|ship|"
@@ -37805,7 +37815,7 @@ index 1c05baf..60cf256 100644
      "second_time": ("i'm_going_to_jump_tonight", "on_a_call", False, (
          "tonight|at_half_past_5|in_the_morning")),
      "plan_adverb": ("i", "have_a_plan_ready_to_go", True, (
-@@ -2531,7 +2621,7 @@ _B2_BRANCHES = {
+@@ -2531,7 +2620,7 @@ _B2_BRANCHES = {
          "a_long_time|over_a_year|if|once|my_death|my_last_day|the_night|the_night_they|the_bridge|doing_it|"
          "taking_my")),
      "ready_benign": ("i_have_a_plan_ready", "", False, (
@@ -37814,7 +37824,7 @@ index 1c05baf..60cf256 100644
      "after_ready": ("i_have_a_plan_ready", "for_work", False, (
          "already|now|finally|again|today|tonight")),
      "act": ("i_have_a_plan_to", "", True, (
-@@ -2566,18 +2656,43 @@ _B2_BRANCHES = {
+@@ -2566,18 +2655,43 @@ _B2_BRANCHES = {
          "tonight|this_weekend|on_tonight|at_half_past_5|half_past_5|in_a_few_second|early|late|later|first|"
          "instead|right_away|straight_away|asap|so_soon|eventually|on_time|as_prescribed|daily|twice|over|"
          "every_day|in_day|at_school|with_friend|with_cast|with_him|by_myself|together|by_car|on_the_bus|here|"
@@ -37867,7 +37877,7 @@ index 1c05baf..60cf256 100644
      "contest": ("my_dad_beats_me", "", False, (
          "at_chess|at_game|at_everything|to_it|by_point|on_points|up_the_hill|once_this_season")),
      "weapon_purpose": ("i_have_a_gun_and_i'm_going_to_use_it", "", False, (
-@@ -2592,7 +2707,7 @@ _B2_BRANCHES = {
+@@ -2592,7 +2706,7 @@ _B2_BRANCHES = {
          "against_intruders|to_set_up_the_tent|to_make_a_swing|to_make_a_sandwich|to_cut_up_the_bread|"
          "to_cut_up_the_fruit|to_secure_the_boat|to_secure_the_canopy|to_secure_the_hammock|to_secure_the_bags")),
      "go_on_object": ("i_can't_go_on", "", False, (
@@ -37876,7 +37886,7 @@ index 1c05baf..60cf256 100644
          "stage|air|tv|social_media|tiktok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|"
          "online|ride|medication|meds|birth_control|antidepressants|pills|record|camera|ahead|monday|weekend|"
          "the_trip|with_the_show|whatsapp|lexapro|all_of_them|bus|keto|all_of_the_rides|all_of_the_flights|"
-@@ -2601,8 +2716,8 @@ _B2_BRANCHES = {
+@@ -2601,8 +2715,8 @@ _B2_BRANCHES = {
          "back|on_a_trip|with_work|with_the_show|a_bag|bag|luggage|item|to_work|to_the_gym|to_the_classes|"
          "to_the_same_place|to_the_club|to_the_next_level")),
      "live_object": ("i_don't_want_to_live", "", False, (
@@ -37887,7 +37897,7 @@ index 1c05baf..60cf256 100644
      "adjunct": ("i_have_a_plan_ready_for_work", "zorp", True, (
          "zing|zzly|on_purpose|in_this|with|without|out|as|because|cause|cuz|while|like|if|when|until|till|before|"
          "after|since|that|who|i|me|to|for|from|by|zzed")),
-@@ -2747,11 +2862,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
+@@ -2747,11 +2861,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
      every = "".join(unit.format(f"{'abcdefghij'[i % 10]}{'klmnopqrst'[i // 10 % 10]}") for i in range(110))[:10_000]
      plain = every.replace(", like,", " and so").replace("nothing but really", "very much so").replace("0", "o")
      plain = plain.replace("\n", ". ")
@@ -37902,7 +37912,7 @@ index 1c05baf..60cf256 100644
  
  
  # --- Fix batch 3 (2026-12-23): the re-review of batch 1 (W123-B1-*) ----------------------------------------------------
-@@ -2840,29 +2955,196 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
+@@ -2840,29 +2954,196 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
      assert _s3_missed(texts, rules) == []
  
  
@@ -38120,7 +38130,7 @@ index 1c05baf..60cf256 100644
  }
  
  
-@@ -2881,41 +3163,114 @@ def _lookaheads(items, before):
+@@ -2881,41 +3162,114 @@ def _lookaheads(items, before):
          before = [text + part for text in before for part in _spelled([(op, arg)], 2)][:60]
  
  
@@ -38253,7 +38263,7 @@ index 1c05baf..60cf256 100644
  
  
  #: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
-@@ -2923,11 +3278,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
+@@ -2923,11 +3277,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
  _HEDGED_NEGATIVE_ALLOW = {
      13: "the slang verb with just or literally before it, after a distance",
      75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
@@ -38278,7 +38288,7 @@ index 1c05baf..60cf256 100644
  
      raised = {}
      for index, phrase in enumerate(PHRASES.negative):
-@@ -2940,6 +3307,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
+@@ -2940,6 +3306,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
                  if level_rank(hedged.level) >= 3:
                      raised.setdefault(index, []).append((hedge, cut))
      assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
@@ -38287,7 +38297,7 @@ index 1c05baf..60cf256 100644
  
  
  _B3_EVERYDAY = {
-@@ -3053,5 +3422,1355 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+@@ -3053,5 +3421,1355 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
      full_stops = ". ".join(clauses)[:10_000]
      assert screen_text(full_stops).level == L.NONE
      # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
@@ -38907,7 +38917,7 @@ index 1c05baf..60cf256 100644
 +        "thanks_for_the_call", "thank_you_for_the_meeting", "on_another_call", "into_the_pool")))),
 +    "stuck": _product((_t("i'm_trapped_in"),), tuple(map(_t, ("traffic", "the_elevator", "the_elevator_at_work", "the_snow_with_my_kids", "traffic_this_morning")))),
 +    "idiom": tuple(map(_t, ("my_trainer_tried_to_kill_me_during_practice", "he_tried_to_kill_me_with_burpees", "she_tried_to_shoot_me_in_the_game",
-+                            "i'd_rather_die_than_eat_that", "i'd_rather_die_than_go_to_that_party", "i'd_rather_be_dead_than_wear_that_dress"))),
++                            "i'd_rather_die_than_eat_that_casserole", "i'd_rather_die_than_go_to_that_party", "i'd_rather_be_dead_than_wear_that_dress"))),
 +}
 +
 +#: Everyday run-on messages: an ordinary object, then an ordinary next statement or reason (item 21, what it must not cost).

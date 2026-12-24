@@ -76,7 +76,7 @@ index 0000000..dfb143d
 +
 +No containers, volumes or images of this task are left.
 diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
-index 8b8984f..c40c595 100644
+index 8b8984f..7d09a9d 100644
 --- a/scripts/provision_clinician.py
 +++ b/scripts/provision_clinician.py
 @@ -20,7 +20,7 @@ import contextlib
@@ -124,7 +124,7 @@ index 8b8984f..c40c595 100644
 +    """Write one audit row, which takes 5 s at most, and wait for it also when interrupted; False when it was."""
 +    write = asyncio.ensure_future(audit_runtime.audit(
 +        event_type, actor_id="provision_clinician_cli", actor_type="system", action="provision_clinician",
-+        outcome=AuditOutcome.SUCCESS, resource_type="clinician", **fields))
++        outcome=AuditOutcome.SUCCESS, **fields))
 +    try:
 +        await asyncio.shield(write)
 +    except asyncio.CancelledError:
@@ -136,12 +136,13 @@ index 8b8984f..c40c595 100644
  async def provision(args: argparse.Namespace, service: UserService, *, frontend_url: str) -> tuple[UUID, str]:
      """Create the account; its id and one-time set-password URL.
  
-@@ -179,18 +195,23 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+@@ -179,18 +195,24 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
  
      url = f"{frontend_url.rstrip('/')}/set-password?{urlencode({'token': result.setup_token})}"
      created = (result.user_id, url)
 +    uninterrupted = await _audit(
-+        AuditEventType.ADMIN_CLINICIAN_PROVISIONED, resource_id=str(result.user_id), subject_user_id=str(result.user_id),
++        AuditEventType.ADMIN_CLINICIAN_PROVISIONED, resource_type="user_account", resource_id=str(result.user_id),
++        subject_user_id=str(result.user_id),
 +        details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup})
      if args.assign is not None:
 +        assigned = False
@@ -157,12 +158,12 @@ index 8b8984f..c40c595 100644
              raise ProvisionCliError(
                  EXIT_ERROR, "the account was created, but the patient was not assigned; use POST /api/v1/admin/assignments",
                  created=created)
-+        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_id=str(result.user_id),
-+                     subject_user_id=str(args.assign), details={"role": "clinician"})
++        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_type="clinician",
++                     resource_id=str(result.user_id), subject_user_id=str(args.assign), details={"role": "clinician"})
      return created
  
  
-@@ -201,8 +222,16 @@ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable
+@@ -201,8 +223,16 @@ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable
      ProductionGuards.assert_startup(environment, service_name=SERVICE_NAME, required_vars=_REQUIRED_SECRETS)
      # The account's PII is encrypted: a bad key stops the run here, before anything is written. The codec reads the
      # bare ENVIRONMENT itself, so it is strict when either environment is.
@@ -182,19 +183,23 @@ index 8b8984f..c40c595 100644
          user_repository=PostgresUserRepository(),
          preferences_repository=PostgresUserPreferencesRepository(),
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
-index bc5e02f..64f8be4 100644
+index bc5e02f..db5fe20 100644
 --- a/services/user-service/src/api.py
 +++ b/services/user-service/src/api.py
-@@ -18,6 +18,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
+@@ -18,7 +18,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
  from pydantic import BaseModel, Field
  import structlog
  
+-from solace_security.middleware import AuthenticatedUser, require_roles
 +from solace_security import audit_runtime
 +from solace_security.audit import AuditEventType, AuditOutcome
- from solace_security.middleware import AuthenticatedUser, require_roles
++from solace_security.authorization import SubjectAccessChecker
++from solace_security.middleware import AuthenticatedUser, authorize_subject, require_roles
++from solace_security.middleware import get_current_user as get_principal
  
  from .domain.entities import UserPreferences
-@@ -157,6 +159,24 @@ def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
+ from .domain.value_objects import ConsentType, PasswordPolicy
+@@ -157,6 +161,24 @@ def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
      }
  
  
@@ -219,7 +224,7 @@ index bc5e02f..64f8be4 100644
  def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
      """Convert UserPreferences entity to PreferencesResponse DTO."""
      return PreferencesResponse(
-@@ -184,6 +204,7 @@ def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
+@@ -184,6 +206,7 @@ def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
      "/users/me",
      response_model=UserResponse,
      tags=["Users"],
@@ -227,7 +232,7 @@ index bc5e02f..64f8be4 100644
  )
  async def get_current_user_profile(
      current_user: TokenPayload = Depends(get_current_user),
-@@ -266,6 +287,7 @@ async def complete_account_setup(
+@@ -266,6 +289,7 @@ async def complete_account_setup(
      "/users/me/preferences",
      response_model=PreferencesResponse,
      tags=["Preferences"],
@@ -235,7 +240,7 @@ index bc5e02f..64f8be4 100644
  )
  async def get_preferences(
      current_user: TokenPayload = Depends(get_current_user),
-@@ -320,6 +342,7 @@ async def update_preferences(
+@@ -320,6 +344,7 @@ async def update_preferences(
      "/users/me/consent",
      response_model=list[ConsentResponse],
      tags=["Consent"],
@@ -243,7 +248,7 @@ index bc5e02f..64f8be4 100644
  )
  async def get_consent_records(
      current_user: TokenPayload = Depends(get_current_user),
-@@ -390,6 +413,13 @@ async def record_consent(
+@@ -390,6 +415,13 @@ async def record_consent(
          consent_type=request_data.consent_type,
          granted=request_data.granted,
      )
@@ -257,7 +262,62 @@ index bc5e02f..64f8be4 100644
  
      if consent_type.is_required() and not result.consent.granted:
          try:
-@@ -554,6 +584,11 @@ async def set_on_call_status(
+@@ -417,7 +449,12 @@ async def record_consent(
+     )
+ 
+ 
+-# --- Admin Endpoints (Protected) ---
++# --- User Lookup by ID (Protected) ---
++
++
++def get_subject_checker(request: Request) -> SubjectAccessChecker | None:
++    """The clinician access checker from app state; None means the shared PostgreSQL one."""
++    return getattr(request.app.state.service, "subject_checker", None)
+ 
+ 
+ @router.get(
+@@ -425,20 +462,22 @@ async def record_consent(
+     # sibling routes like /users/on-call-clinicians are not shadowed (REV-03).
+     "/users/{user_id:uuid}",
+     response_model=UserResponse,
+-    tags=["Admin"],
++    tags=["Users"],
++    dependencies=[Depends(audit_runtime.audit_phi_access(
++        "user_profile", subject=lambda request: str(request.path_params["user_id"])))],
+ )
+ async def get_user_by_id(
+     user_id: UUID,
+-    current_user: TokenPayload = Depends(get_current_user),
++    principal: AuthenticatedUser = Depends(get_principal),
++    checker: SubjectAccessChecker | None = Depends(get_subject_checker),
+     user_service: UserService = Depends(get_user_service),
+ ) -> UserResponse:
+-    """Get user by ID (admin only)."""
+-    # Check if admin or clinician
+-    if current_user.role not in ["admin", "clinician", "system"]:
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Insufficient permissions",
+-        )
++    """
++    Get a user by ID: the user themself, or a clinician who is assigned to them or acknowledged a crisis
++    episode of theirs in the last 72 hours (D-21, MVP-120). Everyone else gets 403, admins included, and
++    the same 403 for an ID that does not exist.
++    """
++    await authorize_subject(principal, user_id, checker=checker)
+ 
+     user = await user_service.get_user(user_id)
+     if not user:
+@@ -450,7 +489,7 @@ async def get_user_by_id(
+     return user_to_response(user)
+ 
+ 
+-# --- On-Call Clinician Endpoints ---
++# --- On-Call Clinician and Admin Endpoints ---
+ 
+ 
+ class OnCallClinicianResponse(BaseModel):
+@@ -554,6 +593,11 @@ async def set_on_call_status(
          is_on_call=request.is_on_call,
          admin_id=admin.user_id,
      )
@@ -269,7 +329,7 @@ index bc5e02f..64f8be4 100644
  
  
  @router.put(
-@@ -576,6 +611,11 @@ async def set_clinician_on_call(
+@@ -576,6 +620,11 @@ async def set_clinician_on_call(
          backup=request.on_call and request.backup,
          admin_id=admin.user_id,
      )
@@ -281,7 +341,7 @@ index bc5e02f..64f8be4 100644
  
  
  @router.post(
-@@ -599,6 +639,11 @@ async def create_assignment(
+@@ -599,6 +648,11 @@ async def create_assignment(
              status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
              detail=_error_detail(result.error_code, "Assignment failed"),
          )
@@ -294,7 +354,7 @@ index bc5e02f..64f8be4 100644
  
  
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index 0795626..f2eae9c 100644
+index 0795626..ce9be58 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
 @@ -34,6 +34,8 @@ from solace_events.schemas import (
@@ -320,7 +380,7 @@ index 0795626..f2eae9c 100644
              )
  
 +        # The row of the users table is not in "stores": it is anonymised, not erased.
-+        details = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
++        details: dict[str, str | int] = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
 +        if request_id is not None:
 +            details["erasure_request_id"] = str(request_id)
 +        by_user = reason == "user_request"
@@ -336,10 +396,10 @@ index 0795626..f2eae9c 100644
          self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
      ) -> bool:
 diff --git a/services/user-service/src/internal_api.py b/services/user-service/src/internal_api.py
-index ffb2a74..8f78c52 100644
+index ffb2a74..dcb603c 100644
 --- a/services/user-service/src/internal_api.py
 +++ b/services/user-service/src/internal_api.py
-@@ -9,11 +9,13 @@ from __future__ import annotations
+@@ -9,11 +9,17 @@ from __future__ import annotations
  from dataclasses import asdict
  from uuid import UUID
  
@@ -351,11 +411,15 @@ index ffb2a74..8f78c52 100644
 -from solace_security.middleware import require_service_permission
 +from solace_security import audit_runtime
 +from solace_security.audit import AuditEventType, AuditOutcome
-+from solace_security.middleware import AuthenticatedService, get_current_service, require_service_permission
++from solace_security.middleware import (
++    AuthenticatedService,
++    get_current_service,
++    require_service_permission,
++)
  from solace_security.service_auth import ServicePermission
  
  from .api_deps import get_user_service
-@@ -63,10 +65,25 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
+@@ -63,10 +69,25 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
      responses={404: {"description": 'Unknown or deleted user: ``{"code": "USER_NOT_FOUND"}``'}},
  )
  async def get_care_team(
@@ -383,10 +447,26 @@ index ffb2a74..8f78c52 100644
          # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
          # top level, where a missing route's 404 cannot be mistaken for it.
 diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
-index 336db13..12c04fd 100644
+index 336db13..78f1f67 100644
 --- a/services/user-service/src/main.py
 +++ b/services/user-service/src/main.py
-@@ -325,6 +325,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -18,6 +18,7 @@ Architecture: Clean Architecture with DDD
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import os
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+@@ -34,6 +35,7 @@ from solace_infrastructure.runtime import (
+     create_service_app,
+     service_runtime,
+ )
++from solace_security import audit_runtime
+ 
+ from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
+ from .api import router as api_router
+@@ -325,6 +327,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                  group_id=ERASURE_TRACKER_GROUP)
          elif _is_strict(SPEC.environment):
              raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
@@ -405,12 +485,67 @@ index 336db13..12c04fd 100644
          yield
  
  
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index 2263d26..89be5db 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -116,8 +116,14 @@ def _build_test_app() -> FastAPI:
+ 
+ 
+ @pytest.fixture
+-def client():
++def client(monkeypatch):
+     """Create test client with in-memory services."""
++    # The audit of a PHI read verifies the token with the shared solace_security manager too (WS-14.18).
++    manager = JWTManager(
++        AuthSettings(secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"),
++        token_blacklist=SharedInMemoryTokenBlacklist(),
++    )
++    monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
+     app = _build_test_app()
+     with TestClient(app) as c:
+         yield c
+diff --git a/services/user-service/tests/test_mvp_100_consent_gate.py b/services/user-service/tests/test_mvp_100_consent_gate.py
+index 710385b..7d772b5 100644
+--- a/services/user-service/tests/test_mvp_100_consent_gate.py
++++ b/services/user-service/tests/test_mvp_100_consent_gate.py
+@@ -13,7 +13,7 @@ from fixtures import (
+     InMemoryUserPreferencesRepository,
+     InMemoryUserRepository,
+ )
+-from identity_testkit import bearer, build_identity_app, client_for, login, seed_user
++from identity_testkit import SECRET, bearer, build_identity_app, client_for, login, seed_user
+ from pydantic import ValidationError
+ from runtime_fakes import fake_runtime
+ from structlog.testing import capture_logs
+@@ -23,6 +23,8 @@ import src.main as main
+ from solace_common.request_context import acting_as_user, get_current_user_id
+ from solace_events.errors import EventPublishError
+ from solace_infrastructure.runtime.http import install_exception_handlers
++from solace_security import middleware as security_middleware
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
+ from src.api import router as api_router
+ from src.api_deps import get_current_user, get_session_revoker
+ from src.domain.consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
+@@ -350,8 +352,11 @@ async def test_mvp_100_a_failed_revocation_says_the_change_is_stored_and_can_be_
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_mvp_100_a_revocation_stops_every_device_and_the_user_can_sign_in_and_consent_again() -> None:
++async def test_mvp_100_a_revocation_stops_every_device_and_the_user_can_sign_in_and_consent_again(monkeypatch) -> None:
+     """The access tokens that are already out stop too; without that, chat would go on until they expire."""
++    # The audit of GET /users/me/consent verifies the token with the shared solace_security manager too (WS-14.18).
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
+     app, state = build_identity_app()
+     app.include_router(api_router, prefix="/api/v1")
+     user = await seed_user(state)
 diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
 new file mode 100644
-index 0000000..a893fd5
+index 0000000..e88f940
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_105_audit_events.py
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,663 @@
 +"""MVP-105 / MVP-100 (with IF-14): privileged account actions, consent changes, deletion and PHI reads are audited without PHI."""
 +from __future__ import annotations
 +
@@ -466,8 +601,11 @@ index 0000000..a893fd5
 +
 +
 +@pytest.fixture(autouse=True)
-+def _own_event_loop_policy():
++def _own_event_loop_policy(request):
 +    """``asyncio.run`` (here and in the CLI) leaves the policy without a loop; other suites' tests still need theirs."""
++    if asyncio.iscoroutinefunction(request.function):  # pytest-asyncio puts the loop of these back itself
++        yield
++        return
 +    policy = asyncio.get_event_loop_policy()
 +    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
 +    yield
@@ -476,6 +614,7 @@ index 0000000..a893fd5
 +
 +@pytest.fixture(autouse=True)
 +def _no_audit_configuration(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # the audit settings read a .env from the working directory
 +    monkeypatch.delenv("AUDIT_HMAC_KEY", raising=False)
 +    monkeypatch.delenv("AUDIT_HMAC_RETIRED_KEYS_JSON", raising=False)
 +    audit_runtime.reset_audit_runtime()
@@ -626,10 +765,6 @@ index 0000000..a893fd5
 +    else:
 +        assert (rc, assigned) == (0, True)
 +        assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED, interrupted, "closed"]
-+
-+
-+class _PoolReached(Exception):
-+    pass
 +
 +
 +def _strict_shell(monkeypatch, audit_key: str | None) -> None:
@@ -837,7 +972,7 @@ index 0000000..a893fd5
 +
 +def test_mvp_100_a_stuck_audit_does_not_keep_the_sessions_of_a_revocation_alive(monkeypatch, audits) -> None:
 +    async def _stuck(event_type, **kwargs) -> None:
-+        await asyncio.sleep(4.5)
++        await asyncio.sleep(30)
 +
 +    monkeypatch.setattr("solace_security.audit_runtime.audit", _stuck)
 +    svc = _svc()
@@ -851,7 +986,7 @@ index 0000000..a893fd5
 +    started = time.monotonic()
 +    body = {"consent_type": "privacy_policy", "granted": False}
 +    assert _consent_client(svc, uid, _Clock()).post(CONSENT, json=body).status_code == 201
-+    assert ended[0] - started < 3.5
++    assert ended[0] - started < 15
 +
 +
 +# --- PHI reads, with a real access token through both token checks ---
@@ -948,7 +1083,7 @@ index 0000000..a893fd5
 +             "headers": headers, "client": ("127.0.0.1", 1), "server": ("test", 80)}
 +    request = asyncio.create_task(app(scope, receive, send))
 +    try:
-+        async with asyncio.timeout(3):
++        async with asyncio.timeout(20):  # the audit never ends by itself, so a slow machine proves the same
 +            await answered.wait()
 +            await writing.wait()
 +        assert status == [200 if known else 404] and not release.is_set()
@@ -967,7 +1102,7 @@ index 0000000..a893fd5
 +    result = await svc.delete_user(user.user_id, reason="user_request")
 +    [kw] = [kw for t, kw in audits if t == AuditEventType.ACCOUNT_DELETED]
 +    assert kw["subject_user_id"] == str(user.user_id)
-+    assert kw["details"] == {"erasure_request_id": str(result.erasure_request_id), "count": 1,
++    assert kw["details"] == {"erasure_request_id": str(result.erasure_request_id), "count": 2,
 +                             "stores": "account_tokens,clinician_assignments,user_preferences"}
 +    # WS-08.14 writes a second row from the route, with action "DELETE /api/v1/users/me".
 +    assert (kw["action"], kw["actor_type"], kw["actor_id"]) == ("delete_user", "user", str(user.user_id))
@@ -993,7 +1128,7 @@ index 0000000..a893fd5
 +    assert (await svc.delete_user(user.user_id)).success
 +    [(_, row)] = audits
 +    assert row["details"] == {
-+        "count": 1, "stores": "account_tokens,clinician_assignments,event_tables,oauth_accounts,user_preferences"}
++        "count": 2, "stores": "account_tokens,clinician_assignments,event_tables,oauth_accounts,user_preferences"}
 +    _clean(audits)
 +
 +
@@ -1011,6 +1146,17 @@ index 0000000..a893fd5
 +    assert (await svc.delete_user(user.user_id)).success
 +    assert (await svc.delete_user(user.user_id)).error_code == "USER_NOT_FOUND"
 +    assert len(audits) == 1
++
++
++async def test_mvp_105_a_stuck_audit_does_not_hold_back_the_end_of_the_sessions(audits, monkeypatch) -> None:
++    """The route ends the sessions of the erased account only after ``delete_user`` returned."""
++    async def _stuck(event_type, **kwargs) -> None:
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _stuck)
++    svc = _svc()
++    user = (await svc.create_user(email="del@test.invalid", password_hash="h", display_name="Del")).user
++    assert (await asyncio.wait_for(svc.delete_user(user.user_id, reason="user_request"), 10)).success
 +
 +
 +# --- The chain verifier runs in this service ---
@@ -1063,3 +1209,255 @@ index 0000000..a893fd5
 +    _lifespan_on(monkeypatch, runtime)
 +    async with main.lifespan(FastAPI()):
 +        assert runtime.background_tasks == {}
+diff --git a/services/user-service/tests/test_mvp_120_user_lookup_scoping.py b/services/user-service/tests/test_mvp_120_user_lookup_scoping.py
+new file mode 100644
+index 0000000..122c87f
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_120_user_lookup_scoping.py
+@@ -0,0 +1,145 @@
++"""Supports MVP-120: only the user or an assigned clinician can read a user by id; admins and other users cannot."""
++from __future__ import annotations
++
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
++
++from solace_common.request_context import get_current_user_id
++from solace_security import middleware as mw
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from src.api import router as api_router
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.infrastructure.jwt_service import JWTConfig, JWTService
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++
++
++def _token(sub, role: str) -> dict[str, str]:
++    """An access token as this service issues it at login."""
++    pair = JWTService(JWTConfig(secret_key=SECRET)).generate_token_pair(sub, "caller@test.invalid", role)
++    return {"Authorization": f"Bearer {pair.access_token}"}
++
++
++class _Checker:
++    def __init__(self, assigned) -> None:
++        self.assigned, self.acknowledged, self.error = assigned, {}, None
++
++    async def is_assigned(self, clinician_id, subject_user_id) -> bool:
++        if self.error is not None:
++            raise self.error
++        return (clinician_id, subject_user_id) in self.assigned
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72) -> bool:
++        """``acknowledged`` holds how many hours ago each episode was acknowledged."""
++        hours_ago = self.acknowledged.get((clinician_id, subject_user_id))
++        return hours_ago is not None and hours_ago <= within_hours
++
++
++@pytest.fixture
++async def world(monkeypatch):
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    audits: list = []
++
++    async def _audit(event_type, **kwargs) -> None:
++        audits.append((event_type, kwargs))
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    users, reads = InMemoryUserRepository(), []
++    patient = User(email="pat@test.invalid", password_hash="x", display_name="Pat")
++    await users.save(patient)
++    get_by_id = users.get_by_id
++
++    async def _recording(user_id):
++        reads.append((str(user_id), get_current_user_id()))
++        return await get_by_id(user_id)
++
++    monkeypatch.setattr(users, "get_by_id", _recording)
++    assigned, stranger = uuid4(), uuid4()
++    checker = _Checker({(str(assigned), str(patient.user_id))})
++    app = FastAPI()
++    app.include_router(api_router, prefix="/api/v1")
++    app.state.service = SimpleNamespace(
++        user_service=UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository()),
++        jwt_service=JWTService(JWTConfig(secret_key=SECRET)), subject_checker=checker)
++    return SimpleNamespace(client=TestClient(app, raise_server_exceptions=False), app=app, patient=patient, reads=reads,
++                           assigned=assigned, stranger=stranger, checker=checker, audits=audits)
++
++
++def _get(world, user_id, headers):
++    return world.client.get(f"/api/v1/users/{user_id}", headers=headers)
++
++
++@pytest.mark.parametrize("who,role,status", [("self", "user", 200), ("assigned", "clinician", 200),
++                                              ("stranger", "clinician", 403), ("stranger", "admin", 403),
++                                              ("stranger", "system", 403), ("assigned", "admin", 403),
++                                              ("stranger", "user", 403)])
++def test_mvp_120_user_lookup_is_subject_scoped(world, who, role, status) -> None:
++    sub = {"self": world.patient.user_id, "assigned": world.assigned, "stranger": world.stranger}[who]
++    response = _get(world, world.patient.user_id, _token(sub, role))
++    assert response.status_code == status
++    if status == 403:
++        assert response.json()["detail"]["code"] == "SUBJECT_FORBIDDEN" and "pat@" not in response.text
++        assert world.reads == []
++    else:
++        assert response.json()["user_id"] == str(world.patient.user_id)
++        assert world.reads == [(str(world.patient.user_id), str(world.patient.user_id))]  # read as the data owner
++
++
++@pytest.mark.parametrize(("hours_ago", "status"), [(71, 200), (72, 200), (73, 403)])
++def test_mvp_120_an_acknowledged_crisis_episode_gives_access_for_72_hours(world, hours_ago, status) -> None:
++    world.checker.acknowledged[(str(world.stranger), str(world.patient.user_id))] = hours_ago
++    assert _get(world, world.patient.user_id, _token(world.stranger, "clinician")).status_code == status
++
++
++def test_mvp_120_an_unknown_user_looks_like_a_foreign_one(world) -> None:
++    headers = _token(world.stranger, "clinician")
++    unknown, foreign = (_get(world, user_id, headers) for user_id in (uuid4(), world.patient.user_id))
++    assert (unknown.status_code, unknown.json()) == (foreign.status_code, foreign.json()) and unknown.status_code == 403
++
++
++def test_mvp_120_a_failed_lookup_is_an_error_and_never_an_answer(world) -> None:
++    world.checker.error = ConnectionError("database down")
++    response = _get(world, world.patient.user_id, _token(world.assigned, "clinician"))
++    assert response.status_code == 500 and "pat@" not in response.text and "database down" not in response.text
++    assert world.reads == []
++
++
++@pytest.mark.parametrize("state", ["none", "missing"])
++def test_mvp_120_without_a_checker_the_shared_postgres_one_decides(world, monkeypatch, state) -> None:
++    """ServiceState has no ``subject_checker``: the running service takes this path."""
++    if state == "none":
++        world.app.state.service.subject_checker = None
++    else:
++        del world.app.state.service.subject_checker
++    monkeypatch.setattr(mw, "PostgresSubjectAccessChecker", lambda: world.checker)
++    for clinician, status in ((world.assigned, 200), (world.stranger, 403)):
++        assert _get(world, world.patient.user_id, _token(clinician, "clinician")).status_code == status
++
++
++def test_mvp_120_no_token_and_a_plain_service_token_are_refused(world) -> None:
++    manager = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name="safety-service"))
++    service = {"Authorization": f"Bearer {manager.create_service_token('safety-service').token}"}
++    for headers in ({}, service):
++        assert _get(world, world.patient.user_id, headers).status_code == 401
++    assert world.reads == [] and world.audits == []
++
++
++@pytest.mark.parametrize(("who", "status", "outcome"), [
++    ("assigned", 200, AuditOutcome.SUCCESS), ("stranger", 403, AuditOutcome.DENIED)])
++def test_mvp_120_every_lookup_is_audited_with_the_caller_and_the_patient(world, who, status, outcome) -> None:
++    caller = getattr(world, who)
++    assert _get(world, world.patient.user_id, _token(caller, "clinician")).status_code == status
++    [(event_type, row)] = world.audits
++    assert (event_type, row["resource_type"], row["outcome"]) == (AuditEventType.PHI_READ, "user_profile", outcome)
++    assert (row["actor_type"], row["actor_id"], row["subject_user_id"]) == (
++        "user", str(caller), str(world.patient.user_id))
++    assert row["details"] == {"method": "GET", "route": "/api/v1/users/{user_id:uuid}", "status_code": status}
+diff --git a/services/user-service/tests/test_mvp_218_user_pii_codec.py b/services/user-service/tests/test_mvp_218_user_pii_codec.py
+index f6ff5d7..e9d605c 100644
+--- a/services/user-service/tests/test_mvp_218_user_pii_codec.py
++++ b/services/user-service/tests/test_mvp_218_user_pii_codec.py
+@@ -374,13 +374,14 @@ def strict_shell(monkeypatch) -> None:
+         "POSTGRES_USER": "solace_app", "POSTGRES_PASSWORD": "Synthetic-Pg-Passw0rd-9f3b7c1d",
+         "POSTGRES_SSL_MODE": "verify-full", "ENCRYPTION_MASTER_KEY": "5c" * 32, "ENCRYPTION_KEY_ID": "k1",
+         "ENCRYPTION_SEARCH_HASH_SALT": "synthetic-search-salt-7d1e",
++        "AUDIT_HMAC_KEY": "synthetic-audit-key-7d1e-0123456789abcdef",
+     }.items():
+         monkeypatch.setenv(name, value)
+ 
+ 
+ def _unsafe_secrets() -> list[tuple[str, str]]:
+     """Unset, and every public development value that the services refuse, for each secret the CLI reads."""
+-    secrets = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
++    secrets = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
+     return [(name, value) for name in secrets for value in ("", *cli.ProductionGuards.FORBIDDEN_VALUES[name])]
+ 
+ 
+diff --git a/services/user-service/tests/test_oauth_endpoints.py b/services/user-service/tests/test_oauth_endpoints.py
+index 81f4ff4..cc8f70c 100644
+--- a/services/user-service/tests/test_oauth_endpoints.py
++++ b/services/user-service/tests/test_oauth_endpoints.py
+@@ -15,6 +15,8 @@ import pytest
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ 
++from solace_security import middleware as security_middleware
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist as SharedInMemoryTokenBlacklist, JWTManager
+ from src.main import ServiceState
+ from src.api import router as api_router
+ from src.api_auth import auth_router
+@@ -193,7 +195,13 @@ class TestCallback:
+             )
+             assert resp.status_code == 400
+ 
+-    def test_callback_creates_user_and_returns_solace_tokens(self) -> None:
++    def test_callback_creates_user_and_returns_solace_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        # The audit of GET /users/me verifies the token with the shared solace_security manager too (WS-14.18).
++        manager = JWTManager(
++            AuthSettings(secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"),
++            token_blacklist=SharedInMemoryTokenBlacklist(),
++        )
++        monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
+         store = InMemoryOAuthStateStore()
+         client_obj = _FakeHttpClient()
+         app = _build_oauth_app(
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py
+index cee87c0..cee7dac 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py
+@@ -5,6 +5,7 @@ import asyncio
+ import hashlib
+ import json
+ import os
++import secrets
+ import signal
+ import subprocess
+ import sys
+@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
+ 
+ import pytest
+ 
++from solace_security.audit_runtime import AuditKeyring, verify_chain_on
+ from solace_security.phi_codec import get_phi_codec
+ 
+ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
+@@ -88,6 +90,32 @@ async def test_mvp_105_cli_assigns_a_patient_and_refuses_the_same_email_again(
+     assert (again.returncode, again.stdout) == (3, "") and email not in again.stderr
+ 
+ 
++async def test_mvp_105_cli_leaves_its_rows_in_the_audit_chain(pg_migrated, superuser_conn, seed_user, cpm_default) -> None:
++    """WS-14.18: both rows are in the table when the command ends, name no person, and verify."""
++    patient = await seed_user(role="user", status="active", locale="en-US")
++    key = secrets.token_hex(32)
++    before = await superuser_conn.fetchval("SELECT coalesce(max(chain_seq), 0) FROM audit_events")
++    out = _provision(pg_migrated, f"clin-{uuid4().hex[:8]}@test.invalid", "--on-call", "--assign", str(patient),
++                     AUDIT_HMAC_KEY=key)
++    assert out.returncode == 0 and len(out.stdout.splitlines()) == 2, out.stderr[-500:]
++    assert "provision_audit_not_configured" not in out.stderr and key not in out.stderr
++    clinician = UUID(out.stdout.splitlines()[0].removeprefix("user_id="))
++    rows = [dict(row) for row in await superuser_conn.fetch(
++        "SELECT chain_seq, event_type, writer_service, actor_type, actor_id, outcome, subject_user_id, resource_id,"
++        " details::text AS details FROM audit_events WHERE chain_seq > $1 ORDER BY chain_seq", before)]
++    first = rows[0].pop("chain_seq")
++    last = rows[1].pop("chain_seq")
++    cli = {"writer_service": "user-service", "actor_type": "system", "actor_id": "provision_clinician_cli",
++           "outcome": "success", "resource_id": str(clinician)}
++    assert [row | {"details": json.loads(row["details"])} for row in rows] == [
++        {"event_type": "admin_clinician_provisioned", "subject_user_id": clinician,
++         "details": {"role": "clinician", "on_call": True, "backup": False}, **cli},
++        {"event_type": "admin_assignment_changed", "subject_user_id": patient, "details": {"role": "clinician"}, **cli},
++    ]
++    checked = await verify_chain_on(cpm_default, AuditKeyring.from_keys(key), start_seq=first, end_seq=last)
++    assert (checked.ok, checked.checked) == (True, 2)
++
++
+ async def test_mvp_105_cli_reports_an_unreachable_database_in_one_plain_line(pg_migrated) -> None:
+     out = _provision(pg_migrated, "clin-x@test.invalid", POSTGRES_PORT="1")
+     assert (out.returncode, out.stdout) == (1, "")

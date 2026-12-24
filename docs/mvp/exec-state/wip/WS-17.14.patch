@@ -1,3 +1,61 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.14-report.md b/docs/mvp/exec-state/reports/WS-17.14-report.md
+new file mode 100644
+index 0000000..258f2dc
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.14-report.md
+@@ -0,0 +1,52 @@
++# WS-17.14 report: PHI audit on every memory route, and only the patient speaks as the patient
++
++Status: DONE_WITH_CONCERNS. Base tree `d02ba47ef082280d2044a6aeba7adbfb718d0161`; the head tree is in the agent's return. Early W3 lane, held until W1 and W2 close.
++
++## Files
++- `services/memory_service/src/api.py`
++  - `dependencies=_AUDITED` (`audit_phi_access("memory", subject=_audited_subject)`) on the nine routes with a subject; `/status` has none.
++  - `_authorize` and `_authorize_deletion` note the requested subject before their check, in a `ContextVar`. `_audited_subject` prefers the id in the path, and clears the variable when it reads it.
++  - `/session/message`: 403 unless the caller is the subject or a service acting for them. `/store`: the metadata `role` is dropped for everybody else, "user" included.
++- `services/memory_service/tests/test_mvp_091_memory_phi_audit.py` (new, 60 cases)
++- `services/memory_service/tests/test_mvp_059_api_ownership.py`, `test_mvp_143_session_ownership.py`, `tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py`: the clinician cases follow the ruling; new cases for it.
++
++## RED (before any source change)
++- New file and the 143 file: **64 failed, 45 passed**. 58 in the new file, all but the `/status` one: no row was captured (`assert 0 == 1`). 6 in the 143 file: 201 instead of 403 for a clinician's message, and `{'role': 'user', 'seen': 1} == {'seen': 1}` for `/store`.
++- 059 file (the two changed tests): 2 failed, 9 passed: the clinician's message reached the service.
++- Real Postgres: 1 failed, 4 passed: `assert 201 == 403`.
++- Three of my new tests had set-up or assertion errors that I corrected after the first GREEN run: the constructor of `MemoryPersistenceError`; an empty session list that `/session/start` leaves behind (two cases); and the real-Postgres case read encrypted metadata straight from the table and now reads it through `/retrieve`. So their RED came partly from my error; the mutations below cover the unit ones.
++
++## Mutations (on a copy, deleted)
++21 mutants with the new file and the 143 file. 20 failed a test at once, among them each of the nine routes without the audit, the subject noted after the check, no clearing, the default subject, and admins exempt from the message rule. "The id in the path is ignored" survived; I added a case (a 422 on `/profile/{id}`, where the handler never runs), which passes on the code and fails on that mutant.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_091_memory_phi_audit.py` | 60 passed |
++| `services/memory_service/tests` (includes 059, 143, 091) | 2361 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 56 passed, 1 failed: my new case, see above. After the correction its file: 5 passed. The other files were not run again. |
++| `test_session_lifecycle.py`; `tests/contracts`; `test_service_conformance.py` | 9; 9; 21 passed |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 17 passed, 1 xfailed |
++
++Ruff: the four test files are clean; `api.py` has the same findings as before.
++
++## Proposed rulings
++1. One subject function serves all nine routes, path first and then the body, instead of two kinds of `subject=` - the readiness text describes the same behaviour in two lambdas; one function also clears the value every time - cost if wrong: one line per route.
++2. "The caller is the subject" compares UUIDs, not texts - the access check does, and a token with the id in capitals must not lock patients out of their own chat - cost if wrong: none seen.
++3. The check of the role `assistant` stays before the new one, so its 403 text is unchanged - cost if wrong: one text.
++4. A 422 on a body route is a row without a subject - an invalid body names nobody reliably, and nothing was read - cost if wrong: the row shows the caller only.
++
++## Concerns
++1. **No row is stored yet.** The memory service does not call `configure_service_audit`; that is WS-04.10. Until then `audit()` only counts a failure. This task must not count as "memory access is audited" before WS-04.10 lands.
++2. **A clinician's note can still read as the patient's words.** `/store` without a role is what the ruling asks for, but `speaker()` in `context_assembler.py` shows every record without the role "assistant" as "User", and the crisis history counts records without a role. So a clinician's note in a session of the patient still appears as `User: ...` in the chat context. Closing it needs a server-set author mark in `domain/service.py` and the assembler, which are not declared here.
++3. `/retrieve` and `/context` are reads, but the shared dependency takes the event from the method, so they are recorded as `PHI_WRITE`. The action holds the route, so a report can tell them apart. A fix belongs in `audit_runtime.py`.
++
++## Hand-offs
++- WS-04.10: configure the audit writer in the memory service (concern 1).
++- Unowned: an author mark for notes that staff store (concern 2); an `event_type` option for `audit_phi_access`, for reads by POST (concern 3).
++- Can be ticked, all to WS-17.14: two lines from WS-17.12, two from WS-09.12 (the second is for several adopters).
++
++## Not verified
++- A memory request that writes a real row into `audit_events`: the tests capture the call to `audit()`. The writer itself is tested in WS-09.
++- The live stack and `mypy`.
++- A body that is not JSON at all is refused before any dependency runs, so it leaves no row; I read this in the FastAPI flow and did not test it.
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index 4ffa024..1b8cf65 100644
 --- a/services/memory_service/src/api.py

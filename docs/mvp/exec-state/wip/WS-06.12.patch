@@ -1,3 +1,78 @@
+diff --git a/docs/mvp/exec-state/reports/WS-06.12-report.md b/docs/mvp/exec-state/reports/WS-06.12-report.md
+new file mode 100644
+index 0000000..de0e9ed
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-06.12-report.md
+@@ -0,0 +1,69 @@
++# WS-06.12: no free text in event payloads
++
++Covers MVP-054. Held patch. Base tree `2bd9bbd4245e8c70ea6a91c66d09da1f5cfdfc4a`; the head tree is `WS-06.12:head` in `snapshots.log`.
++
++## Result
++
++- The publisher runs every payload through `payload_policy.redact_payload` before it is stored (also with `conn=`) or sent directly. Text is replaced by a fixed value and the event goes out; no event is refused.
++- Rules: the brief's table, the readiness additions (`condition_code` and `condition_name`, `user.deleted.reason`, a blank `escalation_reason` stays) and two of my own (ruling 1).
++- Once per event with a redaction: `solace_event_payload_redactions_total{service,event_type}` and the warning `event_payload_redacted` with the type and the field paths.
++- `safe_error_message` cuts the text where it starts to quote a value (pydantic, PostgreSQL, asyncpg). The field locations of a `ValidationError` are now limited to 200 characters too.
++- `from_failed_event`, `increment_retry` and the log line of a failed retry use it. `from_failed_event` stores no traceback and a redacted event.
++- **Side effect for the better:** a crisis event whose indicator held a NUL character was refused by PostgreSQL and lost with its page. It is stored now.
++
++## Files
++
++- New: `src/solace_events/payload_policy.py`, `tests/solace_events/test_mvp_054_payload_redaction.py` (462 cases), `tests/realinfra/event-plane/test_mvp_054_no_free_text_at_rest.py` (3), `services/notification-service/tests/test_mvp_054_redacted_events_still_page.py` (10; the readiness section asks for the paging test).
++- Changed: `src/solace_events/{publisher,metrics,errors,dead_letter}.py`.
++- Existing tests:
++  - `test_mvp_051_dlq_reaper.py`, `test_mvp_132_outbox_same_transaction.py`: setup only. `_crisis()` has a real category code. The case that needs a payload PostgreSQL refuses now puts the NUL in `escalation_action`.
++  - `test_dead_letter.py:131`: the expected text is `ValueError: Test error` (named in the readiness section).
++  - `test_mvp_353_event_metrics.py`: the list of exported metrics has one more entry. **Not named in the brief**, but the new metric requires it.
++
++## RED
++
++Against a stub that changes nothing:
++
++- Unit: `429 failed, 28 passed`. One error case passed only because of the 200-character limit; I shortened its text, and it then failed as well.
++- PostgreSQL: `3 failed`: the text and the contact details stood in `event_outbox`; the NUL case ended in `EventPublishError ... UntranslatableCharacterError`.
++- Paging: `10 failed`, but **not a usable RED for nine of them**: they stopped on a wrong attribute name in my test. The tenth failed on the text in the payload. The proof is a mutation: a wrong replacement code turns 5 of the 10 red.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `tests/solace_events` | 1531 passed, on the final files (a first run had 2 failures: the two pinned tests above, not yet adapted) |
++| `tests/realinfra/event-plane` (`SOLACE_REQUIRE_REALINFRA=1`) | 103 passed, 7 failed; see below |
++| notification / analytics / safety | 878 passed, 1 skipped / 399 passed / 2014 passed, 1 skipped, 1 xfailed |
++| `tests/integration`, `tests/contracts` | 405, 9 passed |
++| `tests/bootstrap`, `tests/alignment`, `tests/test_syntax_and_imports.py` | 449 passed (23 skipped), 17, 55 |
++| Event tests of diagnosis, therapy, user, personality, orchestrator; memory runtime adoption | 53, 89, 23, 13, 77; 4 passed |
++
++The 7 real-infra failures were in `test_ws06_f1_silent_connection_pg.py` (5) and `test_ws06_f2_parallel_lanes.py` (2). The errors I saw were `pool is closed`; the machine's load was above 20. Run again file by file, both passed completely (22 and 6). I did not look for the cause, and there is no clean run of the whole directory.
++
++Mutations on a copy: 37 in the unit tests, 34 caught at first. I tightened the tests for the other three (indicators that are no list, a tuple, extra fields in the log line) and all three are caught now. In the paging test 1 of 3 is caught; the other two change only how a dropped escalation reason is written, which makes no difference to a page since WS-13.13.
++
++## Proposed rulings
++
++1. `memory.retrieved.query_text` and `memory.knowledge_graph.updated.entities_affected` get a rule - the memory service has its own classes for them, outside the registry, and both hold the user's words; nothing publishes them today - cost if wrong: two unused rules.
++2. Direct mode redacts the payload too, and not through `redact_free_text` - an event of another import root would otherwise go out with its text - cost if wrong: none; `redact_free_text` stays as the brief's interface, but no production code calls it.
++3. A part of a payload with the wrong shape (for example a risk factor that is no object) is dropped, not replaced - with a fixed text in its place consumers could not read the event, and the page would be lost - cost if wrong: one malformed factor is missing.
++4. An empty text field stays empty and is not counted - it holds nothing, and the counter should show defects only - cost if wrong: none.
++5. `invalid input for query argument` and `invalid input syntax for` are cut as well - both quote the value - cost if wrong: such an error shows only its type.
++
++## Hand-offs
++
++- **WS-16 (diagnosis):** `to_kafka_event` fills `condition_code` and `condition_name`, so every `diagnosis.completed` is redacted, counted and logged. The producer should send `redacted` itself. Until then the counter is not zero for that service, which the PHI scan of WS-05 expects.
++- **Notification, orchestrator, safety:** the same for `notification.failed.error_message`, `system.error.message` and the notes and reasons of the safety events, whenever they are set.
++- **A decision for later:** these fields pass unchanged and could hold text, though no producer fills them with it today: `planned_focus`, `plan_components`, `updated_components`, `clinical_flags`, `client_info`. `CODES_ONLY` in the unit test lists all such fields; a new string field turns that test red.
++- Tick `handoffs.md` 655, 658, 729 and 755: read, no conflict.
++
++## Not verified
++
++- Rows written before this change: the reaper puts such a dead letter back as it was stored.
++- Errors that quote a value in another way (`ValueError: '...' is not a valid ...`) keep it, up to 200 characters.
++- The other service suites in full, the images and the booted stack. The images copy all of `src/`, so `solace_clinical` is there.
++
++## Incident
++
++A typing error of mine created an empty file `.x` in `/home/user/Solace-AI`, outside this worktree. I deleted it about three minutes later; nothing else there was touched.
 diff --git a/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py b/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py
 new file mode 100644
 index 0000000..3668fd1
@@ -538,10 +613,10 @@ index 424b42b..e24e108 100644
  
 diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
 new file mode 100644
-index 0000000..fa9cd63
+index 0000000..78add3a
 --- /dev/null
 +++ b/tests/solace_events/test_mvp_054_payload_redaction.py
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,468 @@
 +"""MVP-054 (WS-06.12): events carry ids and category codes only (D-24), and dead-letter errors carry no input values.
 +
 +The producers send codes already. ``solace_events.payload_policy`` is the net below them: it acts on the payload that the
@@ -702,6 +777,7 @@ index 0000000..fa9cd63
 +    assert _redactions(service, event.event_type) == 1
 +    (line,) = (line for line in logs if line["event"] == "event_payload_redacted")
 +    assert line["event_type"] == event.event_type and sorted(line["fields"]) == sorted(stored)
++    assert set(line) == {"event", "log_level", "event_type", "fields"}
 +    assert TEXT not in repr(logs) and "example.invalid" not in repr(logs)
 +
 +

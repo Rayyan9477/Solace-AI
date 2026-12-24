@@ -1375,10 +1375,10 @@ index 0000000..471da34
 +`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
 diff --git a/docs/mvp/exec-state/reports/WS-11.7-report.md b/docs/mvp/exec-state/reports/WS-11.7-report.md
 new file mode 100644
-index 0000000..d866357
+index 0000000..faf216e
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.7-report.md
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,134 @@
 +# WS-11.7: thread ownership on chat, history, batch and WebSocket
 +
 +Covers MVP-070 and OPEN-ITEMS R-17. Trees `WS-11.7:base` (`014d6a2f`) and `WS-11.7:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -1468,13 +1468,14 @@ index 0000000..d866357
 +  history messages with `message_id`, `role`, `content` and `timestamp` only.
 +- WS-11.15 or 11.17 (owner of `websocket.py`): move `thread_id` into `ClientFrame` and drop the second decoding in `_read_frame`.
 +- WS-11.18: `delete_user_threads` acts as the user itself and returns the number of rows. List the threads before you delete them. A socket that is open during the erasure keeps its thread
-+  without a new lookup, so close the user's sockets first.
++  without a new lookup, so close the user's sockets first. **The registry is not a complete list of the checkpoints:** a stand-in thread is bound after its turn in one try, so when that
++  fails (log `thread_stand_in_not_bound`) its encrypted checkpoint has no row. The erasure must also delete the user's checkpoints that have no registry row (by the owner that WS-10.10
++  stores), or state that the janitor's TTL removes them.
 +
 +## Concerns
 +
 +- During an outage every message runs on a thread of its own, so the crisis watch (D-06) of the old thread does not apply to it. It applies again when the registry answers. This is the
 +  accepted cost of ruling 2 in W2-readiness.
-+- A message that reaches a refused socket after the last read (1 s) and before the close, while an alert is being paged, is dropped without a screen.
 +- A lookup that is given up keeps its connection until Postgres answers or for up to 60 s (`command_timeout`); the pool has 8. The outage test sends 12 messages and recovers.
 +- In development without Postgres the owners are lost at a restart, together with the checkpoints.
 +
@@ -1482,6 +1483,36 @@ index 0000000..d866357
 +
 +- No full stack, no E2E, no strict start of the real process, no real token or browser, no uvicorn: the socket cases ran on the test client and on the bare ASGI app.
 +- `test_mvp_160_ready_and_refused_chat.py` was not run (known: its start-up limit is too short for the lexicon on this machine), so `main.py` ran only with a fake or bare runtime.
++
++## Fix round 1
++
++All four findings are closed. Changed: `src/api.py`, `test_mvp_070_thread_ownership.py`, `tests/realinfra/.../test_mvp_070_thread_registry.py`, this report. Trees: `WS-11.7:head` to `WS-11.7:fix1-head`.
++
++- **SPEC-1:** `_verified` checks for a foreign thread again after the whole late block, so an answer that came during the longer wait or during the screen refuses the message.
++- **SPEC-2:** `_run_turn` (REST, batch and socket) binds an unverified stand-in to its user after the turn, in the background, also when the turn failed or the client left, because the
++  checkpoint exists then too. One try; a failure is a WARNING without an id. The gap that stays is a hand-off to WS-11.18 (above).
++- **SPEC-3:** the order was right and has its test now.
++- **CRITICAL-2:** a socket that the server closes is read all the time, by a reader next to the screen (`_Unread`). A message is screened 0.1 s after it is read, not after a full second, and
++  its 2.8 s begin when it is read. What came during a page is the next round; the socket is closed when a round finds nothing. What crosses the close is screened and paged for too.
++  The same code runs for a socket that ended with an error while its client is still there, which had the same window.
++- **Changed assertion:** `test_mvp_070_a_turn_that_failed_or_whose_thread_cannot_be_bound_is_not_recorded` (was `..._is_not_verified_...`) expects a second `bind` for the stand-in; still no `record`.
++  The fake registry of that file ends a hanging call once its delay is 0, and its crisis object has a complete resource.
++
++**RED:** 19 of the new or changed cases failed on the code of the first round (SPEC-1 crisis path 3, SPEC-2 9, CRITICAL-2 7). `a_close_does_not_wait_for_ever_behind_many_messages` failed on my own first
++version, which waited for the close before it read on. The tests for SPEC-1 (a), SPEC-3 and the limit for a client that never stops passed at once; mutants stand in for their RED.
++**Mutants** (on a `cp -r` copy, with a keyword screen): 16, all killed, among them `no_refuse_after_late` and `alert_after_screen` of the review. `no_limit` survived at first; its test was made stronger.
++**Real uvicorn and a real client** (probe, not in the suite; page takes 2 s): the alert for the waiting message came after 2.1 s (3.06 s in the review), the message sent at 1.45 s was screened, paged for and got its own
++alert, then close 4403. The same for a 170-character session.
++
++@@RESULTS@@
++
++**Rulings (proposed):**
++
++9. A refused socket reads for at most 10 s before its close, plus the page that is awaited then - otherwise a client that never stops writing keeps it open - cost if wrong: a flood is cut off.
++10. Messages that come within 0.1 s, at most 64 frames, are one page - a page for each frame would flood the clinician - cost if wrong: 0.1 s.
++
++**Concerns:** a client that floods a refused socket with crisis messages while every page is slow is closed only after about 20 s, and part of its flood is dropped unread, after it has been paged for several times. A message that crosses
++an idle close (1000, after 5 minutes) is still dropped unread, as before this task (MVP-072); not changed here.
 diff --git a/docs/mvp/exec-state/reports/WS-12.10-report.md b/docs/mvp/exec-state/reports/WS-12.10-report.md
 new file mode 100644
 index 0000000..2980f0a

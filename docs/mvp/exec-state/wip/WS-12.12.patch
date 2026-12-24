@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.12-report.md b/docs/mvp/exec-state/reports/WS-12.12-report.md
 new file mode 100644
-index 0000000..44be7ed
+index 0000000..e769e69
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.12-report.md
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,60 @@
 +# WS-12.12 report: escalation reasons encrypted, erasure by pseudonym (2026-12-24)
 +
 +Covers MVP-089. Held patch, no git writes. Base tree `8eab7fbc96d5f848cadfdc2c4d22612b74b29869`.
@@ -27,9 +27,16 @@ index 0000000..44be7ed
 +- With empty stubs, so that each test fails by itself: wiring 18 failed, 3 passed; `test_gdpr_erasure.py` 7 failed, 19 passed; Postgres 11 failed, 1 passed (`assert 0 == 2` rows, `DID NOT RAISE PHIDecryptError`, `'solace-group-erasure-safety-service' in ()`). The 4 that passed are guards.
 +
 +## GREEN and regression
-+@@RESULTS@@
++| Suite | Result |
++|---|---|
++| `test_mvp_089_erasure_wiring.py` | 21 passed |
++| `tests/realinfra/safety-detection-lexicon` (`SOLACE_REQUIRE_REALINFRA=1`), with the 12 new cases | 59 passed |
++| `services/safety_service/tests` | 2035 passed, 1 skipped, 1 xfailed (neither is new) |
++| `test_phi_encryption_activation.py`, `test_safety_service_e2e.py` | 13 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
 +
-+Mutations on a copy: 17, all caught (control green).
++Mutations on a copy: 18, all caught (control green).
 +
 +## Rulings
 +The seven of the readiness file are followed. Proposed on top:
@@ -52,6 +59,7 @@ index 0000000..44be7ed
 +- A check that runs while the user is erased, or comes after it, can still store a crisis record with the real id and put the messages back into memory. A second `user.deleted` cleans both.
 +- Only the process that gets the event purges its memory. With more than one safety process the others keep the history until they restart.
 +- Rows from before this task hold a clear `reason`; strict refuses to read them. There are no real rows.
++- Two docstrings in `infrastructure/repository.py` (not a declared file) still name `erase_user_data`.
 +- `EscalationRepository.delete_user_data` still exists, without a caller outside tests; the brief does not name it.
 +
 +## Not verified
@@ -1104,10 +1112,10 @@ index 1afacc6..31581fc 100644
  @pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
 diff --git a/services/safety_service/tests/test_mvp_089_erasure_wiring.py b/services/safety_service/tests/test_mvp_089_erasure_wiring.py
 new file mode 100644
-index 0000000..af9937a
+index 0000000..22c7982
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_089_erasure_wiring.py
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,517 @@
 +"""MVP-089 (WS-12.12): what an erasure does with the data of this service, and how the lifespan wires it (IF-16).
 +
 +Crisis records are kept under a pseudonym (D-24), the other stores lose their rows, and ``reason`` is encrypted (IF-13).
@@ -1149,7 +1157,7 @@ index 0000000..af9937a
 +from solace_common.request_context import acting_as_user, get_current_user_id
 +from solace_events.errors import RetryableEventError
 +from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
-+from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_infrastructure.gdpr import ErasureIncomplete, UserDataErasure, consumer
 +from solace_infrastructure.gdpr.consumer import erasure_group_id
 +from solace_security.phi_codec import (
 +    PHIConfigError,
@@ -1259,6 +1267,16 @@ index 0000000..af9937a
 +        return [e.user_id for e in self.events if e.event_type.value == "safety.escalation.triggered"]
 +
 +
++class _Reports:
++    """The event plane of the consumer, for what it reports."""
++
++    def __init__(self):
++        self.events = []
++
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++
++
 +class _DownRepo(InMemoryEscalationRepository):
 +    """The database is down for the users in ``down``."""
 +
@@ -1300,13 +1318,14 @@ index 0000000..af9937a
 +    }
 +
 +
-+async def test_mvp_089_in_memory_state_is_purged(service):
++async def test_mvp_089_in_memory_state_is_purged(service, repo):
 +    for user in (U, V):
 +        await service.check_safety(user, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
 +    assert all(users == {U, V} for users in _users_in_memory(service).values())
 +    assert await service.purge_user_count(str(U)) == 5
 +    assert all(users == {V} for users in _users_in_memory(service).values()), _users_in_memory(service)
 +    assert await service.purge_user_count(str(U)) == 0
++    await repo.pseudonymize_user(V)  # the caches come after the escalations
 +    assert await service.purge_user(V) is None
 +    assert not any(_users_in_memory(service).values())
 +
@@ -1330,6 +1349,79 @@ index 0000000..af9937a
 +    assert service.pending_record_retries() == 0 and publisher.pages() == [U]
 +    [record] = repo._records.values()
 +    assert (record.user_id, record.crisis_level) == (crisis_pseudonym(U), "CRITICAL")
++
++
++async def test_mvp_089_an_attempt_that_runs_already_blocks_the_erasure_too(service, repo, publisher, monkeypatch):
++    """The retry loop started it. It would commit after the pseudonymization, so both steps of the erasure refuse."""
++    repo.down = frozenset({U})
++    await service.check_safety(U, uuid4(), "synthetic", "pre_check", turn_id=uuid4())
++    repo.down = frozenset()
++    started, database_answers = asyncio.Event(), asyncio.Event()
++    insert, calls = repo.insert_decision, []
++
++    async def slow(record, *, conn=None):
++        calls.append(record)
++        started.set()
++        await database_answers.wait()
++        return await insert(record, conn=conn)
++
++    monkeypatch.setattr(repo, "insert_decision", slow)
++    [attempt] = service.start_due_records()
++    await started.wait()
++    for purge in (service.purge_user_count, service.purge_user):
++        with pytest.raises(EscalationNotRecordedError):
++            await purge(U)
++    assert len(calls) == 1 and not attempt.done()  # the erasure neither doubled the attempt nor ended it
++
++    database_answers.set()
++    assert await attempt is True
++    assert service.pending_record_retries() == 0 and publisher.pages() == [U]
++    assert (await _erasure(repo, service.purge_user_count).erase(str(U))).complete is True
++    assert [record.user_id for record in repo._records.values()] == [crisis_pseudonym(U)]
++
++
++@pytest.mark.parametrize("late", ["queued", "committed"])
++async def test_mvp_089_a_record_that_comes_during_the_erasure_is_not_reported_as_erased(
++        service, repo, publisher, monkeypatch, late):
++    """A check that still runs stores its record with the real id after the escalations were done. The next delivery of
++    the event gives it the pseudonym, and deletes its events."""
++    async def none(user_id):
++        return 0
++
++    async def no_audit(*args, **kwargs):
++        return None
++
++    monkeypatch.setattr(consumer, "erase_user_events", none)
++    monkeypatch.setattr(consumer.audit_runtime, "audit", no_audit)
++    pseudonymize, late_checks = repo.pseudonymize_user, [uuid4()]
++
++    async def pseudonymize_then_check(user_id):
++        changed = await pseudonymize(user_id)
++        if late_checks:
++            repo.down = frozenset({U}) if late == "queued" else frozenset()
++            await service.check_safety(U, uuid4(), "synthetic", "pre_check", turn_id=late_checks.pop())
++            assert service.pending_record_retries() == (late == "queued")
++            repo.down = frozenset()  # the database is back when the caches are purged
++        return changed
++
++    erasure = UserDataErasure()
++    erasure.register("safety_in_memory_state", service.purge_user_count)
++    erasure.register("escalations", pseudonymize_then_check)
++    reports = _Reports()
++
++    async def deliver():
++        return await consumer.handle_user_deleted(
++            UserDeletedKafkaEvent(user_id=U, metadata=EventMetadata(source_service="user-service")), plane=reports,
++            service_name="safety-service", erasure=erasure, purge_caches=service.purge_user)
++
++    with capture_logs() as logs, pytest.raises(RetryableEventError, match="caches$"):
++        await deliver()
++    assert reports.events == [] and publisher.pages() == [U]
++    assert {"event": "safety_erasure_found_late_records", "log_level": "warning", "records": 1} in logs
++
++    report = await deliver()
++    assert reports.events == [report] and publisher.pages() == [U]
++    assert [record.user_id for record in repo._records.values()] == [crisis_pseudonym(U)]
 +
 +
 +async def test_mvp_089_the_open_record_of_somebody_else_does_not_block(service, repo):
@@ -1398,6 +1490,24 @@ index 0000000..af9937a
 +    raised, changed = await repo.insert_decision(higher)
 +    assert (raised.escalation_id, raised.user_id, changed) == (first.escalation_id, crisis_pseudonym(U), True)
 +    assert len(repo._records) == 1
++
++
++async def test_mvp_089_the_events_of_a_raised_erased_turn_do_not_name_the_user_or_the_session(service, repo, publisher):
++    """The pseudonym beside the real session would undo the pseudonym, and no later erasure would find that event."""
++    first = _record(U, "HIGH")
++    await repo.insert_decision(first)
++    await repo.pseudonymize_user(U)
++    await service.check_safety(U, first.session_id, "synthetic", "pre_check", turn_id=first.correlation_id)
++    assert len(publisher.events) == 3 and publisher.pages() == [crisis_pseudonym(U)]
++    for event in publisher.events:
++        assert (event.user_id, event.session_id) == (crisis_pseudonym(U), None)
++        assert not any(str(real) in event.model_dump_json() for real in (U, first.session_id))
++
++
++async def test_mvp_089_the_events_of_a_live_turn_keep_their_session(service, publisher):
++    session = uuid4()
++    await service.check_safety(U, session, "synthetic", "pre_check", turn_id=uuid4())
++    assert [(event.user_id, event.session_id) for event in publisher.events] == [(U, session)] * 3
 +
 +
 +async def test_mvp_089_without_a_pseudonym_a_reused_turn_id_still_pages(monkeypatch):
@@ -1513,8 +1623,6 @@ index 0000000..af9937a
 +
 +
 +def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture
-+    from solace_infrastructure.gdpr import consumer
-+
 +    registered = []
 +    monkeypatch.setattr(consumer, "register_user_erasure_consumer",
 +                        lambda plane, **parts: registered.append((plane, parts)))
@@ -1771,10 +1879,10 @@ index 489e495..820ba5b 100644
      for record in records:
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py b/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py
 new file mode 100644
-index 0000000..073d918
+index 0000000..9706acb
 --- /dev/null
 +++ b/tests/realinfra/safety-detection-lexicon/test_mvp_089_erasure_pseudonymize.py
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,362 @@
 +"""MVP-089 (WS-12.12) on a real Postgres: ``escalations.reason`` is ciphertext, and an erasure keeps the crisis record
 +under a pseudonym (D-24) while every other safety row of the user goes."""
 +from __future__ import annotations
@@ -1802,6 +1910,7 @@ index 0000000..073d918
 +)
 +from solace_common.enums import CrisisLevel as L
 +from solace_common.request_context import acting_as_user
++from solace_events.errors import RetryableEventError
 +from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
 +from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
@@ -2003,6 +2112,43 @@ index 0000000..073d918
 +    row = await _row(pg_migrated, turn)
 +    assert changed is True and record.user_id == row["user_id"] == crisis_pseudonym(user)
 +    assert get_phi_codec().decrypt(row["reason"], field=FIELD, owner_id=row["user_id"]) == REASON
++    assert await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE user_id = $1", user) == []
++
++
++async def test_mvp_089_the_events_of_a_raised_erased_turn_do_not_name_the_user_or_the_session(
++        pg_migrated, manager, service) -> None:
++    user, session, turn = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
++    await _decide(manager, user, turn, "HIGH")
++    await manager._repository.pseudonymize_user(user)
++    await service.check_safety(user, session, "synthetic", "pre_check", turn_id=turn)
++    row, events = await _row(pg_migrated, turn), await _outbox(pg_migrated, turn)
++    assert (row["crisis_level"], row["user_id"], row["session_id"]) == ("CRITICAL", crisis_pseudonym(user), None)
++    assert len(events) == 3 and all(str(crisis_pseudonym(user)) in event["payload"] for event in events)
++    assert not any(str(real) in event["payload"] for event in events for real in (user, session))
++
++
++async def test_mvp_089_a_record_that_comes_during_the_erasure_is_erased_by_the_next_delivery(
++        pg_migrated, manager, service, plane) -> None:
++    """A check stores its record after the escalations were done: the event is tried again, and nothing is reported."""
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    erasure, late_checks = _erasure(manager, service.purge_user_count), [turn]
++
++    async def late_check(user_id: str) -> int:
++        if late_checks:
++            await service.check_safety(user, uuid.uuid4(), "synthetic", "pre_check", turn_id=late_checks.pop())
++        return 0
++
++    erasure.register("late_check", late_check)
++
++    async def deliver():
++        return await handle_user_deleted(
++            UserDeletedKafkaEvent(user_id=user, metadata=EventMetadata(source_service="user-service")), plane=plane,
++            service_name=SERVICE, erasure=erasure, purge_caches=service.purge_user)
++
++    with pytest.raises(RetryableEventError, match="caches$"):
++        await deliver()
++    assert await deliver() is not None
++    assert (await _row(pg_migrated, turn))["user_id"] == crisis_pseudonym(user)
 +    assert await pg_migrated.superuser_fetch("SELECT 1 FROM escalations WHERE user_id = $1", user) == []
 +
 +

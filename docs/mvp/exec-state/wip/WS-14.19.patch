@@ -25,10 +25,10 @@ index 438922c..cd8b6c5 100644
        # base of the verification and set-password links (WS-14.6, WS-14.9)
 diff --git a/docs/mvp/exec-state/reports/WS-14.19-report.md b/docs/mvp/exec-state/reports/WS-14.19-report.md
 new file mode 100644
-index 0000000..dae2d6f
+index 0000000..5124b5f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.19-report.md
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +# WS-14.19 report: profile URL and bio rules; dead therapy-progress client removed (MVP-329, MVP-331)
 +
 +Status: done, for review. Base tree `2cc0a6c216965e844097a9004b20886320b2bbcc`. The run's final tree, shared with WS-14.22, is
@@ -56,6 +56,7 @@ index 0000000..dae2d6f
 +
 +## Proposed rulings
 +- `avatar_url` also refuses `<`, `>`, `"` - they are never valid unencoded in a URL and could leave an HTML attribute - cost if wrong: a client must percent-encode.
++- `avatar_url: ""` clears the picture (fix round 1, see WS-14.22-report.md).
 +- `bio` length (500) is counted before `\r\n` becomes `\n` - simple and on the strict side - cost if wrong: a near-limit Windows bio gets 422.
 +- The readiness rulings (CRLF, `Cc`, backslash, port) are applied as written.
 +
@@ -66,10 +67,10 @@ index 0000000..dae2d6f
 +- Hand-offs: none.
 diff --git a/docs/mvp/exec-state/reports/WS-14.22-report.md b/docs/mvp/exec-state/reports/WS-14.22-report.md
 new file mode 100644
-index 0000000..6ac72da
+index 0000000..3a35771
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.22-report.md
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,49 @@
 +# WS-14.22 report: canonical profile locale on the route (D-29)
 +
 +Status: done, for review (safety-critical). Base tree `c29993fc9b376718255c46fac3618250298f0c6f`, head tree
@@ -99,6 +100,26 @@ index 0000000..6ac72da
 +- The full stack was not run; the `loc` claim is WS-08.21.
 +- `test_d29_profile_update_persists_the_canonical_locale` uses the in-memory store; the column is covered by the Postgres case.
 +- Hand-offs: none new. `docs/api/auth.md` already says `PUT /users/me` takes the register locale forms (now true for the 422 as well).
++
++## Fix round 1
++Base `526f3780b73ab22860959bd90cbc94cdbe509984`; head is the checkpoint `WS-14.22:fix1-head`. Both findings are in the WS-14.19 half and are closed.
++
++- **SPEC-1 (backslash rule had no test).** The "all killed" claim above was wrong for it. Every refused character now has a case that only its
++  own rule refuses: backslash after the host and in the path, a lone `<`, `>`, `"`, a U+2028 (whitespace, not `Cc`), and `a < b` for the bio.
++  This rule was already in the code, so its RED is the mutant run.
++- **MINOR-1 (the picture could no longer be removed).** `avatar_url: ""` is accepted again and clears the field, as `bio: ""` does; `null` still means
++  "leave unchanged". `" "` stays refused. The test goes through the real route and service, for a stored https, old http and empty address,
++  and sends a display name in the same request.
++
++RED: `3 failed, 46 passed` (the clearing cases got 422). GREEN: `66 passed` (both new files).
++Mutants on a copy, now removed: 15 (each URL character and rule, each bio rule, the empty-string rule), all killed.
++Added to the Postgres file: `avatar_url=""` clears the column (a lock; the store did not change).
++
++Regression: user-service 1422 passed; `accounts-roster-consent-erasure` with real infra 163 passed; env contract and lint gate 19 passed.
++
++Proposed ruling: `avatar_url: ""` means "remove the picture" - it was the only way to do so and carries no address - cost if wrong: one line.
++
++Left as it is: a client that sends an old non-https address back unchanged still gets 422 (the brief's rule); it can now send `""` instead.
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index d57c343..34fae6b 100644
 --- a/services/user-service/src/api.py

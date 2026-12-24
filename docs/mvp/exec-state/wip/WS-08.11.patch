@@ -135,10 +135,10 @@ index 0000000..1734aca
 +- Sessions and consent records written before this keep the proxy's address.
 diff --git a/docs/mvp/exec-state/reports/WS-08.12-report.md b/docs/mvp/exec-state/reports/WS-08.12-report.md
 new file mode 100644
-index 0000000..99ef955
+index 0000000..0263f69
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.12-report.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,121 @@
 +# WS-08.12: Google signs in by its verified subject; a password account is linked only by its password (MVP-102)
 +
 +Built after WS-08.11 in one run. Base tree of the run `fe6b27217f7481c9eb57f8f0821a3b11ac7fdda9`; before this task `e32d55a827fcd3a88f8141bda66bb42964627f28`.
@@ -211,6 +211,55 @@ index 0000000..99ef955
 +  that nobody knows, until WS-08.18 or an operator removes it. The two writes are not one transaction.
 +- Accounts that Google created before this change have no link row; they end the same way. I did not check whether any environment has such accounts.
 +- mypy is not installed.
++
++## Fix round 1
++Base tree `2993052c1debfda22d49e89b26d07a1dbe11de96`; the head is the `WS-08.12:fix1-head` checkpoint.
++
++### CRITICAL-1 (important): a failed deletion no longer removes the Google sign-in. Closed for every start that `main` can make
++- `domain/erasure.py` and `domain/service.py` are not files of this task, and nobody has ruled that they may be added. Two assertions also ask for the store
++  name `oauth_accounts` (`test_mvp_107_runtime_adoption.py`, `test_mvp_029_erasure_fanout.py`). So the store stays registered, but `main` gives
++  `UserService` a `LinksErasedWithAccount`, which deletes nothing while the account is live. This is not the fix that the finding proposed.
++- The transaction that ends the account deletes and counts the links (`LATE_ROWS_SQL`, there already). If it rolls back, they stay.
++- Without an erasure request (development only; strict refuses such a deletion) `DELETE /users/me` deletes them once the account has ended. If that
++  fails, it logs `erased_account_links_not_removed` and still answers 202.
++
++### CRITICAL-2 (minor): a sign-up whose commit was not confirmed is finished. Closed, with one rest
++- After a refused `create_user` the account with the address is compared with the salted hash of the random password that this sign-in made. Equal means that
++  it is its own account: it is linked and signed in (`google_oauth_new_account_recovered`, WARNING). If the link fails, it is removed as before.
++- If that read fails too, the answer is `oauth_failed`, and `google_oauth_new_account_state_unknown` (ERROR) says that an account may be left behind.
++- Rest: that case, and a process that stops between the two writes, can still leave an unlinked account. One transaction for user, preferences and link
++  needs a parameter on `create_user` in `domain/service.py`.
++
++### SPEC-1 (minor): the untested half of the condition. Closed
++- `/link` has a case for `PENDING_VERIFICATION` with `email_verified=True`. It passed at once: the code was right and only the test was missing.
++- The same row was wrong in the callback: an account that was linked already signed in and stayed pending. Both places now use `_is_unverified`.
++
++### Evidence
++- RED, unit file on the old code: 8 failed, 58 passed. Failing deletion (2 cases), local clean-up, wiring of `main`, unconfirmed commit (3), pending account at
++  the callback. RED on Postgres: 2 failed, 12 passed (`KeyError: 'code'`, in both the sign-in got no `code`).
++- GREEN: new unit file 66 passed, new Postgres file 14; `services/user-service/tests` 1591, `tests/realinfra/identity-auth-mfa` 27,
++  `tests/realinfra/accounts-roster-consent-erasure` 161, `tests/bootstrap/test_service_conformance.py` 21, `tests/build -k "lint or src_root"` 19; no failure.
++- 8 mutants on a copy, deleted since: all failed a test. The Postgres one (no `oauth_accounts` in `LATE_ROWS_SQL`) failed 4; its control run passed.
++- Existing test changed in its set-up only: `a_deleted_account_leaves_no_link...` deletes through the route instead of the service. `identity_testkit.py` and the
++  Postgres app of the tests are wired like `main`; the latter now has erasure requests and an event plane.
++
++### Files of this round
++`src/oauth.py`, `src/api_auth.py`, `src/main.py`, `src/identity_wiring.py` (a comment), `src/infrastructure/oauth_account_repository.py`,
++`tests/identity_testkit.py`, `tests/test_mvp_102_oauth_link_by_subject.py`, `tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py`, this report.
++
++### Rulings (proposed)
++8. The erasure store `oauth_accounts` reports 0 and the links go with the account - the alternative edits two files of WS-14 and their assertions - cost if
++   wrong: one class and one route helper.
++9. An unconfirmed sign-up is finished, not removed - it needs no second try - cost if wrong: one branch. `create_user` counts no `users_created` for it and
++   publishes no `UserCreatedEvent`; `main` wires no publisher there today.
++
++### Hand-offs
++- WS-14 (owner of `erasure.py`, `service.py`): stop registering `oauth_accounts`, delete the links after `anonymize` in the local-only branch, then drop
++  `LinksErasedWithAccount` and `_delete_account_links`. Until then the docstring of `erasure.py` calls this store a hard delete, and the log line
++  `gdpr_erasure_audit` shows 0 for it; `erasure_requests.local_stores` has the right count.
++- WS-14, WS-08: a new caller of `delete_user` without an erasure request must delete the links itself.
++- WS-14: a `create_user` that stores the link in its own transaction closes the rest of CRITICAL-2.
++- WS-08.14: new log events `google_oauth_new_account_recovered`, `google_oauth_new_account_state_unknown`, `erased_account_links_not_removed`.
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index d57c343..a2ffcfa 100644
 --- a/services/user-service/src/api.py
@@ -233,7 +282,7 @@ index d57c343..a2ffcfa 100644
      )
  
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index 327545b..4c3ebae 100644
+index 327545b..3137fcb 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -57,6 +57,7 @@ from .api_deps import (
@@ -244,7 +293,29 @@ index 327545b..4c3ebae 100644
      token_error_message,
  )
  from .oauth import no_store, oauth_router
-@@ -599,7 +600,7 @@ async def login(
+@@ -221,6 +222,21 @@ async def _is_password_now(
+     return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
+ 
+ 
++async def _delete_account_links(request: Request, user_id: UUID) -> None:
++    """Delete the links to external accounts of an account that ended without an erasure request (development).
++
++    With a request they are gone already: the transaction that ends the account deletes them. A failure is only logged,
++    because the deletion cannot be repeated.
++    """
++    links = getattr(request.app.state.service, "oauth_account_repository", None)
++    if links is None:
++        return
++    try:
++        await links.delete_for_user(user_id)
++    except Exception as exc:
++        logger.error("erased_account_links_not_removed", user_id=str(user_id), error_type=type(exc).__name__)
++
++
+ async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
+     """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
+     try:
+@@ -599,7 +615,7 @@ async def login(
      with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
          session = await session_manager.create_session(
              user=user,
@@ -253,6 +324,23 @@ index 327545b..4c3ebae 100644
              user_agent=request.headers.get("user-agent"),
          )
  
+@@ -967,6 +983,7 @@ async def change_password(
+     tags=["Users"],
+ )
+ async def delete_current_user(
++    request: Request,
+     current_user: TokenPayload = Depends(get_current_user),
+     jwt_service: JWTService = Depends(get_jwt_service),
+     rotation_store: RefreshRotationStore = Depends(get_rotation_store),
+@@ -1010,6 +1027,8 @@ async def delete_current_user(
+     result = await user_service.delete_user(user_id=user_id, reason="user_request")
+ 
+     if result.success or await _is_account_gone(user_repository, user_id):
++        if result.erasure_request_id is None:
++            await _delete_account_links(request, user_id)
+         try:
+             await session_revoker.revoke_all(user_id, reason="account_deleted", caller=current_user.session_id)
+         except IdentityBackendUnavailable as e:
 diff --git a/services/user-service/src/api_deps.py b/services/user-service/src/api_deps.py
 index 4f37333..b97222b 100644
 --- a/services/user-service/src/api_deps.py
@@ -287,7 +375,7 @@ index 4f37333..b97222b 100644
      """What a caller may read about a refused token. The error's own text can quote the token's header."""
      return "Token has expired" if isinstance(error, TokenExpiredError) else "Invalid token"
 diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
-index f240073..b513ce7 100644
+index f240073..557f398 100644
 --- a/services/user-service/src/identity_wiring.py
 +++ b/services/user-service/src/identity_wiring.py
 @@ -3,8 +3,8 @@ Solace-AI User Service - identity composition.
@@ -324,8 +412,8 @@ index f240073..b513ce7 100644
      state.step_up_guard = security.step_up_guard
      state.auth_service = auth_service
  
-+    # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the account erasure deletes
-+    # the links that an earlier configuration stored.
++    # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the links that an earlier
++    # configuration stored are erased with their account.
 +    strict = _is_strict(runtime.spec.environment)
 +    if runtime.pg_pool is not None:
 +        state.oauth_account_repository = PostgresOAuthAccountRepository()
@@ -348,10 +436,10 @@ index f240073..b513ce7 100644
          if state.oauth_settings is not None:
 diff --git a/services/user-service/src/infrastructure/oauth_account_repository.py b/services/user-service/src/infrastructure/oauth_account_repository.py
 new file mode 100644
-index 0000000..a8338ee
+index 0000000..3a55e35
 --- /dev/null
 +++ b/services/user-service/src/infrastructure/oauth_account_repository.py
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,132 @@
 +"""
 +Solace-AI User Service - links between accounts and external identities (``oauth_accounts``, MVP-102).
 +
@@ -430,6 +518,20 @@ index 0000000..a8338ee
 +        return len(links)
 +
 +
++class LinksErasedWithAccount:
++    """The erasure store ``oauth_accounts`` of ``UserService``: it deletes nothing, and so reports 0.
++
++    A store is erased while the account is still live, and the account stays live when a later step fails. Its link must
++    then stay as well: a user who signed up with Google has no other way in, not even to repeat the deletion. The
++    transaction that ends the account deletes and counts the links (``LATE_ROWS_SQL``). An erasure without that
++    transaction, which only development allows, leaves them to ``DELETE /users/me``.
++    """
++
++    async def delete_for_user(self, user_id: UUID) -> int:
++        """The links stay until the account ends."""
++        return 0
++
++
 +class PostgresOAuthAccountRepository:
 +    """PostgreSQL implementation on the service's default pool."""
 +
@@ -483,10 +585,18 @@ index 9a41a42..d427e64 100644
  
  
 diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
-index 60941f5..caabe86 100644
+index 60941f5..e1691c8 100644
 --- a/services/user-service/src/main.py
 +++ b/services/user-service/src/main.py
-@@ -121,6 +121,7 @@ class ServiceState:
+@@ -41,6 +41,7 @@ from .api_auth import auth_router
+ from .internal_api import internal_router
+ from .identity_wiring import _is_strict, start_identity, stop_identity
+ from .infrastructure.jwt_service import JWTService, TokenBlacklist
++from .infrastructure.oauth_account_repository import LinksErasedWithAccount
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.token_service import TokenService, create_token_service
+ from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
+@@ -121,6 +122,7 @@ class ServiceState:
          self.oauth_http_client_factory: Any = None
          self.oauth_id_token_verifier: Any = None
          self.oauth_jwks_cache: Any = None
@@ -494,8 +604,25 @@ index 60941f5..caabe86 100644
  
          # State tracking
          self.initialized: bool = False
+@@ -242,6 +244,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+     consent_repository = repository_factory.get_consent_repository()
+ 
+     # --- 4. Domain Layer ---
++    has_account_links = getattr(state, "oauth_account_repository", None) is not None  # set by identity (WS-08.12)
+     user_service = UserService(
+         user_repository=user_repository,
+         preferences_repository=preferences_repository,
+@@ -255,7 +258,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+         erasure_request_repository=PostgresErasureRequestRepository(),
+         event_plane=runtime.event_plane,
+         erase_events=erase_user_events if runtime.event_plane is not None else None,
+-        oauth_account_repository=getattr(state, "oauth_account_repository", None),  # set by identity (WS-08.12)
++        oauth_account_repository=LinksErasedWithAccount() if has_account_links else None,
+         strict=_is_strict(SPEC.environment),
+     )
+ 
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index 813f999..521bb7d 100644
+index 813f999..2596e37 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
 @@ -2,7 +2,7 @@
@@ -538,13 +665,14 @@ index 813f999..521bb7d 100644
  from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
  from uuid import UUID
  
-@@ -47,13 +53,16 @@ from fastapi.responses import RedirectResponse
+@@ -47,13 +53,17 @@ from fastapi.responses import RedirectResponse
  from pydantic import BaseModel, Field
  
  from .api import TokenResponse
 -from .api_deps import identity_backend_or_503, in_strict_environment
 +from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
 +from .domain.entities import normalize_email
++from .domain.value_objects import AccountStatus
  from .infrastructure.jwt_service import identity_backend
 +from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
  from .infrastructure.oauth_google import (
@@ -556,7 +684,7 @@ index 813f999..521bb7d 100644
      GoogleIdentity,
      GoogleOAuthSettings,
      build_authorization_url,
-@@ -71,6 +80,9 @@ OAUTH_STATE_TTL_SECONDS = 600
+@@ -71,6 +81,9 @@ OAUTH_STATE_TTL_SECONDS = 600
  # How long the app has to exchange the one-time code. It sits in a URL, so it is short.
  OAUTH_CODE_TTL_SECONDS = 60
  
@@ -566,7 +694,7 @@ index 813f999..521bb7d 100644
  # The cookie that binds a pending authorization to the browser that started it (MVP-223).
  OAUTH_STATE_COOKIE = "solace_oauth_state"
  _COOKIE_PATH = "/api/v1/auth/oauth/google"
-@@ -78,8 +90,11 @@ _COOKIE_PATH = "/api/v1/auth/oauth/google"
+@@ -78,8 +91,11 @@ _COOKIE_PATH = "/api/v1/auth/oauth/google"
  # The query parameters in which the callback answers. A caller's own of these names are dropped.
  _ANSWER_PARAMETERS = frozenset({"code", "error", "link_code"})
  
@@ -579,7 +707,7 @@ index 813f999..521bb7d 100644
  
  _DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
  _DEV_REDIRECT_ORIGINS = "http://localhost:3000"
-@@ -384,6 +399,16 @@ class OAuthExchangeRequest(BaseModel):
+@@ -384,6 +400,16 @@ class OAuthExchangeRequest(BaseModel):
      code: str = Field(..., description="The code from the redirect_uri's query")
  
  
@@ -596,7 +724,7 @@ index 813f999..521bb7d 100644
  # --------------------------------------------------------------------------- #
  # Endpoints                                                                    #
  # --------------------------------------------------------------------------- #
-@@ -436,7 +461,7 @@ async def google_oauth_start(request: Request, redirect_uri: str = "") -> Redire
+@@ -436,7 +462,7 @@ async def google_oauth_start(request: Request, redirect_uri: str = "") -> Redire
  async def google_oauth_callback(
      request: Request, state: str = "", code: str = "", error: str = "",
  ) -> RedirectResponse:
@@ -605,7 +733,7 @@ index 813f999..521bb7d 100644
  
      Sends the browser back to the app with a one-time code for ``/exchange``, or with an ``error``. Until the state and
      the cookie match there is no redirect: the request may be somebody else's (login CSRF).
-@@ -445,6 +470,7 @@ async def google_oauth_callback(
+@@ -445,6 +471,7 @@ async def google_oauth_callback(
      svc = request.app.state.service
      state_store = _store(svc, "oauth_state_store")
      code_store = _store(svc, "oauth_code_store")
@@ -613,7 +741,7 @@ index 813f999..521bb7d 100644
      verifier = _id_token_verifier(svc)
  
      # Consume the state first: a callback in the wrong browser uses it up as well.
-@@ -514,12 +540,32 @@ async def _finish_callback(
+@@ -514,12 +541,32 @@ async def _finish_callback(
      try:
          verified = verifier(id_token, settings, expected_nonce=pending.nonce)
          identity: GoogleIdentity = await verified if inspect.isawaitable(verified) else verified
@@ -648,7 +776,7 @@ index 813f999..521bb7d 100644
  
      # 4. An account that may not sign in gets no code. /exchange asks again.
      if not _sign_in_allowed(user, user.user_id):
-@@ -550,14 +596,7 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+@@ -550,14 +597,7 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
      svc = request.app.state.service
      code_store = _store(svc, "oauth_code_store")
  
@@ -664,7 +792,7 @@ index 813f999..521bb7d 100644
      user_id = UUID(payload["user_id"])
  
      # Enforce the SAME account-status gate as password login: a SUSPENDED /
-@@ -569,22 +608,111 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+@@ -569,22 +609,111 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
          user = await svc.user_repository.get_by_id(user_id)
      if not _sign_in_allowed(user, user_id):
          raise _account_unavailable()
@@ -688,7 +816,9 @@ index 813f999..521bb7d 100644
 +    """
 +    # Imported here: api_auth imports this module.
 +    from .api_auth import _constant_time_dummy_verify, _hash_of_password_now, _invalid_credentials
-+
+ 
+-    # Issue the normal Solace tokens (mirror the password-login path).
+-    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("session_create"):
 +    _require_oauth_settings(request)
 +    svc = request.app.state.service
 +    code_store = _store(svc, "oauth_code_store")
@@ -717,7 +847,7 @@ index 813f999..521bb7d 100644
 +    with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
 +        try:
 +            await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
-+            if not user.email_verified or not user.can_login()[0]:
++            if _is_unverified(user):
 +                # If this fails, the next Google sign-in repairs it: the subject is linked now.
 +                await svc.user_repository.mark_email_verified(user_id)
 +        except OAuthSubjectAlreadyLinked:
@@ -755,9 +885,7 @@ index 813f999..521bb7d 100644
 +    refused: Callable[[], HTTPException], password_hash: str | None = None,
 +) -> TokenResponse:
 +    """Start a Google session and issue the normal Solace tokens (mirror the password-login path).
- 
--    # Issue the normal Solace tokens (mirror the password-login path).
--    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("session_create"):
++
 +    ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
 +    """
 +    user_id = user.user_id
@@ -782,7 +910,7 @@ index 813f999..521bb7d 100644
      except HTTPException:
          try:
              await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
-@@ -597,7 +725,7 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+@@ -597,7 +726,7 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
          email=user.email,
          role=user.role.value,
          session_id=session.session_id,
@@ -791,7 +919,7 @@ index 813f999..521bb7d 100644
          not_after=svc.session_manager.ends_at(session),
      )
      try:
-@@ -648,48 +776,100 @@ def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
+@@ -648,50 +777,125 @@ def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
      return False
  
  
@@ -864,13 +992,18 @@ index 813f999..521bb7d 100644
 +        return identity.email.lower().strip()
 +
 +
++def _is_unverified(user: Any) -> bool:
++    """Whether the address or the account still waits for verification: strict refuses the password of either."""
++    return not user.email_verified or user.status == AccountStatus.PENDING_VERIFICATION
++
++
 +async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> GoogleResolution | None:
 +    """The account that the subject is linked to, or None. Its state is not checked here; an ended one has no user."""
 +    user_id = await svc.oauth_account_repository.get_user_id(_GOOGLE, identity.provider_user_id)
 +    if user_id is None:
 +        return None
 +    user = await svc.user_repository.get_by_id(user_id)
-+    if user is not None and not user.email_verified and user.email == address:
++    if user is not None and _is_unverified(user) and user.email == address:
 +        # The last step of the sign-in that linked it failed.
 +        user = await _mark_email_verified(svc, user)
 +    return GoogleResolution("user", user, user_id)
@@ -890,7 +1023,7 @@ index 813f999..521bb7d 100644
 +        display_name=identity.name or address.split("@", 1)[0],
 +        send_verification_email=False,  # Google has proved the address
      )
-     if not result.success or not result.user:
+-    if not result.success or not result.user:
 -        # An EMAIL_EXISTS race means a concurrent request created it — re-read.
 -        existing = await svc.user_repository.get_by_email(email)
 -        if existing is not None:
@@ -899,13 +1032,14 @@ index 813f999..521bb7d 100644
 -            status_code=status.HTTP_400_BAD_REQUEST,
 -            detail=result.error or "Failed to create user from Google identity",
 -        )
++    user = result.user if result.success else await _unconfirmed_new_account(svc, address, password_hash)
++    if user is None:
 +        return None
  
 -    user = result.user
 -    if not user.email_verified:
 -        user = await _mark_email_verified(svc, user)
--    return user
-+    user_id = result.user.user_id
++    user_id = user.user_id
 +    try:
 +        await svc.oauth_account_repository.link(user_id, _GOOGLE, identity.provider_user_id)
 +    except Exception as exc:
@@ -916,26 +1050,46 @@ index 813f999..521bb7d 100644
 +        except Exception as cleanup:
 +            logger.error("google_oauth_new_account_not_removed", user_id=str(user_id), error_type=type(cleanup).__name__)
 +        raise _account_not_created() from None
-+    return await _mark_email_verified(svc, result.user)
++    return await _mark_email_verified(svc, user)
 +
 +
++async def _unconfirmed_new_account(svc: Any, address: str, password_hash: str) -> Any | None:
++    """The account that a refused ``create_user`` stored after all, or None: a lost reply can follow the commit.
++
++    Only this sign-in knows the salted hash of its random password, so an account that has it is its own and nobody
++    else's. Left behind, it would keep the address from its owner.
++    """
++    try:
++        user = await svc.user_repository.get_by_email(address)
++    except Exception as exc:
++        logger.error("google_oauth_new_account_state_unknown", error_type=type(exc).__name__)
++        raise _account_not_created() from None
++    if user is None or user.password_hash != password_hash:
++        return None
++    logger.warning("google_oauth_new_account_recovered", user_id=str(user.user_id))
+     return user
+ 
+ 
 +def _account_not_created() -> HTTPException:
 +    return HTTPException(
 +        status_code=status.HTTP_400_BAD_REQUEST, detail="Failed to create user from Google identity",
 +    )
- 
- 
++
++
  async def _mark_email_verified(svc: Any, user: Any) -> Any:
+     """The stored user, now verified; 403 if the account was deleted since it was read."""
+     try:
 diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
-index 1fe8893..2747dd7 100644
+index 1fe8893..7998037 100644
 --- a/services/user-service/tests/identity_testkit.py
 +++ b/services/user-service/tests/identity_testkit.py
-@@ -35,8 +35,20 @@ from src.domain.entities import User
+@@ -35,8 +35,21 @@ from src.domain.entities import User
  from src.domain.service import UserService
  from src.domain.value_objects import AccountStatus, UserRole
  from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
 +from src.infrastructure.oauth_account_repository import (
 +    InMemoryOAuthAccountRepository,
++    LinksErasedWithAccount,
 +    OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
 +    PostgresOAuthAccountRepository,  # noqa: F401
 +)
@@ -951,7 +1105,7 @@ index 1fe8893..2747dd7 100644
  from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
  
  SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
-@@ -68,7 +80,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+@@ -68,7 +81,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
      blacklist = overrides.pop("token_blacklist", None) or InMemoryTokenBlacklist()
      passwords = overrides.pop("password_service", None) or PasswordService(FAST_PASSWORDS)
      users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
@@ -960,12 +1114,12 @@ index 1fe8893..2747dd7 100644
      sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
      revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
      failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
-@@ -79,13 +91,14 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+@@ -79,13 +92,14 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
          account_token_repository=account_tokens,
          user_service=UserService(user_repository=users, preferences_repository=prefs,
                                   consent_repository=consents, password_service=passwords,
 -                                 account_token_repository=account_tokens),
-+                                 account_token_repository=account_tokens, oauth_account_repository=oauth_accounts),
++                                 account_token_repository=account_tokens, oauth_account_repository=LinksErasedWithAccount()),
          session_manager=sessions,
          session_revoker=revoker,
          rotation_store=InMemoryRefreshRotationStore(),
@@ -2217,10 +2371,10 @@ index ffc95c9..c87ec5d 100644
 +    return insert
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 new file mode 100644
-index 0000000..8036f60
+index 0000000..f8d288a
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,278 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 +MVP-102 on the migrated schema as solace_app: link rows round-trip, a subject cannot move users, no email is stored."""
 +from __future__ import annotations
@@ -2424,17 +2578,19 @@ index 0000000..8036f60
 +
 +
 +async def test_mvp_102_a_failed_deletion_keeps_the_only_way_in_until_a_repeated_one_ends_it(pg_migrated, su):
++    down = {"store": True}
++
 +    async def erase_events(user_id) -> int:
-+        if stores_down:
++        if down["store"]:
 +            raise ConnectionError("synthetic")
 +        return 0
 +
-+    stores_down = True
 +    app, state, _identity = _pg_app(erase_events=erase_events)
 +    plane = state.user_service._event_plane
 +    async with client_for(app) as c:
 +        user_id = UUID(claims((await google_sign_in(c)).json()["access_token"])["sub"])
-+        for stores_down, plane.down in ((True, False), (False, True)):  # a store, then the last transaction
++        for step in ("store", "last transaction"):
++            down["store"], plane.down = step == "store", step != "store"
 +            assert not (await state.user_service.delete_user(user_id)).success
 +            assert claims((await google_sign_in(c)).json()["access_token"])["sub"] == str(user_id)
 +            assert await _links(su, user_id) == 1

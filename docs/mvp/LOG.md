@@ -11,6 +11,13 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (13:15 UTC): WS-14.17 and WS-16.6 held; WS-05.14, WS-14.19 with WS-14.22 reviewed
+- At 13:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 106 held in `exec-state/pending/`; 17 in progress; 94 not started.
+- Held after the controller's final check: WS-14.17 (W3) and WS-16.6 (W2). Reviewed clean, check running: WS-05.14 and WS-14.19 with WS-14.22 (one patch, `WS-14.22.patch`), all W3.
+- Started: WS-16.7 (W2; the controller joins it with WS-16.10 with WS-16.11, then WS-16.8 with WS-16.9 as one run, then WS-16.13 with WS-16.14), and WS-10.15 (W2).
+- WS-12.3: part D in its second fix round (`lexm`); E1 and E2 still being built (`lexe1`).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (12:15 UTC): live rehearsal of the joined W1 code complete; WS-04.11 and WS-17.13 held; owner go-ahead to land W1
 - At 12:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 104 held in `exec-state/pending/`; 15 in progress; 98 not started.
 - Held after the controller's final check: WS-04.11 and WS-17.13 (W3; WS-17.13 passed with 142 tests and keeps users' words out of the memory service's logs). Reviewed, check running: WS-14.17 (W3).
