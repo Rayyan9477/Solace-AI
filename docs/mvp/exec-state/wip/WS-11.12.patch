@@ -1,5 +1,72 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.12-report.md b/docs/mvp/exec-state/reports/WS-11.12-report.md
+new file mode 100644
+index 0000000..6f60cf3
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.12-report.md
+@@ -0,0 +1,61 @@
++# WS-11.12: every user and assistant turn is written to memory (MVP-065)
++
++Trees `WS-11.12:base` (`18d0953b`) and `WS-11.12:head` in `snapshots.log`. No git writes. Status: DONE_WITH_CONCERNS.
++
++## What it does
++- `MemoryTurnWriter(client).record_turn(...)` writes the user's message, then the reply, to `/session/message` with an on-behalf-of token. It never raises; each message that is not stored adds 1 to `solace_orchestrator_memory_write_failures_total` and logs role and error type only. `metadata` is `turn_id` and `thread_id`. Content is cut at 10000 characters; an empty text is skipped.
++- REST (`/chat`): a background task after the response. A failed turn is written with the text the user was shown. Refused messages are not written.
++- WebSocket: one ordered background task per socket, so no frame waits. A socket that ends waits at most 2 s (after the screen of what the client left behind); the writes are not cancelled. A failing turn writes the user's message only.
++- `main.py` makes `app.state.memory_writer` and registers the shutdown step `memory_writes` (up to 4 s, before the clients close).
++- Contract files `tests/contracts/orchestrator__memory/{context,session_message}.json`; own manifest entry moved to `provider_verification`.
++
++## Files
++- `services/orchestrator_service/src/{api.py, main.py, langgraph/memory_node.py}`
++- `services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py` (new, 16 cases)
++- `tests/contracts/orchestrator__memory/{context,session_message}.json` (new), `tests/contracts/expected_failures.yaml`
++- No existing test was changed.
++
++## RED
++- Base: `ImportError: cannot import name 'MemoryTurnWriter'`.
++- With a writer that does nothing: 13 failed, 2 passed (the guards: refused message, app without a writer).
++- The hung-memory and socket-end cases were rewritten afterwards (TestClient cancels a socket's app at the end of its block); their RED is the mutants below.
++
++## GREEN and checks
++- New file: 16 passed.
++- 11 mutants on a `cp -r` copy (removed), all killed: no drain, drain that cancels, no order, WS write inline, no turn id, no cut, empty sent, no counter, service token, no shutdown step, stop that does not wait.
++- Real uvicorn and the real middleware, memory hung: two REST replies on one connection in 0.15 s and 0.08 s; the writes kept request and turn ids.
++- The writer and context node against the real memory router (in memory, real service tokens): 201, 201, 200, roles `user` and `assistant`, responses match the contract schemas, 0 failures.
++
++## Regression (load 26 to 39)
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` | 7675 passed, 12 failed |
++| `tests/contracts`, `alignment`, `integration`, `test_service_conformance.py`, `test_import_roots.py`, `test_mvp_038_lint_gate.py` | 576 passed, 6 xfailed |
++| after the last edits: new file, memory node, MVP-162, 072, 070, contracts | 529 passed, 6 xfailed, 4 failed (072 large frames) |
++
++- One of the 12 was mine: `test_mvp_162_the_request_and_a_good_answer` (I had added two fields to the context request). Removed; it passes.
++- The other 11 depend on wall-clock time (MVP-161 guard, 072 large refused frames, 079 one case, 160 flood, 297 four). Run again alone, several still fail, and the same family fails on a copy with the base source (9 failed, 8 passed); which parametrised case fails varies. The 079 case passed on the second run.
++- Ruff: the same finding count as base in the three source files; the new test is clean.
++
++## Rulings (the three of W2-readiness are applied; proposed)
++1. A failing WS turn writes only the user's message - an error frame is no reply - cost if wrong: memory lacks "could not be processed".
++2. `/batch` is left to WS-11.14, which uses `_memory_write` - the controller's note - cost if wrong: batch turns are not in memory until then.
++3. The context request is unchanged; `include_safety_context` and `include_therapeutic_context` of the node are still not sent - WS-11.8 pins the body and memory defaults both to true - cost if wrong: two settings that do nothing.
++4. A write uses the client's 8 s limit - nothing waits for it - cost if wrong: a slow store keeps writes queued longer.
++
++## Concerns
++- REST has no order across requests: with a slow memory service, two quick turns can be stored interleaved. Within a turn, user comes first. The socket keeps the order.
++- A write is lost when the process dies, or a stop needs more than 4 s for socket writes (ruling 1 of W2-readiness).
++- The queue of one socket has no size limit; the circuit breaker makes a dead memory fail fast after five calls.
++- Messages that a client left behind on a socket get no turn, so memory never sees them (they are screened and paged as before).
++
++## Hand-offs
++- WS-11.14: pass `writer` and `background` to `_answer` (or call `_memory_write`) for `/batch`, and run it sequentially for the order.
++- WS-17.17: verify the two contract files.
++- Compose owner: one more shutdown step, `memory_writes`.
++- Alert owner: no rule reads `solace_orchestrator_memory_write_failures_total`.
++- Can be ticked: from WS-05.10 (entry moved), from WS-17.12 (assistant turns with obo, never system).
++
++## Not verified
++- No full stack, Docker, Postgres or E2E. No start of the real `main.py` process (lifespan run with a fake runtime).
++- The memory service of WS-17.14 (held) was not in this tree's probe.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index 34e91b5..046f31e 100644
+index 34e91b5..c68c08f 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -17,7 +17,18 @@ from functools import partial
@@ -30,26 +97,28 @@ index 34e91b5..046f31e 100644
  from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
  from .websocket import (
      MAX_MESSAGE_LENGTH,
-@@ -86,6 +98,9 @@ UNREAD_BATCH_SECONDS = 0.1
+@@ -86,6 +98,11 @@ UNREAD_BATCH_SECONDS = 0.1
  UNREAD_LIMIT_SECONDS = 10.0
  # How many frames are read ahead while a page is awaited. The rest waits in the socket.
  _UNREAD_FRAMES_HELD = 64
-+# How long a socket that ends, and a stop of the service, wait for turns that are still written to memory.
++# How long a socket that ends, and a stop of the service, wait for turns that are still written to memory. A REST
++# request does not wait at all: a server that stops drains the requests before it runs the closers, and the latency of
++# the request would count the wait.
 +MEMORY_DRAIN_SECONDS = 2.0
 +MEMORY_STOP_SECONDS = 4.0
  # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
  _LARGE_FRAME = 65_536
  
-@@ -96,6 +111,8 @@ _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused
+@@ -96,6 +113,8 @@ _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused
  _background: set[asyncio.Task[Any]] = set()
  # The same for calls of the thread registry. No page depends on one, so a stop does not wait for them.
  _registry_calls: set[asyncio.Task[Any]] = set()
-+# And for the turns of open and ended sockets that are written to memory.
++# And for the turns that are written to memory, of REST and of open and ended sockets.
 +_memory_writes: set[asyncio.Task[Any]] = set()
  
  _PART_SEPARATOR = " . "
  
-@@ -214,6 +231,11 @@ def _message_sender(
+@@ -214,6 +233,11 @@ def _message_sender(
      request.state.message_sender = (current_user.user_id, graph_builder, answer_by)
  
  
@@ -61,12 +130,12 @@ index 34e91b5..046f31e 100644
  def _request_id() -> str:
      """The id that the runtime bound for this request, or a new one."""
      return structlog.contextvars.get_contextvars().get("request_id") or mint_id()
-@@ -656,6 +678,53 @@ async def _bind_stand_in(
+@@ -656,6 +680,59 @@ async def _bind_stand_in(
          await registry.record_turn(place.thread_id, user_id, turn_id)
  
  
 +# Writes one turn to memory when it is called.
-+_Write = Callable[[], Awaitable[None]]
++_Write = Callable[[], Coroutine[Any, Any, None]]
 +
 +
 +def _memory_write(
@@ -75,10 +144,16 @@ index 34e91b5..046f31e 100644
 +    """
 +    The write of one turn that ran: the user's message, and the reply that they were shown ("" when there was none).
 +
-+    Every endpoint that runs turns uses it, after the reply is on its way: a slow memory service holds up no answer.
++    For every endpoint that runs turns, to be called after the reply is on its way: a slow memory service holds up no
++    answer.
 +    """
 +    return partial(writer.record_turn, user_id=user_id, session_id=place.session_id, thread_id=place.thread_id,
 +                   turn_id=turn_id, user_text=message, assistant_text=reply)
++
++
++async def _start_memory_write(write: _Write) -> None:
++    """For BackgroundTasks: start ``write`` once the response is sent. The request does not last until it is done."""
++    _in_background(write(), _memory_writes)
 +
 +
 +class _OrderedWrites:
@@ -115,7 +190,7 @@ index 34e91b5..046f31e 100644
  async def _answer(
      graph_builder: OrchestratorGraphBuilder,
      registry: ThreadRegistry | None,
-@@ -663,8 +732,14 @@ async def _answer(
+@@ -663,8 +740,14 @@ async def _answer(
      sent: ChatMessageRequest,
      answer_by: float,
      place: _Place,
@@ -126,21 +201,22 @@ index 34e91b5..046f31e 100644
 +    """
 +    Run the turn of one message. When it raises, the answer still depends on what the message says.
 +
-+    With ``writer`` and ``background``, the turn is written to memory after the response is sent.
++    With ``writer`` and ``background``, the turn is written to memory after the response is sent, in a task of its own.
 +    """
      turn_id = UUID(mint_id())
      thread_id, session_id = place.thread_id, place.session_id
      try:
-@@ -676,6 +751,8 @@ async def _answer(
+@@ -676,6 +759,9 @@ async def _answer(
          crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
          response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
          agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
 +    if writer is not None and background is not None:
-+        background.add_task(_memory_write(writer, user_id, place, turn_id, sent.message, response))
++        background.add_task(_start_memory_write,
++                            _memory_write(writer, user_id, place, turn_id, sent.message, response))
      return ChatMessageResponse(
          response=response,
          thread_id=thread_id,
-@@ -692,10 +769,12 @@ async def _answer(
+@@ -692,10 +778,12 @@ async def _answer(
               dependencies=[Depends(_message_sender)])
  async def process_chat_message(
      request_data: ChatMessageRequest,
@@ -153,7 +229,7 @@ index 34e91b5..046f31e 100644
  ) -> Any:
      """
      Process a message of the authenticated user through the multi-agent orchestration system.
-@@ -710,7 +789,8 @@ async def process_chat_message(
+@@ -710,7 +798,8 @@ async def process_chat_message(
      except ThreadNotOwned:
          return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
                                current_user.user_id, [request_data], answer_by)
@@ -163,7 +239,7 @@ index 34e91b5..046f31e 100644
      logger.info(
          "chat_request_completed",
          turn_id=answer.turn_id,
-@@ -898,7 +978,8 @@ class _WsThreads:
+@@ -898,7 +987,8 @@ class _WsThreads:
  
  
  async def _ws_answer(
@@ -173,7 +249,7 @@ index 34e91b5..046f31e 100644
  ) -> list[dict[str, Any]]:
      """
      The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
-@@ -928,10 +1009,15 @@ async def _ws_answer(
+@@ -928,10 +1018,15 @@ async def _ws_answer(
      except Exception as e:
          # The type only: an exception can quote the message.
          logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
@@ -189,7 +265,7 @@ index 34e91b5..046f31e 100644
      return [*([safety_alert_frame(result.crisis)] if result.crisis else []), reply]
  
  
-@@ -1147,6 +1233,8 @@ async def websocket_chat_endpoint(
+@@ -1147,6 +1242,8 @@ async def websocket_chat_endpoint(
      outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
      follower: asyncio.Task[Any] | None = None
      threads: _WsThreads | None = None
@@ -198,7 +274,7 @@ index 34e91b5..046f31e 100644
      # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
      correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
      refused: _WsThreadRefusedError | None = None
-@@ -1183,7 +1271,8 @@ async def websocket_chat_endpoint(
+@@ -1183,7 +1280,8 @@ async def websocket_chat_endpoint(
              with acting_as_user(user_id), structlog.contextvars.bound_contextvars(
                  request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
              ):
@@ -208,7 +284,7 @@ index 34e91b5..046f31e 100644
              outbox.put(frames)
              await outbox.flush()
      except WebSocketDisconnect:
-@@ -1207,6 +1296,8 @@ async def websocket_chat_endpoint(
+@@ -1207,6 +1305,8 @@ async def websocket_chat_endpoint(
          await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
      elif graph_builder:
          await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
@@ -218,10 +294,10 @@ index 34e91b5..046f31e 100644
  
  @router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
 diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
-index 2234e00..d800024 100644
+index 2234e00..ad059cb 100644
 --- a/services/orchestrator_service/src/langgraph/memory_node.py
 +++ b/services/orchestrator_service/src/langgraph/memory_node.py
-@@ -1,12 +1,13 @@
+@@ -1,14 +1,16 @@
  """
 -Solace-AI Orchestrator Service - Memory Retrieval Node.
 -Retrieves and assembles context from the Memory Service for LLM consumption.
@@ -236,13 +312,13 @@ index 2234e00..d800024 100644
 +from prometheus_client import Counter
  from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_infrastructure.runtime.metrics import _metric
  
-@@ -16,13 +17,24 @@ from .state_schema import (
-     AgentResult,
+ from .state_schema import (
+     OrchestratorState,
+@@ -17,12 +19,21 @@ from .state_schema import (
      ProcessingPhase,
  )
-+from solace_infrastructure.runtime.metrics import _metric
-+
  from ..events import session_uuid
 -from ..infrastructure.clients import agent_client, idempotency_key, invalid_settings
 +from ..infrastructure.clients import AgentHttpClient, agent_client, idempotency_key, invalid_settings
@@ -263,7 +339,7 @@ index 2234e00..d800024 100644
  
  
  class MemoryNodeSettings(BaseSettings):
-@@ -263,3 +275,59 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -263,3 +274,59 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
      except Exception as e:
          logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
          return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
@@ -355,10 +431,10 @@ index 2a68010..8388e72 100644
          graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
 diff --git a/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
 new file mode 100644
-index 0000000..bf442b0
+index 0000000..b7f2016
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,502 @@
 +"""MVP-065: each user and assistant turn is written to the memory service, and a write failure is visible."""
 +from __future__ import annotations
 +
@@ -391,6 +467,7 @@ index 0000000..bf442b0
 +)
 +from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
 +from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT
++from solace_infrastructure.runtime.http import RequestContextMiddleware
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +from solace_testing.contracts import ContractFile, assert_request_matches
@@ -477,8 +554,16 @@ index 0000000..bf442b0
 +    return [(b["role"], b["content"]) for b in _bodies(log)]
 +
 +
++def _post(client, body):
++    """POST /chat, then wait for the memory writes that go on after it: ``client`` ends its loop with the block."""
++    with client:
++        response = client.post(f"{BASE}/chat", json=body)
++        client.portal.call(api.finish_memory_writes)
++    return response
++
++
 +def _chat(client, message="hello there", **more):
-+    return client.post(f"{BASE}/chat", json={"message": message, "session_id": "s1", **more})
++    return _post(client, {"message": message, "session_id": "s1", **more})
 +
 +
 +# --- REST -------------------------------------------------------------------------------------------------------
@@ -556,12 +641,79 @@ index 0000000..bf442b0
 +def test_mvp_065_a_refused_message_is_not_written():
 +    client, log = _client()
 +    assert _chat(client, thread_id="not-a-thread").status_code == 404
-+    assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": 5}).status_code == 422
++    assert _post(client, {"message": "hi", "thread_id": 5}).status_code == 422
 +    assert log == []
 +
 +
 +def test_mvp_065_without_a_writer_the_turn_is_answered_as_before():
-+    assert TestClient(_app(FakeBuilder(), None)).post(f"{BASE}/chat", json={"message": "hi"}).status_code == 200
++    assert _chat(TestClient(_app(FakeBuilder(), None))).status_code == 200
++
++
++async def _served_chat(handler, on_reply=lambda: None) -> list[dict]:
++    """
++    One POST /chat under the runtime's request middleware, as a server runs it. Returns when the request is over.
++
++    TestClient cannot show when the reply is sent: it returns after the background tasks.
++    """
++    body = json.dumps({"message": "hello there", "session_id": "s1"}).encode()
++    incoming = [{"type": "http.request", "body": body, "more_body": False}]
++    sent: list[dict] = []
++
++    async def receive():
++        return incoming.pop() if incoming else {"type": "http.disconnect"}
++
++    async def send(message):
++        await asyncio.sleep(0.05)  # a slow client: a write that did not wait for the reply would come first
++        sent.append(message)
++        if message["type"] == "http.response.body" and not message.get("more_body"):
++            on_reply()
++
++    path = f"{BASE}/chat"
++    app = RequestContextMiddleware(_app(FakeBuilder(), _writer(handler, 60.0)), service_name="orchestrator-service")
++    await asyncio.wait_for(app({
++        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
++        "raw_path": path.encode(), "query_string": b"", "root_path": "", "client": ("test", 1), "server": ("test", 80),
++        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
++    }, receive, send), 10)
++    assert sent[0]["status"] == 200
++    return sent
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_the_rest_reply_is_sent_before_its_turn_is_written():
++    events = []
++
++    async def memory(req):
++        events.append(json.loads(req.content)["role"])
++        return httpx.Response(201, json={})
++
++    await _served_chat(memory, on_reply=lambda: events.append("reply"))
++    await api.finish_memory_writes()
++    assert events == ["reply", "user", "assistant"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_a_hung_memory_holds_neither_the_rest_request_nor_a_stop(monkeypatch):
++    """The server drains a request before it runs the closers, and its access line and its latency end with it."""
++    monkeypatch.setattr(api, "MEMORY_DRAIN_SECONDS", 60.0)
++    monkeypatch.setattr(api, "MEMORY_STOP_SECONDS", 0.2)
++    released, written = asyncio.Event(), []
++
++    async def memory(req):
++        await released.wait()
++        written.append(json.loads(req.content)["role"])
++        return httpx.Response(201, json={})
++
++    with capture_logs() as logs:
++        await _served_chat(memory)  # a TimeoutError when the request waits for the write
++        assert [e["status"] for e in logs if e["event"] == "http_request"] == [200]
++        assert written == [] and len(api._memory_writes) == 1
++        await api.finish_memory_writes()  # it is bounded for a REST turn too, and does not cancel the write
++        assert [e["tasks"] for e in logs if e["event"] == "memory_writes_left_at_stop"] == [1]
++    released.set()
++    monkeypatch.setattr(api, "MEMORY_STOP_SECONDS", 10.0)
++    await api.finish_memory_writes()
++    assert written == ["user", "assistant"] and not api._memory_writes
 +
 +
 +# --- WebSocket --------------------------------------------------------------------------------------------------
@@ -613,6 +765,10 @@ index 0000000..bf442b0
 +    assert len(asked) == 1  # one write at a time for a connection
 +
 +
++_WS_SCOPE = {"type": "websocket", "path": f"{BASE}/ws/s1", "raw_path": b"", "query_string": b"token=t", "headers": [],
++             "subprotocols": [], "scheme": "ws", "client": ("test", 1), "server": ("test", 80), "root_path": ""}
++
++
 +async def _served_socket(handler, *texts, timeout: float = 30.0) -> float:
 +    """Run one socket to its end, the client gone after ``texts``. Returns the seconds after the last reply."""
 +    app = _app(FakeBuilder(), _writer(handler, timeout))
@@ -628,9 +784,7 @@ index 0000000..bf442b0
 +    await incoming.put({"type": "websocket.connect"})
 +    for text in texts:
 +        await incoming.put({"type": "websocket.receive", "text": json.dumps({"type": "chat.message", "content": text})})
-+    scope = {"type": "websocket", "path": f"{BASE}/ws/s1", "raw_path": b"", "query_string": b"token=t", "headers": [],
-+             "subprotocols": [], "scheme": "ws", "client": ("test", 1), "server": ("test", 80), "root_path": ""}
-+    socket = asyncio.create_task(app(scope, incoming.get, send))
++    socket = asyncio.create_task(app(dict(_WS_SCOPE), incoming.get, send))
 +    await asyncio.wait_for(replied.wait(), 5)
 +    gone = time.monotonic()
 +    await incoming.put({"type": "websocket.disconnect", "code": 1000})
@@ -663,6 +817,46 @@ index 0000000..bf442b0
 +    [write] = api._memory_writes
 +    assert not write.done()  # not cancelled: it goes on
 +    write.cancel()
++
++
++@pytest.mark.parametrize("foreign", [False, True], ids=["client-gone", "foreign-thread"])
++@pytest.mark.asyncio
++async def test_mvp_065_the_screen_of_a_message_left_behind_does_not_wait_for_a_hung_memory(
++    signed_in, calm_screen, monkeypatch, foreign
++):
++    """However the socket ends: the client is gone after its first turn, or it names a thread of somebody else."""
++    monkeypatch.setattr(api, "MEMORY_DRAIN_SECONDS", 60.0)
++    screened = asyncio.Event()
++
++    class Builder(FakeBuilder):
++        async def crisis_for_refused_message(self, **kw):
++            if kw["message"] == "left behind":
++                screened.set()
++
++    async def hangs(req):
++        await asyncio.sleep(60)
++
++    app, thread = _app(Builder(), _writer(hangs, 60.0)), str(uuid4())
++    await app.state.thread_registry.bind_or_verify(thread_id=thread, user_id=str(uuid4()), session_id="s2",
++                                                   channel="ws")
++    frames = [{"content": "one"}, *([{"content": "two", "thread_id": thread}] if foreign else []),
++              {"content": "left behind"}]
++    incoming = [{"type": "websocket.connect"},
++                *({"type": "websocket.receive", "text": json.dumps({"type": "chat.message", **f})} for f in frames)]
++
++    async def receive():
++        return incoming.pop(0) if incoming else {"type": "websocket.disconnect", "code": 1006}
++
++    async def send(message):
++        if not foreign and '"chat.response"' in message.get("text", ""):
++            raise OSError("client disconnected")
++
++    socket = asyncio.create_task(app(dict(_WS_SCOPE), receive, send))
++    await asyncio.wait_for(screened.wait(), 15)
++    await asyncio.sleep(0.5)
++    assert not socket.done() and len(api._memory_writes) == 1  # it does wait for the write, after the screen
++    for task in (socket, *api._memory_writes):
++        task.cancel()
 +
 +
 +def test_mvp_065_a_failing_ws_turn_writes_what_the_user_said_and_a_refused_frame_nothing(signed_in):

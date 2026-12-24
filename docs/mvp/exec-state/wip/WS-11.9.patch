@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.9-report.md b/docs/mvp/exec-state/reports/WS-11.9-report.md
 new file mode 100644
-index 0000000..61a0bff
+index 0000000..ef177c1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.9-report.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,83 @@
 +# WS-11.9: therapy provider contract and session lifecycle
 +
 +Covers MVP-022 and MVP-078 (therapy). Trees `WS-11.9:base` (`18d0953b`) and `WS-11.9:head` in `snapshots.log`. No git writes. Built on the
@@ -42,7 +42,18 @@ index 0000000..61a0bff
 +
 +## GREEN and regression
 +
-+@@RESULTS@@
++| Suite | Result |
++| --- | --- |
++| the new file | 88 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 7753 passed, 6 failed (below) |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `tests/alignment`, `test_import_roots.py`, `test_mvp_038_lint_gate.py` | 126 passed, 6 xfailed (the open contract pairs of the manifest) |
++
++**The 6 failures** are time limits, at a load of 20 to 33 from the other lanes; none of them calls therapy. Run again alone, three passed here:
++`test_mvp_019_a_watch_that_starts_while_...[graph fails-expired]`, `test_mvp_297_a_refused_message_never_holds_the_event_loop[one_message]` and
++`test_mvp_297_a_turn_that_fails_late_...`. Three stayed red, and are red on a copy of the base commit too:
++`test_mvp_161_guard_different_threads_still_run_concurrently`, `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
++`test_mvp_160 ...a_flood_of_long_messages...[many_users]`. Run them again on a quiet machine.
 +
 +**Mutations:** 31 on a `cp -r` copy (removed): 29 killed. Of the two survivors one was code without use (removed), the other got the added case.
 +

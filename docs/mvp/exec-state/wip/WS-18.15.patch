@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-18.15-report.md b/docs/mvp/exec-state/reports/WS-18.15-report.md
 new file mode 100644
-index 0000000..992c096
+index 0000000..db7b510
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-18.15-report.md
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,196 @@
 +# WS-18.15 report: no fabricated evidence (MVP-300, MVP-305)
 +
 +Status: done, held patch (W5 task started early). Base tree `931d09fa11fc0d077f07e7ea566341249c8a967d`;
@@ -144,6 +144,62 @@ index 0000000..992c096
 +### Hand-off
 +- Multi-locale work (D-29): the word list is a small stand-in for the user's locale. It covers seven languages; replace it
 +  when the locale reaches this service. Mixed text ("Spanglish") goes to the language with more matched words.
++
++## Fix round 3
++
++All three findings are closed. This section replaces ruling 6, the rule and the measurement of fix round 2. Files changed:
++`trait_detector.py`, `test_mvp_300_no_fabricated_evidence.py` (now 66 cases), this report. Checkpoint label:
++`WS-18.15:fix3-head`.
++
++The common defect: one known word could prove English although other languages use it too, and words that both sides use
++("I", "me", "so") counted for the other language. `_can_read` now keeps three groups apart:
++
++- **R2-SPEC-1:** the everyday words of the seven languages are about three times as many (estoy, tengo, hoy, tout, chaque,
++  toujours, wala, ...). A word with an accent or another alphabet counts as foreign too, in any language.
++- **R2-MINOR-1:** a word that those languages borrow or spell the same way (stress, boss, doctor, male, kind, hand, help)
++  proves nothing (`_BORROWED_WORDS`). "happy", "love", "work" and "family" are left out on purpose: they are often the only
++  listed word of a terse English text.
++- **R2-MINOR-2:** "I am", "he was", "we don't", "I'm" and the like count as English, one is enough. Shared words speak for
++  neither side, so "I miss her ... Mi mama cries. We feel so alone" is read as well.
++- The docstring no longer says that another language always has a fifth of its own words in the text.
++
++RED (final tests on the fix-2 source): 21 failed, 45 passed: 13 other-language texts read (the three sentences of SPEC-1 and
++the German one of MINOR-1 among them), 8 English texts dropped (both examples of MINOR-2 among them). "borrowed-words",
++"spanish-lesson" and "family-words" passed from the start: they are guards; mutants kill the last two.
++
++GREEN: new file 66 passed; `services/personality_service/tests` 751 passed; `tests/contracts` 128 passed, 9 xfailed
++(manifest). Mutants on a copy (removed), control green: 14 of 14 killed (borrowed or shared words prove English, pairs off
++and each part of them, accents off, shared words speak for the other language, majority, one fifth and "one English word"
++off, always read). ruff: nothing new in `src`; the test file keeps its one N814.
++
++Measured with hand-written texts outside the test file:
++
++| Set | Other language read | English not read |
++|---|---|---|
++| First set, written before its first run | 0 of 26 | 1 of 20 |
++| Second set, mostly bare nouns plus "boss"/"stress"; used to tune the rule | 0 of 15 | 0 of 8 |
++| Third set, written after the lists were fixed | 0 of 18 | 0 of 14 |
++
++16 of the 59 other-language texts have fewer than 20 plain words, so LIWC would not score them anyway; the rule was run on
++them directly. The English miss is a bare list of 20 nouns whose only listed word is "stress". Of 664 passages of 25 words from
++the English docs, 6 are not read (5 lists of ids, one list of diagnosis names); the fix-2 rule missed 5.
++
++### Proposed rulings
++6 (new text). LIWC evidence needs an English word that the seven listed languages do not share or borrow, or a pair such as "I
++   am"; and the other language must not have as many words of its own that are also a fifth of the text. - A wrong "read"
++   stores a made-up profile; a wrong "not read" moves nothing. - Cost if wrong, in both directions:
++   - English whose only listed words are borrowed or shared gives no LIWC evidence.
++   - Other languages can still pass: terse text in a listed language with an English word outside the borrowed list
++     ("happy") and few everyday words, and an unlisted language without accents that borrows such a word.
++
++### Hand-off
++- Multi-locale work (D-29), replaces the hand-off of round 2: the word lists are a stand-in for the user's locale, not a
++  language detector. Replace them when the locale reaches this service.
++
++## Closing step of the controller
++
++WS-18.15-R3-MINOR-1 is closed: the eleven look-alikes that the finding names are in `_BORROWED_WORDS`; two new cases of other languages (the Spanish one RED, the French one a guard that passed before; then 881 passed). A word list stays a
++heuristic: the language check goes to the locale of the user with D-29.
 diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
 index 4cb892a..5e67faf 100644
 --- a/services/personality_service/src/domain/service.py
@@ -175,7 +231,7 @@ index 4cb892a..5e67faf 100644
          logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
          return DetectPersonalityResponse(
 diff --git a/services/personality_service/src/domain/trait_detector.py b/services/personality_service/src/domain/trait_detector.py
-index 6052351..438d7dd 100644
+index 6052351..eefd543 100644
 --- a/services/personality_service/src/domain/trait_detector.py
 +++ b/services/personality_service/src/domain/trait_detector.py
 @@ -17,7 +17,7 @@ import structlog
@@ -195,7 +251,7 @@ index 6052351..438d7dd 100644
      timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
  
  
-@@ -119,9 +120,64 @@ class LIWCFeatureExtractor:
+@@ -119,9 +120,65 @@ class LIWCFeatureExtractor:
  
  class TextBasedDetector:
      """Detects OCEAN traits using the full LIWC processor for feature extraction."""
@@ -234,10 +290,11 @@ index 6052351..438d7dd 100644
 +        "visible cure diagnose symptom moment minute area place as serve include continue change offer lose fall ring open "
 +        "real major important simple possible large long best certain later last once six million second similar future past "
 +        "passion attraction romance sensual idiot song u may far down close week correct bond contrast observe notice stare "
-+        "stand let use create bad gain help warm hard half"
++        "stand let use create bad gain help warm hard half "
++        "terrible miserable vulnerable pain excellent sensation muscle parent mutual echo for"
 +    ).split())
 +    # "I am", "he was", "we don't", "I'm": English, although each word alone is in the first list or not in the LIWC lists.
-+    _ENGLISH_PAIRS = re.compile(r"\b(?:i|he|we)(?: (?:am|is|was|will|do|\w+n['’]?t)|['’](?:m|s|d|ve|ll|re))\b")
++    _ENGLISH_PAIRS = re.compile(r"\b(?:i|he|we)(?: (?:am|is|was|will|do|\w+n['\u2019]?t)|['\u2019](?:m|s|d|ve|ll|re))\b")
  
      def __init__(self) -> None:
          self._liwc = LIWCProcessor()
@@ -260,7 +317,7 @@ index 6052351..438d7dd 100644
  
      async def detect(self, text: str) -> TraitDetectionResult:
          """Detect traits using full LIWC-based personality analysis."""
-@@ -144,6 +200,7 @@ class TextBasedDetector:
+@@ -144,6 +201,7 @@ class TextBasedDetector:
                  scores=scores,
                  confidence=ocean_scores.overall_confidence,
                  evidence=evidence,
@@ -268,7 +325,7 @@ index 6052351..438d7dd 100644
              )
          except Exception as e:
              logger.warning("liwc_detection_failed", error_type=type(e).__name__)
-@@ -152,6 +209,7 @@ class TextBasedDetector:
+@@ -152,6 +210,7 @@ class TextBasedDetector:
                  scores={trait: 0.5 for trait in PersonalityTrait},
                  confidence=0.3,
                  evidence=[],
@@ -276,7 +333,7 @@ index 6052351..438d7dd 100644
              )
  
  
-@@ -262,8 +320,9 @@ class TraitDetector:
+@@ -262,8 +321,9 @@ class TraitDetector:
      async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
          """Run the requested detectors and name the ones that contributed.
  
@@ -288,7 +345,7 @@ index 6052351..438d7dd 100644
          """
          if len(text) < self._settings.min_text_length:
              logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
-@@ -297,8 +356,8 @@ class TraitDetector:
+@@ -297,8 +357,8 @@ class TraitDetector:
              except Exception as e:
                  logger.warning("llm_detection_failed", error_type=type(e).__name__)
  
@@ -299,7 +356,7 @@ index 6052351..438d7dd 100644
              try:
                  roberta_scores = await self._roberta.detect(text)
                  roberta_result = TraitDetectionResult(
-@@ -312,6 +371,7 @@ class TraitDetector:
+@@ -312,6 +372,7 @@ class TraitDetector:
                      },
                      confidence=roberta_scores.overall_confidence,
                      evidence=[m for ts in roberta_scores.trait_scores for m in ts.evidence_markers],
@@ -307,7 +364,7 @@ index 6052351..438d7dd 100644
                  )
                  results.append(roberta_result)
              except Exception as e:
-@@ -322,18 +382,22 @@ class TraitDetector:
+@@ -322,18 +383,22 @@ class TraitDetector:
  
          return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
  
@@ -337,7 +394,7 @@ index 6052351..438d7dd 100644
  
          Note: MultimodalFusion (ml/multimodal.py) is available for
          text+voice+behavioral fusion (1408-dim combined vector).
-@@ -341,22 +405,21 @@ class TraitDetector:
+@@ -341,22 +406,21 @@ class TraitDetector:
          Wire MultimodalFusion.fuse() when voice/behavioral modalities
          are added.
          """
@@ -364,7 +421,7 @@ index 6052351..438d7dd 100644
          trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
          return OceanScoresDTO(
              openness=weighted_scores[PersonalityTrait.OPENNESS],
-@@ -368,33 +431,13 @@ class TraitDetector:
+@@ -368,33 +432,13 @@ class TraitDetector:
              trait_scores=trait_scores,
          )
  
@@ -449,10 +506,10 @@ index 09e60c3..3cd5322 100644
      with structlog.testing.capture_logs() as logs:
 diff --git a/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
 new file mode 100644
-index 0000000..2896d9e
+index 0000000..de37396
 --- /dev/null
 +++ b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,395 @@
 +"""MVP-300 / MVP-305: only real evidence shapes scores, confidence and profiles (WS-18.15)."""
 +from __future__ import annotations
 +
@@ -515,21 +572,31 @@ index 0000000..2896d9e
 +                "embarrassed. I am so done."),
 +    "i-am-once": ("I am numb, exhausted, worthless, invisible, broken, failing, drowning, trembling, shivering, sweating, "
 +                  "aching, bored, restless, clumsy, fragile, jealous, bitter, ugly, useless."),
-+    "i-m": ("I'm numb. I\u2019m exhausted. I'm worthless. I\u2019m invisible. I'm broken. I'm failing. I'm drowning. I'm "
-+            "done. I'm empty."),
++    "i-m": ("I'm numb. I'm exhausted. I'm worthless. I'm invisible. I'm broken. I'm failing. I'm drowning. I'm done. I'm "
++            "empty."),
++    "curly-i-m": ("I\u2019m numb. I\u2019m exhausted. I\u2019m worthless. I\u2019m invisible. I\u2019m broken. "
++                  "I\u2019m failing. I\u2019m drowning. I\u2019m done."),
 +    "he-is": ("He is cruel. He is violent. He is jealous. He was drunk. He was screaming. He was throwing plates. He "
 +              "will kick me."),
 +    # Other languages borrow "stress", "boss" and "panic"; one word that is only English ("sleep") is enough.
 +    "borrowed-words": ("Deadlines everywhere, stress, boss screaming, panic, skipped lunches, trembling fingers, "
 +                       "clenched jaw, chewed nails, ruined weekends, cancelled dates, zero sleep."),
-+    "i-dont": ("I don't shower. I don't answer texts. I didn't bathe. I won't smile. I dont care anymore. I haven't "
-+               "exercised. We don't argue, we don't hug."),
++    "i-dont": ("I don't shower. I don't answer texts. I didn\u2019t bathe. I won't smile. I dont iron. I haven't "
++               "exercised. I don't knit."),
++    "we-dont": ("We don't argue. We don't hug. We don't laugh. We're strangers. We're roommates. We'll separate. We've "
++                "drifted. We don't celebrate."),
++    "spanish-lesson": ("Studying Spanish verbs tonight: estoy, tengo, quiero, puedo, siento. My teacher laughs at my accent "
++                       "but I enjoy every lesson and practice daily."),  # a fifth is foreign, more is English
 +    "family-words": ("Mi abuela passed away, and I miss her tamales, her laugh, her telenovelas. Mi mama cries nightly. "
 +                     "We feel so alone at Christmas."),  # "I", "we", "so" and "at" do not speak for the other language
 +}
 +# They hold words the English lists know: borrowed ones ("stress", "team"), look-alikes ("content") or shared ones ("me").
 +OTHER_LANGUAGES = {
 +    "spanish": SPANISH_TEXT,
++    "spanish-look-alikes": ("Me siento terrible, vulnerable, agotada. Lloro cada noche, duermo fatal, discuto con mi marido, "
++                            "grito a mis hijos, luego pido perdon, nadie ayuda."),
++    "french-look-alikes": ("Semaine terrible, mal au muscle, frigo vide, juste du pain sec, aucun parent ne rappelle, "
++                           "sensation de vide, nuit blanche encore."),
 +    "spanish-loanwords": ("Mi doctor dice que es ansiedad. Tengo miedo de ir al hospital, no puedo controlar los nervios y "
 +                          "me pongo mal en el metro."),
 +    "portuguese": ("Não consigo dormir, me sinto muito triste, o meu chefe grita comigo o dia todo e a minha "
@@ -569,6 +636,10 @@ index 0000000..2896d9e
 +                   "slapeloos, hartkloppingen, benauwd, duizelig, hoofdpijn, misselijk, trillend, help alsjeblieft."),
 +    "tagalog-terse": ("Stress, pagod, puyat, galit boss, walang pera, walang kaibigan, laging umiiyak, masakit ulo, hindi "
 +                      "makatulog, ayaw kumain, gusto lang matulog, sawa."),
++    "hungarian-not-listed": ("Nem vagyok happy, minden éjjel ébren fekszem, hajnalban még sírok, reggel fáradt vagyok, "
++                             "utálom a munkám, senki nem ért meg, nincs pénzem, beteg az anyám, félek, éhes vagyok, egyedül "
++                             "élek, kevés barátom van, elég volt, nem megy tovább, nem akarok "
++                             "semmit."),  # its accents show it
 +}
 +SHORT_TEXT = "I worry all the time and cannot stop thinking about it"
 +REPLY = ('{"openness": 0.5, "conscientiousness": 0.5, "extraversion": 0.5, "agreeableness": 0.5, '

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-18.19-report.md b/docs/mvp/exec-state/reports/WS-18.19-report.md
 new file mode 100644
-index 0000000..14329dc
+index 0000000..21a381b
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-18.19-report.md
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,144 @@
 +# WS-18.19 report: analytics reports count what they claim to count (MVP-238, 239, 240)
 +
 +Base tree `ebb5ff522897e1020a1ff2fdd00f2ebbe122bd9f`, head tree `00b0e1bada9bc37168d1af1749bf6b0c0e21c331`.
@@ -53,8 +53,103 @@ index 0000000..14329dc
 +## Not verified
 +No Docker, no real Kafka, no full stack. The W3-readiness file has no section for this task; W4-W5-readiness was
 +used and its claims held.
++
++# Fix round 1
++
++Base tree `00b0e1bada9bc37168d1af1749bf6b0c0e21c331`; the head is `WS-18.19:fix1-head` in `snapshots.log`.
++Files: `src/reports.py`, `src/aggregations.py` (one docstring), `tests/test_mvp_238_report_correctness.py` (12 to 25
++cases). `src/consumer.py` did not change in this round. Where this section differs from the text above, this one holds.
++
++## Findings (all closed)
++| Finding | Change | Test, and its RED |
++|---|---|---|
++| SPEC-1, CRITICAL-3 | none in the source (it was right) | A `therapy.session.started` of three days ago is 0 in the last-day clinical report and 1 in a report over its own day. No RED on the delivered code; RED on a copy without `timestamp=`, in the consumer and in the aggregator |
++| CRITICAL-1 | A figure is `null`, in the section and in the summary, while the store has never counted its metric; the section's `_note` names each null figure and its event. Once one event is counted, a quiet period is a real 0 | Busy system without the event, four reports: `assert 0 is None`. An intervention without a score: `assert 0.0 is None` |
++| CRITICAL-2 | The operational section sums the `events.*` metrics of the store over the asked range. Its title is now "Session, Memory and Personality Event Throughput", and its description says what is not in it | Four back-dated events, last-hour report: `{'session.started': 5} != {'session.started': 1}`; a period without events: `{'session.started': 1} == {}` |
++
++Null figures: compliance `messages_received`; engagement `total_messages` and `avg_messages_per_session`; clinical
++`total_therapeutic_interventions` and `average_engagement_score`. Same defect class, closed as well: operational
++`total_responses_generated`, `average_response_time_ms` and `max_response_time_ms` (nothing makes a
++`session.response.generated`). `diagnosis.completed`, `session.started`, `session.ended`, `therapy.session.started` and
++the safety events have a publisher, so their 0 stays a 0.
++
++## Evidence
++- RED: `7 failed, 18 passed`. Two of the seven first failed on the new section title only; run against the old title
++  they failed on the counts in the table.
++- GREEN: `25 passed`. `services/analytics-service/tests`: `583 passed`. `tests/contracts`: `128 passed, 9 xfailed`.
++- 15 mutants on a copy: 14 caught, and the 15th (no `events.` name filter) after the throughput test got a safety and
++  a therapy event. The 2 mutants of a line reworded later were run again and caught.
++- ruff: `src` counts unchanged (14, 14, 15).
++
++## Rulings (proposed)
++- This replaces the third ruling above. `event_totals` stays counted by arrival since process start on the dashboard
++  only, where no period is stated. Its other reader, the operational report, does state a period and no longer uses
++  it - cost if wrong: dashboard staff read it as a 24 h figure.
++- An unreported figure is `null` and not a marked 0 - a 0 in the summary can be read without its note - cost if
++  wrong: a client that expects a number must accept null (no client in this repository reads these fields).
++
++## Hand-offs
++- handoffs.md line 503: tick for the reports. Still open: a "since process start, by arrival" description on
++  `DashboardResponse.event_totals` in `api.py`, which this task does not declare.
++- Events without a publisher: `session.message.received` and `session.response.generated` (orchestrator: the factory
++  methods and the bridge exist, nothing calls them); `therapy.intervention.delivered` (therapy:
++  `InterventionCompletedEvent` is never created outside tests). The bridge also fills in a modality of CBT and a score
++  of 0.5 when they are absent, so its caller must send real ones.
++- Orchestrator: `websocket.py` `disconnect` ends a session without a duration, so `session.ended` always says
++  `duration_seconds = 0`. The average session duration in the session and engagement reports is then 0.0. Analytics
++  receives a number and cannot tell that it is made up, so the publisher must send the real one.
++
++## Concerns
++- After a restart these figures are null until the first event is counted, also once a publisher exists. The note says so.
++- `escalation_protocol_adherence` is unchanged (see Concerns above).
++
++## Not verified
++No Docker, no real Kafka, no full stack. The missing publishers were found by reading and grep, not on a running stack.
++
++# Fix round 2
++
++Base tree `53528c77d7249afd3f5d671847ee67b621474424`; the head is `WS-18.19:fix2-head` in `snapshots.log`.
++Files: `src/reports.py`, `tests/test_mvp_238_report_correctness.py` (25 to 33 cases). No other test changed. Where this
++section differs from the text above, this one holds.
++
++## Finding R1-CRITICAL-1 (closed)
++- Counts keep the "ever counted" rule. An average, a maximum or a rate now has a value only when the period has
++  something to calculate it from; otherwise it is null in the section and in the summary, and the note says "no value in
++  this period, which is not zero". A measured 0 (a score of 0, a response of 0 ms) stays 0.
++- The named figures: `average_engagement_score`, `average_response_time_ms`, `max_response_time_ms`.
++- Same defect class, closed as well:
++  - `avg_messages_per_session` without a started session;
++  - `average_duration_minutes` and `avg_session_duration_minutes` without an ended session;
++  - `completion_rate`, `crisis_rate`, `escalation_rate`, `escalation_rate_pct` and `escalation_protocol_adherence` with
++    nothing to divide by. The compliance report showed 0.0% escalation adherence on a day without a crisis.
++- The engagement report divided the durations of the ended sessions by the sessions that started. It now divides by the
++  sessions that have a duration, as the session report does.
++
++## Evidence
++- RED: `10 failed, 23 passed`: `assert 0.0 == None` for the three figures and the messages average, `assert 0.0 is None`
++  for the older score and the session average, `'0.0%' is None` and `'0.00%' is None` for the rates, and `30.0 == 15.0`
++  (two sessions of 10 and 20 minutes ended, none started).
++- The quiet-period test asserted 0 for the averages, as the finding says; it now expects 0 for the counts and null for
++  the others.
++- GREEN: `33 passed`. `services/analytics-service/tests`: `591 passed`. `tests/contracts`: `128 passed, 9 xfailed`.
++  One assertion in the new test file was made stricter after the suite run; that file was run again: `33 passed`.
++- 13 mutants on a copy: 12 caught at once, and the 13th (a count named under both reasons) after that stricter assertion.
++- ruff: `reports.py` 13 (14 before); the test file has only the kinds it had (`UP017`, the brief's `noqa`).
++
++## Rulings (proposed)
++- A rate over nothing is null, not "0.0%" - it is the same false zero as an average over nothing - cost if wrong: a
++  client that expects a string must accept null (no client in this repository reads these fields).
++- The engagement session average is over the sessions that have a duration - open sessions pulled it down, and sessions
++  that started before the period pushed it up - cost if wrong: a figure that differs from the older reports.
++
++## Concerns
++- `escalation_protocol_adherence` can still exceed 100% (a manual escalation has no crisis); only its false 0.0% is gone.
++- The average session duration still reads 0.0 while the orchestrator sends `duration_seconds = 0` (hand-off above).
++
++## Not verified
++No Docker, no real Kafka, no full stack.
 diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
-index 801644c..3995cc7 100644
+index 801644c..1b47c95 100644
 --- a/services/analytics-service/src/aggregations.py
 +++ b/services/analytics-service/src/aggregations.py
 @@ -656,7 +656,7 @@ class AnalyticsAggregator:
@@ -96,6 +191,15 @@ index 801644c..3995cc7 100644
          labels = {"modality": modality, "technique": technique}
          await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
  
+@@ -704,7 +712,7 @@ class AnalyticsAggregator:
+         )
+ 
+     async def get_event_summary(self) -> dict[str, int]:
+-        """Get summary of event counts."""
++        """Session, memory and personality events by type, by arrival since the process started: no period."""
+         async with self._lock:
+             return dict(self._event_counts)
+ 
 diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
 index f44c155..fca0f36 100644
 --- a/services/analytics-service/src/consumer.py
@@ -128,10 +232,103 @@ index f44c155..fca0f36 100644
          technique = event.payload.get("technique", "unknown")
          engagement = event.payload.get("user_engagement_score")
 diff --git a/services/analytics-service/src/reports.py b/services/analytics-service/src/reports.py
-index 8d588fc..124d5be 100644
+index 8d588fc..029530f 100644
 --- a/services/analytics-service/src/reports.py
 +++ b/services/analytics-service/src/reports.py
-@@ -320,6 +320,12 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+@@ -149,6 +149,42 @@ class ReportGenerator(ABC):
+         """Generate report from aggregated data."""
+ 
+ 
++def _average(metrics: list[AggregatedMetric]) -> float | None:
++    """Mean of the recorded values, None when there are none: an average of nothing is unknown, not 0."""
++    samples = sum(m.count for m in metrics)
++    return float(sum(m.sum_value for m in metrics) / Decimal(samples)) if samples else None
++
++
++def _average_minutes(durations_ms: list[AggregatedMetric]) -> float | None:
++    """Mean duration in minutes of the sessions that have one, None when none has."""
++    average_ms = _average(durations_ms)
++    return None if average_ms is None else average_ms / 60000
++
++
++def _percentage(part: int, whole: int, decimals: int = 1) -> str | None:
++    """Share of the whole as text, None when the whole is empty: a rate of nothing is unknown, not 0%."""
++    return f"{part / whole * 100:.{decimals}f}%" if whole else None
++
++
++def _note_nulls(data: dict[str, Any], counts: dict[str, str] | None = None) -> dict[str, Any]:
++    """Section data in which every null figure is named in the note, with the reason.
++
++    ``counts`` gives the event each count is made from. A count is null while the store has never counted
++    its metric: a plain 0 would tell the reader that nothing happened, also when no service publishes the
++    event. Every other figure is an average, a maximum or a rate, and is null when the period has nothing
++    to calculate it from.
++    """
++    counts = counts or {}
++    notes = [data["_note"]] if "_note" in data else []
++    for name in (name for name, value in data.items() if value is None and name in counts):
++        notes.append(f"{name}: not reported, which is not zero. Analytics has counted none since it started, "
++                     f"and cannot tell a quiet system from one in which no service publishes {counts[name]}.")
++    if uncalculated := [name for name, value in data.items() if value is None and name not in counts]:
++        notes.append(f"{', '.join(uncalculated)}: no value in this period, which is not zero. "
++                     "There was nothing to calculate it from.")
++    return {**data, "_note": " ".join(notes)} if notes else data
++
++
+ class SessionSummaryReportGenerator(ReportGenerator):
+     """Generate session summary reports."""
+ 
+@@ -183,20 +219,17 @@ class SessionSummaryReportGenerator(ReportGenerator):
+ 
+         total_sessions = sum(m.count for m in session_starts)
+         completed_sessions = sum(m.count for m in session_ends)
+-        avg_duration_ms = (
+-            sum(m.sum_value for m in durations) / Decimal(max(1, sum(m.count for m in durations)))
+-            if durations else Decimal("0")
+-        )
++        avg_duration_minutes = _average_minutes(durations)
+ 
+         overview_section = ReportSection(
+             title="Session Overview",
+             description="Summary of session activity during the reporting period",
+-            data={
++            data=_note_nulls({
+                 "total_sessions_started": total_sessions,
+                 "total_sessions_completed": completed_sessions,
+-                "completion_rate": f"{(completed_sessions / max(1, total_sessions)) * 100:.1f}%",
+-                "average_duration_minutes": float(avg_duration_ms / Decimal("60000")),
+-            },
++                "completion_rate": _percentage(completed_sessions, total_sessions),
++                "average_duration_minutes": avg_duration_minutes,
++            }),
+         )
+ 
+         hourly_data = [
+@@ -224,7 +257,7 @@ class SessionSummaryReportGenerator(ReportGenerator):
+             summary={
+                 "total_sessions": total_sessions,
+                 "completed_sessions": completed_sessions,
+-                "avg_duration_minutes": float(avg_duration_ms / Decimal("60000")),
++                "avg_duration_minutes": avg_duration_minutes,
+             },
+         )
+ 
+@@ -261,11 +294,11 @@ class SafetyOverviewReportGenerator(ReportGenerator):
+         overview_section = ReportSection(
+             title="Safety Overview",
+             description="Summary of safety assessments and crisis events",
+-            data={
++            data=_note_nulls({
+                 "total_safety_checks": total_checks,
+                 "total_crisis_events": total_crises,
+-                "crisis_rate": f"{(total_crises / max(1, total_checks)) * 100:.2f}%",
+-            },
++                "crisis_rate": _percentage(total_crises, total_checks, decimals=2),
++            }),
+         )
+ 
+         risk_distribution: dict[str, int] = {}
+@@ -320,6 +353,12 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
              start_time=time_range.start,
              end_time=time_range.end,
          )
@@ -144,31 +341,115 @@ index 8d588fc..124d5be 100644
          engagement_metrics = await store.get_aggregated(
              "therapy.engagement_score",
              window_type=AggregationWindow.DAY,
-@@ -329,6 +335,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+@@ -328,20 +367,22 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+         )
  
          total_diagnoses = sum(m.count for m in diagnosis_metrics)
-         total_interventions = sum(m.count for m in therapy_metrics)
+-        total_interventions = sum(m.count for m in therapy_metrics)
+-        avg_engagement = (
+-            sum(m.sum_value for m in engagement_metrics) / Decimal(max(1, sum(m.count for m in engagement_metrics)))
+-            if engagement_metrics else Decimal("0")
++        total_interventions = (
++            sum(m.count for m in therapy_metrics)
++            if "therapy.interventions" in await store.get_metric_names() else None
+         )
 +        total_sessions_started = sum(m.count for m in sessions_started)
-         avg_engagement = (
-             sum(m.sum_value for m in engagement_metrics) / Decimal(max(1, sum(m.count for m in engagement_metrics)))
-             if engagement_metrics else Decimal("0")
-@@ -340,6 +347,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
-             data={
++        avg_engagement = _average(engagement_metrics)
+ 
+         overview_section = ReportSection(
+             title="Clinical Activity Overview",
+             description="Summary of diagnostic and therapeutic activities",
+-            data={
++            data=_note_nulls({
                  "total_diagnostic_assessments": total_diagnoses,
                  "total_therapeutic_interventions": total_interventions,
+-                "average_engagement_score": float(avg_engagement),
+-            },
 +                "total_therapy_sessions_started": total_sessions_started,
-                 "average_engagement_score": float(avg_engagement),
-             },
++                "average_engagement_score": avg_engagement,
++            }, {"total_therapeutic_interventions": "therapy.intervention.delivered"}),
          )
-@@ -366,6 +374,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+ 
+         modality_usage: dict[str, int] = {}
+@@ -366,7 +407,8 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
              summary={
                  "total_diagnoses": total_diagnoses,
                  "total_interventions": total_interventions,
+-                "avg_engagement": float(avg_engagement),
 +                "total_therapy_sessions_started": total_sessions_started,
-                 "avg_engagement": float(avg_engagement),
++                "avg_engagement": avg_engagement,
                  "modality_distribution": modality_usage,
              },
-@@ -444,7 +453,7 @@ class EngagementMetricsReportGenerator(ReportGenerator):
+         )
+@@ -392,26 +434,42 @@ class OperationalHealthReportGenerator(ReportGenerator):
+             end_time=time_range.end,
+         )
+ 
+-        total_responses = sum(m.count for m in response_times)
+-        total_time_ms = sum(m.sum_value for m in response_times)
+-        avg_response_time = total_time_ms / Decimal(max(1, total_responses)) if response_times else Decimal("0")
+-        max_response_time = max((m.max_value or Decimal("0")) for m in response_times) if response_times else Decimal("0")
++        metric_names = await store.get_metric_names()
++        total_responses = (
++            sum(m.count for m in response_times) if "response.generation_time_ms" in metric_names else None
++        )
++        avg_response_time = _average(response_times)
++        slowest = max((m.max_value for m in response_times if m.max_value is not None), default=None)
++        max_response_time = None if slowest is None else float(slowest)
+ 
+         performance_section = ReportSection(
+             title="System Performance",
+             description="Response time and throughput metrics",
+-            data={
++            data=_note_nulls({
+                 "total_responses_generated": total_responses,
+-                "average_response_time_ms": float(avg_response_time),
+-                "max_response_time_ms": float(max_response_time),
+-            },
+-        )
+-
+-        event_summary = await aggregator.get_event_summary()
++                "average_response_time_ms": avg_response_time,
++                "max_response_time_ms": max_response_time,
++            }, {"total_responses_generated": "session.response.generated"}),
++        )
++
++        # From the store and not from get_event_summary(), whose totals have no period.
++        throughput: dict[str, int] = {}
++        for name in metric_names:
++            if not name.startswith("events."):
++                continue
++            count = sum(m.count for m in await store.get_aggregated(
++                name,
++                window_type=AggregationWindow.HOUR,
++                start_time=time_range.start,
++                end_time=time_range.end,
++            ))
++            if count:
++                throughput[name.removeprefix("events.")] = count
+         throughput_section = ReportSection(
+-            title="Event Throughput",
+-            description="Event processing volume by type",
+-            data=event_summary,
++            title="Session, Memory and Personality Event Throughput",
++            description="Events that happened in the reporting period, by type; "
++                        "safety, therapy and diagnosis events are not in it",
++            data=throughput,
+         )
+ 
+         return Report(
+@@ -424,8 +482,8 @@ class OperationalHealthReportGenerator(ReportGenerator):
+             sections=[performance_section, throughput_section],
+             summary={
+                 "total_responses": total_responses,
+-                "avg_response_time_ms": float(avg_response_time),
+-                "max_response_time_ms": float(max_response_time),
++                "avg_response_time_ms": avg_response_time,
++                "max_response_time_ms": max_response_time,
+             },
+         )
+ 
+@@ -444,7 +502,7 @@ class EngagementMetricsReportGenerator(ReportGenerator):
          store = aggregator.store
  
          messages = await store.get_aggregated(
@@ -177,7 +458,55 @@ index 8d588fc..124d5be 100644
              window_type=AggregationWindow.HOUR,
              start_time=time_range.start,
              end_time=time_range.end,
-@@ -547,6 +556,13 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+@@ -462,23 +520,26 @@ class EngagementMetricsReportGenerator(ReportGenerator):
+             end_time=time_range.end,
+         )
+ 
+-        total_messages = sum(m.count for m in messages)
+         total_sessions = sum(m.count for m in session_starts)
+-        avg_messages_per_session = total_messages / max(1, total_sessions)
+-        total_duration_ms = sum(m.sum_value for m in session_durations)
+-        avg_session_minutes = float(
+-            total_duration_ms / Decimal(max(1, total_sessions)) / Decimal("60000")
+-        ) if session_durations else 0.0
++        total_messages: int | None = None
++        avg_messages_per_session: float | None = None
++        if "events.session.message.received" in await store.get_metric_names():
++            total_messages = sum(m.count for m in messages)
++            if total_sessions:
++                avg_messages_per_session = round(total_messages / total_sessions, 1)
++        avg_session_minutes = _average_minutes(session_durations)
++        if avg_session_minutes is not None:
++            avg_session_minutes = round(avg_session_minutes, 1)
+ 
+         engagement_section = ReportSection(
+             title="User Engagement Overview",
+             description="User interaction volume and depth during the reporting period",
+-            data={
++            data=_note_nulls({
+                 "total_messages": total_messages,
+                 "total_sessions": total_sessions,
+-                "avg_messages_per_session": round(avg_messages_per_session, 1),
+-                "avg_session_duration_minutes": round(avg_session_minutes, 1),
+-            },
++                "avg_messages_per_session": avg_messages_per_session,
++                "avg_session_duration_minutes": avg_session_minutes,
++            }, {"total_messages": "session.message.received"}),
+         )
+ 
+         daily_data = [
+@@ -505,8 +566,8 @@ class EngagementMetricsReportGenerator(ReportGenerator):
+             summary={
+                 "total_messages": total_messages,
+                 "total_sessions": total_sessions,
+-                "avg_messages_per_session": round(avg_messages_per_session, 1),
+-                "avg_session_minutes": round(avg_session_minutes, 1),
++                "avg_messages_per_session": avg_messages_per_session,
++                "avg_session_minutes": avg_session_minutes,
+             },
+         )
+ 
+@@ -547,20 +608,31 @@ class ComplianceAuditReportGenerator(ReportGenerator):
              end_time=time_range.end,
          )
  
@@ -188,33 +517,77 @@ index 8d588fc..124d5be 100644
 +            end_time=time_range.end,
 +        )
 +
++        total_messages = (
++            sum(m.count for m in messages_received)
++            if "events.session.message.received" in await store.get_metric_names() else None
++        )
          total_checks = sum(m.count for m in safety_checks)
          total_crises = sum(m.count for m in crisis_events)
          total_escalations = sum(m.count for m in escalations)
-@@ -580,7 +596,11 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+-        escalation_rate = total_escalations / max(1, total_crises) if total_crises > 0 else 0.0
++        escalation_rate = _percentage(total_escalations, total_crises)
+ 
+         safety_section = ReportSection(
+             title="Safety Compliance",
+             description="Safety check coverage and crisis response metrics",
+-            data={
++            data=_note_nulls({
+                 "total_safety_assessments": total_checks,
+                 "total_crisis_detections": total_crises,
+                 "total_escalations_triggered": total_escalations,
+-                "escalation_rate": f"{escalation_rate * 100:.1f}%",
+-            },
++                "escalation_rate": escalation_rate,
++            }),
+         )
+ 
+         daily_data = [
+@@ -579,9 +651,13 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+         compliance_section = ReportSection(
              title="Regulatory Compliance Status",
              description="Key compliance indicators",
-             data={
+-            data={
 -                "safety_check_coverage": f"{min(100, total_checks / max(1, total_crises) * 100):.0f}%",
+-                "escalation_protocol_adherence": f"{escalation_rate * 100:.1f}%",
++            data=_note_nulls({
 +                # Analytics sees the assessments that ran, not the messages that went unscreened, so it
 +                # cannot state a coverage. The two raw counts stand beside it, unrelated to each other.
 +                "safety_check_coverage": "not_assessed",
 +                "safety_assessments": total_checks,
-+                "messages_received": sum(m.count for m in messages_received),
-                 "escalation_protocol_adherence": f"{escalation_rate * 100:.1f}%",
++                "messages_received": total_messages,
++                "escalation_protocol_adherence": escalation_rate,
                  # A-1 (HIPAA): analytics cannot itself verify retention or audit-chain
                  # integrity — hardcoding True falsely asserted compliance on a
+                 # compliance report. Report honestly as not-self-assessed; these must
+@@ -591,7 +667,7 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+                 "audit_log_integrity": "not_assessed",
+                 "_note": "retention + audit-chain integrity are verified externally "
+                          "(retention job / audit service), not by analytics.",
+-            },
++            }, {"messages_received": "session.message.received"}),
+         )
+ 
+         return Report(
+@@ -606,7 +682,7 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+                 "total_safety_assessments": total_checks,
+                 "total_crisis_detections": total_crises,
+                 "total_escalations": total_escalations,
+-                "escalation_rate_pct": round(escalation_rate * 100, 1),
++                "escalation_rate_pct": round(total_escalations / total_crises * 100, 1) if total_crises else None,
+             },
+         )
+ 
 diff --git a/services/analytics-service/tests/test_mvp_238_report_correctness.py b/services/analytics-service/tests/test_mvp_238_report_correctness.py
 new file mode 100644
-index 0000000..39fa437
+index 0000000..bddb378
 --- /dev/null
 +++ b/services/analytics-service/tests/test_mvp_238_report_correctness.py
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,312 @@
 +"""MVP-238 / MVP-239 / MVP-240: reports count what they claim (WS-18.19)."""
 +from __future__ import annotations
 +
 +import sys
-+from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
 +from pathlib import Path
 +from uuid import uuid4
 +
@@ -226,13 +599,23 @@ index 0000000..39fa437
 +from solace_events.schemas import EscalationTriggeredEvent, TherapySessionStartedEvent  # noqa: E402
 +
 +
-+def _event(event_type: str, **fields) -> dict:
++def _event(event_type: str, *, at: datetime | None = None, **fields) -> dict:
++    stamped = at or datetime.now(timezone.utc)
 +    return {"event_type": event_type, "user_id": str(uuid4()), "session_id": str(uuid4()),
-+            "metadata": {"event_id": str(uuid4()), "timestamp": datetime.now(timezone.utc).isoformat()}, **fields}
++            "metadata": {"event_id": str(uuid4()), "timestamp": stamped.isoformat()}, **fields}
 +
 +
-+async def _report(report_service, report_type: ReportType):
-+    return await report_service.generate_report(report_type, ReportTimeRange.for_last_day(), use_cache=False)
++async def _report(report_service, report_type: ReportType, time_range: ReportTimeRange | None = None):
++    return await report_service.generate_report(
++        report_type, time_range or ReportTimeRange.for_last_day(), use_cache=False)
++
++
++def _section(report, title: str) -> dict:
++    return next(s for s in report.sections if s.title == title).data
++
++
++def _around(moment: datetime) -> ReportTimeRange:
++    return ReportTimeRange.custom(moment - timedelta(hours=2), moment + timedelta(hours=2))
 +
 +
 +def _labels(aggregator, metric: str) -> list[dict[str, str]]:
@@ -322,3 +705,193 @@ index 0000000..39fa437
 +    await analytics_consumer.process_event(_event("safety.escalation.triggered", priority="HIGH",
 +                                                  crisis_level=crisis_level))
 +    assert _labels(analytics_aggregator, "safety.escalations") == [labels]
++
++
++async def test_mvp_240_started_session_is_counted_at_its_own_time(analytics_consumer, report_service) -> None:
++    """A replayed or late event belongs to the period in which the session started (MVP-237)."""
++    stamped = datetime.now(timezone.utc) - timedelta(days=3)
++    await analytics_consumer.process_event(_event("therapy.session.started", at=stamped))
++    last_day = await _report(report_service, ReportType.CLINICAL_OUTCOMES)
++    own_day = await _report(report_service, ReportType.CLINICAL_OUTCOMES, _around(stamped))
++    assert last_day.summary["total_therapy_sessions_started"] == 0
++    assert own_day.summary["total_therapy_sessions_started"] == 1
++
++
++# Every figure whose source event no service publishes: the report, its section, the event, and the figure's
++# names in the section and in the summary (None: the summary does not have it).
++_UNPUBLISHED = [
++    (ReportType.COMPLIANCE_AUDIT, "Regulatory Compliance Status", "session.message.received",
++     {"messages_received": None}),
++    (ReportType.ENGAGEMENT_METRICS, "User Engagement Overview", "session.message.received",
++     {"total_messages": "total_messages", "avg_messages_per_session": "avg_messages_per_session"}),
++    (ReportType.CLINICAL_OUTCOMES, "Clinical Activity Overview", "therapy.intervention.delivered",
++     {"total_therapeutic_interventions": "total_interventions", "average_engagement_score": "avg_engagement"}),
++    (ReportType.OPERATIONAL_HEALTH, "System Performance", "session.response.generated",
++     {"total_responses_generated": "total_responses", "average_response_time_ms": "avg_response_time_ms",
++      "max_response_time_ms": "max_response_time_ms"}),
++]
++_FIELDS = {"content_length": 10, "modality": "CBT", "technique": "thought_record", "user_engagement_score": "0.5",
++           "generation_time_ms": 100}
++
++
++@pytest.mark.parametrize(("report_type", "title", "source", "figures"), _UNPUBLISHED)
++async def test_a_figure_without_a_source_is_not_reported_as_zero(
++    analytics_consumer, report_service, report_type, title, source, figures
++) -> None:
++    for event_type in ("session.started", "therapy.session.started", "safety.assessment.completed"):
++        await analytics_consumer.process_event(_event(event_type))  # a busy system, as it runs today
++    report = await _report(report_service, report_type)
++    data = _section(report, title)
++    for figure, in_summary in figures.items():
++        assert data[figure] is None, figure
++        assert data["_note"].count(figure) == 1, figure  # one reason for each
++        if in_summary is not None:
++            assert report.summary[in_summary] is None, in_summary
++    assert source in data["_note"]
++
++
++# A count over a period without samples is 0; an average or a maximum over none is unknown.
++_NEEDS_SAMPLES = {"avg_messages_per_session", "average_engagement_score", "average_response_time_ms",
++                  "max_response_time_ms"}
++
++
++@pytest.mark.parametrize(("report_type", "title", "source", "figures"), _UNPUBLISHED)
++async def test_a_figure_whose_source_was_seen_is_a_real_zero_in_a_quiet_period(
++    analytics_consumer, report_service, report_type, title, source, figures
++) -> None:
++    """The counts are a real zero; the averages and the maximum have no value."""
++    await analytics_consumer.process_event(
++        _event(source, at=datetime.now(timezone.utc) - timedelta(days=3), **_FIELDS))
++    report = await _report(report_service, report_type)
++    data = _section(report, title)
++    note = data.get("_note", "")
++    for figure, in_summary in figures.items():
++        expected = None if figure in _NEEDS_SAMPLES else 0
++        assert data[figure] == expected, figure
++        assert (figure in note) is (expected is None), figure
++        if in_summary is not None:
++            assert report.summary[in_summary] == expected, in_summary
++    assert source not in note
++    assert "since it started" not in note  # it did count one, three days ago
++
++
++async def test_an_average_does_not_read_as_zero_because_of_an_older_score(analytics_consumer, report_service) -> None:
++    await analytics_consumer.process_event(_event("therapy.intervention.delivered", modality="CBT",
++                                                  at=datetime.now(timezone.utc) - timedelta(days=3),
++                                                  user_engagement_score="0.8"))
++    for _ in range(5):
++        await analytics_consumer.process_event(_event("therapy.intervention.delivered", modality="CBT"))
++    data = _section(await _report(report_service, ReportType.CLINICAL_OUTCOMES), "Clinical Activity Overview")
++    assert data["total_therapeutic_interventions"] == 5
++    assert data["average_engagement_score"] is None
++    assert "average_engagement_score: no value in this period" in data["_note"]
++
++
++async def test_a_measured_zero_stays_a_zero(analytics_consumer, report_service) -> None:
++    for event_type, fields in (("therapy.intervention.delivered", {"user_engagement_score": "0"}),
++                               ("session.response.generated", {"generation_time_ms": 0}),
++                               ("session.ended", {"duration_seconds": 0}),
++                               ("session.started", {}), ("safety.assessment.completed", {}),
++                               ("safety.crisis.detected", {"crisis_level": "HIGH"})):
++        await analytics_consumer.process_event(_event(event_type, **fields))
++    await analytics_consumer.process_event(  # counted, but none in this period: 0 messages in 1 session
++        _event("session.message.received", at=datetime.now(timezone.utc) - timedelta(days=3)))
++    clinical = _section(await _report(report_service, ReportType.CLINICAL_OUTCOMES), "Clinical Activity Overview")
++    system = _section(await _report(report_service, ReportType.OPERATIONAL_HEALTH), "System Performance")
++    engagement = _section(await _report(report_service, ReportType.ENGAGEMENT_METRICS), "User Engagement Overview")
++    sessions = _section(await _report(report_service, ReportType.SESSION_SUMMARY), "Session Overview")
++    compliance = await _report(report_service, ReportType.COMPLIANCE_AUDIT)
++    assert clinical["average_engagement_score"] == 0.0
++    assert (system["average_response_time_ms"], system["max_response_time_ms"]) == (0.0, 0.0)
++    assert (engagement["avg_messages_per_session"], engagement["avg_session_duration_minutes"]) == (0.0, 0.0)
++    assert sessions["average_duration_minutes"] == 0.0
++    assert _section(compliance, "Safety Compliance")["escalation_rate"] == "0.0%"  # a crisis nobody escalated
++    assert compliance.summary["escalation_rate_pct"] == 0.0
++    for data in (clinical, system, engagement, sessions):
++        assert "_note" not in data
++
++
++async def test_a_session_average_needs_an_ended_session(analytics_consumer, report_service) -> None:
++    await analytics_consumer.process_event(_event("session.started"))
++    summary = await _report(report_service, ReportType.SESSION_SUMMARY)
++    engagement = await _report(report_service, ReportType.ENGAGEMENT_METRICS)
++    overview = _section(summary, "Session Overview")
++    volume = _section(engagement, "User Engagement Overview")
++    assert overview["average_duration_minutes"] is None and summary.summary["avg_duration_minutes"] is None
++    assert volume["avg_session_duration_minutes"] is None and engagement.summary["avg_session_minutes"] is None
++    assert overview["completion_rate"] == "0.0%"  # one started, none completed: measured
++    assert "average_duration_minutes: no value in this period" in overview["_note"]
++    assert "avg_session_duration_minutes" in volume["_note"]
++
++
++async def test_the_session_average_is_over_the_sessions_that_have_a_duration(
++    analytics_consumer, report_service
++) -> None:
++    """Two sessions that ended after 10 and 20 minutes; one that started before the period, one still open."""
++    before = datetime.now(timezone.utc) - timedelta(days=3)
++    await analytics_consumer.process_event(_event("session.started", at=before))
++    for seconds in (600, 1200):
++        await analytics_consumer.process_event(_event("session.ended", duration_seconds=seconds))
++    for sessions_started in range(4):
++        engagement = await _report(report_service, ReportType.ENGAGEMENT_METRICS)
++        summary = await _report(report_service, ReportType.SESSION_SUMMARY)
++        assert engagement.summary["total_sessions"] == sessions_started
++        assert engagement.summary["avg_session_minutes"] == 15.0
++        assert summary.summary["avg_duration_minutes"] == 15.0
++        await analytics_consumer.process_event(_event("session.started"))
++
++
++@pytest.mark.parametrize(("report_type", "title", "rate", "in_summary"), [
++    (ReportType.SESSION_SUMMARY, "Session Overview", "completion_rate", None),
++    (ReportType.SAFETY_OVERVIEW, "Safety Overview", "crisis_rate", None),
++    (ReportType.COMPLIANCE_AUDIT, "Safety Compliance", "escalation_rate", "escalation_rate_pct"),
++    (ReportType.COMPLIANCE_AUDIT, "Regulatory Compliance Status", "escalation_protocol_adherence", None),
++])
++async def test_a_rate_of_nothing_has_no_value(report_service, report_type, title, rate, in_summary) -> None:
++    report = await _report(report_service, report_type)
++    data = _section(report, title)
++    assert data[rate] is None
++    assert rate in data["_note"]
++    if in_summary is not None:
++        assert report.summary[in_summary] is None
++
++
++async def test_an_intervention_without_a_score_leaves_only_the_average_unreported(
++    analytics_consumer, report_service
++) -> None:
++    await analytics_consumer.process_event(_event("therapy.intervention.delivered", modality="CBT"))
++    data = _section(await _report(report_service, ReportType.CLINICAL_OUTCOMES), "Clinical Activity Overview")
++    assert data["total_therapeutic_interventions"] == 1
++    assert data["average_engagement_score"] is None
++    assert "average_engagement_score" in data["_note"]
++    assert "total_therapeutic_interventions" not in data["_note"]
++
++
++async def test_compliance_keeps_the_note_on_external_checks(analytics_consumer, report_service) -> None:
++    before = _section(await _report(report_service, ReportType.COMPLIANCE_AUDIT), "Regulatory Compliance Status")
++    await analytics_consumer.process_event(_event("session.message.received"))
++    after = _section(await _report(report_service, ReportType.COMPLIANCE_AUDIT), "Regulatory Compliance Status")
++    assert "verified externally" in before["_note"] and "verified externally" in after["_note"]
++
++
++_THROUGHPUT = "Session, Memory and Personality Event Throughput"
++
++
++async def test_operational_throughput_counts_the_events_of_the_period(analytics_consumer, report_service) -> None:
++    stamped = datetime.now(timezone.utc) - timedelta(days=3)
++    for _ in range(4):
++        await analytics_consumer.process_event(_event("session.started", at=stamped))
++    for event_type in ("session.started", "memory.stored", "memory.stored", "personality.assessed",
++                       "safety.assessment.completed", "therapy.session.started"):  # the last two are not in it
++        await analytics_consumer.process_event(_event(event_type))
++    last_hour = await _report(report_service, ReportType.OPERATIONAL_HEALTH, ReportTimeRange.for_last_hour())
++    own_day = await _report(report_service, ReportType.OPERATIONAL_HEALTH, _around(stamped))
++    assert _section(last_hour, _THROUGHPUT) == {"session.started": 1, "memory.stored": 2, "personality.assessed": 1}
++    assert _section(own_day, _THROUGHPUT) == {"session.started": 4}
++
++
++async def test_operational_throughput_is_empty_in_a_period_without_events(analytics_consumer, report_service) -> None:
++    await analytics_consumer.process_event(
++        _event("session.started", at=datetime.now(timezone.utc) - timedelta(days=3)))
++    report = await _report(report_service, ReportType.OPERATIONAL_HEALTH, ReportTimeRange.for_last_hour())
++    assert _section(report, _THROUGHPUT) == {}

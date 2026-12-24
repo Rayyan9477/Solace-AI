@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.10-report.md b/docs/mvp/exec-state/reports/WS-16.10-report.md
 new file mode 100644
-index 0000000..6350726
+index 0000000..db1e3d5
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.10-report.md
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,191 @@
 +# WS-16.10 report: the differential is that of the whole session, no symptom gives no diagnosis, stated timing is kept
 +
 +Covers MVP-124, MVP-125, MVP-131. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `dc74ab2aa31f334854d0c6ed220cff68cb93c446`; the
@@ -170,6 +170,31 @@ index 0000000..6350726
 +  the chain is a trace of the turn.
 +- The question and the text of an overtaken turn stay those of its own reasoning, so it can ask for something that the newer turn has answered (as before).
 +- A hypothesis of the earlier reply that the later differential does not have cannot be challenged any more, as after any new differential.
++
++## Fix round 3
++
++The one finding is confirmed by a run and closed. Code: `_with_known_ids` in `service.py` only. Tests: `tests/test_mvp_124_working_set_differential.py` (67 cases now). WS-16.11 is unchanged.
++
++| Finding | Change |
++|---|---|
++| R2-CRITICAL-1 (two hypotheses of one name share an id after calibration) | An id that a hypothesis of the list has already is not handed out again, so all ids of a reply differ and are those of the events. |
++| the same class, not in the finding | A hypothesis that has an id of the earlier differential keeps it; with the proposed fix alone the second pass could give it the id of another one of its name, on an ordinary turn. |
++| the same class, not in the finding | Of several hypotheses of one name, an id goes first to the one with the same `dsm5_code`, and only then to one of the name alone. Before, the rule hypothesis (F32) took the id that the caller knew as that of the LLM (F32.1), and only the first id of a name was kept at all. |
++
++**RED** on the reviewed code: `3 failed, 64 passed`. The scenario of the finding runs through the real generator, calibration and an LLM stub; the order is reversed as described. The fourth new case
++passed there: it guards the second row, against the proposed fix.
++
++**GREEN and regression**, one process at a time: the file 67 passed; `services/diagnosis_service/tests` 3040 passed; `tests/integration`, clinical alignment and `tests/contracts` 503 passed, 6 xfailed (as before).
++The bootstrap and import-root suites were not run again.
++Mutants on a copy (control green, the 11 cases about ids): 6 of 6 are caught.
++
++**Proposed ruling**
++
++10. Name and code decide first who keeps an id, the name alone second - two hypotheses of one name are different entries, and a hypothesis whose code becomes finer is still the same - cost if wrong: an
++    id moves to another hypothesis of the same disorder.
++
++**Limit:** when turns overlap, a late turn that had already given the id of an earlier differential to another hypothesis of the same name keeps that choice, also if the reply in between chose otherwise.
++The ids of a reply still all differ, and are those that the session holds.
 diff --git a/docs/mvp/exec-state/reports/WS-16.11-report.md b/docs/mvp/exec-state/reports/WS-16.11-report.md
 new file mode 100644
 index 0000000..363c0e1

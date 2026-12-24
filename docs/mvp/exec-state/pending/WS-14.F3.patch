@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-14.F3-report.md b/docs/mvp/exec-state/reports/WS-14.F3-report.md
 new file mode 100644
-index 0000000..1ed8d53
+index 0000000..b6b11d7
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.F3-report.md
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,143 @@
 +# WS-14.F3 report: the erasure of an account is repeated after 1 hour and after 23 hours
 +
 +Status: done, held patch (early W3). Base tree `c2528791523b4102446a7c51b35732edfa0989a6` (`WS-14.F3:base`); the head tree is `WS-14.F3:head` in `snapshots/snapshots.log`.
@@ -110,6 +110,43 @@ index 0000000..1ed8d53
 +- `published_at` is the clock of the service, the comparison uses the clock of the database.
 +- With an event plane in memory (development without Postgres rows) there is nothing to wait for, as before.
 +- The outage test uses an unreachable address, not a real Kafka that stops and returns.
++
++## Fix round 2
++Base tree `2918fb37ee4966990ce037d93362013637cd7c93` (`WS-14.F3:fix2-base`), head tree `WS-14.F3:fix2-head` in `snapshots/snapshots.log`. The finding (R1-CRITICAL-1, a service clock that was ahead) is closed. Only `_LAST_EVENT_SENT_SQL` changed; `due_repeats` and `record_repeat` both use it.
++
++The service writes three times by its own clock that this condition depends on. The finding names the first; the other two could hold a repeat up in the same way.
++
++| Time written by the service | Holds a repeat up only when it is at most this far ahead of the database's clock |
++|---|---|
++| `event_outbox.published_at` | 5 minutes |
++| `event_outbox.next_retry_at` of a PENDING row (normal wait: up to 30 s) | 5 minutes |
++| `event_dead_letter.next_retry_at` of an open `outbox:user-service` letter (normal wait: up to 1 h) | 65 minutes |
++
++With the second or third one 2 days ahead, the event itself is not sent for 2 days either. The repeat now goes out on time and is then the first event that the other services get.
++
++**RED:** 5 Postgres cases failed on the old code: `published_at` 3 hours, 2 days and 365 days ahead, a PENDING row and a dead letter whose next try is 2 days away. Three more cases passed on it and guard the other side: an event sent by a clock 4 minutes ahead, and a row and a dead letter without a next try, still hold the repeat up.
++
++**Mutants** (on a copy, since deleted): 5, on the three bounds and the two NULL cases. One (NULL of a PENDING row) first survived, because the poller sent the event before the check; that test now stops the poller. Each one now fails at least one test.
++
++**Tests changed.** `_set_event` put the next try 1 day ahead to keep the poller away; that is now a wrong clock, so it uses 4 minutes for a row and 1 hour for a dead letter. The assertions are unchanged.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1396 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`), with the task's Postgres file (27) | 188 passed |
++| `tests/contracts` | 127 passed, 10 xfailed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build`: lint gate, import roots, lazy exports | 24 passed |
++
++**Limits**
++- A wrong time still holds a repeat up while the database's clock passes it, for at most 65 minutes. In the worst case (a clock about 23 hours ahead at the deletion) the second repeat comes about 24 h 10 min after the request, just past the 24 h of D-24.
++- While the service clock stays more than 5 minutes ahead, the wait of one hour between two events does not work. After a long outage both overdue repeats can then come one check (5 minutes) apart; in normal use they still come after 1 h and 23 h.
++- A repeat that is held up is not logged. A broker outage shows in the logs of the outbox.
++- An event stuck behind a wrong `next_retry_at` is still sent late. That is in `src/solace_events` and concerns every event of every service; see the hand-off.
++
++**Hand-off, to the owner of `src/solace_events` (WS-06):** `mark_published`, `_schedule_retry`, `_route_to_dlq` and the reaper's `_failed` write times by the service's clock, and the claims compare them with the clock of the database. A clock that was ahead during a failed send delays that event by as much, a crisis event too. Writing these times with `now()` in SQL would close it.
 diff --git a/services/user-service/src/config.py b/services/user-service/src/config.py
 index 7797dd8..bfdbcf3 100644
 --- a/services/user-service/src/config.py

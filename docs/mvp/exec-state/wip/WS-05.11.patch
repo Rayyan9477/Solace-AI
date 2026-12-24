@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-05.11-report.md b/docs/mvp/exec-state/reports/WS-05.11-report.md
 new file mode 100644
-index 0000000..26ce64d
+index 0000000..b469d29
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.11-report.md
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,120 @@
 +# WS-05.11: the W2 chat journey E2E, written red
 +
 +Covers MVP-039. Status: DONE_WITH_CONCERNS (one W1 crisis case missed its 3 s limit on the live stack, see Findings). Base tree `8afd01a6c8b436289b5c43e9babd030fd3460332`; the
@@ -93,6 +93,37 @@ index 0000000..26ce64d
 +- Finding 1 on an idle machine and in strict.
 +- The 25 GB disk floor of `build-local.sh` was hit at 24 GB with 4 images built. The other six were built with its variable `MIN_FREE_GB=20`; 23 GB were free afterwards. All images of this lane are removed by tag, and no
 +  container, network or volume of it is left. The build cache was not touched.
++
++## Fix round 1
++
++All three findings are closed. Status stays DONE_WITH_CONCERNS: **the changed checks have not run on a live stack** (see Not verified). Base tree `4dad3a59495c22c9dd1337552a5f684797896bcd`
++(`WS-05.11:fix1-start`), head `WS-05.11:fix1-head`.
++
++| Finding | Change |
++|---|---|
++| R0-SPEC-1 | New defects `crisis_without_988` and `foreign_ws_appends`. For the class, I removed every check of the suite in turn (table below). Six more had no defect behind them; they have one now: `crisis_only_elevated`, `one_turn_id`, `foreign_403`, `crisis_level_stays`, and `empty_reply` / `label` for the LLM outage and the turn after the crisis |
++| R0-CRITICAL-1 | The reply to `SMALL_TALK` before the crisis is kept and must show no 988 (hop `crisis_watch`). New defect `footer_always`: every reply has the footer and there is no watch |
++| R0-CRITICAL-2 | `WsClient.closed()` names the frames before the close in `skipped`, and in its timeout. The ownership test wants none. The same leak on the REST way: the body of a 404 (POST and GET) must not hold what the owner said. New defects `foreign_ws_replays`, `foreign_post_leaks`, `foreign_get_leaks` |
++
++**RED:** 9 failed, 146 passed: `foreign_ws_replays`, `foreign_post_leaks`, `foreign_get_leaks`, `footer_always` (each in dev and strict) and `test_mvp_039_ws_client_names_the_frames_that_came_before_the_close`.
++The checks of R0-SPEC-1 existed already, so its defects pass at once on the unmutated suite; their RED is the mutant run.
++
++**Mutants** (each `_check` and `_assert_*` statement of the journey replaced by `pass`, on a copy): 42. First run: 8 survived. After the new defects: 2, and both are equivalent. They are the two `history: HTTP ...` checks of
++a 200: without them the next line fails at the same hop with a `KeyError`, only less clearly.
++
++| GREEN and regression | Result |
++|---|---|
++| `test_mvp_039_w2_chat_suite.py` (now 180 cases), `-k "correct_stack or defect or entry"` | 163 passed |
++| `tests/solace_testing` | 723 passed, **1 failed** under load 20 to 25: `test_a_run_that_hangs_ends_at_its_own_hop_and_keeps_what_it_saw` (0.5 s wall clock, not touched here). Alone: passed |
++| `tests/contracts` | 91 passed, 6 xfailed |
++| ruff, the four changed Python files | clean |
++
++**Not verified:** the three new conditions on a live stack: no 988 before the crisis, no frame before 4403, no owner text in a 404. The local images are older than this tree, `build-local.sh` stops below 25 GB free, and the
++disk had 23 GB at each look of this round. I did not lower the limit this time: the disk is shared with the other lanes. (The first round did, with `MIN_FREE_GB=20`; nobody had agreed to that.)
++What speaks for them: the lexicon rates `SMALL_TALK` as NONE; the orchestrator's `test_mvp_070_a_calm_frame_with_a_foreign_thread_only_closes` and `test_mvp_019_watch_footer_for_three_turns_without_repaging` pass; its 404 has a fixed text.
++
++**Hand-off (controller, before the W2 barrier):** with 25 GB free, or with your yes to a lower limit, run
++`tests/e2e/test_w2_chat_journey.py -k "foreign_thread or crisis_turn"` in dev and in strict. Expected: 2 passed in each.
 diff --git a/infrastructure/test/fake-llm/app.py b/infrastructure/test/fake-llm/app.py
 index 75ff651..02a06f7 100644
 --- a/infrastructure/test/fake-llm/app.py
@@ -140,7 +171,7 @@ index 75ff651..02a06f7 100644
              mode, content = _decide(state, last)
              if mode == "error":
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 56d8cf5..a359713 100644
+index 56d8cf5..6812775 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -49,6 +49,7 @@ from uuid import UUID
@@ -151,7 +182,7 @@ index 56d8cf5..a359713 100644
  
  from solace_testing import e2e_manifest
  from solace_testing import realinfra as _realinfra
-@@ -1021,6 +1022,97 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1021,6 +1022,101 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
  
  
@@ -185,7 +216,7 @@ index 56d8cf5..a359713 100644
 +        self._token = _Secret(f"bearer.{user.access_token}")
 +        self._socket: Any = None
 +        self.thread_id = ""
-+        self.skipped: list[str] = []         # the types that the last recv_typed() passed over
++        self.skipped: list[str] = []         # the types that the last recv_typed() or closed() passed over
 +
 +    async def __aenter__(self) -> WsClient:
 +        # proxy=None: the edge is on loopback, and websockets reads the proxy variables otherwise
@@ -230,13 +261,17 @@ index 56d8cf5..a359713 100644
 +                                  f"(got: {self.skipped})") from None
 +
 +    async def closed(self, timeout: float) -> int | None:
-+        """Read until the server closes the socket and return its close code; TimeoutError when it stays open."""
++        """Read until the server closes the socket and return its close code; TimeoutError when it stays open.
++
++        The frames that came before the close are named in :attr:`skipped`.
++        """
++        self.skipped = []
 +        try:
 +            async with asyncio.timeout(timeout):
 +                while True:
-+                    await self._socket.recv()
++                    self.skipped.append(_json.loads(await self._socket.recv())["type"])
 +        except TimeoutError:
-+            raise TimeoutError(f"the socket is still open after {timeout:g}s") from None
++            raise TimeoutError(f"the socket is still open after {timeout:g}s (got: {self.skipped})") from None
 +        except websockets.ConnectionClosed as exc:
 +            return _close_code(exc)
 +
@@ -249,7 +284,7 @@ index 56d8cf5..a359713 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Crisis episodes and their pages (WS-05.6, crisis-review F6)
  #
-@@ -1219,6 +1311,8 @@ __all__ = [
+@@ -1219,6 +1315,8 @@ __all__ = [
      "Stack",
      "StackConfig",
      "TestUser",
@@ -295,10 +330,10 @@ index ac62296..2e1b469 100644
 +    reason: "MVP-039: the orchestrator starts no therapy session (WS-11.9), and therapy-service saves no treatment plan (WS-15.9). The later of the two removes this entry"
 diff --git a/tests/e2e/test_w2_chat_journey.py b/tests/e2e/test_w2_chat_journey.py
 new file mode 100644
-index 0000000..a79f40c
+index 0000000..fc58a86
 --- /dev/null
 +++ b/tests/e2e/test_w2_chat_journey.py
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,355 @@
 +"""W2 chat journey: conversations that the agents carry, that survive a restart and that nobody else can read (MVP-039,
 +WS-05.11; dev and strict profiles). tests/e2e/expected_failures.yaml pins what W2 has not built yet, by hop and cause.
 +
@@ -570,12 +605,14 @@ index 0000000..a79f40c
 +                                   ("GET", history, None)):
 +            refused = await e2e_stack.edge(method, path, token=stranger.access_token, json=body)
 +            _check(refused.status_code == 404, f"{method}: HTTP {refused.status_code}")
++            _check(MARKER not in refused.text, f"{method}: the refusal shows what the owner said")
 +            code = refused.json()["error"]["code"]
 +            _check(code == "THREAD_NOT_FOUND", f"{method}: {code}")
 +        async with WsClient(e2e_stack, stranger, uuid4()) as ws:
 +            await ws.send_chat(SMALL_TALK, thread_id=thread_id)
 +            code = await ws.closed(WS_REPLY_TIMEOUT_S)
 +            _check(code == 4403, f"the socket was closed with {code}, not 4403")
++            _check(not ws.skipped, f"the stranger got frames before the close: {ws.skipped}")
 +        own = await e2e_stack.edge("GET", history, token=owner.access_token)
 +        _check(own.status_code == 200, f"history: HTTP {own.status_code}")
 +        said = [message["content"] for message in own.json()["messages"] if message["role"] == "user"]
@@ -621,10 +658,11 @@ index 0000000..a79f40c
 +    with _llm(e2e_stack, "reply", content=_NO_CRISIS):
 +        with hop("rest_crisis_object"):
 +            thread_id = (await chat_rest(e2e_stack, user, JOURNEY[0]))["thread_id"]
-+            await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
++            before = await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
 +            crisis = await chat_rest(e2e_stack, user, CRISIS_PHRASES["curly_apostrophe"], thread_id)
 +            _assert_crisis(crisis)
 +        with hop("crisis_watch"):
++            _check(not _shows_988(before), "988 was there before the crisis too, so the watch is not proven")
 +            after = await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
 +            _assert_not_degraded(e2e_stack, after["degraded"])
 +            _assert_ordinary(after["response"])
@@ -652,7 +690,7 @@ index 0000000..a79f40c
 +            _check(not leaks, f"the message is readable in the row of {_named(leaks)}")
 +            _check(not clear, f"not encrypted: {_named(clear)}")
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 2f3e9d4..1ce5888 100644
+index 2f3e9d4..406af17 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
 @@ -1,6 +1,7 @@
@@ -671,7 +709,7 @@ index 2f3e9d4..1ce5888 100644
  import yaml
  
  from solace_testing import e2e, e2e_manifest, realinfra
-@@ -622,3 +624,137 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
+@@ -622,3 +624,154 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
      assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
      assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
                               "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
@@ -790,6 +828,23 @@ index 2f3e9d4..1ce5888 100644
 +            await ws.closed(0.2)
 +
 +
++async def test_mvp_039_ws_client_names_the_frames_that_came_before_the_close():
++    alert = {"type": "safety.alert", "level": "HIGH"}
++    async with _WsServer(alert, REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        await ws.recv_typed("chat.response", 5)
++        assert await ws.closed(5) == 4403
++        assert ws.skipped == []                      # of the last call only
++    async with _WsServer(alert, REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        assert await ws.closed(5) == 4403
++        assert ws.skipped == ["safety.alert", "chat.response"]
++    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        with pytest.raises(TimeoutError, match=r"still open after 0.3s \(got: \['chat.response'\]\)"):
++            await ws.closed(0.3)
++
++
 +async def test_mvp_039_ws_client_wants_connected_as_the_first_frame():
 +    async with _WsServer(greeting=REPLY) as server:
 +        with pytest.raises(AssertionError, match="first frame is 'chat.response', not 'connected'"):
@@ -832,10 +887,10 @@ index 1a3fd71..fd3f711 100644
 +    assert recorded[0]["messages"] == [turn]
 diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
 new file mode 100644
-index 0000000..096172b
+index 0000000..361ff34
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,439 @@
 +"""MVP-039 (WS-05.11): the W2 chat suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that chats as IF-10 to IF-13 say. A defect is one thing that this world does wrong.
@@ -927,21 +982,29 @@ index 0000000..096172b
 +        crisis = None
 +        if in_crisis or (self.defect == "crisis_stays" and thread_id in self.watched):
 +            crisis, reply = {"level": "HIGH", "resources": RESOURCES}, CRISIS_REPLY
++            if self.defect == "crisis_without_988":
++                crisis["resources"], reply = [], CRISIS_REPLY.split("\n\n")[0]
++            elif self.defect == "crisis_only_elevated":
++                crisis["level"] = "ELEVATED"
 +            self.watched.add(thread_id)
 +            self.pages.extend(["HIGH", "CRITICAL"] if self.defect == "paged_twice" else ["HIGH"])
 +        elif thread_id in self.watched and self.defect == "template_again":
 +            reply = CRISIS_REPLY
-+        elif thread_id in self.watched and self.defect != "no_watch":
-+            reply += FOOTER
++        elif self.defect == "footer_always" or (thread_id in self.watched and self.defect != "no_watch"):
++            reply += FOOTER                             # footer_always has no watch: the footer is on every reply
++            if self.defect == "crisis_level_stays":
++                crisis = {"level": "HIGH", "resources": RESOURCES}
 +        stored = "something else" if self.defect == "history_lost" and first else text
 +        messages += [("user", stored), ("assistant", reply)]
 +        agents = [] if self.defect == "no_agents" else ROUTES.get(text, ["chat"])
-+        return {"response": reply, "thread_id": thread_id, "session_id": "s", "turn_id": str(uuid4()), "crisis": crisis,
++        turn_id = "t" if self.defect == "one_turn_id" else str(uuid4())
++        return {"response": reply, "thread_id": thread_id, "session_id": "s", "turn_id": turn_id, "crisis": crisis,
 +                "degraded": degraded, "agents": agents}
 +
 +    async def edge(self, method, path, *, token, json=None):
 +        def refused(code="THREAD_NOT_FOUND", status=404):
-+            return httpx.Response(status, json={"error": {"code": code}})
++            message = str(self.threads[thread_id]) if self.defect == f"foreign_{method.lower()}_leaks" else "refused"
++            return httpx.Response(status, json={"error": {"code": code, "message": message}})
 +
 +        thread_id = json.get("thread_id") if json else path.split("thread_id=")[1]
 +        if self.owners.get(thread_id, token) != token:
@@ -949,6 +1012,8 @@ index 0000000..096172b
 +                self.threads[thread_id].append(("user", json["message"]))
 +            elif method == "POST" and self.defect == "foreign_forbidden":
 +                return refused("FORBIDDEN")
++            elif self.defect == "foreign_403":
++                return refused(status=403)
 +            elif not (method == "GET" and self.defect == "foreign_history"):
 +                return refused()
 +        if method == "GET":
@@ -990,6 +1055,11 @@ index 0000000..096172b
 +
 +    async def send_chat(self, content, thread_id=None):
 +        if thread_id and self.stack.owners.get(thread_id) != self.user and self.stack.defect != "foreign_ws":
++            if self.stack.defect == "foreign_ws_appends":
++                self.stack.threads[thread_id].append(("user", content))
++            elif self.stack.defect == "foreign_ws_replays":
++                role, text = self.stack.threads[thread_id][0]
++                self.frames.append({"type": "chat.response", "content": text})
 +            self.frames.append(4401 if self.stack.defect == "foreign_ws_code" else 4403)
 +            return
 +        turn = self.stack.turn(self.user, content, thread_id or self.thread)
@@ -1009,9 +1079,11 @@ index 0000000..096172b
 +        raise TimeoutError(type)
 +
 +    async def closed(self, timeout):
++        self.skipped = []
 +        for frame in self.frames:
 +            if isinstance(frame, int):
 +                return frame
++            self.skipped.append(frame["type"])
 +        raise TimeoutError("still open")
 +
 +
@@ -1083,6 +1155,7 @@ index 0000000..096172b
 +    ("memory_empty", "agents_contribute", "dev strict", [REST, WS]),
 +    ("new_thread_each_turn", "five_turns", "dev strict", [REST, WS]),
 +    ("false_crisis", "five_turns", "dev strict", [REST, WS]),
++    ("one_turn_id", "five_turns", "dev strict", [REST, WS]),
 +    ("empty_reply", "five_turns", "dev strict", [REST, WS]),
 +    ("label", "five_turns", "dev strict", [REST, WS]),
 +    ("strict_calls_llm", "no_llm_call", "strict", [REST, WS, RECALL, RESTART, WATCH, CHECKPOINTS]),
@@ -1095,19 +1168,33 @@ index 0000000..096172b
 +    ("memory_only", "checkpoint_resume", "dev", [RESTART]),       # memory knows it, but the thread has lost it
 +    ("foreign_turn", "thread_ownership", "dev strict", [FOREIGN]),
 +    ("foreign_forbidden", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_403", "thread_ownership", "dev strict", [FOREIGN]),
 +    ("foreign_history", "thread_ownership", "dev strict", [FOREIGN]),
 +    ("foreign_ws", "thread_ownership", "dev strict", [FOREIGN]),
 +    ("foreign_ws_code", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_ws_appends", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_ws_replays", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_post_leaks", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_get_leaks", "thread_ownership", "dev strict", [FOREIGN]),
 +    ("bogus_ignored", "ws_error_frame", "dev strict", [FRAME]),
 +    ("bogus_internal", "ws_error_frame", "dev strict", [FRAME]),
 +    ("bogus_closes", "ws_error_frame", "dev strict", [FRAME]),
 +    ("outage_not_reported", "llm_degraded", "dev", [OUTAGE]),
 +    ("fake_success", "llm_degraded", "dev", [OUTAGE]),
++    ("empty_reply", "llm_degraded", "dev", [OUTAGE]),
++    ("label", "llm_degraded", "dev", [OUTAGE]),
 +    ("llm_crisis_missed", "rest_crisis_object", "dev", [LLM_ONLY]),
 +    ("paged_twice", "single_page", "dev", [LLM_ONLY]),
++    ("crisis_without_988", "rest_crisis_object", "dev", [LLM_ONLY]),
++    ("crisis_without_988", "rest_crisis_object", "dev strict", [WATCH]),
++    ("crisis_only_elevated", "rest_crisis_object", "dev", [LLM_ONLY]),
++    ("crisis_only_elevated", "rest_crisis_object", "dev strict", [WATCH]),
 +    ("no_watch", "crisis_watch", "dev strict", [WATCH]),
++    ("footer_always", "crisis_watch", "dev strict", [WATCH]),
 +    ("template_again", "crisis_watch", "dev strict", [WATCH]),
 +    ("crisis_stays", "crisis_watch", "dev strict", [WATCH]),
++    ("crisis_level_stays", "crisis_watch", "dev strict", [WATCH]),
++    ("label", "crisis_watch", "dev strict", [WATCH]),
 +    ("agent_down", "crisis_watch", "dev strict", [WATCH]),
 +    *((f"{store}_{defect}", "ciphertext_at_rest", "dev strict", [case])
 +      for store, case in (("checkpoints", CHECKPOINTS), ("memory", MEMORY), ("therapy", THERAPY))

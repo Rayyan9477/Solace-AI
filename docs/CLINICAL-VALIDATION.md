@@ -1,6 +1,6 @@
 # Solace-AI Clinical Validation
 
-> ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the two H-13 contextual crisis regexes live in the **therapy** service (`_check_safety` in `therapy_service/src/domain/service.py`, until WS-15.4 replaces them; §3.2), not in the safety service; and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
+> ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the two H-13 contextual crisis regexes lived in the **therapy** service, not in the safety service, and are gone: therapy screens with the shared lexicon since WS-15.4 (§3.2); and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
@@ -137,14 +137,11 @@ classifier and a crisis watch of its own (§11.10).
 Crisis words are read in context by the shared lexicon (§11.2, §11.3). A bare "harm" or "danger", as in "harm reduction
 strategies", does not page; only a listed form about the user, or about a danger to somebody, counts.
 
-Two older patterns still run in the **therapy** service only (`_check_safety` in
-`services/therapy_service/src/domain/service.py`), until WS-15.4 (wave W2) replaces them with the lexicon:
-
-- `\bharm\s+(myself|herself|himself|themselves|me)\b`
-- `\b(in\s+danger|dangerous\s+to)\b`
-
-They do not look at a negation. A match gives the user the therapy service's crisis reply and pages nobody (§11.10,
-known gaps).
+The therapy service screens with the same lexicon since WS-15.4 (wave W2). Its two older patterns for "harm" and
+"danger" are gone. They did not look at a negation, and a match paged nobody. A crisis that the therapy service finds
+at HIGH or CRITICAL now gives the user its crisis reply and pages (§11.10). At ELEVATED it records the risk and gives
+its normal reply. The forms that the older patterns read and the lexicon rates lower are counted, sentence by sentence,
+in `services/therapy_service/tests/test_mvp_195_old_rule_parity.py`; WS-12.3 closes them or names them in §11.7.
 
 ### 3.3 Protective factors (MVP-176, D-05)
 
@@ -1250,10 +1247,10 @@ past or wished cutting and burning (done on purpose wherever the intent stands),
 
 ### 11.10 Items other workstreams record here
 
-Recorded 2026-12-24 (WS-12.F2) from the code of W1. The texts, the rule ids and most numbers are compared with the
+Recorded 2026-12-24 (WS-12.F2) from the code of W1, and corrected the same day for WS-10.10, 15.4 and 15.5 (W2). The texts, the rule ids and most numbers are compared with the
 code by `tests/clinical/test_ws12_f2_clinical_record.py` and its twin in the notification suite. Crisis wording is
-cited by rule id or test id only. Services that use the shared lexicon: orchestrator, safety and diagnosis; the
-therapy service follows with WS-15.4.
+cited by rule id or test id only. Services that use the shared lexicon: orchestrator, safety, diagnosis and
+therapy.
 
 **What the orchestrator does with a message (WS-10)**
 
@@ -1382,9 +1379,9 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
 - The watch pages nobody. A new crisis pages, and starts the watch again.
 - It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
   message and so has no watch. A message that is refused starts none.
-- Like the conversation itself, the watch is in the memory of the orchestrator process: a restart, or a second copy of
-  the service, does not know it. The next replies then have no footer, and a LOW level or a safety check without an
-  answer no longer counts as ELEVATED. This lasts until WS-10.10 (wave W2) stores the conversation.
+- The watch is stored with the conversation, encrypted in the database, and goes on after a restart. When the stored
+  conversation cannot be read, the turn counts as watched. A process that dies during a turn loses the messages of that
+  turn, and the watch when that turn started it.
 - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
 - This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
 
@@ -1440,11 +1437,11 @@ Alert id: <alert id>
 
 **Known gaps of W1**
 
-- *Therapy.* A crisis that only the therapy service detects (§3.2) pages nobody: it publishes no crisis event, and
-  nothing passes its alert on (until WS-15.5, wave W2). The orchestrator screens the same message with the lexicon
-  first. The user can then see the therapy service's own crisis reply, which is not one of the texts above. It names
-  the US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at
-  all hours. No task changes that sentence: it waits for the clinician (question 25).
+- *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
+  US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at all
+  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
+  once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
+  sends a page of its own.
 - *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
   741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
   emergency number and Find A Helpline, reaches nobody yet:
@@ -1452,9 +1449,8 @@ Alert id: <alert id>
     refused message. This ends with WS-08.21, WS-07.12 and WS-11.21, all in wave W3;
   - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
     that. The orchestrator does not show those lists to the user.
-- *Restart.* A restart forgets both crisis watches (above and §11.4; the orchestrator's until WS-10.10) and the messages
-  behind the trajectory raise. When both services restart, no watch is left. The episodes and their re-pages (§11.5) are
-  in the database and stay.
+- *Restart.* A restart of the safety service forgets its crisis watch (§11.4) and the messages behind the trajectory
+  raise. The orchestrator's watch (above), the episodes and their re-pages (§11.5) are in the database and stay.
 - *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
   orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
   back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
@@ -1501,7 +1497,7 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
 4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
    whichever ends first. Is the longer reading right?
-5. (D-06) Both crisis watches, the orchestrator's and the safety service's, are forgotten at a restart. Is that
+5. (D-06) The safety service's crisis watch is forgotten at a restart; the orchestrator's is stored and stays. Is that
    acceptable for the pilot, and is LOW to ELEVATED for 30 minutes the right effect of the safety service's watch?
 6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
    60 %, the five messages and the list of words right?
@@ -1530,8 +1526,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
 21. (D-05) Is the closed set of protective statements in §3.3 right? They change no level, and no page, update or
     summary shows them yet. Should a page show them, and how should it say that an empty list does not mean "none"?
-22. (D-28, D-29) A crisis that only the therapy service detects pages nobody until W2, and its reply names US services
-    for every locale until W3. May the launch start before that?
+22. (D-29) The therapy service's crisis reply names US services for every locale until W3. May the launch start before
+    that?
 23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
 24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
     before that?

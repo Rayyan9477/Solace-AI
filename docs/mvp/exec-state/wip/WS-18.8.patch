@@ -1,3 +1,96 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.8-report.md b/docs/mvp/exec-state/reports/WS-18.8-report.md
+new file mode 100644
+index 0000000..be5a1fe
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.8-report.md
+@@ -0,0 +1,87 @@
++# WS-18.8 report: personality routes check the permission, the acting user and the orchestrator contract
++
++Status: DONE_WITH_CONCERNS. Base tree `41490ba401ecfa542cd39caa2c0403710b300e79`; the head tree is in `snapshots.log`
++under `WS-18.8:head`.
++
++## Files
++- `services/personality_service/src/api.py`: `/detect` and `/profile/update` need `service:write:personality`; `/style`,
++  `/adapt` and `/status` need `service:read:personality`. `_require_acting_user` answers 403 on the four body routes, after
++  the audit subject is set and before the log line and the orchestrator call. `/profile/update` takes a service token, not a
++  user token, sets and resets the RLS user, and is audited as the other service routes (`_AUDIT_USER_BODY` is gone).
++- `.../src/domain/service.py`: `get_style` puts `profile_confidence` in `custom_params["confidence"]` of the answer (0.0
++  for the default style), on a copy; the kept style of the profile does not get it.
++- New: `test_mvp_314_personality_route_permissions.py` (31 cases), `test_mvp_022_contract_orchestrator_personality.py` (5).
++- `tests/contracts/expected_failures.yaml`: only the `orchestrator-personality` entry is removed.
++- Adapted: `test_api.py` (permission names only), `test_ws18_f1_access_audit.py`, `test_mvp_172_erasure_tombstone.py`.
++
++## RED
++- The two new files with the adapted `test_api.py` and `test_ws18_f1_access_audit.py`: `66 failed, 111 passed`.
++  Four unguarded routes; `assert 200 == 403` (reader, wrong permission, another user, real therapy and memory tokens);
++  `assert 200 == 401` (a user token on `/profile/update`); `KeyError: 'confidence'`.
++- RLS user of `/profile/update`: with the permissions in and the set/reset left out, `6 failed, 25 passed`; the
++  orchestrator saw the prior user, not the person in the body.
++- Manifest: `XPASS(strict)` on `[orchestrator-personality]` before the entry was removed.
++- `test_if11_personality_satisfies_the_orchestrator_contracts` was never red (a provider guard, as the brief says).
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| the two new files | 36 passed |
++| `services/personality_service/tests` | 736 passed (first run: 1 failed, 735 passed; see "Changed assertions" 2) |
++| `tests/contracts` | 129 passed, 8 xfailed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/solace_events/test_mvp_133_bridge_wiring_static.py`, `tests/alignment` | 31 passed |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 18 passed |
++
++24 mutants on a copy (removed). 23 were killed at first. The survivor (confidence written into the kept style) was a gap in the
++test, which now also has a profile without a style and kills it. Ruff: no new kind or number of findings in the two source
++files; the new tests are clean.
++
++## Changed assertions (not only setup)
++1. `test_ws18_f1_access_audit.py`: a service that acts for another user got 200 with an audit row; it now gets 403 with a
++   DENIED row that names both people, in all five spellings of the id. `/profile/update` moved from the user routes to the service
++   routes, so its user refusal cases became these cases. New: a service without the permission is one DENIED row.
++2. `test_mvp_172_a_load_that_runs_during_the_erase_...`: the default style in the answer is
++   `StyleParametersDTO(custom_params={"confidence": 0.0})`; still an equality.
++
++## Proposed rulings
++1. A service token without a user may act for any user when it has the permission (accepted in the readiness file) - only the
++   orchestrator may write, and therapy may read - cost if wrong: one condition in `_require_acting_user`.
++2. An empty `on_behalf_of` is refused, not read as "nobody" - fails closed - cost if wrong: none, no real token has it.
++3. The audit row of a call without the permission names no person: the permission is checked before the body is read -
++   nobody's data was touched and the row names the service - cost if wrong: such an attempt cannot be traced to a person.
++4. The confidence is only in the answer of `/style`, not in the profile, `/adapt` or `GET /profile` - a stored copy would
++   outlive its assessment - cost if wrong: one line.
++
++## Hand-offs
++- Can be ticked for WS-18.8: the lines from WS-18.12 (410 on both writing routes was in place and stays tested), WS-05.10
++  (manifest entry; `auth_headers` gets the consumer name), WS-18.F1 (route list) and WS-11.11 (confidence, provider test).
++- **WS-07.9:** the personality half is done: `find_unguarded_service_routes` is empty for its router.
++- **WS-11 (orchestrator):** the cached-style path can now fire. Above 0.7 neither `/detect` nor `/style` runs again on that
++  thread, so the profile stops learning there; decide on a limit (turns or age).
++- **WS-11.11 contract owner:** `style.json` only asks for `custom_params` as an object. It could require `confidence`.
++
++## Concerns
++- An end user can no longer change their own profile with their own token (as the brief asks). No caller in the repository
++  uses `/profile/update` today.
++
++## Not verified
++- No Docker and no full stack: no real call from the orchestrator, and RLS was checked by the request context, not on Postgres.
++- The orchestrator code of WS-11.11 is not in this worktree (only its contract files), so its reading of the confidence was
++  not run against this service.
++- `mypy` was not run.
++
++## Fix round 1
++Finding WS-18.8-R0-CRITICAL-1 (the style type beside the user id in the log): closed. Start tree `30df00a22c712d53213c96ec4f2c33dca5f18e9d`;
++the head tree is in `snapshots.log` under `WS-18.8:fix1-head`.
++- **Change:** `get_style` logs `style_retrieved` with the user id only. The answer of `/style` still has the style.
++- **Test:** `test_mvp_314_no_log_line_names_the_personality_of_a_person` (20 cases: four body routes, five styles). It keeps a
++  profile, calls `/style` and then the route, and refuses a style name, a trait name or a submitted score in any log line.
++  Each case calls `/style`, so all 20 were red because of this one line.
++- **RED:** `20 failed, 31 passed`. **GREEN:** `51 passed`.
++- **Class:** I read every log call in `services/personality_service/src`. No other line has a style, a trait or a score beside a
++  user id. `personality_detected` logs the overall confidence: it says how sure the detector is, not what the person is like, so it stays.
++- **Regression:** personality 756 passed; `tests/contracts` 129 passed, 8 xfailed; service conformance 21 passed.
++- **Hand-off (personality owner, minor):** `src/ml/multimodal.py:203` logs `disagreement_flags`, which name traits, without a
++  user id. No service path uses `MultimodalFusion` today and the file is not declared here. Log the count before it is wired.
++- **Not verified:** log lines already written keep the style type; the real log sanitizer was not run on the line.
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index 135501b..662ba96 100644
 --- a/services/personality_service/src/api.py
@@ -160,7 +253,7 @@ index 135501b..662ba96 100644
      return await orchestrator.get_status()
  
 diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
-index 4cb892a..bd8a52b 100644
+index 4cb892a..5877ae6 100644
 --- a/services/personality_service/src/domain/service.py
 +++ b/services/personality_service/src/domain/service.py
 @@ -384,13 +384,17 @@ class PersonalityOrchestrator(ServiceBase):
@@ -183,10 +276,12 @@ index 4cb892a..bd8a52b 100644
                  recommendations=["Insufficient personality data - using default style"],
                  profile_confidence=0.0,
              )
-@@ -401,11 +405,12 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -400,12 +404,13 @@ class PersonalityOrchestrator(ServiceBase):
+             async with self._profile_store.user_lock(request.user_id):
                  if self._profile_store.get(request.user_id) is profile:
                      await self._cache_profile(replace(profile, style_parameters=style))
-         logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
+-        logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
++        logger.info("style_retrieved", user_id=str(request.user_id))
 +        confidence = profile.ocean_scores.overall_confidence
          return GetStyleResponse(
              user_id=request.user_id,
@@ -223,13 +318,14 @@ index cd11b4d..d51cdb3 100644
              "/api/v1/personality/detect",
 diff --git a/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py b/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py
 new file mode 100644
-index 0000000..d36c39e
+index 0000000..426cbb9
 --- /dev/null
 +++ b/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +"""IF-11/IF-20: personality honours the orchestrator's detect and style contracts (WS-18.8)."""
 +from __future__ import annotations
 +
++from dataclasses import replace
 +from pathlib import Path
 +from uuid import uuid4
 +
@@ -305,22 +401,39 @@ index 0000000..d36c39e
 +    assert (body["profile_confidence"] > 0) is known
 +
 +
-+async def test_mvp_022_the_confidence_belongs_to_the_answer_and_not_to_the_kept_style() -> None:
++@pytest.mark.parametrize("has_a_style", [True, False])
++async def test_mvp_022_the_confidence_belongs_to_the_answer_and_not_to_the_kept_style(has_a_style) -> None:
 +    """The profile keeps its style: a confidence written into it would outlive the assessment it came from."""
 +    orch, user_id = _orch(), uuid4()
 +    await orch.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++    if not has_a_style:  # then /style itself keeps the one that it makes
++        await orch._profile_store.save(replace(orch._profile_store.get(user_id), style_parameters=None))
 +    for _ in range(2):
 +        response = await orch.get_style(GetStyleRequest(user_id=user_id))
 +        assert response.style_parameters.custom_params == {"confidence": response.profile_confidence}
 +    assert orch._profile_store.get(user_id).style_parameters.custom_params == {}
 +    adapted = await orch.adapt_response(AdaptResponseRequest(user_id=user_id, base_response="Take one small step."))
 +    assert adapted.applied_style.custom_params == {}
+diff --git a/services/personality_service/tests/test_mvp_172_erasure_tombstone.py b/services/personality_service/tests/test_mvp_172_erasure_tombstone.py
+index df93929..d81b0e6 100644
+--- a/services/personality_service/tests/test_mvp_172_erasure_tombstone.py
++++ b/services/personality_service/tests/test_mvp_172_erasure_tombstone.py
+@@ -210,7 +210,8 @@ async def test_mvp_172_a_load_that_runs_during_the_erase_does_not_cache_the_prof
+     await orch.purge_user_state(user_id)
+     style, adapted, profile = await asyncio.gather(*calls)
+     assert orch._profile_store.count() == 0
+-    assert (style.style_parameters, adapted.applied_style, profile) == (StyleParametersDTO(), StyleParametersDTO(), None)
++    assert (style.style_parameters, adapted.applied_style, profile) == (
++        StyleParametersDTO(custom_params={"confidence": 0.0}), StyleParametersDTO(), None)
+ 
+ 
+ async def test_mvp_172_purge_does_not_wait_for_a_running_write_and_keeps_its_result_out_of_the_cache() -> None:
 diff --git a/services/personality_service/tests/test_mvp_314_personality_route_permissions.py b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
 new file mode 100644
-index 0000000..7680078
+index 0000000..a4226bc
 --- /dev/null
 +++ b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,224 @@
 +"""Supports MVP-314: receiver-side permissions and the acting user on personality routes (WS-18.8)."""
 +from __future__ import annotations
 +
@@ -337,7 +450,10 @@ index 0000000..7680078
 +    PersonalityOrchestrator,
 +    PersonalityServiceSettings,
 +)
-+from services.personality_service.src.schemas import UpdateProfileRequest
++from services.personality_service.src.schemas import (
++    CommunicationStyleType,
++    UpdateProfileRequest,
++)
 +from solace_common.request_context import (
 +    get_current_user_id,
 +    reset_current_user_id,
@@ -442,6 +558,30 @@ index 0000000..7680078
 +def test_mvp_314_an_empty_acting_user_is_nobody(path) -> None:
 +    app = _app(_service(READ, WRITE, on_behalf_of=""))
 +    assert _post(app, path, str(uuid4())).status_code == 403
++
++
++# --- the log lines -----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(("style", "high", "low"), [
++    ("analytical", {"conscientiousness"}, set()), ("driver", {"extraversion"}, set()),
++    ("expressive", {"extraversion", "agreeableness"}, set()), ("amiable", {"agreeableness"}, {"extraversion"}),
++    ("balanced", set(), set())])
++@pytest.mark.parametrize("path", BODIES)
++def test_mvp_314_no_log_line_names_the_personality_of_a_person(path, style, high, low) -> None:
++    """The style is made from the traits alone: beside the user id it says who has which personality."""
++    scores = {name: 0.9137 if name in high else 0.1137 if name in low else 0.5137 for name in SCORES}
++    app, user_id = _app(_service(READ, WRITE)), str(uuid4())
++    client = TestClient(app)
++    with structlog.testing.capture_logs() as logs:
++        assert client.post(f"{PREFIX}/profile/update",
++                           json={"user_id": user_id, "ocean_scores": scores}).status_code == 200
++        kept = client.post(f"{PREFIX}/style", json={"user_id": user_id}).json()
++        assert _post(app, path, user_id).status_code == 200
++    assert kept["style_parameters"]["style_type"] == style  # the answer still has it
++    assert any(line.get("user_id") == user_id for line in logs)
++    private = {"style_type", *(kind.value for kind in CommunicationStyleType), *SCORES, "0.9137", "0.1137", "0.5137"}
++    assert [(word, line) for line in logs for word in private if word in str(line)] == []
 +
 +
 +# --- the row level security user of /profile/update --------------------------------------------------------------

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.8-report.md b/docs/mvp/exec-state/reports/WS-11.8-report.md
 new file mode 100644
-index 0000000..f47ccc1
+index 0000000..1916e40
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.8-report.md
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,203 @@
 +# WS-11.8: pooled agent transport, time limits, correlation ids
 +
 +Covers MVP-159, MVP-162, MVP-293, MVP-356. Trees `WS-11.8:base` (`a02379be`) and `WS-11.8:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -171,6 +171,42 @@ index 0000000..f47ccc1
 +test alone, in which `[strings]` and `[quotes]` failed instead. Run the 12 on a quiet machine.
 +
 +Not done: the hand-off on `test_mvp_161_guard_different_threads_still_run_concurrently` (it suggests this round or WS-10.F1); its file is not declared here. It passed in this run.
++
++## Fix round 2
++
++**SPEC-1 and CRITICAL-1 are still open: they are one finding, and its fix is in a file that this round does not declare.** Only this report changed; no source and no test file did.
++
++I agree with the finding. The missing line is `TURN_LIMIT_SECONDS = 7.0` in `services/diagnosis_service/src/domain/service.py`. That file is not in the round's list of files, and the ledger of
++`claude/sleepy-bell-1va8qc` (351c556) has no ruling on the margin: WS-16.3 only sets 7.5. I did not change the file, loosen the assertion or raise the orchestrator's 8 s (IF-11).
++
++**The controller has to choose one:**
++
++1. Recommended: declare `service.py` and set 7.0. Its comment stays right. Cost: a slow diagnosis turn has 0.5 s less. W2-readiness keeps the same 1 s in reserve for the therapy service before the 8 s hop.
++2. Record a ruling that 0.5 s is enough, and change `gives_up - 1` to `gives_up - 0.5` under it.
++
++**New evidence.** `service.py` in the newest tree (0ed206d, W2 landing and WS-16.7) uses the limit in more places than here, so I tried the line there, on a copy (removed), with the client limit
++in the test set to 8.0:
++
++| Tree | `TURN_LIMIT_SECONDS` | Result |
++| --- | --- | --- |
++| this one | 7.5 | `-k longest_turn`: 1 failed |
++| copy of 0ed206d | 7.5 | `-k longest_turn`: 1 failed, `assert 7.5 <= (8.0 - 1)` |
++| copy of 0ed206d | 7.0 | whole `services/diagnosis_service/tests`: **3081 passed** |
++
++**For the landing:** this patch does not apply cleanly on 0ed206d. `git apply --check` refuses `infrastructure/__init__.py`, `main.py` and the import lines of `test_ws16_f2_shared_screen.py`. I read only
++the end of its output, so there may be more. `clients.py` cannot land alone, because the old `infrastructure/__init__.py` imports the deleted classes.
++
++**Regression** (this tree, load 20 to 28 on 4 cores)
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests`, in 3 parts | 7677 passed, 3 failed (below) |
++| `tests/integration` | 405 passed |
++| `tests/alignment`, `tests/contracts`, `test_service_conformance.py` | 47 passed |
++| `tests/realinfra/orchestrator-edge-contracts`, real infrastructure required | 21 passed, 3 failed: the known ones of `test_mvp_160_ready_and_refused_chat.py`, `TimeoutError` |
++
++The 3 are wall-clock cases that failed on the base too: `test_mvp_161_guard_different_threads_still_run_concurrently`, and `never_holds_the_event_loop[one_message]` and `tiny_messages...` of
++`test_mvp_297_rest_chat_contract.py`. All 3 passed when run again by themselves.
 diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
 index 96f62d5..15c5681 100644
 --- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py

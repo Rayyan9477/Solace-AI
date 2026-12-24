@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-08.14-report.md b/docs/mvp/exec-state/reports/WS-08.14-report.md
 new file mode 100644
-index 0000000..4b8ebf8
+index 0000000..9b96191
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.14-report.md
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,113 @@
 +# WS-08.14: every authentication event is written to the audit trail, with no PHI (MVP-347)
 +
 +Base tree `40826d688eb2d71aca35bd457b09e458531326ae` (`WS-08.14:base`); the head is the `WS-08.14:head` line in `snapshots/snapshots.log`. Held patch until W1 and W2 close.
@@ -12,22 +12,22 @@ index 0000000..4b8ebf8
 +- `services/user-service/src/auth.py`: `audit_auth_event` (the brief's signature), and two helpers on it: `audit_login_refused`, `audit_wrong_password` (the lockout).
 +- `services/user-service/src/api_auth.py`, `src/oauth.py`: the call sites.
 +- `services/user-service/tests/identity_testkit.py`: `AuditSpy`, `install_audit_spy`, `fake_codec`.
-+- New: `services/user-service/tests/test_mvp_347_auth_audit_events.py` (52 cases), `tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py` (2).
-+- No existing test had to change. The brief's cases keep their assertions; in the unit file only their imports moved to the top, and the Postgres case uses a fixture and a private database.
++- New: `services/user-service/tests/test_mvp_347_auth_audit_events.py` (52 cases; 77 after fix round 1), `tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py` (2; 3 after fix round 1).
++- No existing test had to change before fix round 1. The brief's cases keep their assertions; in the unit file only their imports moved to the top, and the Postgres case uses a fixture and a private database.
 +
 +## Rows
-+`action` is the method and route; rows are written before the answer, and after the session was ended or the change stored. `F` = `AUTH_LOGIN_FAILED`, `R` = `AUTH_TOKEN_REVOKED`.
++This table is the state after fix round 1. `action` is the method and route; rows are written before the answer (`AUTH_LOCKOUT` just after it), and after the session was ended or the change stored. `F` = `AUTH_LOGIN_FAILED`, `R` = `AUTH_TOKEN_REVOKED`.
 +
 +| Route | Rows |
 +|---|---|
-+| login | `AUTH_LOGIN_SUCCEEDED`; F `bad_password`, `unknown_account`, `account_unavailable`, `email_not_verified`; `AUTH_LOCKOUT` |
++| login | `AUTH_LOGIN_SUCCEEDED`; F `bad_password`, `unknown_account`, `account_unavailable`, `email_not_verified`, `session_unavailable` (outcome `error`); `AUTH_LOCKOUT`; R `session_limit` |
 +| refresh | `AUTH_TOKEN_REFRESHED`; R `refresh_reuse`, `account_unavailable` (outcome `error` when the session could not be ended) |
-+| reauth | F `reauth_failed`; R `stepup_failures`, `account_unavailable` |
-+| logout, revoke-token | `AUTH_LOGOUT`; R `user_revoke` |
++| reauth | F `reauth_failed`, `reauth_refused` (a Google sign-in that is too old or gone); R `stepup_failures` (outcome `error` when the session could not be ended), `account_unavailable` |
++| logout, revoke-token | `AUTH_LOGOUT`; R `user_revoke`; both with outcome `error` when the store failed |
 +| password change | `AUTH_PASSWORD_CHANGED`, with `already_changed` for a repeat; F `bad_password` |
 +| deletion | `ACCOUNT_DELETED`; F `reauth_refused`; R `account_deleted`, `deletion_unconfirmed` |
 +| Google `/start`, `/callback` | F `oauth_redirect_refused`, `oauth_state_mismatch`, or the callback's own `error` value |
-+| Google `/exchange`, `/link` | `AUTH_OAUTH_LOGIN` (`account_linked` on `/link`, outcome `partial` when no login followed); F `oauth_code_refused`, `account_unavailable`; on `/link` also F `bad_password`, `oauth_subject_linked`, and `AUTH_LOCKOUT` |
++| Google `/exchange`, `/link` | `AUTH_OAUTH_LOGIN` (`account_linked` on `/link`, outcome `partial` when no login followed); F `oauth_code_refused`, `account_unavailable`, `session_unavailable` (outcome `error`); R `session_limit`; on `/link` also F `bad_password`, `oauth_subject_linked`, and `AUTH_LOCKOUT` |
 +
 +## RED
 +- Unit, first run: 9 failed, 42 errors, mostly `module 'src.auth' has no attribute 'get_phi_codec'`. That only shows the missing name, so it ran again with `audit_auth_event` present and no call site: the row cases failed with `assert [] == [...]`.
@@ -57,8 +57,8 @@ index 0000000..4b8ebf8
 +4. `reuse`, a wrong reauth password, a logout and a password change are recorded also when the step after them fails with 503 - they have happened - cost if wrong: a repeat gives a second row.
 +5. A stored link without a login is `AUTH_OAUTH_LOGIN` with outcome `partial` - the link lasts, and there is no event type for it - cost if wrong: a count of Google logins must filter on `success`.
 +6. An account that changed during a login is `account_unavailable`, a password that changed under the check is `bad_password` - the brief's codes, no new one - cost if wrong: a less exact code.
-+7. A login that ends in 503 writes no row - nothing was decided about it, and the ERROR line exists - cost if wrong: one call.
-+8. The lockout row is written before the answer too - a background task could lose it (accepted ruling 4) - cost if wrong: the fifth wrong password on a real account answers a few milliseconds later than on an unknown address. One such sample per lock is all an attacker gets.
++7. Withdrawn in fix round 1 (R0-CRITICAL-1): the password was already accepted, so the 503 has a row now.
++8. Replaced in fix round 1 (R0-CRITICAL-3), see ruling 9.
 +
 +## Hand-offs
 +- Closes for WS-08.14: (WS-08.8), (WS-08.10), (WS-08.12) and (WS-14.18). Without a row on purpose: `erased_account_links_not_removed` (development only, ERROR line) and the `new_account_*` lines, which are operator errors; a callback that they end writes `oauth_failed`. `consent_claim_unavailable` of WS-08.13 is no authentication event.
@@ -68,11 +68,55 @@ index 0000000..4b8ebf8
 +
 +## Not verified
 +- No full stack, no image, no strict boot, no Google; the Google rows ran on the stand-in, one of them on real PostgreSQL.
-+- During an outage of the trail an answer can wait up to 4.5 s per row (the limit of `audit()`), so a wrong password that locks can take 9 s. Not measured under load.
-+- The timing difference of ruling 8 was reasoned, not measured. A wrong password on a known account also costs one more read of the account.
-+- Two wrong passwords at the same moment can both see the lock and write two `AUTH_LOCKOUT` rows.
-+- Registration, email verification and a successful reauth write no row: the brief names none.
++- During an outage of the trail an answer can wait up to 4.5 s per row (the limit of `audit()`). A refused login waits for one row, a login that ends other sessions for one more each.
++- Registration, email verification, a successful reauth and the account setup of clinicians and admins write no row: the brief names none. The last one is handed off below (fix round 1).
 +- mypy was not run.
++
++## Fix round 1
++RED tree `efbd32518a7c763a08ace309968901a50b58b35f` (`WS-08.14:fix1-red`: tests only); the head is `WS-08.14:fix1-head` in `snapshots/snapshots.log`. No finding is left open; CRITICAL-6 is closed as a hand-off, because `api.py` is not a declared file.
++
++| Finding | What changed |
++|---|---|
++| CRITICAL-1 | `audited_sign_in` (auth.py) wraps everything between the right credential and the tokens in `login`, `/exchange` and `/link`. If that ends with a status of 500 or more, or an unexpected error, it writes `AUTH_LOGIN_FAILED`, reason `session_unavailable`, outcome `error`, with the session id when there is one. It covers the session, the re-read, the token issue, the second verify, the account read after a used-up Google code, and a link that could not be stored |
++| CRITICAL-2, SPEC-1 | `logout` writes `AUTH_LOGOUT` with outcome `error` when the revocation fails (one session or all). `reauth` writes `AUTH_TOKEN_REVOKED`/`stepup_failures` with outcome `error` when `record_failure` fails in the step `session_revocation`; a failed counter still gives only `reauth_failed`. Same class: `/auth/revoke-token` writes its row with outcome `error` too |
++| CRITICAL-3 | A wrong password waits for its own row only. The lockout row, its read of the account and its Redis call run right after it in a task that is kept alive |
++| CRITICAL-4 | One `AUTH_LOCKOUT` per lock, over all instances: the first `INCR` of `lockout_seen:<user>:<end of the lock>` wins (`StepUpGuard.is_first_report`). The count of `record_login_failure` cannot do this: it stays at the maximum while the lock holds, so every parallel attempt gets the same number. Without Redis each attempt writes the row |
++| CRITICAL-5 | `create_session(displaced=...)` reports the live sessions that the limit ended; `open_session` writes `AUTH_TOKEN_REVOKED`/`session_limit` for each, with outcome `error` if the store failed in the middle. The Redis manager counts each deletion, so parallel logins give one row per session, and it now writes a log line too |
++| SPEC-2 | `reauth_refused` on `/auth/reauth` |
++| SPEC-3 | A refresh is tested with a Google session and with a second factor; the reuse row's action is asserted |
++| CRITICAL-6 | Hand-off below; "Not verified" names the gap |
++
++**RED** (current code, new tests): 22 failed, 54 passed. The reasons were `[] == [... session_unavailable]`, missing `stepup_failures`, `reauth_refused`, `session_limit` and `AUTH_LOGOUT` rows, several lockout rows for one lock, and a `TimeoutError` where the fifth wrong password waited for a lockout row that hangs. The two SPEC-3 tests passed at once, because the code was right; they kill the two mutants of the finding.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 77 / 3 passed |
++| `services/user-service/tests`, two halves | 933 + 987 = 1920 passed; after that run only the new unit file changed (one case more, one made stricter), and it ran again alone |
++| `tests/realinfra/identity-auth-mfa` | 31 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 170 passed |
++| `tests/bootstrap/test_service_conformance.py`; `tests/contracts` | 21; 9 passed |
++| `tests/build`: import roots, lint gate, real-infra collection | 19 passed |
++
++- Mutants on a copy (deleted since): 36, every one fails a test; the unchanged control passed. One survived first (a session that two parallel logins both end), and its test now makes both logins read before either ends one.
++- Probe with the real `audit()` in strict and a writer that hangs: the wrong password that locks took 4.56 s, the same attempt on an unknown address 4.64 s (review: 9.02 s against 4.63 s). With 0.5 s per row, one after the other: 0.58 s against 0.66 s.
++
++**Tests that followed the change**
++- Stub signature only (`create_session` takes `displaced`): `services/user-service/tests/test_ws14_f2_column_updates.py`, `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`.
++- Cases of this task that had pinned the old behaviour: a failed logout and a link that was not stored now expect a row; two half-finished links expect one row more; the lockout is out of "written before the answer" and has a test of its own. The Postgres story waits for the lockout row (`lockout_rows_written` in the test kit).
++
++**Proposed rulings**
++- 9 (changes accepted ruling 4 for one row): the lockout row is started before the answer but not waited for - waiting for it tells a stranger in one try that an address has an account; starting both rows together does not help, because the chain lock writes them one after the other - cost if wrong: a process killed in that moment loses the lockout row; the five `bad_password` rows and the `account_locked` line are there.
++- 10: a Google sign-in that ends in an outage is `AUTH_LOGIN_FAILED`, not `AUTH_OAUTH_LOGIN` - so every failed sign-in has one event type, as the other Google refusals have - cost if wrong: one constant.
++- 11: a logout during a full Redis outage gives a row with outcome `error` for each try - nobody can tell it from one that ended half way - cost if wrong: extra rows.
++- 12: a right password at `/auth/reauth` or at the password change that then meets an outage writes no row - success at reauth has none either, and nothing was changed - cost if wrong: two calls.
++
++**Hand-offs**
++- WS-08.18 (owner of `AUTH_PASSWORD_RESET`), `services/user-service/src/api.py` `complete_account_setup`: on success `audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action="POST /api/v1/users/account-setup", user_id=<the account>, reason_code="account_setup")`; on `INVALID_TOKEN` `audit_login_refused("account_setup_refused", action=<same>, user_id=None)`. `UserService.complete_account_setup` does not return the user id yet, so its result needs that field. Until then a stolen setup link of a clinician or an admin leaves only a log line.
++- WS-08.16 and 08.17: a sign-in with a second factor starts its session with `open_session`, inside `audited_sign_in`.
++
++**Not verified in this round:** the dev boot smoke was not repeated; the claim key ran on fakeredis, not on a real Redis (the Redis counter is the one of WS-08.8, unchanged). A lockout row that is still under way when the process stops is reported as lost by `audit()`; that was read, not run.
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
 index 6c886c8..5d88b6b 100644
 --- a/services/user-service/src/api_auth.py
@@ -1257,10 +1301,10 @@ index 7998037..c487d34 100644
  
 diff --git a/services/user-service/tests/test_mvp_347_auth_audit_events.py b/services/user-service/tests/test_mvp_347_auth_audit_events.py
 new file mode 100644
-index 0000000..6597c71
+index 0000000..b11972f
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_347_auth_audit_events.py
-@@ -0,0 +1,1203 @@
+@@ -0,0 +1,1231 @@
 +"""MVP-347: login, lockout, logout, refresh, revocation, password change, Google sign-in and deletion are audited."""
 +from __future__ import annotations
 +
@@ -1287,6 +1331,7 @@ index 0000000..6597c71
 +    google_round_trip,
 +    google_sign_in,
 +    install_audit_spy,
++    lockout_rows_written,
 +    login,
 +    reauth_headers,
 +    redis_sessions,
@@ -1299,7 +1344,12 @@ index 0000000..6597c71
 +from solace_security.audit import AuditOutcome as O
 +from solace_security.phi_codec import get_phi_codec
 +from src import auth as auth_module
-+from src.auth import InMemoryRefreshRotationStore, SessionConfig, SessionManager
++from src.auth import (
++    InMemoryRefreshRotationStore,
++    RedisFailureCounter,
++    SessionConfig,
++    SessionManager,
++)
 +from src.domain.value_objects import AccountStatus
 +from src.infrastructure.jwt_service import IdentityBackendUnavailable
 +from src.infrastructure.oauth_google import EmailNotVerified, GoogleIdentity
@@ -1629,10 +1679,11 @@ index 0000000..6597c71
 +    assert spy.calls[5]["subject_user_id"] == str(user.user_id) and spy.calls[5]["action"] == f"POST {LOGIN}"
 +
 +
-+@pytest.mark.parametrize("guard", ["counts", "is-down", "is-missing"])
++@pytest.mark.parametrize("guard", ["counts", "counts-in-redis", "is-down", "is-missing"])
 +async def test_mvp_347_a_lock_under_parallel_guessing_is_one_lockout(spy, monkeypatch, guard):
 +    """All of them see the lock at the end. Without the counter a row too many is better than none."""
-+    app, state = build_identity_app()
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    app, state = build_identity_app(failure_counter=RedisFailureCounter(redis) if guard == "counts-in-redis" else None)
 +    user = await seed_user(state)
 +    if guard == "is-down":
 +        monkeypatch.setattr(state.failure_counter, "incr", _down)
@@ -1643,9 +1694,13 @@ index 0000000..6597c71
 +        for lock in (1, 2):
 +            answers = await asyncio.gather(*(c.post(LOGIN, json=body) for _ in range(12)))
 +            assert {r.status_code for r in answers} == {401}
++            await lockout_rows_written()
 +            lockouts = _rows(spy).count((E.AUTH_LOCKOUT, O.DENIED, None))
-+            assert lockouts == lock if guard == "counts" else lockouts >= lock
++            assert lockouts == lock if guard.startswith("counts") else lockouts >= lock
 +            await _set(state, user, locked_until=datetime.now(UTC) - timedelta(seconds=1))  # the lock is over
++    if guard == "counts-in-redis":  # one key per lock, for the lock and a minute
++        lives = [await redis.ttl(key) for key in await redis.keys("lockout_seen:*")]
++        assert len(lives) == 2 and all(0 < seconds <= 31 * 60 for seconds in lives)
 +
 +
 +async def test_mvp_347_a_lock_that_cannot_be_read_costs_only_its_row(spy, monkeypatch):
@@ -1791,14 +1846,31 @@ index 0000000..6597c71
 +    assert {c["subject_user_id"] for c in spy.calls} == {str(user.user_id)}
 +
 +
-+async def test_mvp_347_parallel_logins_record_each_pushed_out_session_once(spy):
-+    sessions = redis_sessions(fakeredis.aioredis.FakeRedis(decode_responses=True))
++async def test_mvp_347_parallel_logins_record_each_pushed_out_session_once(spy, monkeypatch):
++    """Both logins see the same two sessions over the limit before either of them ends one."""
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    sessions = redis_sessions(redis)
 +    app, state = build_identity_app(session_manager=sessions)
 +    user = await seed_user(state)
 +    async with client_for(app) as c:
 +        opened = {_sid(await login(c)) for _ in range(5)}
 +        spy.calls.clear()
-+        opened |= {_sid(tokens) for tokens in await asyncio.gather(*(login(c) for _ in range(4)))}
++        both_stored, both_read = asyncio.Barrier(2), asyncio.Barrier(2)
++        listed, read = sessions._listed_sessions, redis.mget
++
++        async def list_together(key):
++            await both_stored.wait()
++            return await listed(key)
++
++        async def read_together(keys):
++            records = await read(keys)
++            await both_read.wait()
++            return records
++
++        with monkeypatch.context() as patch:
++            patch.setattr(sessions, "_listed_sessions", list_together)
++            patch.setattr(redis, "mget", read_together)
++            opened |= {_sid(tokens) for tokens in await asyncio.wait_for(asyncio.gather(login(c), login(c)), 30)}
 +    live = {str(s.session_id) for s in await sessions.get_user_sessions(user.user_id)}
 +    ended = [c["resource_id"] for c, row in zip(spy.calls, _rows(spy), strict=True) if row == PUSHED_OUT]
 +    assert len(live) == 5 and sorted(ended) == sorted(opened - live)

@@ -1,3 +1,10 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.8-report.md b/docs/mvp/exec-state/reports/WS-16.8-report.md
+new file mode 100644
+index 0000000..4f2e970
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.8-report.md
+@@ -0,0 +1 @@
++PLACEHOLDER
 diff --git a/services/diagnosis_service/src/domain/entities.py b/services/diagnosis_service/src/domain/entities.py
 index 37066d9..2dde63e 100644
 --- a/services/diagnosis_service/src/domain/entities.py
@@ -11,8 +18,40 @@ index 37066d9..2dde63e 100644
  
      def mark_reviewed(self, reviewer: str) -> None:
          """Mark diagnosis as reviewed."""
+diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
+index c7a2efb..7f3d4d3 100644
+--- a/services/diagnosis_service/src/domain/models.py
++++ b/services/diagnosis_service/src/domain/models.py
+@@ -59,10 +59,27 @@ class SessionState:
+     # when Redis loses the key or comes back with an older copy of it.
+     write_id: str = ""
+     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
++    # ``messages`` and ``reasoning_history`` hold the newest turns only (``limit_history``). So many older entries are gone.
++    messages_dropped: int = 0
++    steps_dropped: int = 0
++    # How many of all entries were in the store at the last write or read of this copy: the turns after them are not
++    # stored yet. Never stored.
++    messages_stored: int = field(default=0, compare=False)
++    steps_stored: int = field(default=0, compare=False)
+     # This process has ended or erased the session. A turn may still hold this copy, and it must not bring the stored
+     # session back. Never stored.
+     removed: bool = field(default=False, compare=False)
+ 
++    @property
++    def messages_total(self) -> int:
++        """The messages of the whole session, with those that are no longer kept."""
++        return self.messages_dropped + len(self.messages)
++
++    @property
++    def steps_total(self) -> int:
++        """The reasoning steps of the whole session, with those that are no longer kept."""
++        return self.steps_dropped + len(self.reasoning_history)
++
+ 
+ @dataclass
+ class AssessmentResult:
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 66c7570..1163a74 100644
+index 66c7570..b7f5e00 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -12,17 +12,19 @@ from dataclasses import dataclass, field
@@ -54,7 +93,28 @@ index 66c7570..1163a74 100644
  )
  from services.shared import ServiceBase
  
-@@ -1069,58 +1073,113 @@ class DiagnosisService(ServiceBase):
+@@ -138,6 +142,9 @@ class DiagnosisService(ServiceBase):
+         self._event_dispatcher = event_dispatcher
+         self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
+         self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
++        from ..infrastructure.redis_session_repository import DiagnosisSessionRedisSettings
++        # How much of a session is kept, in memory as in the store.
++        self._history_limits = getattr(session_store, "settings", None) or DiagnosisSessionRedisSettings()
+         self._active_sessions: dict[UUID, SessionState] = {}
+         # By session and user: the crises of sessions that could not be read, until they can be. Under the lock too.
+         self._unread_crises: dict[tuple[UUID, UUID], SessionState] = {}
+@@ -976,7 +983,9 @@ class DiagnosisService(ServiceBase):
+             session.symptoms.extend(new_symptoms)
+             session.differential = result.differential
+             session.reasoning_history.extend(result.reasoning_chain)
+-            session.safety_flags.extend(result.safety_flags)
++            session.safety_flags.extend(f for f in result.safety_flags if f not in session.safety_flags)
++            from ..infrastructure.redis_session_repository import limit_history
++            limit_history(session, self._history_limits)
+             return session
+ 
+     async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
+@@ -1069,58 +1078,115 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -119,7 +179,8 @@ index 66c7570..1163a74 100644
 +                    logger.error("ended_session_not_deleted", session_id=str(session_id), error_type=type(e).__name__)
          logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
          return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
-                                messages_exchanged=len(session.messages), final_differential=session.differential,
+-                               messages_exchanged=len(session.messages), final_differential=session.differential,
++                               messages_exchanged=session.messages_total, final_differential=session.differential,
                                 summary=summary, recommendations=self._generate_recommendations(session))
  
 +    async def _save_completed_session(self, session: SessionState, summary: str | None) -> None:
@@ -182,6 +243,8 @@ index 66c7570..1163a74 100644
 +            messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
 +            started_at=session.started_at, ended_at=_now(), is_active=False, summary=summary,
 +            recommendations=self._generate_recommendations(session), created_at=session.started_at,
++            # Only the newest messages are kept: whoever reads them has to know that some are missing.
++            metadata={"messages_total": session.messages_total} if session.messages_dropped else {},
 +        )
 +
 +    def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
@@ -204,7 +267,7 @@ index 66c7570..1163a74 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1155,8 +1214,10 @@ class DiagnosisService(ServiceBase):
+@@ -1155,8 +1221,10 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -842,6 +905,334 @@ index 258cfa8..40a9718 100644
              created_at=row.get("created_at", datetime.now(timezone.utc)),
              updated_at=row.get("updated_at", datetime.now(timezone.utc)),
              version=row.get("version", 1),
+diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
+index 8f43cb9..50b1627 100644
+--- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
++++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
+@@ -17,7 +17,12 @@ therapy service's REV-16 store:
+     keep what both copies hold (:func:`merge_concurrent_turns`: the turns, the
+     ``safety_flags`` and the newest crisis watch) and retry, so a concurrent write
+     can never clobber a safety escalation. A stored session that is gone is written
+-    again, unless this process has ended or erased it.
++    again, unless this process has ended or erased it;
++  * encryption at rest (MVP-252): with the IF-13 codec the stored value is the envelope
++    ``{"user_id", "version", "write_id", "enc"}``. The session itself is in ``enc``, bound to its user. What stays
++    readable is what the CAS and the deletions need. A strict environment has no store without the codec;
++  * limits: the newest ``max_messages`` messages and ``max_reasoning_steps`` steps are kept, in whole turns
++    (:func:`limit_history`), so that the blob does not grow with every turn.
+ 
+ Wired into ``DiagnosisService`` via ``_persist_session`` / ``_load_session``.
+ Live multi-instance / real-Redis verification is a Stage-3 (B.3) task.
+@@ -28,32 +33,43 @@ import json
+ from collections.abc import Callable
+ from dataclasses import fields
+ from datetime import datetime, timezone
+-from typing import Any
++from typing import Any, NamedTuple
+ from uuid import UUID, uuid4
+ 
+ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_infrastructure.runtime import is_strict_environment
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
+ from ..domain.models import SessionState
+ from ..schemas import DiagnosisPhase, DifferentialDTO, ReasoningStep, ReasoningStepResultDTO, SymptomDTO
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# What the ciphertext of a session is bound to, next to its user.
++BLOB_FIELD = "diagnosis_session_blob"
++
+ 
+ class DiagnosisSessionRedisSettings(BaseSettings):
+     """Store settings for the diagnosis live-session Redis store.
+ 
+-    The connection comes from the runtime (``REDIS_URL``); only the TTL and key prefix live here.
++    The connection comes from the runtime (``REDIS_URL``); only the TTL, the key prefix and the limits of the
++    session's two lists live here. Each limit has room for one turn at least.
+     """
+ 
+     session_ttl: int = Field(default=86400)  # 24h
+     key_prefix: str = Field(default="solace:diagnosis:")
++    max_messages: int = Field(default=50, ge=2)
++    max_reasoning_steps: int = Field(default=8, ge=4)
+     model_config = SettingsConfigDict(env_prefix="DIAGNOSIS_SESSION_STORE_", extra="ignore")
+ 
+ 
+-def _session_to_dict(session: SessionState) -> dict[str, Any]:
+-    """Serialize a diagnosis ``SessionState`` to a JSON-safe dict."""
++def _session_to_dict(session: SessionState, settings: DiagnosisSessionRedisSettings) -> dict[str, Any]:
++    """Serialize a diagnosis ``SessionState`` to a JSON-safe dict, within the limits of ``settings``."""
++    messages = _newest_turns(session.messages, settings.max_messages, _begins_with_user)
++    steps = _newest_turns(session.reasoning_history, settings.max_reasoning_steps, _begins_with_analysis)
+     return {
+         "session_id": str(session.session_id),
+         "user_id": str(session.user_id),
+@@ -61,9 +77,11 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
+         "phase": session.phase.value,
+         "symptoms": [s.model_dump(mode="json") for s in session.symptoms],
+         "differential": session.differential.model_dump(mode="json") if session.differential else None,
+-        "messages": session.messages,
++        "messages": messages,
++        "messages_dropped": session.messages_total - len(messages),
+         "started_at": session.started_at.isoformat(),
+-        "reasoning_history": [r.model_dump(mode="json") for r in session.reasoning_history],
++        "reasoning_history": [r.model_dump(mode="json") for r in steps],
++        "steps_dropped": session.steps_total - len(steps),
+         "safety_flags": session.safety_flags,
+         "crisis_watch_turns_left": session.crisis_watch_turns_left,
+         "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
+@@ -76,7 +94,7 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
+ 
+ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+     """Reconstruct a diagnosis ``SessionState`` from its serialized form."""
+-    return SessionState(
++    session = SessionState(
+         session_id=UUID(data["session_id"]),
+         user_id=UUID(data["user_id"]),
+         session_number=data.get("session_number", 1),
+@@ -112,7 +130,11 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+             if data.get("updated_at")
+             else datetime.now(timezone.utc)
+         ),
++        messages_dropped=data.get("messages_dropped", 0),
++        steps_dropped=data.get("steps_dropped", 0),
+     )
++    session.messages_stored, session.steps_stored = session.messages_total, session.steps_total
++    return session
+ 
+ 
+ def merge_safety_flags(target: SessionState, committed: SessionState) -> None:
+@@ -157,8 +179,11 @@ def merge_concurrent_turns(target: SessionState, committed: SessionState) -> Non
+     """Bring into ``target`` everything that another worker has stored in ``committed`` since the two copies parted:
+     its turns come first, those of ``target`` that are not stored yet follow."""
+     merge_safety_flags(target, committed)
+-    target.messages, _ = _joined_turns(target.messages, committed.messages, _begins_with_user, dict)
+-    target.reasoning_history = committed.reasoning_history + _unstored_steps(target, committed)
++    messages, steps = _joined_messages(target, committed), _joined_steps(target, committed)
++    target.messages, target.messages_dropped = messages.entries, committed.messages_dropped
++    target.reasoning_history = committed.reasoning_history + steps.unstored
++    target.steps_dropped = committed.steps_dropped
++    target.messages_stored, target.steps_stored = committed.messages_total, committed.steps_total
+     known = {s.name.lower() for s in committed.symptoms}
+     new_symptoms = [s for s in target.symptoms if s.name.lower() not in known]
+     # A differential follows from the symptoms: ours is the better one only if this copy knows one more of them.
+@@ -178,10 +203,10 @@ def adopt_stored_copy(session: SessionState, stored: SessionState) -> None:
+     """Bring the ``stored`` copy of another write into ``session``, with the flags and the watch of both. It happens in
+     place: a turn that holds the object must see it, and also that the session ends. Turns that only this worker has,
+     as it could not store them or Redis lost them, follow those that are stored."""
+-    messages, unstored = _joined_turns(session.messages, stored.messages, _begins_with_user, dict)
+-    if unstored or _unstored_steps(session, stored):
++    messages = _joined_messages(session, stored)
++    if messages.unstored or _joined_steps(session, stored).unstored:
+         # Without a turn that this worker lacks it is an older copy: our dialogue phase and differential are the later.
+-        older, differential = len(messages) == len(session.messages), session.differential
++        older, differential = not messages.has_news, session.differential
+         if not older and DiagnosisPhase.CRISIS not in (session.phase, stored.phase):
+             session.phase = stored.phase
+         merge_concurrent_turns(session, stored)
+@@ -190,7 +215,7 @@ def adopt_stored_copy(session: SessionState, stored: SessionState) -> None:
+         session.version, session.write_id = stored.version, stored.write_id
+         return
+     merge_safety_flags(stored, session)
+-    stored.messages = messages
++    stored.messages = messages.entries
+     for item in fields(stored):
+         if item.name != "removed":
+             setattr(session, item.name, getattr(stored, item.name))
+@@ -200,29 +225,79 @@ def _begins_with_user(message: dict[str, str]) -> bool:
+     return message.get("role") == "user"
+ 
+ 
+-def _unstored_steps(session: SessionState, stored: SessionState) -> list[ReasoningStepResultDTO]:
+-    """The reasoning steps of the turns that only ``session`` has."""
+-    return _joined_turns(session.reasoning_history, stored.reasoning_history,
+-                         lambda step: step.step is ReasoningStep.ANALYZE, lambda step: step.model_dump(mode="json"))[1]
++def _begins_with_analysis(step: ReasoningStepResultDTO) -> bool:
++    return step.step is ReasoningStep.ANALYZE
++
++
++class _History(NamedTuple):
++    """One of the two lists of a session, which holds its newest entries. Entries are counted from the start of the
++    session: the first one of the list has the number ``dropped``, and those before ``stored`` were in the store."""
++    entries: list[Any]
++    dropped: int
++    stored: int
++
++
++class _Joined(NamedTuple):
++    entries: list[Any]
++    unstored: list[Any]  # the entries that only our copy has: the last ones of ``entries``
++    has_news: bool  # whether the stored list has a turn that ours lacks
++
++
++def _joined_messages(session: SessionState, stored: SessionState) -> _Joined:
++    ours, theirs = (_History(s.messages, s.messages_dropped, s.messages_stored) for s in (session, stored))
++    return _joined_turns(ours, theirs, _begins_with_user, dict)
++
+ 
++def _joined_steps(session: SessionState, stored: SessionState) -> _Joined:
++    ours, theirs = (_History(s.reasoning_history, s.steps_dropped, s.steps_stored) for s in (session, stored))
++    return _joined_turns(ours, theirs, _begins_with_analysis, lambda step: step.model_dump(mode="json"))
+ 
+-def _joined_turns(ours: list[Any], stored: list[Any], begins_turn: Callable[[Any], bool],
+-                  comparable: Callable[[Any], Any]) -> tuple[list[Any], list[Any]]:
+-    """The stored list with the turns that only ``ours`` has after it, and those turns alone.
++
++def _joined_turns(ours: _History, stored: _History, begins_turn: Callable[[Any], bool],
++                  comparable: Callable[[Any], Any]) -> _Joined:
++    """The stored list with the turns that only ``ours`` has after it.
+ 
+     A turn counts as stored wherever it stands: when a lost session is stored again, another worker can put its turn
+     between older ones. Each stored turn matches one of ours, so a turn that repeats an earlier one is kept. What both
+-    have stays the object of ours: a turn may still correct its reply in it."""
+-    joined, unstored = _turns(stored, begins_turn), []
++    have stays the object of ours: a turn may still correct its reply in it.
++
++    A turn that was stored and is older than the first one of the stored list is not missing there: the limit has cut
++    it off. In the same way a stored turn that is older than the first one of ours is no news."""
++    joined, unstored = _turns(stored.entries, begins_turn), []
+     unmatched = [[comparable(entry) for entry in turn] for turn in joined]
+-    for turn in _turns(ours, begins_turn):
++    end = ours.dropped
++    for turn in _turns(ours.entries, begins_turn):
++        start, end = end, end + len(turn)
++        if start < stored.dropped and end <= ours.stored:
++            continue
+         key = [comparable(entry) for entry in turn]
+         if key in unmatched:
+             at = unmatched.index(key)
+             joined[at], unmatched[at] = turn, None
+         else:
+             unstored += turn
+-    return [entry for turn in joined for entry in turn] + unstored, unstored
++    has_news, number = False, stored.dropped
++    for turn, key in zip(joined, unmatched, strict=True):
++        has_news = has_news or (key is not None and number >= ours.dropped)
++        number += len(turn)
++    return _Joined([entry for turn in joined for entry in turn] + unstored, unstored, has_news)
++
++
++def _newest_turns(entries: list[Any], limit: int, begins_turn: Callable[[Any], bool]) -> list[Any]:
++    """The newest turns that fit into ``limit`` entries; of a turn that is longer than that, its end."""
++    if len(entries) <= limit:
++        return entries
++    newest = entries[-limit:]
++    return newest[next((at for at, entry in enumerate(newest) if begins_turn(entry)), 0):]
++
++
++def limit_history(session: SessionState, settings: DiagnosisSessionRedisSettings) -> None:
++    """Drop the oldest turns of the session that are over the limits, and count them."""
++    total, steps = session.messages_total, session.steps_total
++    session.messages = _newest_turns(session.messages, settings.max_messages, _begins_with_user)
++    session.reasoning_history = _newest_turns(
++        session.reasoning_history, settings.max_reasoning_steps, _begins_with_analysis)
++    session.messages_dropped, session.steps_dropped = total - len(session.messages), steps - len(session.reasoning_history)
+ 
+ 
+ def _turns(entries: list[Any], begins_turn: Callable[[Any], bool]) -> list[list[Any]]:
+@@ -261,12 +336,25 @@ class DiagnosisSessionStore:
+         settings: DiagnosisSessionRedisSettings | None = None,
+         *,
+         client: Any,
++        codec: PHICodec | None = None,
+     ) -> None:
+-        """``client`` is the runtime's Redis client; the store never opens or closes a connection."""
++        """``client`` is the runtime's Redis client; the store never opens or closes a connection.
++
++        Without a ``codec`` a strict environment has no store (``RuntimeError``). Elsewhere it then holds clear text:
++        the service itself is never composed like that (``main.py``)."""
++        if codec is None:
++            if is_strict_environment():
++                raise RuntimeError("diagnosis session store requires the PHI codec in strict environments")
++            logger.warning("diagnosis_session_store_without_phi_codec", hint="sessions are stored in clear text")
+         self._settings = settings or DiagnosisSessionRedisSettings()
+         self._client: Any = client
++        self._codec = codec
+         self._initialized = client is not None
+ 
++    @property
++    def settings(self) -> DiagnosisSessionRedisSettings:
++        return self._settings
++
+     def _session_key(self, session_id: UUID) -> str:
+         return f"{self._settings.key_prefix}session:{session_id}"
+ 
+@@ -276,6 +364,31 @@ class DiagnosisSessionStore:
+     def _user_count_key(self, user_id: UUID) -> str:
+         return f"{self._settings.key_prefix}session_count:{user_id}"
+ 
++    def _seal(self, session: SessionState, version: int, write_id: str, updated_at: datetime) -> str:
++        """The stored value of one write."""
++        write = {"version": version, "write_id": write_id}
++        text = json.dumps({**_session_to_dict(session, self._settings), **write, "updated_at": updated_at.isoformat()})
++        if self._codec is None:
++            return text
++        return json.dumps({"user_id": str(session.user_id), **write,
++                           "enc": self._codec.encrypt(text, field=BLOB_FIELD, owner_id=session.user_id)})
++
++    def _open(self, blob: str, session_id: UUID) -> SessionState:
++        """The session of a stored value; ``PHIDecryptError`` if it cannot be read, also for want of a codec. A clear
++        blob goes through the codec too, which refuses it in staging and production."""
++        try:
++            stored = json.loads(blob)
++            sealed = stored.get("enc")
++            if self._codec is not None:
++                stored = json.loads(self._codec.decrypt(
++                    blob if sealed is None else sealed, field=BLOB_FIELD, owner_id=stored["user_id"]))
++            session = _dict_to_session(stored)
++        except (AttributeError, KeyError, TypeError, ValueError):
++            session = None  # not chained: such an error can quote the session
++        if session is None or session.session_id != session_id:
++            raise PHIDecryptError("the stored diagnosis session cannot be understood")
++        return session
++
+     async def try_save_session(self, session: SessionState) -> bool:
+         """Optimistic-concurrency (CAS) write-through save. Persists ONLY if the
+         durable copy is still the write (``version`` and ``write_id``) that the caller
+@@ -303,8 +416,8 @@ class DiagnosisSessionStore:
+                 if (committed.get("version", 0), committed.get("write_id", "")) != (session.version, session.write_id):
+                     return False
+                 version, write_id, updated_at = session.version + 1, uuid4().hex, datetime.now(timezone.utc)
+-                payload = json.dumps({**_session_to_dict(session), "version": version, "write_id": write_id,
+-                                      "updated_at": updated_at.isoformat()})
++                payload = self._seal(session, version, write_id, updated_at)
++                stored = session.messages_total, session.steps_total
+                 pipe.multi()
+                 pipe.set(key, payload, ex=ttl)
+                 pipe.sadd(index_key, str(session.session_id))
+@@ -314,6 +427,7 @@ class DiagnosisSessionStore:
+                     pipe.expire(count_key, ttl)
+                 await pipe.execute()
+                 session.version, session.write_id, session.updated_at = version, write_id, updated_at
++                session.messages_stored, session.steps_stored = stored
+                 logger.debug("diagnosis_session_cas_saved", session_id=str(session.session_id), version=session.version)
+                 return True
+             except WatchError:
+@@ -344,7 +458,7 @@ class DiagnosisSessionStore:
+         data = await self._client.get(self._session_key(session_id))
+         if not data:
+             return None
+-        return _dict_to_session(json.loads(data))
++        return self._open(data, session_id)
+ 
+     async def delete_session(self, session_id: UUID) -> None:
+         """Evict a session (and its user-index entry) from the store."""
+@@ -396,8 +510,10 @@ class DiagnosisSessionStore:
+ def build_session_store(
+     client: Any,
+     settings: DiagnosisSessionRedisSettings | None = None,
++    *,
++    codec: PHICodec | None = None,
+ ) -> DiagnosisSessionStore | None:
+     """Build the session store on the runtime's Redis client; `None` when there is no client."""
+     if client is None:
+         return None
+-    return DiagnosisSessionStore(settings, client=client)
++    return DiagnosisSessionStore(settings, client=client, codec=codec)
 diff --git a/services/diagnosis_service/src/infrastructure/repository.py b/services/diagnosis_service/src/infrastructure/repository.py
 index 4e87c6e..e2d5dd0 100644
 --- a/services/diagnosis_service/src/infrastructure/repository.py
@@ -967,7 +1358,7 @@ index 4e87c6e..e2d5dd0 100644
 +        cls._codec = None
          cls._schema = "public"
 diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
-index ff421df..20f5436 100644
+index ff421df..02a4c88 100644
 --- a/services/diagnosis_service/src/main.py
 +++ b/services/diagnosis_service/src/main.py
 @@ -95,12 +95,13 @@ async def build_diagnosis_components(
@@ -987,7 +1378,14 @@ index ff421df..20f5436 100644
      from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
  
      strict = is_strict_environment(settings.environment)
-@@ -118,11 +119,19 @@ async def build_diagnosis_components(
+@@ -112,17 +113,26 @@ async def build_diagnosis_components(
+             "events", "diagnosis crisis events require the event plane in strict environments"
+         )
+ 
+-    session_store = build_session_store(runtime.redis)
+-    if session_store is None and strict:
++    if runtime.redis is None and strict:
+         raise StartupDependencyError(
              "redis", "diagnosis session store requires REDIS_URL in strict environments"
          )
  
@@ -995,6 +1393,8 @@ index ff421df..20f5436 100644
 -    if repository is None and strict:
 +    if runtime.phi_codec is None and (strict or is_strict_environment()):
 +        raise StartupDependencyError("phi_codec", "diagnosis stores no PHI without its codec in strict environments")
++    # Without the codec, which only a dev start can lack, sessions stay in memory.
++    session_store = build_session_store(runtime.redis, codec=runtime.phi_codec) if runtime.phi_codec is not None else None
 +
 +    missing = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec)) if part is None]
 +    if "postgres" in missing and strict:
@@ -1009,8 +1409,12 @@ index ff421df..20f5436 100644
  
      # The crisis screen reads this lexicon on every message. Loading it is slow, so it happens here, once and off the
      # event loop. A broken lexicon raises and stops the start in every environment.
-@@ -146,7 +155,8 @@ async def build_diagnosis_components(
-         # REV-16: durable live-session store; None when Redis is unavailable outside strict
+@@ -143,10 +153,11 @@ async def build_diagnosis_components(
+         differential_generator=differential_generator,
+         repository=repository,
+         event_dispatcher=event_dispatcher,
+-        # REV-16: durable live-session store; None when Redis is unavailable outside strict
++        # REV-16: durable live-session store; None when Redis or the PHI codec is unavailable outside strict
          # (the service then keeps sessions in memory and /ready reports not ready).
          session_store=session_store,
 -        # Crisis events go straight to the outbox: the dispatcher and the bridge would swallow a failure.
@@ -1019,7 +1423,13 @@ index ff421df..20f5436 100644
          event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
      )
      await service.initialize()
-@@ -162,8 +172,10 @@ async def build_diagnosis_components(
+@@ -157,13 +168,15 @@ async def build_diagnosis_components(
+ 
+     async def _session_store_ready() -> tuple[bool, str]:
+         if session_store is None:
+-            return False, "redis unavailable"
++            return False, "redis unavailable" if runtime.redis is None else "phi codec unavailable"
+         await session_store._client.ping()
          return True, "ok"
  
      async def _repository_ready() -> tuple[bool, str]:
@@ -1031,7 +1441,7 @@ index ff421df..20f5436 100644
          return True, "ok"  # the runtime's own "postgres" check probes this pool
  
      runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
-@@ -206,7 +218,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -206,7 +219,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          if settings.events_enabled:
              from .infrastructure.event_bridge import initialize_event_bridge
              bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)
@@ -1070,7 +1480,7 @@ index c01af27..2a044de 100644
          """Get a diagnosis record by ID."""
          self._stats["queries"] += 1
 diff --git a/services/diagnosis_service/tests/test_end_session_persistence.py b/services/diagnosis_service/tests/test_end_session_persistence.py
-index c103117..499a0c9 100644
+index c103117..56debe5 100644
 --- a/services/diagnosis_service/tests/test_end_session_persistence.py
 +++ b/services/diagnosis_service/tests/test_end_session_persistence.py
 @@ -1,20 +1,29 @@
@@ -1106,14 +1516,21 @@ index c103117..499a0c9 100644
  from services.diagnosis_service.src.domain.differential import (
      DifferentialGenerator,
      DifferentialSettings,
-@@ -27,24 +36,51 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
+@@ -27,24 +36,62 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
      SymptomExtractor,
      SymptomExtractorSettings,
  )
 +from services.diagnosis_service.src.events import DiagnosisRecordedEvent, to_kafka_event
-+from services.diagnosis_service.src.infrastructure.postgres_repository import PostgresDiagnosisRepository
-+from services.diagnosis_service.src.infrastructure.redis_session_repository import build_session_store
-+from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.infrastructure.postgres_repository import (
++    PostgresDiagnosisRepository,
++)
++from services.diagnosis_service.src.infrastructure.redis_session_repository import (
++    build_session_store,
++)
++from services.diagnosis_service.src.main import (
++    DiagnosisServiceAppSettings,
++    build_diagnosis_components,
++)
 +from services.diagnosis_service.src.schemas import (
 +    DiagnosisPhase,
 +    DifferentialDTO,
@@ -1121,7 +1538,11 @@ index c103117..499a0c9 100644
 +    SeverityLevel,
 +)
 +from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
-+from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher, fake_runtime
++from services.diagnosis_service.tests.runtime_fakes import (
++    CapturingDispatcher,
++    CapturingPublisher,
++    fake_runtime,
++)
 +from solace_infrastructure.runtime import StartupDependencyError
 +
 +MARKER = "zqxmarker"
@@ -1134,12 +1555,12 @@ index c103117..499a0c9 100644
  
 -    async def save_record(self, record):  # noqa: ANN001
 -        raise RuntimeError("DB pool exhausted")
-+    async def save_completed_session(self, session, record, *, event=None, publish=None):  # noqa: ANN001
++    async def save_completed_session(self, session, record, *, event=None, publish=None):
 +        raise RuntimeError(f"DB pool exhausted {MARKER}")
  
  
 -def _service_with_repo(repo) -> DiagnosisService:  # noqa: ANN001
-+def _service_with_repo(repo, **parts) -> DiagnosisService:  # noqa: ANN001
++def _service_with_repo(repo, **parts) -> DiagnosisService:
      return DiagnosisService(
          settings=DiagnosisServiceSettings(),
          symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
@@ -1149,7 +1570,7 @@ index c103117..499a0c9 100644
      )
  
  
-+async def _with_symptoms(service):  # noqa: ANN001
++async def _with_symptoms(service):
 +    """A session with one turn that names symptoms: its user and its id."""
 +    await service.initialize()
 +    owner = uuid4()
@@ -1162,7 +1583,7 @@ index c103117..499a0c9 100644
  @pytest.mark.asyncio
  async def test_end_session_propagates_persistence_failure() -> None:
      service = _service_with_repo(_FailingRepo())
-@@ -62,3 +98,218 @@ async def test_end_session_propagates_persistence_failure() -> None:
+@@ -62,3 +109,218 @@ async def test_end_session_propagates_persistence_failure() -> None:
          await service.end_session(
              user_id=owner, session_id=started.session_id, generate_summary=False
          )
@@ -1439,10 +1860,10 @@ index 8ea8c3b..1e6f82b 100644
          await build_diagnosis_components(runtime, DiagnosisServiceAppSettings(environment=service_env))
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 new file mode 100644
-index 0000000..b266bbd
+index 0000000..91086fc
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,535 @@
 +"""MVP-252: the diagnosis Redis blob holds no plaintext messages or flags and stops growing with every turn."""
 +from __future__ import annotations
 +
@@ -1459,13 +1880,20 @@ index 0000000..b266bbd
 +from services.diagnosis_service.src import main as diagnosis_main
 +from services.diagnosis_service.src.domain.models import SessionState
 +from services.diagnosis_service.src.domain.service import CRISIS_SAFETY_QUESTION, DiagnosisService
-+from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
 +from services.diagnosis_service.src.infrastructure.redis_session_repository import (
 +    DiagnosisSessionRedisSettings,
 +    DiagnosisSessionStore,
++    adopt_stored_copy,
 +    build_session_store,
 +)
-+from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.main import (
++    DiagnosisServiceAppSettings,
++    build_diagnosis_components,
++)
 +from services.diagnosis_service.src.schemas import (
 +    DiagnosisPhase,
 +    DifferentialDTO,
@@ -1574,7 +2002,7 @@ index 0000000..b266bbd
 +
 +
 +@pytest.mark.asyncio
-+@pytest.mark.parametrize("damage", ["another-key", "another-owner", "another-session", "clear", "clear-inside", "no-user"])
++@pytest.mark.parametrize("damage", ["another-key", "another-owner", "another-session", "clear", "clear-inside", "no-user", "no-json"])
 +async def test_mvp_252_a_blob_that_cannot_be_trusted_is_unreadable(phi_codec, damage) -> None:
 +    client, session, other = _redis(), _full_session(), _full_session()
 +    store = DiagnosisSessionStore(client=client, codec=phi_codec)
@@ -1588,14 +2016,14 @@ index 0000000..b266bbd
 +        store = DiagnosisSessionStore(client=client, codec=_codec("test-k2"))
 +    elif damage == "another-session":
 +        await client.set(key, await client.get(_key(other.session_id)))
-+    elif damage == "clear":
-+        await client.set(key, clear)
++    elif damage in ("clear", "no-json"):
++        await client.set(key, clear if damage == "clear" else clear[:-1])
 +    else:
 +        change = {"another-owner": {"user_id": str(uuid4())}, "clear-inside": {"enc": clear}, "no-user": {"user_id": ""}}
 +        await client.set(key, json.dumps({**envelope, **change[damage]}))
-+    with pytest.raises((PHIDecryptError, ValueError)) as failure:
++    with pytest.raises(PHIDecryptError) as failure:  # a ValueError would be a 400, as if the client were wrong
 +        await store.get_session(session.session_id)
-+    assert MARKER not in str(failure.value)
++    assert MARKER not in f"{failure.value!r} {failure.value.__cause__!r}"
 +
 +
 +@pytest.mark.asyncio
@@ -1765,7 +2193,7 @@ index 0000000..b266bbd
 +    stored = await store.get_session(session.session_id)
 +    assert stored.messages == [m for name in kept for m in _turn(name)]
 +    assert [r.input_summary for r in stored.reasoning_history] == [n for n in kept for _ in ReasoningStep]
-+    assert stored.messages_total == session.messages_total == 10
++    assert stored.messages_total == session.messages_total == 10 and stored.steps_total == 20
 +    assert len(session.messages) == 10  # a write changes nothing in the session that is being used
 +
 +
@@ -1785,15 +2213,20 @@ index 0000000..b266bbd
 +
 +
 +def _workers(phi_codec, count: int = 2):
-+    """Services of several workers on one Redis, with room for three turns and for the steps of one."""
++    """Services of several workers on one Redis, with room for three turns and for the steps of two."""
 +    server = fakeredis.FakeServer()
-+    settings = DiagnosisSessionRedisSettings(max_messages=6, max_reasoning_steps=4)
++    settings = DiagnosisSessionRedisSettings(max_messages=6, max_reasoning_steps=8)
 +    return [_svc(DiagnosisSessionStore(settings, client=_redis(server), codec=phi_codec)) for _ in range(count)]
 +
 +
 +async def _stored(svc, sid) -> tuple[list[str], SessionState]:
 +    session = await svc._session_store.get_session(sid)
-+    return [m["content"] for m in session.messages if m["role"] == "user"], session
++    kept = [m["content"] for m in session.messages if m["role"] == "user"]
++    # The steps are those of the last two of these turns: each first step names the length of its message.
++    assert [r.input_summary for r in session.reasoning_history if r.step is ReasoningStep.ANALYZE] == [
++        f"Message: {len(text)} chars" for text in kept[-2:]]
++    assert session.steps_total == 2 * session.messages_total
++    return kept, session
 +
 +
 +@pytest.mark.asyncio
@@ -1802,7 +2235,7 @@ index 0000000..b266bbd
 +async def test_mvp_252_turns_that_the_limit_has_cut_off_do_not_come_back(phi_codec, turns, read_first) -> None:
 +    here, there = _workers(phi_codec)
 +    uid, sid = await _started(here)
-+    texts = [f"{CALM} {i}" for i in range(3 + turns + 1)]
++    texts = [f"{CALM} {'z' * i}" for i in range(3 + turns + 1)]
 +    for text in texts[:3]:
 +        await _assess(here, uid, sid, text)
 +    for text in texts[3:-1]:
@@ -1812,7 +2245,52 @@ index 0000000..b266bbd
 +        assert here._active_sessions[sid] == (await _stored(there, sid))[1]
 +    assert (await _assess(here, uid, sid, texts[-1])).degraded == []
 +    kept, session = await _stored(there, sid)
-+    assert kept == texts[-3:] and session.messages_total == 2 * len(texts) and len(session.reasoning_history) == 4
++    assert kept == texts[-3:] and session.messages_total == 2 * len(texts)
++    assert here._active_sessions[sid].messages == session.messages  # the memory has the limits of the store
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_worker_that_has_only_read_the_session_brings_no_old_turn_back(phi_codec) -> None:
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    texts = ["z" * i for i in range(1, 10)]
++    for text in texts[:2]:
++        await _assess(here, uid, sid, text)
++    await there.get_session_state(sid, uid)  # the first read fills the memory, the next one updates it
++    await _assess(here, uid, sid, texts[2])
++    await there.get_session_state(sid, uid)
++    for text in texts[3:-1]:
++        await _assess(here, uid, sid, text)
++    await _assess(there, uid, sid, texts[-1])
++    kept, session = await _stored(here, sid)
++    assert kept == texts[-3:] and session.messages_total == 2 * len(texts)
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_turn_that_was_not_stored_is_kept_over_several_reads(phi_codec) -> None:
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    await _assess(here, uid, sid, "1")
++    store = here._session_store
++    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++    await _assess(here, uid, sid, "unstored")
++    store.save_session_cas_merge = good
++    theirs = ["there" + "z" * i for i in range(7)]
++    for text in theirs:
++        await _assess(there, uid, sid, text)
++        await here.get_session_state(sid, uid)
++    await _assess(here, uid, sid, "last one")
++    kept, session = await _stored(there, sid)
++    assert kept == [theirs[-1], "unstored", "last one"] and session.messages_total == 2 * 10
++
++
++def test_mvp_252_a_stored_turn_that_redis_has_lost_is_kept_if_it_is_not_older_than_the_stored_list() -> None:
++    """The first stored turn is the third of the session. Here the third is another one, so Redis has lost it."""
++    session = SessionState(user_id=uuid4(), messages=[*_turn("1"), *_turn("2"), *_turn("3")], messages_stored=6)
++    adopt_stored_copy(session, SessionState(session_id=session.session_id, user_id=session.user_id, version=9,
++                                            messages=_turn("theirs"), messages_dropped=4))
++    assert session.messages == [*_turn("theirs"), *_turn("3")]
++    assert (session.messages_total, session.messages_stored) == (8, 6)
 +
 +
 +@pytest.mark.asyncio
@@ -1827,12 +2305,12 @@ index 0000000..b266bbd
 +    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
 +    assert (await _assess(here, uid, sid, "unstored")).degraded == ["session_persist_failed"]
 +    store.save_session_cas_merge = good
-+    theirs = [f"there {i}" for i in range(turns)]
++    theirs = ["there" + "z" * i for i in range(turns)]
 +    for text in theirs:
 +        await _assess(there, uid, sid, text)
-+    await _assess(here, uid, sid, "last")
++    await _assess(here, uid, sid, "last one")
 +    kept, session = await _stored(there, sid)
-+    assert kept == [*(["3"] + theirs), "unstored", "last"][-3:] and session.messages_total == 2 * (5 + turns)
++    assert kept == ["3", *theirs, "unstored", "last one"][-3:] and session.messages_total == 2 * (5 + turns)
 +    end = await here.end_session(uid, sid, False)
 +    assert end.messages_exchanged == 2 * (5 + turns)
 +
@@ -1849,13 +2327,13 @@ index 0000000..b266bbd
 +    async def _after_two_turns_there(session):
 +        store.try_save_session = good
 +        await _assess(there, uid, sid, "there 1")
-+        await _assess(there, uid, sid, "there 2")
++        await _assess(there, uid, sid, "there two")
 +        return await good(session)
 +
 +    store.try_save_session = _after_two_turns_there
 +    assert (await _assess(here, uid, sid, "here")).degraded == []
 +    kept, session = await _stored(there, sid)
-+    assert kept == ["there 1", "there 2", "here"] and session.messages_total == 12
++    assert kept == ["there 1", "there two", "here"] and session.messages_total == 12
 +    assert here._active_sessions[sid].messages[-6:] == session.messages
 +
 +
@@ -1922,10 +2400,29 @@ index 0000000..b266bbd
 +    assert await client.exists(_key(sid)) == int(with_codec)
 +    assert not with_codec or MARKER not in await client.get(_key(sid))
 diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
-index 1d6f45c..392efa8 100644
+index 1d6f45c..73c0b0c 100644
 --- a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
 +++ b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
-@@ -93,8 +93,8 @@ class _AlwaysConflictStore(DiagnosisSessionStore):
+@@ -25,6 +25,7 @@ from services.diagnosis_service.src.domain.models import (
+ from services.diagnosis_service.src.domain.service import CRISIS_SAFETY_QUESTION, DiagnosisService
+ from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
+ from services.diagnosis_service.src.infrastructure.redis_session_repository import (
++    DiagnosisSessionRedisSettings,
+     DiagnosisSessionStore,
+     SessionPersistConflict,
+     adopt_stored_copy,
+@@ -59,7 +60,9 @@ class _Store(DiagnosisSessionStore):
+     """A store whose calls fail or hang on demand. ``before_save`` runs once, just before the next write."""
+ 
+     def __init__(self, server: fakeredis.FakeServer | None = None) -> None:
+-        super().__init__(client=fakeredis.aioredis.FakeRedis(server=server or fakeredis.FakeServer(),
++        # The merge tests count the steps of more turns than the store keeps by default (WS-16.9).
++        super().__init__(DiagnosisSessionRedisSettings(max_reasoning_steps=100),
++                         client=fakeredis.aioredis.FakeRedis(server=server or fakeredis.FakeServer(),
+                                                              decode_responses=True))
+         self.read = self.write = self.before_save = None
+         self.saves = 0
+@@ -93,8 +96,8 @@ class _AlwaysConflictStore(DiagnosisSessionStore):
  
  
  class _Repository:
@@ -1936,7 +2433,7 @@ index 1d6f45c..392efa8 100644
  
      async def delete_user_data(self, user_id):
          return 0
-@@ -851,10 +851,11 @@ async def test_mvp_192_the_clinical_record_has_the_symptoms_of_a_turn_that_was_n
+@@ -851,10 +854,11 @@ async def test_mvp_192_the_clinical_record_has_the_symptoms_of_a_turn_that_was_n
      records = []
  
      class _Records(_Repository):
@@ -1950,10 +2447,10 @@ index 1d6f45c..392efa8 100644
      assert [r.symptom_summary for r in records] == [["insomnia", "fatigue"]]
  
 diff --git a/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py b/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
-index 16f89cf..d6de4c3 100644
+index 16f89cf..cdcdf39 100644
 --- a/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
 +++ b/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
-@@ -9,7 +9,6 @@ import structlog
+@@ -9,11 +9,11 @@ import structlog
  from services.diagnosis_service.src.infrastructure.redis_session_repository import (
      DiagnosisSessionRedisSettings, build_session_store,
  )
@@ -1961,7 +2458,22 @@ index 16f89cf..d6de4c3 100644
  from services.diagnosis_service.src.main import (
      SPEC, DiagnosisServiceAppSettings, build_diagnosis_components, create_application,
  )
-@@ -63,14 +62,13 @@ async def test_mvp_095_dev_without_redis_reports_not_ready() -> None:
+ from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from solace_security.phi_codec import PHICodec
+ 
+ SRC = Path(__file__).resolve().parents[1] / "src"
+ 
+@@ -49,7 +49,8 @@ def test_mvp_095_store_settings_have_no_connection_fields() -> None:
+ @pytest.mark.asyncio
+ async def test_mvp_095_start_session_persists_through_runtime_redis() -> None:
+     client = _redis()
+-    components = await build_diagnosis_components(fake_runtime(redis=client), DiagnosisServiceAppSettings())
++    codec = PHICodec(active_key_id="test-k1", keys={"test-k1": bytes(32)}, search_salt=b"", allow_plaintext=True)
++    components = await build_diagnosis_components(fake_runtime(redis=client, phi_codec=codec), DiagnosisServiceAppSettings())
+     start = await components.service.start_session(uuid4(), "assessment", {}, None)
+     assert await client.exists(f"solace:diagnosis:session:{start.session_id}") == 1
+ 
+@@ -63,14 +64,13 @@ async def test_mvp_095_dev_without_redis_reports_not_ready() -> None:
  
  
  @pytest.mark.asyncio
@@ -2113,10 +2625,10 @@ index 01a8c6c..94ca942 100644
      session: Mapped[DiagnosisSession] = relationship(
 diff --git a/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
 new file mode 100644
-index 0000000..bd6f9fe
+index 0000000..752b3e4
 --- /dev/null
 +++ b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,448 @@
 +"""MVP-128 / MVP-253: end_session writes the session row, the encrypted record and its outbox row in one RLS-scoped
 +transaction, on the migrated schema."""
 +from __future__ import annotations
@@ -2134,7 +2646,10 @@ index 0000000..bd6f9fe
 +import pytest_asyncio
 +from sqlalchemy.dialects import postgresql
 +
-+from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.differential import (
++    DifferentialGenerator,
++    DifferentialSettings,
++)
 +from services.diagnosis_service.src.domain.entities import (
 +    DiagnosisRecordEntity,
 +    DiagnosisSessionEntity,
@@ -2142,16 +2657,31 @@ index 0000000..bd6f9fe
 +    SymptomEntity,
 +)
 +from services.diagnosis_service.src.domain.service import DiagnosisService
-+from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
-+from services.diagnosis_service.src.infrastructure.postgres_repository import PostgresDiagnosisRepository
-+from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
-+from services.diagnosis_service.src.schemas import ConfidenceLevel, DiagnosisPhase, SeverityLevel, SymptomType
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
++from services.diagnosis_service.src.infrastructure.postgres_repository import (
++    DIAGNOSIS_PHI_FIELDS,
++    PostgresDiagnosisRepository,
++)
++from services.diagnosis_service.src.main import (
++    DiagnosisServiceAppSettings,
++    build_diagnosis_components,
++)
++from services.diagnosis_service.src.schemas import (
++    ConfidenceLevel,
++    DiagnosisPhase,
++    SeverityLevel,
++    SymptomType,
++)
 +from services.diagnosis_service.tests.runtime_fakes import fake_runtime
 +from solace_clinical.lexicon import load_lexicon
 +from solace_common.request_context import acting_as_user, get_current_user_id
 +from solace_events import service_plane
 +from solace_events.errors import EventPublishError
 +from solace_events.publisher import create_publisher
++from solace_infrastructure.database.entities.diagnosis_entities import DiagnosisRecord
 +from solace_security.phi_codec import PHICodec, PHIDecryptError
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -2270,10 +2800,13 @@ index 0000000..bd6f9fe
 +        assert await repo.list_user_records(user_a) == [] and await repo.get_session(sid) is None
 +
 +
-+async def test_mvp_128_outbox_failure_rolls_back_the_record(pg_migrated, phi_codec) -> None:
++@pytest.mark.parametrize("captured", [False, True], ids=["not-captured", "fails-after-the-capture"])
++async def test_mvp_128_outbox_failure_rolls_back_the_record(pg_migrated, phi_codec, publisher, captured) -> None:
 +    user = await _insert_user(pg_migrated.dsn_superuser)
 +
 +    async def _failing_publish(event, *, conn=None):
++        if captured:
++            await publisher.publish(event, conn=conn)
 +        raise EventPublishError("outbox down")
 +
 +    svc = await _svc(PostgresDiagnosisRepository(codec=phi_codec), _failing_publish)
@@ -2283,6 +2816,7 @@ index 0000000..bd6f9fe
 +            await svc.end_session(user, sid, True)
 +    assert await _rows(pg_migrated, "diagnosis_records", "session_id", sid) == []
 +    assert await _rows(pg_migrated, "diagnosis_sessions", "id", sid) == []
++    assert await _outbox(pg_migrated, user) == []  # the event is in the transaction of the record
 +
 +
 +@pytest.mark.parametrize("messages", [("hello there",), ()], ids=["greeting", "no-turn"])
@@ -2392,8 +2926,6 @@ index 0000000..bd6f9fe
 +
 +
 +async def test_mvp_128_every_field_survives_and_every_phi_column_is_ciphertext(pg_migrated, phi_codec) -> None:
-+    from services.diagnosis_service.src.infrastructure.postgres_repository import DIAGNOSIS_PHI_FIELDS
-+
 +    user = await _insert_user(pg_migrated.dsn_superuser)
 +    repo = PostgresDiagnosisRepository(codec=phi_codec)
 +    session = _full_session(user)
@@ -2535,8 +3067,6 @@ index 0000000..bd6f9fe
 +
 +
 +async def test_mvp_128_the_orm_class_of_the_records_matches_the_migrated_table(pg_migrated) -> None:
-+    from solace_infrastructure.database.entities.diagnosis_entities import DiagnosisRecord
-+
 +    rows = await pg_migrated.superuser_fetch(
 +        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull FROM pg_attribute a "
 +        "WHERE a.attrelid = 'public.diagnosis_records'::regclass AND a.attnum > 0 AND NOT a.attisdropped")

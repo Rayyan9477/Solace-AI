@@ -1,5 +1,89 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.F1-report.md b/docs/mvp/exec-state/reports/WS-10.F1-report.md
+new file mode 100644
+index 0000000..3101cdd
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.F1-report.md
+@@ -0,0 +1,78 @@
++# WS-10.F1: the checkpoint tables do not show who had a crisis
++
++Base tree `f95f4b47766a6feff555145495f29b570d6fe4a6`; the head tree is `WS-10.F1:head` in `snapshots.log`. No git writes. Crisis phrases are cited by test id only.
++
++## What it does
++
++- `checkpoint_key(codec, user_id, thread_id)` in `checkpointer.py` makes `<hash of the user id>:<hash of the thread id>` with `PHICodec.search_hash`, one purpose for each part.
++  Every spelling of a UUID user is one user; a thread id is taken exactly as it is.
++- `checkpoint_config(key)` makes the only LangGraph config and refuses anything that is no such key. `OwnerBoundPostgresSaver.aput` and `aput_writes` refuse it too, before the database.
++- The graph run, `invoke`, history, crisis watch, reply save, deletes and janitor use the key. So do the builder's maps in memory (locks, unsaved watches, open turns, saves), because the
++  janitor knows only the stored key and because a watch is one person's.
++- `delete_user_checkpoints(user_id)` finds the user's keys by prefix in all three tables (also blobs and writes without a checkpoint row) and in memory, then deletes each under its thread
++  lock with the limits of `delete_threads`. No route calls it.
++- `delete_threads(thread_ids, *, user_id)`: the user is now required, because the key needs it. It had no caller yet.
++- Node names stay as they are.
++
++LangGraph 1.0.10 / checkpoint 4.1.1 / postgres 3.1.1 (read in the installed source and Context7): `get_checkpoint_metadata` copies every plain value of `config["metadata"]` and
++`config["configurable"]` into the `metadata` column, except `thread_id`, `checkpoint_*`, `langgraph_*` and names that begin with `__`. So the config holds the key and nothing else.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/checkpointer.py`, `graph_builder.py` (no change in `main.py` or `api.py`)
++- New: `services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py` (34 cases), `tests/realinfra/orchestrator-graph-crisis/test_ws10_f1_checkpoint_keys_pg.py` (5 cases)
++- `test_mvp_018_turn_scoped_state.py`: the concurrency guard meets at a barrier inside the graph instead of measuring 0.35 s
++- Set-up only (the key instead of the raw id, `user_id=` for the deletes): `test_mvp_018`, `019`, `024`, `066` (unit and real Postgres), `068`, `079`, `298`, and `073`, whose two turns of
++  one thread had two different random users. The expected values that named a raw id (`resumed == [tid]`, two keys of `_unsaved_watches`) now name its key.
++- Three cases in the two `066` files said that another user gets an error on the thread. Another user now has a thread of their own there, so the set-up first copies the rows under the other
++  user's key; every assertion is kept.
++
++## RED
++
++- Unit: 18 failed, 16 passed, all before any code was written. The 16 are guards (the strict start, a restart, odd thread ids) and the self-tests of the scan. Only the summary of this run was kept.
++  Afterwards the set-up of two cases was corrected (one needed an event loop) and an unused exception was taken off the scan's list.
++- Real Postgres: 5 failed. The dump of every column of every checkpoint table held the user, session and thread ids in clear:
++  `AssertionError: {'other thread': True, 'other user': False, 'session': True, 'thread': True, ...}`. The other 4 ended with `AttributeError` for `_key` or `delete_user_checkpoints`.
++
++## GREEN and regression (machine load 25 to 45)
++
++| Suite | Result |
++|---|---|
++| new unit file, `018`, `066` unit, `073`, final code | 160 passed |
++| `tests/realinfra/orchestrator-graph-crisis`, real infrastructure required | 52 passed |
++| `services/orchestrator_service/tests` in three parts | 7655 passed, 1 xfailed, 12 failed (below) |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `test_service_conformance.py`, `tests/clinical/test_ws12_f2_clinical_record.py` | 251 passed, 6 xfailed, 3 failed: the same 3 of the clinical record fail on the base code |
++| `tests/realinfra/orchestrator-edge-contracts` | 21 passed, 3 failed (below) |
++
++- Orchestrator, 12 failed: `073` was the set-up above, now fixed. The other 11 are wall-clock cases of `019`, `072`, `160` and `297`. Run again, 5 of them passed; the other 6 fail in the same way on the
++  base code at the same load.
++- Edge contracts: the 3 cases of `test_mvp_160_ready_and_refused_chat.py` start the real service and ran out of its 90 s start or 40 s stop limit; they fail on the base code too. In a copy with
++  longer limits all 3 pass with this change.
++- 12 mutants on a copy, all killed: one lock for all threads (kills the new `018` guard), no canonical user id, one purpose for both parts, no check in `aput` or `aput_writes`, threads in memory
++  forgotten by the user deletion, a codec that is not the saver's, no check of a blank user, an unhashable thread id, an id in the metadata, no orphan rows, the threads of all users.
++
++## Rulings (proposed)
++
++1. `delete_threads` needs `user_id` - the key cannot be made without it, and a wrong list can no longer delete another user's thread - cost if wrong: one argument in WS-11.18.
++2. The same thread id of two users is two threads; another user gets an empty history and a fresh thread, no longer an error - to detect it would scan the whole table on every new thread; the
++   registry still refuses a foreign thread first - cost if wrong: one lookup by the second half of the key.
++3. The key uses the codec that the Postgres saver encrypts with; threads in memory use a random salt of the process - they end with it, and dev without `ENCRYPTION_*` still works - cost if wrong: none is stored.
++4. A thread id that is not valid Unicode is escaped, not refused - it must not keep a crisis turn from its answer - cost if wrong: two such ids of one user share a thread.
++
++## Hand-offs
++
++- WS-11.18: call `delete_user_checkpoints(user_id)` (it needs no registry row, and covers what the registry lost), or `delete_threads(ids, user_id=...)`. It deletes one thread after the other, and each may
++  wait for a running turn, so close the user's sockets first. A failure is raised and the call can be repeated.
++- Controller: IF-10 in `00-interfaces-and-ownership.md` still shows `delete_threads(thread_ids)`.
++
++## Concerns
++
++- **The time still links the tables for whoever reads all of them:** `orchestrator_threads` holds the user id, `created_at` and `last_turn_at` in clear, and a checkpoint its `ts`. Two rows with nearly the same time are probably
++  one thread. Not in the files of this task. Coarser times in the registry (or none in the checkpoint) would need a task of their own.
++- The salt now also decides whether a thread is found. With a wrong salt every thread looks new, without an error, and a running crisis watch is lost. It must be backed up with the keys and never change.
++- The prefix search cannot use the index with the database's collation, so it reads the three tables. That is fine for rare erasures; it ends after 10 s like every statement of the saver.
++
++## Not verified
++
++The full stack; the size at which the prefix search reaches 10 s; the wall-clock cases above on a quiet machine.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
-index c2c89df..303917d 100644
+index c2c89df..9adf7bd 100644
 --- a/services/orchestrator_service/src/langgraph/checkpointer.py
 +++ b/services/orchestrator_service/src/langgraph/checkpointer.py
 @@ -5,8 +5,9 @@ A thread's state is PHI: the messages, the replies and the crisis watch. It is s
@@ -22,7 +106,7 @@ index c2c89df..303917d 100644
 +import re
  import socket
 -from collections.abc import Callable, Collection, Iterator
-+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
++from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Sequence
  from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
  from dataclasses import dataclass
  from typing import Any
@@ -30,7 +114,7 @@ index c2c89df..303917d 100644
  
  import structlog
  from langgraph.checkpoint.base import (
-@@ -54,6 +58,15 @@ CHECKPOINT_FIELD = "orchestrator_checkpoint"
+@@ -54,6 +58,16 @@ CHECKPOINT_FIELD = "orchestrator_checkpoint"
  # The owner outside staging and production when nobody is acting, for example with a user id that is no UUID.
  UNBOUND_OWNER = "unbound"
  
@@ -38,6 +122,7 @@ index c2c89df..303917d 100644
 +_USER_PURPOSE = "checkpoints.user_id"
 +_THREAD_PURPOSE = "checkpoints.thread_id"
 +_KEY = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}")
++_USER_PART = re.compile(r"[0-9a-f]{64}:")
 +# For the threads that are not in Postgres. They end with the process, so its own salt is enough.
 +_MEMORY_CODEC = PHICodec(
 +    active_key_id="memory", keys={"memory": os.urandom(32)}, search_salt=os.urandom(32), allow_plaintext=False
@@ -46,7 +131,7 @@ index c2c89df..303917d 100644
  COMPONENT = "checkpointer"
  POOL_NAME = "orchestrator-checkpoints"
  # How long a turn may wait for a connection.
-@@ -84,6 +97,58 @@ class CheckpointAccessError(Exception):
+@@ -84,6 +98,62 @@ class CheckpointAccessError(Exception):
      """The checkpoint is not the caller's, or cannot be read. Not a ``ValueError``: the runtime maps those to 400."""
  
  
@@ -90,6 +175,10 @@ index c2c89df..303917d 100644
 +        raise ValueError("a thread is stored under its checkpoint key, never under its own id")
 +
 +
++def _require_key_in(config: Any) -> None:
++    _require_key(config["configurable"]["thread_id"])
++
++
 +def checkpoint_config(key: str) -> dict[str, Any]:
 +    """
 +    The LangGraph config of the thread with this ``checkpoint_key``. LangGraph copies what else it holds in clear into
@@ -105,7 +194,7 @@ index c2c89df..303917d 100644
  def _is_strict(environment: str | None) -> bool:
      """A service is strict when its own environment or the bare ``ENVIRONMENT`` is."""
      return is_strict_environment() or (environment is not None and is_strict_environment(environment))
-@@ -111,6 +176,10 @@ class PHICodecCipher:
+@@ -111,6 +181,10 @@ class PHICodecCipher:
          self._codec = codec
          self._strict = strict
  
@@ -116,43 +205,64 @@ index c2c89df..303917d 100644
      def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
          owner = checkpoint_owner(strict=self._strict)
          text = base64.b64encode(plaintext).decode("ascii")
-@@ -250,7 +319,7 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+@@ -250,7 +324,8 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
      ``AsyncPostgresSaver`` that puts every channel value, a string or number too, through its serializer.
  
      It also notes which values it stored. The library leaves out a value whose row is gone, so a damaged thread would
 -    look like an empty one, without its crisis watch.
-+    look like an empty one, without its crisis watch. It writes nothing under a name that is no ``checkpoint_key``.
++    look like an empty one, without its crisis watch. It writes, reads and deletes nothing under a name that is no
++    ``checkpoint_key``: there is no such row, so the answer would be "no checkpoint" for a thread that has one.
      """
  
      serde: OwnerBoundEncryptedSerializer
-@@ -267,6 +336,7 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+@@ -267,6 +342,7 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
      async def aput(
          self, config: Any, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions
      ) -> Any:
-+        _require_key(config["configurable"]["thread_id"])
++        _require_key_in(config)
          sealed = {
              channel: value if isinstance(value, _DeltaSnapshot) else _Sealed(value)
              for channel, value in checkpoint["channel_values"].items()
-@@ -275,6 +345,12 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+@@ -275,6 +351,12 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
          stored = {**checkpoint, "channel_values": sealed, _SEALED_CHANNELS: names}
          return await super().aput(config, stored, metadata, new_versions)
  
 +    async def aput_writes(
 +        self, config: Any, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
 +    ) -> None:
-+        _require_key(config["configurable"]["thread_id"])
++        _require_key_in(config)
 +        await super().aput_writes(config, writes, task_id, task_path)
 +
      def _dump_blobs(
          self, thread_id: str, checkpoint_ns: str, values: dict[str, Any], versions: ChannelVersions
      ) -> list[tuple[str, str, str, str, str, bytes | None]]:
-@@ -289,18 +365,54 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+@@ -289,18 +371,76 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
              raise CheckpointAccessError("a value of the stored checkpoint is missing")
          return await super()._load_checkpoint_tuple(value)
  
 -    async def ahas_thread(self, thread_id: str) -> bool:
++    async def aget_tuple(self, config: Any) -> CheckpointTuple | None:
++        _require_key_in(config)
++        return await super().aget_tuple(config)
++
++    async def alist(self, config: Any, **kwargs: Any) -> AsyncIterator[CheckpointTuple]:
++        """Without a ``config`` the checkpoints of all threads."""
++        if config is not None:
++            _require_key_in(config)
++        async for found in super().alist(config, **kwargs):
++            yield found
++
++    async def aget_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
++        _require_key_in(config)
++        return await super().aget_delta_channel_history(config=config, channels=channels)
++
++    async def adelete_thread(self, thread_id: str) -> None:
++        _require_key(thread_id)
++        await super().adelete_thread(thread_id)
++
 +    async def ahas_thread(self, key: str) -> bool:
          """Whether the thread has a checkpoint. Reads no value, so it needs no owner."""
++        _require_key(key)
          async with self._cursor() as cur:
 -            await cur.execute("SELECT 1 FROM checkpoints WHERE thread_id = %s LIMIT 1", (thread_id,))
 +            await cur.execute("SELECT 1 FROM checkpoints WHERE thread_id = %s LIMIT 1", (key,))
@@ -160,6 +270,8 @@ index c2c89df..303917d 100644
  
 +    async def auser_threads(self, prefix: str) -> list[str]:
 +        """The keys that begin with ``prefix``, also those of which only a blob or a write is left."""
++        if not _USER_PART.fullmatch(prefix):
++            raise ValueError("the threads of a user are found by the first part of their checkpoint key")
 +        async with self._cursor() as cur:
 +            await cur.execute(
 +                "SELECT thread_id FROM checkpoints WHERE starts_with(thread_id, %(prefix)s) "
@@ -169,9 +281,7 @@ index c2c89df..303917d 100644
 +            )
 +            return [row["thread_id"] for row in await cur.fetchall()]
 +
- 
--async def has_thread(saver: BaseCheckpointSaver, thread_id: str) -> bool:
--    """Whether ``saver`` holds a checkpoint of the thread, whoever asks."""
++
 +def key_codec(saver: BaseCheckpointSaver | None) -> PHICodec:
 +    """The codec for the ``checkpoint_key`` of the threads of ``saver``: in Postgres the one that also encrypts them."""
 +    return saver.serde.cipher.codec if isinstance(saver, OwnerBoundPostgresSaver) else _MEMORY_CODEC
@@ -182,7 +292,9 @@ index c2c89df..303917d 100644
 +    if isinstance(saver, OwnerBoundPostgresSaver):
 +        return await saver.ahas_thread(key)
 +    return await saver.aget_tuple(checkpoint_config(key)) is not None
-+
+ 
+-async def has_thread(saver: BaseCheckpointSaver, thread_id: str) -> bool:
+-    """Whether ``saver`` holds a checkpoint of the thread, whoever asks."""
 +
 +async def user_checkpoint_keys(
 +    saver: BaseCheckpointSaver | None, user_id: str | UUID, others: Iterable[str] = ()
@@ -207,7 +319,7 @@ index c2c89df..303917d 100644
  
  
  @dataclass
-@@ -471,8 +583,9 @@ class CheckpointJanitor:
+@@ -471,8 +611,9 @@ class CheckpointJanitor:
      ``keep_last`` checkpoints. It acts for no user and decrypts nothing.
  
      A turn saves only the values that it changes, so an idle thread must not be deleted between the read and the write
@@ -1081,10 +1193,10 @@ index 3692ef6..1ebe441 100644
              await asyncio.wait_for(chat.b._finish_watches(), 1)
 diff --git a/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py b/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py
 new file mode 100644
-index 0000000..782ac49
+index 0000000..ce3b865
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,557 @@
 +"""WS-10.F1: checkpoints are stored under a keyed hash of their user and thread, so the tables do not show who had a crisis."""
 +from __future__ import annotations
 +
@@ -1230,6 +1342,42 @@ index 0000000..782ac49
 +
 +
 +@pytest.mark.asyncio
++async def test_ws10_f1_the_postgres_saver_does_not_call_a_raw_thread_id_an_unknown_thread():
++    """Nothing is stored under it, so a read or a deletion would answer "there is none" for a thread that exists."""
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(_codec())))
++    key = cp.checkpoint_key(_codec(), USER, WS_THREAD)
++    for raw in (WS_THREAD, UUID_THREAD, "", key.upper(), key.split(":")[0]):
++        config = {"configurable": {"thread_id": raw, "checkpoint_ns": "", "checkpoint_id": "1"}}
++
++        async def listed(config=config):
++            return [entry async for entry in saver.alist(config)]
++
++        for name, call in {
++            "has_thread": lambda raw=raw: cp.has_thread(saver, raw),
++            "has_thread in memory": lambda raw=raw: cp.has_thread(InMemorySaver(), raw),
++            "ahas_thread": lambda raw=raw: saver.ahas_thread(raw),
++            "aget_tuple": lambda config=config: saver.aget_tuple(config),
++            "aget": lambda config=config: saver.aget(config),
++            "alist": listed,
++            "adelete_thread": lambda raw=raw: saver.adelete_thread(raw),
++            "aget_delta_channel_history":
++                lambda config=config: saver.aget_delta_channel_history(config=config, channels=["messages"]),
++        }.items():
++            with pytest.raises(ValueError, match="checkpoint key") as refused:
++                await call()
++            assert not raw or raw not in str(refused.value), name
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("prefix", [USER, "", ":", cp.checkpoint_key(_codec(), USER, UUID_THREAD).split(":")[0]])
++async def test_ws10_f1_the_postgres_saver_searches_for_the_threads_of_one_user_only(prefix):
++    """A raw user id would find nothing, and a blank prefix the threads of all users."""
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(_codec())))
++    with pytest.raises(ValueError, match="checkpoint key"):
++        await saver.auser_threads(prefix)
++
++
++@pytest.mark.asyncio
 +async def test_ws10_f1_a_durable_saver_gives_the_key_of_the_codec_that_encrypts():
 +    """Threads must be found again after a restart; those in memory end with the process."""
 +    codec = _codec()
@@ -1242,14 +1390,18 @@ index 0000000..782ac49
 +
 +# --- nobody makes a key, or a config, by themselves -------------------------------------------------------------------
 +
-+_TABLE = re.compile(r"\b(?:FROM|INTO|UPDATE|TABLE|JOIN|USING)\s+checkpoint(?:s|_blobs|_writes)\b", re.IGNORECASE)
++# A table in a statement, with or without a schema and quotes, or its bare name for a statement that is put together later.
++_NAME = r'(?:[^\s.,;]+\.)?"?checkpoint(?:s|_blobs|_writes)'
++_TABLE = re.compile(rf"\b(?:FROM|INTO|UPDATE|TABLE|JOIN|USING|ONLY|EXISTS|COPY|TRUNCATE|LOCK)\s+{_NAME}\b|^\s*{_NAME}\"?\s*$",
++                    re.IGNORECASE)
++_PURPOSE_NAMES, _PURPOSES = {"_USER_PURPOSE", "_THREAD_PURPOSE"}, {cp._USER_PURPOSE, cp._THREAD_PURPOSE}
 +_CHECKPOINTER, _GRAPH = (f"services/orchestrator_service/src/langgraph/{name}.py" for name in ("checkpointer", "graph_builder"))
 +# What reaches a thread in the store, and the only functions that may use it.
 +_ONLY_IN = {
 +    "configurable": {(_CHECKPOINTER, "checkpoint_config"), (_CHECKPOINTER, "user_checkpoint_keys"),
-+                     (_CHECKPOINTER, "aput"), (_CHECKPOINTER, "aput_writes")},
-+    "purpose": {(_CHECKPOINTER, "checkpoint_key"), (_CHECKPOINTER, "_user_prefix")},
-+    "delete": {(_GRAPH, "_delete_stored")},
++                     (_CHECKPOINTER, "_require_key_in")},
++    "purpose": {(_CHECKPOINTER, None), (_CHECKPOINTER, "checkpoint_key"), (_CHECKPOINTER, "_user_prefix")},
++    "delete": {(_GRAPH, "_delete_stored"), (_CHECKPOINTER, "adelete_thread")},
 +    "table": {(_CHECKPOINTER, None), (_CHECKPOINTER, "ahas_thread"), (_CHECKPOINTER, "auser_threads")},
 +}
 +
@@ -1266,9 +1418,17 @@ index 0000000..782ac49
 +                found.add(("configurable", function))
 +            if _TABLE.search(node.value):
 +                found.add(("table", function))
++            if node.value in _PURPOSES:
++                found.add(("purpose", function))
++        if isinstance(node, ast.JoinedStr):  # as one text: a schema that is filled in stands between two parts of it
++            text = "".join(str(part.value) if isinstance(part, ast.Constant) else "x" for part in node.values)
++            if _TABLE.search(text):
++                found.add(("table", function))
 +        if isinstance(node, ast.keyword) and node.arg == "configurable":
 +            found.add(("configurable", function))
-+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in ("_USER_PURPOSE", "_THREAD_PURPOSE"):
++        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in _PURPOSE_NAMES
++                or isinstance(node, ast.Attribute) and node.attr in _PURPOSE_NAMES
++                or isinstance(node, ast.alias) and node.name in _PURPOSE_NAMES):
 +            found.add(("purpose", function))
 +        if isinstance(node, ast.Attribute) and node.attr in ("adelete_thread", "delete_thread"):
 +            found.add(("delete", function))
@@ -1294,7 +1454,17 @@ index 0000000..782ac49
 +    ("def f(t):\n    return dict(configurable=dict(thread_id=t))", "configurable"),
 +    ("async def f(s, t):\n    await s.adelete_thread(t)", "delete"),
 +    ("def f(c, u):\n    return c.search_hash(u, purpose=_USER_PURPOSE)", "purpose"),
++    ("def f(c, u):\n    return c.search_hash(u, purpose='checkpoints.user_id')", "purpose"),
++    ("def f(c, t):\n    return c.search_hash(t, purpose='checkpoints.thread_id')", "purpose"),
++    ("def f(c, u):\n    return c.search_hash(u, purpose=cp._USER_PURPOSE)", "purpose"),
++    ("def f(c, t):\n    from checkpointer import _THREAD_PURPOSE as p\n    return c.search_hash(t, purpose=p)", "purpose"),
 +    ("def f(t):\n    return f'DELETE FROM checkpoint_blobs WHERE thread_id = {t}'", "table"),
++    ("def f():\n    return 'SELECT thread_id FROM public.checkpoints WHERE thread_id = %s'", "table"),
++    ("def f():\n    return 'DELETE FROM \"public\".\"checkpoint_writes\" WHERE thread_id = %s'", "table"),
++    ("def f(s):\n    return f'SELECT thread_id FROM {s}.checkpoints'", "table"),
++    ("def f(s):\n    return SQL('SELECT thread_id FROM {}.checkpoints').format(s)", "table"),
++    ("def f():\n    return 'TRUNCATE checkpoint_blobs'", "table"),
++    ("def f():\n    return [f'SELECT * FROM {t}' for t in ('checkpoint_blobs',)]", "table"),
 +])
 +def test_ws10_f1_the_scan_sees_a_key_that_is_made_elsewhere(source, use):
 +    assert _uses(source) == {(use, "f")}
@@ -1458,6 +1628,76 @@ index 0000000..782ac49
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("known_by", ["_thread_locks", "_open_turns", "_unsaved_watches", "_reply_saves"])
++async def test_ws10_f1_the_deletion_of_a_user_takes_a_thread_that_only_one_map_knows(monkeypatch, known_by):
++    b, taken = _builder(monkeypatch), []
++    key, theirs = b._key(USER, "t"), b._key(OTHER, "t")
++    mine, other = (gb._TurnWatch(key=k, entered_at=b._clock()) for k in (key, theirs))
++
++    async def delete(name):
++        taken.append(name)
++
++    monkeypatch.setattr(b.get_checkpointer(), "adelete_thread", delete)
++    release, pending = asyncio.Event(), []
++
++    async def hold():
++        async with b._thread_lock(key):
++            await release.wait()
++
++    if known_by == "_thread_locks":
++        pending.append(asyncio.create_task(hold()))
++        await asyncio.sleep(0)
++    elif known_by == "_unsaved_watches":
++        b._unsaved_watches.update({key: {"started_at": "x"}, theirs: {"started_at": "x"}})
++    elif known_by == "_open_turns":
++        b._open_turns.update({key: {mine}, theirs: {other}})
++    else:
++        pending += [asyncio.create_task(release.wait()) for _ in range(2)]
++        b._reply_saves.update(zip(pending, (mine, other), strict=True))
++    maps = ("_thread_locks", "_open_turns", "_unsaved_watches", "_reply_saves")
++    assert [name for name in maps if getattr(b, name)] == [known_by]
++
++    deletion = asyncio.create_task(b.delete_user_checkpoints(USER))
++    await asyncio.sleep(0.05)
++    assert deletion.done() is (known_by != "_thread_locks")  # a turn that holds the thread is waited for
++    release.set()
++    assert await deletion == 0 and taken == [key]            # no checkpoint, and yet it was taken
++    assert mine.thread_deleted is (known_by in ("_open_turns", "_reply_saves")) and not other.thread_deleted
++    assert key not in b._unsaved_watches
++    await asyncio.gather(*pending)
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_a_turn_whose_checkpoint_failed_does_not_bring_a_deleted_user_back(monkeypatch):
++    """It has left the thread lock, no row names its thread, and its reply is not on the way yet: only the turn knows."""
++    b = _builder(monkeypatch)
++    saver, broken, seen = b.get_checkpointer(), [True], []
++    real_put, real_codes = saver.aput, b._watch_codes
++
++    def stored():  # a read leaves an empty entry
++        return any(rows for namespaces in saver.storage.values() for rows in namespaces.values())
++
++    async def put(*args, **kwargs):
++        if broken:
++            raise RuntimeError("synthetic")
++        return await real_put(*args, **kwargs)
++
++    async def deleted_meanwhile(watch, deadline):
++        seen.append((bool(b._thread_locks), stored(), bool(b._reply_saves), bool(b._unsaved_watches)))
++        broken.clear()
++        await b.delete_user_checkpoints(USER)
++        return await real_codes(watch, deadline)
++
++    monkeypatch.setattr(saver, "aput", put)
++    monkeypatch.setattr(b, "_watch_codes", deleted_meanwhile)
++    assert "graph_error" in (await _turn(b)).degraded
++    assert len(b._reply_saves) == 1
++    await _settled(b)
++    assert seen == [(False, False, False, False)]
++    assert not stored()
++
++
++@pytest.mark.asyncio
 +async def test_ws10_f1_a_deletion_that_fails_is_raised_and_can_be_repeated(monkeypatch):
 +    b = _builder(monkeypatch)
 +    for thread in ("a", "b"):
@@ -1515,7 +1755,7 @@ index 0000000..782ac49
 +    finally:
 +        reset_phi_codec()
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
-index 31c8c96..07278e8 100644
+index 31c8c96..b2002f6 100644
 --- a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 @@ -88,21 +88,33 @@ async def _turn(b, user, tid, message="hello there friend"):
@@ -1757,6 +1997,15 @@ index 31c8c96..07278e8 100644
      await h.aclose()
  
  
+@@ -448,7 +464,7 @@ async def test_mvp_066_a_turn_does_not_wait_long_for_a_connection(pg_migrated, c
+     async with h.pool.connection():
+         started = time.monotonic()
+         with pytest.raises(PoolTimeout):
+-            await h.saver.ahas_thread("t")
++            await h.saver.ahas_thread(_at("u", "t"))
+         assert time.monotonic() - started < 5
+     await h.aclose()
+ 
 @@ -592,7 +608,7 @@ async def test_mvp_066_a_turn_that_is_given_up_while_its_connection_is_checked_i
          await _within(10, _settled(short))
          assert step.cancelled() and user not in ran and not h.saver.lock.locked()
@@ -1775,6 +2024,20 @@ index 31c8c96..07278e8 100644
                  with pytest.raises((PoolTimeout, OperationalError)):
                      await _within(10, call)
      await asyncio.wait_for(_settled(b), 30)
+@@ -654,11 +670,11 @@ async def test_mvp_066_a_call_that_is_given_up_while_postgres_is_paused_ends(pg_
+     async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
+         started, call = time.monotonic(), None
+         if during == "statement":
+-            call = asyncio.create_task(h.saver.ahas_thread("a thread"))
++            call = asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
+             await waiting()
+         async with _paused(pg_migrated):
+             if call is None:
+-                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread("a thread"))
++                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
+             await asyncio.sleep(started + after - time.monotonic())
+             assert h.saver.lock.locked()
+             call.cancel()
 @@ -763,7 +779,7 @@ async def test_mvp_066_the_janitor_leaves_an_idle_thread_whose_user_is_back(monk
          turns.append(state)
          if len(turns) == 1:

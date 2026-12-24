@@ -119,7 +119,7 @@ index a559438..a85c30f 100644
  ### 11.9 Language coverage (provisional)
  
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
-index 49d6e69..74812e4 100644
+index 49d6e69..1f02dd3 100644
 --- a/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 +++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 @@ -1,6 +1,6 @@
@@ -130,7 +130,7 @@ index 49d6e69..74812e4 100644
  
  # E3 and E5
  
-@@ -176,3 +176,198 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
+@@ -176,3 +176,205 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
  from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.
  
  **The digest was renewed here, but the controller must still run the command after the join with E1/E2.** It now refuses when a file of the lint is saved while it runs: run it again then.
@@ -276,7 +276,7 @@ index 49d6e69..74812e4 100644
 +
 +## Closing round 3 (E1 and E2, 2026-12-24)
 +
-+**Status: DONE.** Worktree `wt/lexe1`, no git writes. Eight findings closed with the rule of the controller: an exclusion is a closed list that ends the statement, so anything that goes on after it pages; in
++**Status: DONE_WITH_CONCERNS** (TEST-2 needs `screen.py`). Worktree `wt/lexe1`, no git writes. Eight findings, seven closed and one recorded, with the rule of the controller: an exclusion is a closed list that ends the statement, so anything that goes on after it pages; in
 +doubt the text pages. Where this section differs from rounds 1 and 2, this one holds.
 +
 +| Finding | Change |
@@ -296,7 +296,9 @@ index 49d6e69..74812e4 100644
 +**Nothing dropped.** 47,361 texts (phrase set, every witness, every literal of the clinical tests, the new cells, every quiet text with its additions). Against round 2: 0 lower, 5,626 higher, no rule id lost.
 +Against the base commit `bbaf942`: 21 lower, all SI-END-IT-INTENT and all of them `_STOPS`; 0 others.
 +
-+**Mutations** (`cp -r` copy, only the rules of this class loaded): @MUT@
++**Mutations** (`cp -r` copy, only the rules of this class loaded): 84, all caught: each of the 16 bare ends set back to the shared end and taken out, both ends of the planned stop, the
++speaker's place and each opener, the meals put back, each denial put back, every new person word, list by list, the loose apostrophe, each adjective and each "put". Three were not caught at first; each has a
++text of its own now or (one, the opener for "I" alone) needed both spellings changed. The control shows the one known line (cell j.no_subject.r5, text 0, read by a rule outside this class).
 +
 +### Tests changed
 +
@@ -322,7 +324,12 @@ index 49d6e69..74812e4 100644
 +
 +### Regression
 +
-+@REG@
++- `tests/clinical`, all of it in four parts (`clinical.sh`, raised priority, load 20 to 38): **9,209 passed, 21 xfailed, 1 failed** of 9,231:
++  `test_no_exclusion_of_any_rule_holds_before_a_state_or_a_motive` found no text for the two exclusions of SI-END-IT-INTENT, because I had made the modal verb optional in `e_stop_there`. It is required now, and "i'll" stands on its own.
++- That edit changes no answer: level and rule ids are equal for all 47,361 texts. The whole suite ran again on the final lexicon, on a `cp -r` copy in three parts (YAML, digest and tests compared byte for byte with the worktree),
++  without the slowest speed test: 9,195 passed, 21 xfailed, 14 failed, all 14 in `test_lexicon_legacy_coverage.py` with FileNotFoundError, because the copy holds no `services/`. In the worktree, on the final files, that file and the new
++  test file: 517 passed, 21 xfailed; `test_no_pattern_slows_down_on_repeats_of_its_own_words`: 1 passed. So every test of `tests/clinical` is green on the final lexicon. No budget changed.
++- `tests/build/test_import_roots.py`, `tests/test_syntax_and_imports.py`: 68 passed, 1 xfailed.
 +
 +### Concerns
 +

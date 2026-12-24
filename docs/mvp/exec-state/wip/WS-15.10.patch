@@ -1,9 +1,821 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.10-report.md b/docs/mvp/exec-state/reports/WS-15.10-report.md
+new file mode 100644
+index 0000000..6534625
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.10-report.md
+@@ -0,0 +1,58 @@
++# WS-15.10 report: memory context through the IF-11 contract, forwarded obo token, cache per message (MVP-194, MVP-325)
++
++Base tree `5154db379779a60501aa8e386862b4f27085e8b4`; the head tree is `WS-15.10:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
++
++## Files
++- `services/therapy_service/src/infrastructure/context_assembler.py`: rewritten. The URL comes from `SERVICE_MEMORY_SERVICE_URL` (no default); one request in 1.5 s, no retries, no fallback calls; every failure is
++  `MemoryContext(unavailable=True)`; no request without `Authorization`; an answer for another user is refused; bounded LRU cache of copies; `pinned_context`. `MemoryServiceClient` and `enrich_conversation_history` are gone.
++- `services/therapy_service/src/domain/service.py`: one `assemble` per message with the outbound headers; the context goes to the LLM as `pinned_context`; an unavailable memory adds `memory_context_unavailable` once.
++  `_remove_session` and `_persist_session` are not touched.
++- `services/therapy_service/src/api.py`: `_outbound_headers` forwards the inbound token only when it is a SERVICE (obo) token.
++- `services/therapy_service/src/main.py`: strict without the URL raises `StartupDependencyError`; otherwise a warning and no memory context. The URL is no longer logged.
++- New: `services/therapy_service/tests/test_mvp_194_memory_context_contract.py` (53 cases; the brief's tests are in it).
++- Set-up only, every assertion kept: the fakes in `test_mvp_195_shared_lexicon_screen.py` and `test_mvp_098_risk_aware_fallback.py` follow the new assembler interface (its LLM fake keeps the pinned context in front of the history).
++- `infrastructure/__init__.py` and `runtime_fakes.py` needed no change.
++
++## RED (base code)
++51 failed, 2 passed. Causes: 37 `unexpected keyword argument 'transport'`; 9 strict boots without the URL went on to the next check (`LLM_PROVIDER must be bedrock`); 2 no `pinned_context`; the URL stayed
++`http://localhost:8005`; no `cache_max_entries`; development without the URL still built an assembler. The 2 that passed are guards (an explicit URL wins over the environment; the URL is not in the log).
++Because 37 cases share one cause, their proof is the mutation run.
++
++## GREEN
++- 53 passed. The first run had 2 failures of my own: the test's `X-Turn-ID` was no random UUID, so the middleware replaced it.
++- 51 mutations on a copy: 50 caught at once, 1 survived (`mru-evicted`); the LRU test was extended and catches it now. Unmutated control green before and after.
++- Outside the suite: the assembler against the real memory routes (in process) with real obo tokens: the own context is served, a token for another user gets 403 and `unavailable`.
++
++## Regression
++| Suite | Result |
++|---|---|
++| services/therapy_service/tests | 1053 passed, 1 xfailed (old), 1 failed: `test_danger_to_others_is_flagged` (known, lexicon) |
++| tests/contracts, test_therapy_flow.py, test_service_integration.py | 135 passed, 6 xfailed (`expected_failures.yaml`) |
++| tests/bootstrap/test_service_conformance.py | 21 passed |
++| lint gate, import roots, test_mvp_003_data_plane.py, test_phi_encryption_activation.py | 38 passed, 2 skipped |
++| ruff | the assembler and the new test are clean; the counts of the other files are unchanged |
++
++## Rulings (proposed; the three of the readiness section are applied)
++1. The cache key is `user:session:sha256(request body)[:16]`, not of the message alone - the same message with another token budget is another context - cost if wrong: one argument.
++2. Without a credential the cache is not served either - it holds PHI, and nothing would check the caller - cost if wrong: one more degraded turn.
++3. An answer whose `user_id` is not the requested one counts as unavailable - one more barrier against another user's context - cost if wrong: two lines.
++4. A request that runs while the cache is cleared is not cached - otherwise it brings an erased user's context back - cost if wrong: one counter.
++5. Invalid `THERAPY_CONTEXT_*` values now stop the boot instead of switching the memory context off silently - cost if wrong: one `try`.
++
++## Concerns
++1. The pinned message has the role `system`, as the brief asks, and memory's text quotes the user: known facts, stored turns and the **current message** itself (`[Current Message]`), after a second `[System]` prompt.
++   Memory keeps stored text on one line, so it cannot write a header, but the user's words still arrive with system authority, and the message is in the prompt twice.
++2. Memory selects turns by its own session id. Therapy sends the therapy session id, which WS-11.9 stores apart from the chat's session, so the context will hold facts, the last summary and the crisis history, but no turns
++   of the chat. I read this in the code and the WS-11.9 brief; it was so before this task too.
++3. A user who calls therapy directly with an ACCESS token gets `memory_context_unavailable` on every turn (IF-04, readiness ruling 1).
++
++## Hand-offs
++1. **WS-15.13:** call `ContextAssembler.clear_cache(user_id=...)` in the erasure (`_drop_cached_user_data`). It also stops running requests from filling the cache. Not called today; an entry is dropped at the first message after 60 s.
++2. **WS-03.15:** retire `THERAPY_CONTEXT_MEMORY_SERVICE_URL` (compose line 616, `env-contract.yaml` line 659); therapy does not read it any more.
++3. **WS-17 (memory context):** a way to ask for the context without `[System]` and `[Current Message]`, or with the quoted user text apart (concern 1).
++4. **WS-11.9:** decide whether therapy should get the chat's session id for the memory call (concern 2).
++5. **WS-17.18:** the consumer half of `therapy__memory` passes.
++6. Can be ticked: the hand-offs from WS-09.6 (`pinned_context`; see concern 1) and WS-15.4 (outage hidden by the fallback). The WS-16.7 line about session keys belongs to WS-15.9 and its closing round; nothing of it is in this task.
++
++## Not verified
++- A full stack or Docker, a real LLM call, a real slow memory service (the limits ran on a mock transport), `mypy`.
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index 280e526..16ccc4d 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -17,7 +17,10 @@ from .schemas import (
+     SessionStateDTO, TreatmentPlanDTO,
+ )
+ 
++from solace_common.request_context import get_correlation_headers
++
+ # Authentication dependencies from shared security library
++from solace_security.auth import TokenType
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+@@ -27,6 +30,7 @@ from solace_security.middleware import (
+     require_roles,
+     require_permissions,
+ )
++from solace_security.service_auth import forwarded_auth_headers
+ 
+ 
+ logger = structlog.get_logger(__name__)
+@@ -53,6 +57,13 @@ def _turn_id(request: Request) -> UUID:
+     return uuid4()
+ 
+ 
++def _outbound_headers(request: Request, current_user: AuthenticatedUser) -> dict[str, str]:
++    """Headers for the memory call: the inbound obo token is forwarded, a user's own access token never is (IF-04)."""
++    if current_user.token_type == TokenType.SERVICE:
++        return forwarded_auth_headers(request)
++    return get_correlation_headers()
++
++
+ @router.post("/sessions/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
+ async def start_session(
+     request: SessionStartRequest,
+@@ -151,6 +162,7 @@ async def process_message(
+             message=request.message,
+             conversation_history=request.conversation_history,
+             turn_id=_turn_id(http_request),
++            outbound_headers=_outbound_headers(http_request, current_user),
+         )
+ 
+         if result.safety_alerts:
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index ab56192..65faf85 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -534,7 +534,7 @@ class TherapyOrchestrator(ServiceBase):
+             message: User message
+             conversation_history: Conversation context
+             turn_id: Correlation id of the turn's crisis event; a new one when missing
+-            outbound_headers: Headers for calls to other services (not used before WS-15.10)
++            outbound_headers: Headers for the call to the memory service; without ``Authorization`` it is not made
+             locale: Locale of the user's access token (D-29); None means en-US
+ 
+         Returns:
+@@ -609,20 +609,26 @@ class TherapyOrchestrator(ServiceBase):
+         if not await self._persist_session(session, timeout=time_left()):
+             degraded.append(SESSION_PERSIST_FAILED)
+ 
+-        # Assemble context from Memory Service if enabled
+-        enriched_history = conversation_history
++        # Assemble context from Memory Service if enabled; the turn goes on without it
++        pinned_context: list[dict[str, str]] = []
+         if self._settings.enable_context_assembly and self._context_assembler:
+             try:
+-                enriched_history = await _within(
+-                    self._assemble_history(session_id, user_id, message, conversation_history),
++                memory_context = await _within(
++                    self._context_assembler.assemble(
++                        user_id=user_id, session_id=session_id, current_message=message, headers=outbound_headers
++                    ),
+                     timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
+                 )
+-                self._stats["context_assembly_success"] += 1
++                pinned_context = self._context_assembler.pinned_context(memory_context)
++                memory_available = not memory_context.unavailable
+             except Exception as e:
+                 logger.warning("context_assembly_failed", error_type=type(e).__name__, session_id=str(session_id))
++                memory_available = False
++            if memory_available:
++                self._stats["context_assembly_success"] += 1
++            else:
+                 self._stats["context_assembly_fallback"] += 1
+                 degraded.append(MEMORY_CONTEXT_UNAVAILABLE)
+-                # Continue with original conversation history
+ 
+         try:
+             treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
+@@ -650,7 +656,7 @@ class TherapyOrchestrator(ServiceBase):
+             session=session,
+             message=message,
+             treatment_plan=treatment_plan,
+-            conversation_history=enriched_history,
++            conversation_history=conversation_history,
+         )
+ 
+         technique = technique_result.get("technique")
+@@ -659,7 +665,8 @@ class TherapyOrchestrator(ServiceBase):
+             message=message,
+             technique=technique,
+             treatment_plan=treatment_plan,
+-            conversation_history=enriched_history,
++            conversation_history=conversation_history,
++            pinned_context=pinned_context,
+             locale=resolved_locale,
+             time_left=time_left,
+         )
+@@ -822,33 +829,6 @@ class TherapyOrchestrator(ServiceBase):
+         for category in sorted(screen.categories):
+             self._session_manager.update_state(session.session_id, {"safety_flags": category})
+ 
+-    async def _assemble_history(
+-        self,
+-        session_id: UUID,
+-        user_id: UUID,
+-        message: str,
+-        conversation_history: list[dict[str, str]],
+-    ) -> list[dict[str, str]]:
+-        """Fetch the memory context and return the history enriched with it (the caller bounds the time)."""
+-        memory_context = await self._context_assembler.assemble(
+-            user_id=user_id,
+-            session_id=session_id,
+-            current_message=message,
+-        )
+-        enriched_history = await self._context_assembler.enrich_conversation_history(
+-            user_id=user_id,
+-            session_id=session_id,
+-            conversation_history=conversation_history,
+-            current_message=message,
+-        )
+-        logger.debug(
+-            "context_assembled_for_message",
+-            session_id=str(session_id),
+-            total_tokens=memory_context.total_tokens if memory_context else 0,
+-            assembly_time_ms=memory_context.assembly_time_ms if memory_context else 0,
+-        )
+-        return enriched_history
+-
+     async def _publish_crisis(
+         self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
+     ) -> list[str]:
+@@ -921,6 +901,7 @@ class TherapyOrchestrator(ServiceBase):
+         technique: TechniqueDTO | None,
+         treatment_plan: TreatmentPlanDTO,
+         conversation_history: list[dict[str, str]],
++        pinned_context: list[dict[str, str]],
+         locale: str,
+         time_left: Callable[[], float],
+     ) -> tuple[str, str | None, bool]:
+@@ -928,7 +909,8 @@ class TherapyOrchestrator(ServiceBase):
+         Generate therapeutic response using LLM with fallback to templates.
+ 
+         Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
+-        safety check-in. The LLM gets the ``time_left()`` of the turn. The fallback of a session at ELEVATED
++        safety check-in. The LLM gets the memory context as ``pinned_context``, which is never trimmed (IF-15),
++        and the ``time_left()`` of the turn. The fallback of a session at ELEVATED
+         or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
+         """
+         error_type = None
+@@ -949,6 +931,7 @@ class TherapyOrchestrator(ServiceBase):
+                     system_prompt=system_prompt,
+                     user_message=message,
+                     conversation_history=conversation_history,
++                    pinned_context=pinned_context,
+                     context=context,
+                     service_name="therapy_service",
+                     metadata={
+diff --git a/services/therapy_service/src/infrastructure/context_assembler.py b/services/therapy_service/src/infrastructure/context_assembler.py
+index 4f9b9d1..c940840 100644
+--- a/services/therapy_service/src/infrastructure/context_assembler.py
++++ b/services/therapy_service/src/infrastructure/context_assembler.py
+@@ -1,15 +1,21 @@
+ """
+ Solace-AI Therapy Service - Context Assembly.
+-Fetches and assembles context from Memory Service for enriched therapeutic responses.
++Fetches the memory context of a turn from the Memory Service (IF-11) with the credential of the inbound request.
+ """
+ from __future__ import annotations
+-from dataclasses import dataclass, field
+-from datetime import datetime, timezone
++
++import hashlib
++import json
++import time
++from collections import OrderedDict
++from collections.abc import Mapping
++from dataclasses import dataclass, field, replace
+ from typing import Any
+ from uuid import UUID
++
+ import httpx
+ import structlog
+-from pydantic import Field
++from pydantic import AliasChoices, BaseModel, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ logger = structlog.get_logger(__name__)
+@@ -17,14 +23,17 @@ logger = structlog.get_logger(__name__)
+ 
+ class ContextAssemblerSettings(BaseSettings):
+     """Configuration for context assembly."""
+-    memory_service_url: str = Field(default="http://localhost:8005")
+-    timeout_seconds: float = Field(default=10.0, ge=1.0, le=30.0)
+-    max_retries: int = Field(default=2, ge=0, le=5)
++    # The peer URL that every service reads; this class's own prefix does not apply to it. Empty: not configured.
++    memory_service_url: str = Field(
++        default="",
++        validation_alias=AliasChoices("SERVICE_MEMORY_SERVICE_URL", "memory_service_url"),
++    )
++    timeout_seconds: float = Field(default=1.5, ge=1.0, le=30.0)
+     default_token_budget: int = Field(default=4000, ge=1000, le=16000)
+     include_safety_context: bool = Field(default=True)
+     include_therapeutic_context: bool = Field(default=True)
+-    fallback_on_error: bool = Field(default=True)
+     cache_ttl_seconds: int = Field(default=60)
++    cache_max_entries: int = Field(default=256, ge=1)
+     model_config = SettingsConfigDict(
+         env_prefix="THERAPY_CONTEXT_",
+         env_file=".env",
+@@ -34,184 +43,74 @@ class ContextAssemblerSettings(BaseSettings):
+ 
+ @dataclass
+ class MemoryContext:
+-    """Assembled memory context for therapy session."""
+-    user_profile: dict[str, Any] = field(default_factory=dict)
+-    conversation_summary: str = ""
+-    relevant_memories: list[dict[str, Any]] = field(default_factory=list)
+-    therapeutic_history: dict[str, Any] = field(default_factory=dict)
+-    safety_context: dict[str, Any] = field(default_factory=dict)
++    """Assembled memory context for one message. ``unavailable``: memory gave no usable answer."""
++    assembled_context: str = field(default="", repr=False)  # PHI
+     total_tokens: int = 0
++    sources: list[str] = field(default_factory=list)
++    retrieval_count: int = 0
+     assembly_time_ms: float = 0.0
+     from_cache: bool = False
++    unavailable: bool = False
+ 
+     def to_prompt_context(self) -> str:
+-        """Convert to a formatted context string for LLM prompt."""
+-        parts = []
+-
+-        if self.user_profile:
+-            parts.append("## User Profile")
+-            if self.user_profile.get("name"):
+-                parts.append(f"Name: {self.user_profile.get('name')}")
+-            if self.user_profile.get("preferences"):
+-                parts.append(f"Preferences: {self.user_profile.get('preferences')}")
+-
+-        if self.therapeutic_history:
+-            parts.append("\n## Therapeutic History")
+-            if self.therapeutic_history.get("sessions_completed"):
+-                parts.append(f"Sessions completed: {self.therapeutic_history.get('sessions_completed')}")
+-            if self.therapeutic_history.get("techniques_used"):
+-                parts.append(f"Techniques practiced: {', '.join(self.therapeutic_history.get('techniques_used', []))}")
+-            if self.therapeutic_history.get("key_themes"):
+-                parts.append(f"Key themes: {', '.join(self.therapeutic_history.get('key_themes', []))}")
+-            if self.therapeutic_history.get("progress_notes"):
+-                parts.append(f"Progress: {self.therapeutic_history.get('progress_notes')}")
+-
+-        if self.conversation_summary:
+-            parts.append(f"\n## Recent Conversation Summary\n{self.conversation_summary}")
+-
+-        if self.relevant_memories:
+-            parts.append("\n## Relevant Past Interactions")
+-            for i, memory in enumerate(self.relevant_memories[:5], 1):
+-                content = memory.get("content", "")[:200]  # Truncate long memories
+-                parts.append(f"{i}. {content}")
+-
+-        if self.safety_context and self.safety_context.get("alerts"):
+-            parts.append("\n## Safety Alerts")
+-            for alert in self.safety_context.get("alerts", []):
+-                parts.append(f"- {alert}")
+-
+-        return "\n".join(parts) if parts else ""
++        """The context text for the LLM prompt."""
++        return self.assembled_context
+ 
+     def to_dict(self) -> dict[str, Any]:
+         """Convert to dictionary."""
+         return {
+-            "user_profile": self.user_profile,
+-            "conversation_summary": self.conversation_summary,
+-            "relevant_memories": self.relevant_memories,
+-            "therapeutic_history": self.therapeutic_history,
+-            "safety_context": self.safety_context,
++            "assembled_context": self.assembled_context,
+             "total_tokens": self.total_tokens,
++            "sources": list(self.sources),
++            "retrieval_count": self.retrieval_count,
+             "assembly_time_ms": self.assembly_time_ms,
+             "from_cache": self.from_cache,
++            "unavailable": self.unavailable,
+         }
+ 
+ 
+-class MemoryServiceClient:
+-    """HTTP client for Memory Service communication."""
+-
+-    def __init__(self, settings: ContextAssemblerSettings) -> None:
+-        self._settings = settings
+-        self._base_url = settings.memory_service_url.rstrip("/")
+-
+-    async def assemble_context(
+-        self,
+-        user_id: UUID,
+-        session_id: UUID,
+-        current_message: str,
+-        token_budget: int | None = None,
+-        retrieval_query: str | None = None,
+-        priority_topics: list[str] | None = None,
+-    ) -> dict[str, Any]:
+-        """Assemble context from Memory Service."""
+-        url = f"{self._base_url}/api/v1/memory/context"
+-        payload = {
+-            "user_id": str(user_id),
+-            "session_id": str(session_id),
+-            "current_message": current_message,
+-            "token_budget": token_budget or self._settings.default_token_budget,
+-            "include_safety_context": self._settings.include_safety_context,
+-            "include_therapeutic_context": self._settings.include_therapeutic_context,
+-            "retrieval_query": retrieval_query,
+-            "priority_topics": priority_topics or [],
+-        }
+-
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            for attempt in range(self._settings.max_retries + 1):
+-                try:
+-                    response = await client.post(url, json=payload)
+-                    response.raise_for_status()
+-                    return response.json()
+-                except httpx.HTTPStatusError as e:
+-                    logger.warning(
+-                        "memory_service_http_error",
+-                        status_code=e.response.status_code,
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-                except httpx.RequestError as e:
+-                    logger.warning(
+-                        "memory_service_request_error",
+-                        error=str(e),
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-        raise RuntimeError("Memory service request failed after retries")
+-
+-    async def get_user_profile(self, user_id: UUID) -> dict[str, Any]:
+-        """Get user profile from Memory Service."""
+-        url = f"{self._base_url}/api/v1/memory/profile/{user_id}"
+-
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            try:
+-                response = await client.get(url)
+-                response.raise_for_status()
+-                return response.json()
+-            except (httpx.HTTPStatusError, httpx.RequestError) as e:
+-                logger.warning("get_user_profile_failed", error=str(e))
+-                return {}
+-
+-    async def retrieve_memories(
+-        self,
+-        user_id: UUID,
+-        query: str,
+-        limit: int = 5,
+-        tiers: list[str] | None = None,
+-    ) -> list[dict[str, Any]]:
+-        """Retrieve relevant memories from Memory Service."""
+-        url = f"{self._base_url}/api/v1/memory/retrieve"
+-        payload = {
+-            "user_id": str(user_id),
+-            "query": query,
+-            "limit": limit,
+-            "tiers": tiers or ["EPISODIC", "SEMANTIC"],
+-        }
+-
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            try:
+-                response = await client.post(url, json=payload)
+-                response.raise_for_status()
+-                data = response.json()
+-                return data.get("records", [])
+-            except (httpx.HTTPStatusError, httpx.RequestError) as e:
+-                logger.warning("retrieve_memories_failed", error=str(e))
+-                return []
++class _MemoryReply(BaseModel):
++    """What therapy reads of memory's ``ContextAssemblyResponse``."""
++    user_id: UUID
++    assembled_context: str
++    total_tokens: int
++    sources_used: list[str]
++    retrieval_count: int
+ 
+ 
+ class ContextAssembler:
+     """
+-    Assembles rich context for therapy sessions from Memory Service.
++    Fetches the context of a message from the Memory Service.
+ 
+-    Retrieves user profiles, conversation history, therapeutic context,
+-    and relevant memories to provide comprehensive context for response generation.
++    One request per message, without retries: the turn waits for it. Every failure gives an ``unavailable``
++    context, never an exception. The contexts used last are kept for a short time; they are PHI, so the cache is
++    bounded, its keys hold no text, and ``clear_cache`` forgets a user.
+     """
+ 
+-    def __init__(self, settings: ContextAssemblerSettings | None = None) -> None:
++    def __init__(
++        self,
++        settings: ContextAssemblerSettings | None = None,
++        *,
++        transport: httpx.AsyncBaseTransport | None = None,
++    ) -> None:
+         self._settings = settings or ContextAssemblerSettings()
+-        self._client = MemoryServiceClient(self._settings)
+-        self._cache: dict[str, tuple[MemoryContext, datetime]] = {}
++        self._url = f"{self._settings.memory_service_url.strip().rstrip('/')}/api/v1/memory/context"
++        self._transport = transport
++        self._cache: OrderedDict[str, tuple[MemoryContext, float]] = OrderedDict()  # least recently used first
++        self._clears = 0  # a request that runs while the cache is cleared must not fill it again
+ 
+     async def assemble(
+         self,
++        *,
+         user_id: UUID,
+         session_id: UUID,
+         current_message: str,
+         token_budget: int | None = None,
+         priority_topics: list[str] | None = None,
++        headers: Mapping[str, str] | None = None,
+     ) -> MemoryContext:
+         """
+-        Assemble context for therapy session.
++        Fetch the context of ``current_message`` from the Memory Service.
+ 
+         Args:
+             user_id: User identifier
+@@ -219,147 +118,99 @@ class ContextAssembler:
+             current_message: Current user message
+             token_budget: Token limit for context
+             priority_topics: Topics to prioritize in retrieval
++            headers: Headers of the request; without ``Authorization`` nothing is sent and nothing is served
+ 
+         Returns:
+-            MemoryContext with assembled data
++            The caller's own copy of the context, ``unavailable`` when memory gave no usable answer
+         """
+-        start_time = datetime.now(timezone.utc)
+-
+-        # Check cache first
+-        cache_key = f"{user_id}:{session_id}"
++        headers = headers or {}
++        if not any(name.lower() == "authorization" and value.strip() for name, value in headers.items()):
++            logger.warning("memory_context_unavailable", reason="no_authorization")
++            return MemoryContext(unavailable=True)
++        payload = {
++            "user_id": str(user_id),
++            "session_id": str(session_id),
++            "current_message": current_message,
++            "token_budget": token_budget or self._settings.default_token_budget,
++            "include_safety_context": self._settings.include_safety_context,
++            "include_therapeutic_context": self._settings.include_therapeutic_context,
++            "retrieval_query": current_message,
++            "priority_topics": priority_topics or [],
++        }
++        # Of the whole request: the same message with another budget is another context.
++        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
++        cache_key = f"{user_id}:{session_id}:{digest}"
++        started = time.monotonic()
++        self._drop_expired(started)
+         if cache_key in self._cache:
+-            cached_context, cached_at = self._cache[cache_key]
+-            cache_age = (start_time - cached_at).total_seconds()
+-            if cache_age < self._settings.cache_ttl_seconds:
+-                cached_context.from_cache = True
+-                logger.debug("context_from_cache", user_id=str(user_id), age_seconds=cache_age)
+-                return cached_context
++            self._cache.move_to_end(cache_key)
++            return self._copy(self._cache[cache_key][0], from_cache=True)
+ 
++        clears = self._clears
+         try:
+-            # Fetch full assembled context from Memory Service
+-            context_data = await self._client.assemble_context(
+-                user_id=user_id,
+-                session_id=session_id,
+-                current_message=current_message,
+-                token_budget=token_budget,
+-                retrieval_query=current_message,
+-                priority_topics=priority_topics,
+-            )
+-
+-            memory_context = MemoryContext(
+-                user_profile=context_data.get("user_profile", {}),
+-                conversation_summary=context_data.get("assembled_context", ""),
+-                relevant_memories=context_data.get("sources_used", []),
+-                therapeutic_history=context_data.get("therapeutic_context", {}),
+-                safety_context=context_data.get("safety_context", {}),
+-                total_tokens=context_data.get("total_tokens", 0),
+-            )
+-
++            reply = await self._request(payload, headers)
++            if reply.user_id != user_id:
++                raise ValueError("the context belongs to another user")
+         except Exception as e:
+-            logger.warning("context_assembly_failed", error=str(e))
+-            if self._settings.fallback_on_error:
+-                memory_context = await self._fallback_assembly(user_id, session_id, current_message)
+-            else:
+-                raise
+-
+-        elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+-        memory_context.assembly_time_ms = elapsed_ms
+-
+-        # Cache the result
+-        self._cache[cache_key] = (memory_context, start_time)
+-
++            # The type and the status only: an error can quote the message or the context.
++            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
++            logger.warning("memory_context_unavailable", reason="request_failed", error_type=type(e).__name__,
++                           status_code=status)
++            return MemoryContext(unavailable=True)
++
++        context = MemoryContext(
++            assembled_context=reply.assembled_context,
++            total_tokens=reply.total_tokens,
++            sources=reply.sources_used,
++            retrieval_count=reply.retrieval_count,
++            assembly_time_ms=(time.monotonic() - started) * 1000,
++        )
++        if clears == self._clears:
++            self._cache[cache_key] = (self._copy(context), started)
++            while len(self._cache) > self._settings.cache_max_entries:
++                self._cache.popitem(last=False)
+         logger.info(
+             "context_assembled",
+             user_id=str(user_id),
+-            total_tokens=memory_context.total_tokens,
+-            assembly_time_ms=elapsed_ms,
++            total_tokens=context.total_tokens,
++            assembly_time_ms=context.assembly_time_ms,
+         )
+-
+-        return memory_context
+-
+-    async def _fallback_assembly(
+-        self,
+-        user_id: UUID,
+-        session_id: UUID,
+-        current_message: str,
+-    ) -> MemoryContext:
+-        """
+-        Fallback context assembly when Memory Service is unavailable.
+-
+-        Provides minimal context to allow therapy session to continue.
+-        """
+-        logger.warning("using_fallback_context_assembly", user_id=str(user_id))
+-
+-        # Try to get user profile separately
+-        profile = await self._client.get_user_profile(user_id)
+-
+-        # Try to retrieve some relevant memories
+-        memories = await self._client.retrieve_memories(
+-            user_id=user_id,
+-            query=current_message,
+-            limit=3,
+-        )
+-
+-        return MemoryContext(
+-            user_profile=profile if profile else {},
+-            conversation_summary="",
+-            relevant_memories=memories,
+-            therapeutic_history={},
+-            safety_context={},
+-            total_tokens=0,
+-        )
+-
+-    async def enrich_conversation_history(
+-        self,
+-        user_id: UUID,
+-        session_id: UUID,
+-        conversation_history: list[dict[str, str]],
+-        current_message: str,
+-    ) -> list[dict[str, str]]:
+-        """
+-        Enrich conversation history with relevant memory context.
+-
+-        Prepends relevant context to conversation history for better
+-        therapeutic responses.
+-
+-        Args:
+-            user_id: User identifier
+-            session_id: Session identifier
+-            conversation_history: Existing conversation
+-            current_message: Current user message
+-
+-        Returns:
+-            Enriched conversation history with context prepended
+-        """
+-        context = await self.assemble(
+-            user_id=user_id,
+-            session_id=session_id,
+-            current_message=current_message,
+-        )
+-
+-        prompt_context = context.to_prompt_context()
+-        if not prompt_context:
+-            return conversation_history
+-
+-        # Prepend context as a system message
+-        enriched = [
+-            {"role": "system", "content": f"[User Context]\n{prompt_context}"}
+-        ]
+-        enriched.extend(conversation_history)
+-
+-        return enriched
++        return context
++
++    async def _request(self, payload: dict[str, Any], headers: Mapping[str, str]) -> _MemoryReply:
++        """Post the ``ContextAssemblyRequest`` once; raises on every answer that is not a usable 2xx."""
++        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, transport=self._transport) as client:
++            response = await client.post(self._url, json=payload, headers=headers)
++        response.raise_for_status()  # a redirect raises too: the credential goes to one host only
++        return _MemoryReply.model_validate_json(response.content)
++
++    def _drop_expired(self, now: float) -> None:
++        """Drop every entry that is older than the time to live."""
++        ttl = self._settings.cache_ttl_seconds
++        for key in [key for key, (_, stored_at) in self._cache.items() if now - stored_at >= ttl]:
++            del self._cache[key]
++
++    @staticmethod
++    def _copy(context: MemoryContext, **changes: Any) -> MemoryContext:
++        return replace(context, sources=list(context.sources), **changes)
++
++    @staticmethod
++    def pinned_context(context: MemoryContext) -> list[dict[str, str]]:
++        """The context as messages for ``generate(..., pinned_context=...)``; none for an empty or missing context."""
++        text = "" if context.unavailable else context.to_prompt_context()
++        return [{"role": "system", "content": f"[User Context]\n{text}"}] if text.strip() else []
+ 
+     def clear_cache(self, user_id: UUID | None = None, session_id: UUID | None = None) -> None:
+-        """Clear context cache."""
++        """Clear context cache: of a user's session, of a user, or all of it."""
++        self._clears += 1
+         if user_id and session_id:
+-            cache_key = f"{user_id}:{session_id}"
+-            self._cache.pop(cache_key, None)
++            prefix = f"{user_id}:{session_id}:"
+         elif user_id:
+-            keys_to_remove = [k for k in self._cache if k.startswith(f"{user_id}:")]
+-            for key in keys_to_remove:
+-                del self._cache[key]
++            prefix = f"{user_id}:"
+         else:
+-            self._cache.clear()
++            prefix = ""
++        for key in [key for key in self._cache if key.startswith(prefix)]:
++            del self._cache[key]
+ 
+ 
+ # Module-level singleton
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index 9729e65..5f2bd27 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -104,7 +104,8 @@ async def build_therapy_components(
+     """Compose the therapy service from the runtime's clients and register its checks and stops.
+ 
+     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
+-    closes Redis. In a strict environment a missing Redis client, event plane or erasure wiring is fatal.
++    closes Redis. In a strict environment a missing Redis client, event plane, memory service URL or erasure
++    wiring is fatal.
+     """
+     from .domain.homework import HomeworkManager, HomeworkManagerSettings
+     from .domain.progress import ProgressTracker, ProgressTrackerSettings
+@@ -112,6 +113,7 @@ async def build_therapy_components(
+     from .domain.session_manager import SessionManager, SessionManagerSettings
+     from .domain.technique_selector import TechniqueSelector, TechniqueSelectorSettings
+     from .domain.treatment_planner import TreatmentPlanner, TreatmentPlannerSettings
++    from .infrastructure.context_assembler import ContextAssembler, ContextAssemblerSettings
+     from .infrastructure.gdpr import build_user_data_erasure
+     from .infrastructure.redis_session_repository import build_session_store
+     from .infrastructure.repository import create_unit_of_work
+@@ -130,6 +132,17 @@ async def build_therapy_components(
+             "events", "therapy crisis events require the event plane in strict environments"
+         )
+ 
++    context_assembler = None
++    context_settings = ContextAssemblerSettings()
++    if context_settings.memory_service_url.strip():
++        context_assembler = ContextAssembler(context_settings)
++    elif strict or is_strict_environment():
++        raise StartupDependencyError(
++            "memory", "therapy memory context requires SERVICE_MEMORY_SERVICE_URL in strict environments"
++        )
++    else:
++        logger.warning("memory_context_disabled", reason="SERVICE_MEMORY_SERVICE_URL is not set")
++
+     # Load the crisis lexicon now: the first message must not wait for it, and a broken lexicon stops
+     # the boot (LexiconError). In a thread, because it takes seconds and the event plane is running.
+     await asyncio.to_thread(screen_text, "warm up")
+@@ -141,15 +154,6 @@ async def build_therapy_components(
+     runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
+     event_bus = EventBus()
+ 
+-    context_assembler = None
+-    try:
+-        from .infrastructure.context_assembler import ContextAssembler, ContextAssemblerSettings
+-        context_settings = ContextAssemblerSettings()
+-        context_assembler = ContextAssembler(context_settings)
+-        logger.info("context_assembler_initialized", memory_service_url=context_settings.memory_service_url)
+-    except Exception as e:
+-        logger.warning("context_assembler_init_failed", error=str(e))
+-
+     # MVP-191: strict raises instead of falling back to in-memory repositories.
+     unit_of_work = create_unit_of_work(environment=settings.environment, codec=runtime.phi_codec)
+     memory_not_ready = (
+diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
+index 5252cce..7c1979d 100644
+--- a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
++++ b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
+@@ -19,6 +19,7 @@ from services.therapy_service.src.domain.service import (
+ )
+ from services.therapy_service.src.domain.session_manager import SessionManager
+ from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.context_assembler import MemoryContext
+ from services.therapy_service.src.schemas import (
+     RiskLevel,
+     SessionPhase,
+@@ -212,9 +213,10 @@ async def test_mvp_098_an_escalation_during_the_turn_reaches_the_fallback(when)
+         async def assemble(self, **kwargs):
+             if when == "memory":
+                 escalate()
++            return MemoryContext()
+ 
+-        async def enrich_conversation_history(self, **kwargs):
+-            return kwargs["conversation_history"]
++        def pinned_context(self, context):
++            return []
+ 
+     class _LLM(_LLMRecording):
+         async def generate(self, **kwargs):
 diff --git a/services/therapy_service/tests/test_mvp_194_memory_context_contract.py b/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
 new file mode 100644
-index 0000000..d757b68
+index 0000000..0e95290
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,433 @@
 +"""MVP-194 / MVP-325: therapy calls memory with the right URL, credential and schema, and caches per message."""
 +from __future__ import annotations
 +
@@ -17,22 +829,29 @@ index 0000000..d757b68
 +import pytest
 +import structlog
 +
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.service import (
++    TherapyOrchestrator,
++    TherapyOrchestratorSettings,
++)
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.context_assembler import (
++    ContextAssembler,
++    ContextAssemblerSettings,
++    MemoryContext,
++)
++from services.therapy_service.src.main import (
++    TherapyServiceAppSettings,
++    build_therapy_components,
++    create_application,
++)
++from services.therapy_service.src.schemas import SessionPhase
++from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
 +from solace_clinical import screen_text
 +from solace_infrastructure.runtime import StartupDependencyError
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
-+from services.therapy_service.src import api as therapy_api
-+from services.therapy_service.src.domain.service import TherapyOrchestrator, TherapyOrchestratorSettings
-+from services.therapy_service.src.domain.session_manager import SessionManager
-+from services.therapy_service.src.domain.technique_selector import TechniqueSelector
-+from services.therapy_service.src.infrastructure.context_assembler import (
-+    ContextAssembler, ContextAssemblerSettings, MemoryContext,
-+)
-+from services.therapy_service.src.main import (
-+    TherapyServiceAppSettings, build_therapy_components, create_application,
-+)
-+from services.therapy_service.src.schemas import SessionPhase
-+from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
 +
 +UID, SID, TURN = uuid4(), uuid4(), UUID("00000000-0000-4000-e000-000000000001")
 +HEADERS = {"Authorization": "Bearer obo-token", "X-Turn-ID": str(TURN)}
@@ -40,6 +859,7 @@ index 0000000..d757b68
 +        "token_breakdown": {}, "sources_used": ["tier_3_session"], "assembly_time_ms": 3, "retrieval_count": 1,
 +        "timestamp": "2026-10-18T00:00:00Z"}
 +URL = "http://memory-service:8005"
++ROUTE_TURN = str(uuid4())  # the middleware replaces an id that is no random UUID
 +PINNED = [{"role": "system", "content": "[User Context]\nUser prefers walks."}]
 +NORMAL = "Work was stressful this week"
 +MARK = "PHI-MARK"
@@ -208,9 +1028,9 @@ index 0000000..d757b68
 +async def test_mvp_325_the_entry_used_last_is_kept() -> None:
 +    memory = _Memory()
 +    asm = _assembler(memory, cache_max_entries=2)
-+    for message in ("a", "b", "a", "c", "a"):
++    for message in ("a", "b", "a", "c", "a", "c", "b"):
 +        await _assemble(asm, message)
-+    assert [json.loads(r.content)["current_message"] for r in memory.requests] == ["a", "b", "c"]
++    assert [json.loads(r.content)["current_message"] for r in memory.requests] == ["a", "b", "c", "b"]
 +
 +
 +async def test_mvp_325_a_caller_cannot_change_the_cached_context() -> None:
@@ -366,7 +1186,7 @@ index 0000000..d757b68
 +    body = {"session_id": str(sid), "user_id": str(UID), "message": NORMAL, "conversation_history": []}
 +    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
 +        return await client.post(f"/api/v1/therapy/sessions/{sid}/message", json=body,
-+                                 headers={"Authorization": "Bearer inbound-token", "X-Turn-ID": str(TURN)})
++                                 headers={"Authorization": "Bearer inbound-token", "X-Turn-ID": ROUTE_TURN})
 +
 +
 +async def test_mvp_194_route_forwards_the_obo_token() -> None:
@@ -375,7 +1195,7 @@ index 0000000..d757b68
 +    response = await _post(orch, sid, TokenType.SERVICE)
 +    assert response.status_code == 200 and response.json()["degraded"] == []
 +    [request] = memory.requests
-+    assert request.headers["Authorization"] == "Bearer inbound-token" and request.headers["X-Turn-ID"] == str(TURN)
++    assert request.headers["Authorization"] == "Bearer inbound-token" and request.headers["X-Turn-ID"] == ROUTE_TURN
 +    assert llm.calls[0]["pinned_context"] == PINNED
 +
 +
@@ -393,7 +1213,7 @@ index 0000000..d757b68
 +    response = await _post(orch, sid, TokenType.ACCESS)
 +    assert response.status_code == 200 and response.json()["degraded"] == ["memory_context_unavailable"]
 +    assert memory.requests == []
-+    assert "inbound-token" not in str(received) and received[0]["X-Turn-ID"] == str(TURN)
++    assert "inbound-token" not in str(received) and received[0]["X-Turn-ID"] == ROUTE_TURN
 +
 +
 +# ---- Startup ----
@@ -429,3 +1249,83 @@ index 0000000..d757b68
 +        components = await build_therapy_components(_runtime("test"), TherapyServiceAppSettings())
 +    assert isinstance(components.orchestrator._context_assembler, ContextAssembler)
 +    assert "hunter2" not in str(logs)
+diff --git a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+index fe52daf..170f8a4 100644
+--- a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
++++ b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+@@ -5,7 +5,6 @@ Crisis cases are parametrized by index, so no crisis text reaches a test id or a
+ from __future__ import annotations
+ 
+ import asyncio
+-from types import SimpleNamespace
+ from uuid import uuid4
+ 
+ import fakeredis.aioredis
+@@ -23,6 +22,7 @@ from services.therapy_service.src.domain.service import (
+ )
+ from services.therapy_service.src.domain.session_manager import SessionManager
+ from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.context_assembler import MemoryContext
+ from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
+ from services.therapy_service.src.schemas import SessionPhase
+ from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
+@@ -71,37 +71,36 @@ class _SlowAssembler:
+         self.calls += 1
+         await asyncio.sleep(30)
+ 
+-    async def enrich_conversation_history(self, **kwargs):
+-        return kwargs["conversation_history"]
+-
+ 
+ class _Assembler:
+-    """Assembles at once; ``enrich_error`` and ``enrich_delay`` make the second half fail."""
++    """Assembles at once; ``error`` and ``delay`` make it fail."""
+ 
+-    def __init__(self, enrich_error: Exception | None = None, enrich_delay: float = 0.0) -> None:
++    def __init__(self, error: Exception | None = None, delay: float = 0.0) -> None:
+         self.calls = 0
+-        self._enrich_error = enrich_error
+-        self._enrich_delay = enrich_delay
++        self._error = error
++        self._delay = delay
+ 
+     async def assemble(self, **kwargs):
+         self.calls += 1
+-        return SimpleNamespace(total_tokens=3, assembly_time_ms=1)
++        await asyncio.sleep(self._delay)
++        if self._error:
++            raise self._error
++        return MemoryContext(assembled_context="memory")
+ 
+-    async def enrich_conversation_history(self, **kwargs):
+-        await asyncio.sleep(self._enrich_delay)
+-        if self._enrich_error:
+-            raise self._enrich_error
+-        return [{"role": "system", "content": "memory"}, *kwargs["conversation_history"]]
++    def pinned_context(self, context):
++        return [{"role": "system", "content": context.assembled_context}]
+ 
+ 
+ class _LLM:
++    """Keeps the memory context and the history of each prompt, in the order in which the client sends them."""
++
+     is_available = True
+ 
+     def __init__(self) -> None:
+         self.histories: list = []
+ 
+     async def generate(self, **kwargs):
+-        self.histories.append(kwargs["conversation_history"])
++        self.histories.append([*kwargs["pinned_context"], *kwargs["conversation_history"]])
+         return "a reply"
+ 
+ 
+@@ -277,7 +276,7 @@ async def test_mvp_321_memory_io_is_bounded_on_normal_turns() -> None:
+     assert "memory_context_unavailable" in result.degraded
+ 
+ 
+-@pytest.mark.parametrize("assembler", [_Assembler(enrich_delay=30), _Assembler(enrich_error=RuntimeError("PHI-MARK"))],
++@pytest.mark.parametrize("assembler", [_Assembler(delay=30), _Assembler(error=RuntimeError("PHI-MARK"))],
+                          ids=["enrich_times_out", "enrich_fails"])
+ async def test_mvp_321_a_failed_enrich_falls_back_to_the_callers_history(assembler) -> None:
+     llm, history = _LLM(), [{"role": "user", "content": "hello"}]
