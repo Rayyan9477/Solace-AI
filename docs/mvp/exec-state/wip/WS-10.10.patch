@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
 new file mode 100644
-index 0000000..933982a
+index 0000000..0ffedc3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,94 @@
 +# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
 +
 +Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
@@ -73,16 +73,20 @@ index 0000000..933982a
 +1. **The database shows that a thread had a crisis.** `versions_seen` and `channel_versions` hold node names in clear, among them `branch:to:crisis_handler`, beside
 +   the thread id, and a WebSocket thread id contains the user id. Only a database login can read it. Needs an owner: neutral node names, or a keyed hash of the
 +   thread id.
-+2. With Postgres down, an ordinary turn ends in `graph_error`, by my reading of the code after some 6 s (two waits of 3 s; not measured). A crisis turn is still answered in under 3 s (tested).
++2. With Postgres down, an ordinary turn ends in `graph_error` after 6 s (two waits of 3 s; measured in fix round 1 with a paused container. Before that round it took
++   the whole turn timeout of 20 s). A crisis turn is still answered in under 3 s (tested).
 +3. A process that dies during a turn loses that turn's messages and a crisis watch that it started; the checkpoint is written at the end.
 +4. Until WS-11.7 (read in `api.py`, not tested here), a foreign thread id gives an empty 200 on `/history` instead of 403, and on `/chat` a new thread with the "unverified" code instead of a refusal.
-+   No text leaks.
++   No text leaks. **The owner's own thread is an empty 200 too** when the key is lost, the checkpoint is damaged or Postgres is down: `get_conversation_history` swallows
++   every exception. The in-memory saver could not fail like that, so this task makes the case reachable; `api.py` belongs to WS-11.7.
 +
 +## Hand-offs
 +
 +- Controller or WS-04.8: in `tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py` add synthetic `ENCRYPTION_MASTER_KEY`,
 +  `ENCRYPTION_KEY_ID` and `ENCRYPTION_SEARCH_HASH_SALT` to `_environment`, and `phi_codec` to `CRITICAL`.
-+- WS-11.7: use `get_thread_messages`; map `CheckpointAccessError` to the refusal of a foreign thread. It is not a `ValueError`. Never expose `delete_threads`.
++- WS-11.7: use `get_thread_messages`. Ask the thread registry first whose thread it is, and refuse a foreign thread there. After that check answer **every** failure of
++  the read (`CheckpointAccessError`, `PoolTimeout`, `psycopg.Error`) with a 5xx: never an empty 200, never "thread not found". The class cannot tell a foreign thread
++  from a lost key, because the cipher binds the owner. It is not a `ValueError`. Never expose `delete_threads`.
 +- WS-11.18: `delete_threads` needs no user, but `list_threads` does. It raises when a deletion fails and can be repeated.
 +- WS-10.15: a run now writes one checkpoint, at its end. `aupdate_state` writes another one, which the janitor prunes.
 +- WS-09.15: the adopter import is in place. WS-09.8: a retired key must stay for at least the TTL (30 days), and longer for threads in use, because nothing rewrites
@@ -96,10 +100,10 @@ index 0000000..933982a
 +- Two orchestrator processes on one thread: turns are serialized for each process only, as before.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 new file mode 100644
-index 0000000..d2b3636
+index 0000000..68bbeb1
 --- /dev/null
 +++ b/services/orchestrator_service/src/langgraph/checkpointer.py
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,495 @@
 +"""
 +Solace-AI Orchestrator Service - Durable LangGraph checkpoints (MVP-066).
 +
@@ -167,9 +171,6 @@ index 0000000..d2b3636
 +ANSWER_SECONDS = 12.0
 +# How long a connection may take to show that it is alive; the wait for a connection leaves time for another one.
 +CHECK_SECONDS = 1.0
-+# The pool waits twice as long after each failed attempt to connect. After this time it stops, and the next turn starts
-+# again at once; with the pool's own 300 s an outage would last up to twice as long for the turns.
-+RECONNECT_SECONDS = 3.0
 +_CONNECTION_DEFAULTS: dict[str, Any] = {
 +    "connect_timeout": 3,
 +    "keepalives": 1,
@@ -430,6 +431,8 @@ index 0000000..d2b3636
 +        max_size=max_pool_size,
 +        open=False,
 +        timeout=POOL_WAIT_SECONDS,
++        # The pool waits twice as long after each failed attempt to connect. After this time it stops, and the next turn
++        # starts again at once. With the default, 300 s, turns would go on failing for minutes after an outage.
 +        reconnect_timeout=open_timeout_seconds,
 +        check=_check_connection,
 +        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
@@ -437,7 +440,6 @@ index 0000000..d2b3636
 +    )
 +    try:
 +        await pool.open(wait=True, timeout=open_timeout_seconds)
-+        pool.reconnect_timeout = RECONNECT_SECONDS
 +        await _verify_schema(pool)
 +        serde = OwnerBoundEncryptedSerializer(PHICodecCipher(codec, strict=strict), strict=strict)
 +        return CheckpointerHandle(saver=OwnerBoundPostgresSaver(pool, serde=serde), pool=pool, durable=True)
@@ -500,14 +502,10 @@ index 0000000..d2b3636
 +_IDLE = "HAVING max((checkpoint->>'ts')::timestamptz) < now() - make_interval(days => %s)"
 +_FIND_IDLE_THREADS = f"SELECT thread_id FROM checkpoints GROUP BY thread_id {_IDLE}"  # noqa: S608 - a constant
 +_DELETE_IDLE_THREAD = f"""
-+WITH idle AS (
-+    SELECT thread_id FROM checkpoints WHERE thread_id = %s GROUP BY thread_id {_IDLE}
-+), gone AS (
-+    DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM idle) RETURNING thread_id
-+), blobs AS (
-+    DELETE FROM checkpoint_blobs WHERE thread_id IN (SELECT thread_id FROM idle)
-+), writes AS (
-+    DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM idle)
++WITH gone AS (
++    DELETE FROM checkpoints WHERE thread_id IN (
++        SELECT thread_id FROM checkpoints WHERE thread_id = %s GROUP BY thread_id {_IDLE}
++    ) RETURNING thread_id
 +) SELECT count(DISTINCT thread_id) AS deleted FROM gone"""  # noqa: S608 - a constant
 +_DELETE_OLD_CHECKPOINTS = """
 +WITH gone AS (
@@ -1519,10 +1517,10 @@ index 0000000..3210c6c
 +    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 new file mode 100644
-index 0000000..106dc15
+index 0000000..41e5300
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,697 @@
 +"""MVP-066: checkpoints are durable in Postgres, ciphertext at rest, owner-bound, erasable and pruned."""
 +from __future__ import annotations
 +
@@ -2029,6 +2027,14 @@ index 0000000..106dc15
 +    return result, time.monotonic() - started
 +
 +
++async def _within(seconds, work):
++    """The result of ``work``. Unlike ``wait_for`` it does not wait for a cancelled task, which can hang here."""
++    task = asyncio.ensure_future(work)
++    await asyncio.wait({task}, timeout=seconds)
++    assert task.done(), f"still running after {seconds} s"
++    return task.result()
++
++
 +async def test_mvp_066_a_silent_idle_connection_does_not_stop_the_other_threads(monkeypatch, pg_migrated, codec_env):
 +    """After a failover, or behind a NAT that forgot the connection. The server's timeouts do not help, nor do keepalives."""
 +    async with _Proxy(pg_migrated.dsn_app) as proxy:
@@ -2057,7 +2063,7 @@ index 0000000..106dc15
 +        assert after.degraded == [] and took < 17
 +        result, took = await stuck
 +        assert took < 17 and ("turn_timeout" if given_up else "checkpoint_unavailable") in result.degraded
-+        await asyncio.wait_for(_settled(b), 10)
++        await _within(10, _settled(b))
 +        assert not h.saver.lock.locked()
 +        await h.aclose()
 +
@@ -2074,10 +2080,8 @@ index 0000000..106dc15
 +            assert took < 12 and "graph_error" in result.degraded
 +        with acting_as_user(user):
 +            for call in (b.get_thread_messages(tid), b.delete_threads([tid]), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
-+                started = time.monotonic()
 +                with pytest.raises((PoolTimeout, OperationalError)):
-+                    await asyncio.wait_for(call, 12)
-+                assert time.monotonic() - started < 10
++                    await _within(10, call)
 +    finally:
 +        container.unpause()
 +    await asyncio.wait_for(_settled(b), 30)
@@ -2094,7 +2098,10 @@ index 0000000..106dc15
 +        assert "graph_error" in (await _turn(b, str(uuid4()), f"t-{uuid4()}")).degraded
 +        await asyncio.sleep(3)
 +        proxy.refuses = False
-+        assert (await _turn(b, str(uuid4()), f"t-{uuid4()}")).degraded == []
++        back = asyncio.get_running_loop().time() + 8
++        while (await _turn(b, str(uuid4()), f"t-{uuid4()}")).degraded:
++            assert asyncio.get_running_loop().time() < back
++        assert h.pool.reconnect_timeout == 10  # the longest pause is shorter
 +        await h.aclose()
 +
 +
@@ -2115,13 +2122,13 @@ index 0000000..106dc15
 +        h = await create_checkpointer(environment="production", conninfo=proxy.conninfo, codec=codec_env)
 +        janitor = CheckpointJanitor(h.pool, ttl_days=30)
 +        async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
-+            stuck = asyncio.create_task(_timed(janitor.run_once()))
++            stuck = asyncio.create_task(janitor.run_once())
 +            await waiting()
 +            proxy.silence()
 +            with pytest.raises(OperationalError) as cut:
-+                await asyncio.wait_for(stuck, 8)
++                await _within(8, stuck)
 +        assert not isinstance(cut.value, QueryCanceled)
-+        await asyncio.wait_for(janitor.run_once(), 8)
++        await _within(8, janitor.run_once())
 +        await h.aclose()
 +
 +

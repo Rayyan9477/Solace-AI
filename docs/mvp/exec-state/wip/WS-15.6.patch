@@ -106,7 +106,7 @@ index b5dd839..dd72428 100644
              "Would you like to talk about what's happening?"
          )
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index a818974..59b181f 100644
+index a818974..e1fe7ec 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -6,12 +6,14 @@ from __future__ import annotations
@@ -197,7 +197,7 @@ index a818974..59b181f 100644
              if session is not None:
                  # Hydrate the working cache so subsequent in-request mutations
                  # alias this same object.
-@@ -179,40 +220,34 @@ class TherapyOrchestrator(ServiceBase):
+@@ -179,40 +220,44 @@ class TherapyOrchestrator(ServiceBase):
              return session
          # Cache HIT: reconcile against the durable copy so we never act on a
          # stale session another worker has advanced.
@@ -228,21 +228,33 @@ index a818974..59b181f 100644
 -        escalation (``safety_flags`` + ``current_risk``) never durably records.
 -        Re-raise so the API surfaces a 500 and the client/orchestrator retries —
 -        the crisis escalation must be durably recorded, never silently dropped."""
-+        On the CRISIS path (``crisis=True``) every failure is raised: ``_handle_crisis``
-+        is the one place that turns it into ``session_persist_failed``."""
++        On the CRISIS path (``crisis=True``) the write is given up after
++        ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` and every failure is raised: ``_handle_crisis``
++        is the one place that turns it into ``session_persist_failed``.
++
++        A write that broke, or whose caller went away, takes the cached version back: the store
++        raises it before the write is confirmed. With a version that Redis does not have, the next
++        save would overwrite another worker's write of that same version without a merge. A version
++        that is too low is safe: it leads to an adoption or a conflict, and both merge."""
          if self._session_store is None or session is None:
 -            return
 -        from ..infrastructure.redis_session_repository import SessionPersistConflict
 +            return True
++        version = session.version
          try:
-             await self._session_store.save_session_cas_merge(session)
+-            await self._session_store.save_session_cas_merge(session)
 -        except SessionPersistConflict:
-+        except Exception as e:
-             if crisis:
+-            if crisis:
 -                logger.error(
 -                    "session_persist_cas_exhausted_crisis",
 -                    session_id=str(session.session_id),
 -                )
++            save = self._session_store.save_session_cas_merge(session)
++            await (_within(save, CRISIS_SESSION_STORE_TIMEOUT_SECONDS) if crisis else save)
++        except BaseException as e:
++            # The lower of the two: ``version`` itself may hold the raise of a concurrent write that broke first.
++            session.version = min(session.version, version)
++            if crisis or not isinstance(e, Exception):
                  raise
 -            logger.error(
 -                "session_persist_cas_exhausted", session_id=str(session.session_id)
@@ -253,7 +265,7 @@ index a818974..59b181f 100644
  
      async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
          """Start new therapy session."""
-@@ -270,6 +305,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -270,6 +315,7 @@ class TherapyOrchestrator(ServiceBase):
          *,
          turn_id: UUID | None = None,
          outbound_headers: Mapping[str, str] | None = None,
@@ -261,7 +273,7 @@ index a818974..59b181f 100644
      ) -> TherapyMessageResult:
          """
          Process user message in therapy session.
-@@ -281,16 +317,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -281,16 +327,19 @@ class TherapyOrchestrator(ServiceBase):
              conversation_history: Conversation context
              turn_id: Correlation id of the turn's crisis event; a new one when missing
              outbound_headers: Headers for calls to other services (not used before WS-15.10)
@@ -281,7 +293,7 @@ index a818974..59b181f 100644
          # The page goes out before the session checks: none of them may lose it.
          degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
  
-@@ -304,7 +343,19 @@ class TherapyOrchestrator(ServiceBase):
+@@ -304,7 +353,19 @@ class TherapyOrchestrator(ServiceBase):
          if not self._session_manager:
              return failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
  
@@ -302,7 +314,7 @@ index a818974..59b181f 100644
          if not session:
              return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
  
-@@ -314,11 +365,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -314,11 +375,12 @@ class TherapyOrchestrator(ServiceBase):
          self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
  
          self._apply_screen(session, screen)
@@ -318,7 +330,7 @@ index a818974..59b181f 100644
  
          # Assemble context from Memory Service if enabled
          enriched_history = conversation_history
-@@ -372,7 +424,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -372,7 +434,8 @@ class TherapyOrchestrator(ServiceBase):
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
          # _apply_screen) with CAS-merge. No-op when no durable store is configured.
@@ -328,7 +340,7 @@ index a818974..59b181f 100644
  
          processing_time_ms = int((time.perf_counter() - start_time) * 1000)
  
-@@ -513,25 +566,34 @@ class TherapyOrchestrator(ServiceBase):
+@@ -513,25 +576,34 @@ class TherapyOrchestrator(ServiceBase):
          return [CRISIS_EVENT_PUBLISH_FAILED]
  
      async def _handle_crisis(
@@ -359,7 +371,7 @@ index a818974..59b181f 100644
 +            # concurrent write can never clobber it. A failure must not cost the user the reply:
 +            # the crisis event is the durable record, and the next turn stores the session again.
 +            try:
-+                await _within(self._persist_session(session, crisis=True), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++                await self._persist_session(session, crisis=True)
 +            except Exception as e:
 +                logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
 +                degraded.append(SESSION_PERSIST_FAILED)
@@ -413,10 +425,10 @@ index 3756d59..98c8f5f 100644
              phase_order = [
 diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
 new file mode 100644
-index 0000000..2509ed8
+index 0000000..8bcaa32
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,521 @@
 +"""MVP-201 / MVP-095: the crisis reply reports the stored phase and is never lost to a session-store failure."""
 +from __future__ import annotations
 +
@@ -428,7 +440,6 @@ index 0000000..2509ed8
 +import httpx
 +import pytest
 +import structlog
-+from solace_clinical import crisis_resources, screen_text
 +
 +from services.therapy_service.src import api as therapy_api
 +from services.therapy_service.src.domain.response_generator import ResponseGenerator
@@ -436,11 +447,13 @@ index 0000000..2509ed8
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector
 +from services.therapy_service.src.infrastructure.redis_session_repository import (
-+    RedisSessionRepository, SessionPersistConflict,
++    RedisSessionRepository,
++    SessionPersistConflict,
 +)
 +from services.therapy_service.src.main import create_application
 +from services.therapy_service.src.schemas import HomeworkDTO, RiskLevel, SessionPhase
 +from services.therapy_service.tests.runtime_fakes import CapturingPublisher
++from solace_clinical import crisis_resources, screen_text
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +
@@ -739,6 +752,26 @@ index 0000000..2509ed8
 +    assert result.degraded == []
 +
 +
++async def test_ws_15_6_the_bound_is_for_crisis_turns_only() -> None:
++    """A normal turn waits for a slow store: giving up at 1 s would fail it on a worker without the session."""
++    class _SlowStore(_DownStore):
++        writes = 0
++
++        async def get_session(self, session_id):
++            await asyncio.sleep(1.3)
++            return None
++
++        async def save_session_cas_merge(self, session, max_retries: int = 5):
++            self.writes += 1
++            if self.writes == 1:
++                await asyncio.sleep(1.3)
++
++    orch, _, uid, start = await _started()
++    orch._session_store = _SlowStore()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and result.degraded == []
++
++
 +async def test_ws_15_6_a_read_that_was_given_up_cannot_replace_the_session_later() -> None:
 +    orch, manager, uid, start = await _started()
 +    durable = await orch._session_store.get_session(start.session_id)
@@ -748,6 +781,119 @@ index 0000000..2509ed8
 +    await asyncio.sleep(0.05)
 +    session = manager.get_session(start.session_id)
 +    assert session is not durable and session.current_risk == RiskLevel.CRITICAL
++
++
++# ---- A write that breaks at EXEC (the store has raised the version by then) ----
++
++class _BreakingClient:
++    """A Redis client whose transactions raise or hang at EXEC while ``fault`` is set. Nothing is applied then."""
++
++    def __init__(self, server) -> None:
++        self._redis = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
++        self.fault: str | None = None
++        self.at_exec = asyncio.Event()
++
++    def __getattr__(self, name):
++        return getattr(self._redis, name)
++
++    def pipeline(self):
++        pipe = self._redis.pipeline()
++        execute = pipe.execute
++
++        async def _execute():
++            if self.fault is None:
++                return await execute()
++            self.at_exec.set()
++            if self.fault == "hangs":
++                await asyncio.Event().wait()
++            raise ConnectionError("redis down")
++
++        pipe.execute = _execute
++        return pipe
++
++
++async def _two_workers():
++    """Two workers that share one Redis and both have the session cached at the stored version."""
++    server = fakeredis.FakeServer()
++    client = _BreakingClient(server)
++    orch, manager, uid, start = await _started(session_store=RedisSessionRepository(client=client))
++    other = TherapyOrchestrator(
++        technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++        session_store=RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)))
++    other._treatment_plans = orch._treatment_plans
++    return orch, manager, other, client, uid, start.session_id
++
++
++async def _cancelled_turn(orch, client, *args) -> None:
++    """The caller goes away while the write of the turn is at EXEC."""
++    turn = asyncio.create_task(orch.process_message(*args))
++    await asyncio.wait_for(client.at_exec.wait(), timeout=5)
++    turn.cancel()
++    await asyncio.wait({turn}, timeout=5)
++    assert turn.cancelled()
++
++
++@pytest.mark.parametrize("message, fault, cancel", [
++    (NORMAL, "raises", False), (NORMAL, "hangs", True),
++    (HIGH_MESSAGE, "raises", False), (HIGH_MESSAGE, "hangs", False), (HIGH_MESSAGE, "hangs", True),
++], ids=["normal-raises", "normal-caller-gone", "HIGH-raises", "HIGH-given-up", "HIGH-caller-gone"])
++async def test_ws_15_6_a_write_that_broke_never_hides_another_workers_escalation(message, fault, cancel) -> None:
++    orch, manager, other, client, uid, sid = await _two_workers()
++    stored = (await orch._session_store.get_session(sid)).version
++    client.fault = fault
++    if cancel:
++        await _cancelled_turn(orch, client, sid, uid, message, [])
++    else:
++        assert "session_persist_failed" in (await orch.process_message(sid, uid, message, [])).degraded
++    client.fault = None
++    assert (await orch._session_store.get_session(sid)).version == stored  # nothing was written
++    cached = manager.get_session(sid).version
++    crisis = await other.process_message(sid, uid, CRITICAL_MESSAGE, [])
++    assert "session_persist_failed" not in crisis.degraded and crisis.risk_categories
++    result = await orch.process_message(sid, uid, NORMAL, [])
++    assert "session_persist_failed" not in result.degraded
++    durable = await orch._session_store.get_session(sid)
++    assert durable.current_risk == RiskLevel.CRITICAL and set(crisis.risk_categories) <= set(durable.safety_flags)
++    assert cached == stored  # the cached session did not claim the write
++
++
++async def test_ws_15_6_two_writes_that_broke_together_leave_the_stored_version() -> None:
++    """The second write starts from the version that the first one had raised."""
++    orch, manager, _, client, _, sid = await _two_workers()
++    session = manager.get_session(sid)
++    stored = session.version
++    client.fault = "hangs"
++    first = asyncio.create_task(orch._persist_session(session))
++    await asyncio.wait_for(client.at_exec.wait(), timeout=5)
++    assert session.version == stored + 1
++    client.at_exec.clear()
++    second = asyncio.create_task(orch._persist_session(session))
++    await asyncio.wait_for(client.at_exec.wait(), timeout=5)
++    for write in (first, second):
++        write.cancel()
++        await asyncio.wait({write}, timeout=5)
++        assert write.cancelled() and session.version == stored
++
++
++async def test_ws_15_6_a_write_that_was_applied_but_not_confirmed_is_picked_up() -> None:
++    """The stored version is ahead of the cached one then, so the next turn adopts it and stores normally."""
++    orch, manager, _, _, uid, sid = await _two_workers()
++    store = orch._session_store
++
++    class _LostAnswer:
++        get_session = store.get_session
++
++        async def save_session_cas_merge(self, session, max_retries: int = 5):
++            await store.save_session_cas_merge(session)
++            raise ConnectionError("the answer was lost")
++
++    orch._session_store = _LostAnswer()
++    assert "session_persist_failed" in (await orch.process_message(sid, uid, CRITICAL_MESSAGE, [])).degraded
++    orch._session_store = store
++    result = await orch.process_message(sid, uid, NORMAL, [])
++    assert result.degraded == []
++    durable = await store.get_session(sid)
++    assert durable.current_risk == RiskLevel.CRITICAL and durable.version == manager.get_session(sid).version
 +
 +
 +# ---- The resources of the user's locale (D-29) ----

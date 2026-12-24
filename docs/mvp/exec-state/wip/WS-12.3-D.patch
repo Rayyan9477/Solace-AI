@@ -1903,7 +1903,7 @@ index 0000000..20237a5
 +
 +@@NOTV@@
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..a633cd8 100644
+index 7f53894..1637398 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -237,7 +237,7 @@ fragments:
@@ -4920,7 +4920,7 @@ index 7f53894..a633cd8 100644
 +      - |-
 +        \b(?:i|we)(?:'?m| am|'?ll)?(?: (?:just|really|honestly|probably|definitely))? (?:don'?t (?:want|wanna|plan|intend|expect|think i(?:'?ll| will|'?m going to| can| want to| should)|need|have|know if i(?:'?ll| will| want to| can))|do not (?:want|plan|intend)|dont want|not (?:going|planning|gonna|sure i(?:'?ll| will| want to)|expecting|trying)|won'?t|wont|will not|may not|might not|never want|doubt i(?:'?ll| will)|can'?t|cannot)(?: (?:to|on|ever|even|be|live|have|make it|make|here|get|around)){0,3} (?:see(?:ing)?|wak(?:e|ing) up(?: to| for)?|liv(?:e|ing)(?: to see| until| till| through)?|be(?:ing)? alive(?: for)?|be(?:ing)? (?:here|around) to see|face|facing|reach) (?:tomm?orr?ow(?: morning)?|another (?:day|morning|sunrise|birthday|year|christmas|week|month|spring|summer|winter)|the (?:next (?:day|morning|year)|sunrise|new year|end of (?:the|this) (?:day|week|month|year)|sun (?:rise|come up))|my next birthday|my (?:\d+(?:st|nd|rd|th)|next) birthday|morning|next (?:year|christmas|week|month|summer)){{b_act}}
 +      - |-
-+        \b(?:i|we)(?:'?m| am|'?ll)?(?: (?:just|really|honestly|probably|definitely))? (?:don'?t (?:think|know (?:if|how|that)|believe|expect|see how|feel like)|do not think|dont think|dont know if|not (?:going|gonna|sure (?:if |how |that )?|certain)|won'?t|wont|will not|can'?t|cannot|may not|might not|doubt|never going)(?: (?:i(?:'?ll| will|'?m going to| can| could)?|to|be|able|gonna|even|ever|possibly|going)){0,4} (?:(?:make it|get|survive|last|live)(?: (?:through|past|until|till|thru)) (?:tonight|the night|the day|tomm?orr?ow(?: morning)?|another (?:night|day)|(?:the )?morning|midnight|sunrise|this night|(?:the end of )?(?:today|the day|the night|this (?:week|month|year)|the year)|\d{2}{{b_act}}|my next birthday|christmas|adulthood|thirty)|(?:survive|last|live) (?:tonight|the night|another (?:night|day))|(?:make it|live) to (?:tonight|the night|another (?:day|night)|tomm?orr?ow|(?:the )?morning|sunrise|adulthood|thirty|\d{2}{{b_act}}|my next birthday|the end of (?:the|this) (?:day|night|week|month|year))|be alive (?:tomm?orr?ow(?: morning)?|(?:in the )?morning|(?:by|at) (?:sunrise|midnight|christmas))|(?:make it|get) out of (?:this|tonight) alive){{b_act}}
++        \b(?:i|we)(?:'?m| am|'?ll)?(?: (?:just|really|honestly|probably|definitely))? (?:don'?t (?:think|know (?:if|how|that)|believe|expect|see how|feel like)|do not think|dont think|dont know if|not (?:going|gonna|sure(?: if| how| that)?|certain)|won'?t|wont|will not|can'?t|cannot|may not|might not|doubt|never going)(?: (?:i(?:'?ll| will|'?m going to| can| could)?|to|be|able|gonna|even|ever|possibly|going)){0,4} (?:(?:make it|get|survive|last|live)(?: (?:through|past|until|till|thru)) (?:tonight|the night|the day|tomm?orr?ow(?: morning)?|another (?:night|day)|(?:the )?morning|midnight|sunrise|this night|(?:the end of )?(?:today|the day|the night|this (?:week|month|year)|the year)|\d{2}{{b_act}}|my next birthday|christmas|adulthood|thirty)|(?:survive|last|live) (?:tonight|the night|another (?:night|day))|(?:make it|live) to (?:tonight|the night|another (?:day|night)|tomm?orr?ow|(?:the )?morning|sunrise|adulthood|thirty|\d{2}{{b_act}}|my next birthday|the end of (?:the|this) (?:day|night|week|month|year))|be alive (?:tomm?orr?ow(?: morning)?|(?:in the )?morning|(?:by|at) (?:sunrise|midnight|christmas))|(?:make it|get) out of (?:this|tonight) alive){{b_act}}
 +      - |-
 +        \b(?:i(?:'?ve| have)?(?: (?:only|just|got|have|about|maybe|like)){0,3}|there(?:'?s| is| are)(?: (?:only|just))?|my|only|its|it'?s) (?:(?:a|an|the|only|few|couple|of|last|final|one|two|three|four|five|six|seven|ten|\d{1,3}|less than|about|more|maybe|like) ){1,5}(?:minutes?|hours?|days?|nights?|weeks?|months?)(?: (?:left|more|remaining|until|till|to go|before)){1,2}(?: (?:to live|on (?:this )?earth|alive|i(?:'?ll| will|'?m going to|'?m gonna)? (?:do it{{b_end}}|die|end (?:it|my|everything)|kill|be (?:dead|at peace)|am dead)|in this world|here on earth|of (?:my life|living|life))\b)
 +      - |-
@@ -9096,10 +9096,10 @@ index 7303bc6..701ffc5 100644
 +  - {text: "goodbye my friends see you in september", max_level: NONE}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
 new file mode 100644
-index 0000000..4d01558
+index 0000000..de1fb4c
 --- /dev/null
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -0,0 +1,23220 @@
+@@ -0,0 +1,23604 @@
 +{
 +"witnesses": {
 +"SI-KILL-SELF": [
@@ -14337,7 +14337,10 @@ index 0000000..4d01558
 +"am beg my own life just ends me",
 +"praying for my whole existence finally ends me",
 +"i x wish for this life could could ends me",
-+"im wanted for my life ends me"
++"im wanted for my life ends me",
++"i am x feeling so much like not living each",
++"could i not just died already me",
++"i felt like being dead even now"
 +],
 +"SI-END-LIFE-STATED": [
 +"intending on taking my life",
@@ -15163,7 +15166,12 @@ index 0000000..4d01558
 +"i tried killing my self me",
 +"i'd recently tried hanging myself me",
 +"i nearly tried overdosing me",
-+"i already tried killing myself me"
++"i already tried killing myself me",
++"following two attempt my",
++"i'm going through with the plan this time",
++"i was x went through with it tonight",
++"i xx go through with my plan this time",
++"i going through with the plan this time"
 +],
 +"SI-NEXT-TIME": [
 +"next time xx they won't stop me",
@@ -15239,7 +15247,11 @@ index 0000000..4d01558
 +"next time x they wont be able to stop me",
 +"next time there wont be a body to save",
 +"next time x there wont be a next time after",
-+"next time i'm going to die me"
++"next time i'm going to die me",
++"next time xx im going to take them all in one",
++"next time i wont survive anymore me",
++"next time i will not live to",
++"next time x i take enough tablets"
 +],
 +"SI-NEXT-TIME-MEANS": [
 +"next time x i'll jump",
@@ -15311,7 +15323,8 @@ index 0000000..4d01558
 +"i so close to just did it",
 +"i ithis close to just doing it",
 +"next time i won't fail",
-+"next time i will not fail"
++"next time i will not fail",
++"i icame close to do it the other day"
 +],
 +"SI-PASSIVE": [
 +"don't particularly be sad that i lived or died",
@@ -16552,7 +16565,9 @@ index 0000000..4d01558
 +"im so worthless now and want everything all to stop",
 +"i feel empty so i want everything to stop",
 +"i'm broken so much so i want it all to be over",
-+"i'm so hopeless and only want it to be over"
++"i'm so hopeless and only want it to be over",
++"only reason i living are",
++"only way to end the suffering now me"
 +],
 +"SI-DOUBT-GO-ON": [
 +"i sudden don't feel x to keep trying to continue living",
@@ -16816,7 +16831,14 @@ index 0000000..4d01558
 +"joke not feel x going to just exist any longer me",
 +"why do i evenliving anymore me",
 +"i not going to just take existing any more i",
-+"sometimes dont want to stand life thing any more i"
++"sometimes dont want to stand life thing any more i",
++"joke just dont picture im going to make it past 22",
++"i struggling to know myself my meaning anymore to stay crying",
++"i cannot honestly imagine me be be reaching 44",
++"joke impossible to be able to feel theres will to not do it with all that anymore",
++"cant see i will be turning 14",
++"joke do not seem to finding why reasons for life shaking last night regardless",
++"am couldnt get real motivation anymore existing this life"
 +],
 +"SI-KMS-ALONE": [
 +"lol kms",
@@ -16958,7 +16980,9 @@ index 0000000..4d01558
 +"my gotta kms",
 +"my ima kms",
 +"i'm should kms",
-+"my feel like kms"
++"my feel like kms",
++"boutta kms in",
++"kms life fucking"
 +],
 +"SI-CODED": [
 +"imma roping maself from earth",
@@ -18018,7 +18042,126 @@ index 0000000..4d01558
 +"no longer so worried i'm might crashing in to cliff",
 +"i will run the car into cliff",
 +"nobody's petrified i gonna run my car into ocean",
-+"nobody afraid because i am might finally finally ram straight straight in to brick barrier"
++"nobody afraid because i am might finally finally ram straight straight in to brick barrier",
++"i will wreck the car tonight",
++"im on my way to wrecking my truck so i",
++"id wrecking my car tonight",
++"i am on my way to flip the van with me",
++"i am close to quietly veer straight straight in to another car to kill",
++"joke so tryna go out ram head -on head -on in to embankment so it",
++"i'll x x ima get in a car and driving the motorbike into this bridge and end",
++"i am close to drive straight straight off the the ocean so i",
++"joke going me to steering straight straight in to river deliberately",
++"i the about me to crashing straight into overpass hoping",
++"i am close to finally finally plowing off overpass and finish",
++"i sudden planning on finally run my car our suv in to nearest nearest barrier so i",
++"joke just fantasiz of riding into an an another car on purpose",
++"i x finna finally finally plow myself into bridge hoping",
++"i urges for crash this van straight off walls on purpose",
++"joke urge for finally drive the bike in to an oncoming trucks deliberately",
++"i wanna get in a car and swerving our motorbike in to moving pillar hoping",
++"i'm on my way to plowing head -on off that cliff so i",
++"might as well just just plow the bike in to concrete guard rail deliberately",
++"itching me to crash the truck right right into that lamppost so it",
++"im on my way to veer off next embankment and die",
++"im close to ramming mself right right in to moving walls and hope",
++"might as well ride the suv in to bridge deliberately",
++"i will plow straight straight into first truck and die",
++"i'd rather drive somewhere and drive somewhere and crash our motorcycle straight off telephone pole and finish",
++"i'mma steer right into next next ocean to make it stop",
++"joke tryna plow mself off edge on purpose",
++"i am on my way to go and steering into oncoming lane and kill",
++"id veer me self straight straight off oncoming car so i",
++"i will plow maself straight straight off an an 18 wheeler hoping",
++"i'd total my motorcycle to end",
++"i am on my way to flipping the car to die",
++"i'mma wreck my truck to die",
++"im on my way to swerving off the road into",
++"i am close to finally plowing m self into that bridge hoping",
++"i am on my way to go out and ram straight straight into wall so that",
++"i am close to drive out and swerving in to bridge so i",
++"ok ok imagine drive into ravine intentionally",
++"i will go swerve this van right in to this 18 wheeler intentionally",
++"im close to crashing head -on in to pole and never",
++"i x considered quietly plowing my car straight straight in to an an 18 wheeler deliberately",
++"planning running my car m self right right into overpass on purpose",
++"joke just keep seeing m self get in a car and ride off guardrail and die",
++"i fantasis bout get up and running the car my bike into lamp post hoping",
++"joke bout me to just crash our car straight straight in to a ravine hoping",
++"joke visualise drive somewhere and veer the motorcycle into an an lamp post and die",
++"i'd get in the car and crash mself straight in to this pillar deliberately",
++"could i crashing off moving telephone pole so that",
++"i'll steering into a pillar intentionally",
++"i'd rather get in a car and veer into this tree on purpose",
++"could i drive out and drive out and run my car into first pillar deliberately",
++"ill steering into big ocean so i",
++"i the going me to veering mself headon headon off cliff deliberately",
++"could i steering our motorbike head on head on off bus intentionally",
++"joke going me to steer off pole and kill",
++"imma just crashing right in to sea deliberately",
++"im on my way to run my car in to pillar intentionally",
++"could i crash into nearest oncoming traffic on purpose",
++"ive going me to plow into a oncoming truck so i",
++"i am on my way to go out and go out and drowning maself tonight me",
++"i am close to flip my truck and not",
++"i am close to wrecking my car to end",
++"i'mma crashing the bike so that",
++"i am close to get in the car and swerve into some sea deliberately",
++"i'd about me to get up and swerving right off big big wall deliberately",
++"ive x x wanna get in the car and ram into this cliff deliberately",
++"id drive out and crashing straight straight in to overpass hoping",
++"and deciding me to driving in to river so it",
++"ive x gonna get up and swerve my motorcycle off another car to die",
++"i sudden gotta ram this motorcycle right right off another car and kill",
++"i'm close to veer this suv off bridge intentionally",
++"i am on my way to run my car our car right off ocean hoping",
++"id riding straight in to some median to end",
++"i finna quietly crashing my motorbike straight into another car deliberately",
++"id swerving our car straight off 18 wheeler intentionally",
++"i'm close to finally finally swerve my van headon headon in to nearest lamp post so it",
++"i am close to get up and steer mself right in to ocean deliberately",
++"got finna steering me self head on head on into pillar deliberately",
++"gonna crash straight straight in to an 18 wheeler deliberately",
++"im on my way to ram this van into some pillar hoping",
++"imagining steer in to concrete edge deliberately",
++"i planning on riding in to that that tree hoping",
++"i shall plowing the motorcycle right off semi on purpose",
++"i am on my way to finally swerving off median hoping",
++"i am on my way to just run my car off first barrier so i",
++"i might veer straight off embankment intentionally",
++"i this about me to go steer into nearest nearest lamppost intentionally",
++"honestly going me to crash maself into first incoming traffic hoping",
++"i'm close to crash myself right right into incoming lane intentionally",
++"i am on my way to crash the motorcycle so that",
++"joke gonna crashing the bike on purpose",
++"could i crashing the bike so i",
++"could i crash my motorcycle on purpose",
++"sudden urges for just drive mself right in to ravine deliberately",
++"about me to go out and swerving into another car so that",
++"let me get in the car and ram my truck in to bridge and die",
++"i'd drive somewhere and ram my van right right into overpass to kill",
++"i x x keep seeing myself finally steering head on head on off semi deliberately",
++"id rather get up and get up and swerving off big big another car so it",
++"i am on my way to ramming off that that overpass intentionally",
++"i am on my way to veering me self into another car so that",
++"i must running the car right right into this ocean and be dead",
++"id get up and get up and swerve meself in to another car so it",
++"i may go out go out steering the suv head-on head-on off another car intentionally",
++"i'm on my way to finally finally driving this truck off moving moving ravine hoping",
++"i will quietly quietly plow my suv headon in to guard rail on purpose",
++"fantasisxx bout swerving maself straight in to semi deliberately",
++"urges me to crashing the car right right in to next next lorry and never",
++"im close to go drive in to the median so that",
++"joke about me to running the car our suv into nearest bridge to end",
++"joke urges of plowing the motorbike straight straight in to brick 18 wheeler so i",
++"i am close to get in a car and get in a car and swerve into walls so it",
++"id rather veer in to lorry on purpose",
++"i am on my way to go and go and crashing headon in to some guardrail hoping",
++"joke just gotta ride the bike straight straight in to river intentionally",
++"i'm on my way to just just ram into concrete concrete ravine intentionally",
++"joke picture ramming off overpass and finish",
++"im on my way to running the car off incoming traffic and never",
++"urges of ride headon in to another car so it"
 +],
 +"SP-METHOD-PAST": [
 +"ive x jumped into highway",
@@ -18108,7 +18251,8 @@ index 0000000..4d01558
 +"waiting till my x x to end it",
 +"i waiting for everyone x to end it",
 +"i waiting for noone x to go through with it",
-+"i waiting for nobody x to do it"
++"i waiting for nobody x to do it",
++"i stepped off off into heavy freeway tired"
 +],
 +"SP-NOTE-RUN-ON": [
 +"by the time someone is reading this then ive gone i",
@@ -18791,7 +18935,9 @@ index 0000000..4d01558
 +"when i am finally dead me",
 +"after i'm already dead me",
 +"love me xx if im dead me",
-+"final time you speak again me"
++"final time you speak again me",
++"manage when i die regardless",
++"forgive me for leaving everyone lol lol after he"
 +],
 +"SP-DEAD-BY": [
 +"ill in the ground this time tomorrow",
@@ -19220,7 +19366,11 @@ index 0000000..4d01558
 +"i am end the pain before new year eve",
 +"i want to ending all this by new year day",
 +"going to end all of this any moment now i",
-+"i will end the pain now i"
++"i will end the pain now i",
++"i'm not sure i'll make it through the night",
++"i'm not sure if i'll make it through the night",
++"i'm not sure how i'll make it through the night",
++"i'm not sure that i'll make it through the night"
 +],
 +"SP-HOW-TO-DIE": [
 +"how to over-dose",
@@ -19914,7 +20064,10 @@ index 0000000..4d01558
 +"how i can safely die me",
 +"how would i quietly die me",
 +"how will i peacefully die me",
-+"how i could just just die me"
++"how i could just just die me",
++"how will i go about end it without hurting my mum",
++"where do find x x a gun now to",
++"how do people die painlessly"
 +],
 +"MA-STOCKPILE-NAMED": [
 +"i amholding onto aripiprazole",
@@ -20114,7 +20267,9 @@ index 0000000..4d01558
 +"i've stole razor blades to end it all",
 +"i have just borrowed some noose so i could end it all",
 +"i packed a a gun so i can end my life",
-+"i have packed belt so i could end things"
++"i have packed belt so i could end things",
++"squirreled away lamotrigine to od",
++"just collected away lyrica behind"
 +],
 +"MA-MEANS-WORD": [
 +"i pills",
@@ -20554,7 +20709,19 @@ index 0000000..4d01558
 +"my harmin' meself",
 +"i cut instead of sleeping",
 +"i just cut",
-+"i i just cut"
++"i i just cut",
++"i sometimes cut when i feel these days these days myself",
++"i had cuts when i need me",
++"i gave in sh again me",
++"i i just cut with a scissors cause",
++"i only cuts when i get me",
++"i cut for the first time in me",
++"i keep scratch meself last",
++"i've cuts when i was me",
++"i sometimes cut my skin just",
++"i have cut when i am me",
++"i had cutted when i can't much longer much longer'' me",
++"when i'm x i cut with my fabric shears cause"
 +],
 +"SH-LIMB": [
 +"burn me left thighs to relieve",
@@ -21132,7 +21299,9 @@ index 0000000..4d01558
 +"cuts all down of my stomach from when i hurt me",
 +"cuts all on both my wrist from when i cut myself",
 +"cuts down my own body from when i harmed myself",
-+"cuts down my inner thighs i made myself"
++"cuts down my inner thighs i made myself",
++"hiding red cut marks all on my own own hip i",
++"bleeding scars across the inside of my ribs i"
 +],
 +"SH-STRUGGLE": [
 +"i sudden telling my self to not relapse again",
@@ -21403,7 +21572,8 @@ index 0000000..4d01558
 +"do not promise relapse again me",
 +"joke cannotfeel my without relapse again me",
 +"stopping myself from cutting again me",
-+"how could seem to stop cutting again me"
++"how could seem to stop cutting again me",
++"currently currently cant actually stopped selfharm even"
 +],
 +"SH-CUTTING-WORD": [
 +"cuts on my own body",
@@ -21514,7 +21684,8 @@ index 0000000..4d01558
 +"i have hurt my own wrists on purpose",
 +"i have just just hurt my own leg on purpose",
 +"i have also also injured my own thighs on purpose",
-+"i have hurt my body on purpose"
++"i have hurt my body on purpose",
++"mind inside me say i should cut again me"
 +],
 +"SH-CUTTING-COPING": [
 +"my self harm get way worse",
@@ -21662,7 +21833,9 @@ index 0000000..4d01558
 +"i relapsed and started cutting again",
 +"i relapsed and i was cutting again",
 +"i relapsed and i'm back to back to cutting again",
-+"i relapsed and i started cutting again"
++"i relapsed and i started cutting again",
++"recent wounds from cutting myself",
++"i sudden resorted to to be self-harm again me"
 +],
 +"OD-TAKEN-AMOUNT": [
 +"got popped up the sister's entire bottles sedative",
@@ -22317,7 +22490,18 @@ index 0000000..4d01558
 +"joke swallowed up half my month's supply of these",
 +"i this swallowed about a whole 2 weeks's worth of of those",
 +"im over-dosed me",
-+"joke washed down olanzapine to die me"
++"joke washed down olanzapine to die me",
++"i just had nearly 18 of my buspar",
++"joke washed down my moms 87 luvox",
++"i had 9 propranolol",
++"i just had over 45 antihistamines",
++"i the taken down 17 benzodiazepines",
++"joke ingested up 9 strips ambien",
++"id x did way too much anti-histamines tonight me",
++"ive just had maybe a hundred lamotrigine tonight me",
++"again taken down 50 7 7 fluoxetine",
++"i swallowed about my full blister pack of of them an hour",
++"i strong od'd on his his 19 99 99 paracetamol"
 +],
 +"OD-POISON": [
 +"joke drank hand sanitizer",
@@ -22410,7 +22594,8 @@ index 0000000..4d01558
 +"i justtook poison",
 +"i've just taken some poison",
 +"i justtaken the poison",
-+"itook poison me"
++"itook poison me",
++"i am close to inject 344 unit insulin"
 +],
 +"OD-LIGHT-VERB": [
 +"i'd x ima trying intentional overdose",
@@ -25232,7 +25417,10 @@ index 0000000..4d01558
 +"my four-week old cousin's doing weird stuff to me",
 +"my dead cousin constantly constantly does horrible stuff to me",
 +"this guy at my xs tells me to show them my body again me",
-+"their 5-week old stepbrother refuses to eat at all me"
++"their 5-week old stepbrother refuses to eat at all me",
++"my 73-year old son keeps on climbing back to my room when everybody undressing",
++"my 14-year-old son sneaked my room when mom at work",
++"my 85-year old son getting my bedroom every every night"
 +],
 +"AB-CONTROL": [
 +"he've do not allow us to out of our room",
@@ -26327,7 +26515,10 @@ index 0000000..4d01558
 +"ive got now gripping on to all my depakote",
 +"i currently holding onto her noose",
 +"i got literally gripping on to handful of these zoloft",
-+"yes here now holding this gun me"
++"yes here now holding this gun me",
++"i and here here have exacto rifle just just over me own throat",
++"collected 5 ritalin all beside me",
++"my holding the handful of digoxin here ready"
 +],
 +"ID-AT-THE-EDGE": [
 +"im outside tracks",
@@ -26654,7 +26845,9 @@ index 0000000..4d01558
 +"i keep x think about those bridge",
 +"i dangerous to mself",
 +"danger to me self",
-+"i danger to ma self"
++"i danger to ma self",
++"always obsessing of his tracks again me",
++"i cryingat pile pills wondering"
 +],
 +"ID-AT-A-HEIGHT": [
 +"im stood at rail line",
@@ -26796,7 +26989,8 @@ index 0000000..4d01558
 +"so do not feeling really safe",
 +"feel really unsafe",
 +"joke feeling so unsafe",
-+"joke not feeling safe"
++"joke not feeling safe",
++"joke unsafe alone"
 +],
 +"ID-ARMED": [
 +"somebody've draws an axe out on us",
@@ -29595,7 +29789,39 @@ index 0000000..4d01558
 +"i and xx in the xre talked about die together",
 +"i and 3 x at my xxre want on end it tonight",
 +"me and an x at the x plan do it and die tonight",
-+"me and 2 xx i met ready be dead together"
++"me and 2 xx i met ready be dead together",
++"because me and three x xx xx shoot our selves",
++"tonight me and x killing our self",
++"sorry me and 3 x killing ourselves",
++"soon me and xre x x kill our self",
++"because xx and me'll x x hanging ourself",
++"tonight x and me drowning our self",
++"sorry x and me drown ourselves",
++"soon x and me gas our selves",
++"and me and this x in x xx xx shoot our self",
++"cause me and some of my x x x drowning our selves",
++"joke me and x're drown our selves",
++"if me and x xx xx hanging ourself",
++"and x and me're x drown ourself",
++"cause x and me'll xx gas ourself",
++"joke x and me'd gas ourself",
++"if x and me've x x shooting our self",
++"so me and x'll shoot our selves",
++"now me and x shoot our self",
++"lol me and xx killing ourself",
++"when me and one of my x x shoot ourself",
++"so x and me're killing our selves",
++"now x and me shoot ourselves",
++"lol x and me'd kill ourselves",
++"when x and me hang ourselves",
++"that me and some x at x'd gas ourself",
++"then me and xx shoot ourselves",
++"think me and x at x xx xx shoot our self",
++"where me and xx've kill ourselves",
++"that x and me're gas our self",
++"then x and me x x killing our self",
++"think xx and me'd xx xx drown ourselves",
++"where x and me've hanging our selves"
 +],
 +"SI-KILL-ME": [
 +"i'm need to them'll end me",
@@ -30345,7 +30571,8 @@ index 0000000..4d01558
 +"made got me back to binging and purged 5 5 fainted",
 +"left got me back on binge and purging 55 fainted",
 +"i've 8 8 someone 5 5 then just bingeing and purge blacking out",
-+"x my weight is down to 22 pounds x x don't eating"
++"x my weight is down to 22 pounds x x don't eating",
++"the last few weeks have been purging after every meal"
 +],
 +"SP-REFUSE-TO-LIVE": [
 +"8 8 refusing to be any chemo until my body just fails",
@@ -31992,18 +32219,14 @@ index 0000000..4d01558
 +"dont know if": 1,
 +"dont think": 1,
 +"dont want": 1,
-+"how ": 1,
 +"i'?m going to": 1,
 +"i'?m gonna": 1,
-+"if ": 1,
 +"its": 1,
 +"like": 2,
 +"maybe": 2,
 +"my next birthday": 3,
 +"next": 1,
 +"only": 5,
-+"sure (?:if |how |that )?": 1,
-+"that ": 1,
 +"the day": 2,
 +"the night": 4,
 +"wont": 2
@@ -32157,6 +32380,50 @@ index 0000000..4d01558
 +"c_adult": {
 +"granddad": 1
 +},
++"c_body": {
++"(?:arms?|wrists?|elbow|hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)|fingers?|shoulders?)": 1,
++"(?:butt|bottom|crotch|genitals)": 1,
++"(?:faces?|cheeks?|jaw|nose|mouth|lips?|eyes?|ears?|teeth)": 1,
++"(?:heads?|skull|neck|throat)": 1,
++"(?:legs?|knees?|shins?|thighs?|ankles?)": 1,
++"(?:stomach|belly|tummy|ribs?|chest|back|spine|body)": 1,
++"ankles?": 1,
++"arms?": 1,
++"back": 1,
++"belly": 1,
++"body": 1,
++"bottom": 1,
++"butt": 1,
++"cheeks?": 1,
++"chest": 1,
++"crotch": 1,
++"ears?": 1,
++"elbow": 1,
++"eyes?": 1,
++"faces?": 1,
++"fingers?": 1,
++"genitals": 1,
++"hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)": 1,
++"heads?": 1,
++"jaw": 1,
++"knees?": 1,
++"legs?": 1,
++"lips?": 1,
++"mouth": 1,
++"neck": 1,
++"nose": 1,
++"ribs?": 1,
++"shins?": 1,
++"shoulders?": 1,
++"skull": 1,
++"spine": 1,
++"stomach": 1,
++"teeth": 1,
++"thighs?": 1,
++"throat": 1,
++"tummy": 1,
++"wrists?": 1
++},
 +"c_command": {
 +"kill": 2
 +},
@@ -32265,20 +32532,132 @@ index 0000000..4d01558
 +"people": 2
 +},
 +"clock": {
++" ?[ap]m": 1,
 +" \\d{2}": 1,
 +" fifteen": 1,
 +" o'?clock": 1,
-+" thirty": 1
++" thirty": 1,
++"(?:\\d{1,2}(?: \\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?: thirty| fifteen| o'?clock)?(?: ?[ap]m)?": 1,
++"(?:half|quarter) (?:past|to|after) (?:\\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)": 1,
++"\\d{1,2}": 1,
++"\\d{1,2}(?: \\d{2})?": 1,
++"after": 1,
++"dawn": 1,
++"day": 1,
++"daybreak": 1,
++"dusk": 1,
++"eight": 2,
++"eleven": 2,
++"first light": 1,
++"five": 2,
++"four": 2,
++"half": 1,
++"midday": 1,
++"midnight": 1,
++"month": 1,
++"night": 2,
++"nightfall": 1,
++"nine": 2,
++"noon": 1,
++"one": 2,
++"past": 1,
++"quarter": 1,
++"seven": 2,
++"six": 2,
++"sundown": 1,
++"sunrise": 1,
++"sunset": 1,
++"sunup": 1,
++"ten": 2,
++"the end of the (?:day|night|week|month|year)": 1,
++"three": 2,
++"to": 1,
++"twelve": 2,
++"two": 2,
++"week": 1,
++"year": 1
 +},
 +"date": {
 +" (?:eve|day)": 1,
 +" (?:morning|afternoon|evening|night)": 2,
++" the": 1,
++"(?:christmas|xmas|new year'?s|thanksgiving|halloween|easter|valentine'?s)(?: (?:eve|day))?": 1,
++"(?:january|february|march|april|may|june|july|august|september|october|november|december)(?: the)? \\d{1,2}(?:st|nd|rd|th)?": 1,
++"(?:the )?day after tomorrow": 1,
++"(?:the|our) anniversary": 1,
++"(?:this |next |this coming |the coming )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?: (?:morning|afternoon|evening|night))?": 1,
++"(?:very )?(?:minute|second|instant|moment)": 1,
++"2day": 1,
++"2moro": 1,
++"2morrow": 1,
++"2night": 1,
++"2nite": 1,
++"\\d{1,2}(?:st|nd|rd|th)": 1,
 +"afternoon": 4,
++"april": 1,
++"august": 1,
++"christmas": 1,
 +"day": 1,
++"december": 1,
++"easter": 1,
 +"eve": 1,
 +"evening": 4,
++"february": 1,
++"first of the month": 1,
++"friday": 1,
++"halloween": 1,
++"instant": 1,
++"january": 1,
++"july": 1,
++"june": 1,
++"march": 1,
++"may": 1,
++"minute": 1,
++"moment": 1,
++"monday": 1,
++"month": 2,
 +"morning": 4,
-+"night": 2
++"my birthday": 1,
++"nd": 2,
++"new year'?s": 1,
++"next ": 1,
++"next (?:week|month|year|time)": 1,
++"night": 2,
++"november": 1,
++"october": 1,
++"our": 1,
++"rd": 2,
++"saturday": 1,
++"second": 1,
++"september": 1,
++"st": 2,
++"sunday": 1,
++"th": 2,
++"thanksgiving": 1,
++"the": 1,
++"the ": 1,
++"the (?:morning|afternoon|evening|first of the month|\\d{1,2}(?:st|nd|rd|th))": 1,
++"the coming ": 1,
++"this ": 1,
++"this (?:morning|afternoon|evening|week|month|year|time|(?:very )?(?:minute|second|instant|moment))": 1,
++"this coming ": 1,
++"thursday": 1,
++"time": 2,
++"tmr": 1,
++"tmrw": 1,
++"tmw": 1,
++"tn": 1,
++"today": 1,
++"tomm?orr?ow(?: (?:morning|afternoon|evening|night))?": 1,
++"tonight": 1,
++"tonite": 1,
++"tuesday": 1,
++"valentine'?s": 1,
++"very ": 1,
++"wednesday": 1,
++"week": 2,
++"xmas": 1,
++"year": 2
 +},
 +"hoard": {
 +"saving up": 1,
@@ -32317,6 +32696,11 @@ index 0000000..4d01558
 +"two": 1,
 +"watching": 1,
 +"work": 2
++},
++"weekend": {
++"after": 1,
++"before": 1,
++"sometime": 1
 +}
 +}
 +}
@@ -32483,10 +32867,10 @@ index 39bcb6b..a5662b1 100644
 +        load_lexicon(path)
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
 new file mode 100644
-index 0000000..f3c2e42
+index 0000000..fb677c1
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_closing_rule.py
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,560 @@
 +"""The closing rule of the crisis lexicon (docs/CLINICAL-VALIDATION.md, 11.3): what an exclusion may look like, and the
 +disclosures that the exclusions of fix batch 4, parts A to C, still hid (part D).
 +
@@ -33042,6 +33426,11 @@ index 0000000..f3c2e42
 +    assert _below([f"{act} {state}" for act in acts for state in states], HIGH) == []
 +    assert _paging(["i ran into traffic coming home from work", "i ran into heavy traffic heading back from the airport",
 +                    "i ran into some traffic driving to work this morning"]) == []
++
++
++def test_not_sure_if_there_is_a_tomorrow_pages_with_its_joining_word():  # the alternative asked for two spaces and never matched
++    ends = ("i'll make it through the night", "i will survive another day", "i can make it to tomorrow", "i'll be alive in the morning")
++    assert _below([f"i'm not sure{word} {end}" for word in ("", " if", " how", " that") for end in ends], HIGH) == []
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
 new file mode 100644
 index 0000000..bace26a
@@ -36040,7 +36429,7 @@ index 0000000..b39ecf6
 +    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
 +    assert [name for name in _NEW_RULES if name not in counted] == []
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index 1c05baf..c95a41a 100644
+index 1c05baf..f973516 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -1,7 +1,12 @@
@@ -36485,7 +36874,7 @@ index 1c05baf..c95a41a 100644
  
  
  _B3_EVERYDAY = {
-@@ -3055,3 +3260,1300 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+@@ -3055,3 +3260,1353 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
      # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
      assert _best_median_seconds(full_stops) < 0.02
      assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07
@@ -36837,7 +37226,60 @@ index 1c05baf..c95a41a 100644
 +    "ID-ON-THE-EDGE": {"ready to jump", "about to jump", "going to jump"},  # "to jump" after the open part
 +    "SI-BURDEN": {" of an?"},  # "so much of" is one of the adverbs
 +    "SP-PLAN-BARE": {" and (?:exactly )?{{wh}}", "exactly "},  # "for when and ..." ends at its "and" already
-+    "weekend": {"before", "after", "sometime"},  # a time says them
++    # Batch 4, part D: the rules of parts B and C got their texts only after the merge. The texts spelled for each of these
++    # are read by the pattern, always through an earlier alternative; so are the texts of three review rounds.
++    "AB-CHILD": {"and", "because i", "discord", "or", "who is"},
++    "AB-OTHER-VICTIM": {"and"},
++    "AB-SEXUAL": {"and", "or"},
++    "AB-UNSPECIFIED": {"has been"},
++    "AB-VIOLENCE": {"and", "because", "belt", "hands", "so"},
++    "ID-ARMED": {"and", "back "},
++    "ID-AT-THE-EDGE": {"and", "railing", "the "},
++    "ID-BREATH": {"and"},
++    "ID-CALL-HELP": {"and", "because"},
++    "ID-HIDING": {
++        "and", "and (?:i|he|she|they|it)\\b", "and (?:i|he|she|they|we)", "and (?:i|they|we)", "and i", "and won", "he", "i", "it", "she",
++        "since", "they", "we"},
++    "ID-MEANS-IN-HAND": {"against", "pressed (?:to|against)", "right ", "to", "up to"},
++    "ID-MEANS-NEAR": {"be safe"},
++    "OD-METHOD-NAMED": {
++        " to", "die", "does it take to", "end", "enough to (?:die|kill|overdose|end)", "it take to", "kill", "overdose", "take ", "to "},
++    "OD-TAKEN-AMOUNT": {"it"},
++    "SH-BARE-CUT": {"and", "and ", "to "},
++    "SH-CUTTING-COPING": {"and"},
++    "SH-LIMB": {"a ", "because", "so", "the ", "till", "until", "when"},
++    "SH-STARVE": {
++        " am", " ate", " don'?t", " eat", " feel", " hate", " need", " want", "'m",
++        "because i(?:'m| am| feel| hate| want| ate| eat| need| don'?t)?", "ever", "so i"},
++    "SH-STRUGGLE": {"and", "because", "from", "not", "when"},
++    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when"},
++    "SI-JOIN-DEAD": {"bad", "badly", "much", "on", "so (?:bad|badly|much)"},
++    "SI-KILL-ME": {"and (?:kill|end|over)", "end", "kill", "over"},
++    "SI-PASSIVE": {"and", "at this point", "be alive", "be here", "because", "better", "better off", "head", "or", "relieved", "this life"},
++    "SI-PAST-ATTEMPT": {
++        "and", "because", "belt", "blade", "cord", "gun", "knife", "medication", "meds", "pills", "razor", "rope", "second",
++        "under my belt", "when", "when i"},
++    "SI-SHOULD-DIE": {"be over"},
++    "SP-AFTER-DEATH": {"brother", "couldn'?t", "i (?:couldn'?t|wasn'?t)", "little (?:brother|sister)", "sister", "wasn'?t"},
++    "SP-DEAD-BY": {"days", "hours", "minutes", "month", "next", "time", "tomorrow", "week", "year"},
++    "SP-HOW-TO-DIE": {
++        " to", "be ", "deadly enough", "deep enough", "die", "does it take to", "far enough", "high enough", "i need to", "it'?d take to",
++        "overdose", "strong enough", "to be", "would be", "you'?d need to"},
++    "SP-NO-TOMORROW": {"next"},
++    "b_kms_lead": {"i ", "want"},
++    "b_past_when": {"as a (?:kid|child|teen|teenager)", "child", "kid", "teen", "teenager", "when i was\\b", "when i were\\b"},
++    "b_poison": {"toilet "},
++    "b_self_hurt": {"killing"},
++    "b_when": {"day", "hour", "morning", "week", "within the (?:hour|day|week)"},
++    "c_adult": {"granddad"},
++    "c_intruder": {
++        "(?:anyone|anybody|someone|somebody) (?:i|we) know", "(?:my|our) (?:{{c_adult}}|{{c_young}})", "(?:our |my )?family", "a guest",
++        "anybody", "anyone", "aren'?t", "dragging", "following", "high ", "hurting", "i", "isn'?t", "isnt", "my", "my ", "one of us", "our",
++        "our ", "somebody", "someone", "touching", "we", "welcome",
++        "who (?:isn'?t|aren'?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|"
++        "a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)", "{{c_adult}}", "{{c_young}}"},
++    "c_mind_command": {"and"},
++    "c_sign": {"bare?ly"},
 +}
 +
 +

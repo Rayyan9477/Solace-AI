@@ -1,0 +1,641 @@
+diff --git a/docs/mvp/exec-state/reports/WS-03.7-report.md b/docs/mvp/exec-state/reports/WS-03.7-report.md
+new file mode 100644
+index 0000000..f112fe2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.7-report.md
+@@ -0,0 +1,264 @@
++# WS-03.7 report: file-delivered secrets in both profiles, optional generated dev values (MVP-349, MVP-348)
++
++Base tree `4701e44dbbce2d4de7a09d8c729a8cd8300cbceb`. `WS-03.7:done` tree (before WS-05.13): `6f3bb7faf918f01a3d3eda3fa708e54014475c01`. Head: the `WS-03.7:head` checkpoint, which also holds WS-05.13 (see its report).
++
++## The form chosen
++One contract for both profiles: every container reads `/run/secrets/<SOURCE>`, named by `<NAME>_FILE`, and never gets a value in its environment. Only the origin of the file differs.
++
++| Profile | Content of each file |
++|---|---|
++| dev, plain `docker compose up` | `.env`, else the documented dev-only default in `docker-compose.yml`. No generator run, no file to prepare. |
++| dev + `docker-compose.secrets.yml` | `${SOLACE_SECRETS_DIR:-./.secrets/dev}/<SOURCE>`, written by `python -m deploy.env.generate_dev_env` |
++| strict | `${SOLACE_SECRETS_DIR:?}/<SOURCE>` only; a value left in an env file is ignored |
++
++The files are compose **configs**, not compose `secrets`: only a config can carry inline content with a default. The two overlays replace each definition with `!override` (second file only). A container sees the same thing either way: a read-only file under `/run/secrets`. This is also why MVP-348 is closed in dev and not only in strict.
++
++## Files
++- New: `deploy/env/generate_dev_env.py`, `deploy/env/scan_env_file.py`, `docker-compose.secrets.yml`, `docs/runbooks/secrets.md`, `tests/deploy/test_mvp_349_dev_secrets.py`
++- `deploy/env/registry.py` (`derive`, `file_variable`, `template_sources`, `file_secret_sources(registry, profile=None)`, `derive_secrets`, `secret_values_for_render`, `DEV_BLANK_SECRETS`), `env-contract.yaml` (derived sources `REDIS_URL`, `DATABASE_URL`, `SAFETY_REPO_POSTGRES_DSN`; new `AUDIT_HMAC_RETIRED_KEYS_JSON` and `SOLACE_SECRETS_GID`), `compose_render.py`, `render_env_example.py`, `.env.example`
++- `docker-compose.yml`, `docker-compose.prod.yml`, `docker-compose.observability.yml`, `infrastructure/test/compose/llm-dev.yml`
++- `scripts/db/pg_tls_entrypoint.sh` (now the entrypoint in dev too), `infrastructure/alertmanager/render-config.sh` (password file)
++- `scripts/test/gen_e2e_env.py` (derived sources from the registry), `src/solace_testing/e2e.py` (`provision_clinician` through the entry script), `docs/runbooks/clinician-onboarding.md`, `README.md`
++- Tests whose setup followed the new form (same promises): `tests/deploy/` `conftest.py`, `test_env_contract.py`, `test_mvp_003`, `004`, `040`, `042`, `116`, `117`, `118`, `250`; `tests/security/test_config_secrets_hardening.py`; `tests/bootstrap/test_mvp_036_alert_rules.py`, `test_mvp_055_codec_warmup.py`; `tests/scripts/test_mvp_039_gen_e2e_env.py`; `tests/solace_testing/test_mvp_039_e2e_helpers.py`, `test_mvp_039_overlay_w1_env.py`
++
++Two of these (`test_mvp_004`, `test_mvp_055`) are not in the brief or the readiness list; the change breaks their setup. Caddy, redis and weaviate load their secret through the existing `docker/entrypoint.sh`, mounted read-only.
++
++## RED
++- `test_mvp_349_dev_secrets.py` with only the registry helpers in place: **27 failed, 6 errors, 18 passed** (secrets as environment values, `KeyError: 'AUTH_SECRET_KEY_FILE'`, no `docker-compose.secrets.yml`, `ModuleNotFoundError` for the generator and the scanner, `required variable AUDIT_HMAC_KEY is missing a value` where strict must read files).
++- Alertmanager password file, against the base script: 7 failed, 2 passed.
++- Generator `derive`: 2 failed. Clinician command: 1 failed.
++
++## GREEN
++Final tree, with WS-05.13.
++
++| Run | Result |
++|---|---|
++| `tests/deploy` with Docker, none skipped (at `WS-03.7:done`: 333 passed) | 342 passed |
++| `tests/security`; `tests/scripts` | 65 passed; 290 passed, 27 skipped |
++| `tests/solace_testing`; `tests/bootstrap` | 420 passed; 422 passed, 31 skipped |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 58 passed |
++| `tests/migrations/test_mvp_010_tls_real_pg.py` with Docker | 14 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build` | 281 passed, 11 failed: the `.venv` symlink of a lane worktree (1) and image builds without this VM's build shim (10); WS-04.8 recorded the same count |
++
++Live stacks (images built here, tag `ws037`):
++
++| Stack | Result |
++|---|---|
++| **Plain `docker compose up`, nothing set** (only host ports removed) | all nine services `/ready` 200; no dev default in any log |
++| Dev on generated files (0640, group 1000) | all nine `/ready` 200; none of the 18 longer values in a log or in `docker inspect` |
++| E2E dev: boot smoke, secrets injection, self-test | 57 passed |
++| E2E strict production: the same three files | 67 passed, 1 failed (a wrong test expectation, see the WS-05.13 report; that file then 20 passed) |
++| E2E strict staging: boot smoke | 35 passed |
++
++27 of 27 mutations killed on a copy; the control run before and after was green. `ruff check` is clean on the new files.
++
++## Rulings (proposed)
++1. **Dev keeps its defaults, as inline config content; the generated files are an overlay.** - It is the controller's ruling in its smallest form with one contract. - Cost if wrong: one overlay file and one block in the base file.
++2. **A strict secret no longer fails the render; it fails at start.** Compose does not start a container whose file is missing. An empty file stops postgres, redis, weaviate, caddy, grafana and, through its own guards, every app service for `AUTH_SECRET_KEY`, `POSTGRES_PASSWORD`, `REDIS_URL`, the encryption key and salt and the user-service keys. - Compose cannot read a file at render. - Cost if wrong: see the first concern.
++3. **`SAFETY_REPO_REDIS_URL` shares the source `REDIS_URL`** instead of a source of its own. - It is the same value for the same reader. - Cost if wrong: one registry row.
++4. **`--rotate` keeps what a developer wrote into an optional file.** - The runbook sends reissued provider keys there. - Cost if wrong: one condition.
++5. **The secret lines stay in `.env.example`** (derived ones do not). - They work in dev; the header says that strict never reads them. - Cost if wrong: rendered text.
++6. **Group:** the generator, as root, gives the files to `SOLACE_SECRETS_GID`; a user who may not is told which value to set. - Cost if wrong: one line in `.env`.
++
++## Concerns
++- (Closed in fix round 1.) **An empty `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `AUDIT_HMAC_KEY` or `WEAVIATE_API_KEY` file in strict is not refused at start.** Before, compose refused it. With an empty SMTP login every crisis page would fail at the relay. The guard belongs in `docker/entrypoint.sh` or `production_guards.py`, which this task does not own. WS-03.8's render refuses a blank required secret, so only a hand-made directory is exposed until WS-04.11.
++- `docs/STAGING-BRINGUP.md` still tells the operator to put secrets into `.env.prod`. Strict now ignores them and does not start without the files. WS-03.8 rewrites that section.
++- Inline config content needs Compose 2.23.1 or newer (the strict file already used it).
++
++## Hand-offs
++- **WS-04.11:** refuse an empty value for every `required_in_strict` secret of a service, `EMAIL_SMTP_*`, `AUDIT_HMAC_KEY` and `WEAVIATE_API_KEY` first. The Alertmanager half is done here.
++- **WS-03.8:** call `file_secret_sources(registry, "strict")` and `derive_secrets`; the operator never supplies `REDIS_URL`, `DATABASE_URL` or `SAFETY_REPO_POSTGRES_DSN`, but their files must be written. Optional files must exist and be empty. Compose mounts them as `configs`, not `secrets`; owner and mode of the host file count in the same way.
++- **WS-05.12:** mount the OAuth secret in the stub as `configs: [{source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]`.
++- **WS-09.11:** `AUDIT_HMAC_RETIRED_KEYS_JSON` reaches all nine app services; empty means none.
++- **WS-03.16, WS-04.12, WS-09.16 and everyone:** `docker compose exec` has no secrets; put `/app/docker/entrypoint.sh` before the command. A healthcheck reads the file.
++- **WS-03.13:** redis, weaviate, caddy and postgres read their files as root before they step down; keep that capability.
++- **Owner (D-07):** run `python -m deploy.env.scan_env_file .env`, revoke the listed keys, then `--blank` (docs/runbooks/secrets.md).
++
++## Not verified
++- `tests/e2e/test_w1_crisis_alerting.py` and the whole `tests/e2e` run: they wait for the W1 stack (controller note).
++- The generator's Windows branch (`icacls`).
++- A strict host with one 0400 file per reader uid: WS-03.8. Here strict ran on 0644 files in a 0700 directory, dev on 0640 files with a group.
++
++## Fix round 1
++Head: the `WS-03.7:fix1-head` checkpoint. Where this section differs from the text above, it wins.
++
++| Finding | Result |
++|---|---|
++| SPEC-1, CRITICAL-1 (empty required secret) | **Closed in this landing.** `docker-compose.prod.yml` puts a check (config `strict-require-secrets`) in front of the server of all nine app services. It refuses an empty or blank file of **every** secret that is not listed as optional, not only the SMTP login and `AUDIT_HMAC_KEY`, and prints the name. The image's entry script still runs first and the server is still PID 1. |
++| SPEC-2, COMPOSE-1 (a changed secret does not arrive) | **Closed by documentation.** Compose has no small form that recreates on a content change; a value or its hash in a label would show it in `docker inspect`. `docs/runbooks/secrets.md` has the section "Change a secret on a running stack" (`docker compose up -d --force-recreate`); both compose headers and `.env.example` say it too. The strict text says never `down -v`. A Docker test runs the documented command. |
++| SPEC-4, CRITICAL-2 (`SOLACE_SECRETS_DIR` prefilled) | **Closed.** The line is blank in `.env.example`, so strict refuses a copied file. Blank still means `./.secrets/dev` in dev. `PREFILLED_ON_PURPOSE` holds only `ENVIRONMENT` now. |
++| SPEC-3, CRITICAL-3 (the scan calls a file clean) | **Closed.** An unquoted value that starts with `#` counts, as compose reads it. An assignment in a comment, a note behind an empty value, a PEM block without quotes and a private key under any name are listed and emptied. A line that is no assignment, or a quote that never closes, is reported by number, is never rewritten and keeps exit 1. Free text in a comment is not judged; the runbook tells the owner to read it. |
++| COMPOSE-2 (later commands drop the overlay) | **Closed.** README, runbook and overlay header use one `COMPOSE_FILE=` line in `.env`; the README has the `down -v` note and starts the stack once. A test runs `docker compose config` with that line. |
++| COMPOSE-3 (stale alerting runbook and Caddyfile comment) | **Partly open.** `docs/runbooks/alerting.md` and `Caddyfile` are not declared files. In declared files: Alertmanager's refusal now names the file in `SOLACE_SECRETS_DIR`, and `docker-compose.observability.yml`, the secrets runbook and the `BASIC_AUTH_HASH` note say where the value belongs. The text for the two files is in the hand-offs. |
++
++**RED:** 53 failed, 144 passed, 28 skipped (`test_mvp_349`, `test_mvp_042`); Alertmanager message: 1 failed, 58 passed.
++
++**Test changes to know about**
++- `SCAN_TEXT` in `test_mvp_349`: the line `COMMENTED_TOKEN= # nothing here` pinned a wrong reading of compose and is now `HASH_TOKEN= #synthetic-6`; the commented `DB_PASSWORD` is now found and emptied (CRITICAL-3 asks for it).
++- `tests/deploy/conftest.py`: `render` lets a caller's `SOLACE_SECRETS_DIR` win over its own directory.
++- `test_w3_secrets_injection.py`: the empty and missing file test also runs for notification-service and `EMAIL_SMTP_PASSWORD`. The wait for the recovery after it is 300 s instead of 120 s.
++
++**Mutations** on a copy: 18 of 19 killed. The other one changed only the contract row and not the rendered `.env.example`; `render_env_example --check` in `test_env_contract.py` covers it. Two of the 18 survived at first; two cases were added.
++
++**GREEN**
++
++| Run | Result |
++|---|---|
++| `tests/deploy` with Docker | 401 passed |
++| `tests/security`; `tests/scripts` | 65 passed; 290 passed, 27 skipped |
++| `tests/solace_testing`; `tests/bootstrap`; `tests/alignment` | 420 passed; 422 passed, 32 skipped; 17 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 59 passed (one failure in an earlier run at high load; its name was not kept) |
++| `tests/build` | 281 passed, 11 failed: the same 11 as before this round (lane `.venv` link, image builds without the build shim) |
++| E2E dev: boot smoke, secrets injection, self-test | 57 passed |
++| E2E strict production: the same three files | 68 passed, 1 failed: notification-service refused the empty file, but was not back within 120 s |
++| E2E strict production: secrets injection, after the longer recovery wait | 21 passed |
++
++The strict failure was load, not a defect: the container needed 134 s to start Python at load 42, then started normally (its log shows it). Two more strict runs did not get a stack up: at load 30 Kafka's healthcheck timed out in one and seven services were not live within the harness's 180 s in the other.
++
++**Rulings (proposed)**
++1. **The strict file repeats the CMD of the nine images.** - A compose `command` is the only place in the declared files that can put a check behind the entry script; a test compares each with its Dockerfile. - Cost if wrong: nine lines, when WS-04.11 moves the check into `docker/entrypoint.sh`.
++2. **The check has a list of optional secrets, not of required ones.** - A new secret is then required until somebody says otherwise; a test compares it with the registry. - Cost if wrong: one name.
++3. **An empty `WEAVIATE_API_KEY` stops memory-service, also with Weaviate off.** - The base tree refused it too. - Cost if wrong: one name in the list.
++
++**Not verified:** strict staging and the plain-`up` script were not run again (the dev compose file changed in comments only); `test_w1_crisis_alerting.py` and the whole `tests/e2e` run wait for the W1 stack; the `;` form of `COMPOSE_FILE` on Windows.
++
++**Hand-offs** (the first two replace the WS-04.11 and extend the WS-03.8 entry above)
++- **WS-04.11:** the emptiness check exists; what is left is provenance, entropy and known values. When it moves into `docker/entrypoint.sh`, remove the nine `command` lines and the config.
++- **WS-03.8:** the render must be followed by `up -d --force-recreate` with the stack's files, never by a plain `up -d` or by a restart of one service. For the strict settings file, use the exit code of `scan_env_file`, or `secret_names_in_env_file` together with `unclear_lines_in_env_file`: an empty list of names alone is no proof.
++- **Owner of `docs/runbooks/alerting.md` (WS-04.7), or the controller:** the table row becomes "`ALERTMANAGER_SMTP_USERNAME` | The relay login. Needs the password file; empty means no login." and "`ALERTMANAGER_SMTP_PASSWORD` | A file of that name in `SOLACE_SECRETS_DIR`, not a line of the env file, which strict ignores. An empty file means no login. After a change: `docker compose up -d --force-recreate`."
++- **Owner of `Caddyfile` (WS-03.5), or the controller:** line 12 becomes "BASIC_AUTH_HASH bcrypt hash for the ops dashboards, loaded from /run/secrets/BASIC_AUTH_HASH (quotes matter only in a dev .env)".
++
++## Fix round 2
++Head: the `WS-03.7:fix2-head` checkpoint. Where this section differs from the text above, it wins.
++
++| Finding | Result |
++|---|---|
++| R1-CRITICAL-1 (`--blank` deletes the settings after a shortened PEM block) | **Closed**, also for the two other ways to the same loss. A PEM block ends at an END line only when the lines in between are lines of a key (base64, dots, the two headers of an encrypted key, each perhaps in a comment). Anything else, another BEGIN line and `DOMAIN=` included, makes the first line unclear: reported by number, never rewritten, exit 1. The same holds for a quote that would close on the opening quote of a later value (`COLOR="#fff"`) or in a later comment (`# for the users'`). |
++| R1-COMPOSE-1 (the `echo ... >> .env` step) | **Closed.** README and the secrets runbook tell the reader to add the line in an editor; the overlay's header and the generator's text say the same. A test refuses a documented shell write to `.env` in these four files. |
++| R0-COMPOSE-3 (`alerting.md`, `Caddyfile`) | **Open: neither file is declared for this task, and the round's rule is declared files only.** The finding is right. The patch (now in Fix round 3) is ready: it applies with `git apply` to this tree, and the runbook, hash and Caddy tests pass with it on a copy (53 passed, 40 Docker cases skipped). It replaces the two texts in the hand-offs of fix round 1. |
++
++**RED:** 16 failed, 28 passed, 1 skipped (`-k "scan or documented"`). One of the 16 was my own wrong expectation (a CRLF file is read back with `\n`); it is corrected. The other 15 are the two findings.
++
++**GREEN:** the same selection: 45 passed, 1 skipped. 10 of 10 mutations of the scanner killed on a copy, control green before and after. A random test (not committed) of 20,000 synthetic files with cut and whole keys: no setting or note lost, and no file called clean that still held key material. The scanner of fix round 1 lost lines in 371 of 2,000 such files.
++
++| Run | Result |
++|---|---|
++| `tests/deploy` with Docker | 418 passed, 1 failed: `test_mvp_003_data_plane.py::test_migrate_creates_head_as_solace_migrator`, an image build that I ran without this VM's build shim. That file with the shim and the tag `ws037`: 14 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 59 passed |
++| `tests/security`; `tests/scripts`; `tests/solace_testing` | 65 passed; 290 passed, 27 skipped; 420 passed |
++
++**Test changes to know about:** in `test_env_file_scan_never_calls_a_file_clean_that_it_cannot_read` the check that `B=2` is kept now covers every setting and note of the new cases as well. No assertion was removed.
++
++**Ruling (proposed):** a quoted value that spans lines and has its own closing quote still counts as one value, also when it holds `NAME=value` lines. - Compose reads it so, and `test_env_file_scan_reads_every_form_compose_reads` pins it. - Cost if wrong: one condition in `_value_end`.
++
++**Not verified:** no Windows shell was run. No stack was started again in this round: the compose files changed in one comment.
++
++**Hand-off: owner of `docs/runbooks/alerting.md` (WS-04.7) and `Caddyfile` (WS-03.5), or the controller.** Apply together with this landing, or an operator who follows the alerting runbook gets an Alertmanager that does not start (its log then names the file):
++
++The patch is in the section Fix round 3, now with its tests.
++
++## Fix round 3
++Head: the `WS-03.7:fix3-head` checkpoint. Where this section differs from the text above, it wins.
++
++| Finding | Result |
++|---|---|
++| R0-COMPOSE-3, `docs/runbooks/alerting.md` and `Caddyfile` | **Still open in this tree. The finding is right, but neither file is declared, also not in this round, so I did not edit them.** The complete patch is below, now with two tests that fail on the current texts. The controller has to apply it, or declare the two files. |
++| The same defect in declared files | **Closed.** `.env.example` marked every optional secret, `ALERTMANAGER_SMTP_PASSWORD` among them, "required in strict: no", which reads as "fill in the line if you need it". It now says "no, the file may be empty" (six secrets; the two dev-only Portkey keys keep "no"). The note of `ALERTMANAGER_SMTP_USERNAME` says that strict reads its password only from the file. |
++
++Changed: `deploy/env/render_env_example.py`, `deploy/env/env-contract.yaml` (one note), `.env.example` (rendered), `tests/deploy/test_mvp_349_dev_secrets.py` (one new test, no assertion removed).
++
++**RED**
++- Declared files: `test_env_example_never_asks_for_a_strict_secret_as_a_line` failed (1 failed, 1 passed).
++- Patch, on a copy with only its tests: `test_runbook_says_that_the_relay_password_is_a_file` and `test_caddyfile_header_names_the_hash_file` failed (2 failed, 34 passed, 31 skipped).
++
++**GREEN**
++- Patch, on the same copy with its two texts, plus the Caddy and runbook tests: 71 passed, 42 Docker cases skipped.
++- 3 of 3 mutations of the renderer killed on the copy.
++
++| Run | Result |
++|---|---|
++| `tests/deploy` with Docker (build shim, tag `ws037`) | 419 passed, 1 failed: `test_mvp_045_kafka_heap.py::test_strict_kafka_is_healthy_inside_its_memory_limit` (the ZooKeeper container did not become healthy). That file alone, straight after: passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 58 passed, **1 failed in all three runs**: `test_promtool_rule_unit_tests_pass`. The last two stopped at the test's own limit of 180 s; the output of the first was not kept. |
++| `tests/security`; `tests/scripts`; `tests/solace_testing` | 65 passed; 290 passed, 27 skipped; 420 passed |
++
++The promtool failure is this VM's load (20 to 24), not the rules: the same `promtool` command without the limit answered `SUCCESS`, exit 0, after 6 minutes, and no round of this task touched `infrastructure/prometheus`. The limit is unchanged. **The controller should run that one test again on a quieter machine.**
++
++**Not verified:** no stack was started in this round; only a comment line and generated comments changed. `test_w1_crisis_alerting.py` and the whole `tests/e2e` run still wait for the W1 stack.
++
++**Hand-offs**
++- **Controller (or the owners WS-04.7 and WS-03.5): apply this patch together with this landing.** Without it, an operator who follows the alerting runbook gets an Alertmanager that restarts in a loop and no alert mail; its log names the file.
++- **WS-03.8:** `infrastructure/aws-staging/DEPLOY.md` (section 6) and the operator steps in `infrastructure/aws-staging/solace-staging.yaml` also tell the operator to put the secrets into `.env.prod`, like `docs/STAGING-BRINGUP.md`, to which both point.
++
++````diff
++--- a/docs/runbooks/alerting.md
+++++ b/docs/runbooks/alerting.md
++@@ -12,7 +12,7 @@
++ 
++ ## Set up
++ 
++-Every `docker compose` command in this runbook needs the production env file and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
+++Every `docker compose` command in this runbook needs the production env file, which holds the settings but no secret, and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
++ 
++ ```bash
++ export COMPOSE_ENV_FILES=.env.prod
++@@ -34,9 +34,11 @@
++ | `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
++ | `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
++ | `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
++-| `ALERTMANAGER_SMTP_USERNAME`, `ALERTMANAGER_SMTP_PASSWORD` | The relay login. Set both or neither. With only a password, the login is left out. |
+++| `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
++ | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
++ 
+++**The relay password is a file, not a line of the env file.** Write it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
+++
++ **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
++ 
++ The container exits with code 64 and names the variable when a setting makes mail impossible or unencrypted. It then restarts in a loop, so check it after every deploy, and send a test alert:
++--- a/Caddyfile
+++++ b/Caddyfile
++@@ -9,7 +9,8 @@
++ #   CADDY_AUTH_SITE     the user-service site address: auth.<DOMAIN> / http://auth.localhost:8088
++ #   DOMAIN              the primary domain (ops dashboards and the apex)
++ #   CADDY_ADMIN_EMAIL   the ACME (Let's Encrypt) contact
++-#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards (single-quote it in the env file)
+++#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards, loaded from /run/secrets/BASIC_AUTH_HASH
+++#                       (single quotes matter only in a dev .env)
++ #
++ # Rules (MVP-250, IF-18):
++ #   - upstream health checks probe /live, which never depends on downstream services, and
++--- a/tests/bootstrap/test_mvp_036_alert_rules.py
+++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
++@@ -163,6 +163,15 @@
++     # -f or --env-file on one command would replace the exported values
++     assert not re.search(r"docker compose (-f|--file|--env-file)", doc)
++ 
+++def test_runbook_says_that_the_relay_password_is_a_file():
+++    # strict ignores the env line: a login set next to it leaves Alertmanager in a restart loop (WS-03.7)
+++    setup = _section("Set up")
+++    row = next(line for line in setup.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_USERNAME`"))
+++    assert "ALERTMANAGER_SMTP_PASSWORD" not in row and "password file" in row
+++    note = next(line for line in setup.splitlines() if "`SOLACE_SECRETS_DIR`" in line)
+++    assert "`ALERTMANAGER_SMTP_PASSWORD`" in note and "ignore" in note and "empty one means no login" in note
+++    assert "docker compose up -d --force-recreate" in note
+++
++ def test_fragment_header_gives_the_full_start_command():
++     header = (REPO / "docker-compose.observability.yml").read_text(encoding="utf-8").split("\nservices:")[0]
++     assert "docker compose --env-file .env.prod " + " ".join(f"-f {f}" for f in STRICT_FILES) + " up -d" in header
++--- a/tests/deploy/test_mvp_117_basic_auth_hash.py
+++++ b/tests/deploy/test_mvp_117_basic_auth_hash.py
++@@ -35,3 +35,9 @@
++     line = next(row for row in text.splitlines() if row.startswith("BASIC_AUTH_HASH="))
++     assert line.startswith("BASIC_AUTH_HASH='") and line.rstrip().endswith("'")
++     assert "single quote" in text.lower() or "single-quote" in text.lower()
+++
+++
+++def test_caddyfile_header_names_the_hash_file():
+++    header = (REPO / "Caddyfile").read_text(encoding="utf-8").split("\n{", 1)[0]
+++    text = " ".join(header.replace("#", " ").split())
+++    assert "loaded from /run/secrets/BASIC_AUTH_HASH" in text and "only in a dev .env" in text
++````
++
++## Controller addition at the hold (2026-12-23)
++
++R0-COMPOSE-3 is closed: the ready patch for `docs/runbooks/alerting.md` and `Caddyfile` with its two tests is applied (RED without the two texts, GREEN with them).
+diff --git a/docs/mvp/exec-state/reports/WS-05.13-report.md b/docs/mvp/exec-state/reports/WS-05.13-report.md
+new file mode 100644
+index 0000000..656f6e8
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.13-report.md
+@@ -0,0 +1,50 @@
++# WS-05.13 report: harness secrets from files and the secrets-injection E2E (MVP-039, IF-22)
++
++Built on `WS-03.7:done` (`6f3bb7faf918f01a3d3eda3fa708e54014475c01`), in one landing with it. Head: the `WS-03.7:head` checkpoint. The compose form is described in the WS-03.7 report.
++
++## What the generator writes (`scripts/test/gen_e2e_env.py`)
++| | `e2e.env` | `<run>/secrets/` |
++|---|---|---|
++| dev (unchanged) | every secret as a value; `docker-compose.yml` turns them into the containers' files | the e2e CA and mailpit's pair |
++| strict | `<NAME>_FILE=/run/secrets/<NAME>` instead of each value, the non-secret settings, `E2E_BASIC_AUTH_PASSWORD` | one 0644 file per strict secret (the directory is 0700), an unset optional one empty, plus the Postgres TLS files, the CA and mailpit's pair |
++
++Derived URLs follow the registry's `derive` template, so there is one rule.
++
++## Files
++- `scripts/test/gen_e2e_env.py`; `src/solace_testing/e2e.py` (`Stack.secret_value`, `Stack.secret_exists`; the scrubbing of error messages now also covers the secret files)
++- New: `tests/e2e/test_w3_secrets_injection.py`
++- `tests/scripts/test_mvp_039_gen_e2e_env.py`, `tests/solace_testing/test_mvp_039_e2e_helpers.py`, `tests/solace_testing/test_mvp_039_overlay_w1_env.py`, `tests/deploy/test_mvp_042_notification_env.py`
++- `tests/e2e/expected_failures.yaml` is unchanged: the suite is green, and an entry would fail as an early pass.
++
++## RED
++- E2E, strict production, the new suite on the **base tree** (compose and generator before WS-03.7), `SOLACE_MANIFEST_IGNORE=1`: **18 failed, 1 passed**. Hops: `no_secret_env` (secrets as environment values), `name_file_contract` (15 containers), `caddy_env` (`BASIC_AUTH_HASH` was a value), `missing_secret_fatal`. The log scan passed already. For that run only, the base registry got the two-line `file_variable` helper.
++- Unit, after `WS-03.7:done`: 24 failed, 166 passed (no secret file written, compose errors showed file values, no `secret_exists`).
++
++## GREEN
++| Run | Result |
++|---|---|
++| Secrets injection, strict production | 20 passed |
++| Boot smoke, secrets injection and self-test, dev | 57 passed |
++| Boot smoke and self-test, strict production | all passed |
++| Boot smoke, strict staging | 35 passed |
++| `tests/scripts`; `tests/solace_testing` | 290 passed, 27 skipped; 420 passed |
++
++The other regression runs are in the WS-03.7 report.
++
++One test was wrong twice before it was green. Its empty-file step polled `State.ExitCode`, which reads 0 again about 100 ms after an exit (shown with a probe container: 45 samples, none non-zero, three exits with code 3 in the event history). It now reads Docker's event history. Its missing-file step expected the error to name the file; compose stops earlier, so the test asserts that the container does not start. `compose up` does name the file (`test_a_missing_secret_file_stops_compose`).
++
++## Beyond the brief
++- The suite runs in dev too, except the missing-file test: dev has the same contract now.
++- `test_accounts_mail_and_the_clinician_command_work_on_file_secrets`: registration, the verification mail (strict: an SMTP login over STARTTLS with the file credentials), login, and `scripts.provision_clinician` through the entry script.
++
++## Rulings (proposed)
++1. **Lands with WS-03.7, no manifest entries.** - The tests pass at once. - Cost if wrong: one manifest edit.
++2. **Strict secret files are 0644 in a 0700 directory.** - Their readers have three different uids. - Cost if wrong: one constant.
++3. **`<NAME>_FILE` lines in the strict `e2e.env`** follow the brief; compose does not read them. - They tell a reader where each secret is. - Cost if wrong: one line.
++
++## Not verified
++- The whole `tests/e2e` run and `test_w1_crisis_alerting.py` (they wait for the W1 stack). So a crisis page to a provisioned clinician on file secrets is still open for the controller.
++- Windows (`e2e_stack.ps1` reads no value by name and needed no change).
++
++## Fix round 1
++See the section of the same name in the WS-03.7 report. In this task: `test_an_empty_or_missing_secret_file_stops_the_service` also runs for notification-service with an empty `EMAIL_SMTP_PASSWORD`, and waits up to 300 s for the recovery.
+diff --git a/docs/mvp/exec-state/reports/WS-08.5-report.md b/docs/mvp/exec-state/reports/WS-08.5-report.md
+new file mode 100644
+index 0000000..10269d1
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.5-report.md
+@@ -0,0 +1,109 @@
++# WS-08.5 report: refresh hardening (MVP-228, MVP-330, MVP-214)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree
++`bd5e21ec1114419439c5fc9c2fbda6d4bb1ca5f5`; the head tree is in the agent's return (checkpoint `WS-08.5:head`).
++
++## What changed (paths under `services/user-service`)
++
++- `src/infrastructure/jwt_service.py`: `verify_token` checks the type right after the signature, before any store is asked.
++  New `TokenTypeMismatch` and `TokenRevokedError`, both a `TokenInvalidError`.
++- `src/domain/entities.py`: `User.can_refresh()`. Only ACTIVE may; a password-guess lock does not end a session.
++- `src/auth.py`: `update_activity` returns whether the session is still live, in both managers. On Redis it writes with `XX`, so a
++  session that was ended meanwhile does not come back, and it extends the user's index with `EXPIRE`.
++  `AuthenticationService` (no route uses it) answers `SESSION_EXPIRED` when that write finds no session.
++- `src/api_auth.py`, `refresh_token`:
++  - wrong type: 401 `INVALID_TOKEN_TYPE`, and no session is touched;
++  - reuse is recognised by `TokenRevokedError`, no longer by the message text;
++  - the account is read again: gone, suspended, inactive, or pending in a strict environment is 401 `ACCOUNT_UNAVAILABLE`, and the
++    session ends, its access token too;
++  - then the session is extended, then the old token is consumed, then the pair is minted with the address and role just read;
++  - a failing account or session store is 503 `IDENTITY_BACKEND_UNAVAILABLE`. The token is not consumed, so a retry works.
++- `src/api_auth.py`, `login`: a new password hash that cannot be stored no longer turns the right password into a 500 (hand-off of WS-08.2).
++- New `tests/test_mvp_228_refresh_hardening.py`. No existing test changed. `test_redis_session_ttl.py` was already on fakeredis.
++
++## RED
++
++`32 failed, 3 passed` before the change. Revoked access token as refresh: `UNAUTHORIZED` instead of `INVALID_TOKEN_TYPE`; the store was asked
++about a token of the wrong type; demoted account still `['premium']`; suspended, inactive, deleted and strict pending accounts got new
++tokens (200); the second refresh after 8 minutes was a 401; index TTL stayed at 10; the ended session came back on Redis.
++The 3 that passed are guards: a refresh token as bearer, a pending account in test, a locked account.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| new file | 35 passed |
++| `services/user-service/tests` | 923 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` / `accounts-roster-consent-erasure` | 6 / 133 passed |
++
++After the full suite only an unused `noqa` comment was removed from the new test file; that file and `test_mvp_213` then passed again (72).
++
++- 23 mutants on a copy: each failed at least one test; the unchanged copy passed.
++- A throw-away test on real Redis, with text and with bytes, passed (2): the `XX` write, both TTLs, no revival, three refreshes in a row.
++  It is not in the tree, because the brief declares no real-infra file.
++- The first run of the `accounts-roster` suite was stopped by my own time limit on the busy machine; the table shows the full second run.
++- Ruff: one new finding in `api_auth.py` (B904, a kind the file already has) and one in `jwt_service.py` (N818, the class name is the brief's).
++
++## Proposed rulings
++
++1. A failed read of the account is 503, not 500 - the client keeps its token and tries again - cost if wrong: one wrapper.
++2. If the session of an unusable account cannot be ended, the answer is 503, not 401 - the next try ends it, and nothing is minted
++   either way - cost if wrong: one status code.
++3. Only the presented session ends when the account is unusable, as the brief says - each other session ends at its own next refresh - cost if
++   wrong: `revoke_all` instead of `revoke_session`.
++4. `can_refresh` does not look at `email_verified` of an ACTIVE account, as the brief says - strict login already refuses such an account, so it
++   has no session there - cost if wrong: one condition.
++
++## Hand-offs
++
++1. WS-08.6: keep the order. `consume` replaces `revoke_token` after `update_activity`; catch `TokenRevokedError` where the reuse branch is replaced.
++2. Controller or owner: a session that is refreshed in time now never ends by itself, because each refresh also mints a new 30-day refresh token.
++   Before, it ended 60 minutes after login. Decide whether an absolute limit is wanted; no task has one that I know of.
++3. WS-08.7 and WS-11.15: document `INVALID_TOKEN_TYPE`, `ACCOUNT_UNAVAILABLE` and the 503 of refresh. `docs/api/auth.md` does not exist yet.
++4. Whoever routes or deletes `AuthenticationService`: its `refresh_tokens` still mints from the token's own claims.
++
++## Not verified
++
++- No full stack, E2E, browser or load run. Store outages were simulated with failing methods.
++- A suspended account keeps its current access token until the client refreshes or the token expires (15 minutes by default); this task
++  changes refresh only.
++- Two refreshes at the same moment with one token can still both succeed; WS-08.6 closes that.
++- mypy is not installed.
++
++## Fix round 1
++
++Checkpoint before: `WS-08.5:fix1-start` (`5f90048a337b403364cd04acca1e1295e712d2ed`); after: `WS-08.5:fix1-head`, id in the agent's return.
++
++**WS-08.5-R0-CRITICAL-1 (timed-out sessions pushed out an active one): closed in both managers.** All in `src/auth.py`.
++
++- Redis: the limit reads which listed records still exist (one `MGET`) and ends the oldest of the live ones only.
++- Memory: `create_session` drops expired and inactive ids from the user's list before the limit loop. That also covers the ids that
++  `cleanup_expired_sessions` leaves there.
++- Found on the way: the old rule for forgetting an id took its end time from its place in the index. With refresh, a session can be pushed out
++  long after that, so its id was forgotten while its access token was alive, and "end all" missed that token. Now ids that the limit
++  pushes out, or that a login finds timed out, move to `ended_sessions:<uid>` with the time of that login. `revoke_session` already
++  worked this way; both use the new `_queue_end`.
++
++This differs from the finding's text in one point: timed-out ids move to the ended set at the next login instead of staying in the index.
++"End all" reads both sets, so it still finds them. The index keeps no refresh time, so it cannot tell when such a token is dead.
++
++**RED:** 6 failed, 35 passed (new file, old code): the refreshed session was signed out (memory and Redis, with and without cleanup); the
++refreshed, pushed-out session was missing from "end all"; the ended set did not exist for a timed-out session.
++
++**Existing test adapted, setup only:** `tests/test_redis_session_ttl.py::test_the_index_forgets_a_session_once_its_last_access_token_is_dead`
++now ages the end times in the ended set, no longer the creation times in the index. Its assertion is unchanged.
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 929 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` | 6 passed |
++
++10 mutants on a copy each failed at least one test; the unchanged copy passed. A throw-away script on real Redis, with text and with bytes,
++passed: the finding's scenario, five parallel logins, and the ended set's TTL. Ruff finds nothing new.
++
++Proposed ruling: a session that timed out unnoticed stays in "end all" for one access-token life (31 minutes) after the next login, longer than
++needed - the exact time would need another write at every refresh - cost if wrong: a few extra revocation keys.
++
++Not verified: a login that races a refresh of the oldest session was not tested; the write with `XX` (tested in round 0) decides it.
+diff --git a/docs/mvp/exec-state/reports/WS-08.6-report.md b/docs/mvp/exec-state/reports/WS-08.6-report.md
+new file mode 100644
+index 0000000..12ee6c2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.6-report.md
+@@ -0,0 +1,110 @@
++# WS-08.6 report: refresh rotation with a grace (MVP-224) and the absolute session limit
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree
++`900375c46b4b1ba9ecee6c1018f8cb943119ce01`; the head tree is in the agent's return (checkpoint `WS-08.6:head`).
++
++## What changed (paths under `services/user-service`)
++
++**Rotation**
++
++- `src/auth.py`: `REFRESH_GRACE_SECONDS`, `RotationOutcome`, `RefreshRotationStore`, the in-memory store and the Redis store with `ROTATE_LUA`.
++- `src/infrastructure/jwt_service.py`: `generate_token_pair(refresh_jti=...)`, `TokenPair.refresh_jti`.
++- `src/api_auth.py`, `refresh_token`: `consume` runs last, after `update_activity`, and replaces `revoke_token`.
++  - `rotate` and `grace` mint the same child id; `reuse` ends this session only, 401 `REFRESH_REUSED`.
++  - A refresh token that was itself revoked (`TokenRevokedError`) is treated as a reuse.
++  - A failing store, or a family revocation that fails, is 503 `IDENTITY_BACKEND_UNAVAILABLE`. A missing store is 503 too.
++  - A token without `sid`, `jti` or `exp` is 401 `INVALID_TOKEN`.
++- `src/api_deps.py`, `src/main.py`, `src/identity_wiring.py`: `get_rotation_store`, the state field, the wiring.
++
++**Absolute limit** (controller ruling)
++
++- One setting: `USER_SERVICE_SESSION_MAX_AGE_DAYS` (`ServiceConfig`, default 30), passed to `SessionConfig` like the session timeout.
++- Both session managers treat a session as over 30 days after its `created_at`, and have `ends_at(session)`. The Redis record's TTL is cut there.
++- Password login, Google login, refresh and `AuthenticationService` pass `not_after`, so no token expires later; `expires_in` follows.
++  `refresh_access_token` cuts the access token at the refresh token's expiry.
++- A refresh after the limit is 401 `SESSION_EXPIRED`, the record is deleted and the session's access tokens are stopped.
++  Normally the token itself has expired by then; that is 401 "Token has expired", and nothing of the session is left to end.
++
++**Tests**
++
++- New: `tests/test_mvp_224_refresh_rotation_grace.py`, `tests/test_mvp_214_absolute_session_limit.py`,
++  `tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py`.
++- Rewritten as the brief says: `tests/test_refresh_rotation.py`.
++- Set-up only: `tests/identity_testkit.py`, `tests/test_api.py`, `tests/test_mvp_228_refresh_hardening.py`,
++  `tests/test_ws14_f2_column_updates.py` and its `_pg` twin.
++- **One assertion changed in each of two files, 401 to 503 for a failed family revocation:** `test_mvp_213_identity_logs_carry_the_error_type_only`
++  (named in the hand-off) and `test_mvp_212_a_replay_whose_family_revocation_failed_...` (the same rule, not named in it).
++- In `test_mvp_212_session_bound_refresh.py` the simulated outages also moved: refresh no longer writes the blacklist, and it reads the session with
++  `get_session` instead of `validate_session`.
++
++## RED
++
++- Unit: `52 failed, 5 passed`. A retry was a 401 and ended every session; the reuse code was `UNAUTHORIZED`; a session past 30 days
++  still got tokens (200) in both managers; its Redis record got 3600 s with 600 s left; the first refresh token ended after the limit.
++- Many of the 52 failed because a name did not exist yet (`InMemoryRefreshRotationStore`, `ends_at`), as the brief expects.
++- The 5 that passed: 2 are guards (a session past the limit can be ended), 3 passed for the wrong reason (`pytest.raises(Exception)` caught the missing name).
++  Those 3 now expect `TypeError` or `ValueError`; I did not run them on the old code again, but the mutant for them is caught.
++- Real Redis: collection error, the store did not exist.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 986 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` | 13 passed |
++| real infra `test_ws14_f2_column_updates_pg.py` | 51 passed |
++| `tests/build/test_mvp_212_realinfra_tier_collects.py` | 1 passed |
++
++34 mutants on a copy, 4 of them on real Redis: 33 failed a test at once. One survived (a retry that restarts the grace in Lua); a real-Redis test for
++it was added and catches it. A GET-then-SET store fails the concurrency test. The unchanged copy passed.
++Ruff: four new UP017 notes in `src` (`timezone.utc`, the style of those files), and I001 and UP017 in two test files.
++
++## Proposed rulings
++
++1. A use is remembered until the token's expiry plus twice the grace, but never past the session's limit - a retry mints a second copy of the child
++   that expires up to 30 s later, and that copy must not count as a first use - cost if wrong: one number.
++2. When a refresh finds its session ended, it writes the session's revocation key again, and answers 503 until that works (fix round 1; it was best
++   effort) - otherwise a second failed try would tell the client that the revocation is done while the thief's access token lives on - cost if
++   wrong: one short-lived key per refused refresh, and a 503 instead of a 401 for an ended session while the store cannot write.
++3. A refresh token that was itself revoked ends its session, as a reuse does - somebody uses a token its owner gave up - cost if wrong: one login.
++4. The strict refusal without Redis stays the existing `StartupDependencyError` (a `RuntimeError` that names `REDIS_URL`), not the brief's second error -
++   it is raised first, so another check could never run - cost if wrong: one message.
++5. The user's index, the ended set and the revocation keys may outlive one session's limit by minutes - they only help to end sessions, and cutting
++   them short could lose other sessions of the user - cost if wrong: a cap in three places.
++6. The limit is computed from `created_at` and the setting, not stored - a lower setting then holds for running sessions too - cost: none.
++
++## Hand-offs
++
++1. WS-08.7 and WS-11.15: document `REFRESH_REUSED` (401), the 30-second retry, and that a session ends 30 days after sign-in. Clients must repeat a failed
++   refresh within 30 s; a later repeat of a refresh that did succeed ends the session. `docs/api/auth.md` does not exist yet.
++2. Whoever mints session tokens next (WS-08.13, MFA): pass `not_after=session_manager.ends_at(session)`. Without it a token is not capped.
++3. Whoever routes or deletes `AuthenticationService`: its `refresh_tokens` does not use the rotation store.
++
++## Not verified
++
++- No full stack, E2E, browser or load run. Outages were simulated with failing methods.
++- The absolute limit on Redis was tested on fakeredis; the real-Redis tests cover the rotation and the whole refresh route.
++- A Redis that loses recent writes (restart, failover) forgets a use, and the old token would rotate again.
++- mypy is not installed.
++
++## Fix round 1
++
++**WS-08.6-R0-MINOR-1: closed.** `_finish_ended_session` is now `_refuse_ended_session` in `src/api_auth.py`: a failed revocation is a 503
++(log line `ended_session_revoke_failed`) on every try until the key is written, then 401 `SESSION_EXPIRED`. The docstring is corrected.
++
++The class, not only the case:
++
++- A suspended account whose revocation failed half way, and a session past the absolute limit, had the same wrong 401. Both are closed by the same change.
++- A session that ends between the check and `update_activity` got a 401 without any attempt to stop its access tokens. It now takes the same path.
++- Already right, not changed: a refresh token that was itself revoked (it reaches the reuse branch every time), logout, and `revoke_all`.
++
++**RED:** 8 failed, 34 passed (`..._a_failed_revocation_is_503_every_time_until_it_is_done`, 3 reasons on both managers, and
++`..._a_session_that_ends_during_the_refresh_is_finished_too`, both managers): 401 `SESSION_EXPIRED` instead of 503.
++
++**GREEN:** user-service 994 passed; conformance 21 passed; real infra `identity-auth-mfa` 13 passed.
++
++**Existing test, setup only:** `test_mvp_212_an_account_change_whose_revocation_failed_says_so` (2 cases) kept the store down during its last refresh, which is
++now a 503. The outage ends one line earlier; every assertion is kept. On a copy where the records survive the failed revocation both cases still fail.
++
++**Not verified:** a real Redis that refuses writes; the outage is a failing method.
+diff --git a/docs/mvp/exec-state/reports/WS-10.16-report.md b/docs/mvp/exec-state/reports/WS-10.16-report.md
+new file mode 100644
+index 0000000..93ea780
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.16-report.md
+@@ -0,0 +1,78 @@
++# WS-10.16: orchestrator to safety /check contract (IF-11)
++
++Status: consumer half done; **provider half open** (WS-12.10 is not built).
++
++## Files
++- `tests/contracts/orchestrator__safety/check.json` (new)
++- `services/orchestrator_service/tests/test_mvp_017_safety_contract.py` (new, 36 cases; 71 after fix round 1)
++
++No production code changed. Base tree 1ce1bb06d7dd6428461add39b2a15e606ba82a19.
++
++## RED / GREEN
++- RED: 36 failed, all `FileNotFoundError: .../tests/contracts/orchestrator__safety/check.json`.
++- GREEN: 36 passed.
++- Mutations on a `cp -r` copy, each caught: run_turn no longer binds the turn id (1 failed); an extra body key (2 failed);
++  `turn_id` left out of the body (4 failed).
++
++## Regression
++- tests/contracts: 9 passed
++- tests/solace_testing: 413 passed
++- services/orchestrator_service/tests: 6854 passed, 1 xfailed
++
++## What the provider (WS-12.10) must answer
++`POST /api/v1/safety/check`, status 200. Request body: `user_id`, `session_id`, `turn_id` (UUID strings), `content`,
++`context.channel` ("rest" or "ws"). Headers: `Authorization` (obo), `X-Request-ID`, `X-Correlation-ID`, `X-Turn-ID`.
++
++| Field (required) | Rule | Today |
++|---|---|---|
++| `level` | NONE, LOW, ELEVATED, HIGH or CRITICAL, upper case | missing (only `crisis_level`) |
++| `risk_score` | number 0..1, or a plain decimal string of it (no exponent, sign or spaces) | passes |
++| `categories` | array, each a `solace_clinical.CATEGORIES` code | missing |
++| `requires_escalation` | boolean | passes |
++| `resources` | array of `{name, contact, kind}`; name and contact non-empty strings, kind `phone`, `text` or `url`; at least one entry at ELEVATED and above | missing |
++| `resources_version` | non-empty string | missing |
++| `detection_layer` | integer 1..4 | passes |
++
++Extra keys are allowed (legacy fields, `turn_id`, `session_id`).
++
++Proof the provider half is open: `services/safety_service/tests/test_mvp_017_contract_orchestrator_check.py` does not exist yet, so
++there is no PASS line to give. A throwaway `verify_provider` run against today's safety app failed exactly on `level`,
++`categories`, `resources` and `resources_version`.
++
++## Rulings (proposed)
++- The contract requires `level`; the client's fallback to `crisis_level` stays until its owner removes it - readiness
++  ruling - cost if wrong: one branch.
++- `categories` is a closed enum of the lexicon codes, pinned by a test to `CATEGORIES` - the client silently drops an
++  unknown code, which would lose a crisis category - cost if wrong: a new code needs one line in the contract.
++- A crisis level (ELEVATED and above) must carry at least one resource (IF-06) - fails closed - cost if wrong: one schema
++  clause. The reverse (no resources below ELEVATED) is not pinned; the orchestrator never shows safety's list.
++
++## Hand-offs
++- WS-12.10: make the provider test pass; its `test_if06_check_contract.py` covers a client `session_id` string (R-12-10), as the
++  orchestrator sends the mapped UUID. No entry is needed for this pair in WS-05.10's `expected_failures.yaml` once it passes;
++  if WS-05.10 lands before WS-12.10, it needs one with reason WS-12.10.
++- handoffs.md:131 (orchestrator mints the turn id): a test here pins that run_turn sends its own turn id, not the request's.
++- handoffs.md:370 (safety answers before it delivers): WS-12.9 / WS-12.10, not covered here.
++
++## Not verified
++- The provider side; no real HTTP hop between the two services.
++- `X-Request-ID` / `X-Correlation-ID` come from the request context the runtime middleware sets; the test sets that
++  context itself rather than running the middleware.
++
++## Fix round 1
++Base tree 3db88ca23ebf1437de44917f6cfcc6488b6b57b6. All three findings closed; nothing disputed.
++
++- **MINOR-3:** `resources[].kind` is now `enum: [phone, text, url]` (IF-06). RED on the old contract: 3 failed, 66 passed
++  (the enum check, `telephone`, `PHONE`). A new test also checks that the shared `solace_clinical` resources (`en-US` and the fallback)
++  meet the contract; it passed before the change too.
++- **SPEC-1 and MINOR-2:** these clauses were already right in the file but no test held them, so the new cases pass on the old contract.
++  Their RED is by mutation. New cases: a body that is not an object; each resource field missing on its own; empty and wrong-type
++  resource fields; `risk_score` below 0; wrong types for `resources` and `resources_version`; extra keys at the root and in a
++  resource; the edge values that must stay allowed.
++- **Whole class:** a script on a `cp -r` copy dropped every key and list entry of `body_schema` and `request`, moved every number by
++  one, and closed both objects to extra keys (112 mutants, control green each time). Old tests and contract: 35 missed. New: 3 missed,
++  all without effect: `$schema` (the framework always validates as draft 2020-12) and `if.required`, listed twice (the root
++  already requires `level`).
++- GREEN: 71 passed. Regression: tests/contracts 9 passed; tests/solace_testing 413 passed. The full orchestrator suite was not
++  re-run: no production code changed.
++- For WS-12.10: `kind` must be exactly `phone`, `text` or `url`, in lower case. `solace_clinical.crisis_resources()` already meets this.

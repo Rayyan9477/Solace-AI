@@ -11,10 +11,19 @@ Entry format:
 - Links: <files>.
 ```
 
-## 2026-12-24 (00:22 UTC): safety chain and W2 chains under way; holds of WS-10.11, WS-08.4 and WS-12.8
-- At 00:22 UTC: 116 of 334 tasks done; 65 held in `exec-state/pending/`; 18 being built; 135 not started.
-- Held since 23:00: WS-10.11 (chat LLM timeout ruled at 10 s), WS-08.4 (session-bound tokens), WS-12.8 (outbox publisher; a missing user raises).
-- Chains start on the reviewed tree of the task before them (WS-08.5 on 08.4, WS-16.4 on 16.3, WS-14.13 on 06.11). Next on the full chat stack: WS-10.10 (worktree `orc8`).
+## 2026-12-24 (03:26 UTC): WS-12.9 and WS-10.16 held; WS-10.13 and WS-14.13 finished
+- At 03:26 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 78 held in `exec-state/pending/`; 13 in progress; 126 not started.
+- Held (verified by the controller): WS-12.9 (W1, safety chain; joined with the final WS-12.7) and WS-10.16 (W2; lands with the W1 orchestrator stack). Finished clean, waiting for the check: WS-10.13 (W2) and WS-14.13 (W3).
+- Started, all W3: WS-03.8, WS-17.11, WS-13.14. WS-12.3 part D: third full test run over 90 percent done.
+- New tool: `controller/stack.sh` builds a worktree from the branch plus the held patches in landing order. First rehearsal: 18 held memory and privacy patches apply without a conflict on the branch, and the memory suite passes (2147). WS-09.17 needs WS-09.8 under it.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
+## 2026-12-24 (03:07 UTC): WS-08.5, WS-08.6 and WS-03.7 with WS-05.13 held; WS-12.9 and WS-10.16 finished
+- At 03:07 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 76 held in `exec-state/pending/`; 12 in progress; 129 not started.
+- Held (verified by the controller): WS-08.5 and WS-08.6 (W2), WS-03.7 with WS-05.13 (W3, one patch file).
+- Finished, check running: WS-12.9 (W1, joined with the final WS-12.7 in `ws129b`; then held with the safety chain 12.6 to 12.11) and WS-10.16 (W2; lands with the W1 orchestrator stack, because WS-12.10 needs its contract file).
+- Started: WS-12.10 (W1), WS-08.7 (W2). Still running: WS-12.3 part D (last test data and fixes), WS-10.10, WS-10.13, WS-10.14 (closing round), WS-15.6, WS-16.4 (W2), WS-14.13 and WS-14.16 (W3).
+- Tool fix: `check-hold.sh` refuses to hold when a test group stopped while loading. WS-08.6 had been held with one group not run; that group ran afterwards and is green (133 and 35 passed).
 - Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
 
 ## 2026-12-24 (02:26 UTC): WS-13.13 on the branch; WS-15.5, WS-02.9, WS-17.9 and WS-06.11 held
@@ -29,6 +38,12 @@ Entry format:
 - Rulings: sessions end at the latest 30 days after sign-in (WS-08.6 builds it); the protective-factor reading is frozen (WS-12.7); WS-12.9 deletes two replaced files that land only with the safety chain, and the owner was told.
 - Finished, awaiting the controller's final check: WS-15.5, WS-08.5, WS-02.9, WS-03.7 with WS-05.13, WS-06.11.
 - Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+## 2026-12-24 (00:22 UTC): safety chain and W2 chains under way; holds of WS-10.11, WS-08.4 and WS-12.8
+- At 00:22 UTC: 116 of 334 tasks done; 65 held in `exec-state/pending/`; 18 being built; 135 not started.
+- Held since 23:00: WS-10.11 (chat LLM timeout ruled at 10 s), WS-08.4 (session-bound tokens), WS-12.8 (outbox publisher; a missing user raises).
+- Chains start on the reviewed tree of the task before them (WS-08.5 on 08.4, WS-16.4 on 16.3, WS-14.13 on 06.11). Next on the full chat stack: WS-10.10 (worktree `orc8`).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-23: Owner accepts the provisional crisis values; held patches saved; handover written
 - 23:00 UTC update (for the 23:00 commit): 116 done; 62 held in `exec-state/pending/` (WS-11.3, WS-17.7 and WS-02.8 are newly held; the W1 chat stack of 11 tasks waits only for the lexicon, WS-12.6 and WS-16.F2); 13 being built, including WS-12.7 in a closing round, WS-12.8, WS-02.9 and WS-17.9; WS-12.3 part D and the closing batch brief (`briefs/WS-12.3-E-brief.md`) are set. Next to start: WS-10.10 on the full stack (worktree `orc8`).
 - At 22:08 UTC: 116 of 334 tasks are done on `claude/sleepy-bell-1va8qc` (W0 65 of 65 with the F tasks, W1 49 of 69 without them, W2 1 of 77, W3 0 of 64, W4 0 of 26, W5 0 of 32). 59 tasks are built, reviewed and held in `exec-state/pending/` (not on the branch), including the whole W1 chat stack. 10 tasks have a patch in `exec-state/wip/`, the durable copy of unfinished work. WS-04.F3 (`/ready` while Postgres is silent) is fixed and goes into the next commit.

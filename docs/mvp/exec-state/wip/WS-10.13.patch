@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
-index 0000000..50abf38
+index 0000000..ae7e89f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.13-report.md
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,192 @@
 +# WS-10.13: whole-word chat topics; templates only for short formulaic messages (MVP-075)
 +
 +Base tree `232a0788d4c839f5bcd2b25627c62171551591c2`; head tree is the last `WS-10.13:head` line of `snapshots.log`.
@@ -12,7 +12,7 @@ index 0000000..50abf38
 +## Files
 +
 +- `services/orchestrator_service/src/agents/chat_agent.py`
-+- `services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py` (new, 104 cases after fix round 1)
++- `services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py` (new, 112 cases after fix round 3)
 +
 +## What it does
 +
@@ -144,7 +144,7 @@ index 0000000..50abf38
 +| the new file | 106 passed; ruff clean |
 +| `services/orchestrator_service/tests` | 6908 passed, 1 xfailed, 5 failed (below) |
 +| `tests/alignment` | 17 passed |
-+| `tests/build` (`-k "import or lint"`) | BUILD_RESULT |
++| `tests/build` (`-k "import or lint"`) | 40 passed |
 +
 +The 5 failures are wall-clock limits at load 17 to 20, in files this round does not touch:
 +`test_mvp_072_a_large_refused_frame_is_read_quickly` (3 cases), `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`
@@ -157,6 +157,45 @@ index 0000000..50abf38
 +
 +**Ruling (proposed)** 6. The accepted texts are read from the patterns, not pinned as four pattern strings - a rewrite that accepts
 +the same texts stays green and the shared wrapper is covered too - cost if wrong: the test depends on a private module.
++
++## Fix round 3
++
++| Finding | Result |
++| --- | --- |
++| R2-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `_matched_texts` now fails as soon as it holds 20,000 texts ("a formulaic pattern joins words without a separator"). The check runs after every step at every depth, so it also ends a repeat nested in a phrase. |
++
++Two differences from the proposed fix:
++
++- The check is not a separate one in the repeat loop. Each iteration walks its content by recursion, so the check after every
++  step runs inside the loop, and earlier than one per iteration. A set that grows slowly is ended by the 80-character check, which runs there too.
++- The cap is 20,000, not 100,000: today's largest pattern (greeting) holds 1,632 texts, and a failure takes seconds.
++
++**RED.** `test_mvp_075_phrases_joined_without_a_separator_are_reported` joins the listed phrases of a topic with no separator and
++with an optional one, and expects the walker to fail with that message. On the round 2 walker, 45 s limit per case: 5 of 6 cases
++never ended (rc 124; the gratitude case with an optional separator was run with the cap set to infinity). The sixth (farewell, no separator) failed after 19 s on the 80-character message, not the expected one.
++Check-in is left out: its phrases have two words or more, so the word limit ends the walk.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 112 passed; ruff clean (the 6 new cases take 1 to 6 s each) |
++| `services/orchestrator_service/tests` | 6919 passed, 1 xfailed, 0 failed (load about 15) |
++| `tests/alignment` | 17 passed |
++
++Mutations of `chat_agent.py` on a `cp -r` copy (removed), `-k patterns_hold`; each is red within 8 s, start-up included:
++
++| Change | Message |
++| --- | --- |
++| the finding's edit, `(?: \|$)?)` | joins words without a separator |
++| no separator at all | joins words without a separator |
++| `(?:there\|again)*` after a greeting | joins words without a separator |
++| `(?:solace)*` after a phrase | a word of any length |
++
++The finding's edit on the full file: 1 failed, 111 passed in 39 s. Only the pattern test sees that edit.
++
++**Ruling (proposed)** 7. The cap is 20,000 texts - about 12 times today's largest pattern - cost if wrong: a phrase list that grows
++that much turns the test red with a misleading message, and the cap has to go up.
 diff --git a/services/orchestrator_service/src/agents/chat_agent.py b/services/orchestrator_service/src/agents/chat_agent.py
 index 7808113..4097900 100644
 --- a/services/orchestrator_service/src/agents/chat_agent.py
@@ -338,10 +377,10 @@ index 7808113..4097900 100644
          """The thread's newest earlier messages, role and content only (D-04); None when there are none."""
 diff --git a/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
 new file mode 100644
-index 0000000..9a87a3c
+index 0000000..4d75b3b
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,367 @@
 +"""MVP-075: distress messages are never answered with greeting, farewell or gratitude templates.
 +
 +Crisis content is read from the clinical phrase pack and cited by its index in ``positive``; rule ids name the
@@ -505,6 +544,9 @@ index 0000000..9a87a3c
 +    assert accepted == intended
 +
 +
++_MAX_WALKED_TEXTS = 20_000
++
++
 +def _matched_texts(items, starts):
 +    """Every text of at most 4 words that a parsed regex matches after one of ``starts``; "$" marks the end.
 +
@@ -532,6 +574,8 @@ index 0000000..9a87a3c
 +        else:
 +            pytest.fail(f"a formulaic pattern may hold only fixed phrases, not {op} {arg}")
 +        texts = {text for text in texts if len(text.split()) <= 4 and "$" not in text[:-1]}
++        # Checked after every step, those inside a repeat included. Today's patterns stay below 2,000 texts.
++        assert len(texts) < _MAX_WALKED_TEXTS, "too many texts: a formulaic pattern joins words without a separator"
 +        assert all(len(text) <= 80 for text in texts), "a formulaic pattern holds a word of any length"
 +    return texts
 +
@@ -546,6 +590,18 @@ index 0000000..9a87a3c
 +    intended = _intended()
 +    changed = sorted(text for text in held.keys() | intended.keys() if held.get(text) != intended.get(text))
 +    assert not changed, f"{len(changed)} texts differ from PHRASES, such as {changed[:5]}"
++
++
++@pytest.mark.parametrize("separator", ["", "(?: |$)?"], ids=["none", "optional"])
++@pytest.mark.parametrize("topic", [TopicCategory.GREETING, TopicCategory.FAREWELL, TopicCategory.GRATITUDE])
++def test_mvp_075_phrases_joined_without_a_separator_are_reported(topic, separator):
++    """Joined one-word phrases stay one word, so the word limit never ends the walk. It has to fail, not hang.
++
++    A check-in phrase has two words or more, so there the word limit does end it.
++    """
++    joined = sre_parser.parse(f"(?:(?:{'|'.join(PHRASES[topic])}){separator})+")
++    with pytest.raises(AssertionError, match="joins words without a separator"):
++        _matched_texts(joined, {""})
 +
 +
 +def test_mvp_075_only_spaces_and_plain_punctuation_are_ignored():

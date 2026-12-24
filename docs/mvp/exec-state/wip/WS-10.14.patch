@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.14-report.md b/docs/mvp/exec-state/reports/WS-10.14-report.md
 new file mode 100644
-index 0000000..b27aa63
+index 0000000..471da34
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.14-report.md
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,409 @@
 +# WS-10.14: progress updates reach therapy
 +
 +Covers MVP-165. The base and head trees are `WS-10.14:base` and `WS-10.14:head` in `snapshots.log`. No git writes. **Held patch**,
@@ -28,8 +28,8 @@ index 0000000..b27aa63
 +
 +- `services/orchestrator_service/src/langgraph/supervisor.py`
 +- `services/orchestrator_service/tests/test_mvp_165_progress_routing.py` (new, 59 cases)
-+- `services/orchestrator_service/src/langgraph/aggregator.py` (added by the controller, "Closing round 1")
-+- `services/orchestrator_service/tests/test_progress_reply.py` (new, 48 cases, "Closing round 1")
++- `services/orchestrator_service/src/langgraph/aggregator.py` (added by the controller, "Closing round 1" and 2)
++- `services/orchestrator_service/tests/test_progress_reply.py` (new, 71 cases, "Closing round 1" and 2)
 +
 +## RED (base code, routing)
 +
@@ -44,7 +44,7 @@ index 0000000..b27aa63
 +19 mutations on a `cp -r` copy (removed). The two word-boundary ones survived first; sharper negative cases (59 in
 +total now, written after the code) catch them, and the second run caught all 19.
 +
-+## GREEN and regression (routing; the last run is in "Closing round 1")
++## GREEN and regression (routing; the last run is in "Closing round 2")
 +
 +| Suite | Result |
 +| --- | --- |
@@ -58,11 +58,12 @@ index 0000000..b27aa63
 +## What the user reads, and the merge condition
 +
 +A progress update without a crisis now shows a real reply before a canned one. When things get worse, the emotion reply follows the first real
-+reply, or leads when therapy fell back ("Closing round 1").
++reply, or leads when therapy fell back ("Closing round 1"). It never speaks of joy there ("Closing round 2").
 +
 +**Merge condition: WS-11.8 only.** A therapy service that hangs still costs the whole reply: the client waits up to 3 times 15 s and the turn
 +ends at 20 s, so the finished chat and emotion replies are lost. A progress update without a treatment did not call therapy before.
-+WS-10.12 is no condition any more, and neither is WS-11.9.
++WS-10.12 is no condition: the aggregator shows the emotion reply whatever its score and takes joy out of it itself, and the tests pass with the
++emotion agent of either lane. WS-11.9 is none either.
 +
 +## Rulings
 +
@@ -75,15 +76,23 @@ index 0000000..b27aa63
 +3. The forms of the brief's three cues count too - the progress cues of WS-10.7 have them - cost: none known.
 +4. The emotion reply is shown whatever its confidence after **any** first real reply (chat when the therapy agent is off), not only after
 +   therapy - it is the same defect - cost: none known.
-+5. A first reply that is too long gives up its end, at most half, so that the emotion reply fits in `max_response_length` - the rule says that
-+   the emotion reply follows, and a long therapy reply cut it off - cost: up to about 250 characters less of a reply that was cut anyway.
++5. A first reply that does not fit together with the emotion reply gives up its end, at most half of `max_response_length`, so that the total
++   stays within that limit - the rule says that the emotion reply follows, and a long therapy reply cut it off - cost: **a reply that was shown
++   whole before can lose its end.** This concerns every first reply from about 1,310 (sadness, anxiety) or 1,380 (neutral) up to 1,500
++   characters. It loses up to about 200 characters and the rest of the sentence that the cut falls in, often the closing question or the next
++   step, and nothing marks the cut. A reply over 1,500 was cut before and is cut that much earlier now. The other way, to let the total go up
++   to about 200 characters over the limit, was not taken: the limit is a setting that holds for every reply.
++6. The emotion reply to a progress update never speaks of joy: the aggregator has the emotion agent word it again without the joy it detected,
++   so another detected feeling is answered, or the neutral text is shown - the message says that things get worse, so a joy word is negated or
++   in the past - cost: a message with real joy and a negated cue ("no worse") gets the neutral, kind text.
 +
 +## Hand-offs
 +
 +- **Blocking**, WS-11.8: bound a whole agent node at 10 s (its readiness ruling 1). Test here too: a progress update with a hung therapy
 +  service still gets the chat or emotion reply.
-+- WS-10.12: a message that holds a joy word and says that things get worse ("I was happy but it's getting worse") gets the joy text of the emotion
-+  agent. It was dropped before and is shown now, first when therapy falls back. Its negation rule does not cover this message.
++- WS-10.12: nothing is open. The joy text on a message that says that things get worse is closed here ("Closing round 2"). An earlier version of
++  this row said that the rule of WS-10.12 does not cover such a message. That was out of date: its final rule (ledger, 2026-12-23T15:29:30)
++  gives the joy text only when every word is in a small closed set, and "worse" is not in it, so it covers the message as well.
 +- WS-11.9: write `active_treatment = None` when the session ends or is gone (already in the readiness file, "Work no task owns").
 +
 +## Not verified
@@ -358,9 +367,54 @@ index 0000000..b27aa63
 +
 +| Suite | Result |
 +| --- | --- |
-+@@REG@@
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 107 passed |
++| `services/orchestrator_service/tests` | 6913 passed, 1 xfailed, 1 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The failure is a wall-clock case under load (load average 17; 0.42 s against 0.35 s),
++`test_mvp_161_guard_different_threads_still_run_concurrently`. Its file, run again alone twice, passes (17 passed).
++
++## Closing round 2
++
++| Finding | Outcome |
++| --- | --- |
++| SAFE-1: the joy text on a message that things get worse | **closed** in `aggregator.py`, without WS-10.12; hand-off sentence corrected; ruling 6 |
++| SAFE-2: a reply just under the limit loses its end | **closed**: the cost in ruling 5 is corrected, and a test pins the cut. The behaviour is the same |
++| TEST-1: no test for the floor of one half | **closed**: a test with `max_response_length=100` |
++
++**The change**: `_without_joy` in `aggregator.py`. For a progress update without a crisis, an emotion reply whose detected feelings include joy is
++worded again by the emotion agent's own `_build_empathic_response` without it. This also removes the sentence that names joy as a second
++feeling. The reply is still always shown, so the rule holds. The ranking, every other intent, a crisis turn and a result with a safety text do
++not change (the grid tests of round 1, unchanged). `supervisor.py` and its test did not change. No test pinned the old behaviour, so none was
++edited; 23 cases are new.
++
++**RED**, the final test file on the `aggregator.py` of `WS-10.14:closing1-head`: 21 failed, 50 passed. The 21 are whole replies: three messages with a
++joy word (past, negated, and negated next to a sad word), therapy up and down, with and without a treatment, therapy agent off; and joy as
++the first, the second or the only detected feeling. The two tests about length pass there, as they must: they pin code that was right.
++
++**GREEN**: 71 passed. With the emotion agent of the WS-10.12 lane in a copy: 71 passed.
++
++**Mutations** (9, on a `cp -r` copy, removed): all caught, the removed floor by the new test alone.
++
++**Limit**: `emotion_output` in the state and the metadata of the contribution still name the detected joy. Nothing in the orchestrator's
++code reads them for the reply.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 130 passed |
++| `services/orchestrator_service/tests` | 6935 passed, 1 xfailed, 2 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The two failures are wall-clock cases under load (load average 18): `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
 diff --git a/services/orchestrator_service/src/langgraph/aggregator.py b/services/orchestrator_service/src/langgraph/aggregator.py
-index f14de77..39ad1e2 100644
+index f14de77..234cde3 100644
 --- a/services/orchestrator_service/src/langgraph/aggregator.py
 +++ b/services/orchestrator_service/src/langgraph/aggregator.py
 @@ -3,7 +3,7 @@ Solace-AI Orchestrator Service - Aggregator.
@@ -397,7 +451,28 @@ index f14de77..39ad1e2 100644
  
      def to_dict(self) -> dict[str, Any]:
          """Convert to dictionary."""
-@@ -198,6 +206,9 @@ class ResponseMerger:
+@@ -89,6 +97,20 @@ class AggregationResult:
+         }
+ 
+ 
++def _without_joy(emotion: AgentContribution) -> AgentContribution:
++    """
++    The emotion reply as the agent words it without the joy it detected.
++
++    It answers a message that things get worse, where a joy word is negated or speaks of the past.
++    """
++    detected = [(e["emotion"], e["score"]) for e in (emotion.metadata or {}).get("detected_emotions") or []]
++    others = [e for e in detected if e[0] != "joy"]
++    if others == detected:
++        return emotion
++    from ..agents.emotion_agent import _build_empathic_response  # not at module top: agents imports langgraph
++    return replace(emotion, content=_build_empathic_response(others)[0])
++
++
+ class ResponseRanker:
+     """Ranks agent responses by priority and quality."""
+ 
+@@ -198,6 +220,9 @@ class ResponseMerger:
              if self._should_append_secondary(primary, secondary):
                  supplement = self._extract_supplement(secondary.content, primary.content)
                  if supplement:
@@ -407,7 +482,7 @@ index f14de77..39ad1e2 100644
                      result = f"{result}\n\n{supplement}"
          return self._truncate(result)
  
-@@ -220,7 +231,7 @@ class ResponseMerger:
+@@ -220,7 +245,7 @@ class ResponseMerger:
              return False
          if secondary.agent_type == AgentType.PERSONALITY:
              return False
@@ -416,7 +491,7 @@ index f14de77..39ad1e2 100644
              return False
          return True
  
-@@ -240,13 +251,14 @@ class ResponseMerger:
+@@ -240,13 +265,14 @@ class ResponseMerger:
              return supplement
          return ""
  
@@ -436,7 +511,7 @@ index f14de77..39ad1e2 100644
              truncated = truncated[:last_sentence + 1]
          return truncated
  
-@@ -276,7 +288,7 @@ class Aggregator:
+@@ -276,7 +302,7 @@ class Aggregator:
              has_personality=bool(personality_style),
          )
          result = self._perform_aggregation(
@@ -445,7 +520,7 @@ index f14de77..39ad1e2 100644
          )
          agent_result = AgentResult(
              agent_type=AgentType.AGGREGATOR,
-@@ -310,9 +322,14 @@ class Aggregator:
+@@ -310,9 +336,14 @@ class Aggregator:
          results: list[dict[str, Any]],
          safety_flags: dict[str, Any],
          personality_style: dict[str, Any],
@@ -460,7 +535,7 @@ index f14de77..39ad1e2 100644
          if not contributions:
              # Check if we had results but all failed
              failed_agents = [
-@@ -371,6 +388,24 @@ class Aggregator:
+@@ -371,6 +402,25 @@ class Aggregator:
              metadata={"result_count": len(results)},
          )
  
@@ -470,12 +545,13 @@ index f14de77..39ad1e2 100644
 +        The replies to a progress update: a canned one counts only when there is no real one.
 +
 +        The supervisor selects EMOTION for a progress update only when things get worse. Its reply then follows the
-+        first real one, or leads when therapy fell back, and is always shown. A safety text keeps its place.
++        first real one, or leads when therapy fell back, and is always shown, but never speaks of joy. A safety text
++        keeps its place.
 +        """
 +        if any(c.agent_type == AgentType.SAFETY for c in contributions):
 +            return contributions
 +        real = [c for c in contributions if not c.is_canned]
-+        emotion = [replace(c, always_shown=True) for c in real if c.agent_type == AgentType.EMOTION]
++        emotion = [replace(_without_joy(c), always_shown=True) for c in real if c.agent_type == AgentType.EMOTION]
 +        if not emotion:
 +            return real or contributions
 +        others = [c for c in real if c.agent_type != AgentType.EMOTION]
@@ -718,10 +794,10 @@ index 0000000..c367fa4
 +    assert not sv._is_deteriorating(message)
 diff --git a/services/orchestrator_service/tests/test_progress_reply.py b/services/orchestrator_service/tests/test_progress_reply.py
 new file mode 100644
-index 0000000..426c8bb
+index 0000000..9fb10e5
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_progress_reply.py
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,311 @@
 +"""A progress update shows a real reply before a canned one, and answers the feeling when things get worse."""
 +from __future__ import annotations
 +
@@ -730,6 +806,7 @@ index 0000000..426c8bb
 +import pytest
 +import structlog
 +
++from services.orchestrator_service.src.agents import emotion_agent as ea
 +from services.orchestrator_service.src.agents.emotion_agent import emotion_agent_node
 +from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
 +from services.orchestrator_service.src.langgraph import aggregator as ag
@@ -741,11 +818,21 @@ index 0000000..426c8bb
 +    IntentType,
 +    create_initial_state,
 +)
-+from services.orchestrator_service.src.langgraph.supervisor import SupervisorAgent, SupervisorSettings
++from services.orchestrator_service.src.langgraph.supervisor import (
++    SupervisorAgent,
++    SupervisorSettings,
++)
 +
 +WORSE = "It's getting worse every day"
 +HOPELESS = "it's getting worse and I feel hopeless"         # one emotion word: below the confidence threshold today
 +BETTER = "I've been getting better since last week"
++SAD_TEXT, NEUTRAL_TEXT = ea._EMPATHIC_RESPONSES["sadness"], ea._DEFAULT_RESPONSE
++# A joy word next to a message that things get worse, and the text that answers it.
++JOY_WORDS = [
++    ("I was happy but it's getting worse", NEUTRAL_TEXT),
++    ("I'm not happy and it's getting worse", NEUTRAL_TEXT),
++    ("I'm not happy, I feel hopeless and it's getting worse", SAD_TEXT),
++]
 +PLAN = {"therapy_session_id": "x", "treatment_plan_id": "y"}
 +CHAT_REPLY = "Synthetic chat reply about this very message"
 +THERAPY_REPLY = "Synthetic therapy reply about this very message"
@@ -811,6 +898,64 @@ index 0000000..426c8bb
 +    assert long_reply.startswith(first) and limit - len(sentence) < len(reply) <= limit
 +
 +
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++@pytest.mark.parametrize(("message", "text"), JOY_WORDS, ids=["past", "negated", "sad"])
++async def test_a_joy_word_never_brings_the_joy_text_when_therapy_falls_back(message, text, plan):
++    reply, _ = await _reply(message, plan=plan)
++    assert reply == (f"{text}\n\n{CHAT_REPLY}." if plan is None else text)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("off", [None, "enable_therapy_agent"])
++@pytest.mark.parametrize("plan", [None, PLAN])
++@pytest.mark.parametrize(("message", "text"), JOY_WORDS, ids=["past", "negated", "sad"])
++async def test_a_joy_word_never_brings_the_joy_text_after_a_real_reply(message, text, plan, off):
++    reply, _ = await _reply(message, therapy=THERAPY_REPLY, plan=plan, off=off)
++    feeling = ". ".join(text.split(". ")[:2]).rstrip(".")
++    assert reply == f"{CHAT_REPLY if off else THERAPY_REPLY}\n\n{feeling}."
++
++
++@pytest.mark.parametrize(("detected", "text"), [
++    ([("sadness", 0.9), ("joy", 0.8)], SAD_TEXT),
++    ([("joy", 0.9), ("sadness", 0.8)], SAD_TEXT),
++    ([("joy", 0.9)], NEUTRAL_TEXT),
++], ids=["second", "first", "only"])
++def test_joy_leaves_the_whole_emotion_reply(detected, text):
++    worded = ea._build_empathic_response(detected)[0]
++    assert worded != text
++    emotion = _result(AgentType.EMOTION, worded, 0.9, primary_emotion=detected[0][0],
++                      detected_emotions=[{"emotion": e, "score": s} for e, s in detected])
++    state = {**create_initial_state("u", "s", "m"), "intent": IntentType.PROGRESS_UPDATE.value,
++             "agent_results": [emotion]}
++    assert Aggregator().aggregate(state)["final_response"] == text
++
++
++def _after_a_long_reply(long_reply, settings, text=SAD_TEXT):
++    state = {**create_initial_state("u", "s", "m"), "intent": IntentType.PROGRESS_UPDATE.value,
++             "agent_results": [_result(AgentType.THERAPY, long_reply, 0.85), _result(AgentType.EMOTION, text, 0.434)]}
++    return Aggregator(settings).aggregate(state)["final_response"]
++
++
++def test_a_first_reply_just_under_the_limit_gives_up_only_its_last_sentences():
++    settings = AggregatorSettings()
++    sentences = [f"This is synthetic sentence number {n:02} of a long reply." for n in range(27)]
++    long_reply = " ".join(sentences)
++    assert settings.max_response_length - 50 < len(long_reply) < settings.max_response_length
++    first, feeling = _after_a_long_reply(long_reply, settings).split("\n\n")
++    assert SAD_TEXT.startswith(feeling)
++    kept = first.count(".")
++    assert first == " ".join(sentences[:kept])
++    # One sentence more would not fit: the cut is no longer than the feeling needs.
++    assert len(" ".join(sentences[:kept + 1])) + 2 + len(feeling) > settings.max_response_length
++
++
++def test_the_first_reply_keeps_at_least_half_of_a_small_limit():
++    long_reply = "syllable " * 100
++    reply = _after_a_long_reply(long_reply, AggregatorSettings(max_response_length=100))
++    assert reply.startswith(f"{long_reply[:50]}\n\n") and len(reply) == 100
++
++
 +def test_another_intent_still_cuts_the_second_reply_after_a_long_first_one():
 +    settings = AggregatorSettings()
 +    long_reply = "syllable " * settings.max_response_length
@@ -871,7 +1016,7 @@ index 0000000..426c8bb
 +def _grid(*safety):
 +    """Every combination of the four agents' kinds of reply, with each of the ``safety`` kinds."""
 +    for kinds in product(KINDS, KINDS, KINDS, KINDS, safety):
-+        chosen = zip(("chat", "emotion", "diagnosis", "therapy", "safety"), kinds)
++        chosen = zip(("chat", "emotion", "diagnosis", "therapy", "safety"), kinds, strict=False)
 +        yield [_result(AgentType(agent), TEXTS[agent], KINDS[kind][0], KINDS[kind][1], **KINDS[kind][2])
 +               for agent, kind in chosen if KINDS[kind]]
 +

@@ -707,7 +707,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.4) Owner of services/user-service/src/oauth.py: two warnings (token exchange, id_token) still log error=str(exc).
 - [ ] (from WS-08.4) For the bookkeeper: handoffs.md lines 62, 440, 442 and 643 are done here, line 126 for api_deps.py, auth.py and jwt_service.py, and the session-index item of line 653.
 - [ ] (from WS-08.4) Owner of scripts/ci/suites.py, in the same held patch: replace "tests/realinfra" in REALINFRA_PATHS with its seven directories (accounts-roster-consent-erasure, event-plane, identity-auth-mfa, notification-alert-delivery, realinfra-harness-e2e, safety-detection-lexicon, service-auth-authz), and add a test that compares the list with the directories on disk.
-- [ ] (from WS-08.4) WS-08.6: when it replaces the refresh-reuse branch, answer 503 for a failed family revocation and change the test_mvp_213 assertion with it.
+- [x] (from WS-08.4) WS-08.6: when it replaces the refresh-reuse branch, answer 503 for a failed family revocation and change the test_mvp_213 assertion with it.
 - [ ] (from WS-08.4) WS-08.13: 'end all sessions' must also read the new Redis set ended_sessions:<uid>; get_user_sessions(active_only=False) already does.
 - [ ] (from WS-08.4) Hand-off 4 of the round 0 report (the Google callback re-reading the account) is closed here.
 - [ ] (from WS-08.4) Withdrawn: the WS-08.4 hand-off to the owner of scripts/ci/suites.py. REALINFRA_PATHS needs no change.
@@ -771,3 +771,35 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-17.9) Owner of the crisis_screen_failed alert: records that could not be screened have to be screened again, because the crisis history leaves them out.
 - [ ] (from WS-17.9) WS-17.12 or the owner of the chat path: decide who may send role 'assistant' or 'system' to /session/message.
 - [ ] (from WS-17.9) A future consumer of previous_session_summary from /session/start must put it on one line before it goes into a prompt.
+- [ ] (from WS-08.5) WS-08.6: keep the order in refresh_token. consume replaces revoke_token after update_activity; catch TokenRevokedError where the reuse branch is replaced.
+- [ ] (from WS-08.5) WS-08.7 and WS-11.15: document INVALID_TOKEN_TYPE, ACCOUNT_UNAVAILABLE and the 503 IDENTITY_BACKEND_UNAVAILABLE of refresh. docs/api/auth.md does not exist yet.
+- [ ] (from WS-08.5) Whoever routes or deletes AuthenticationService: its refresh_tokens still mints from the token's own claims and does not read the account again.
+- [ ] (from WS-08.5) Closed here: the two WS-08.2 hand-offs to WS-08.5 (can_refresh with in_strict_environment plus an exception type for reuse; a failing replace_password_hash in login no longer gives a 500), and the WS-08.4 hand-offs on the index EXPIRE and the type check before the revocation checks.
+- [ ] (from WS-03.7) WS-04.11: refuse an empty value for every required_in_strict secret of a service, EMAIL_SMTP_USERNAME, EMAIL_SMTP_PASSWORD, AUDIT_HMAC_KEY and WEAVIATE_API_KEY first. The Alertmanager password file half is done here.
+- [ ] (from WS-03.7) WS-03.8: use file_secret_sources(registry, 'strict') and derive_secrets. The operator never supplies REDIS_URL, DATABASE_URL or SAFETY_REPO_POSTGRES_DSN, but their files must be written. Optional files must exist and be empty. Rewrite section 1 of docs/STAGING-BRINGUP.md.
+- [ ] (from WS-03.7) WS-05.12: mount the OAuth secret in the stub as configs: [{source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}].
+- [ ] (from WS-03.7) WS-09.11: AUDIT_HMAC_RETIRED_KEYS_JSON now reaches all nine app services as an optional secret file; empty means none.
+- [ ] (from WS-03.7) WS-03.16, WS-04.12, WS-09.16: docker compose exec has no secrets; put /app/docker/entrypoint.sh before the command. A healthcheck reads the file itself.
+- [ ] (from WS-03.7) WS-03.13: redis, weaviate, caddy and postgres read their secret files as root before stepping down; keep that capability.
+- [ ] (from WS-03.7) Owner (D-07): run python -m deploy.env.scan_env_file .env, revoke the listed keys at each provider, then run it again with --blank (docs/runbooks/secrets.md).
+- [ ] (from WS-03.7) WS-04.11: the emptiness check for required secrets exists now (config strict-require-secrets in docker-compose.prod.yml). Provenance, entropy and known values remain. If the check moves into docker/entrypoint.sh, remove the nine command lines and the config.
+- [ ] (from WS-03.7) WS-03.8: after a render or rotation, run `up -d --force-recreate` with all of the stack's files, never a plain `up -d` or a restart of one service. For the strict settings file use the exit code of scan_env_file, or secret_names_in_env_file together with unclear_lines_in_env_file; an empty list of names alone proves nothing.
+- [ ] (from WS-03.7) WS-03.8: infrastructure/aws-staging/DEPLOY.md (section 6) and the operator steps in infrastructure/aws-staging/solace-staging.yaml also send the operator to .env.prod for the secrets, like docs/STAGING-BRINGUP.md.
+- [ ] (from WS-08.6) WS-08.7 and WS-11.15: document REFRESH_REUSED (401), the 30-second retry, and that a session ends 30 days after sign-in. A client must repeat a failed refresh within 30 s; a later repeat of a refresh that did succeed ends the session. docs/api/auth.md does not exist yet.
+- [ ] (from WS-08.6) WS-08.13 and the MFA tasks, or whoever mints session tokens next: pass not_after=session_manager.ends_at(session) to generate_token_pair. Without it the tokens are not capped at the absolute limit.
+- [ ] (from WS-08.6) Whoever routes or deletes AuthenticationService: its refresh_tokens does not use the rotation store (no route calls it today).
+- [ ] (from WS-08.6) Bookkeeper: the hand-off at handoffs.md line 710 (from WS-08.4) and the WS-08.5 hand-off about the order in refresh_token are done here, and so is the ruling on the 30-day absolute limit.
+- [ ] (from WS-08.6) WS-08.7 and WS-11.15 (docs/api/auth.md): document that a refresh for an ended or reused session can answer 503 IDENTITY_BACKEND_UNAVAILABLE until the revocation is complete. Clients should repeat the request until they get a 401.
+- [ ] (from WS-10.16) WS-12.10: make the provider test pass against check.json; cover a client session_id string in test_if06_check_contract.py (R-12-10), since the orchestrator sends the mapped UUID.
+- [ ] (from WS-10.16) WS-05.10: if it lands before WS-12.10, expected_failures.yaml needs an entry for orchestrator__safety with reason WS-12.10; otherwise no entry.
+- [ ] (from WS-10.16) handoffs.md:370 (safety answers before it delivers) stays with WS-12.9 / WS-12.10.
+- [ ] (from WS-10.16) WS-12.10: each entry of resources must have kind exactly 'phone', 'text' or 'url' in lower case, plus non-empty name and contact. solace_clinical.crisis_resources() already meets this for en-US and the fallback, and a test here pins it.
+- [ ] (from WS-12.9) WS-12.10: pass turn_id to check_safety. test_api.py already uses the real EscalationManager, and filter_output already prints 'name: contact'.
+- [ ] (from WS-12.9) WS-03 (compose and env contract): safety no longer reads SAFETY_KAFKA_ENABLED, SAFETY_KAFKA_BOOTSTRAP_SERVERS, SAFETY_KAFKA_USE_MOCK, ESCALATION_NOTIFICATION_SERVICE_URL or CLINICIAN_REGISTRY_USER_SERVICE_URL.
+- [ ] (from WS-12.9) X-15 (clinician): confirm the shorter shared resource list for safety's /check, /resources and output filter.
+- [ ] (from WS-12.9) WS-04: alert on the CRITICAL logs safety_crisis_record_lost and safety_crisis_record_retry_full; a person must look at those crises by hand.
+- [ ] (from WS-12.9) Owner of event_bridge.py: the bridge still registers handlers that the publisher ignores, so every start logs safety_event_handler_ignored.
+- [ ] (from WS-12.9) WS-12.F2 or the controller: paste the 'Crisis escalation is mandatory' text from the report into docs/CLINICAL-VALIDATION.md (line 253).
+- [ ] (from WS-12.9) The WS-12.9 rows in handoffs.md can be ticked: B-3 drain, raise on a higher level, conflict target and source='manual', record_publish_failure, hanging notification test, /send call deleted. acting_as_user is not needed, because escalations and event_outbox have no RLS.
+- [ ] (from WS-12.9) WS-12.10: pass turn_id to check_safety. Only then does the highest reading of a turn protect a repeated /check. A post_check has a memory of its own. Two different texts under one turn id keep the higher level.
+- [ ] (from WS-12.9) Owner of WS-12.7: many test ids of services/safety_service/tests/test_mvp_176_protective_factors.py hold the tested sentence, because their parametrize calls have no ids. Only the publisher stub of that file belongs to this task.

@@ -1,5 +1,121 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.6-report.md b/docs/mvp/exec-state/reports/WS-08.6-report.md
+new file mode 100644
+index 0000000..12ee6c2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.6-report.md
+@@ -0,0 +1,110 @@
++# WS-08.6 report: refresh rotation with a grace (MVP-224) and the absolute session limit
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree
++`900375c46b4b1ba9ecee6c1018f8cb943119ce01`; the head tree is in the agent's return (checkpoint `WS-08.6:head`).
++
++## What changed (paths under `services/user-service`)
++
++**Rotation**
++
++- `src/auth.py`: `REFRESH_GRACE_SECONDS`, `RotationOutcome`, `RefreshRotationStore`, the in-memory store and the Redis store with `ROTATE_LUA`.
++- `src/infrastructure/jwt_service.py`: `generate_token_pair(refresh_jti=...)`, `TokenPair.refresh_jti`.
++- `src/api_auth.py`, `refresh_token`: `consume` runs last, after `update_activity`, and replaces `revoke_token`.
++  - `rotate` and `grace` mint the same child id; `reuse` ends this session only, 401 `REFRESH_REUSED`.
++  - A refresh token that was itself revoked (`TokenRevokedError`) is treated as a reuse.
++  - A failing store, or a family revocation that fails, is 503 `IDENTITY_BACKEND_UNAVAILABLE`. A missing store is 503 too.
++  - A token without `sid`, `jti` or `exp` is 401 `INVALID_TOKEN`.
++- `src/api_deps.py`, `src/main.py`, `src/identity_wiring.py`: `get_rotation_store`, the state field, the wiring.
++
++**Absolute limit** (controller ruling)
++
++- One setting: `USER_SERVICE_SESSION_MAX_AGE_DAYS` (`ServiceConfig`, default 30), passed to `SessionConfig` like the session timeout.
++- Both session managers treat a session as over 30 days after its `created_at`, and have `ends_at(session)`. The Redis record's TTL is cut there.
++- Password login, Google login, refresh and `AuthenticationService` pass `not_after`, so no token expires later; `expires_in` follows.
++  `refresh_access_token` cuts the access token at the refresh token's expiry.
++- A refresh after the limit is 401 `SESSION_EXPIRED`, the record is deleted and the session's access tokens are stopped.
++  Normally the token itself has expired by then; that is 401 "Token has expired", and nothing of the session is left to end.
++
++**Tests**
++
++- New: `tests/test_mvp_224_refresh_rotation_grace.py`, `tests/test_mvp_214_absolute_session_limit.py`,
++  `tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py`.
++- Rewritten as the brief says: `tests/test_refresh_rotation.py`.
++- Set-up only: `tests/identity_testkit.py`, `tests/test_api.py`, `tests/test_mvp_228_refresh_hardening.py`,
++  `tests/test_ws14_f2_column_updates.py` and its `_pg` twin.
++- **One assertion changed in each of two files, 401 to 503 for a failed family revocation:** `test_mvp_213_identity_logs_carry_the_error_type_only`
++  (named in the hand-off) and `test_mvp_212_a_replay_whose_family_revocation_failed_...` (the same rule, not named in it).
++- In `test_mvp_212_session_bound_refresh.py` the simulated outages also moved: refresh no longer writes the blacklist, and it reads the session with
++  `get_session` instead of `validate_session`.
++
++## RED
++
++- Unit: `52 failed, 5 passed`. A retry was a 401 and ended every session; the reuse code was `UNAUTHORIZED`; a session past 30 days
++  still got tokens (200) in both managers; its Redis record got 3600 s with 600 s left; the first refresh token ended after the limit.
++- Many of the 52 failed because a name did not exist yet (`InMemoryRefreshRotationStore`, `ends_at`), as the brief expects.
++- The 5 that passed: 2 are guards (a session past the limit can be ended), 3 passed for the wrong reason (`pytest.raises(Exception)` caught the missing name).
++  Those 3 now expect `TypeError` or `ValueError`; I did not run them on the old code again, but the mutant for them is caught.
++- Real Redis: collection error, the store did not exist.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 986 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` | 13 passed |
++| real infra `test_ws14_f2_column_updates_pg.py` | 51 passed |
++| `tests/build/test_mvp_212_realinfra_tier_collects.py` | 1 passed |
++
++34 mutants on a copy, 4 of them on real Redis: 33 failed a test at once. One survived (a retry that restarts the grace in Lua); a real-Redis test for
++it was added and catches it. A GET-then-SET store fails the concurrency test. The unchanged copy passed.
++Ruff: four new UP017 notes in `src` (`timezone.utc`, the style of those files), and I001 and UP017 in two test files.
++
++## Proposed rulings
++
++1. A use is remembered until the token's expiry plus twice the grace, but never past the session's limit - a retry mints a second copy of the child
++   that expires up to 30 s later, and that copy must not count as a first use - cost if wrong: one number.
++2. When a refresh finds its session ended, it writes the session's revocation key again, and answers 503 until that works (fix round 1; it was best
++   effort) - otherwise a second failed try would tell the client that the revocation is done while the thief's access token lives on - cost if
++   wrong: one short-lived key per refused refresh, and a 503 instead of a 401 for an ended session while the store cannot write.
++3. A refresh token that was itself revoked ends its session, as a reuse does - somebody uses a token its owner gave up - cost if wrong: one login.
++4. The strict refusal without Redis stays the existing `StartupDependencyError` (a `RuntimeError` that names `REDIS_URL`), not the brief's second error -
++   it is raised first, so another check could never run - cost if wrong: one message.
++5. The user's index, the ended set and the revocation keys may outlive one session's limit by minutes - they only help to end sessions, and cutting
++   them short could lose other sessions of the user - cost if wrong: a cap in three places.
++6. The limit is computed from `created_at` and the setting, not stored - a lower setting then holds for running sessions too - cost: none.
++
++## Hand-offs
++
++1. WS-08.7 and WS-11.15: document `REFRESH_REUSED` (401), the 30-second retry, and that a session ends 30 days after sign-in. Clients must repeat a failed
++   refresh within 30 s; a later repeat of a refresh that did succeed ends the session. `docs/api/auth.md` does not exist yet.
++2. Whoever mints session tokens next (WS-08.13, MFA): pass `not_after=session_manager.ends_at(session)`. Without it a token is not capped.
++3. Whoever routes or deletes `AuthenticationService`: its `refresh_tokens` does not use the rotation store.
++
++## Not verified
++
++- No full stack, E2E, browser or load run. Outages were simulated with failing methods.
++- The absolute limit on Redis was tested on fakeredis; the real-Redis tests cover the rotation and the whole refresh route.
++- A Redis that loses recent writes (restart, failover) forgets a use, and the old token would rotate again.
++- mypy is not installed.
++
++## Fix round 1
++
++**WS-08.6-R0-MINOR-1: closed.** `_finish_ended_session` is now `_refuse_ended_session` in `src/api_auth.py`: a failed revocation is a 503
++(log line `ended_session_revoke_failed`) on every try until the key is written, then 401 `SESSION_EXPIRED`. The docstring is corrected.
++
++The class, not only the case:
++
++- A suspended account whose revocation failed half way, and a session past the absolute limit, had the same wrong 401. Both are closed by the same change.
++- A session that ends between the check and `update_activity` got a 401 without any attempt to stop its access tokens. It now takes the same path.
++- Already right, not changed: a refresh token that was itself revoked (it reaches the reuse branch every time), logout, and `revoke_all`.
++
++**RED:** 8 failed, 34 passed (`..._a_failed_revocation_is_503_every_time_until_it_is_done`, 3 reasons on both managers, and
++`..._a_session_that_ends_during_the_refresh_is_finished_too`, both managers): 401 `SESSION_EXPIRED` instead of 503.
++
++**GREEN:** user-service 994 passed; conformance 21 passed; real infra `identity-auth-mfa` 13 passed.
++
++**Existing test, setup only:** `test_mvp_212_an_account_change_whose_revocation_failed_says_so` (2 cases) kept the store down during its last refresh, which is
++now a 503. The outage ends one line earlier; every assertion is kept. On a copy where the records survive the failed revocation both cases still fail.
++
++**Not verified:** a real Redis that refuses writes; the outage is a failing method.
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index 5df00ff..7877048 100644
+index 5df00ff..58f1b20 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -14,8 +14,9 @@ Architecture Layer: Presentation
@@ -29,7 +145,7 @@ index 5df00ff..7877048 100644
      get_session_manager,
      get_session_revoker,
      get_user_repository,
-@@ -112,6 +114,42 @@ def _session_expired() -> HTTPException:
+@@ -112,6 +114,41 @@ def _session_expired() -> HTTPException:
      )
  
  
@@ -45,7 +161,7 @@ index 5df00ff..7877048 100644
 +    """End the one session of a refresh token that was used up, its access tokens too, and return the answer.
 +
 +    Somebody else may hold the token, or its child. If the session cannot be ended the answer is a 503, whose log line
-+    names the user, whose session, the thief's too, is still open. The same token, sent again, finishes it.
++    names the user, whose session, the thief's too, is still open. The same token, sent again, tries again.
 +    """
 +    with identity_backend_or_503("refresh", user_id=user_id, event="refresh_family_revoke_failed"):
 +        await session_revoker.revoke_session(session_id, reason="refresh_reuse")
@@ -56,23 +172,22 @@ index 5df00ff..7877048 100644
 +    )
 +
 +
-+async def _finish_ended_session(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> None:
-+    """Stop the access tokens of a session that is no longer live, and drop its record if one is left.
++async def _refuse_ended_session(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
++    """Stop the access tokens of a session that is no longer live, drop any record left, and return the answer.
 +
-+    It may have ended half way: a revocation that failed after the record was deleted, or the absolute limit. Best
-+    effort: the refresh is refused either way.
++    It may have ended half way: a revocation that failed after the record was deleted, or the absolute limit. The answer
++    is a 503 until the access tokens are stopped, so that the client does not take an unfinished revocation for done.
 +    """
-+    try:
++    logger.warning("token_refresh_denied_session_ended", user_id=str(user_id))
++    with identity_backend_or_503("refresh", user_id=user_id, event="ended_session_revoke_failed"):
 +        await session_revoker.revoke_session(session_id, reason="session_ended")
-+    except IdentityBackendUnavailable as e:
-+        logger.error("ended_session_revoke_failed", user_id=str(user_id), session_id=str(session_id),
-+                     error_type=e.error_type)
++    return _session_expired()
 +
 +
  async def _changed_since_verified(user_repository: UserRepository, user_id: UUID, password_hash: str) -> bool:
      """Whether the account was locked, stopped or deleted, or got another password than ``password_hash``, since the
      login checked it; if the store fails, assume so."""
-@@ -458,6 +496,7 @@ async def login(
+@@ -458,6 +495,7 @@ async def login(
          role=user.role.value,
          session_id=session.session_id,
          amr=("pwd",),
@@ -80,7 +195,7 @@ index 5df00ff..7877048 100644
      )
  
      # Increment stats
-@@ -484,6 +523,7 @@ async def refresh_token(
+@@ -484,6 +522,7 @@ async def refresh_token(
      jwt_service: JWTService = Depends(get_jwt_service),
      session_manager: SessionManager = Depends(get_session_manager),
      session_revoker: SessionRevoker = Depends(get_session_revoker),
@@ -88,7 +203,7 @@ index 5df00ff..7877048 100644
      user_repository: UserRepository = Depends(get_user_repository),
  ) -> TokenResponse:
      """
-@@ -494,7 +534,12 @@ async def refresh_token(
+@@ -494,7 +533,12 @@ async def refresh_token(
      (MVP-212). The new pair keeps the session and the sign-in method.
  
      The account is read again, and the new pair carries its address and role of now. An account that is not usable any
@@ -102,7 +217,7 @@ index 5df00ff..7877048 100644
      """
      try:
          # Verify refresh token and get payload
-@@ -514,42 +559,29 @@ async def refresh_token(
+@@ -514,43 +558,28 @@ async def refresh_token(
              detail={"code": "INVALID_TOKEN_TYPE", "message": "A refresh token is required"},
          ) from None
      except TokenRevokedError as e:
@@ -151,22 +266,28 @@ index 5df00ff..7877048 100644
              with identity_backend("session_check"):
 -                live = await session_manager.validate_session(session_id)
 -            if not live:
+-                logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
+-                raise _session_expired()
 +                session = await session_manager.get_session(session_id)
 +            if session is None:
-                 logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
-+                await _finish_ended_session(session_revoker, session_id, payload.user_id)
-                 raise _session_expired()
++                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
  
              # The token's own claims are no fallback: they can be as old as the refresh token's lifetime.
-@@ -571,13 +603,21 @@ async def refresh_token(
-                 logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
-                 raise _session_expired()
- 
+             with identity_backend("account_read"):
+@@ -568,16 +597,23 @@ async def refresh_token(
+             with identity_backend("session_extend"):
+                 extended = await session_manager.update_activity(session_id)
+             if not extended:
+-                logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
+-                raise _session_expired()
+-
 -            # P2-2 rotation (revoke-old-then-issue): blacklist the CONSUMED refresh token's JTI
 -            # so a replay of THIS token is rejected on the next call (and triggers the family
 -            # revoke above), then mint a fresh access + refresh pair.
 -            await jwt_service.revoke_token(request_data.refresh_token)
 -    except TokenInvalidError as e:
++                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
++
 +            # This token can be the first of two copies: a retry mints the second up to one grace later. The use is
 +            # remembered until that one is dead too; the second grace covers a slow request. No copy outlives the session.
 +            ends_at = session_manager.ends_at(session)
@@ -185,7 +306,7 @@ index 5df00ff..7877048 100644
      # Generate new token pair
      token_pair = jwt_service.generate_token_pair(
          user_id=user.user_id,
-@@ -586,12 +626,14 @@ async def refresh_token(
+@@ -586,12 +622,14 @@ async def refresh_token(
          session_id=session_id,
          amr=payload.amr,
          mfa=payload.mfa,
@@ -922,7 +1043,7 @@ index fe93162..727a52d 100644
              session_manager=state.session_manager,
              jwt_service=state.jwt_service,
 diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
-index 085da63..b7f4adb 100644
+index 085da63..e144e0d 100644
 --- a/services/user-service/tests/test_mvp_212_session_bound_refresh.py
 +++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
 @@ -13,6 +13,7 @@ from fastapi import FastAPI
@@ -974,7 +1095,15 @@ index 085da63..b7f4adb 100644
          with capture_logs() as logs:
              answers = [
                  await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD}),
-@@ -570,15 +575,18 @@ async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_an
+@@ -395,6 +400,7 @@ async def test_mvp_212_an_account_change_whose_revocation_failed_says_so(method,
+         (line,) = (entry for entry in logs if entry["log_level"] == "error")
+         assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
+         # The half that worked holds for good: the sessions are gone, not only blocked for some minutes.
++        state.session_revoker._blacklist = state.token_blacklist  # it holds no key; while it fails the answer is a 503
+         refused = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
+         assert _error(refused) == (401, "SESSION_EXPIRED")
+ 
+@@ -570,15 +576,18 @@ async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_an
      monkeypatch, make_manager,
  ):
      """Until the sessions are ended the thief's rotated token goes on minting, so the log must say whose they are."""
@@ -1302,10 +1431,10 @@ index 0000000..c46b716
 +    assert app.state.service.session_manager.ends_at(session) == session.created_at + timedelta(days=14)
 diff --git a/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py b/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py
 new file mode 100644
-index 0000000..6d63b96
+index 0000000..62ee733
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,434 @@
 +"""MVP-224: rotation is atomic, an exact retry within 30 s is idempotent, and later reuse ends only that session."""
 +from __future__ import annotations
 +
@@ -1553,6 +1682,56 @@ index 0000000..6d63b96
 +        assert (await _refresh(c, first)).status_code == 401
 +        assert (await c.post(LOGOUT, headers=bearer(thief["access_token"]))).status_code == 401
 +        assert (await _refresh(c, thief)).status_code == 401
++
++
++@STORES
++@pytest.mark.parametrize("why", ["reuse", "suspended", "past-limit"])
++async def test_mvp_224_a_failed_revocation_is_503_every_time_until_it_is_done(monkeypatch, make_manager, why):
++    """The record goes first, so the second try finds no session. A 401 there would tell the client that all is done,
++    while the access tokens of the session still work."""
++    app, state, clock = _app(session_manager=make_manager(auth.SessionConfig(secret_key=SECRET)))
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        first, other = await login(c), await login(c)
++        thief = (await _refresh(c, first)).json()
++        clock.now += GRACE + 1
++        presented = first if why == "reuse" else thief
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            if why == "suspended":
++                await state.user_repository.overwrite(user.model_copy(update={"status": AccountStatus.SUSPENDED}))
++            elif why == "past-limit":
++                outage.setattr(state.session_manager, "ends_at", lambda session: datetime.now(UTC) - DAY)
++            outage.setattr(state.token_blacklist, "revoke_session", _down)
++            answers = [_error(await _refresh(c, presented)) for _ in range(3)]
++        assert answers == [(503, "IDENTITY_BACKEND_UNAVAILABLE")] * 3
++        errors = [entry for entry in logs if entry["log_level"] == "error"]
++        assert [(e["user_id"], e["error_type"]) for e in errors] == [(str(user.user_id), "ConnectionError")] * 3
++        assert errors[-1]["event"] == "ended_session_revoke_failed"
++        await state.user_repository.overwrite(user)
++        assert _error(await _refresh(c, presented)) == (401, "SESSION_EXPIRED")
++        assert (await c.post(LOGOUT, headers=bearer(thief["access_token"]))).status_code == 401
++        assert (await _refresh(c, other)).status_code == 200
++
++
++@STORES
++async def test_mvp_224_a_session_that_ends_during_the_refresh_is_finished_too(monkeypatch, make_manager):
++    """Another request ended it since the check, and may have failed before the access tokens were stopped."""
++    app, state = build_identity_app(session_manager=make_manager(auth.SessionConfig(secret_key=SECRET)))
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        extend = state.session_manager.update_activity
++
++        async def ended_first(session_id):
++            await state.session_manager.revoke_session(session_id)
++            return await extend(session_id)
++
++        monkeypatch.setattr(state.session_manager, "update_activity", ended_first)
++        with monkeypatch.context() as outage:
++            outage.setattr(state.token_blacklist, "revoke_session", _down)
++            assert _error(await _refresh(c, tokens)) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert _error(await _refresh(c, tokens)) == (401, "SESSION_EXPIRED")
++        assert (await c.post(LOGOUT, headers=bearer(tokens["access_token"]))).status_code == 401
 +
 +
 +async def test_mvp_224_a_refresh_token_that_was_itself_revoked_ends_only_its_session():

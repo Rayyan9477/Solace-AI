@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-14.13-report.md b/docs/mvp/exec-state/reports/WS-14.13-report.md
 new file mode 100644
-index 0000000..a096ca1
+index 0000000..80aa18f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.13-report.md
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,225 @@
 +# WS-14.13 report: the erasure consumer of every PHI service (IF-16)
 +
 +Status: done, held patch (early W3), on top of WS-06.11 and WS-09.9 to 09.11. Base tree
@@ -151,7 +151,8 @@ index 0000000..a096ca1
 +  (a purge) and with 3 (none).
 +- `test_mvp_029_the_report_has_its_own_limit`: the same gap for the report, whose limit was not pinned either.
 +- RED by mutants on a copy (since removed): `parts=1`, `parts=len(stores)`, `+ 1` only, `+ 2` always, the report on the
-+  erase budget, the event rows or the caches outside the shared budget. Each fails at least one of the new tests.
++  erase budget, the event rows or the caches outside the shared budget. Each fails at least one of the new tests, but for
++  one: with the caches outside the budget the new test never ended (corrected in fix round 3).
 +
 +**CRITICAL-1 (after a hang a later part has only the reserve).** The reserve is 3 s now, still capped at the equal share.
 +The `ErasureBudget` and module docstrings, ruling 5 and the hand-off state the real limit.
@@ -185,6 +186,49 @@ index 0000000..a096ca1
 +| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
 +
 +ruff: as in fix round 1 (`erasure.py` has the same 4 findings).
++
++## Fix round 3
++
++The finding is closed, with the defect class: a test that hangs when a limit is missing, instead of failing. Files: the two
++test files and this report. No source file changed.
++
++**R2-SPEC-1.** `test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more` runs under `asyncio.timeout(2)`, and the
++sentence in fix round 2 is corrected. The same defect in other tests:
++
++- `test_every_part_gets_its_turn_when_all_hang`, `test_a_part_that_ends_after_its_limit_is_still_a_failure` and
++  `test_a_late_error_of_a_cut_off_part_is_not_logged_with_its_text` had no guard. It is outside `pytest.raises(TimeoutError)`,
++  which would otherwise take the guard's own error for the limit's.
++- `test_cancelling_the_erasure_cancels_the_part_in_hand` waited without a limit for a part to start.
++- `test_mvp_029_a_part_that_hangs_is_named_...[_hangs_when_cancelled_too]` had a guard that did not work. `asyncio.timeout`
++  cancels once, the stub's cleanup takes that, and the next part then hung forever; with only one part that hangs, the case
++  passed after 7 s. The stub now ends by itself, and the test asserts that the guard did not expire.
++
++Mutants on a copy (since removed), with a harness that stops a test after 40 s:
++
++| Mutant | Before | After |
++|---|---|---|
++| caches outside the budget | 1 case hangs, 2 others fail | 5 fail, the slowest after 7 s |
++| `ErasureBudget.run` without a limit | the run never ends (stopped after 300 s) | 15 fail, the slowest after 27 s |
++| a part that is never started | 1 case hangs | fails after 1 s |
++| stores without the budget | ends only by the harness | 7 fail, the slowest after 10 s |
++| event rows outside the budget | not run | 6 fail, the slowest after 7 s |
++| `run_within` without a limit | ends only by the harness | 14 fail, the slowest after 10 s |
++| the report without its limit | 2 fail | 2 fail |
++| none | 47 passed | 47 passed |
++
++GREEN: both files 47 passed.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 990 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++
++ruff is clean on both test files.
 diff --git a/src/solace_infrastructure/gdpr/consumer.py b/src/solace_infrastructure/gdpr/consumer.py
 new file mode 100644
 index 0000000..f729b3b
@@ -532,7 +576,7 @@ index fc4868a..20513d9 100644
          logger.info(
              "erasure_complete",
 diff --git a/tests/solace_infrastructure/test_gdpr_erasure.py b/tests/solace_infrastructure/test_gdpr_erasure.py
-index 9639736..707787b 100644
+index 9639736..596be78 100644
 --- a/tests/solace_infrastructure/test_gdpr_erasure.py
 +++ b/tests/solace_infrastructure/test_gdpr_erasure.py
 @@ -11,13 +11,20 @@ guarantees the fail-loud contract the codebase adopted for REV-36/44:
@@ -594,7 +638,7 @@ index 9639736..707787b 100644
  
  
  class TestBadDeleterReturn:
-@@ -133,3 +148,98 @@ class TestBadDeleterReturn:
+@@ -133,3 +148,101 @@ class TestBadDeleterReturn:
          assert report.complete is True
          assert report.failed == {}
          assert report.deleted == {"sloppy_store": 0, "good_store": 5}
@@ -642,9 +686,10 @@ index 9639736..707787b 100644
 +            seen.append(n)
 +            await asyncio.Event().wait()
 +
-+        for n in range(20):
-+            with pytest.raises(TimeoutError):
-+                await budget.run(_part(n))
++        async with asyncio.timeout(2):  # outside ``raises``, which would take its TimeoutError for the limit's
++            for n in range(20):
++                with pytest.raises(TimeoutError):
++                    await budget.run(_part(n))
 +        assert seen == list(range(20))
 +        assert time.monotonic() - started < 1.5
 +
@@ -656,8 +701,9 @@ index 9639736..707787b 100644
 +                pass
 +            return 7
 +
-+        with pytest.raises(TimeoutError):
-+            await ErasureBudget(0.05, parts=1).run(_swallows_the_cancel())
++        async with asyncio.timeout(2):
++            with pytest.raises(TimeoutError):
++                await ErasureBudget(0.05, parts=1).run(_swallows_the_cancel())
 +
 +    async def test_a_late_error_of_a_cut_off_part_is_not_logged_with_its_text(self) -> None:
 +        reported: list = []
@@ -669,8 +715,9 @@ index 9639736..707787b 100644
 +            finally:
 +                raise RuntimeError("row of alice@example.test")
 +
-+        with pytest.raises(TimeoutError):
-+            await ErasureBudget(0.05, parts=1).run(_fails_late())
++        async with asyncio.timeout(2):
++            with pytest.raises(TimeoutError):
++                await ErasureBudget(0.05, parts=1).run(_fails_late())
 +        await asyncio.sleep(0.05)
 +        gc.collect()
 +        assert reported == []
@@ -688,17 +735,17 @@ index 9639736..707787b 100644
 +            return 0
 +
 +        run = asyncio.create_task(ErasureBudget(5.0, parts=1).run(_part()))
-+        await started.wait()
++        await asyncio.wait_for(started.wait(), 1)
 +        run.cancel()
 +        with pytest.raises(asyncio.CancelledError):
 +            await run
 +        await asyncio.wait_for(cancelled.wait(), 1)
 diff --git a/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
 new file mode 100644
-index 0000000..f49f1e6
+index 0000000..b24c3fd
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,515 @@
 +"""MVP-029 / IF-16: a PHI service erases a deleted user as that user, audits it and reports completion."""
 +from __future__ import annotations
 +
@@ -1020,9 +1067,12 @@ index 0000000..f49f1e6
 +
 +
 +async def _hangs_when_cancelled_too(*_args) -> int:
-+    """As asyncpg does with a server that stopped answering: the ROLLBACK after the cancelled query waits as well."""
++    """As asyncpg does with a server that stopped answering: the ROLLBACK after the cancelled query waits as well.
++
++    It ends by itself. ``asyncio.timeout`` cancels once and this part takes that, so the next one would hang forever.
++    """
 +    try:
-+        await asyncio.Event().wait()
++        await asyncio.sleep(5)
 +    finally:
 +        await asyncio.wait_for(asyncio.Event().wait(), 5)
 +    raise AssertionError("unreachable")
@@ -1051,10 +1101,11 @@ index 0000000..f49f1e6
 +             for name in ("weaviate", "redis", "events", "caches")}
 +    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", parts["events"])
 +    with capture_logs() as logs, pytest.raises(RetryableEventError) as exc:
-+        async with asyncio.timeout(2):  # the consumer's own limit
++        async with asyncio.timeout(2) as attempt:  # the consumer's own limit
 +            await handle_user_deleted(_deleted(uid, uuid4()), plane=plane, service_name="memory-service",
 +                                      erasure=_erasure(weaviate=parts["weaviate"], redis=parts["redis"]),
 +                                      purge_caches=parts["caches"])
++    assert not attempt.expired()  # a part that takes the cancellation hides it
 +    assert erased == [(name, str(uid)) for name in parts if name not in hanging]
 +    reported = {"events": "event_tables"}
 +    named = [reported.get(name, name) for name in parts if name in hanging]
@@ -1085,8 +1136,9 @@ index 0000000..f49f1e6
 +@pytest.mark.parametrize(("purge", "parts"), [(_hangs, 4), (None, 3)])
 +async def test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more(audits, hanging_clock, purge, parts) -> None:
 +    with pytest.raises(RetryableEventError):
-+        await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Plane(), service_name="memory-service",
-+                                  erasure=_erasure(weaviate=_hangs, redis=_hangs), purge_caches=purge)
++        async with asyncio.timeout(2):  # a part without a limit really hangs
++            await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Plane(), service_name="memory-service",
++                                      erasure=_erasure(weaviate=_hangs, redis=_hangs), purge_caches=purge)
 +    assert len(hanging_clock) == parts
 +    assert sum(hanging_clock) == pytest.approx(consumer_module.ERASE_BUDGET_SECONDS)
 +
