@@ -1,16 +1,114 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
+new file mode 100644
+index 0000000..933982a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
+@@ -0,0 +1,90 @@
++# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
++
++Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
++Crisis phrases are cited by test id only.
++
++## What it does
++
++- `create_checkpointer` opens `OwnerBoundPostgresSaver`: every channel value (the plain strings and numbers too, which the library writes inline) is an IF-13
++  envelope bound to the acting user. Strict refuses to start without it. Dev falls back to memory with a WARNING and never writes plaintext to Postgres.
++- One checkpoint for each turn (`durability="exit"`), also for a turn that fails or times out. History is capped at 200 messages.
++- `CheckpointJanitor` runs at start-up and then hourly: idle threads go after 30 days, and only the newest checkpoint of a thread stays.
++- `delete_threads` erases a thread from all three tables, also an unsaved crisis watch. `get_thread_messages` answers its owner only.
++
++## Files
++
++- New: `services/orchestrator_service/src/langgraph/checkpointer.py`, `services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py` (59 cases),
++  `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py` (18 cases)
++- Changed: `services/orchestrator_service/src/langgraph/graph_builder.py`, `state_schema.py`
++- Set-up only, every assertion kept: `tests/test_mvp_016_runtime_adoption.py` (`_FakeRuntime.phi_codec`), `tests/test_mvp_019_crisis_watch.py` (one `ainvoke`
++  stub accepts keyword options)
++
++## RED
++
++- Unit file: `ImportError: cannot import name 'checkpointer'`. Real-infra file: `ModuleNotFoundError: No module named '...langgraph.checkpointer'`.
++- `add_messages` returned 201 entries.
++- Both files failed at import, so no single case was seen red. 24 mutants of the new code stand in for that. All were killed; one (a failed start leaves its pool
++  open) survived at first and is killed by an assertion added for it.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| unit file, final code | 59 passed |
++| real-infra file, final code | 18 passed |
++| `tests/realinfra/orchestrator-graph-crisis` | 26 passed, and 26 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6874 passed, 1 xfailed, 3 failed (below) |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed (below) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/migrations` | 141 passed |
++| `test_mvp_042_notification_env.py`, `test_mvp_008_git_visibility.py` | 124 passed, 4 skipped, 1 failed (below) |
++
++After these suites only a docstring, the type of one constant, the two set-ups above and one test query changed. The full orchestrator suite was not run again;
++the unit and real-infra files and the files with failures were.
++
++- Orchestrator, 3 failed: one was the `ainvoke` stub above, now fixed. Two are wall-clock cases at a load of about 20
++  (`test_mvp_161_guard_different_threads_still_run_concurrently`, `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`); both passed in a second run.
++- **Edge contracts, 3 failed, not from this task:** `test_mvp_160_ready_and_refused_chat.py` starts the service without `ENCRYPTION_*`, and since WS-04.8 `/ready` is
++  then 503 for `phi_codec`. One of the 3 was run on the base code and fails with the same assertion. In a scratch copy with a synthetic key and `phi_codec` added
++  to `CRITICAL`, all 3 pass; there the real service process uses the durable checkpointer, with Postgres and Kafka paused in turn.
++- `test_mvp_008...[.venv/x]`: `.venv` is a symlink in this worktree, which git refuses. Not a code failure.
++
++## Rulings (proposed; those of W2-readiness are applied as written)
++
++1. Strict also refuses a checkpoint row with a plain inline channel value - somebody else wrote it, and it would skip the encryption - cost if wrong: a checkpoint
++   written by the plain library saver is unreadable; none exists.
++2. The envelope field is `orchestrator_checkpoint`, not `table.column` - the brief names it, and the serializer does not know the table - cost if wrong: a value can
++   be moved between threads of the same user by somebody who can write to the database.
++3. The names of channels and nodes stay readable in `checkpoints` - the library joins on them in SQL - cost if wrong: see concern 1.
++4. The janitor's deletes have a statement timeout of 300 s, not 10 s - a first clean-up of a large table would never end - cost if wrong: one connection of four is
++   busy for longer.
++5. `delete_threads` raises for a single string - it would look for threads named by its letters, delete nothing and report success - cost if wrong: none.
++6. A thread that has messages but no owner is refused to everybody - fails closed - cost if wrong: such a thread cannot be shown.
++
++## Concerns
++
++1. **The database shows that a thread had a crisis.** `versions_seen` and `channel_versions` hold node names in clear, among them `branch:to:crisis_handler`, beside
++   the thread id, and a WebSocket thread id contains the user id. Only a database login can read it. Needs an owner: neutral node names, or a keyed hash of the
++   thread id.
++2. With Postgres down, an ordinary turn ends in `graph_error`, by my reading of the code after some 6 s (two waits of 3 s; not measured). A crisis turn is still answered in under 3 s (tested).
++3. A process that dies during a turn loses that turn's messages and a crisis watch that it started; the checkpoint is written at the end.
++4. Until WS-11.7 (read in `api.py`, not tested here), a foreign thread id gives an empty 200 on `/history` instead of 403, and on `/chat` a new thread with the "unverified" code instead of a refusal.
++   No text leaks.
++
++## Hand-offs
++
++- Controller or WS-04.8: in `tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py` add synthetic `ENCRYPTION_MASTER_KEY`,
++  `ENCRYPTION_KEY_ID` and `ENCRYPTION_SEARCH_HASH_SALT` to `_environment`, and `phi_codec` to `CRITICAL`.
++- WS-11.7: use `get_thread_messages`; map `CheckpointAccessError` to the refusal of a foreign thread. It is not a `ValueError`. Never expose `delete_threads`.
++- WS-11.18: `delete_threads` needs no user, but `list_threads` does. It raises when a deletion fails and can be repeated.
++- WS-10.15: a run now writes one checkpoint, at its end. `aupdate_state` writes another one, which the janitor prunes.
++- WS-09.15: the adopter import is in place. WS-09.8: a retired key must stay for at least the TTL (30 days), and longer for threads in use, because nothing rewrites
++  a stored value that a turn does not change.
++- WS-11.18: the janitor leaves the `orchestrator_threads` row of an idle thread.
++- WS-03 or WS-11.3: the shutdown has two more steps (`checkpoint_janitor`, `checkpointer`), of at most 5 s each.
++
++## Not verified
++
++- No full stack, no strict boot, no TLS connection of the new pool to a real server (only its connection string is tested), no E2E tier. No large tables.
++- Two orchestrator processes on one thread: turns are serialized for each process only, as before.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 new file mode 100644
-index 0000000..cd360de
+index 0000000..a18aa5f
 --- /dev/null
 +++ b/services/orchestrator_service/src/langgraph/checkpointer.py
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,398 @@
 +"""
 +Solace-AI Orchestrator Service - Durable LangGraph checkpoints (MVP-066).
 +
 +A thread's state is PHI: the messages, the replies and the crisis watch. It is stored in the Postgres tables of slot 017
-+as IF-13 envelopes that only their owner can read. The owner is the user that the turn acts as. The tables have no row
-+level security, so ``solace_app`` can see that a thread exists, its times and the names of its channels and nodes, and
-+never a value. Nothing here creates a table: ``AsyncPostgresSaver.setup`` is never called.
++as IF-13 envelopes that only their owner can read. The owner is the user that the turn acts as.
++
++The tables have no row level security, and the library's own bookkeeping stays readable: that a thread exists, its times
++and the names of its channels and nodes (so also that the crisis handler ran), but no value. Nothing here creates a
++table: ``AsyncPostgresSaver.setup`` is never called.
 +
 +Staging and production do not start without this store, and refuse a stored value that is not encrypted.
 +"""
@@ -70,7 +168,7 @@ index 0000000..cd360de
 +    "options": "-c statement_timeout=10000",
 +}
 +# The janitor has its own connection and nobody waits for it.
-+_JANITOR_STATEMENT_TIMEOUT_MS = 300_000
++_JANITOR_STATEMENT_TIMEOUT_MS = "300000"
 +
 +
 +class CheckpointAccessError(Exception):
@@ -398,7 +496,7 @@ index 0000000..cd360de
 +
 +    async def _delete(self, statement: str, *params: int) -> int:
 +        async with self._pool.connection() as conn, conn.transaction():
-+            await conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(_JANITOR_STATEMENT_TIMEOUT_MS),))
++            await conn.execute("SELECT set_config('statement_timeout', %s, true)", (_JANITOR_STATEMENT_TIMEOUT_MS,))
 +            return (await (await conn.execute(statement, params)).fetchone())["deleted"]
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
 index 1ffd6ec..4d52b81 100644
@@ -1262,7 +1360,7 @@ index 0000000..21cb0a9
 +    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 new file mode 100644
-index 0000000..ad3b5fa
+index 0000000..65ff0f9
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 @@ -0,0 +1,377 @@
@@ -1351,13 +1449,13 @@ index 0000000..ad3b5fa
 +
 +
 +async def _count(pg, table, tid):
-+    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", tid)
++    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", tid)  # noqa: S608 - a constant table name
 +    return row["n"]
 +
 +
 +async def _raw(pg, tid):
 +    """Everything that the three tables hold about the thread, as text."""
-+    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", tid)]
++    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", tid)]  # noqa: S608 - a constant table name
 +    return "".join(v.decode("latin-1") if isinstance(v, bytes) else json.dumps(v) for row in rows for v in row.values())
 +
 +
@@ -1537,7 +1635,7 @@ index 0000000..ad3b5fa
 +    try:
 +        for tid, age in ((idle, "30 days 1 hour"), (resumed, "90 days"), (fresh, "29 days 23 hours")):
 +            await conn.execute("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', "
-+                               f"to_jsonb((now() - interval '{age}')::text)) WHERE thread_id = $1", tid)
++                               "to_jsonb((now() - $2::text::interval)::text)) WHERE thread_id = $1", tid, age)
 +    finally:
 +        await conn.close()
 +    await _turn(b, user, resumed)

@@ -61,9 +61,6 @@ async def handle_safety_event(event: BaseEvent, *, pager: CrisisPager, monitor: 
     """
     if event.event_type == CRISIS_DETECTED:
         signal, raw_level, indicators = CrisisSignal.from_crisis_event(event), event.crisis_level, event.trigger_indicators
-        if signal is not None and not signal.categories:
-            # A producer that has no code for a flag sends no indicator. The crisis has a basis all the same.
-            signal = replace(signal, indicators_dropped=True)
     elif event.event_type == ESCALATION_TRIGGERED:
         parsed = parse_escalation_reason(event.escalation_reason)
         signal, raw_level = CrisisSignal.from_escalation_event(event), event.priority
@@ -74,6 +71,9 @@ async def handle_safety_event(event: BaseEvent, *, pager: CrisisPager, monitor: 
     else:
         return
     if signal is not None:
+        if not signal.categories:
+            # A producer that has no code for a flag sends none, whatever the event type. The page has a basis all the same.
+            signal = replace(signal, indicators_dropped=True)
         await pager.handle_detection(signal)
         return
     level = CrisisLevel.from_string(raw_level)  # an escalation's MEDIUM is ELEVATED

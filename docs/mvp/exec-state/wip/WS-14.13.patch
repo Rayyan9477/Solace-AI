@@ -1,9 +1,147 @@
+diff --git a/docs/mvp/exec-state/reports/WS-14.13-report.md b/docs/mvp/exec-state/reports/WS-14.13-report.md
+new file mode 100644
+index 0000000..e2aee3a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.13-report.md
+@@ -0,0 +1,132 @@
++# WS-14.13 report: the erasure consumer of every PHI service (IF-16)
++
++Status: done, held patch (early W3), on top of WS-06.11 and WS-09.9 to 09.11. Base tree
++`7e424f3200a544630cf43258f02d7a1ff4bd8c93`; the head tree is in `snapshots.log` under `WS-14.13:head`.
++
++## Files
++
++- `src/solace_infrastructure/gdpr/consumer.py` (new): `register_user_erasure_consumer`, `handle_user_deleted`,
++  `erasure_group_id`, `watch_late_consumer`
++- `src/solace_infrastructure/gdpr/erasure.py`: the report and both log lines hold the error type, not `str(exc)`
++- `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` (new, 20 cases: the 5 of the brief and 15 more)
++- `tests/solace_infrastructure/test_gdpr_erasure.py`: the pinned `"boom" in ...` is now `== "RuntimeError"`, and "boom"
++  is in no report, exception text or log; the same for the failing audit sink
++
++## RED
++
++- New file: `ModuleNotFoundError: No module named 'solace_infrastructure.gdpr.consumer'`, 1 error at collection.
++- `test_gdpr_erasure.py`: 2 failed, 3 passed (`assert 'boom' == 'RuntimeError'`, `KeyError: 'error_type'`).
++- The import error proves only that the module was missing. So 20 mutants of the finished module ran on a copy (since
++  removed), and each fails at least one test: event type check, acting as the user, no stores, each failing part, error
++  text in place of the type, causation, correlation, source, count, cut of the store list, `max_attempts`, and the
++  three lines of `watch_late_consumer`.
++
++## GREEN and regression
++
++Both test files: 25 passed. One process each:
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 968 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/contracts` | 9 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff is clean on the two new files; `erasure.py` has 4 findings, none on a line of this change.
++
++## Proposed rulings
++
++1. From the readiness file: a retry reports the counts of its own run, and each erased attempt writes its own audit row.
++2. When a store fails, the event rows and the caches are still erased, and the retry names every part that failed - it is
++   the rule `UserDataErasure` already follows, so a store that stays down does not keep the rest alive - cost if wrong:
++   a few repeated deletes.
++3. A completion that hits a plane which is not started (`EventPlaneNotStartedError`) is retryable too; it is not an
++   `EventPublishError` - cost if wrong: some useless retries.
++4. A list of store names over 128 characters is cut at a name and ends in `,...` in the audit row, because the trail
++   would store `[REDACTED]`; the completion event has all of them - cost if wrong: some names missing in the audit row.
++
++## Hand-offs
++
++- **WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12:**
++  - Call `watch_late_consumer(runtime, erasure_group_id(<service>))` after the registration.
++  - Pass the plane's own `service_name`. With another one the Postgres outbox refuses every report, and the erasure ends
++    as a dead letter.
++  - Register the stores before the subscription. A service without a store dead-letters the event for good
++    (`is_retriable=False`), and nothing tries it again.
++  - Every deleter and `purge_caches` must be safe to repeat, and all of them together must end in 20 s (since fix
++    round 1; see there).
++  - Store names: letters, digits and `_`, or the audit row shows `[REDACTED]`. `event_tables` and `caches` are taken.
++- **WS-14.16:** a service can report the same request twice (a repeated delivery), with lower counts the second time, so
++  the tracker must accept that. It uses `watch_late_consumer` as well.
++- **WS-14.F3:** a repeated erasure needs a `user.deleted` with a new event id: the consumer skips an id it has processed.
++- **Controller:** this closes `(from WS-14.5) ... gdpr/erasure.py logs str(exc)`. The hand-off to WS-06.11 about unsent
++  crisis pages is already done there.
++
++## Not verified, known limits
++
++- No real Kafka, Postgres or Redis: the brief says none. Two tests run through a real `ServiceEventPlane` in memory.
++- No service calls the helper yet, so a deleted user is still erased only in user-service until the seven tasks land.
++- `audit()` never raises: if the audit row is lost, the completion is still published. The loss shows as
++  `audit_write_failed` and on its counter.
++- `erasure.py` still logs the user id and has it in the text of `ErasureIncomplete`, as before; the consumer does not
++  pass that text on.
++
++## Fix round 1
++
++Both findings are closed. Files: `consumer.py`, `erasure.py`, the two test files and this report.
++
++**SPEC-1 (order and user context not pinned).** Tests only; the code was right.
++`test_mvp_029_erases_as_the_user_then_audits_then_reports_as_no_user` (before: `..._event_rows_and_caches_are_erased_as_the_user`)
++now records all five steps with the current user: rows, events and caches as the user, then audit, then publish, both
++with no user. RED by mutants on a copy: publish before audit, audit as the user, publish as the user each fail it.
++
++**CRITICAL-1 (a store that hangs keeps the rest alive).**
++
++- The parts of one attempt share 20 s (`ERASE_BUDGET_SECONDS`, `ErasureBudget`). A part may use all that is left but 2 s
++  for each part after it. A part that hangs is a `TimeoutError` under its own name, and the others run.
++- The same defect in the report: a `publish` that hangs is given up after 4 s, counted with `record_publish_failure`,
++  and raises "could not report its erasure". `audit()` returns within 5 s by itself. 20 + 5 + 4 is under the 30 s of the
++  consumer, and a test pins that.
++- `asyncio.timeout`, as the finding proposes, is not enough. It waits for the cleanup of the cancelled part, and asyncpg
++  waits in the ROLLBACK for a server that stopped answering. `run_within` cancels the part and goes on, as
++  `audit_runtime` does. The late error of such a part is taken, so asyncio does not log its text.
++- `UserDataErasure.erase` has a new optional `budget`. Without it nothing changes for the services that call it directly.
++
++RED on the old code: 7 failed, 23 passed (four hanging parts, the report, the limits, the dead letter), and
++`test_gdpr_erasure.py` failed at import. One more case, where every part hangs in its cleanup too, never returned on
++the old code: the consumer's timeout cancels only once, so the consumer itself would have been stuck. It was left out
++of the RED run and passes now.
++
++GREEN: both files 43 passed. Of 16 mutants on a copy (since removed) each fails a test; "fixed reserve" survived first and
++got a test of its own.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 986 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff: `consumer.py` and both test files are clean; `erasure.py` has the same 4 findings as before.
++
++**Proposed ruling 5:** the parts of an attempt share 20 s, with 2 s kept for each later part, and a part that is cut off
++is not waited for - a store that hangs must be named and must not keep the rest alive - cost if wrong: a store that needs
++more than about 12 s (with 4 parts after it) never finishes, and its dead letter names it.
++
++**Hand-off to the seven service tasks (replaces "30 s"):** all stores, the event rows and the caches together have 20 s.
++A deleter must await its I/O: a call that blocks the event loop cannot be cut off. A deleter that was cut off can still
++run for a moment when the next part or attempt starts, so it must be safe beside a second run of itself.
++
++**Not verified:** no real Postgres or Weaviate that hangs. The asyncpg behaviour comes from its source, and the test uses
++a stub that hangs in its cleanup.
 diff --git a/src/solace_infrastructure/gdpr/consumer.py b/src/solace_infrastructure/gdpr/consumer.py
 new file mode 100644
-index 0000000..7eb2952
+index 0000000..a74ecf1
 --- /dev/null
 +++ b/src/solace_infrastructure/gdpr/consumer.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,206 @@
 +"""The erasure consumer of every service that holds patient data (IF-16, MVP-029).
 +
 +    register_user_erasure_consumer(runtime.event_plane, service_name="therapy-service", erasure=erasure)
@@ -13,7 +151,8 @@ index 0000000..7eb2952
 +publishes ``user.erasure.completed``. An erasure that is not complete is never reported: the event is tried again, and
 +then dead-lettered, from where the reaper tries it again.
 +
-+Every deleter must be safe to repeat: an attempt is cut off after 30 s, and each attempt starts from the beginning.
++Every deleter must be safe to repeat: each attempt starts from the beginning. The parts of an attempt share
++``ERASE_BUDGET_SECONDS``; one that hangs is cut off and named like one that raises, and the others still run.
 +
 +Not exported by the package, which the domain layers import: this module pulls in the event plane.
 +"""
@@ -34,8 +173,13 @@ index 0000000..7eb2952
 +    RetryableEventError,
 +)
 +from solace_events.schemas import BaseEvent, EventMetadata, UserErasureCompletedKafkaEvent
-+from solace_events.service_plane import erase_user_events
-+from solace_infrastructure.gdpr.erasure import ErasureIncomplete, UserDataErasure
++from solace_events.service_plane import erase_user_events, record_publish_failure
++from solace_infrastructure.gdpr.erasure import (
++    ErasureBudget,
++    ErasureIncomplete,
++    UserDataErasure,
++    run_within,
++)
 +from solace_security import audit_runtime
 +from solace_security.audit import AuditEventType, AuditOutcome
 +
@@ -50,6 +194,11 @@ index 0000000..7eb2952
 +# The names under which the parts that are not a registered store are reported.
 +EVENT_TABLES = "event_tables"
 +CACHES = "caches"
++
++# The consumer cancels an attempt after 30 s, and then nothing says which part hung. So these two and the 5 s of
++# ``audit()`` end before that.
++ERASE_BUDGET_SECONDS = 20.0
++REPORT_BUDGET_SECONDS = 4.0
 +
 +PurgeCaches = Callable[[UUID], Awaitable[None]]
 +
@@ -74,7 +223,7 @@ index 0000000..7eb2952
 +    The report counts what this attempt erased: 0 for what an earlier one already did.
 +
 +    Raises:
-+        RetryableEventError: a part could not be erased, or the report was not captured. The text goes into the dead
++        RetryableEventError: a part failed or hung, or the report was not captured. The text goes into the dead
 +            letter: it names the parts, never the user or the error's text.
 +        NonRetryableEventError: the service registered no store.
 +    """
@@ -112,8 +261,10 @@ index 0000000..7eb2952
 +                               source_service=service_name),
 +    )
 +    try:
-+        await plane.publish(completed)
-+    except (EventPublishError, EventPlaneNotStartedError) as exc:
++        await run_within(plane.publish(completed), REPORT_BUDGET_SECONDS)
++    except (EventPublishError, EventPlaneNotStartedError, TimeoutError) as exc:
++        if isinstance(exc, TimeoutError):  # given up here; ``publish`` counts the other two
++            record_publish_failure(service_name)
 +        log.warning("user_erasure_not_reported", error_type=type(exc).__name__)
 +        raise RetryableEventError(f"{service_name} could not report its erasure") from None
 +    log.info("user_erasure_completed", stores=sorted(stores))
@@ -125,22 +276,24 @@ index 0000000..7eb2952
 +) -> tuple[dict[str, int], list[str]]:
 +    """Erase every part as the user: the counts, and the names of the parts that failed.
 +
-+    Like ``UserDataErasure``, it goes on after a failure: a store that stays down must not keep the rest alive.
++    Like ``UserDataErasure``, it goes on after a failure: a store that stays down or hangs must not keep the rest
++    alive.
 +    """
 +    stores: dict[str, int] = {}
 +    failed: list[str] = []
++    budget = ErasureBudget(ERASE_BUDGET_SECONDS, parts=len(erasure.store_names) + 1 + (purge_caches is not None))
 +    with acting_as_user(user_id):
 +        try:
-+            stores.update((await erasure.erase(str(user_id))).deleted)
++            stores.update((await erasure.erase(str(user_id), budget=budget)).deleted)
 +        except ErasureIncomplete as exc:  # it logged each store
 +            failed.extend(sorted(exc.failed))
 +        try:
-+            stores[EVENT_TABLES] = await erase_user_events(user_id)
++            stores[EVENT_TABLES] = await budget.run(erase_user_events(user_id))
 +        except Exception as exc:
 +            failed.append(_part_failed(EVENT_TABLES, exc))
 +        if purge_caches is not None:  # last: a cache filled from a store that is still there would survive
 +            try:
-+                await purge_caches(user_id)
++                await budget.run(purge_caches(user_id))
 +            except Exception as exc:
 +                failed.append(_part_failed(CACHES, exc))
 +    return stores, failed
@@ -196,10 +349,83 @@ index 0000000..7eb2952
 +    # Closers run in reverse order: this lets the handler in hand finish before the task is cancelled.
 +    runtime.register_shutdown("event_plane_drain", plane.stop)
 diff --git a/src/solace_infrastructure/gdpr/erasure.py b/src/solace_infrastructure/gdpr/erasure.py
-index fc4868a..309554a 100644
+index fc4868a..39d8089 100644
 --- a/src/solace_infrastructure/gdpr/erasure.py
 +++ b/src/solace_infrastructure/gdpr/erasure.py
-@@ -46,7 +46,7 @@ class ErasureReport:
+@@ -26,10 +26,12 @@ this module ships the orchestrator and the registration API.
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import inspect
++import time
+ from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass, field
+-from typing import Optional
++from typing import Any, Optional, TypeVar
+ 
+ import structlog
+ 
+@@ -40,13 +42,66 @@ logger = structlog.get_logger(__name__)
+ # returns the number of rows it removed.
+ StoreDeleter = Callable[[str], Awaitable[int]]
+ 
++T = TypeVar("T")
++
++# The time that ``ErasureBudget`` keeps back for each part that has not run yet.
++_RESERVE_SECONDS = 2.0
++# The event loop holds tasks weakly, so a part that was cut off is kept here until it ends.
++_running: set[asyncio.Future[Any]] = set()
++
++
++def _part_ended(part: asyncio.Future[Any]) -> None:
++    _running.discard(part)
++    if not part.cancelled():
++        part.exception()  # taken, or asyncio logs it with its text, which can quote a row (PHI)
++
++
++async def run_within(part: Awaitable[T], seconds: float) -> T:
++    """The result of ``part``, or ``TimeoutError`` after ``seconds``.
++
++    The part is then cancelled but not waited for: with a server that stopped answering, the cleanup of a cancelled
++    query hangs as well. ``asyncio.timeout`` would wait for it.
++    """
++    task = asyncio.ensure_future(part)
++    _running.add(task)
++    task.add_done_callback(_part_ended)
++    try:
++        done, _ = await asyncio.wait({task}, timeout=seconds)
++    finally:
++        task.cancel()  # does nothing once it is done
++    if not done:
++        raise TimeoutError
++    return task.result()
++
++
++class ErasureBudget:
++    """Divides ``seconds`` over the ``parts`` of one erasure, which run one after the other.
++
++    A part may use all the time that is left but a small reserve for each part after it, so a slow store has room and
++    a store that hangs does not keep the others from their turn. The time starts now.
++    """
++
++    def __init__(self, seconds: float, *, parts: int) -> None:
++        self._deadline = time.monotonic() + seconds
++        self._parts_left = parts
++        self._reserve = min(_RESERVE_SECONDS, seconds / parts)
++
++    def next_limit(self) -> float:
++        """Take the turn of the next part, and return its limit in seconds."""
++        self._parts_left -= 1
++        return self._deadline - time.monotonic() - self._reserve * self._parts_left
++
++    async def run(self, part: Awaitable[T]) -> T:
++        """The result of the next part, or ``TimeoutError`` at its limit."""
++        return await run_within(part, self.next_limit())
++
+ 
+ @dataclass
+ class ErasureReport:
      """Outcome of a right-to-erasure run for a single user.
  
      ``deleted`` maps store name -> rows removed for the stores that succeeded;
@@ -208,9 +434,30 @@ index fc4868a..309554a 100644
      ``complete`` is True only when every registered deleter succeeded.
      """
  
-@@ -158,8 +158,10 @@ class UserDataErasure:
+@@ -127,6 +182,7 @@ class UserDataErasure:
+         user_id: str,
+         *,
+         audit_emit: Optional[Callable[[ErasureReport], object]] = None,
++        budget: ErasureBudget | None = None,
+     ) -> ErasureReport:
+         """Erase one user's data from every registered store.
+ 
+@@ -141,6 +197,9 @@ class UserDataErasure:
+         NOT turn a successful erasure into a failure). Note: a deleter raising
+         ``asyncio.CancelledError`` (BaseException) aborts the run immediately — remaining
+         stores are un-attempted — so callers must treat a cancelled erase() as incomplete.
++
++        With a ``budget`` a deleter that hangs is cut off, and is a failure like any other
++        (``TimeoutError``). Without one, a deleter has no limit of its own.
+         """
+         if not user_id:
+             raise ValueError("user_id must be a non-empty string")
+@@ -156,10 +215,12 @@ class UserDataErasure:
+         # Snapshot so a concurrent register() can't mutate the dict mid-iteration.
+         for name, deleter in list(self._deleters.items()):
              try:
-                 raw = await deleter(uid)
+-                raw = await deleter(uid)
++                raw = await (deleter(uid) if budget is None else budget.run(deleter(uid)))
              except Exception as exc:  # noqa: BLE001 - collect, then fail loud below
 -                report.failed[name] = str(exc)
 -                logger.error("erasure_store_failed", store=name, user_id=uid, error=str(exc))
@@ -221,7 +468,7 @@ index fc4868a..309554a 100644
                  continue
              # A deleter that succeeded but returned a non-int count is a benign contract
              # slip — record 0 with a warning rather than marking the (completed) delete failed.
-@@ -193,7 +195,8 @@ class UserDataErasure:
+@@ -193,7 +254,8 @@ class UserDataErasure:
                  report.audit_emitted = True
              except Exception as exc:  # noqa: BLE001
                  report.audit_emitted = False
@@ -232,18 +479,30 @@ index fc4868a..309554a 100644
          logger.info(
              "erasure_complete",
 diff --git a/tests/solace_infrastructure/test_gdpr_erasure.py b/tests/solace_infrastructure/test_gdpr_erasure.py
-index 9639736..57cf5a5 100644
+index 9639736..06e6fcf 100644
 --- a/tests/solace_infrastructure/test_gdpr_erasure.py
 +++ b/tests/solace_infrastructure/test_gdpr_erasure.py
-@@ -12,6 +12,7 @@ guarantees the fail-loud contract the codebase adopted for REV-36/44:
+@@ -11,13 +11,19 @@ guarantees the fail-loud contract the codebase adopted for REV-36/44:
+ """
  from __future__ import annotations
  
++import asyncio
++import gc
++import time
++
  import pytest
 +from structlog.testing import capture_logs
  
  from solace_infrastructure.gdpr import (
      ErasureIncomplete,
-@@ -73,13 +74,18 @@ class TestOneDeleterRaises:
+     ErasureReport,
+     UserDataErasure,
+ )
++from solace_infrastructure.gdpr.erasure import ErasureBudget
+ 
+ 
+ def _deleter(count: int):
+@@ -73,13 +79,18 @@ class TestOneDeleterRaises:
          async def audit_emit(report: ErasureReport) -> None:
              audit_calls.append(report)
  
@@ -265,7 +524,7 @@ index 9639736..57cf5a5 100644
          # The OTHER two deleters STILL ran and recorded their counts.
          assert report.deleted == {"postgres_users": 3, "weaviate_vectors": 7}
          # A partial erasure is NEVER complete...
-@@ -109,11 +115,14 @@ class TestAuditEmitFailure:
+@@ -109,11 +120,14 @@ class TestAuditEmitFailure:
          async def audit_emit(report: ErasureReport) -> None:
              raise RuntimeError("audit sink down")
  
@@ -281,16 +540,107 @@ index 9639736..57cf5a5 100644
  
  
  class TestBadDeleterReturn:
+@@ -133,3 +147,89 @@ class TestBadDeleterReturn:
+         assert report.complete is True
+         assert report.failed == {}
+         assert report.deleted == {"sloppy_store": 0, "good_store": 5}
++
++
++class TestBudget:
++    async def _hang(self, user_id: str) -> int:
++        await asyncio.Event().wait()
++        raise AssertionError("unreachable")
++
++    async def test_a_store_that_hangs_fails_by_name_and_the_others_still_run(self) -> None:
++        erasure = UserDataErasure()
++        erasure.register("hanging", self._hang)
++        erasure.register("good_store", _deleter(5))
++
++        with pytest.raises(ErasureIncomplete) as excinfo:
++            async with asyncio.timeout(2):
++                await erasure.erase("user-123", budget=ErasureBudget(0.2, parts=2))
++
++        assert excinfo.value.failed == {"hanging": "TimeoutError"}
++        assert excinfo.value.report.deleted == {"good_store": 5}
++
++    async def test_a_slow_store_gets_all_but_the_reserve_of_the_others(self) -> None:
++        # An equal share would be 10 s; the last part keeps what the first one leaves, at least the reserve.
++        budget = ErasureBudget(20.0, parts=2)
++        assert budget.next_limit() == pytest.approx(18.0, abs=0.1)
++        assert budget.next_limit() == pytest.approx(20.0, abs=0.1)
++
++    async def test_with_many_parts_the_reserve_is_an_equal_share(self) -> None:
++        assert ErasureBudget(20.0, parts=40).next_limit() == pytest.approx(0.5, abs=0.1)
++
++    async def test_every_part_gets_its_turn_when_all_hang(self) -> None:
++        budget, seen, started = ErasureBudget(0.4, parts=20), [], time.monotonic()
++
++        async def _part(n: int) -> None:
++            seen.append(n)
++            await asyncio.Event().wait()
++
++        for n in range(20):
++            with pytest.raises(TimeoutError):
++                await budget.run(_part(n))
++        assert seen == list(range(20))
++        assert time.monotonic() - started < 1.5
++
++    async def test_a_part_that_ends_after_its_limit_is_still_a_failure(self) -> None:
++        async def _swallows_the_cancel() -> int:
++            try:
++                await asyncio.Event().wait()
++            except asyncio.CancelledError:
++                pass
++            return 7
++
++        with pytest.raises(TimeoutError):
++            await ErasureBudget(0.05, parts=1).run(_swallows_the_cancel())
++
++    async def test_a_late_error_of_a_cut_off_part_is_not_logged_with_its_text(self) -> None:
++        reported: list = []
++        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
++
++        async def _fails_late() -> int:
++            try:
++                await asyncio.Event().wait()
++            finally:
++                raise RuntimeError("row of alice@example.test")
++
++        with pytest.raises(TimeoutError):
++            await ErasureBudget(0.05, parts=1).run(_fails_late())
++        await asyncio.sleep(0.05)
++        gc.collect()
++        assert reported == []
++
++    async def test_cancelling_the_erasure_cancels_the_part_in_hand(self) -> None:
++        started, cancelled = asyncio.Event(), asyncio.Event()
++
++        async def _part() -> int:
++            started.set()
++            try:
++                await asyncio.Event().wait()
++            except asyncio.CancelledError:
++                cancelled.set()
++                raise
++            return 0
++
++        run = asyncio.create_task(ErasureBudget(5.0, parts=1).run(_part()))
++        await started.wait()
++        run.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await run
++        await asyncio.wait_for(cancelled.wait(), 1)
 diff --git a/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
 new file mode 100644
-index 0000000..d7dc44c
+index 0000000..79eacb3
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,471 @@
 +"""MVP-029 / IF-16: a PHI service erases a deleted user as that user, audits it and reports completion."""
 +from __future__ import annotations
 +
 +import asyncio
++import inspect
 +import json
 +from uuid import uuid4
 +
@@ -298,6 +648,7 @@ index 0000000..d7dc44c
 +from structlog.testing import capture_logs
 +
 +from solace_common.request_context import get_current_user_id
++from solace_events.consumer import EventConsumer
 +from solace_events.errors import (
 +    EventPlaneNotStartedError,
 +    EventPublishError,
@@ -315,6 +666,7 @@ index 0000000..d7dc44c
 +    shutdown_service_event_plane,
 +    start_service_event_plane,
 +)
++from solace_infrastructure.gdpr import consumer as consumer_module
 +from solace_infrastructure.gdpr.consumer import (
 +    erasure_group_id,
 +    handle_user_deleted,
@@ -445,6 +797,7 @@ index 0000000..d7dc44c
 +# --- beyond the brief's cases ---------------------------------------------------------------------------------------
 +
 +SECRET = "alice@example.test"
++AUDIT_SECONDS = 5  # audit() returns within it (see its docstring)
 +
 +
 +def _counts(value: int):
@@ -497,8 +850,16 @@ index 0000000..d7dc44c
 +    assert set(done.stores) == {*stores, "event_tables"}
 +
 +
-+async def test_mvp_029_event_rows_and_caches_are_erased_as_the_user(audits, monkeypatch) -> None:
++async def test_mvp_029_erases_as_the_user_then_audits_then_reports_as_no_user(audits, monkeypatch) -> None:
 +    order: list = []
++
++    class _Marking(_Plane):
++        async def publish(self, event, *, conn=None):
++            order.append(("publish", get_current_user_id()))
++            return await super().publish(event, conn=conn)
++
++    async def _audit(event_type, **kwargs) -> None:
++        order.append(("audit", get_current_user_id()))
 +
 +    async def _rows(uid: str) -> int:
 +        order.append(("rows", get_current_user_id()))
@@ -512,10 +873,11 @@ index 0000000..d7dc44c
 +        order.append(("caches", get_current_user_id()))
 +
 +    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _events)
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
 +    uid = uuid4()
-+    await handle_user_deleted(_deleted(uid, uuid4()), plane=_Plane(), service_name="memory-service",
++    await handle_user_deleted(_deleted(uid, uuid4()), plane=_Marking(), service_name="memory-service",
 +                              erasure=_erasure(rows=_rows), purge_caches=_purge)
-+    assert order == [("rows", str(uid)), ("events", str(uid)), ("caches", str(uid))]
++    assert order == [("rows", str(uid)), ("events", str(uid)), ("caches", str(uid)), ("audit", None), ("publish", None)]
 +
 +
 +@pytest.mark.parametrize(("failing", "named"), [("events", "event_tables"), ("caches", "caches")])
@@ -585,6 +947,78 @@ index 0000000..d7dc44c
 +    assert line["stores"] == ["event_tables", "rows"] and str(uid) not in repr(line)
 +
 +
++# --- a part that hangs -----------------------------------------------------------------------------------------------
++
++
++async def _hangs(*_args) -> int:
++    await asyncio.Event().wait()
++    raise AssertionError("unreachable")
++
++
++async def _hangs_when_cancelled_too(*_args) -> int:
++    """As asyncpg does with a server that stopped answering: the ROLLBACK after the cancelled query waits as well."""
++    try:
++        await asyncio.Event().wait()
++    finally:
++        await asyncio.wait_for(asyncio.Event().wait(), 5)
++    raise AssertionError("unreachable")
++
++
++@pytest.fixture
++def short_budget(monkeypatch):
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.ERASE_BUDGET_SECONDS", 0.4)
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.REPORT_BUDGET_SECONDS", 0.2)
++
++
++def _records(erased: list, name: str, returns=0):
++    async def _run(*_args):
++        erased.append((name, get_current_user_id()))
++        return returns
++
++    return _run
++
++
++@pytest.mark.parametrize("hang", [_hangs, _hangs_when_cancelled_too])
++@pytest.mark.parametrize("hanging", [{"weaviate"}, {"events"}, {"caches"}, {"weaviate", "events", "caches"}])
++async def test_mvp_029_a_part_that_hangs_is_named_and_does_not_keep_the_others(
++        audits, monkeypatch, short_budget, hang, hanging) -> None:
++    erased, plane, uid = [], _Plane(), uuid4()
++    parts = {name: hang if name in hanging else _records(erased, name)
++             for name in ("weaviate", "redis", "events", "caches")}
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", parts["events"])
++    with capture_logs() as logs, pytest.raises(RetryableEventError) as exc:
++        async with asyncio.timeout(2):  # the consumer's own limit
++            await handle_user_deleted(_deleted(uid, uuid4()), plane=plane, service_name="memory-service",
++                                      erasure=_erasure(weaviate=parts["weaviate"], redis=parts["redis"]),
++                                      purge_caches=parts["caches"])
++    assert erased == [(name, str(uid)) for name in parts if name not in hanging]
++    reported = {"events": "event_tables"}
++    named = [reported.get(name, name) for name in parts if name in hanging]
++    assert str(exc.value) == f"erasure incomplete in memory-service: {', '.join(named)}"
++    lines = [entry for entry in logs if entry["event"] == "erasure_store_failed"]
++    assert [(line["store"], line["error_type"]) for line in lines] == [(name, "TimeoutError") for name in named]
++    assert plane.published == [] and audits == [] and get_current_user_id() is None
++
++
++async def test_mvp_029_a_report_that_hangs_is_retryable_and_counted(audits, monkeypatch, short_budget) -> None:
++    class _Hanging(_Plane):
++        async def publish(self, event, *, conn=None):
++            return await _hangs()
++
++    lost: list = []
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.record_publish_failure", lost.append)
++    with pytest.raises(RetryableEventError, match="could not report its erasure"):
++        async with asyncio.timeout(2):
++            await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Hanging(), service_name="memory-service",
++                                      erasure=_erasure(rows=_counts(1)))
++    assert lost == ["memory-service"]
++
++
++def test_mvp_029_the_limits_fit_in_one_attempt_of_the_consumer() -> None:
++    attempt = inspect.signature(EventConsumer.__init__).parameters["handler_timeout_seconds"].default
++    assert (consumer_module.ERASE_BUDGET_SECONDS + AUDIT_SECONDS + consumer_module.REPORT_BUDGET_SECONDS) < attempt
++
++
 +# --- on a real event plane (in memory) ------------------------------------------------------------------------------
 +
 +SERVICE = "svc-029"
@@ -622,6 +1056,19 @@ index 0000000..d7dc44c
 +    assert record.consumer_group == erasure_group_id(SERVICE)
 +    assert record.is_retriable and "rows" in record.error_message
 +    assert SECRET not in repr(record)
++
++
++async def test_mvp_029_the_dead_letter_names_the_store_that_hangs(real_plane, short_budget) -> None:
++    erased: list = []
++    register_user_erasure_consumer(real_plane, service_name=SERVICE,
++                                   erasure=_erasure(store_a=_hangs, store_b=_records(erased, "b")),
++                                   purge_caches=_records(erased, "caches"))
++    real_plane._groups[erasure_group_id(SERVICE)].consumer._handler_timeout_seconds = 2
++    await _deliver(real_plane, _deleted(uuid4(), uuid4()))
++    [record] = real_plane._dlq_store._records.values()
++    assert record.is_retriable and record.error_message.endswith("erasure incomplete in svc-029: store_a")
++    assert [name for name, _ in erased] == ["b", "caches"] * 5
++    assert real_plane._outbox_store._records == {}
 +
 +
 +def _runtime(plane: ServiceEventPlane | None) -> ServiceRuntime:

@@ -14,7 +14,7 @@ one(){ i=$1; shift; r=""; case "$*" in *tests/realinfra*|*tests/migrations*|*tes
 export -f one; i=0; for g in "$@"; do i=$((i+1)); printf '%s\t%s\n' $i "$g"; done | xargs -P 4 -d '\n' -I{} bash -c 'IFS=$(printf "\t"); set -- $1; unset IFS; one $1 $2' _ {} | tee $O/summary
 [ $(wc -l < $O/summary) = $# ] || bad=1
 # A file with a red case (KNOWN_RED apart) runs again whole and alone, first in line for the processor; it must pass twice.
-again(){ (cd $L; r=""; case "$1" in tests/realinfra*|tests/migrations*|tests/deploy*) r="SOLACE_REQUIRE_REALINFRA=1";; esac
+again(){ (cd $L; r=""; case "$1" in tests/realinfra*|tests/migrations*|tests/deploy*|*test_mvp_036_alert*) r="SOLACE_REQUIRE_REALINFRA=1";; esac
   env $r PYTHONPATH="$L:$L/src" setsid bash -c 'echo -10 > /proc/self/autogroup 2>/dev/null; exec .venv/bin/python -m pytest '"$1"' -o addopts= -p no:logging -p no:cacheprovider -q --tb=short' > $O/again-$2.log 2>&1); }
 if grep -qv '^0 ' $O/summary; then
   grep -hE '^(FAILED|ERROR)' $O/[0-9]*.log | sort -u > $O/red

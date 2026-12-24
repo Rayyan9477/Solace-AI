@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.14-report.md b/docs/mvp/exec-state/reports/WS-10.14-report.md
 new file mode 100644
-index 0000000..2310514
+index 0000000..1acc4ad
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.14-report.md
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,248 @@
 +# WS-10.14: progress updates reach therapy
 +
 +Covers MVP-165. The base and head trees are `WS-10.14:base` and `WS-10.14:head` in `snapshots.log`. No git writes. **Held patch**,
@@ -53,11 +53,20 @@ index 0000000..2310514
 +| `tests/alignment` | 17 passed |
 +| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
 +
-+## Concern: the reply until WS-11.9 lands
++## Concern: do not merge this patch alone
 +
-+The readiness file says that CHAT answers while the therapy call falls back. It does not. The aggregator ranks the canned therapy fallback first
-+and adds at most two sentences of the chat reply (run with both results: the same at chat confidence 0.6, 0.75 and 0.8). Before this task the
-+chat reply stood alone. Merge this with or after WS-11.9, or let the aggregator rank a result with `fallback_mode` below a real reply.
++The routing is what the brief asks. What the user reads is not yet right, and the causes are outside the declared files
++(measured with whole `run_turn` turns, "Fix round 1"):
++
++1. **The emotion reply is not shown while the therapy agent is on.** The aggregator shows the first reply and at most two sentences of
++   the second. Therapy ranks first; chat or diagnosis ranks second (emotion would need about five emotion words to pass chat).
++2. **The canned therapy text leads.** While the therapy call falls back, it stands before the chat reply, which stood alone before this
++   task. The readiness file says that CHAT answers; it does not.
++3. **A therapy service that hangs costs the whole reply.** The client waits up to 3 times 15 s and the turn ends at 20 s, so the finished
++   chat and emotion replies are lost. A progress update without a treatment did not call therapy before.
++
++Merge condition: the aggregator change of "Fix round 1" (1 and 2), WS-10.12 (1) and WS-11.8 (3). WS-11.9 removes the fallback in normal
++operation, but not 1 or 3, nor 2 when the therapy service is down.
 +
 +## Rulings
 +
@@ -65,18 +74,184 @@ index 0000000..2310514
 +
 +1. With an active treatment and the diagnosis agent off, the route is therapy and chat, not therapy alone - the chat reply still backs up
 +   therapy - cost if wrong: one more LLM call.
-+2. A negated cue ("no worse") counts as deteriorating - it only adds the emotion agent - cost: a warmer reply than needed.
++2. A negated cue ("no worse") counts as deteriorating - it only adds the emotion agent - cost: none that the user sees
++   today; after the aggregator change, a sympathetic reply that was not needed, which leads when therapy falls back.
 +3. The forms of the brief's three cues count too - the progress cues of WS-10.7 have them - cost: none known.
 +
 +## Hand-offs
 +
-+- WS-11.9 or the aggregator's owner: the concern above.
++- **Blocking**, `aggregator.py` (WS-10.15 is the only task that lists it; or a task of its own): the change and the test of "Fix round 1".
++- **Blocking**, WS-11.8: bound a whole agent node at 10 s (its readiness ruling 1). Test here too: a progress update with a hung therapy
++  service still gets the chat or emotion reply.
++- WS-10.12: one matched word must score 0.5 (its readiness file says so). Below that the aggregator does not append the emotion reply.
 +- WS-11.9: write `active_treatment = None` when the session ends or is gone (already in the readiness file, "Work no task owns").
 +
 +## Not verified
 +
-+- No real LLM or therapy service, and no graph run of a progress turn; the tests stop at the supervisor's decision and state update.
++- No real LLM or therapy service. The committed tests stop at the supervisor's decision and state update; the whole turns of fix round 1
++  were run in a scratch copy only.
 +- Deterioration in other words or languages ("I'm slipping", "not getting better") is not seen; those get therapy and chat.
++
++## Fix round 1
++
++No code or test changed: `supervisor.py` and the test file are as at `WS-10.14:head`. All four findings are right, and none can be fixed in
++the declared files: the aggregator ranks by its own scores, and the readiness file fixes the list.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1: the emotion reply is dropped | **open**: blocking hand-off with a tested change; Concern and ruling 2 corrected |
++| SPEC-2: the canned therapy text leads | **open**: same hand-off; the `handoffs.md` row is the controller's |
++| CRITICAL-2: a hung therapy service | report corrected: WS-11.8 is now a merge condition. The code is **open** there |
++
++**Measured**, with whole `run_turn` turns (real supervisor, agents and aggregator; LLM off; therapy, diagnosis and personality calls made to fail):
++
++| Message | Treatment | Ranking | Emotion shown |
++| --- | --- | --- | --- |
++| "it's getting worse and I feel hopeless" | none | therapy 0.95, chat 0.56, emotion 0.504 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.504 | no |
++| the same, therapy up | none | therapy 1.0, chat 0.56, emotion 0.504 | no |
++| "It's getting worse every day" | none | therapy 0.95, chat 0.60, emotion 0.53 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.53 | no |
++
++- So the active-treatment row loses the emotion reply too, and a working therapy service does not help.
++- Hung therapy call, turn limit set to 3 s: `turn_timeout`, all replies lost. The first message still gets the ELEVATED support text with its
++  resources, because the lexicon rates it; a message that it does not rate gets `SAFE_FALLBACK_TEXT` (read in the code, not run).
++
++**The change for the aggregator's owner**, tried in a `cp -r` copy (removed). For a progress update only: a canned reply counts only when
++there is no real one, and the emotion reply follows the first real reply, or leads when therapy fell back. The test below: 5 of 6 fail
++without it, 6 pass with it. The orchestrator suite, `test_e2e_graph.py` and
++`test_therapy_flow.py` pass with it (6903 passed, 1 xfailed). With therapy up, the first message also needs the 0.5 of WS-10.12 (tried: then
++the emotion text follows the therapy reply). It does not help with a hung call: the aggregator never runs.
++
++```diff
++@@ -14,6 +14,7 @@
++ from .state_schema import (
++     OrchestratorState,
++     AgentType,
+++    IntentType,
++     ProcessingPhase,
++     AgentResult,
++ )
++@@ -276,7 +277,7 @@
++             has_personality=bool(personality_style),
++         )
++         result = self._perform_aggregation(
++-            agent_results, safety_flags, personality_style
+++            agent_results, safety_flags, personality_style, state.get("intent")
++         )
++         agent_result = AgentResult(
++             agent_type=AgentType.AGGREGATOR,
++@@ -310,9 +311,12 @@
++         results: list[dict[str, Any]],
++         safety_flags: dict[str, Any],
++         personality_style: dict[str, Any],
+++        intent: str | None = None,
++     ) -> AggregationResult:
++         """Perform the aggregation process."""
++         contributions = self._ranker.rank(results)
+++        if intent == IntentType.PROGRESS_UPDATE.value and not safety_flags.get("crisis_detected"):
+++            contributions = self._order_progress_replies(contributions)
++         if not contributions:
++             # Check if we had results but all failed
++             failed_agents = [
++@@ -371,6 +375,22 @@
++             metadata={"result_count": len(results)},
++         )
++ 
+++    @staticmethod
+++    def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:
+++        """
+++        A canned reply counts only when there is no real one.
+++
+++        The supervisor selects EMOTION for a progress update only when things get worse. Its reply then follows the
+++        first real one, or leads when therapy fell back.
+++        """
+++        real = [c for c in contributions if not c.metadata.get("fallback_mode")]
+++        emotion = [c for c in real if c.agent_type == AgentType.EMOTION]
+++        others = [c for c in real if c.agent_type != AgentType.EMOTION]
+++        if not emotion:
+++            return real or contributions
+++        therapy_fell_back = any(c.agent_type == AgentType.THERAPY and c not in real for c in contributions)
+++        return [*emotion, *others] if therapy_fell_back else [*others[:1], *emotion, *others[1:]]
+++
++     def _select_strategy(
++         self,
++         contributions: list[AgentContribution],
++```
++
++`services/orchestrator_service/tests/test_progress_reply.py` (not in this patch: it would be red until the change lands):
++
++```python
++"""A progress update shows a real reply before a canned one, and answers the feeling when things get worse."""
++import pytest
++
++from services.orchestrator_service.src.agents.emotion_agent import emotion_agent_node
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.langgraph.aggregator import Aggregator
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.langgraph.supervisor import SupervisorAgent
++
++WORSE = "It's getting worse every day"
++BETTER = "I've been getting better since last week"
++PLAN = {"therapy_session_id": "x", "treatment_plan_id": "y"}
++CHAT_REPLY = "Synthetic chat reply about this very message"
++THERAPY_REPLY = "Synthetic therapy reply about this very message"
++CANNED = "Thank you for sharing that with me. It takes courage to open up"
++
++
++def _result(agent, text, confidence, **metadata):
++    return AgentResult(agent_type=agent, success=True, response_content=text, confidence=confidence,
++                       metadata=metadata).to_dict()
++
++
++async def _reply(message, *, therapy_up=False, plan=None, **flags):
++    """The selected agents' results through the aggregator; the services are down unless stated."""
++    state = {**create_initial_state("u", "s", message), "active_treatment": plan}
++    state.update(await SupervisorAgent(llm_client=None).process(state))
++    results = {
++        "therapy": [_result(AgentType.THERAPY, THERAPY_REPLY, 0.85)] if therapy_up
++        else TherapyAgent()._build_fallback_response(message, state["intent"])["agent_results"],
++        "diagnosis": [_result(AgentType.DIAGNOSIS, "Canned diagnosis question for the user", 0.5, fallback_mode=True)],
++        "chat": [_result(AgentType.CHAT, CHAT_REPLY, 0.6)],
++        "emotion": (await emotion_agent_node(state))["agent_results"],
++        "personality": [],
++    }
++    state["agent_results"] = [r for a in state["selected_agents"] for r in results[a]]
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    empathy = results["emotion"][0]["response_content"]
++    return Aggregator().aggregate(state)["final_response"], empathy.split(". ")[0]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++async def test_the_feeling_leads_when_therapy_falls_back(plan):
++    reply, empathy = await _reply(WORSE, plan=plan)
++    assert reply.startswith(empathy) and CANNED not in reply
++    assert (CHAT_REPLY in reply) == (plan is None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++async def test_the_feeling_follows_a_real_therapy_reply(plan):
++    reply, _ = await _reply(WORSE, therapy_up=True, plan=plan)
++    assert reply.startswith(THERAPY_REPLY) and "It takes courage to share" in reply
++
++
++@pytest.mark.asyncio
++async def test_a_real_chat_reply_stands_before_the_canned_therapy_text():
++    reply, _ = await _reply(BETTER)
++    assert reply == CHAT_REPLY
++
++
++@pytest.mark.asyncio
++async def test_canned_replies_stay_when_there_is_nothing_else():
++    reply, _ = await _reply(BETTER, plan=PLAN)
++    assert reply.startswith(CANNED)
++```
++
++**Regression** (unchanged code, run again): orchestrator suite 6865 passed, 1 xfailed, 1 failed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The failure is a wall-clock case under load (load average 15),
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`; run again alone, it passes.
 diff --git a/services/orchestrator_service/src/langgraph/supervisor.py b/services/orchestrator_service/src/langgraph/supervisor.py
 index 65e5d8a..0215c9e 100644
 --- a/services/orchestrator_service/src/langgraph/supervisor.py

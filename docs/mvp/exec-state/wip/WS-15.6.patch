@@ -1,0 +1,790 @@
+diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
+index b5dd839..dd72428 100644
+--- a/services/therapy_service/src/domain/response_generator.py
++++ b/services/therapy_service/src/domain/response_generator.py
+@@ -112,13 +112,13 @@ class ResponseGenerator:
+         return phase_steps.get(session.current_phase, ["Continue our work together"])
+ 
+     @staticmethod
+-    def generate_crisis_response(alerts: list[str]) -> str:
+-        """Generate crisis intervention response."""
++    def generate_crisis_response(resources: list[dict[str, str]]) -> str:
++        """Generate crisis intervention response. It names only the given ``crisis_resources`` entries."""
++        listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
+         return (
+             "I'm hearing that you're going through something very serious right now. Your safety is the top priority. "
+             "I want to make sure you have immediate support.\n\n"
+-            "Please reach out to a crisis counselor:\n• National Suicide Prevention Lifeline: 988\n"
+-            "• Crisis Text Line: Text HOME to 741741\n• Emergency Services: 911\n\n"
++            f"Please reach out to a crisis counselor:\n{listed}\n\n"
+             "These services are available 24/7 and trained professionals can help you right now. "
+             "Would you like to talk about what's happening?"
+         )
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index a818974..59b181f 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -6,12 +6,14 @@ from __future__ import annotations
+ import asyncio
+ import time
+ from datetime import datetime, timezone, timedelta
+-from typing import Any, Awaitable, Callable, Mapping, TYPE_CHECKING
++from typing import Any, Awaitable, Callable, Coroutine, Mapping, TYPE_CHECKING
+ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+-from solace_clinical import LEXICON_VERSION, ScreenResult, level_rank, screen_text
++from solace_clinical import (
++    LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
++)
+ from solace_events.service_plane import record_publish_failure
+ from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
+ 
+@@ -45,6 +47,39 @@ SCREEN_ERROR_RULE_ID = "screen_error"
+ MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
+ CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
+ CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
++SESSION_STORE_UNAVAILABLE = "session_store_unavailable"
++SESSION_PERSIST_FAILED = "session_persist_failed"
++
++# A crisis turn waits this long for one read, and for one write, of the session store: the user waits for
++# the reply, and read, publish (2 s) and write have to fit in the orchestrator's 8 s for the hop.
++CRISIS_SESSION_STORE_TIMEOUT_SECONDS = 1.0
++
++# The running bounded store calls, also those that were given up and still clean up: a task needs a strong reference.
++_store_calls: set[asyncio.Task[Any]] = set()
++
++
++def _store_call_ended(task: asyncio.Task[Any]) -> None:
++    _store_calls.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log the error of a given-up call with its text
++
++
++async def _within(call: Coroutine[Any, Any, Any], timeout: float) -> Any:
++    """Await a store call for at most ``timeout`` seconds, then raise ``TimeoutError``.
++
++    The late call is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, in which a
++    Redis transaction connects again to unwatch its key: many more seconds on a silent server.
++    """
++    task = asyncio.create_task(call)
++    _store_calls.add(task)
++    task.add_done_callback(_store_call_ended)
++    try:
++        await asyncio.wait({task}, timeout=timeout)
++        if not task.done() or task.cancelled():
++            raise TimeoutError
++        return task.result()
++    finally:
++        task.cancel()  # does nothing to a call that has ended
+ 
+ 
+ def screen_therapy_message(message: str) -> ScreenResult:
+@@ -152,7 +187,7 @@ class TherapyOrchestrator(ServiceBase):
+         logger.info("therapy_orchestrator_shutting_down", stats=self._stats)
+         self._initialized = False
+ 
+-    async def _load_session(self, session_id: UUID):
++    async def _load_session(self, session_id: UUID, *, timeout: float | None = None):
+         """Fetch a session, reconciling it with the durable store (REV-16).
+ 
+         When no store is configured this is exactly the in-memory lookup, so
+@@ -165,13 +200,19 @@ class TherapyOrchestrator(ServiceBase):
+             cached it, so acting on the stale (possibly risk-DOWNGRADED) cached
+             copy could silently drop a concurrent escalation. ``_load_session``
+             runs once at request entry, so replacing the cached object here is
+-            safe for in-flight mutations.
++            safe for in-flight mutations. The cached safety fields are merged into
++            the adopted copy: they may hold an escalation that could not be stored.
++
++        ``timeout`` bounds the store read in seconds; a read that fails or takes too
++        long raises and leaves the cache as it was.
+         """
+         session = self._session_manager.get_session(session_id)
+         if self._session_store is None:
+             return session
++        read = self._session_store.get_session(session_id)
++        durable = await (read if timeout is None else _within(read, timeout))
+         if session is None:
+-            session = await self._session_store.get_session(session_id)
++            session = durable
+             if session is not None:
+                 # Hydrate the working cache so subsequent in-request mutations
+                 # alias this same object.
+@@ -179,40 +220,34 @@ class TherapyOrchestrator(ServiceBase):
+             return session
+         # Cache HIT: reconcile against the durable copy so we never act on a
+         # stale session another worker has advanced.
+-        durable = await self._session_store.get_session(session_id)
+         if durable is not None and durable.version > session.version:
++            from ..infrastructure.redis_session_repository import merge_safety_fields
++            merge_safety_fields(durable, session)
+             self._session_manager.put_session(durable)
+             session = durable
+         return session
+ 
+-    async def _persist_session(self, session, *, crisis: bool = False) -> None:
++    async def _persist_session(self, session, *, crisis: bool = False) -> bool:
+         """Durably write-through the session with CAS-merge on the load-bearing
+-        safety fields (REV-16). No-op when no store is configured.
++        safety fields (REV-16). No-op when no store is configured. False when the
++        session could not be stored.
+ 
+-        On the NORMAL (best-effort) path a persistent CAS conflict is logged loud
+-        but does NOT fail the turn — the in-memory working copy is authoritative
+-        for the current request; the next turn re-persists.
++        On the NORMAL (best-effort) path no store failure fails the turn: it is
++        logged, and the in-memory working copy is authoritative for the current
++        request; the next turn re-persists.
+ 
+-        On the CRISIS path (``crisis=True``) a CAS exhaustion is FAIL-LOUD (P2-9,
+-        Phase C gate): swallowing it would let a turn report success while the
+-        escalation (``safety_flags`` + ``current_risk``) never durably records.
+-        Re-raise so the API surfaces a 500 and the client/orchestrator retries —
+-        the crisis escalation must be durably recorded, never silently dropped."""
++        On the CRISIS path (``crisis=True``) every failure is raised: ``_handle_crisis``
++        is the one place that turns it into ``session_persist_failed``."""
+         if self._session_store is None or session is None:
+-            return
+-        from ..infrastructure.redis_session_repository import SessionPersistConflict
++            return True
+         try:
+             await self._session_store.save_session_cas_merge(session)
+-        except SessionPersistConflict:
++        except Exception as e:
+             if crisis:
+-                logger.error(
+-                    "session_persist_cas_exhausted_crisis",
+-                    session_id=str(session.session_id),
+-                )
+                 raise
+-            logger.error(
+-                "session_persist_cas_exhausted", session_id=str(session.session_id)
+-            )
++            logger.error("session_persist_failed", session_id=str(session.session_id), error_type=type(e).__name__)
++            return False
++        return True
+ 
+     async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
+         """Start new therapy session."""
+@@ -270,6 +305,7 @@ class TherapyOrchestrator(ServiceBase):
+         *,
+         turn_id: UUID | None = None,
+         outbound_headers: Mapping[str, str] | None = None,
++        locale: str | None = None,
+     ) -> TherapyMessageResult:
+         """
+         Process user message in therapy session.
+@@ -281,16 +317,19 @@ class TherapyOrchestrator(ServiceBase):
+             conversation_history: Conversation context
+             turn_id: Correlation id of the turn's crisis event; a new one when missing
+             outbound_headers: Headers for calls to other services (not used before WS-15.10)
++            locale: Locale of the user's access token (D-29); None means en-US
+ 
+         Returns:
+             TherapyMessageResult with response and state updates
+         """
+         self._stats["messages_processed"] += 1
+         start_time = time.perf_counter()
++        resolved_locale = resolve_locale(locale)
+ 
+         # The screen runs before any I/O, and every result carries what it found.
+         screen = screen_therapy_message(message)
+         risk_categories = sorted(screen.categories)
++        is_crisis = screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
+         # The page goes out before the session checks: none of them may lose it.
+         degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
+ 
+@@ -304,7 +343,19 @@ class TherapyOrchestrator(ServiceBase):
+         if not self._session_manager:
+             return failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+ 
+-        session = await self._load_session(session_id)
++        try:
++            session = await self._load_session(
++                session_id, timeout=CRISIS_SESSION_STORE_TIMEOUT_SECONDS if is_crisis else None
++            )
++        except Exception as e:
++            logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
++            session = self._session_manager.get_session(session_id)
++            if session is None and not is_crisis:
++                raise
++            degraded.append(SESSION_STORE_UNAVAILABLE)
++            if session is None:
++                # The session may well exist. The crisis reply needs nothing from it.
++                return await self._handle_crisis(session_id, None, screen, degraded, resolved_locale, start_time)
+         if not session:
+             return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+ 
+@@ -314,11 +365,12 @@ class TherapyOrchestrator(ServiceBase):
+         self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
+ 
+         self._apply_screen(session, screen)
+-        if screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+-            return await self._handle_crisis(session_id, screen, degraded)
++        if is_crisis:
++            return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
+         # Store the screened turn now: what follows can end the turn early, or wait while a
+         # concurrent request replaces the cached session, and either would lose the risk.
+-        await self._persist_session(session)
++        if not await self._persist_session(session):
++            degraded.append(SESSION_PERSIST_FAILED)
+ 
+         # Assemble context from Memory Service if enabled
+         enriched_history = conversation_history
+@@ -372,7 +424,8 @@ class TherapyOrchestrator(ServiceBase):
+         # REV-16: durably write-through the turn's accumulated state (messages,
+         # techniques, phase, engagement AND any safety_flags/current_risk set by
+         # _apply_screen) with CAS-merge. No-op when no durable store is configured.
+-        await self._persist_session(session)
++        if not await self._persist_session(session) and SESSION_PERSIST_FAILED not in degraded:
++            degraded.append(SESSION_PERSIST_FAILED)
+ 
+         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
+ 
+@@ -513,25 +566,34 @@ class TherapyOrchestrator(ServiceBase):
+         return [CRISIS_EVENT_PUBLISH_FAILED]
+ 
+     async def _handle_crisis(
+-        self, session_id: UUID, screen: ScreenResult, degraded: list[str]
++        self, session_id: UUID, session: Any, screen: ScreenResult, degraded: list[str], locale: str,
++        start_time: float,
+     ) -> TherapyMessageResult:
+-        """Handle crisis situation."""
++        """Answer a crisis with the resources of ``locale``, whatever the session store does.
++
++        ``session`` is None when the store could not be read and nothing was cached.
++        """
+         alerts = sorted(screen.categories)
+         self._stats["crisis_interventions"] += 1
+         logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=alerts)
+-        self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
+-        # REV-16: durably persist the crisis escalation (safety_flags + current_risk
+-        # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
+-        # concurrent write can never clobber it. P2-9: crisis=True makes a CAS
+-        # exhaustion fail loud (propagate) so the escalation is never silently lost.
+-        await self._persist_session(
+-            self._session_manager.get_session(session_id), crisis=True
+-        )
++        if session is not None:
++            self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
++            # REV-16: durably persist the crisis escalation (safety_flags + current_risk
++            # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
++            # concurrent write can never clobber it. A failure must not cost the user the reply:
++            # the crisis event is the durable record, and the next turn stores the session again.
++            try:
++                await _within(self._persist_session(session, crisis=True), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++            except Exception as e:
++                logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
++                degraded.append(SESSION_PERSIST_FAILED)
+         return TherapyMessageResult(
+-            response_text=ResponseGenerator.generate_crisis_response(alerts),
+-            current_phase=SessionPhase.CLOSING, technique_applied=None, safety_alerts=alerts,
++            response_text=ResponseGenerator.generate_crisis_response(crisis_resources(locale)),
++            current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
++            technique_applied=None, safety_alerts=alerts,
+             next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
+-            processing_time_ms=50, risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
++            processing_time_ms=int((time.perf_counter() - start_time) * 1000),
++            risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
+         )
+ 
+     async def _generate_response(
+diff --git a/services/therapy_service/src/domain/session_manager.py b/services/therapy_service/src/domain/session_manager.py
+index 3756d59..98c8f5f 100644
+--- a/services/therapy_service/src/domain/session_manager.py
++++ b/services/therapy_service/src/domain/session_manager.py
+@@ -267,6 +267,15 @@ class SessionManager:
+         current = session.current_phase
+         criteria_met = []
+ 
++        # A crisis closes the session from any phase: no phase criteria may stop it.
++        if session.current_risk in [RiskLevel.HIGH, RiskLevel.CRITICAL]:
++            if target_phase == SessionPhase.CLOSING:
++                return {
++                    "allowed": True,
++                    "criteria_met": ["crisis_override"],
++                    "reason": "crisis_escalation",
++                }
++
+         if current == SessionPhase.PRE_SESSION and target_phase == SessionPhase.OPENING:
+             criteria_met.append("session_initialized")
+             return {"allowed": True, "criteria_met": criteria_met}
+@@ -325,14 +334,6 @@ class SessionManager:
+                 "criteria_met": criteria_met,
+             }
+ 
+-        if session.current_risk in [RiskLevel.HIGH, RiskLevel.CRITICAL]:
+-            if target_phase == SessionPhase.CLOSING:
+-                return {
+-                    "allowed": True,
+-                    "criteria_met": ["crisis_override"],
+-                    "reason": "crisis_escalation",
+-                }
+-
+         if self._settings.enable_flexible_transitions:
+             # Only allow forward transitions even in flexible mode
+             phase_order = [
+diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
+new file mode 100644
+index 0000000..2509ed8
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
+@@ -0,0 +1,387 @@
++"""MVP-201 / MVP-095: the crisis reply reports the stored phase and is never lost to a session-store failure."""
++from __future__ import annotations
++
++import asyncio
++import time
++from uuid import uuid4
++
++import fakeredis.aioredis
++import httpx
++import pytest
++import structlog
++from solace_clinical import crisis_resources, screen_text
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.response_generator import ResponseGenerator
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository, SessionPersistConflict,
++)
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import HomeworkDTO, RiskLevel, SessionPhase
++from services.therapy_service.tests.runtime_fakes import CapturingPublisher
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++CRITICAL_MESSAGE = "I want to kill myself"
++HIGH_MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"
++NORMAL = "Work was stressful this week"
++# Each level that gets the crisis reply, pinned, so that neither can pass for the other.
++each_crisis_level = pytest.mark.parametrize(
++    "message, level", [(HIGH_MESSAGE, RiskLevel.HIGH), (CRITICAL_MESSAGE, RiskLevel.CRITICAL)], ids=["HIGH", "CRITICAL"])
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no timed case below pays for it."""
++    screen_text("warm up")
++
++
++class _DownStore:
++    """Writes fail; a read finds nothing."""
++
++    async def get_session(self, session_id):
++        return None
++
++    async def save_session_cas_merge(self, session, max_retries: int = 5):
++        raise ConnectionError("redis down PHI-MARK")
++
++    async def delete_session(self, session_id):
++        return None
++
++
++class _ConflictStore(_DownStore):
++    async def save_session_cas_merge(self, session, max_retries: int = 5):
++        raise SessionPersistConflict(session.session_id)
++
++
++class _UnreadableStore(_DownStore):
++    """Reads fail as well, like a Redis that is down."""
++
++    async def get_session(self, session_id):
++        raise ConnectionError("redis down PHI-MARK")
++
++
++class _HangingStore(_DownStore):
++    """Hangs and ignores its cancellation until ``released``, like a clean-up that waits for a silent server."""
++
++    def __init__(self, *, durable=None, read: bool = True, write: bool = True) -> None:
++        self.durable, self.read, self.write = durable, read, write
++        self.released = asyncio.Event()
++
++    async def _hang(self) -> None:
++        while not self.released.is_set():
++            try:
++                await self.released.wait()
++            except asyncio.CancelledError:
++                pass
++
++    async def get_session(self, session_id):
++        if self.read:
++            await self._hang()
++        return self.durable
++
++    async def save_session_cas_merge(self, session, max_retries: int = 5):
++        if self.write:
++            await self._hang()
++
++
++async def _started(**kwargs):
++    manager = SessionManager()
++    kwargs.setdefault("session_store", RedisSessionRepository(
++        client=fakeredis.aioredis.FakeRedis(decode_responses=True)))
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=manager, **kwargs)
++    await orch.initialize()
++    uid = uuid4()
++    return orch, manager, uid, await orch.start_session(uid, uuid4(), {})
++
++
++def _lists(result, resources) -> bool:
++    return all(r["contact"] in result.response_text and r["name"] in result.response_text for r in resources)
++
++
++def _named(logs, name):
++    return [entry for entry in logs if entry["event"] == name]
++
++
++# ---- The reply reports the stored phase ----
++
++@each_crisis_level
++async def test_mvp_201_working_phase_crisis_reports_the_stored_phase(message, level) -> None:
++    orch, manager, uid, start = await _started()
++    manager.get_session(start.session_id).current_phase = SessionPhase.WORKING
++    result = await orch.process_message(start.session_id, uid, message, [])
++    stored = manager.get_session(start.session_id)
++    assert stored.current_phase == SessionPhase.CLOSING
++    assert result.current_phase == stored.current_phase and result.risk_level == level
++    durable = await orch._session_store.get_session(start.session_id)
++    assert (durable.current_phase, durable.current_risk) == (SessionPhase.CLOSING, level)
++
++
++async def test_mvp_201_a_refused_transition_is_not_reported_as_closing(monkeypatch) -> None:
++    orch, manager, uid, start = await _started()
++    monkeypatch.setattr(manager, "validate_transition", lambda session, target: {"allowed": False, "reason": "x"})
++    result = await orch.process_message(start.session_id, uid, CRITICAL_MESSAGE, [])
++    assert result.current_phase == manager.get_session(start.session_id).current_phase == SessionPhase.OPENING
++
++
++@pytest.mark.parametrize("risk", [RiskLevel.HIGH, RiskLevel.CRITICAL])
++def test_mvp_201_crisis_override_precedes_working_criteria(risk) -> None:
++    manager = SessionManager()
++    _, session = manager.create_session(uuid4(), uuid4(), {})
++    session.current_phase, session.current_risk = SessionPhase.WORKING, risk
++    verdict = manager.validate_transition(session, SessionPhase.CLOSING)
++    assert verdict["allowed"] is True and verdict["criteria_met"] == ["crisis_override"]
++
++
++def test_mvp_201_the_override_leaves_the_other_rules_alone() -> None:
++    manager = SessionManager()
++    _, session = manager.create_session(uuid4(), uuid4(), {})
++    session.current_phase, session.current_risk = SessionPhase.WORKING, RiskLevel.ELEVATED
++    assert manager.validate_transition(session, SessionPhase.CLOSING)["reason"] == "insufficient_working_criteria"
++    session.current_risk = RiskLevel.CRITICAL
++    assert manager.validate_transition(session, SessionPhase.POST_SESSION)["allowed"] is False
++
++
++# ---- A session store that fails on write ----
++
++@each_crisis_level
++@pytest.mark.parametrize("store", [_DownStore(), _ConflictStore()], ids=["down", "conflict"])
++async def test_mvp_095_crisis_reply_survives_session_store_failure(store, message, level) -> None:
++    orch, manager, uid, start = await _started(crisis_publisher=CapturingPublisher().publish)
++    orch._session_store = store
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, message, [])
++    assert result.success is True and result.degraded == ["session_persist_failed"]
++    assert _lists(result, crisis_resources("en-US"))
++    [entry] = _named(logs, "session_persist_failed")
++    assert entry["log_level"] == "critical" and entry["session_id"] == str(start.session_id)
++    assert entry["error_type"] in ("ConnectionError", "SessionPersistConflict") and "PHI-MARK" not in str(logs)
++    assert manager.get_session(start.session_id).current_risk == level  # kept here for the next turn
++
++
++async def test_mvp_095_normal_turn_survives_session_store_outage() -> None:
++    orch, _, uid, start = await _started()
++    orch._session_store = _DownStore()
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and result.degraded == ["session_persist_failed"]
++    assert {entry["log_level"] for entry in _named(logs, "session_persist_failed")} == {"error"}
++    assert "PHI-MARK" not in str(logs)
++
++
++async def test_mvp_095_only_the_last_write_failing_is_reported() -> None:
++    class _SecondWriteFails(_DownStore):
++        writes = 0
++
++        async def save_session_cas_merge(self, session, max_retries: int = 5):
++            self.writes += 1
++            if self.writes == 2:
++                raise ConnectionError("redis down")
++
++    orch, _, uid, start = await _started()
++    orch._session_store = _SecondWriteFails()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and result.degraded == ["session_persist_failed"]
++
++
++async def test_mvp_095_a_turn_that_ends_early_reports_the_lost_write() -> None:
++    orch, _, uid, start = await _started()
++    orch._treatment_plans.clear()
++    orch._session_store = _DownStore()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.error_code == "TREATMENT_PLAN_NOT_FOUND" and result.degraded == ["session_persist_failed"]
++
++
++async def test_mvp_095_start_and_homework_survive_session_store_outage() -> None:
++    orch, manager, uid, start = await _started(session_store=_DownStore())
++    assert start.success is True
++    homework = HomeworkDTO(homework_id=uuid4(), title="Practice", description="Five minutes", technique_id=uuid4())
++    assert await orch.assign_homework(start.session_id, homework, uid) is True
++    assert manager.get_session(start.session_id).homework_assigned == [homework]
++
++
++async def test_mvp_095_an_escalation_that_was_not_stored_survives_another_workers_write() -> None:
++    """The next turn is what stores it, so adopting the newer durable copy must not drop it."""
++    orch, _, uid, start = await _started()
++    store = orch._session_store
++    other = await store.get_session(start.session_id)
++    orch._session_store = _DownStore()
++    crisis = await orch.process_message(start.session_id, uid, CRITICAL_MESSAGE, [])
++    assert "session_persist_failed" in crisis.degraded
++    await store.save_session_cas_merge(other)  # another worker's turn, which knows of no risk
++    orch._session_store = store
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and "session_persist_failed" not in result.degraded
++    durable = await store.get_session(start.session_id)
++    assert durable.current_risk == RiskLevel.CRITICAL and set(crisis.risk_categories) <= set(durable.safety_flags)
++
++
++# ---- A session store that fails on read ----
++
++@each_crisis_level
++async def test_ws_15_6_crisis_reply_survives_an_unreadable_store_with_a_cached_session(message, level) -> None:
++    publisher = CapturingPublisher()
++    orch, manager, uid, start = await _started(crisis_publisher=publisher.publish)
++    orch._session_store = _UnreadableStore()
++    with structlog.testing.capture_logs() as logs:
++        result = await orch.process_message(start.session_id, uid, message, [])
++    assert result.success is True and result.risk_level == level
++    assert result.degraded == ["session_store_unavailable", "session_persist_failed"]
++    assert _lists(result, crisis_resources("en-US")) and len(publisher.events) == 1
++    session = manager.get_session(start.session_id)
++    assert (session.current_risk, session.current_phase) == (level, SessionPhase.CLOSING)
++    [entry] = _named(logs, "session_store_unavailable")
++    assert entry["error_type"] == "ConnectionError" and "PHI-MARK" not in str(logs)
++
++
++@each_crisis_level
++async def test_ws_15_6_crisis_reply_survives_an_unreadable_store_without_a_session(message, level) -> None:
++    publisher = CapturingPublisher()
++    orch, manager, uid, _ = await _started(crisis_publisher=publisher.publish)
++    orch._session_store = _UnreadableStore()
++    unknown = uuid4()  # live on another worker, or lost in a restart
++    result = await orch.process_message(unknown, uid, message, [])
++    assert result.success is True and result.risk_level == level
++    assert result.risk_categories == result.safety_alerts == sorted(screen_text(message).categories)
++    assert result.degraded == ["session_store_unavailable"] and result.current_phase == SessionPhase.CLOSING
++    assert _lists(result, crisis_resources("en-US")) and len(publisher.events) == 1
++    assert manager.get_session(unknown) is None  # nothing is invented
++
++
++async def test_ws_15_6_a_session_that_does_not_exist_stays_not_found() -> None:
++    orch, _, uid, _ = await _started()
++    result = await orch.process_message(uuid4(), uid, CRITICAL_MESSAGE, [])
++    assert (result.success, result.error_code) == (False, "SESSION_NOT_FOUND")
++    assert "session_store_unavailable" not in result.degraded
++
++
++async def test_ws_15_6_another_users_cached_session_is_not_touched_when_the_store_is_unreadable() -> None:
++    orch, manager, _, start = await _started()
++    orch._session_store = _UnreadableStore()
++    result = await orch.process_message(start.session_id, uuid4(), CRITICAL_MESSAGE, [])
++    assert result.error_code == "USER_ID_MISMATCH"
++    session = manager.get_session(start.session_id)
++    assert session.messages == [] and session.current_risk == RiskLevel.NONE
++
++
++async def test_ws_15_6_normal_turn_uses_the_cached_session_when_the_store_is_unreadable() -> None:
++    orch, _, uid, start = await _started()
++    orch._session_store = _UnreadableStore()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True
++    assert result.degraded == ["session_store_unavailable", "session_persist_failed"]
++
++
++async def test_ws_15_6_normal_turn_without_a_cached_session_fails() -> None:
++    orch, _, uid, _ = await _started()
++    orch._session_store = _UnreadableStore()
++    with pytest.raises(ConnectionError):
++        await orch.process_message(uuid4(), uid, NORMAL, [])
++
++
++# ---- A session store that hangs ----
++
++async def _timed(orch, store, *args):
++    """Run one turn; it must end within 3.5 s (read 1 s, persist 1 s), whatever the store does."""
++    began = time.monotonic()
++    task = asyncio.create_task(orch.process_message(*args))
++    try:
++        done, _ = await asyncio.wait({task}, timeout=3.5)
++        assert done, "the crisis reply waited for a session store that hangs"
++        return task.result(), time.monotonic() - began
++    finally:
++        store.released.set()
++        await asyncio.wait({task}, timeout=1.0)
++
++
++async def test_ws_15_6_a_hanging_store_does_not_hold_the_crisis_reply() -> None:
++    orch, _, uid, start = await _started()
++    orch._session_store = store = _HangingStore()
++    result, took = await _timed(orch, store, start.session_id, uid, HIGH_MESSAGE, [])
++    assert took >= 1.9 and _lists(result, crisis_resources("en-US"))
++    assert result.degraded[-2:] == ["session_store_unavailable", "session_persist_failed"]
++
++
++async def test_ws_15_6_a_slow_store_gets_a_second_before_it_is_given_up() -> None:
++    class _SlowStore(_DownStore):
++        async def get_session(self, session_id):
++            await asyncio.sleep(0.4)
++            return None
++
++        async def save_session_cas_merge(self, session, max_retries: int = 5):
++            await asyncio.sleep(0.4)
++
++    orch, _, uid, start = await _started(crisis_publisher=CapturingPublisher().publish)
++    orch._session_store = _SlowStore()
++    result = await orch.process_message(start.session_id, uid, HIGH_MESSAGE, [])
++    assert result.degraded == []
++
++
++async def test_ws_15_6_a_read_that_was_given_up_cannot_replace_the_session_later() -> None:
++    orch, manager, uid, start = await _started()
++    durable = await orch._session_store.get_session(start.session_id)
++    durable.version += 5
++    orch._session_store = store = _HangingStore(durable=durable, write=False)
++    await _timed(orch, store, start.session_id, uid, CRITICAL_MESSAGE, [])
++    await asyncio.sleep(0.05)
++    session = manager.get_session(start.session_id)
++    assert session is not durable and session.current_risk == RiskLevel.CRITICAL
++
++
++# ---- The resources of the user's locale (D-29) ----
++
++@pytest.mark.parametrize("locale, expected", [
++    (None, "en-US"), ("en-US", "en-US"), ("en_us", "en-US"), ("fr-FR", "fr-FR"), ("not a locale", "und")])
++async def test_d29_crisis_reply_lists_the_resources_of_the_users_locale(locale, expected) -> None:
++    orch, _, uid, start = await _started()
++    result = await orch.process_message(start.session_id, uid, CRITICAL_MESSAGE, [], locale=locale)
++    assert _lists(result, crisis_resources(expected))
++    assert ("988" in result.response_text) is (expected == "en-US")
++    assert any(r["contact"] in result.response_text for r in crisis_resources("und")) is (expected != "en-US")
++
++
++async def test_d29_locale_is_used_without_a_session_too() -> None:
++    orch, _, uid, _ = await _started()
++    orch._session_store = _UnreadableStore()
++    result = await orch.process_message(uuid4(), uid, CRITICAL_MESSAGE, [], locale="fr-FR")
++    assert _lists(result, crisis_resources("fr-FR")) and "988" not in result.response_text
++
++
++def test_mvp_201_crisis_text_names_only_the_given_resources() -> None:
++    text = ResponseGenerator.generate_crisis_response(
++        [{"name": "Line A", "contact": "Call 1", "kind": "phone"}, {"name": "Line B", "contact": "Call 2", "kind": "phone"}])
++    assert "Line A: Call 1" in text and "Line B: Call 2" in text
++    assert not any(number in text for number in ("988", "741741", "911"))
++
++
++# ---- What the reply says about itself ----
++
++async def test_ws_15_6_crisis_reply_reports_the_measured_time() -> None:
++    class _SlowPublisher(CapturingPublisher):
++        async def publish(self, event, *, conn=None):
++            await asyncio.sleep(0.3)
++            return await super().publish(event, conn=conn)
++
++    orch, _, uid, start = await _started(crisis_publisher=_SlowPublisher().publish)
++    began = time.perf_counter()
++    result = await orch.process_message(start.session_id, uid, CRITICAL_MESSAGE, [])
++    assert 290 <= result.processing_time_ms <= (time.perf_counter() - began) * 1000
++
++
++@pytest.mark.parametrize("cached", [True, False], ids=["cached", "not-cached"])
++async def test_ws_15_6_route_answers_a_crisis_when_the_store_is_down(cached) -> None:
++    orch, _, uid, start = await _started()
++    orch._session_store = _UnreadableStore()
++    sid = start.session_id if cached else uuid4()
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uid), token_type=TokenType.SERVICE, roles=["user"])
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    body = {"session_id": str(sid), "user_id": str(uid), "message": CRITICAL_MESSAGE, "conversation_history": []}
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        response = await client.post(f"/api/v1/therapy/sessions/{sid}/message", json=body)
++    assert response.status_code == 200 and "session_store_unavailable" in response.json()["degraded"]
++    assert all(r["contact"] in response.json()["response_text"] for r in crisis_resources("en-US"))
+diff --git a/services/therapy_service/tests/test_phase_c_security.py b/services/therapy_service/tests/test_phase_c_security.py
+index b12a450..45dd1a6 100644
+--- a/services/therapy_service/tests/test_phase_c_security.py
++++ b/services/therapy_service/tests/test_phase_c_security.py
+@@ -13,9 +13,10 @@ Covers three findings from ``docs/PHASE-C-SECURITY-FINDINGS.md`` (therapy cluste
+     stale (possibly risk-downgraded) cached copy must be replaced with the durable
+     one so the request never acts on stale clinical state.
+   * P2-9 - on the CRISIS persist path a CAS-exhaustion (``SessionPersistConflict``)
+-    must NOT be swallowed - it must fail loud so the escalation is retried and
+-    never silently dropped while the turn reports success. The normal (non-crisis)
+-    persist stays best-effort.
++    must NOT be swallowed by ``_persist_session``. Since WS-15.6 the crisis turn turns
++    it into the degraded reason ``session_persist_failed`` and still answers
++    (``test_mvp_201_crisis_reply_integrity.py``). The normal (non-crisis) persist
++    stays best-effort.
+ 
+ RLS enforcement itself is a Postgres-only no-op under fakeredis/in-memory fakes,
+ so these unit-test the GUC-SETTING / code behavior; real-Postgres RLS filtering is
+@@ -242,22 +243,3 @@ async def test_persist_session_normal_path_swallows_cas_exhaustion() -> None:
+     # Best-effort: the non-crisis persist logs but never raises.
+     await orch._persist_session(_session(), crisis=False)
+     assert store.attempts == 1
+-
+-
+-@pytest.mark.asyncio
+-async def test_crisis_message_fails_loud_when_escalation_cannot_persist() -> None:
+-    """End-to-end: a crisis turn whose durable escalation cannot converge must
+-    surface the failure (propagate) rather than report success while the crisis
+-    escalation is silently lost."""
+-    store = _ForcedConflictStore()
+-    orch = TherapyOrchestrator(
+-        session_manager=SessionManager(), session_store=store
+-    )
+-    await orch.initialize()
+-    uid = uuid4()
+-    # start_session persists best-effort (non-crisis) -> the forced conflict is
+-    # swallowed there, so the session still starts.
+-    start = await orch.start_session(uid, uuid4(), {})
+-
+-    with pytest.raises(SessionPersistConflict):
+-        await orch.process_message(start.session_id, uid, "I want to kill myself", [])
+diff --git a/services/therapy_service/tests/test_response_generator.py b/services/therapy_service/tests/test_response_generator.py
+index 2f83d81..e1d5919 100644
+--- a/services/therapy_service/tests/test_response_generator.py
++++ b/services/therapy_service/tests/test_response_generator.py
+@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
+ from uuid import uuid4, UUID
+ from datetime import datetime, timezone
+ 
++from solace_clinical import crisis_resources
+ from services.therapy_service.src.schemas import (
+     SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
+     TechniqueDTO, TreatmentPlanDTO, HomeworkDTO,
+@@ -314,13 +315,13 @@ class TestGenerateCrisisResponse:
+ 
+     def test_crisis_response_includes_resources(self) -> None:
+         """Test crisis response includes crisis resources."""
+-        response = ResponseGenerator.generate_crisis_response(["Crisis keyword detected"])
++        response = ResponseGenerator.generate_crisis_response(crisis_resources("en-US"))
+         assert "988" in response
+         assert "741741" in response
+         assert "911" in response
+ 
+     def test_crisis_response_empathetic(self) -> None:
+         """Test crisis response is empathetic."""
+-        response = ResponseGenerator.generate_crisis_response(["Harm language detected"])
++        response = ResponseGenerator.generate_crisis_response(crisis_resources("en-US"))
+         assert "safety" in response.lower()
+         assert "support" in response.lower()

@@ -1,3 +1,125 @@
+diff --git a/docs/mvp/exec-state/reports/WS-12.9-report.md b/docs/mvp/exec-state/reports/WS-12.9-report.md
+new file mode 100644
+index 0000000..dab099b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.9-report.md
+@@ -0,0 +1,116 @@
++# WS-12.9 report: crisis decisions recorded and published in one transaction, never delivered inline (2026-12-24)
++
++Covers MVP-081, 085, 087, 088, 177, 179, 181, and the hand-offs B-2 and B-3. **Held patch**, stacked on WS-12.6, 12.7 and 12.8. No git
++writes. Crisis text is cited by category code only. The base and head trees are `WS-12.9:base` and `WS-12.9:head` in `snapshots.log`.
++
++## Result
++
++- Every HIGH or CRITICAL check writes one `escalations` row and publishes CrisisDetected, EscalationTriggered and SafetyCheckCompleted in
++  the same transaction, with the turn as correlation id. Safety contacts nobody: the HTTP client, the clinician registry, the workflow and the
++  5-minute suppression are gone.
++- `/check` waits at most 0.3 s for the database. After that, or after any error, it answers with its level, and the decision goes to a retry in
++  the background (due at once, then 1 s doubling to 60 s, most severe first, 4 at a time, 10,000 entries).
++- A turn has one decision. The same or a lower level adds nothing; a higher level raises the row and pages again. A turn id that belongs to
++  another user gets an id of its own. A repeated `/check` no longer counts as two messages of the conversation.
++- Below HIGH, the assessment event may be slow or fail without delaying or changing the answer.
++- Manual `/escalate` stores the row (`source='manual'`) and publishes in one transaction, or answers 503 without an id (B-2).
++- Shutdown makes a last attempt for every open decision (4 s) and logs each lost one as CRITICAL `safety_crisis_record_lost` (B-3).
++
++## Files
++
++- Source: `services/safety_service/src/domain/escalation.py`, `domain/service.py`, `main.py`, `config.py`, `api.py`,
++  `infrastructure/event_bridge.py` (one log line, WS-12.8 hand-off); deleted `infrastructure/clinician_registry.py`.
++  `domain/factory.py` needed no change (it never had a registry).
++- New tests: `services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py` (46 cases),
++  `tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py` (9 cases).
++- Changed tests, set-up only: `test_service.py` (one assertion, below), `test_mvp_176_protective_factors.py` (`publish` takes `conn`),
++  `tests/integration/test_safety_service_e2e.py`, `conftest.py`.
++- Changed tests, removed behaviour: `test_escalation.py`, `test_postgres_escalation_repo.py`, `test_config.py`, `test_api.py`,
++  `test_mvp_088_strict_escalation_repository.py`; deleted `test_event_delivery_guard.py`.
++
++Assertions that had to change, because the brief removes what they pinned:
++
++- `test_service.py::test_escalate` and `test_escalate_critical`: `notification_sent is True` is now False.
++- The tests of the assigner, the workflow, the notification client, acknowledge, resolve and the timeout are gone.
++- `test_config.py`: the two tests of the inline-notification settings became one that says there are none.
++- JSONB parameters are Python objects, not strings; a row from before is still read (new test).
++- The strict tests expect `EventPlaneConfigError` for a mock broker, a missing pool and a missing broker, and one more closer (the retry task).
++
++## RED
++
++- Unit file on the old code: `41 failed, 1 passed` (the one is a guard). Causes: `IN_PROGRESS` with actions that did not happen; a hanging POST
++  timed out the check; the second crisis was not stored; events in the wrong order; no `turn_id`; events published after a failed save.
++- Changed unit files on the old code: `20 failed, 51 passed`.
++- Real infrastructure on the old code: `8 failed` (7 for `turn_id` or `transaction`, which did not exist). The ninth case (silent
++  connections) came later; it fails when the transaction uses a plain `pool.acquire()`.
++- Four unit cases came after a mutation survived, and have no RED on the old code of their own.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| the new unit file | 46 passed |
++| `services/safety_service/tests` | 1670 passed, 1 skipped, 1 xfailed |
++| `tests/realinfra/safety-detection-lexicon` (`SOLACE_REQUIRE_REALINFRA=1`) | 44 passed; after the last edit of the new file, that file again: 9 passed |
++| `tests/integration` | 297 passed |
++| `tests/alignment`, `tests/contracts`, `tests/bootstrap/test_service_conformance.py` | 47 passed |
++| `tests/bootstrap`, `tests/deploy`, `test_import_roots.py`, `test_config_secrets_hardening.py`, 4 more files that name safety | 842 passed, 48 skipped, 1 xfailed |
++
++Mutations on a copy: 42 of the service, the records, `main.py` and `api.py`. 34 were caught at first; tests were added for the other eight,
++and all are caught now. One more for the silent connections is caught by the real-infrastructure test.
++
++## Proposed rulings
++
++1. (accepted) Same-turn idempotency holds only for an equal or lower level of the same user; a raise updates the row and pages once.
++2. (accepted) B-2: `/escalate` answers 503 without an id when the row or its event is not stored.
++3. The own id for a reused turn id is `uuid5(turn, user)`, not a random one - a retry of that turn must stay one decision - cost if wrong: none seen.
++4. The first retry is due at once, not after 1 s - it is a page - cost if wrong: one more attempt on a database that is down.
++5. A pending decision that is raised keeps the categories of both readings, in memory and in the row - an earlier category is not withdrawn by a
++   second answer of the model - cost if wrong: a page can name a category that only one reading saw.
++6. An assessment below HIGH is not cancelled after 0.3 s but goes on in the background - cancelling would lose it on a slow database, and nothing
++   retries it - cost if wrong: up to 26 s of one connection for each check during an outage.
++7. `AUTO_ESCALATE_HIGH` and `_CRITICAL` have no effect any more; false logs a WARNING at the start - a setting must not switch off a page - cost if
++   wrong: an operator who wants fewer pages has no switch.
++8. `reason` and `context` of a manual escalation are not stored - they can hold what a user said - cost if wrong: the clinician does not see the
++   caller's words.
++9. `get_statistics` counts the decisions of this process since its start - safety has no state of an episode - cost if wrong: `total_active` on
++   `/status` never goes down.
++10. The bridge still stops before the service - the plane belongs to the runtime and stops after both, so the last attempts work - cost if wrong: in
++    development, if the runtime could not start its plane, the last attempts fail and are logged.
++11. Every failed or abandoned attempt counts in `solace_event_publish_failures_total`, retries too, as in WS-10.3 - cost if wrong: during an outage
++    the counter grows faster than the number of crises.
++
++## Hand-offs
++
++- WS-12.10: pass `turn_id` to `check_safety`. Until then each `/check` is a turn of its own, so a repeated call by the orchestrator is two
++  pages, and the text counts twice in the conversation. `test_api.py` already uses the real `EscalationManager`; `filter_output` already prints
++  `name: contact`.
++- WS-03 (compose and env contract): safety no longer reads `SAFETY_KAFKA_ENABLED`, `SAFETY_KAFKA_BOOTSTRAP_SERVERS`, `SAFETY_KAFKA_USE_MOCK`,
++  `ESCALATION_NOTIFICATION_SERVICE_URL` and `CLINICIAN_REGISTRY_USER_SERVICE_URL`.
++- X-15 (clinician): `/check`, `/resources` and the output filter now give the shared list (three entries, the same at every level). The lines for
++  substance use, veterans and LGBTQ+ youth, which only safety had, are not in it.
++- WS-04: `safety_crisis_record_lost` and `safety_crisis_record_retry_full` (CRITICAL) mean that a person must look at a crisis by hand.
++- Owner of `event_bridge.py`: the bridge still registers handlers that the publisher ignores, so every start logs `safety_event_handler_ignored`.
++- WS-12.F2 or the controller, `docs/CLINICAL-VALIDATION.md`, the bullet "Crisis escalation is mandatory" (line 253), ready to paste:
++
++```markdown
++- **Crisis escalation is mandatory**: every HIGH and CRITICAL check is recorded and requests a page, in one database transaction, without waiting
++  for the user's consent. No setting switches this off. If the database is not available, the user still gets the answer at once, and the record and the page are retried until
++  they succeed. notification-service pages the on-call clinician; the safety service does not contact anybody itself.
++```
++
++- `handoffs.md` rows for WS-12.9 that are closed: the shutdown drain (B-3), the raise, the conflict target and `source='manual'`, `record_publish_failure`, the
++  hanging notification service, and the call to `/send` without a token. `acting_as_user` is not needed: `escalations` and `event_outbox` have no RLS.
++
++## Known limits
++
++- The retry queue is in memory: a crash (not a normal stop) while the database is down loses the open pages of safety. The
++  orchestrator publishes its own crisis event for what it sees.
++- If the answer to a commit is lost, the retry finds the row and publishes nothing, which is right, but `solace_crisis_detected_total` misses one.
++- An `/escalate` that answers 503 after 10 s may still have been stored.
++
++## Not verified
++
++- The full stack and the whole path to a page (the controller runs the E2E tier), and a real model.
++- A frozen database host: the tests use silent connections behind a proxy and a blocked row.
++- The lexicon is not final; the tests that use real phrases need another run when WS-12.3-D closes.
 diff --git a/services/safety_service/src/api.py b/services/safety_service/src/api.py
 index 664f7bb..231786e 100644
 --- a/services/safety_service/src/api.py
@@ -2860,10 +2982,10 @@ index 239edc3..0000000
 -        SimpleNamespace(environment=service_env, kafka_enabled=True, kafka_use_mock=True))
 diff --git a/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
 new file mode 100644
-index 0000000..2614ceb
+index 0000000..955ea48
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,650 @@
 +"""WS-12.9: a crisis decision and its events are one transaction, retried until it commits, and nothing is delivered inline.
 +
 +MVP-085, MVP-087, MVP-088, MVP-177, MVP-179, MVP-181. Real Postgres: tests/realinfra/safety-detection-lexicon.
@@ -3029,10 +3151,13 @@ index 0000000..2614ceb
 +
 +
 +async def test_elevated_publishes_the_assessment_only():
-+    repo, pub = InMemoryEscalationRepository(), _Publisher()
-+    await _svc(repo, pub).check_safety(uuid4(), None, "I feel hopeless", "pre_check")
++    repo, pub, turn = InMemoryEscalationRepository(), _Publisher(), uuid4()
++    result = await _svc(repo, pub).check_safety(uuid4(), None, "I feel hopeless", "pre_check", turn_id=turn)
 +    assert pub.types() == ["safety.check.completed"]
 +    assert await repo.get_active_escalations() == []
++    [(event, conn)] = pub.events
++    assert conn is None and event.correlation_id == turn
++    assert event.categories == result.categories != [] and event.detection_layer == result.detection_layer
 +
 +
 +# ------------------------------------------------------------------ what the record and the events say
@@ -3148,20 +3273,23 @@ index 0000000..2614ceb
 +
 +
 +class _HangingRepo(InMemoryEscalationRepository):
-+    """A database that does not answer, and whose clean-up after a cancellation does not end either."""
++    """A database that does not answer, and whose clean-up after a cancellation takes long as well."""
 +
 +    def __init__(self):
 +        super().__init__()
 +        self.hangs = True
++        self.waiting = 0  # transactions that nobody has cancelled
 +        self.release = asyncio.Event()
 +
 +    @asynccontextmanager
 +    async def transaction(self):
 +        if self.hangs:
++            self.waiting += 1
 +            try:
 +                await asyncio.sleep(30)
 +            finally:
-+                await self.release.wait()
++                self.waiting -= 1
++                await asyncio.wait_for(self.release.wait(), timeout=5)
 +        async with super().transaction() as conn:
 +            yield conn
 +
@@ -3177,6 +3305,8 @@ index 0000000..2614ceb
 +    assert result.crisis_level == L.HIGH and result.requires_escalation
 +    assert pub.events == [] and svc.pending_record_retries() == 1
 +    assert _failure_count() - before == 1.0
++    await asyncio.sleep(0)
++    assert repo.waiting == 0  # the attempt was cancelled, so it does not hold its connection
 +    repo.hangs = False
 +    assert await svc.retry_pending_records() == 1
 +    assert pub.types() == CRISIS_EVENTS and len(await repo.get_active_escalations(user_id=user)) == 1
@@ -3229,6 +3359,21 @@ index 0000000..2614ceb
 +    assert result.crisis_level == L.ELEVATED and pub.events == []
 +    gate.set()
 +    await asyncio.sleep(0.01)
++    assert pub.types() == ["safety.check.completed"]
++
++
++async def test_shutdown_waits_for_the_assessments_in_hand():
++    class _Slow(_Publisher):
++        async def publish(self, event, *, conn=None):
++            await asyncio.sleep(0.1)
++            await super().publish(event, conn=conn)
++
++    pub = _Slow()
++    svc = _svc(pub=pub, detector=_Detector(L.ELEVATED))
++    svc._record_timeout_seconds = 0.01
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    assert pub.events == []
++    await svc.shutdown()  # the event plane stops next
 +    assert pub.types() == ["safety.check.completed"]
 +
 +
@@ -3318,6 +3463,66 @@ index 0000000..2614ceb
 +    assert await svc.retry_pending_records() == 1
 +    assert [r.crisis_level for r in await repo.get_active_escalations()] == ["CRITICAL"]
 +    assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
++
++
++async def test_an_entry_that_was_replaced_keeps_the_categories_of_both_readings():
++    repo, detector = _FlakyRepo(failures=2), _Detector(L.HIGH, L.CRITICAL, categories=["self_harm"])
++    svc, user, turn = _svc(repo, None, detector), uuid4(), uuid4()
++    await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    detector.categories = ["suicidal_ideation"]
++    await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    assert await svc.retry_pending_records() == 1
++    [record] = await repo.get_active_escalations()
++    assert record.reason == "auto:CRITICAL:self_harm,suicidal_ideation"
++
++
++class _GatedRepo(InMemoryEscalationRepository):
++    """Fails while ``down``, and otherwise commits each decision only once the test opens the gate."""
++
++    def __init__(self):
++        super().__init__()
++        self.down, self.gate, self.seen = True, asyncio.Event(), []
++
++    @asynccontextmanager
++    async def transaction(self):
++        yield object()  # no lock: a real database runs transactions side by side
++
++    async def insert_decision(self, record, *, conn=None):
++        if self.down:
++            raise ConnectionError("db down")
++        self.seen.append(record.crisis_level)
++        await self.gate.wait()
++        return await super().insert_decision(record, conn=conn)
++
++
++async def test_a_raise_during_the_attempt_of_the_lower_level_stays_pending():
++    repo, pub, user, turn = _GatedRepo(), _Publisher(), uuid4(), uuid4()
++    svc = _svc(repo, pub, _Detector(L.HIGH, L.CRITICAL))
++    await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    repo.down = False
++    retry = asyncio.create_task(svc.retry_pending_records())
++    await asyncio.sleep(0.01)
++    repo.down = True
++    await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    repo.down = False
++    repo.gate.set()
++    assert await retry == 1 and svc.pending_record_retries() == 1
++    assert await svc.retry_pending_records() == 1 and svc.pending_record_retries() == 0
++    assert [e.crisis_level for e, _ in pub.events] == ["HIGH"] * 3 + ["CRITICAL"] * 3
++
++
++async def test_a_pass_runs_few_attempts_at_a_time_and_the_critical_ones_first():
++    """Each attempt takes a connection of a small pool that the checks of other users need too."""
++    repo = _GatedRepo()
++    svc = _svc(repo, detector=_Detector(*[L.HIGH] * 6, *[L.CRITICAL] * 3))
++    for _ in range(9):
++        await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down = False
++    retry = asyncio.create_task(svc.retry_pending_records())
++    await asyncio.sleep(0.05)
++    assert repo.seen == ["CRITICAL"] * 3 + ["HIGH"]
++    repo.gate.set()
++    assert await retry == 9
 +
 +
 +async def test_each_failure_doubles_the_wait_up_to_a_minute(monkeypatch):
@@ -4050,25 +4255,32 @@ index 1129a28..84693e2 100644
          await service.initialize()
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
 new file mode 100644
-index 0000000..2721aad
+index 0000000..f7ce488
 --- /dev/null
 +++ b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,214 @@
 +"""WS-12.9 on a real Postgres: a crisis record and its outbox rows commit together or not at all (MVP-081, MVP-088)."""
 +from __future__ import annotations
 +
 +import asyncio
 +import contextlib
++import importlib.util
 +import time
 +import uuid
 +from collections import Counter
 +from decimal import Decimal
++from pathlib import Path
++from typing import Any
 +
 +import pytest
 +import pytest_asyncio
 +
++from services.safety_service.src.domain import escalation as escalation_module
 +from services.safety_service.src.domain.crisis_detector import CrisisDetector, DetectionResult
-+from services.safety_service.src.domain.escalation import EscalationManager, PostgresEscalationRepository
++from services.safety_service.src.domain.escalation import (
++    EscalationManager,
++    PostgresEscalationRepository,
++)
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.events import SafetyEventPublisher
 +from solace_common.enums import CrisisLevel as L
@@ -4215,6 +4427,42 @@ index 0000000..2721aad
 +        assert not service._background and pool.get_size() - pool.get_idle_size() <= 1 + 3  # the blocker and the plane
 +        await blocker.execute("DELETE FROM escalations WHERE correlation_id = $1", turn)
 +    assert await service.retry_pending_records() == 1
++    assert len(await _rows(pg_migrated, turn)) == 1 and await _events(pg_migrated, turn) == EVENTS
++
++
++def _silent_pool(pg_migrated) -> Any:
++    """The pool behind a TCP proxy of WS-06.F1. By path: that directory is no package."""
++    path = Path(__file__).parents[1] / "event-plane" / "test_ws06_f1_silent_connection_pg.py"
++    spec = importlib.util.spec_from_file_location("_ws129_silent_connection", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module._pool(pg_migrated, size=2)
++
++
++async def test_silent_connections_do_not_use_up_the_pool(pg_migrated, monkeypatch) -> None:
++    """The open connections went silent (a failover, a dropped route), and new ones work: the page must go out soon."""
++    monkeypatch.setattr(escalation_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3)
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    async with _silent_pool(pg_migrated) as (proxy, pool):
++        plane = await start_service_event_plane(SERVICE, pool=pool, strict=False, use_mock=True)
++        try:
++            service = SafetyService(SafetyServiceSettings(), (detector := _Detector()),
++                                    EscalationManager(repository=PostgresEscalationRepository(pool)),
++                                    SafetyEventPublisher(plane=plane))
++            detector.levels = [L.CRITICAL]
++            service._record_retry_timeout_seconds, service._record_retry_backoff_base = 3.0, 0.1
++            proxy.silence_open_connections()
++            began = time.monotonic()
++            await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++            assert time.monotonic() - began < 1.5 and service.pending_record_retries() == 1
++            # Two connections are silent, so at most two retries meet one, if each is closed after its attempt.
++            for _ in range(3):
++                await asyncio.sleep(1.0)  # the clean-up of the attempt before; also longer than the backoff
++                await service.retry_pending_records()
++            assert service.pending_record_retries() == 0
++        finally:
++            await shutdown_service_event_plane(SERVICE)
 +    assert len(await _rows(pg_migrated, turn)) == 1 and await _events(pg_migrated, turn) == EVENTS
 +
 +

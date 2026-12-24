@@ -75,7 +75,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] CI (WS-01.8 owner, from WS-05.4): POSIX 0700/0600 e2e secrets dir may be unreadable by non-root container users on Linux CI - choose a group-readable mode or chown in the CI job.
 - [ ] WS-02 follow-up (from WS-02.6): scripts/db/migrate.py builds its own URL instead of get_dsn(), so it misses the strict host/password refusals.
 - [ ] MVP-273 owners (from WS-02.6): per-service config.py files still interpolate raw passwords into DSNs.
-- [ ] WS-02 follow-up (from WS-02.6): get_pool DatabaseError embeds the driver error text, which SolaceError logs on construction - check for value leakage.
+- [x] WS-02 follow-up (from WS-02.6): get_pool DatabaseError embeds the driver error text, which SolaceError logs on construction - check for value leakage. (closed by WS-02.9, held)
 - [x] WS-14.5 (from WS-14.1 review SPE-2): user_saved_postgres debug log passes email=user.email; CREATE_FAILED / user_creation_failed carry raw asyncpg text.
 - [ ] W1 decision (D-26; WS-07/WS-14, from WS-11.1 fix1): RateLimitMiddleware fails open on Redis errors for every service incl. user-service login routes - decide whether auth routes fail closed.
 - [ ] WS-03.15 (from WS-15.2): deploy/env/env-contract.yaml still lists THERAPY_DB_* / THERAPY_REDIS_* rows; nothing reads them - drop the rows.
@@ -590,10 +590,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.12) WS-04.12 and CR-13: replace the stored tip only after a run that exits 0 and has a non-null tip_seq; otherwise keep the older one. Leave --expect-tip out while no tip is stored. Exit 2 checks nothing and writes neither the JSON lines nor the text file, so treat it as a job failure. Read tip_regressed on stderr also when reason names a break. Full text in the WS-09.16 report.
 - [ ] (from WS-09.12) WS-15.15 and any other task that calls audit() itself for an on-behalf-of call: add details["on_behalf_of"] = the acted-for user when the subject column does not name them. The WS-15.15 readiness section still shows the old row format with via_service only.
 - [ ] (from WS-09.13) Tick handoffs.md:36 (A-1) and handoffs.md:37 (A-2).
-- [ ] (from WS-09.13) WS-09.14: LogEventSanitizer uses the same patterns for keys and values, so its UUID rule will reach them.
+- [x] (from WS-09.13) WS-09.14: LogEventSanitizer uses the same patterns for keys and values, so its UUID rule will reach them.
 - [ ] (from WS-09.13) WS-04.8: phi_codec_config_refused is named in the rule, so its reason stays readable.
 - [ ] (from WS-09.13) No owner yet: one-letter e-mail local parts are not masked by PHIMasker.
-- [ ] (from WS-09.13) WS-09.14: _redact_mapping in runtime/logging.py and _mapping in phi_protection.py now number masked keys with a counter per name; keep that when blank_uuids is added to _safe_key and _key.
+- [x] (from WS-09.13) WS-09.14: _redact_mapping in runtime/logging.py and _mapping in phi_protection.py now number masked keys with a counter per name; keep that when blank_uuids is added to _safe_key and _key.
 - [ ] (from WS-17.10) WS-17.16: BM25 has no stemming ('sleep' does not find 'sleeping'), and the substring match runs only when the ranking is empty.
 - [ ] (from WS-17.10) No owner: without a query, /retrieve still returns a record twice when it is in tier 2 and tier 3.
 - [ ] (from WS-17.10) No owner: WeaviateRepository.search_by_keyword has no caller in the memory service any more, and HybridSearchEngine has none outside its tests.
@@ -718,3 +718,29 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.8) WS-12.9 (main.py, event_bridge.py): the bridge now only starts or reuses the plane; its 'safety_notification_bridge_registered' log line and the closer-order comment in main.py are out of date.
 - [ ] (from WS-12.8) WS-12.9: the B-3 shutdown drain now concerns only its own retry queue; the publisher holds nothing.
 - [ ] (from WS-12.8) No owner yet: other safety events still map free text (resolution_notes, description, activation_reason, update_reason, change_reason). Nothing publishes them today.
+- [ ] (from WS-13.13) Next task that edits services/notification-service/src/domain/crisis_paging.py (after WS-13.15 lands): remove NONE_REPORTED and its branch in handle_detection, which no production path reaches, with the two cases in test_mvp_011_064_crisis_paging.py.
+- [ ] (from WS-13.13) Met: the three open hand-offs to WS-13.13 (from WS-13.6, WS-13.7 and WS-13.8).
+- [ ] (from WS-13.13) WS-12.8 / WS-12.9: a page's text is not corrected later, so the category codes must be in the assessment event, which is published before the crisis event.
+- [ ] (from WS-13.13) WS-10.5 or the W1 barrier: the rise from HIGH to CRITICAL is proven from the contract examples to the pager, not with the orchestrator's own event builder (W1-readiness.md line 54). Two services cannot be imported in one test process, because both are the package 'src'.
+- [ ] (from WS-13.13) To the next task that declares services/notification-service/src/domain/crisis_paging.py (none is known here): remove NONE_REPORTED and its branch in handle_detection, which no production path reaches, and change the two 'none reported' cases in test_mvp_011_064_crisis_paging.py (lines 266 and 271).
+- [ ] (from WS-13.13) Bookkeeper: record the first ruling below. It supersedes the second half of progress.md:1005 (WS-13.8) and leaves the first half of progress.md:797 (WS-13.6) without effect.
+- [ ] (from WS-13.13) WS-13.15 (declares crisis_paging.py; built, held), or the next task that declares it: remove NONE_REPORTED and its branch in handle_detection, which no production path reaches, and change the two 'none reported' cases in services/notification-service/tests/test_mvp_011_064_crisis_paging.py (lines 266 and 271). In a trial on a copy, only those two cases broke because of it.
+- [ ] (from WS-13.13) WS-12.F2 (brief line 44): the clinical record must not say that a page can read 'none reported'; every real page without a code reads 'not classified (open the patient record)'.
+- [ ] (from WS-13.13) WS-06.12 (briefs/W3-readiness.md:423): a blank escalation_reason now reads 'not classified' too, not 'none reported'. Keeping it blank does no harm.
+- [ ] (from WS-13.13) Bookkeeper: briefs/W1-readiness.md:1729 still lists 'none reported' as a value of the Categories line; no real page reaches it now.
+- [ ] (from WS-13.13) Bookkeeper: record the superseding ruling below in progress.md. It affects the rulings at progress.md:1005 (WS-13.8), :797 (WS-13.6) and :739 (WS-13.7).
+- [ ] (from WS-13.13) Next task that declares crisis_paging.py (WS-13.15 does): remove NONE_REPORTED and its branch in handle_detection, which no production path reaches, and change the two 'none reported' cases at test_mvp_011_064_crisis_paging.py:266 and :271.
+- [ ] (from WS-13.13) Bookkeeper: handoffs.md:637 (WS-16.F2, an empty crisis event should read as not classified) is met and can be ticked. For handoffs.md:202 (update the plan line and the WS-13.6 and WS-13.13 briefs), write the new rule, not the three values.
+- [ ] (from WS-13.13) WS-12.F2: briefs/WS-12.F2-brief.md:44 must not have the clinician sign that a page can read 'none reported'.
+- [ ] (from WS-16.3) Tick: WS-03.6 (6000 ms reasoning limit, addressed to WS-16.5); the diagnosis half of the WS-09.6 item (role: system); the WS-16.F2 items on errors in steps 2 to 4, a foreign session, the crisis reply text, a Redis failure before the screen, and bounded Redis calls.
+- [ ] (from WS-16.3) WS-16.5 with WS-13.6: stop a repeated message from raising its flag events again. assess() accepts turn_id, but only the log uses it and the route does not pass it yet.
+- [ ] (from WS-16.3) WS-16.5: /extract-symptoms now reports the risk level, also without an extractor, but still raises no event, and an extractor error is still a 500. A crisis without a known category has empty categories; map it to imminent_danger.
+- [ ] (from WS-16.3) WS-16.7: the CAS conflict of a crisis turn is still a 500. The degraded names session_store_unavailable and session_persist_failed are already in use for the other store failures.
+- [ ] (from WS-16.3) Deploy-env task: the note on DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS in deploy/env/env-contract.yaml still says 10000.
+- [ ] (from WS-16.3) WS-15.5: the therapy half of the role: system hand-off is open.
+- [ ] (from WS-16.3) WS-11.10: the orchestrator sends whole message dicts as conversation_history; a nested metadata dict in them is already a 422 here.
+- [ ] (from WS-16.3) WS-16.7: make the version-conflict merge in redis_session_repository.py keep the other worker's messages, symptoms, differential and reasoning history, not only its safety flags.
+- [ ] (from WS-16.3) WS-16.7: the 500 on the CAS conflict of a crisis turn also covers a session that ended or was erased while that turn was writing it, on this or another worker.
+- [ ] (from WS-16.3) WS-16.13: the tombstone for erased users must cover other workers, and /session/start and /session/end calls that write after the deletes.
+- [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (UUID rule reaches keys; per-name key counters kept).
+- [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (same as in the first round). Nothing new.

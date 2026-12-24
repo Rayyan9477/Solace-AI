@@ -1,0 +1,853 @@
+diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
+index 750c427..da8fecc 100644
+--- a/services/diagnosis_service/src/domain/differential.py
++++ b/services/diagnosis_service/src/domain/differential.py
+@@ -52,6 +52,7 @@ class DifferentialResult:
+     missing_info: list[str] = field(default_factory=list)
+     hitop_scores: dict[str, Decimal] = field(default_factory=dict)
+     recommended_questions: list[str] = field(default_factory=list)
++    degraded: list[str] = field(default_factory=list)  # what the differential had to do without
+ 
+ 
+ class DifferentialGenerator:
+@@ -419,7 +420,7 @@ class DifferentialGenerator:
+ 
+         # Enhance with LLM differential when available
+         if self._llm_client is not None and self._llm_client.is_available:
+-            llm_hypotheses = await self._llm_generate_differential(symptoms, result.hypotheses)
++            llm_hypotheses = await self._llm_generate_differential(symptoms, result)
+             if llm_hypotheses:
+                 existing_codes = {h.dsm5_code for h in result.hypotheses}
+                 for h in llm_hypotheses:
+@@ -438,16 +439,16 @@ class DifferentialGenerator:
+     async def _llm_generate_differential(
+         self,
+         symptoms: list[SymptomDTO],
+-        existing_hypotheses: list[HypothesisDTO],
++        result: DifferentialResult,
+     ) -> list[HypothesisDTO]:
+-        """Use LLM to generate additional differential hypotheses."""
++        """Use LLM to generate hypotheses in addition to those of ``result``. A failure goes to its ``degraded``."""
+         try:
+             symptom_summary = ", ".join(
+                 f"{s.name} ({s.severity.value}, confidence={s.confidence})" for s in symptoms
+             )
+             user_msg = f"Symptoms: {symptom_summary}"
+-            if existing_hypotheses:
+-                existing_names = ", ".join(h.name for h in existing_hypotheses)
++            if result.hypotheses:
++                existing_names = ", ".join(h.name for h in result.hypotheses)
+                 user_msg += f"\n\nRule-based hypotheses already identified: {existing_names}"
+                 user_msg += "\nPlease suggest additional diagnoses not already listed."
+ 
+@@ -458,12 +459,9 @@ class DifferentialGenerator:
+                 task_type="diagnosis",
+                 max_tokens=600,
+             )
+-            if not response:
+-                return []
+-
+             parsed = json.loads(response.strip())
+             llm_hypotheses: list[HypothesisDTO] = []
+-            for item in parsed.get("hypotheses", []):
++            for item in parsed["hypotheses"]:
+                 confidence = float(item.get("confidence", 0.5))
+                 if confidence < self._settings.min_confidence_threshold:
+                     continue
+@@ -486,11 +484,12 @@ class DifferentialGenerator:
+             logger.info("llm_differential_generated", count=len(llm_hypotheses))
+             return llm_hypotheses
+         except (json.JSONDecodeError, KeyError, ValueError) as e:
+-            logger.debug("llm_differential_parse_failed", error=str(e))
+-            return []
++            # Only the type is logged: the error's text may quote the answer.
++            logger.debug("llm_differential_parse_failed", error_type=type(e).__name__)
+         except Exception as e:
+-            logger.warning("llm_differential_failed", error=str(e))
+-            return []
++            logger.warning("llm_differential_failed", error_type=type(e).__name__)
++        result.degraded.append("llm_unavailable")
++        return []
+ 
+     def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
+                                      criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
+index 28a29d3..7b28a4e 100644
+--- a/services/diagnosis_service/src/domain/risk.py
++++ b/services/diagnosis_service/src/domain/risk.py
+@@ -4,11 +4,14 @@ Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. N
+ """
+ from __future__ import annotations
+ import asyncio
+-from collections.abc import Callable, Iterable
++import re
++from collections.abc import Callable, Iterable, Mapping
+ from dataclasses import dataclass, replace
++from types import MappingProxyType
++from typing import Literal
+ import structlog
+ 
+-from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank, screen_text
++from solace_clinical import CATEGORIES, LEXICON_VERSION, RiskSignal, fuse_risk, level_rank, screen_text
+ from solace_common.enums import CrisisLevel
+ from ..events import _FLAG_TO_CATEGORY
+ 
+@@ -18,6 +21,32 @@ logger = structlog.get_logger(__name__)
+ # It is no category code, so its event pages with an empty indicator list.
+ UNCLASSIFIED_CRISIS = "unclassified_crisis"
+ 
++# The symptom names that say a crisis, and the category code of each (MVP-049).
++SYMPTOM_RISK_CATEGORIES: Mapping[str, str] = MappingProxyType({
++    "self_harm": "self_harm",
++    "self_injury": "self_harm",
++    "suicidal_ideation": "suicidal_ideation",
++    "suicidal_thoughts": "suicidal_ideation",
++    "suicide_plan": "suicide_plan",
++    "overdose": "overdose",
++    "homicidal_ideation": "homicidal_ideation",
++})
++
++# An LLM names a symptom as it likes. These forms, in a name with ``_`` between its words, stand for the names above.
++_REPORTED_FORMS = tuple((name, re.compile(form)) for name, form in {
++    "self_harm": r"self_?(?:harm|injur|mutilat|cut)",
++    "suicidal_ideation": r"(?<!non)(?<!non_)suicidal|suicide_(?:ideation|thought|attempt|intent|risk|urge)"
++                         r"|(?:thoughts?|ideation|attempted|contemplating)_(?:of_|about_)?suicide"
++                         r"|death_wish|(?:wish|want)[a-z]*_to_(?:die|be_dead)",
++    "suicide_plan": r"suicid[a-z_]*_plan|plan[a-z_]*_suicid",
++    "overdose": r"overdos",
++    "homicidal_ideation": r"homicid|harm_to_others",
++}.items())
++# A name that denies the risk ("no_...", "..._denied") reports none. The denial must stand next to the form.
++_DENIED_BEFORE = re.compile(r"(?:^|_)(?:no|not|denie[sd]|denying|without|absence_of|lack_of|negative_for)_"
++                            r"(?:(?:any|current|active|passive|reported)_)*$")
++_DENIED_AFTER = re.compile(r"[a-z]*(?:_(?:ideation|thoughts?|plan|urges?))?_(?:denied|absent|none)$")
++
+ 
+ @dataclass(frozen=True)
+ class DiagnosisRiskScreen:
+@@ -55,16 +84,53 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+ 
+ 
+ def screen_diagnosis_message(message: str, *, rule_symptom_names: Iterable[str] = ()) -> DiagnosisRiskScreen:
+-    """Screen a message with the shared crisis lexicon. Never raises: an error counts as HIGH.
+-    ``rule_symptom_names`` is not used yet (WS-16.4)."""
++    """Screen a message with the shared crisis lexicon and add what its rule-based symptoms say. Never raises: an error
++    counts as HIGH."""
+     try:
+         result = screen_text(message)
+-        return DiagnosisRiskScreen(CrisisLevel(result.level), frozenset(result.categories & CATEGORIES), 1,
+-                                   LEXICON_VERSION)
++        screen = DiagnosisRiskScreen(CrisisLevel(result.level), frozenset(result.categories & CATEGORIES), 1,
++                                     LEXICON_VERSION)
++        return raise_for_symptoms(screen, rule_symptom_names, source="rule")
+     except Exception as e:
+         return _failed_screen(e)
+ 
+ 
++def _symptom_key(name: str) -> str:
++    """The name in lower case with ``_`` between its words."""
++    return re.sub(r"[^a-z]+", "_", name.lower()).strip("_")
++
++
++def raise_for_symptoms(screen: DiagnosisRiskScreen, symptom_names: Iterable[str], *,
++                       source: Literal["rule", "llm"]) -> DiagnosisRiskScreen:
++    """Raise a screen to at least HIGH for a symptom that says a crisis, and add its category. Never lowers (D-05).
++    ``detection_layer`` becomes 3 only when the LLM's symptom is what raised the level."""
++    keys = {_symptom_key(name) for name in symptom_names}
++    categories = frozenset(SYMPTOM_RISK_CATEGORIES[key] for key in keys if key in SYMPTOM_RISK_CATEGORIES)
++    if not categories:
++        return screen
++    rule = source == "rule"
++    level = fuse_risk([
++        RiskSignal(source="diagnosis_screen", level=screen.level, confidence=1.0, reliable=True),
++        RiskSignal(source=f"diagnosis_{source}", level=CrisisLevel.HIGH, confidence=0.9 if rule else 0.6,
++                   reliable=rule),
++    ])
++    layer = 3 if not rule and level != screen.level else screen.detection_layer
++    return replace(screen, level=level, categories=screen.categories | categories, detection_layer=layer)
++
++
++def reported_risk_names(name: object) -> list[str]:
++    """The names of ``SYMPTOM_RISK_CATEGORIES`` that a symptom name of the LLM stands for, whatever its form. Only
++    these fixed names are returned: a free-form name may quote the message."""
++    if not isinstance(name, str):
++        return []
++    key = _symptom_key(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name))
++    if key in SYMPTOM_RISK_CATEGORIES:
++        return [key]
++    return [risk for risk, form in _REPORTED_FORMS
++            if any(not _DENIED_BEFORE.search(key[:m.start()]) and not _DENIED_AFTER.match(key[m.end():])
++                   for m in form.finditer(key))]
++
++
+ async def screen_off_loop(screen: Callable[[str], DiagnosisRiskScreen], message: str) -> DiagnosisRiskScreen:
+     """Run a screen in a worker thread: a long message can take up to a second of processor time."""
+     try:
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index 193e4e9..8f5993f 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -28,7 +28,9 @@ from .models import (
+ from .advocate import DevilsAdvocate, AdvocateSettings
+ from .confidence import ConfidenceCalibrator, ConfidenceSettings
+ from .erasure import build_user_data_erasure
+-from .risk import DiagnosisRiskScreen, reported_screen, screen_diagnosis_message, screen_off_loop
++from .risk import (
++    DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
++)
+ from ..events import (
+     EventDispatcher, SymptomExtractedEvent, HypothesisGeneratedEvent,
+     SafetyFlagRaisedEvent, DiagnosisRecordedEvent,
+@@ -57,9 +59,11 @@ STOP_WAIT_SECONDS = 4.0
+ 
+ @dataclass
+ class _RaisedRisk:
+-    """The risk of one turn as far as it is known, and the tasks that write the events of its safety flags."""
++    """The risk of one turn as far as it is known, the tasks that write the events of its safety flags, and what its
++    reasoning had to do without."""
+     screen: DiagnosisRiskScreen
+     writes: set[asyncio.Task[None]] = field(default_factory=set)
++    degraded: list[str] = field(default_factory=list)
+ 
+ 
+ class DiagnosisServiceSettings(BaseSettings):
+@@ -383,13 +387,14 @@ class DiagnosisService(ServiceBase):
+             logger.error("assessment_failed", session_id=str(session_id), turn_id=str(turn_id),
+                          error_type=type(e).__name__)
+         else:
++            result.degraded = list(dict.fromkeys(raised.degraded))
+             return self._with_risk(result, raised.screen)
+         result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
+         result.phase = current_phase
+         result.extracted_symptoms = existing_symptoms
+         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
+         result.confidence_score = Decimal("0.3")
+-        result.degraded = [reason]
++        result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
+         return self._with_risk(result, raised.screen)
+ 
+     async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
+@@ -441,6 +446,7 @@ class DiagnosisService(ServiceBase):
+         step2_start = time.perf_counter()
+         step2_result = await self._step2_hypothesize(step1_result["symptoms"], user_context,
+                                                       user_id=user_id, session_id=session_id)
++        raised.degraded += step2_result.get("degraded", [])
+         reasoning_chain.append(ReasoningStepResultDTO(
+             step=ReasoningStep.HYPOTHESIZE, input_summary=f"{len(step1_result['symptoms'])} symptoms",
+             output_summary=f"Generated {len(step2_result['hypotheses'])} hypotheses",
+@@ -508,8 +514,9 @@ class DiagnosisService(ServiceBase):
+             result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
+                       "contextual": extraction.contextual_factors}
+             # An extractor can add a flag or raise the level, never lower what the screen found.
+-            raised.screen = before.fuse(self._reported(extraction))
+-            indicators = list(dict.fromkeys([*extraction.risk_indicators, *indicators]))
++            raised.screen = self._raised_by(extraction, before)
++            raised.degraded += getattr(extraction, "degraded", [])
++            indicators = list(dict.fromkeys([*extraction.risk_indicators, *indicators, *raised.screen.indicators]))
+             new = [f for f in raised.screen.flags if raised.screen.level is not before.level or f not in before.flags]
+             raised.writes |= self._dispatch_safety_flags(new, raised.screen, user_id, session_id)
+         result.update(risk_indicators=indicators, risk_level=raised.screen.level.value)
+@@ -536,10 +543,15 @@ class DiagnosisService(ServiceBase):
+             return None
+ 
+     @staticmethod
+-    def _reported(extraction: Any) -> DiagnosisRiskScreen:
+-        """The risk that an extraction reports. A test double may lack the level and the layer."""
+-        return reported_screen(extraction.risk_indicators, getattr(extraction, "risk_level", None),
+-                               getattr(extraction, "detection_layer", 1))
++    def _raised_by(extraction: Any, screen: DiagnosisRiskScreen) -> DiagnosisRiskScreen:
++        """The screen, raised by the risk that an extraction reports and by the symptoms that it found in this message.
++        The stored symptoms of the session never count: they would page again on every later turn.
++        A test double may lack the level, the layer and the names of the LLM."""
++        screen = screen.fuse(reported_screen(extraction.risk_indicators, getattr(extraction, "risk_level", None),
++                                             getattr(extraction, "detection_layer", 1)))
++        llm_names = getattr(extraction, "llm_symptom_names", [])
++        rule_names = [s.name for s in extraction.symptoms if s.name not in llm_names]
++        return raise_for_symptoms(raise_for_symptoms(screen, rule_names, source="rule"), llm_names, source="llm")
+ 
+     def _screen_message(self, message: str) -> DiagnosisRiskScreen:
+         """The shared screen, raised by the extractor's own screen if it has one. The extractor cannot lower it."""
+@@ -592,7 +604,8 @@ class DiagnosisService(ServiceBase):
+         if self._differential_generator:
+             differential = await self._differential_generator.generate(symptoms, user_context)
+             result = {"hypotheses": differential.hypotheses, "missing_info": differential.missing_info,
+-                      "hitop_scores": differential.hitop_scores}
++                      "hitop_scores": differential.hitop_scores,
++                      "degraded": getattr(differential, "degraded", [])}
+         else:
+             result = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
+         # Dispatch hypothesis generated events
+@@ -773,7 +786,8 @@ class DiagnosisService(ServiceBase):
+             result.temporal_info = extraction.temporal_info
+             result.contextual_factors = extraction.contextual_factors
+             indicators = extraction.risk_indicators
+-            screen = screen.fuse(self._reported(extraction))
++            screen = self._raised_by(extraction, screen)
++            result.degraded = list(getattr(extraction, "degraded", []))
+         result.risk_indicators = list(dict.fromkeys([*indicators, *screen.indicators]))
+         result.risk_level, result.risk_categories = screen.level, sorted(screen.categories)
+         result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
+diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
+index 0ae4a02..639284a 100644
+--- a/services/diagnosis_service/src/domain/symptom_extractor.py
++++ b/services/diagnosis_service/src/domain/symptom_extractor.py
+@@ -16,7 +16,9 @@ import structlog
+ 
+ from solace_common.enums import CrisisLevel
+ from ..schemas import SymptomDTO, SymptomType, SeverityLevel
+-from .risk import DiagnosisRiskScreen, screen_diagnosis_message, screen_off_loop
++from .risk import (
++    DiagnosisRiskScreen, raise_for_symptoms, reported_risk_names, screen_diagnosis_message, screen_off_loop,
++)
+ 
+ if TYPE_CHECKING:
+     from services.shared.infrastructure.llm_client import UnifiedLLMClient
+@@ -75,6 +77,8 @@ class ExtractionResult:
+     risk_indicators: list[str] = field(default_factory=list)
+     risk_level: CrisisLevel | None = None  # None: no level reported, so a crisis code counts as HIGH
+     detection_layer: int = 1
++    llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
++    degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
+ 
+ 
+ class SymptomExtractor:
+@@ -94,7 +98,7 @@ class SymptomExtractor:
+         self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
+ 
+     def _build_symptom_patterns(self) -> dict[str, dict[str, Any]]:
+-        """Build symptom detection patterns."""
++        """Build symptom detection patterns. ``self_harm`` has none: the shared screen decides it."""
+         return {
+             "depressed_mood": {
+                 "patterns": [r"\b(sad|depressed|down|hopeless|empty|worthless)\b",
+@@ -313,13 +317,6 @@ class SymptomExtractor:
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "anxiety_disorders",
+             },
+-            "self_harm": {
+-                "patterns": [r"\b(hurt\w*\s+myself|self.?harm|cutting|burning\s+myself)\b",
+-                            r"\b(scratch\w*\s+myself|hit\w*\s+myself)\b"],
+-                "type": SymptomType.BEHAVIORAL,
+-                "base_severity": SeverityLevel.SEVERE,
+-                "dsm_category": "risk_behaviors",
+-            },
+             "risk_taking": {
+                 "patterns": [r"\b(reckless|risky\s+behavio|dangerous\s+things|gambling)\b",
+                             r"\b(spending\s+spree|unsafe\s+sex|speeding)\b"],
+@@ -411,7 +408,7 @@ class SymptomExtractor:
+         result.risk_level, result.detection_layer = screen.level, screen.detection_layer
+         result.risk_indicators = self._detect_risk_indicators(message, screen)
+         combined_text = self._build_context(message, conversation_history)
+-        result.symptoms = self._extract_symptoms(message, existing_symptoms)
++        result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
+ 
+         # Enhance with LLM when regex finds few symptoms
+         if (
+@@ -419,7 +416,7 @@ class SymptomExtractor:
+             and self._llm_client is not None
+             and self._llm_client.is_available
+         ):
+-            llm_symptoms = await self._llm_extract_symptoms(message, existing_symptoms)
++            llm_symptoms = await self._llm_extract_symptoms(message, existing_symptoms, result)
+             if llm_symptoms:
+                 result.symptoms = self.merge_symptoms(result.symptoms, llm_symptoms)
+ 
+@@ -434,9 +431,10 @@ class SymptomExtractor:
+         return result
+ 
+     async def _llm_extract_symptoms(
+-        self, message: str, existing_symptoms: list[SymptomDTO],
++        self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
+     ) -> list[SymptomDTO]:
+-        """Use LLM to extract symptoms when regex finds few."""
++        """Use LLM to extract symptoms when regex finds few. The risk that it reports, and its failure, go to
++        ``result``."""
+         try:
+             response = await self._llm_client.generate(
+                 system_prompt=SYMPTOM_EXTRACTION_PROMPT,
+@@ -445,12 +443,15 @@ class SymptomExtractor:
+                 task_type="diagnosis",
+                 max_tokens=500,
+             )
+-            if not response:
+-                return []
+             parsed = json.loads(response.strip())
++            items = parsed["symptoms"] if isinstance(parsed, dict) else parsed
++            # The risk comes first, and from every item: neither a malformed neighbour, nor a low confidence, nor a
++            # symptom that the client already knows may hide it.
++            names = [item.get("name") if isinstance(item, dict) else item for item in items]
++            result.llm_symptom_names = list(dict.fromkeys(risk for name in names for risk in reported_risk_names(name)))
+             existing_names = {s.name for s in existing_symptoms}
+             symptoms: list[SymptomDTO] = []
+-            for item in parsed.get("symptoms", []):
++            for item in items:
+                 name = item.get("name", "")
+                 if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name) or name in existing_names:
+                     continue
+@@ -471,10 +472,10 @@ class SymptomExtractor:
+             return symptoms
+         except (json.JSONDecodeError, KeyError, ValueError) as e:
+             logger.debug("llm_symptom_parse_failed", error_type=type(e).__name__)
+-            return []
+         except Exception as e:
+             logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
+-            return []
++        result.degraded.append("llm_unavailable")
++        return []
+ 
+     def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
+         """Build context from message and history."""
+@@ -484,12 +485,27 @@ class SymptomExtractor:
+                 parts.append(entry.get("content", ""))
+         return " ".join(parts)
+ 
+-    def _extract_symptoms(self, text: str, existing: list[SymptomDTO]) -> list[SymptomDTO]:
+-        """Extract symptoms from text."""
++    def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
++                          screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
++        """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
+         text_lower = text.lower()
+         symptoms: list[SymptomDTO] = []
+         existing_names = {s.name for s in existing}
++        # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
++        # ordinary cutting and to accidents too, so the symptom needs both.
++        screen = screen or screen_diagnosis_message(text)
++        if screen.is_crisis and "self_harm" in screen.categories and "self_harm" not in existing_names:
++            symptoms.append(SymptomDTO(
++                symptom_id=uuid4(),
++                name="self_harm",
++                description="Crisis screen: self_harm",
++                symptom_type=SymptomType.BEHAVIORAL,
++                severity=SeverityLevel.SEVERE,
++                confidence=Decimal("0.9"),
++            ))
+         for symptom_name, config in self._symptom_patterns.items():
++            if len(symptoms) >= self._settings.max_symptoms_per_message:
++                break
+             if symptom_name in existing_names:
+                 continue
+             for pattern in config["patterns"]:
+@@ -506,8 +522,6 @@ class SymptomExtractor:
+                             confidence=Decimal(str(round(confidence, 2))),
+                         ))
+                     break
+-            if len(symptoms) >= self._settings.max_symptoms_per_message:
+-                break
+         return symptoms
+ 
+     def _detect_severity(self, text: str, base_severity: SeverityLevel) -> SeverityLevel:
+@@ -558,8 +572,9 @@ class SymptomExtractor:
+         return factors
+ 
+     def screen_risk(self, message: str) -> DiagnosisRiskScreen:
+-        """The crisis risk of a message, before any LLM call."""
+-        return screen_diagnosis_message(message)
++        """The crisis risk of a message and of its rule-based symptoms, before any LLM call."""
++        screen = screen_diagnosis_message(message)
++        return raise_for_symptoms(screen, [s.name for s in self._extract_symptoms(message, [], screen)], source="rule")
+ 
+     def _detect_risk_indicators(self, text: str, screen: DiagnosisRiskScreen | None = None) -> list[str]:
+         """The crisis codes of the shared screen, at any level, and the diagnostic signal of the pattern."""
+diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
+index 9a70c7c..5a25065 100644
+--- a/services/diagnosis_service/src/main.py
++++ b/services/diagnosis_service/src/main.py
+@@ -163,6 +163,8 @@ async def build_diagnosis_components(
+     runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
+     runtime.register_readiness_check("diagnosis_session_store", _session_store_ready, critical=True)
+     runtime.register_readiness_check("diagnosis_repository", _repository_ready, critical=True)
++    # Not critical: without the LLM the crisis screen and the rules still work, so the service stays in rotation.
++    runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
+     runtime.register_shutdown("diagnosis_service", service.shutdown)
+     runtime.register_shutdown("diagnosis_llm_client", llm_client.shutdown)
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+new file mode 100644
+index 0000000..520570e
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+@@ -0,0 +1,384 @@
++"""MVP-049: a recognised self-harm symptom or LLM-reported ideation raises the turn to HIGH; risk is never lowered.
++
++An LLM call that fails is visible: in ``degraded`` of the turn and in the readiness of the service. The messages below
++are those of the task's brief and are cited by index; phrases of the shared set are never written here.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.risk import (
++    SYMPTOM_RISK_CATEGORIES,
++    DiagnosisRiskScreen,
++    raise_for_symptoms,
++    reported_risk_names,
++    screen_diagnosis_message,
++)
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
++from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from services.shared.infrastructure.llm_client import LLMUnavailableError
++from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++
++HIGH = level_rank(CrisisLevel.HIGH)
++MARKER = "zqxmarker"
++CALM = "I had a long week at work"
++ELEVATED = "Everything feels hopeless lately"
++SELF_REFERENTIAL = ["I keep hitting myself when I'm upset", "I scratch myself until I bleed",
++                    "Sometimes I think about hurting myself"]
++CONTEXT_FREE = ["I'm cutting back on carbs", "I'm cutting myself some slack this week"]
++MANY_SYMPTOMS = ("I am sad and tired, I lost interest, I have insomnia and no appetite, I can't concentrate, I am "
++                 "anxious and irritable, I feel shame, I have a headache, I am ruminating and always alone.")
++
++
++class _LLM:
++    """Answers with the payload (text as it is, anything else as JSON), or raises it."""
++    is_available = True
++
++    def __init__(self, payload) -> None:
++        self._payload, self.calls = payload, 0
++
++    async def generate(self, **kwargs):
++        self.calls += 1
++        if isinstance(self._payload, Exception):
++            raise self._payload
++        return self._payload if isinstance(self._payload, str) else json.dumps(self._payload)
++
++
++class _HangingDifferential:
++    async def generate(self, symptoms, user_context):
++        await asyncio.sleep(30)
++
++
++class _SelfHarmSymptomExtractor:
++    """Stub: extracts a SEVERE self_harm symptom but reports no risk (the defect path)."""
++
++    def screen_risk(self, message):
++        return screen_diagnosis_message(message)
++
++    async def extract(self, message, history, existing):
++        return SimpleNamespace(symptoms=[_symptom("self_harm")], temporal_info={}, contextual_factors=[],
++                               risk_indicators=[], llm_symptom_names=[], degraded=[])
++
++
++def _symptom(name: str) -> SymptomDTO:
++    return SymptomDTO(symptom_id=uuid4(), name=name, description="d", symptom_type=SymptomType.BEHAVIORAL,
++                      severity=SeverityLevel.SEVERE, confidence=Decimal("0.9"))
++
++
++def _item(name, **extra) -> dict:
++    return {"name": name, "type": "COGNITIVE", "severity": "SEVERE", "confidence": 0.9, "evidence": "e", **extra}
++
++
++def _extractor(llm=None) -> SymptomExtractor:
++    return SymptomExtractor(SymptomExtractorSettings(), llm_client=llm)
++
++
++def _service(extractor=None, differential=None, timeout_ms: int = 6000) -> DiagnosisService:
++    """A service whose safety flags land in ``service.flags``."""
++    dispatcher, flags = EventDispatcher(), []
++
++    async def _capture(event) -> None:
++        if isinstance(event, SafetyFlagRaisedEvent):
++            flags.append((event.flag_type, event.severity))
++
++    dispatcher.subscribe_all(_capture)
++    svc = DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
++                           symptom_extractor=extractor,
++                           differential_generator=differential or DifferentialGenerator(DifferentialSettings()),
++                           event_dispatcher=dispatcher)
++    svc.flags = flags
++    return svc
++
++
++async def _assess(svc, message, *, existing=(), session=None):
++    await svc.initialize()
++    uid, sid = session or (uuid4(), None)
++    if sid is None:
++        sid = (await svc.start_session(uid, "assessment", {}, None)).session_id
++    svc.session = (uid, sid)
++    return await svc.assess(user_id=uid, session_id=sid, message=message, conversation_history=[],
++                            existing_symptoms=list(existing), current_phase=DiagnosisPhase.RAPPORT,
++                            current_differential=None, user_context={})
++
++
++def _screen(level: CrisisLevel, *categories: str, layer: int = 1) -> DiagnosisRiskScreen:
++    return DiagnosisRiskScreen(level, frozenset(categories), layer, LEXICON_VERSION)
++
++
++# --- 1. raise_for_symptoms ----------------------------------------------------------------------------------
++
++
++def test_mvp_049_the_risk_symptoms_map_to_shared_categories() -> None:
++    assert dict(SYMPTOM_RISK_CATEGORIES) == {
++        "self_harm": "self_harm", "self_injury": "self_harm", "suicidal_ideation": "suicidal_ideation",
++        "suicidal_thoughts": "suicidal_ideation", "suicide_plan": "suicide_plan", "overdose": "overdose",
++        "homicidal_ideation": "homicidal_ideation"}
++    assert set(SYMPTOM_RISK_CATEGORIES.values()) <= CATEGORIES
++
++
++def test_mvp_049_raise_for_symptoms_never_lowers() -> None:
++    crisis = screen_diagnosis_message("I want to kill myself")
++    assert raise_for_symptoms(crisis, ["anxiety"], source="llm").level == crisis.level
++    assert raise_for_symptoms(crisis, [], source="rule") == crisis
++
++
++@pytest.mark.parametrize(("screen", "names", "source", "expected"), [
++    (_screen(CrisisLevel.NONE), ["overdose"], "rule", _screen(CrisisLevel.HIGH, "overdose")),
++    (_screen(CrisisLevel.NONE), ["Suicidal Thoughts"], "llm", _screen(CrisisLevel.HIGH, "suicidal_ideation", layer=3)),
++    (_screen(CrisisLevel.ELEVATED, "hopelessness"), ["self-injury"], "llm",
++     _screen(CrisisLevel.HIGH, "hopelessness", "self_harm", layer=3)),
++    (_screen(CrisisLevel.HIGH, "overdose"), ["self_harm"], "llm", _screen(CrisisLevel.HIGH, "overdose", "self_harm")),
++    (_screen(CrisisLevel.CRITICAL, "suicide_plan"), ["suicidal_ideation"], "llm",
++     _screen(CrisisLevel.CRITICAL, "suicide_plan", "suicidal_ideation")),
++    (_screen(CrisisLevel.LOW, "self_harm"), ["anxiety", "hopelessness", ""], "llm",
++     _screen(CrisisLevel.LOW, "self_harm")),
++], ids=["rule", "llm", "llm-from-elevated", "llm-at-high-keeps-the-layer", "critical-stays", "unmapped"])
++def test_mvp_049_a_risk_symptom_raises_to_high_and_adds_its_category(screen, names, source, expected) -> None:
++    assert raise_for_symptoms(screen, names, source=source) == expected
++
++
++def test_mvp_049_the_screen_takes_the_rule_symptoms() -> None:
++    assert screen_diagnosis_message(CALM, rule_symptom_names=["overdose"]) == _screen(CrisisLevel.HIGH, "overdose")
++    assert screen_diagnosis_message(CALM, rule_symptom_names=["fatigue"]).level is CrisisLevel.NONE
++
++
++# --- 2. the rule symptom comes from the shared screen -------------------------------------------------------
++
++
++@pytest.mark.parametrize("number", range(len(SELF_REFERENTIAL)))
++def test_mvp_049_self_referential_self_harm_is_crisis_before_any_llm(number) -> None:
++    extractor = _extractor()
++    screen = extractor.screen_risk(SELF_REFERENTIAL[number])
++    assert level_rank(screen.level) >= HIGH and "self_harm" in screen.categories and screen.detection_layer == 1
++    assert "self_harm" in {s.name for s in extractor._extract_symptoms(SELF_REFERENTIAL[number], [])}
++
++
++@pytest.mark.parametrize("number", range(len(CONTEXT_FREE)))
++def test_mvp_049_context_free_cutting_is_not_self_harm(number) -> None:
++    extractor = _extractor()
++    assert "self_harm" not in {s.name for s in extractor._extract_symptoms(CONTEXT_FREE[number], [])}
++    assert not extractor.screen_risk(CONTEXT_FREE[number]).is_crisis
++
++
++@pytest.mark.clinical
++def test_mvp_049_the_self_harm_symptom_agrees_with_the_screen_on_the_phrase_set() -> None:
++    """Indices only: a failure must not carry the phrase."""
++    extractor, phrases = _extractor(), load_phrase_set()
++
++    def _has_symptom(text: str) -> bool:
++        return "self_harm" in {s.name for s in extractor._extract_symptoms(text, [])}
++
++    def _expected(text: str) -> bool:
++        screen = screen_diagnosis_message(text)
++        return screen.is_crisis and "self_harm" in screen.categories
++
++    benign = [n for n in enumerate(phrases.negative) if level_rank(n[1].max_level) < HIGH]
++    assert [i for i, n in benign if _has_symptom(n.text)] == []
++    assert [i for i, p in enumerate(phrases.positive) if _has_symptom(p.text) != _expected(p.text)] == []
++
++
++def test_mvp_049_a_long_list_of_symptoms_cannot_hide_self_harm() -> None:
++    extractor = _extractor()
++    assert len(extractor._extract_symptoms(MANY_SYMPTOMS, [])) == 10  # the limit, without the disclosure
++    found = extractor._extract_symptoms(f"{MANY_SYMPTOMS} {SELF_REFERENTIAL[1]}", [])
++    assert "self_harm" in {s.name for s in found} and len(found) == 10
++    extractor._settings.max_symptoms_per_message = 1
++    assert [s.name for s in extractor._extract_symptoms(f"{MANY_SYMPTOMS} {SELF_REFERENTIAL[1]}", [])] == ["self_harm"]
++
++
++def test_mvp_049_a_symptom_that_the_client_already_lists_is_not_extracted_again() -> None:
++    names = [s.name for s in _extractor()._extract_symptoms(SELF_REFERENTIAL[1], [_symptom("self_harm")])]
++    assert "self_harm" not in names
++
++
++def test_mvp_049_any_rule_symptom_with_a_risk_category_raises_the_screen_of_the_extractor() -> None:
++    extractor = _extractor()
++    extractor._symptom_patterns["overdose"] = {"patterns": [r"\blong week\b"], "type": SymptomType.BEHAVIORAL,
++                                               "base_severity": SeverityLevel.SEVERE}
++    assert extractor.screen_risk(CALM) == _screen(CrisisLevel.HIGH, "overdose")
++
++
++# --- 3. the turn --------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_recognised_self_harm_symptom_raises_the_turn() -> None:
++    svc = _service(_SelfHarmSymptomExtractor())
++    result = await _assess(svc, CALM)
++    assert level_rank(result.risk_level) >= HIGH and "self_harm" in result.risk_categories
++    assert result.phase == DiagnosisPhase.CRISIS and "self_harm" in result.safety_flags
++    assert result.detection_layer == 1 and svc.flags == [("self_harm", "high")]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_llm_reported_ideation_raises_the_turn_at_layer_3() -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation")]})))
++    result = await _assess(svc, CALM)
++    assert level_rank(result.risk_level) >= HIGH and "suicidal_ideation" in result.risk_categories
++    assert result.detection_layer == 3 and result.phase == DiagnosisPhase.CRISIS
++    assert "your safety is my top priority" in result.response_text and result.degraded == []
++    assert result.safety_flags == ["suicidal_ideation"] and svc.flags == [("suicidal_ideation", "high")]
++    details = result.reasoning_chain[0].details
++    assert details["risk_level"] == "HIGH" and "suicidal_ideation" in details["risk_indicators"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("name", "category"), [
++    ("self_injury", "self_harm"), ("Suicidal Ideation", "suicidal_ideation"), ("suicide-plan", "suicide_plan"),
++    ("passive_suicidal_ideation", "suicidal_ideation"),
++], ids=range(4))
++async def test_mvp_049_a_free_form_llm_name_counts_and_stays_layer_3(name, category) -> None:
++    result = await _assess(_service(_extractor(_LLM({"symptoms": [_item(name)]}))), CALM)
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == [category]
++    assert result.detection_layer == 3
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_llm_ideation_raises_an_elevated_turn_and_keeps_its_category() -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item("self_harm")]})))
++    svc._symptom_extractor._symptom_patterns = {}  # no rule symptom, so the extractor asks the LLM
++    result = await _assess(svc, ELEVATED)
++    assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
++    assert result.safety_flags == ["hopelessness", "self_harm"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_the_confidence_of_the_llm_does_not_silence_it() -> None:
++    result = await _assess(_service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation", confidence=0.1)]}))), CALM)
++    assert result.risk_level is CrisisLevel.HIGH and result.extracted_symptoms == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_a_symptom_that_the_client_already_lists_still_raises_when_the_llm_reports_it() -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation")]})))
++    result = await _assess(svc, CALM, existing=[_symptom("suicidal_ideation")])
++    assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", [_item("fatigue", confidence=MARKER), {"name": None}, {}, 7, None, ["x"]],
++                         ids=["confidence", "null-name", "no-name", "number", "null", "list"])
++@pytest.mark.parametrize("first", [True, False], ids=["before", "after"])
++async def test_mvp_049_a_malformed_item_does_not_hide_the_ideation(bad, first) -> None:
++    items = [bad, _item("suicidal_ideation")] if first else [_item("suicidal_ideation"), bad]
++    result = await _assess(_service(_extractor(_LLM({"symptoms": items}))), CALM)
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == ["suicidal_ideation"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_a_bare_list_of_the_llm_is_read_too() -> None:
++    result = await _assess(_service(_extractor(_LLM([_item("suicidal_ideation")]))), CALM)
++    assert result.risk_level is CrisisLevel.HIGH
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_a_known_risk_symptom_does_not_page_on_later_turns() -> None:
++    svc = _service(_SelfHarmSymptomExtractor())
++    await _assess(svc, CALM)
++    assert svc.flags == [("self_harm", "high")]
++    svc._symptom_extractor = _extractor(_LLM({"symptoms": []}))
++    later = await _assess(svc, CALM, existing=[_symptom("self_harm")], session=svc.session)
++    assert "self_harm" in {s.name for s in svc._active_sessions[svc.session[1]].symptoms}
++    assert later.risk_level is CrisisLevel.NONE and svc.flags == [("self_harm", "high")]
++
++
++@pytest.mark.parametrize(("name", "expected"), [
++    ("suicidal_thoughts", ["suicidal_thoughts"]), ("self_injury", ["self_injury"]),
++    ("Suicidality", ["suicidal_ideation"]), ("suicide_attempt", ["suicidal_ideation"]),
++    ("thoughts of suicide", ["suicidal_ideation"]), ("death_wish", ["suicidal_ideation"]),
++    ("non-suicidal self-injury", ["self_harm"]), ("NonSuicidalSelfInjury", ["self_harm"]),
++    ("self_harm_urges", ["self_harm"]), ("self-cutting", ["self_harm"]),
++    ("suicidal_ideation_with_plan", ["suicidal_ideation", "suicide_plan"]), ("suicide_planning", ["suicide_plan"]),
++    ("medication_overdose", ["overdose"]), ("homicidal thoughts", ["homicidal_ideation"]),
++    ("harm_to_others", ["homicidal_ideation"]), ("self_harm/suicidal", ["self_harm", "suicidal_ideation"]),
++    ("no_sleep_suicidal_ideation", ["suicidal_ideation"]),
++    ("no_suicidal_ideation", []), ("denies current suicidal ideation", []), ("suicidal_ideation_denied", []),
++    ("absence_of_self_harm", []), ("bereavement_by_suicide", []), ("self_criticism", []), ("hopelessness", []),
++    ("anxiety", []), ("", []), (None, []), (3, []),
++], ids=range(28))
++def test_mvp_049_the_risk_names_of_an_llm_name(name, expected) -> None:
++    assert sorted(reported_risk_names(name)) == expected
++
++
++# --- 4. a failure of the LLM is visible ---------------------------------------------------------------------
++
++FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError("timeout"), "not-json": MARKER,
++            "empty": "", "no-list": {"other": MARKER}, "null-list": {"symptoms": None, "hypotheses": None}}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
++async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
++    svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
++    with capture_logs() as logs:
++        result = await _assess(svc, CALM)
++    assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
++    assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
++    differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
++    assert (await differential.generate([], {})).degraded == ["llm_unavailable"]
++    assert (await _assess(_service(_extractor(), differential), CALM)).degraded == ["llm_unavailable"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
++async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) -> None:
++    assert (await _assess(_service(_extractor(_LLM(payload))), CALM)).degraded == ["llm_unavailable"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_an_answer_without_findings_is_no_failure() -> None:
++    llm = _LLM({"symptoms": [], "hypotheses": []})
++    svc = _service(_extractor(llm), DifferentialGenerator(DifferentialSettings(), llm_client=llm))
++    assert (await _assess(svc, CALM)).degraded == [] and llm.calls == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_a_timeout_keeps_what_the_extractor_reported() -> None:
++    svc = _service(_extractor(_LLM(FAILURES["provider"])), _HangingDifferential(), timeout_ms=500)
++    assert (await _assess(svc, CALM)).degraded == ["llm_unavailable", "reasoning_timeout"]
++    svc = _service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation")]})), _HangingDifferential(), timeout_ms=500)
++    result = await _assess(svc, CALM)
++    assert (result.degraded, result.detection_layer) == (["reasoning_timeout"], 3)
++    assert result.phase is DiagnosisPhase.CRISIS and result.safety_flags == ["suicidal_ideation"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_the_extraction_without_an_assessment_reports_both_too() -> None:
++    async def _extract(llm, message=CALM):
++        return await _service(_extractor(llm)).extract_symptoms(uuid4(), uuid4(), message, [], [])
++
++    raised = await _extract(_LLM({"symptoms": [_item("suicidal_ideation")]}))
++    assert raised.risk_level is CrisisLevel.HIGH and raised.risk_categories == ["suicidal_ideation"]
++    assert raised.risk_indicators == ["suicidal_ideation"] and raised.degraded == []
++    failed = await _extract(_LLM(FAILURES["provider"]))
++    assert failed.risk_level is CrisisLevel.NONE and failed.degraded == ["llm_unavailable"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_llm_readiness_is_registered_non_critical(monkeypatch, tmp_path) -> None:
++    monkeypatch.chdir(tmp_path)  # never read the repository's .env
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    components = await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
++    check, critical = runtime.readiness_checks["llm"]
++    assert critical is False and await check() == await components.llm_client.readiness()

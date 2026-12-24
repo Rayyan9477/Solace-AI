@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-02.9-report.md b/docs/mvp/exec-state/reports/WS-02.9-report.md
 new file mode 100644
-index 0000000..14c3d6a
+index 0000000..2ade205
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-02.9-report.md
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,91 @@
 +# WS-02.9: opt-in leak detector that runs; query timeouts are not pool exhaustion
 +
 +Base tree `56621b472a31a88ed449eeb26eba553f9019935d`. Head tree: the checkpoint `WS-02.9:head`.
@@ -56,6 +56,45 @@ index 0000000..14c3d6a
 +## Not verified
 +- No full stack or image build; the leak checker was not run against a real asyncpg pool.
 +- Tracebacks of an uncaught pool-creation failure (ruling 3).
++
++## Fix round 1
++All four findings are test gaps. `connection_manager.py` is unchanged since `15636bc0`: every case tested
++already behaves as documented. The new tests therefore pass on the current code; their RED is a mutation of
++`connection_manager.py` in a copy of the tree. "Old" is the test pair of `15636bc0`, "new" is the pair now.
++
++- **SPEC-1:** with detection on, the connection is tracked while held and gone after a normal release, a body
++  exception, a cancelled holder, and a failed or cancelled RLS set or reset. One more case of the class: a
++  connection held while detection is turned off. The pinned `test_mvp_033_default_pool.py` is not edited.
++- **SPEC-2:** the wait on the cancelled checker is bounded to 1 s; so are the new waits.
++- **SPEC-3:** one test: a second enable keeps the live checker; an ended checker is replaced while the flag is on.
++- **SPEC-4:** a timeout of the RLS set and one of the release both propagate and are not counted.
++
++| Mutation | Old (9 tests) | New (20 tests) |
++|---|---|---|
++| none | 9 passed | 20 passed |
++| untracking removed | 9 passed | 8 failed |
++| untracking only while detection is on | 9 passed | 1 failed (held across disable) |
++| untracking skipped when the reset is cancelled | 9 passed | 1 failed (cancelled reset) |
++| untracking only on a normal exit | 9 passed | 4 failed |
++| untracking skipped when the set fails | 9 passed | 2 failed (failed and cancelled set) |
++| disable does not cancel the checker | hangs | 3 failed, no hang |
++| early return when the flag is on | 9 passed | 1 failed |
++| no `task.done()` check | 9 passed | 1 failed |
++| always restart | 9 passed | 1 failed |
++| `acquired = True` just before `yield` | 9 passed | 1 failed (RLS set timeout) |
++| `acquired` cleared before the release | 1 failed | 3 failed |
++
++Regression:
++- `tests/solace_infrastructure`: 976 passed (965 + 11 new)
++- user-service: 627 passed; therapy: 539 passed, 1 xfailed; diagnosis: 364 passed
++- `tests/migrations` (real infra): 142 passed
++- `tests/realinfra/event-plane` (real infra): 95 passed on the second run. The first run gave 67 passed and 28 setup
++  errors, all in the tests that need a Kafka container; its log kept only `KafkaConnectionError ... closed`. The load
++  average was 34 with other lanes' runs and nothing changed in between, so it is read as machine load, not proven.
++- ruff on the two test files: N817 and UP041 only, as before.
++
++Not done: `test_mvp_272_enabled_checker_warns_about_a_held_connection` still has no counterpart that waits for the
++threshold after a release; the empty tracking table is what is asserted.
 diff --git a/src/solace_infrastructure/database/connection_manager.py b/src/solace_infrastructure/database/connection_manager.py
 index 227dc41..e3bb41e 100644
 --- a/src/solace_infrastructure/database/connection_manager.py

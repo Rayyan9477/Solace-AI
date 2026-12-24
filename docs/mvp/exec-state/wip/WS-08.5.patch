@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-08.5-report.md b/docs/mvp/exec-state/reports/WS-08.5-report.md
 new file mode 100644
-index 0000000..241561b
+index 0000000..10269d1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.5-report.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,109 @@
 +# WS-08.5 report: refresh hardening (MVP-228, MVP-330, MVP-214)
 +
 +Status: done, for review (security-critical). Held patch until W1 closes. Base tree
@@ -76,6 +76,43 @@ index 0000000..241561b
 +  changes refresh only.
 +- Two refreshes at the same moment with one token can still both succeed; WS-08.6 closes that.
 +- mypy is not installed.
++
++## Fix round 1
++
++Checkpoint before: `WS-08.5:fix1-start` (`5f90048a337b403364cd04acca1e1295e712d2ed`); after: `WS-08.5:fix1-head`, id in the agent's return.
++
++**WS-08.5-R0-CRITICAL-1 (timed-out sessions pushed out an active one): closed in both managers.** All in `src/auth.py`.
++
++- Redis: the limit reads which listed records still exist (one `MGET`) and ends the oldest of the live ones only.
++- Memory: `create_session` drops expired and inactive ids from the user's list before the limit loop. That also covers the ids that
++  `cleanup_expired_sessions` leaves there.
++- Found on the way: the old rule for forgetting an id took its end time from its place in the index. With refresh, a session can be pushed out
++  long after that, so its id was forgotten while its access token was alive, and "end all" missed that token. Now ids that the limit
++  pushes out, or that a login finds timed out, move to `ended_sessions:<uid>` with the time of that login. `revoke_session` already
++  worked this way; both use the new `_queue_end`.
++
++This differs from the finding's text in one point: timed-out ids move to the ended set at the next login instead of staying in the index.
++"End all" reads both sets, so it still finds them. The index keeps no refresh time, so it cannot tell when such a token is dead.
++
++**RED:** 6 failed, 35 passed (new file, old code): the refreshed session was signed out (memory and Redis, with and without cleanup); the
++refreshed, pushed-out session was missing from "end all"; the ended set did not exist for a timed-out session.
++
++**Existing test adapted, setup only:** `tests/test_redis_session_ttl.py::test_the_index_forgets_a_session_once_its_last_access_token_is_dead`
++now ages the end times in the ended set, no longer the creation times in the index. Its assertion is unchanged.
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 929 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` | 6 passed |
++
++10 mutants on a copy each failed at least one test; the unchanged copy passed. A throw-away script on real Redis, with text and with bytes,
++passed: the finding's scenario, five parallel logins, and the ended set's TTL. Ruff finds nothing new.
++
++Proposed ruling: a session that timed out unnoticed stays in "end all" for one access-token life (31 minutes) after the next login, longer than
++needed - the exact time would need another write at every refresh - cost if wrong: a few extra revocation keys.
++
++Not verified: a login that races a refresh of the oldest session was not tested; the write with `XX` (tested in round 0) decides it.
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
 index 9109c17..5df00ff 100644
 --- a/services/user-service/src/api_auth.py
