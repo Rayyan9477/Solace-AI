@@ -68,10 +68,17 @@ def test_mvp_016_lifespan_uses_the_runtime_and_swallows_nothing():
 
 
 class _FakeRuntime:
-    def __init__(self):
+    def __init__(self, spec):
+        self.spec = spec
         self.pg_pool = object()
         self.redis = None
+        self.event_plane = None
         self.closers: list[str] = []
+        self.checks: list[str] = []
+
+    def register_readiness_check(self, name, check, *, critical=True):
+        assert callable(check)
+        self.checks.append(name)
 
     def register_shutdown(self, name, closer):
         assert callable(closer)
@@ -90,6 +97,9 @@ class _FakeLLM:
     async def shutdown(self):
         pass
 
+    async def readiness(self):
+        return False, "disabled: synthetic"
+
 
 class _FakeBridge:
     async def stop(self):
@@ -104,7 +114,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     # The lifespan sets these module globals; restore them for the rest of the suite.
     monkeypatch.setattr(chat_agent, "_llm_client", chat_agent._llm_client)
     monkeypatch.setattr(supervisor, "_supervisor_llm_client", supervisor._supervisor_llm_client)
-    runtime, seen = _FakeRuntime(), {}
+    runtime, seen = _FakeRuntime(main.SPEC), {}
 
     @asynccontextmanager
     async def fake_service_runtime(app, spec):
@@ -130,7 +140,8 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     asyncio.run(run())
     assert seen["graph"] is not None and seen["llm"].initialized
     assert seen["postgres_pool"] is runtime.pg_pool  # the outbox uses the runtime's pool, never a private one
-    assert {"llm_client", "event_bridge"} <= set(runtime.closers)
+    assert {"llm_client", "event_bridge", "safety_check_client", "peer_http"} <= set(runtime.closers)
+    assert {"graph", "llm"} <= set(runtime.checks)
     # PR #8 review: the LLM client is strict when the service's own environment is (IF-01), so it is passed in.
     assert seen["llm_settings"] == {"service_environment": main.OrchestratorAppSettings().environment}
 
@@ -164,8 +175,10 @@ class _OverLimitRedis:
 
 
 class _Graph:
-    async def invoke(self, state, thread_id=None):
-        return {"final_response": "synthetic reply", "intent": "general_chat"}
+    async def run_turn(self, *, turn_id, **turn):
+        from services.orchestrator_service.src.langgraph import TurnResult
+        return TurnResult(response_text="synthetic reply", crisis=None, degraded=[], agents=["chat"], turn_id=turn_id,
+                          safety_flags={}, crisis_watch_until=None)
 
 
 class _RecordingLogger:
@@ -208,8 +221,9 @@ def test_mvp_016_limiter_backend_outage_fails_open_on_the_chat_route(monkeypatch
     assert response.status_code == 200
     assert response.json()["response"] == "synthetic reply"
     # The exception class only: no key, IP, user or message text.
-    assert [r for r in recorder.records if r[1] == "rate_limiter_backend_error"] == [
-        ("warning", "rate_limiter_backend_error", {"error_type": "ConnectionError"})
+    assert [r for r in recorder.records if r[1] == "rate_limit_backend_unavailable"] == [
+        ("warning", "rate_limit_backend_unavailable",
+         {"service": "orchestrator-service", "error_type": "ConnectionError", "auth_route": False})
     ]
 
 
@@ -224,8 +238,17 @@ def test_mvp_016_a_real_over_limit_still_returns_429(monkeypatch):
 
 def test_mvp_016_limiter_redis_client_has_socket_timeouts(monkeypatch):
     """WS111-SPE-1: a hung Redis costs a request at most the timeout, never an unbounded wait."""
-    app, _ = _chat_client(monkeypatch)
-    kwargs = app.state.rate_limit_redis.connection_pool.connection_kwargs
+    import redis.asyncio as redis_asyncio
+    _, client = _chat_client(monkeypatch)
+    opened = []
+
+    def from_url(url, **kwargs):  # the limiter opens its client on the first request
+        opened.append(kwargs)
+        return _RaisingRedis()
+
+    monkeypatch.setattr(redis_asyncio, "from_url", from_url)
+    assert client.post("/api/v1/orchestrator/chat", json=_CHAT).status_code == 200
+    [kwargs] = opened
     assert kwargs["socket_connect_timeout"] == 0.5
     assert kwargs["socket_timeout"] == 0.5
 

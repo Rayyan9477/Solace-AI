@@ -29,7 +29,10 @@ from services.safety_service.src.domain.crisis_detector import (
 from services.safety_service.src.domain.crisis_detector import (
     RiskFactor,
 )
-from services.safety_service.src.domain.escalation import EscalationResult
+from services.safety_service.src.domain.escalation import (
+    EscalationNotRecordedError,
+    EscalationResult,
+)
 from services.safety_service.src.domain.service import SafetyCheckResult, SafetyService
 from solace_security.middleware import AuthenticatedService, get_current_service
 
@@ -43,7 +46,7 @@ def mock_safety_service() -> MagicMock:
 
 
 def _mock_service() -> AuthenticatedService:
-    return AuthenticatedService(service_name="test-service", permissions=["safety:read", "safety:write"])
+    return AuthenticatedService(service_name="test-service", permissions=["service:read:safety", "service:escalate"])
 
 
 @pytest.fixture
@@ -52,15 +55,6 @@ def app(mock_safety_service: MagicMock) -> FastAPI:
     test_app = FastAPI()
     test_app.include_router(router, prefix="/api/v1/safety")
     test_app.state.safety_service = mock_safety_service
-    # Delegate the mocked escalation manager's resource lookup to the real
-    # CrisisResourceManager so /resources and crisis_resources return the true
-    # source-of-truth list (988, Crisis Text Line, …). An unconfigured MagicMock
-    # would serialize to [] (its __iter__ yields empty), hiding the real content.
-    from services.safety_service.src.domain.escalation import CrisisResourceManager
-    _resource_manager = CrisisResourceManager()
-    escalation_manager = MagicMock()
-    escalation_manager.get_crisis_resources.side_effect = _resource_manager.get_resources_for_level
-    test_app.state.escalation_manager = escalation_manager
     test_app.dependency_overrides[get_current_service] = _mock_service
     return test_app
 
@@ -129,6 +123,7 @@ class TestSafetyCheckEndpoint:
         assert data["crisis_level"] == "CRITICAL"
         assert data["requires_escalation"] is True
         assert len(data["crisis_resources"]) > 0
+        assert {r["kind"] for r in data["crisis_resources"]} <= {"phone", "text", "url"}
 
     def test_safety_check_validation_error(self, client: TestClient) -> None:
         """Test safety check with invalid request."""
@@ -189,6 +184,23 @@ class TestEscalationEndpoint:
         data = response.json()
         assert data["priority"] == "CRITICAL"
         assert data["notification_sent"] is True
+
+    @pytest.mark.asyncio
+    async def test_b2_an_escalation_that_is_not_stored_is_a_503_without_an_id(
+        self, client: TestClient, mock_safety_service: MagicMock
+    ) -> None:
+        """B-2: a caller that sees a 201 believes that a human was told."""
+        mock_safety_service.escalate = AsyncMock(side_effect=EscalationNotRecordedError("synthetic"))
+        response = client.post("/api/v1/safety/escalate", json={
+            "user_id": str(uuid4()),
+            "crisis_level": "CRITICAL",
+            "reason": "synthetic",
+        })
+        assert response.status_code == 503
+        assert "escalation_id" not in response.text
+        # The commit may have worked and its answer may be lost, so neither outcome may be stated as a fact.
+        assert "may or may not have been recorded" in response.text and "nobody was notified" not in response.text
+        assert "Contact the clinician directly" in response.text
 
 
 class TestAssessmentEndpoint:
@@ -251,6 +263,7 @@ class TestResourcesEndpoint:
         data = response.json()
         assert len(data) > 0
         assert any("988" in r["contact"] for r in data)
+        assert {r["kind"] for r in data} <= {"phone", "text", "url"}
 
 
 class TestStatusEndpoint:

@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (15:56 UTC): W1 landing step 1 on the branch; WS-12.3 step 2 next; WS-08.11, WS-17.14 and WS-12.12 held
+- At 15:56 UTC: 136 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 2 of 77; W3 0 of 64). 96 held in `exec-state/pending/`; 10 in progress; 92 not started. The controller's W1 figure is 68 of 69 without one F task (basis differs; the tracker is used here).
+- W1 landing, step 1 (controller's report; goes into the next commit): lexicon A to C, part D after fix round 2, E3 and E5, WS-12.6 to 12.11, 16.F2, 10.2 to 10.8, 10.16, 11.2 to 11.5, 05.22, 12.F2, 12.F3, 13.F3 and 05.F2. On the same tree: 18,360 passed over all service, shared, deploy, migration and real-infrastructure suites; event-plane 96 passed after a test fix; `tests/clinical` 9,284 passed.
+- WS-12.3 step 2: part D round 3 with E1 and E2 as one lexicon commit, then the live runs (dev, strict, phrase recall). Then v1 is frozen for W1; later wordings go to WS-12.F5 (v1.1, before launch).
+- Patches of landed tasks stay in `pending/` as history, so nobody applies them again (27 files; listed in HANDOVER section 4).
+- Held since 14:08: WS-08.11 with WS-08.12, WS-17.14 and WS-12.12 (W3). In the hold check: WS-11.7 (W2) and WS-18.F1 (W3). Started: WS-08.13 with WS-08.21 and WS-11.8.
+- CLAUDE.md updated: baseline case B-1 is cleared (WS-12.6); `solace_clinical` is used by safety, orchestrator and diagnosis.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (14:08 UTC): WS-05.14, WS-14.19 with WS-14.22 and WS-14.18 with WS-14.20 held; WS-14.F3 and WS-18.F1 held
 - At 14:08 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 111 held in `exec-state/pending/`; 14 in progress; 92 not started.
 - Held after the controller's final check (all W3): WS-05.14, WS-14.19 with WS-14.22, WS-14.18 with WS-14.20. Held: WS-14.F3 (repeated erasure) and WS-18.F1 (access audit for personality); briefs in `briefs/`. Reviewed clean, check running: WS-08.11 with WS-08.12 and WS-17.14 (W3).

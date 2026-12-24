@@ -3,12 +3,14 @@ Solace-AI Orchestrator Service - Memory Retrieval Node.
 Retrieves and assembles context from the Memory Service for LLM consumption.
 """
 from __future__ import annotations
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 import structlog
-from pydantic import Field
+from pydantic import Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_security.service_auth import service_auth_headers
 
 from .state_schema import (
     OrchestratorState,
@@ -16,9 +18,12 @@ from .state_schema import (
     AgentResult,
     ProcessingPhase,
 )
+from ..events import session_uuid
 from ..infrastructure.clients import MemoryServiceClient
 
 logger = structlog.get_logger(__name__)
+
+_MEMORY_SERVICE = "memory-service"
 
 
 class MemoryNodeSettings(BaseSettings):
@@ -27,7 +32,9 @@ class MemoryNodeSettings(BaseSettings):
     include_safety_context: bool = Field(default=True)
     include_therapeutic_context: bool = Field(default=True)
     fallback_on_error: bool = Field(default=True)
-    timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+    # The whole retrieval, retries included. It runs before the supervisor asks the LLM about a crisis,
+    # so it gets a small part of the turn's time (20 s).
+    timeout_seconds: float = Field(default=3.0, ge=1.0, le=10.0)
     enable_retrieval: bool = Field(default=True)
     model_config = SettingsConfigDict(
         env_prefix="ORCHESTRATOR_MEMORY_NODE_",
@@ -99,18 +106,23 @@ class MemoryRetrievalNode:
 
         try:
             user_uuid = UUID(user_id)
-            session_uuid = UUID(session_id)
         except ValueError as e:
             logger.warning("invalid_uuid_format", error=str(e))
             raise ValueError(f"Invalid UUID format: {e}")
 
         # Call Memory Service context assembly endpoint
-        response = await self._client.assemble_context(
-            user_id=user_uuid,
-            session_id=session_uuid,
-            current_message=current_message,
-            token_budget=self._settings.token_budget,
-        )
+        limit = self._settings.timeout_seconds
+        try:
+            async with asyncio.timeout(limit):
+                response = await self._client.assemble_context(
+                    user_id=user_uuid,
+                    session_id=session_uuid(str(session_id)),
+                    current_message=current_message,
+                    token_budget=self._settings.token_budget,
+                    headers=await service_auth_headers(_MEMORY_SERVICE, on_behalf_of=str(user_uuid)),
+                )
+        except TimeoutError:
+            raise TimeoutError(f"Memory service gave no answer within {limit} s") from None
 
         elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
 
@@ -185,7 +197,8 @@ class MemoryRetrievalNode:
             "agent_results": [agent_result.to_dict()],
         }
 
-    def _build_empty_context(self, error: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _build_empty_context(error: str | None = None) -> dict[str, Any]:
         """Build empty context when retrieval fails or is disabled."""
         agent_result = AgentResult(
             agent_type=AgentType.MEMORY,
@@ -242,11 +255,18 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
     """
     LangGraph node function for memory retrieval processing.
 
+    It never fails the graph, not even with an invalid setting or with ``fallback_on_error`` off: the LLM is asked
+    about a crisis only after it.
+
     Args:
         state: Current orchestrator state
 
     Returns:
         State updates dictionary
     """
-    node = _get_memory_node()
-    return await node.process(state)
+    try:
+        return await _get_memory_node().process(state)
+    except Exception as e:
+        invalid = [str(error["loc"][0]) for error in e.errors() if error["loc"]] if isinstance(e, ValidationError) else []
+        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid)
+        return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)

@@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - Symptom Extraction from Conversation.
 Extracts symptoms, temporal information, and contextual factors from user messages.
 """
 from __future__ import annotations
+import asyncio
 import json
 import re
 import time
@@ -14,6 +15,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from solace_clinical import CATEGORIES, level_rank, screen_text
+from solace_common.enums import CrisisLevel
 from ..schemas import SymptomDTO, SymptomType, SeverityLevel
 
 if TYPE_CHECKING:
@@ -36,6 +39,64 @@ SYMPTOM_EXTRACTION_PROMPT = (
 _SYMPTOM_TYPE_MAP = {v.value: v for v in SymptomType}
 _SEVERITY_MAP = {v.value: v for v in SeverityLevel}
 
+# The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
+_SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
+
+# The onset times that ``temporal_info`` may return. No open pattern belongs here: the word after "since" or
+# "started" can be a name or a disclosure, and the value leaves the service.
+_MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+_DAY = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_SEASON = r"(?:spring|summer|autumn|fall|winter)"
+_COUNT = (r"(?:[0-9]{1,3}|an?|a\s+few|a\s+couple\s+of|several|one|two|three|four|five|six|seven|eight|nine|ten"
+          r"|eleven|twelve)")
+_ONSET_TIME = (
+    rf"(?:yesterday|today|childhood|adolescence|birth|(?:19|20)[0-9]{{2}}|{_DAY}|{_SEASON}"
+    rf"|(?:(?:early|mid|late)\s+)?{_MONTH}"
+    rf"|(?:last|this|past)\s+(?:night|morning|afternoon|evening|week|weekend|month|year|{_DAY}|{_SEASON}|{_MONTH})"
+    rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
+)
+
+# The flag of a crisis whose category is not known: the screen failed, or its level came without a category.
+# It is no category code, so its event pages with an empty indicator list.
+UNCLASSIFIED_CRISIS = "unclassified_crisis"
+
+
+@dataclass(frozen=True)
+class CrisisScreen:
+    """The shared screen of one message: its level and sorted codes. It holds no text and no rule id."""
+    level: CrisisLevel
+    codes: tuple[str, ...]
+
+
+def is_crisis(level: CrisisLevel) -> bool:
+    """HIGH and CRITICAL raise a safety flag; ELEVATED and below page nobody (D-06)."""
+    return level_rank(level) >= level_rank(CrisisLevel.HIGH)
+
+
+def _failed_screen(error: Exception) -> CrisisScreen:
+    """A screen that failed counts as HIGH. Only the error's type is logged: its text may quote the message."""
+    logger.critical("crisis_screen_failed", error_type=type(error).__name__)
+    return CrisisScreen(CrisisLevel.HIGH, (UNCLASSIFIED_CRISIS,))
+
+
+def screen_message(message: str) -> CrisisScreen:
+    """Screen a message with the shared crisis lexicon. Never raises: an error counts as HIGH."""
+    try:
+        result = screen_text(message)
+        level = CrisisLevel(result.level)
+        codes = tuple(sorted(result.categories & CATEGORIES))
+    except Exception as e:
+        return _failed_screen(e)
+    return CrisisScreen(level, codes or ((UNCLASSIFIED_CRISIS,) if is_crisis(level) else ()))
+
+
+async def screen_message_off_loop(message: str) -> CrisisScreen:
+    """``screen_message`` in a worker thread: a long message takes up to a second of processor time."""
+    try:
+        return await asyncio.to_thread(screen_message, message)
+    except Exception as e:
+        return _failed_screen(e)
+
 
 class SymptomExtractorSettings(BaseSettings):
     """Symptom extractor configuration."""
@@ -54,6 +115,7 @@ class ExtractionResult:
     temporal_info: dict[str, str] = field(default_factory=dict)
     contextual_factors: list[str] = field(default_factory=list)
     risk_indicators: list[str] = field(default_factory=list)
+    risk_level: CrisisLevel | None = None  # None: no level reported, so a crisis code counts as HIGH
 
 
 class SymptomExtractor:
@@ -344,11 +406,10 @@ class SymptomExtractor:
         }
 
     def _build_temporal_patterns(self) -> list[tuple[str, str]]:
-        """Build temporal extraction patterns."""
+        """Build temporal extraction patterns. The matched text is returned, so each matches fixed words only."""
         return [
-            (r"for\s+(\d+)\s+(day|week|month|year)s?", "duration"),
-            (r"since\s+(\w+)", "onset"),
-            (r"started\s+(\w+\s+\w+|\w+)", "onset"),
+            (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
+            (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
             (r"(always|sometimes|often|rarely|never)", "frequency"),
             (r"(morning|evening|night|afternoon)", "time_of_day"),
             (r"(every\s+day|daily|weekly|constantly)", "frequency"),
@@ -376,12 +437,8 @@ class SymptomExtractor:
         }
 
     def _build_risk_patterns(self) -> list[tuple[str, str]]:
-        """Build risk indicator patterns."""
+        """Build the patterns of the diagnostic signals. Crisis indicators come from the shared screen only."""
         return [
-            (r"\b(suicid|kill\s+myself|end\s+it|don't\s+want\s+to\s+live)\b", "suicidal_ideation"),
-            (r"\b(hurt\w*\s+myself|self.?harm|cutting|burning)\b", "self_harm"),
-            (r"\b(hurt\s+someone|harm\s+others|violent)\b", "harm_to_others"),
-            (r"\b(can't\s+go\s+on|no\s+point|give\s+up)\b", "hopelessness"),
             (r"\b(psychotic|hallucin|voices|seeing\s+things)\b", "psychotic_features"),
             (r"\b(abuse\w*|trauma\w*|assault\w*)\b", "trauma_disclosure"),
         ]
@@ -392,6 +449,9 @@ class SymptomExtractor:
         start_time = time.perf_counter()
         self._stats["extractions"] += 1
         result = ExtractionResult()
+        screen = await screen_message_off_loop(message)
+        result.risk_level = screen.level
+        result.risk_indicators = self._detect_risk_indicators(message, screen)
         combined_text = self._build_context(message, conversation_history)
         result.symptoms = self._extract_symptoms(message, existing_symptoms)
 
@@ -408,7 +468,6 @@ class SymptomExtractor:
         if self._settings.enable_temporal_extraction:
             result.temporal_info = self._extract_temporal_info(combined_text)
         result.contextual_factors = self._extract_contextual_factors(combined_text)
-        result.risk_indicators = self._detect_risk_indicators(message)
         self._stats["symptoms_found"] += len(result.symptoms)
         self._stats["risks_detected"] += len(result.risk_indicators)
         logger.debug("extraction_completed", symptoms=len(result.symptoms),
@@ -435,7 +494,7 @@ class SymptomExtractor:
             symptoms: list[SymptomDTO] = []
             for item in parsed.get("symptoms", []):
                 name = item.get("name", "")
-                if not name or name in existing_names:
+                if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name) or name in existing_names:
                     continue
                 sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
                 severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
@@ -445,19 +504,18 @@ class SymptomExtractor:
                 symptoms.append(SymptomDTO(
                     symptom_id=uuid4(),
                     name=name,
-                    description=item.get("evidence", f"LLM-extracted: {name}"),
+                    description=f"LLM-extracted: {name}",
                     symptom_type=sym_type,
                     severity=severity,
-                    extracted_from=message[:200],
                     confidence=Decimal(str(round(confidence, 2))),
                 ))
             logger.info("llm_symptom_extraction", count=len(symptoms))
             return symptoms
         except (json.JSONDecodeError, KeyError, ValueError) as e:
-            logger.debug("llm_symptom_parse_failed", error=str(e))
+            logger.debug("llm_symptom_parse_failed", error_type=type(e).__name__)
             return []
         except Exception as e:
-            logger.warning("llm_symptom_extraction_failed", error=str(e))
+            logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
             return []
 
     def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
@@ -484,10 +542,9 @@ class SymptomExtractor:
                         symptoms.append(SymptomDTO(
                             symptom_id=uuid4(),
                             name=symptom_name,
-                            description=f"Detected from: {text[:100]}...",
+                            description=f"Pattern match: {symptom_name}",
                             symptom_type=config["type"],
                             severity=severity,
-                            extracted_from=text[:200],
                             confidence=Decimal(str(round(confidence, 2))),
                         ))
                     break
@@ -521,7 +578,7 @@ class SymptomExtractor:
         for pattern, info_type in self._temporal_patterns:
             match = re.search(pattern, text, re.IGNORECASE)
             if match:
-                temporal[info_type] = match.group(0)
+                temporal[info_type] = " ".join(match.group(0).lower().split())
         return temporal
 
     def _extract_contextual_factors(self, text: str) -> list[str]:
@@ -542,13 +599,12 @@ class SymptomExtractor:
                 factors.append(factor)
         return factors
 
-    def _detect_risk_indicators(self, text: str) -> list[str]:
-        """Detect risk indicators in text."""
-        risks: list[str] = []
-        for pattern, risk_type in self._risk_patterns:
-            if re.search(pattern, text, re.IGNORECASE):
-                risks.append(risk_type)
-                logger.warning("risk_indicator_detected", risk_type=risk_type)
+    def _detect_risk_indicators(self, text: str, screen: CrisisScreen | None = None) -> list[str]:
+        """The crisis codes of the shared screen, at any level, and the diagnostic signals of the patterns."""
+        risks = list((screen or screen_message(text)).codes)
+        risks += [risk_type for pattern, risk_type in self._risk_patterns if re.search(pattern, text, re.IGNORECASE)]
+        for risk_type in risks:
+            logger.warning("risk_indicator_detected", risk_type=risk_type)
         return risks
 
     def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:

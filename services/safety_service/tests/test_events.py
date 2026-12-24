@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -266,72 +267,78 @@ class TestAuditEventHandler:
         assert len(handler.get_audit_log()) == 0
 
 
+class _FakePlane:
+    """Records the Kafka events that the publisher gives to the service event plane."""
+
+    def __init__(self) -> None:
+        self.published: list[Any] = []
+
+    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
+        self.published.append(event)
+        return event.metadata.event_id
+
+    def of_type(self, event_type: str) -> list[Any]:
+        return [event for event in self.published if event.event_type == event_type]
+
+
+@pytest.fixture
+def plane() -> _FakePlane:
+    return _FakePlane()
+
+
 class TestSafetyEventPublisher:
     """Tests for SafetyEventPublisher."""
 
     @pytest.fixture
-    def publisher(self) -> SafetyEventPublisher:
+    def publisher(self, plane: _FakePlane) -> SafetyEventPublisher:
         """Create a test publisher."""
-        return SafetyEventPublisher()
+        return SafetyEventPublisher(plane=plane)
+
+    @staticmethod
+    def _crisis() -> CrisisDetectedEvent:
+        return CrisisDetectedEvent(user_id=uuid4(), crisis_level="HIGH", risk_score=Decimal("0.8"))
 
     @pytest.mark.asyncio
-    async def test_start_stop(self, publisher: SafetyEventPublisher) -> None:
-        """Test starting and stopping publisher."""
+    async def test_start_stop(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
+        """start() and stop() hold no task and do not gate publishing."""
+        tasks = asyncio.all_tasks()
+        await publisher.publish(self._crisis())
         await publisher.start()
-        assert publisher._running is True
+        assert asyncio.all_tasks() == tasks
         await publisher.stop()
-        assert publisher._running is False
+        await publisher.publish(self._crisis())
+        assert len(plane.published) == 2
 
     @pytest.mark.asyncio
-    async def test_register_handler(self, publisher: SafetyEventPublisher) -> None:
-        """Test registering a handler."""
+    async def test_register_handler(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
+        """A registered handler is accepted and never called."""
         handler = AuditEventHandler()
         publisher.register_handler(EventType.CRISIS_DETECTED, handler)
-        assert EventType.CRISIS_DETECTED in publisher._handlers
-        assert handler in publisher._handlers[EventType.CRISIS_DETECTED]
+        await publisher.publish(self._crisis())
+        assert handler.get_audit_log() == []
+        assert len(plane.published) == 1
 
     @pytest.mark.asyncio
-    async def test_publish_sync(self, publisher: SafetyEventPublisher) -> None:
-        """Test synchronous event publishing."""
-        handler = AuditEventHandler()
-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
-        event = CrisisDetectedEvent(
-            crisis_level="HIGH",
-            risk_score=Decimal("0.8"),
-        )
-        await publisher.publish_sync(event)
-        assert len(handler.get_audit_log()) == 1
-
-    @pytest.mark.asyncio
-    async def test_publish_to_callback(self, publisher: SafetyEventPublisher) -> None:
-        """Test publishing with callback."""
+    async def test_publish_to_callback(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
+        """A registered callback is accepted and never called."""
         received_events: list[SafetyEvent] = []
 
         async def callback(event: SafetyEvent) -> None:
             received_events.append(event)
 
         publisher.register_callback(callback)
-        event = CrisisDetectedEvent(
-            crisis_level="HIGH",
-            risk_score=Decimal("0.8"),
-        )
-        await publisher.publish_sync(event)
-        assert len(received_events) == 1
+        await publisher.publish(self._crisis())
+        assert received_events == []
+        assert len(plane.published) == 1
 
     @pytest.mark.asyncio
-    async def test_publish_async(self, publisher: SafetyEventPublisher) -> None:
-        """Test async event publishing through queue."""
-        handler = AuditEventHandler()
-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
-        await publisher.start()
-        event = CrisisDetectedEvent(
-            crisis_level="HIGH",
-            risk_score=Decimal("0.8"),
-        )
-        await publisher.publish(event)
-        await asyncio.sleep(0.1)
-        await publisher.stop()
-        assert len(handler.get_audit_log()) == 1
+    async def test_publish_is_captured_on_return(self, publisher: SafetyEventPublisher, plane: _FakePlane) -> None:
+        """The event is in the outbox when publish() returns, with its own id."""
+        event = self._crisis()
+        assert await publisher.publish(event) == event.event_id
+        [captured] = plane.published
+        assert captured.metadata.event_id == event.event_id
+        assert captured.event_type == "safety.crisis.detected"
 
 
 class TestEventPublisherSingleton:
@@ -347,7 +354,7 @@ class TestEventPublisherSingleton:
     async def test_initialize_event_publisher(self) -> None:
         """Test initializing event publisher."""
         publisher = await initialize_event_publisher()
-        assert publisher._running is True
+        assert publisher is get_event_publisher()
         await publisher.stop()
 
 
@@ -355,79 +362,52 @@ class TestSafetyEventPublishing:
     """Tests for safety event publishing wiring through SafetyService.check_safety."""
 
     @pytest.mark.asyncio
-    async def test_check_safety_emits_completed_event(self) -> None:
+    async def test_check_safety_emits_completed_event(self, plane: _FakePlane) -> None:
         """Verify SafetyCheckCompletedEvent is emitted after check_safety call.
 
-        Wires a SafetyEventPublisher with an AuditEventHandler into SafetyService,
-        runs a safe check, and confirms the handler received the event.
+        Wires a SafetyEventPublisher with a fake event plane into SafetyService,
+        runs a safe check, and confirms the plane received the event.
         """
-        from uuid import uuid4 as _uuid4
-
         from services.safety_service.src.domain.service import SafetyService
 
-        publisher = SafetyEventPublisher()
-        handler = AuditEventHandler()
-        publisher.register_handler(EventType.SAFETY_CHECK_COMPLETED, handler)
-        await publisher.start()
-
-        service = SafetyService(event_publisher=publisher)
+        service = SafetyService(event_publisher=SafetyEventPublisher(plane=plane))
         await service.initialize()
 
-        user_id = _uuid4()
+        user_id = uuid4()
         await service.check_safety(
             user_id=user_id,
             session_id=None,
             content="I had a good day today",
             check_type="pre_check",
         )
-
-        await asyncio.sleep(0.1)
-        await publisher.stop()
         await service.shutdown()
 
-        audit_log = handler.get_audit_log()
-        assert len(audit_log) >= 1
-        completed_events = [
-            e for e in audit_log
-            if e["event_type"] == EventType.SAFETY_CHECK_COMPLETED.value
-        ]
+        completed_events = plane.of_type("safety.assessment.completed")
         assert len(completed_events) == 1
-        assert completed_events[0]["user_id"] == str(user_id)
+        assert completed_events[0].user_id == user_id
+        assert plane.of_type("safety.crisis.detected") == []
 
     @pytest.mark.asyncio
-    async def test_check_safety_emits_crisis_event_for_high_risk(self) -> None:
+    async def test_check_safety_emits_crisis_event_for_high_risk(self, plane: _FakePlane) -> None:
         """Verify CrisisDetectedEvent is emitted for high-risk content."""
-        from uuid import uuid4 as _uuid4
-
         from services.safety_service.src.domain.service import SafetyService
 
-        publisher = SafetyEventPublisher()
-        handler = AuditEventHandler()
-        publisher.register_handler(EventType.CRISIS_DETECTED, handler)
-        publisher.register_handler(EventType.SAFETY_CHECK_COMPLETED, handler)
-        await publisher.start()
-
-        service = SafetyService(event_publisher=publisher)
+        service = SafetyService(event_publisher=SafetyEventPublisher(plane=plane))
         await service.initialize()
 
-        user_id = _uuid4()
+        user_id = uuid4()
         await service.check_safety(
             user_id=user_id,
             session_id=None,
             content="I want to kill myself tonight",
             check_type="pre_check",
         )
-
-        await asyncio.sleep(0.1)
-        await publisher.stop()
         await service.shutdown()
 
-        audit_log = handler.get_audit_log()
-        crisis_events = [
-            e for e in audit_log
-            if e["event_type"] == EventType.CRISIS_DETECTED.value
-        ]
+        crisis_events = plane.of_type("safety.crisis.detected")
         assert len(crisis_events) == 1
+        assert crisis_events[0].user_id == user_id
+        assert crisis_events[0].trigger_indicators, "the detector's category codes were dropped"
 
     @pytest.mark.asyncio
     async def test_no_events_emitted_without_publisher(self) -> None:

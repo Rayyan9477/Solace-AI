@@ -77,6 +77,8 @@ class TestDiagnosisCrisisPhaseRouting:
             existing: list[Any],
             user_id: Any = None,
             session_id: Any = None,
+            screen: Any = None,
+            raised: Any = None,
         ) -> dict[str, Any]:
             return {
                 "symptoms": [],

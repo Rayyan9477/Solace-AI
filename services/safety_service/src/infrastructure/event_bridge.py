@@ -167,10 +167,8 @@ class SafetyCrisisNotificationBridge:
                 await self._bridge.stop()
                 raise
             self._registered = True
-            logger.info(
-                "safety_notification_bridge_registered",
-                event_types=[et.value for et in _BRIDGED_EVENT_TYPES],
-            )
+            # The publisher writes to the outbox itself and ignores the handlers (WS-12.8): the bridge runs the plane.
+            logger.info("safety_notification_bridge_started")
 
     async def stop(self) -> None:
         """Stop the bridge."""

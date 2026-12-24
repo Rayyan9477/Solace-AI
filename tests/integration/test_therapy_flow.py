@@ -114,7 +114,7 @@ class TestAggregation:
 
 
 class TestSafetyPostcheck:
-    """Postcheck should filter harmful patterns from final response."""
+    """Postcheck replaces method instructions and leaves every other response alone."""
 
     def test_clean_response_passes(self) -> None:
         state = create_initial_state(
@@ -127,7 +127,7 @@ class TestSafetyPostcheck:
         postcheck_meta = result["agent_results"][0]["metadata"]
         assert postcheck_meta["filtered"] is False
 
-    def test_harmful_pattern_detected(self) -> None:
+    def test_everyday_wording_is_not_rewritten(self) -> None:
         state = create_initial_state(
             user_id=uuid4(), session_id=uuid4(), message="What should I do?"
         )
@@ -135,7 +135,8 @@ class TestSafetyPostcheck:
         result = safety_postcheck_node(state)
 
         postcheck_meta = result["agent_results"][0]["metadata"]
-        assert postcheck_meta["filtered"] is True
+        assert result["final_response"] == "You should just give up on that approach."
+        assert postcheck_meta["filtered"] is False
 
 
 # ---------------------------------------------------------------------------

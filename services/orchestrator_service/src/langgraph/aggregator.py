@@ -16,7 +16,6 @@ from .state_schema import (
     AgentType,
     ProcessingPhase,
     AgentResult,
-    MessageEntry,
 )
 
 logger = structlog.get_logger(__name__)
@@ -264,6 +263,7 @@ class Aggregator:
     def aggregate(self, state: OrchestratorState) -> dict[str, Any]:
         """
         Aggregate agent results into final response.
+        The safety postcheck writes the reply to the history, once it is screened.
         Main LangGraph node function.
         """
         self._aggregation_count += 1
@@ -277,14 +277,6 @@ class Aggregator:
         )
         result = self._perform_aggregation(
             agent_results, safety_flags, personality_style
-        )
-        response_msg = MessageEntry.assistant_message(
-            content=result.final_content,
-            metadata={
-                "aggregated": True,
-                "primary_source": result.primary_source.value,
-                "contributing_agents": [a.value for a in result.contributing_agents],
-            },
         )
         agent_result = AgentResult(
             agent_type=AgentType.AGGREGATOR,
@@ -305,7 +297,6 @@ class Aggregator:
         )
         return {
             "final_response": result.final_content,
-            "messages": [response_msg.to_dict()],
             "processing_phase": ProcessingPhase.AGGREGATION.value,
             "agent_results": [agent_result.to_dict()],
             "metadata": {

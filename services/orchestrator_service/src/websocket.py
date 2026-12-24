@@ -3,19 +3,344 @@ Solace-AI Orchestrator Service - WebSocket Management.
 WebSocket connection lifecycle, message routing, and session management.
 """
 from __future__ import annotations
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from itertools import chain
+from typing import Any, ClassVar, Literal
 from uuid import UUID, uuid4
 import asyncio
+import json
+import re
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .config import WebSocketSettings, get_config
 from .events import EventFactory, get_event_bus
+from .langgraph import CrisisInfo, TurnResult
+from .replay_buffer import InMemoryReplayBufferStore
 
 logger = structlog.get_logger(__name__)
+
+# The subprotocol of IF-12. A client offers it together with "bearer.<access token>".
+WS_SUBPROTOCOL = "solace.v1"
+_BEARER_SUBPROTOCOL = "bearer."
+MAX_MESSAGE_LENGTH = 4000
+
+# The frames that a client gets again when it reconnects.
+_REPLAYED_FRAMES = frozenset({"safety.alert", "chat.response"})
+# One word under these keys is for the protocol. An access token is never handed on as a text.
+_PROTOCOL_KEYS = frozenset({"type", "token"})
+# A JSON escape, or any other escaped character: a frame that is refused may not be JSON at all.
+_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.DOTALL)
+_ESCAPED_CHARACTERS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+# A client may have encoded its message twice, or sent a part of a frame that holds JSON as a text.
+_ESCAPE_LEVELS = 2
+# A string of JSON source, also one that is cut off, and the colon when it is a field name.
+_JSON_STRING = re.compile(r'"((?:[^"\\]|\\.)*+)"?(\s*+:)?', re.DOTALL)
+# What JSON has between two strings: punctuation, a value that is no text, and a field name without quotes.
+_JSON_GAP = re.compile(r"(?:[\s,:\[\]{}]|true|false|null|-?\d[\w.+-]*+|[\w$]++(?=\s*+:))*+")
+# The value after a field name when it is no text: also one that only Python or JavaScript has (None, undefined).
+_BARE_VALUE = re.compile(r":\s*+[\w$.+-]++(?=\s*+[,}\]])")
+_JSON_BRACKET = re.compile(r'[\[{]\s*+"|"\s*+[\]}]')
+# A text of a frame, after the name of the field that it is in.
+_Named = tuple[str, str]
+
+ErrorCode = Literal["UNSUPPORTED_FRAME", "INVALID_FRAME", "INTERNAL"]
+
+
+@dataclass(frozen=True)
+class ClientFrame:
+    """A client frame that is answered (IF-12). ``content`` is empty for a ping."""
+    type: Literal["chat.message", "ping"]
+    content: str = ""
+    client_message_id: str | None = None
+
+
+class ClientFrameError(Exception):
+    """
+    A client frame that is refused. ``code`` and ``str()`` are for the error frame and quote nothing of the frame.
+
+    ``texts`` is what the user may have written in it: it must be screened before the refusal is sent.
+    """
+
+    def __init__(self, code: ErrorCode, message: str, texts: list[str]) -> None:
+        super().__init__(message)
+        self.code: ErrorCode = code
+        self.texts = texts
+
+
+def is_text(value: Any) -> bool:
+    """False for no string, and for half a surrogate pair: legal in JSON, but no page or answer can be sent with it."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_written(name: str, text: str) -> bool:
+    """False for a text of the protocol."""
+    return name not in _PROTOCOL_KEYS or len(text.split()) > 1
+
+
+def _texts_in(data: Any) -> Iterator[_Named]:
+    """Every text in decoded JSON, at any depth: the field names are not trusted in a frame that is refused."""
+    values = [("", data)]
+    while values:
+        name, value = values.pop()
+        if isinstance(value, str):
+            if _is_written(name, value):
+                yield name, value
+        elif isinstance(value, list):
+            values.extend((name, item) for item in reversed(value))
+        elif isinstance(value, dict):
+            for key, item in reversed(value.items()):
+                values.append((key, item))
+                if len(key.split()) > 1:  # no field name
+                    values.append(("", key))
+
+
+def _texts_in_source(source: str, as_sent: bool) -> Iterator[list[_Named]]:
+    """
+    The same for JSON that cannot be decoded, or that is itself a text in a frame: a list for each piece of JSON.
+
+    Quoted words in a text are no JSON. Strings belong together only when nothing but JSON stands between them, and when
+    a bracket is among them or the whole source is like that (a frame that is cut at both ends). In a source that is
+    ``as_sent``, a bracket anywhere is enough: quotes that a client did not escape can stand around the strings.
+    """
+    name, end = "", 0
+    piece: list[_Named] = []
+    json_like = as_sent and _JSON_BRACKET.search(source) is not None
+    whole, bracket, named = True, json_like, False
+    for string in _JSON_STRING.finditer(source):
+        gap, end = source[end:string.start()], string.end()
+        gap = _BARE_VALUE.sub(":", ":" + gap if named else gap)
+        named = string[2] is not None
+        if _JSON_GAP.fullmatch(gap):
+            bracket = bracket or any(mark in gap for mark in "[]{}")
+        else:
+            if bracket:
+                yield piece
+            piece, whole, bracket = [], False, json_like
+        text = _unescaped(string[1]) if "\\" in string[1] else string[1]
+        if string[2]:
+            name = text
+            if len(text.split()) > 1:
+                piece.append(("", text))
+        elif _is_written(name, text):
+            piece.append((name, text))
+    if bracket or (whole and _JSON_GAP.fullmatch(source, end)):
+        yield piece
+
+
+def _joined(found: list[_Named]) -> list[str]:
+    """
+    The texts read as one, for a phrase that is spread over several of them (rich text, a list of lines).
+
+    All of them, and those of each field name without the texts between them. A phrase can also be cut inside a word.
+    """
+    if len(found) < 2:
+        return []
+    fields: dict[str, list[str]] = {}
+    for name, text in found:
+        fields.setdefault(name, []).append(text)
+    parts = [[text for _, text in found]]
+    if len(fields) > 1:
+        parts.extend(texts for texts in fields.values() if len(texts) > 1)
+    return [separator.join(texts) for texts in parts for separator in (" ", "")]
+
+
+def _unescaped(text: str) -> str:
+    """``text`` with its escapes decoded once. A bad one only loses its backslash."""
+    text = _ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else _ESCAPED_CHARACTERS.get(m[2], m[2]), text)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")  # joins the surrogate pairs
+
+
+def _levels(text: str) -> list[str]:
+    """``text`` as it came, and once more for each level of escapes in it."""
+    levels = [text]
+    while "\\" in levels[-1] and len(levels) <= _ESCAPE_LEVELS:
+        levels.append(_unescaped(levels[-1]))
+    return levels
+
+
+def _written_texts(data: Any, raw: str) -> list[str]:
+    """
+    What the user may have written in a refused frame. ``data`` is the decoded frame, or None when it is no JSON.
+
+    A text with a backslash comes once more for each level of escapes: "\\\\nword" is another word to the crisis screen.
+    Several texts also come joined: the crisis screen reads each one alone.
+    """
+    found = [("", raw)] if data is None else list(_texts_in(data))
+    texts = []
+    for text in (text for _, text in found):
+        levels = _levels(text)
+        texts.extend(levels)
+        for source in levels:
+            if '"' in source:
+                # The second reading is for a text that begins inside a string, or that has lost only its last quote.
+                as_sent = source is text
+                for piece in chain(_texts_in_source(source, as_sent), _texts_in_source('"' + source, as_sent)):
+                    texts.extend(_joined(piece))
+    for text in _joined(found):
+        texts.extend(_levels(text))
+    texts = [text for text in dict.fromkeys(texts) if text.strip()]
+    if not texts:
+        logger.warning("websocket_refused_frame_not_screened", reason="no_text_found")
+    return texts
+
+
+def parse_client_frame(raw: str) -> ClientFrame:
+    """
+    Read one client frame. ``{type: 'message', message}``, also without a type, is the legacy ``chat.message``.
+
+    Raises:
+        ClientFrameError: The frame is not one of the documented ones, or a field of it is not valid.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        data = None
+
+    def refused(code: ErrorCode, message: str) -> ClientFrameError:
+        return ClientFrameError(code, message, _written_texts(data, raw))
+
+    if not isinstance(data, dict):
+        raise refused("INVALID_FRAME", "The frame is not a JSON object")
+    kind = data.get("type", "message")
+    if kind == "ping":
+        return ClientFrame("ping")
+    if kind not in ("chat.message", "message"):
+        raise refused("UNSUPPORTED_FRAME", "The frame type is not supported")
+    field = "content" if kind == "chat.message" else "message"
+    content, message_id = data.get(field), data.get("client_message_id")
+    if not content or not is_text(content) or len(content) > MAX_MESSAGE_LENGTH:
+        raise refused("INVALID_FRAME", f"{field} must be a text of 1 to {MAX_MESSAGE_LENGTH} characters")
+    if message_id is not None and not is_text(message_id):
+        raise refused("INVALID_FRAME", "client_message_id must be a text")
+    return ClientFrame("chat.message", content, message_id)
+
+
+def safety_alert_frame(crisis: CrisisInfo) -> dict[str, Any]:
+    """The crisis level and the resources to show. Sent before the frame that answers the message."""
+    return {"type": "safety.alert", **crisis.to_dict()}
+
+
+def chat_response_frame(result: TurnResult, *, thread_id: str, client_message_id: str | None) -> dict[str, Any]:
+    """The reply to one message."""
+    return {
+        "type": "chat.response",
+        "content": result.response_text,
+        "thread_id": thread_id,
+        "turn_id": str(result.turn_id),
+        "client_message_id": client_message_id,
+        "degraded": result.degraded,
+        "agents": result.agents,
+    }
+
+
+def error_frame(code: ErrorCode, message: str) -> dict[str, Any]:
+    """Why a frame got no reply. ``message`` is a fixed text, never a part of the frame or an exception."""
+    return {"type": "error", "code": code, "message": message}
+
+
+def bearer_token(websocket: WebSocket) -> str | None:
+    """The access token that the client offered as a subprotocol (D-27), or None. It is never logged or echoed."""
+    for offered in websocket.scope.get("subprotocols") or ():
+        if offered.startswith(_BEARER_SUBPROTOCOL):
+            return offered[len(_BEARER_SUBPROTOCOL):] or None
+    return None
+
+
+async def receive_frame(websocket: WebSocket) -> str:
+    """
+    The text of the next client frame, also of a binary one.
+
+    Unlike ``receive_text``, this still works after a send has failed: the server keeps the frames that came in before.
+
+    Raises:
+        WebSocketDisconnect: The client is gone, and every frame it had sent has been read.
+    """
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code") or 1005, message.get("reason"))
+    text = message.get("text")
+    return text if text is not None else (message.get("bytes") or b"").decode(errors="replace")
+
+
+class SocketOutbox:
+    """
+    The frames for one socket, in order (REV-23).
+
+    With a replay buffer, ``safety.alert`` and ``chat.response`` get their ``seq`` and go to every open socket of the
+    thread: a turn can end after its own socket is gone, and the client is then on another one. Without a buffer the
+    frames only pass through. The sockets are those of this process, like the in-memory buffer.
+    """
+    _open: ClassVar[dict[str, set[SocketOutbox]]] = {}
+
+    def __init__(
+        self, websocket: WebSocket, replay_buffer: InMemoryReplayBufferStore | None, thread_id: str, cursor: int | None
+    ) -> None:
+        """Queue what the client missed after ``cursor``, if it has one. From here on it misses nothing."""
+        self._websocket = websocket
+        self._replay_buffer = replay_buffer
+        self._thread_id = thread_id
+        self._frames: deque[dict[str, Any]] = deque()
+        self._sending = asyncio.Lock()
+        self._from_others = asyncio.Event()
+        if replay_buffer is None:
+            return
+        self._open.setdefault(thread_id, set()).add(self)
+        if cursor is None:
+            return
+        replay = replay_buffer.get_replay(thread_id, cursor)
+        if replay.gap:
+            # Cursor older than the retained window: some messages were
+            # evicted. Signal a resync rather than silently dropping them.
+            self._frames.append({
+                "type": "resync",
+                "reason": "cursor_too_old",
+                "last_seq": cursor,
+                "oldest_seq": replay.oldest_seq,
+                "latest_seq": replay.latest_seq,
+            })
+        self._frames.extend(replay.messages)
+
+    def put(self, frames: list[dict[str, Any]]) -> None:
+        """Queue frames, and buffer the ones that are replayed. They are safe before the first of them is sent."""
+        for frame in frames:
+            if self._replay_buffer is not None and frame["type"] in _REPLAYED_FRAMES:
+                frame = self._replay_buffer.append(self._thread_id, frame)
+                for other in self._open.get(self._thread_id, set()) - {self}:
+                    other._frames.append(frame)
+                    other._from_others.set()
+            self._frames.append(frame)
+
+    async def flush(self) -> None:
+        """Send all queued frames. A frame that cannot be sent stays, so the next call fails too."""
+        async with self._sending:
+            while self._frames:
+                await self._websocket.send_json(self._frames[0])
+                self._frames.popleft()
+
+    async def follow(self) -> None:
+        """Send the frames of other sockets at once, also while this one is idle or runs a turn. Ends when a send fails."""
+        while True:
+            await self._from_others.wait()
+            self._from_others.clear()
+            await self.flush()
+
+    def close(self) -> None:
+        """No more frames from other sockets."""
+        sockets = self._open.get(self._thread_id, set())
+        sockets.discard(self)
+        if not sockets:
+            self._open.pop(self._thread_id, None)
 
 
 class ConnectionState(str, Enum):

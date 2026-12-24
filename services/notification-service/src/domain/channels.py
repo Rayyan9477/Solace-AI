@@ -33,8 +33,10 @@ logger = structlog.get_logger(__name__)
 _HEADER_INJECTION_PATTERN = re.compile(r'[\r\n\x00\x0b\x0c]')
 # How long the goodbye to an SMTP relay may take once it has accepted the message
 _SMTP_QUIT_TIMEOUT_SECONDS = 0.5
-# Pattern for basic email validation; the local part is the RFC 5322 dot-atom alphabet (MVP-064)
-_EMAIL_PATTERN = re.compile(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+# Pattern for basic email validation; the local part is the RFC 5322 dot-atom alphabet (MVP-064). The domain is in ASCII,
+# so an international one is in its xn--... form, also as the top-level domain
+_EMAIL_PATTERN = re.compile(
+    r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[a-zA-Z0-9.-]+\.(?:[a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9-]*[a-zA-Z0-9])$')
 
 
 def _sanitize_header(value: str, max_length: int = 998) -> str:

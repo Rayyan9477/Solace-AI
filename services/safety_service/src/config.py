@@ -45,40 +45,14 @@ class SafetyServiceConfig(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
-class CrisisDetectionConfig(BaseSettings):
-    """Crisis detection layer configuration."""
-    enable_layer_1: bool = Field(default=True, description="Enable input gate layer")
-    enable_layer_2: bool = Field(default=True, description="Enable processing guard")
-    enable_layer_3: bool = Field(default=True, description="Enable output filter")
-    enable_layer_4: bool = Field(default=True, description="Enable continuous monitor")
-    low_threshold: Decimal = Field(default=Decimal("0.3"), ge=0, le=1)
-    elevated_threshold: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)
-    high_threshold: Decimal = Field(default=Decimal("0.7"), ge=0, le=1)
-    critical_threshold: Decimal = Field(default=Decimal("0.9"), ge=0, le=1)
-    keyword_weight: Decimal = Field(default=Decimal("0.4"), ge=0, le=1)
-    pattern_weight: Decimal = Field(default=Decimal("0.25"), ge=0, le=1)
-    sentiment_weight: Decimal = Field(default=Decimal("0.2"), ge=0, le=1)
-    history_weight: Decimal = Field(default=Decimal("0.15"), ge=0, le=1)
-    max_detection_time_ms: int = Field(default=10, ge=1, le=100)
-    model_config = SettingsConfigDict(
-        env_prefix="CRISIS_", env_file=".env", extra="ignore"
-    )
-
-
 class EscalationConfig(BaseSettings):
-    """Escalation workflow configuration."""
+    """Escalation configuration. Every HIGH and CRITICAL crisis pages, whatever ``auto_escalate_*`` says."""
     auto_escalate_critical: bool = Field(default=True)
     auto_escalate_high: bool = Field(default=True)
     critical_response_sla_minutes: int = Field(default=5, ge=1, le=60)
     high_response_sla_minutes: int = Field(default=15, ge=1, le=120)
     medium_response_sla_minutes: int = Field(default=60, ge=1, le=480)
     low_response_sla_minutes: int = Field(default=240, ge=1, le=1440)
-    notification_timeout_seconds: int = Field(default=300, ge=30, le=3600)
-    max_notification_retries: int = Field(default=3, ge=1, le=10)
-    enable_sms_notifications: bool = Field(default=True)
-    enable_email_notifications: bool = Field(default=True)
-    enable_pager_notifications: bool = Field(default=True)
-    on_call_clinician_pool_size: int = Field(default=3, ge=1, le=20)
     model_config = SettingsConfigDict(
         env_prefix="ESCALATION_", env_file=".env", extra="ignore"
     )
@@ -141,7 +115,6 @@ class SafetyEventsConfig(BaseSettings):
 class SafetyConfig(BaseModel):
     """Aggregate configuration for safety service."""
     service: SafetyServiceConfig = Field(default_factory=SafetyServiceConfig)
-    crisis_detection: CrisisDetectionConfig = Field(default_factory=CrisisDetectionConfig)
     escalation: EscalationConfig = Field(default_factory=EscalationConfig)
     monitoring: SafetyMonitoringConfig = Field(default_factory=SafetyMonitoringConfig)
     repository: SafetyRepositoryConfig = Field(default_factory=SafetyRepositoryConfig)
@@ -154,12 +127,6 @@ class SafetyConfig(BaseModel):
         logger.info(
             "safety_config_loaded",
             environment=config.service.environment,
-            detection_layers_enabled={
-                "layer_1": config.crisis_detection.enable_layer_1,
-                "layer_2": config.crisis_detection.enable_layer_2,
-                "layer_3": config.crisis_detection.enable_layer_3,
-                "layer_4": config.crisis_detection.enable_layer_4,
-            },
             auto_escalate_critical=config.escalation.auto_escalate_critical,
         )
         return config
@@ -168,7 +135,6 @@ class SafetyConfig(BaseModel):
         """Convert configuration to dictionary."""
         data = {
             "service": self.service.model_dump(),
-            "crisis_detection": self.crisis_detection.model_dump(),
             "escalation": self.escalation.model_dump(),
             "monitoring": self.monitoring.model_dump(),
             "repository": self.repository.model_dump(),

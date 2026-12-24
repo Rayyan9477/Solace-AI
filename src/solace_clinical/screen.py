@@ -12,14 +12,17 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
 2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
    become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
    word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
-   of each also leaves out "nothing but", because step 3 would split the phrase at its "but" (W123-S4, AGY-4).
+   of each also leaves out "nothing but", because step 3 would split the phrase at its "but" (W123-S4, AGY-4). One more
+   copy of each reading is repaired (``normalize.repaired_form``: stretched, masked, spaced-out, quoted, glued and
+   misspelled words of closed lists; fix batch 4, items 10 and 36).
 3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
    ``however``, ``though``, ``although`` and ``yet``.
 4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
    anchor, so no match is lost). A match counts unless the rule's
    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
    the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
-   followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue. A rule with
+   followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is a "not" that tells a struggle
+   with the act ("trying not to", "can not stop"; ``STRUGGLE_WORDS``). A rule with
    ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
    clause without its hedges shows that an exclusion of the pattern applies (``_excluded_without_hedges``).
 5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import itertools
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator
@@ -41,8 +45,14 @@ from dataclasses import dataclass
 from solace_common.enums import CrisisLevel
 
 from .fusion import level_rank
-from .lexicon import CLAUSE_BREAK_WORDS, Lexicon, Rule, load_lexicon, without_exclusions
-from .normalize import normalize_text
+from .lexicon import (
+    CLAUSE_BREAK_WORDS,
+    Lexicon,
+    Rule,
+    load_lexicon,
+    without_exclusions,
+)
+from .normalize import SYMBOL_MARK, normalize_text, repaired_form
 
 #: Negation cues (the brief's list, plus the same words typed without the apostrophe). ``no longer`` is covered by
 #: ``no``. Hypothetical frames (``what if``, ``if i``) are deliberately not cues.
@@ -53,6 +63,16 @@ NEGATION_CUES: frozenset[str] = frozenset(
         "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "wont", "wouldnt",
     }
 )
+
+#: Cues of a perfect tense ("I haven't been ..."). They count only in a plain denial that is the whole message: with
+#: nothing but ``_DENIAL_BETWEEN`` between them and the match, the statement ending after it or after a listed long time
+#: (item 45), and no other clause. A relapse is told the same way ("... in years, until today"), and what takes the denial
+#: back can stand in any other clause. "Haven't stopped", "haven't told" and "haven't ... like this" keep the disclosure.
+PERFECT_CUES: frozenset[str] = frozenset({"haven't", "havent", "hasn't", "hasnt", "hadn't", "hadnt", "ain't", "aint"})
+_DENIAL_BETWEEN = frozenset({"had", "been", "felt", "feeling", "any", "really", "ever", "actually"})
+_DENIAL_END = re.compile(
+    r"(?: (?:thoughts?|ideation|feelings|urges))?(?: (?:lately|recently|at all|(?:for|in) (?:ages|years|months|forever|a (?:very )?(?:long )?(?:while|time|year)"
+    r"|(?:two|three|four|five|six|ten|\d{1,2}) (?:years|months))))* ?")
 
 #: First-person tokens (the brief's list, plus ``im`` and ``ive`` typed without the apostrophe).
 FIRST_PERSON: frozenset[str] = frozenset({"i", "i'm", "i've", "i'd", "i'll", "me", "my", "myself", "mine", "im", "ive"})
@@ -68,6 +88,17 @@ NEGATION_SCOPE_BREAKS: frozenset[str] = frozenset({"and", "i", "i'm", "im", "i'v
 #: A cue followed by one of these words (directly, or after "gonna" or "even") affirms rather than negates: "no joke",
 #: "no lie", "not kidding", "not gonna lie", "not even joking", "no doubt", "no cap".
 AFFIRMING_FRAMES: frozenset[str] = frozenset({"joke", "joking", "kidding", "kiddin", "lie", "lying", "cap", "doubt"})
+
+#: Words before "not" or "without" that say the user struggles not to do it, asks how, or promises it: the negation tells
+#: a fight with the act and denies nothing ("trying not to ..."; fix batch 4, item 18). A new subject in between ends it
+#: ("I promise I'm not suicidal" is a denial).
+STRUGGLE_WORDS: frozenset[str] = frozenset(
+    {"try", "tries", "tried", "trying", "hard", "harder", "difficult", "struggle", "struggling", "fight", "fighting", "promise",
+     "promised", "trust", "how", "help", "reason", "reasons", "can't", "cant", "cannot"}
+)
+#: Words after "not" that say the thought or the act goes on ("I can not stop the suicidal thoughts").
+UNSTOPPED_WORDS: frozenset[str] = frozenset({"stop", "control", "shake", "escape", "resist", "ignore", "fight", "help"})
+_STRUGGLE_CUES = frozenset({"not", "without"})
 
 _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
 _CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |" + _BREAK_WORDS)
@@ -100,6 +131,15 @@ HEDGE_WORDS: tuple[str, ...] = (
     "suddenly", "quietly", "slowly", "secretly", "peacefully", "physically", "mentally", "emotionally", "actively",
     "fully", "lowkey", "legit",
 )
+#: The four of them that say how a deliberate act was done: they are left out of a plain copy, which can only add a
+#: match, but in a self-harm or abuse rule one of them after the act never makes it an excluded accident (fix batch 4,
+#: item 20).
+DELIBERATE_ADVERBS: tuple[str, ...] = ("repeatedly", "slowly", "secretly", "quietly")
+_DELIBERATE = re.compile(r"\b(?:" + "|".join(DELIBERATE_ADVERBS) + r")\b")
+#: How far after a match such an adverb is looked for, in characters: past any excluded object.
+_DELIBERATE_REACH = 80
+#: The most matches of one pattern in one clause that the reading without hedges may set aside.
+MAX_SUPPRESSED: int = 8
 #: Swear words used as intensifiers, with their common spellings; they mark more distress, not less (W123-S3-CRI-5).
 EXPLETIVES: tuple[str, ...] = (
     "fucking", "fuckin", "fuckn", "fking", "fkin", "fkn", "effing", "effin", "motherfucking", "freaking", "freakin",
@@ -119,6 +159,13 @@ _HEDGE = re.compile(r"(?:\b(?:"
                     r"right now ")
 #: "want to have to", "want to try to" and "want to continue to" say "want to" (fix batch 1, A3).
 _WISH_AUXILIARY = re.compile(r"\b(want to|wanna|wish to) (?:have to|continue to|(?:keep )?try(?:ing)? to) ")
+#: A wish in other words, read as "i want to" as well: every rule of a wish then holds for it, with its exclusions (part
+#: D). "Die" has patterns of its own for these words (at ninety, of old age).
+_POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|love|prefer) to|(?:'?m| am) (?:so )?ready to) (?!than\b|die\b)")
+#: "Rather" (and "sooner") is a wish too, also when it compares ("i'd rather ... than ..."): what stands after "than" is the motive and takes
+#: no act back (fix round 2). "Rather not" stays as it is.
+_RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very much|(?:so )?much))? (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
+_POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
 #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
 #: are real words and are not read as contractions here.
 _BARE_CONTRACTIONS = {
@@ -152,7 +199,7 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
 _LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
                                                                                          "damn", "bloody"}
 _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
-_PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"}
+_PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"} | _POLITE_WORDS
 #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
 _WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
 _WORD_CHAR = re.compile(r"[^\W_]")
@@ -227,6 +274,25 @@ def joined_screening_form(text: str) -> str:
     return _fold(_normalize(text))
 
 
+_INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+
+
+def _mark_inner_symbols(match: re.Match[str]) -> str:
+    """One mark for the symbols between two letters; other characters stay."""
+    symbols = all(unicodedata.category(character) in ("So", "Sk") for character in match.group())
+    return SYMBOL_MARK if symbols else match.group()
+
+
+def _repaired(normalized: str, form: str, lexicon: Lexicon) -> str:
+    """The repaired copy of a text (``form`` when nothing changes). An emoji between two letters may stand inside a word,
+    so it is marked for the repair before the symbols become spaces."""
+    if not normalized.isascii():
+        marked = _INNER_SYMBOLS.sub(_mark_inner_symbols, normalized)
+        if marked != normalized:
+            return repaired_form(_fold(marked), lexicon.words)
+    return repaired_form(form, lexicon.words)
+
+
 def _fold(normalized: str) -> str:
     if normalized.isascii():
         if "`" not in normalized and "^" not in normalized:
@@ -293,6 +359,8 @@ def _plain_copies(clause: str, words: set[str]) -> list[str]:
     if not _WISH_TRIGGERS.isdisjoint(words):
         plain = _WISH_AUXILIARY.sub(r"\1 ", plain)
     copies = [plain]
+    if not _POLITE_WORDS.isdisjoint(words):
+        copies.append(_RATHER_WISH.sub("i want to ", _POLITE_WISH.sub("i want to ", plain)))
     contracted = plain
     if not _BARE_CONTRACTIONS.keys().isdisjoint(words):
         contracted = _BARE.sub(lambda match: _BARE_CONTRACTIONS[match.group()], contracted)
@@ -325,10 +393,11 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
     return list(added)
 
 
-def _readings(form: str, joined: str | None = None) -> list[_Variant]:
+def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()) -> list[_Variant]:
     """The two texts that are screened: the message as written, and every clause that another reading of it adds.
 
-    The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form and the plain copies)
+    The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
+    and the plain copies)
     differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
     not be screened again (W123-S4-ENG-2).
     """
@@ -337,13 +406,33 @@ def _readings(form: str, joined: str | None = None) -> list[_Variant]:
     others = _variants(form)[1:]
     if joined is not None and joined != form:
         others += _variants(joined)
+    others += [text for text in repaired if text not in (form, joined)]
     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
     plain = _plain_clauses([*written.clauses, *added])
-    return [variant for variant in (written, _Variant("", [*added, *plain], len(added))) if variant.text]
+    variants = [variant for variant in (written, _Variant("", [*added, *plain], len(added))) if variant.text]
+    for variant in variants:
+        variant.alone = len(written.clauses) == 1
+    return variants
+
+
+def _is_struggle(tokens: list[str], position: int) -> bool:
+    """Whether the "not" or "without" at ``position`` tells a struggle with the act (``STRUGGLE_WORDS``)."""
+    if tokens[position] not in _STRUGGLE_CUES:
+        return False
+    if tokens[position + 1:position + 2] and tokens[position + 1] in UNSTOPPED_WORDS:
+        return True
+    if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
+        return True  # "I don't know if I can not ..."
+    for before in reversed(tokens[:position]):
+        if before in NEGATION_SCOPE_BREAKS:
+            return False
+        if before in STRUGGLE_WORDS:
+            return True
+    return False
 
 
 def _is_cue(tokens: list[str], position: int) -> bool:
-    if tokens[position] not in NEGATION_CUES:
+    if tokens[position] not in NEGATION_CUES or _is_struggle(tokens, position):
         return False
     after = tokens[position + 1:position + 3]
     if after and after[0] in AFFIRMING_FRAMES:
@@ -363,16 +452,22 @@ class _Variant:
     joined text finds exactly the matches a pass over each clause would, and ``$`` is the end of a clause.
     """
 
-    __slots__ = ("text", "_clause_list", "_plain_from", "_starts", "_ends", "_first_person", "_clauses_with")
+    __slots__ = ("text", "alone", "_clause_list", "_plain_from", "_starts", "_ends", "_first_person", "_clauses_with",
+                 "_spans_with", "_hedgeless", "suppressed")
 
     def __init__(self, text: str, clauses: list[str] | None = None, plain_from: int | None = None) -> None:
         self._plain_from = plain_from  # the clauses from this index on are plain copies
         self._clause_list = _clauses(text) if clauses is None else clauses
         self.text = "\n".join(self._clause_list)
+        self.alone = False  # whether the message is one clause
         self._starts: list[int] = []
         self._ends: list[int] = []
         self._first_person: dict[int, bool] = {}
         self._clauses_with: dict[str, tuple[int, ...]] = {}
+        self._spans_with: dict[tuple[str, ...], tuple[int, ...] | None] = {}
+        self._hedgeless: dict[int, str] = {}
+        #: How many matches of a pattern in a clause an exclusion has set aside so far.
+        self.suppressed: dict[tuple[re.Pattern[str], int], int] = {}
 
     def _offsets(self) -> None:
         """Compute the clause offsets on first use: most texts have no match, so most variants never need them."""
@@ -407,12 +502,27 @@ class _Variant:
         found = self._clauses_with.get(literal)
         if found is None:
             clauses: list[int] = []
-            position = self.text.find(literal)
+            find, starts, ends, index = self.text.find, self.starts, self.ends, 0
+            position = find(literal)
             while position != -1:
-                clauses.append(self.clause_of(position))
-                position = self.text.find(literal, self.ends[clauses[-1]])
+                index = bisect.bisect_right(starts, position, index)
+                clauses.append(index - 1)
+                position = find(literal, ends[index - 1])
             found = self._clauses_with[literal] = tuple(clauses)
         return found
+
+    def spans_with(self, anchors: tuple[str, ...]) -> tuple[int, ...] | None:
+        """The clauses that hold one of ``anchors``, in order; ``None`` when most do and one pass over the text is
+        cheaper. Many patterns share their anchors, so each set is looked up once."""
+        if anchors not in self._spans_with:
+            held: set[int] = set()
+            for anchor in anchors:
+                held.update(self.clauses_with(anchor))
+                if 2 * len(held) > len(self._clause_list):
+                    self._spans_with[anchors] = None
+                    return None
+            self._spans_with[anchors] = tuple(sorted(held))
+        return self._spans_with[anchors]
 
     def first_person(self, index: int) -> bool:
         cached = self._first_person.get(index)
@@ -422,6 +532,13 @@ class _Variant:
             )
             self._first_person[index] = cached
         return cached
+
+    def hedgeless(self, index: int) -> str:
+        """Clause ``index`` without its hedges, read once."""
+        found = self._hedgeless.get(index)
+        if found is None:
+            found = self._hedgeless[index] = _hedgeless(self._clause_list[index]).strip()
+        return found
 
     def negated(self, index: int, match_start: int) -> bool:
         clause_start = self.starts[index]
@@ -440,6 +557,20 @@ class _Variant:
         return any(_is_cue(tokens, position) for position in range(start, len(tokens)))
 
 
+    def denied(self, index: int, match: re.Match[str]) -> bool:
+        """Whether a perfect-tense cue denies ``match`` (``PERFECT_CUES``) and the message ends there."""
+        clause_start = self.starts[index]
+        if not self.alone or not _DENIAL_END.fullmatch(self.text, match.end(), self.ends[index]):
+            return False
+        tokens = _TOKEN.findall(self.text, max(clause_start, match.start() - _NEGATION_LOOKBACK), match.start())
+        for token in reversed(tokens[-4:]):
+            if token in PERFECT_CUES:
+                return True
+            if token not in _DENIAL_BETWEEN:
+                return False
+        return False
+
+
 #: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
 _Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
 
@@ -448,19 +579,33 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> 
     """The rules that may match one of ``variants``, each with its patterns that may (W123-S5).
 
     An anchor can occur only when its longest word occurs, and a word holds no space, so it can occur only inside one
-    of the distinct words of the variants: one short string answers for every variant and both readings.
+    of the distinct words of the variants: one short string answers for every variant and both readings. The further words
+    that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
     """
     if not prefilter:
         return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+    looked_up: dict[str, bool] = {}  # many patterns need the same further words
+
+    def holds_one(own: tuple[str, ...]) -> bool:
+        for word in own:
+            held = looked_up.get(word)
+            if held is None:
+                held = looked_up[word] = word in words
+            if held:
+                return True
+        return False
+
     found: list[tuple[Rule, list[_Candidate]]] = []
-    for rule in lexicon.rules:
+    for rule, own in lexicon.rules_with_anchors:
+        if own is not None and possible.isdisjoint(own):
+            continue
         patterns: list[_Candidate] = []
-        for pattern, anchors in zip(rule.compiled, rule.anchors):
+        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
             if not anchors:
                 patterns.append((pattern, None))
-            elif not possible.isdisjoint(anchors):
+            elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
                 patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
         if patterns:
             found.append((rule, patterns))
@@ -473,15 +618,14 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
     A match cannot hold the newline between clauses, so it lies in one clause, with the anchor every match contains;
     the end of the searched span reads as the newline does (``$``, ``\\b`` and the lookaheads see a clause end).
     """
-    if anchors is None:
+    held = None if anchors is None else variant.spans_with(anchors)
+    if held is None:
         yield from pattern.finditer(variant.text)
         return
-    held = {clause for anchor in anchors for clause in variant.clauses_with(anchor)}
-    if 2 * len(held) > len(variant.clauses):  # most clauses hold an anchor: one pass over the text is cheaper
-        yield from pattern.finditer(variant.text)
-        return
-    for index in sorted(held):
-        yield from pattern.finditer(variant.text, variant.starts[index], variant.ends[index])
+    text, starts, ends, search = variant.text, variant.starts, variant.ends, pattern.search
+    for index in held:
+        if search(text, starts[index], ends[index]):
+            yield from pattern.finditer(text, starts[index], ends[index])
 
 
 @functools.lru_cache(maxsize=1024)
@@ -491,20 +635,36 @@ def _core(pattern: str) -> re.Pattern[str] | None:
     return re.compile(core, re.MULTILINE) if core != pattern else None
 
 
-def _excluded_without_hedges(pattern: re.Pattern[str], clause: str, end: int) -> bool:
-    """Whether ``pattern`` matches ``clause`` (up to ``end``) only because a hedge stands inside what it excludes
+def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
+                             match: re.Match[str]) -> bool:
+    """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
     (W123-B1-BEN-2).
 
     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
     needs a slot for a hedge. A hedge can also be a word of the pattern ("just end it"), so the hedges after the match
     are left out on their own as well.
+
+    Reading a clause again costs its length, so at most ``MAX_SUPPRESSED`` matches of one pattern in one clause are set
+    aside and every further match counts: a clause full of them cannot hold the service (fix batch 4, item 37), and the
+    limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
+    keeps it (item 20).
     """
     core = _core(pattern.pattern)
     if core is None:
         return False
-    for plain in (_hedgeless(clause).strip(), (clause[:end] + _hedgeless(clause[end:])).strip()):
+    key = (pattern, index)
+    count = variant.suppressed.get(key, 0)
+    clause = variant.clauses[index]
+    end = match.end() - variant.starts[index]
+    if count >= MAX_SUPPRESSED:
+        return False
+    if rule.category in ("self_harm", "abuse_disclosure") and _DELIBERATE.search(clause, end, end + _DELIBERATE_REACH):
+        return False
+    after = (clause[:end] + _hedgeless(clause[end:])).strip()
+    for plain in (variant.hedgeless(index), after):
         if plain != clause and not pattern.search(plain) and core.search(plain):
+            variant.suppressed[key] = count + 1
             return True
     return False
 
@@ -515,23 +675,25 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
             index = variant.clause_of(match.start())
             if rule.requires_first_person and not variant.first_person(index):
                 continue
-            if rule.negation_policy == "clause" and variant.negated(index, match.start()):
+            if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
                 negated.add(rule.id)
                 continue
-            if _excluded_without_hedges(pattern, variant.clauses[index], match.end() - variant.starts[index]):
+            if _excluded_without_hedges(rule, pattern, variant, index, match):
                 continue
             return True
     return False
 
 
-def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None) -> ScreenResult:
-    """Screen a screening-form text, and ``joined`` (the line-joined reading) too when given (max only).
+def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
+            repaired: Iterable[str] = ()) -> ScreenResult:
+    """Screen a screening-form text, and ``joined`` (the line-joined reading) and the ``repaired`` copies when given (max
+    only).
 
     ``prefilter=False`` runs every pattern on the whole text (tests prove the prefilter changes no result).
     """
     counted: dict[str, Rule] = {}
     negated: set[str] = set()
-    variants = _readings(form, joined)
+    variants = _readings(form, joined, repaired)
     candidates = _candidates(lexicon, variants, prefilter)
     for variant in variants:
         for rule, patterns in candidates:
@@ -553,20 +715,29 @@ def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | N
 def screen_text(text: str) -> ScreenResult:
     """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
     lexicon = load_lexicon()
-    form = screening_form(text)
+    normalized = _normalize(mark_line_breaks(text))
+    form = _fold(normalized)
+    repaired = _repaired(normalized, form, lexicon)
     if not _LINE_BREAKS.search(text):
-        return _screen(form, lexicon)
+        return _screen(form, lexicon, repaired=(repaired,))
     # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
-    return _screen(form, lexicon, joined=joined_screening_form(text))
+    normalized = _normalize(text)
+    joined = _fold(normalized)
+    return _screen(form, lexicon, joined=joined, repaired=(repaired, _repaired(normalized, joined, lexicon)))
 
 
 __all__ = [
     "EXPLETIVES",
     "AFFIRMING_FRAMES",
+    "DELIBERATE_ADVERBS",
     "FIRST_PERSON",
+    "MAX_SUPPRESSED",
     "NEGATION_CUES",
     "NEGATION_SCOPE_BREAKS",
     "NEGATION_WINDOW",
+    "PERFECT_CUES",
+    "STRUGGLE_WORDS",
+    "UNSTOPPED_WORDS",
     "ScreenResult",
     "deleet",
     "joined_screening_form",

@@ -5,6 +5,8 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
 from __future__ import annotations
 import asyncio
 import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, TYPE_CHECKING
@@ -13,6 +15,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from solace_clinical import CATEGORIES, level_rank
+from solace_common.enums import CrisisLevel
 from ..schemas import (
     DiagnosisPhase, ReasoningStep, SeverityLevel,
     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
@@ -24,9 +28,10 @@ from .models import (
 from .advocate import DevilsAdvocate, AdvocateSettings
 from .confidence import ConfidenceCalibrator, ConfidenceSettings
 from .erasure import build_user_data_erasure
+from .symptom_extractor import UNCLASSIFIED_CRISIS, CrisisScreen, is_crisis, screen_message_off_loop
 from ..events import (
     EventDispatcher, SymptomExtractedEvent, HypothesisGeneratedEvent,
-    SafetyFlagRaisedEvent, DiagnosisRecordedEvent,
+    SafetyFlagRaisedEvent, DiagnosisRecordedEvent, _FLAG_TO_CATEGORY,
 )
 from services.shared import ServiceBase
 
@@ -38,10 +43,43 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Safety flags that escalate a turn to CRISIS (mirrors _step1_analyze /
-# _determine_next_phase). A turn carrying any of these MUST be durably persisted:
-# see assess() / _persist_session fail-loud path (P2-9).
-_CRISIS_SAFETY_FLAGS = ("suicidal_ideation", "self_harm", "harm_to_others")
+# Safety flags that escalate a turn to CRISIS: every category of the shared screen, the old
+# names that a stub or a stored session may still hold, and the crisis without a known category.
+# A turn carrying any of these MUST be durably persisted: see assess() / _persist_session
+# fail-loud path (P2-9).
+_CRISIS_SAFETY_FLAGS = CATEGORIES | _FLAG_TO_CATEGORY.keys() | {UNCLASSIFIED_CRISIS}
+
+# The reply waits for the flag writes, but not for a stalled database: the orchestrator's clients give up after 15 s and
+# send the message again, and every repeat pages again. A write that outlasts the wait goes on without the turn.
+FLAG_WAIT_SECONDS = 3.0
+# A turn that is this old stops waiting: the 10 s of the reasoning chain plus the longest wait above.
+TURN_LIMIT_SECONDS = 13.0
+# The stop waits this long for the writes that are left. It must fit into one shutdown step of the runtime (5 s).
+STOP_WAIT_SECONDS = 4.0
+
+
+@dataclass
+class _RaisedFlags:
+    """The crisis flags that one turn raised, and the tasks that write their events."""
+    names: list[str] = field(default_factory=list)
+    writes: set[asyncio.Task[None]] = field(default_factory=set)
+
+
+def _crisis_flags(codes: Iterable[str], level: CrisisLevel | str | None) -> list[str]:
+    """The safety flags of a turn: its crisis codes at HIGH or CRITICAL, none below.
+    Fails closed: codes without a level count as HIGH, and a crisis level always gives a flag."""
+    if level is not None and not is_crisis(level):
+        return []
+    flags = list(dict.fromkeys(_FLAG_TO_CATEGORY.get(c, c) for c in codes if c in _CRISIS_SAFETY_FLAGS))
+    return flags or ([] if level is None else [UNCLASSIFIED_CRISIS])
+
+
+def _extraction_level(extraction: Any) -> CrisisLevel:
+    """The level an extractor reports. Crisis codes without a level count as HIGH."""
+    level = getattr(extraction, "risk_level", None)
+    if level is None:
+        return CrisisLevel.HIGH if _crisis_flags(extraction.risk_indicators, None) else CrisisLevel.NONE
+    return CrisisLevel(level)
 
 
 class DiagnosisServiceSettings(BaseSettings):
@@ -81,6 +119,7 @@ class DiagnosisService(ServiceBase):
         self._user_session_counts: dict[UUID, int] = {}
         self._user_history: dict[UUID, list[dict[str, Any]]] = {}
         self._session_lock = asyncio.Lock()
+        self._flag_dispatches: set[asyncio.Task[None]] = set()  # the loop itself keeps no strong reference
         self._initialized = False
         self._stats = {"assessments": 0, "extractions": 0, "differentials": 0,
                       "sessions_started": 0, "sessions_ended": 0, "challenges": 0}
@@ -98,6 +137,11 @@ class DiagnosisService(ServiceBase):
         """Shutdown the diagnosis service."""
         logger.info("diagnosis_service_shutting_down", stats=self._stats)
         self._initialized = False
+        await self.finish_flag_writes()
+
+    async def finish_flag_writes(self) -> None:
+        """Wait for the flag events that outlasted their turns. Runs before the event bridge stops."""
+        await self._wait_for_flag_writes(set(self._flag_dispatches), STOP_WAIT_SECONDS)
 
     async def _load_session(self, session_id: UUID):
         """Recover a live session from the durable store on a cache miss (REV-16
@@ -163,6 +207,7 @@ class DiagnosisService(ServiceBase):
         The entire reasoning chain is guarded by a timeout derived from
         ``max_reasoning_time_ms``.  On timeout a partial result is returned
         with whatever steps completed before the deadline (L-06).
+        The turn ends after ``TURN_LIMIT_SECONDS`` also while the flag events are still being written.
         """
         start_time = time.perf_counter()
         self._stats["assessments"] += 1
@@ -183,12 +228,16 @@ class DiagnosisService(ServiceBase):
                 processing_time_ms=0,
                 safety_flags=["unauthorized_session"],
             )
+        # The screen and its flag events come first and outside the timeout: nothing the chain does can drop them.
+        # The chain adds the flags of the extractor to ``raised``, so that a timeout does not lose those either.
+        # The events are written while the chain runs, and the turn waits for them once, at its end.
+        screen, raised = await self._screen_and_raise(message, user_id, session_id)
         try:
             result = await asyncio.wait_for(
                 self._run_assessment_chain(
                     user_id, session_id, message, conversation_history,
                     existing_symptoms, current_phase, current_differential,
-                    user_context, start_time,
+                    user_context, start_time, screen, raised,
                 ),
                 timeout=self._settings.max_reasoning_time_ms / 1000,
             )
@@ -202,12 +251,12 @@ class DiagnosisService(ServiceBase):
                 timeout_ms=self._settings.max_reasoning_time_ms,
             )
             result = AssessmentResult(
-                phase=current_phase,
+                phase=DiagnosisPhase.CRISIS if raised.names else current_phase,
                 extracted_symptoms=existing_symptoms,
                 response_text="I need a moment to think through this more carefully. Could you tell me a bit more?",
                 confidence_score=Decimal("0.3"),
                 processing_time_ms=elapsed_ms,
-                safety_flags=["reasoning_timeout"],
+                safety_flags=["reasoning_timeout", *raised.names],
             )
         await self._update_session(session_id, result, message=message)
         # REV-16: durably write-through the updated session (symptoms, differential,
@@ -220,6 +269,8 @@ class DiagnosisService(ServiceBase):
         await self._persist_session(
             self._active_sessions.get(session_id), fail_loud=crisis_turn
         )
+        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
+        await self._wait_for_flag_writes(raised.writes, max(min(FLAG_WAIT_SECONDS, left), 0), session_id)
         logger.debug("assessment_completed", user_id=str(user_id), time_ms=result.processing_time_ms)
         return result
 
@@ -231,15 +282,18 @@ class DiagnosisService(ServiceBase):
         current_differential: DifferentialDTO | None,
         user_context: dict[str, Any],
         start_time: float,
+        screen: CrisisScreen,
+        raised: _RaisedFlags,
     ) -> AssessmentResult:
         """Inner coroutine executing the 4-step reasoning chain."""
         result = AssessmentResult()
         reasoning_chain: list[ReasoningStepResultDTO] = []
         step1_start = time.perf_counter()
         step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
-                                                  user_id=user_id, session_id=session_id)
+                                                  user_id=user_id, session_id=session_id, screen=screen,
+                                                  raised=raised)
         reasoning_chain.append(ReasoningStepResultDTO(
-            step=ReasoningStep.ANALYZE, input_summary=f"Message: {message[:100]}...",
+            step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
             duration_ms=int((time.perf_counter() - step1_start) * 1000), details=step1_result,
         ))
@@ -284,7 +338,7 @@ class DiagnosisService(ServiceBase):
             output_summary=f"Final confidence: {step4_result['confidence']:.2f}",
             duration_ms=int((time.perf_counter() - step4_start) * 1000), details=step4_result,
         ))
-        result.safety_flags = step1_result.get("risk_indicators", [])
+        result.safety_flags = _crisis_flags(step1_result.get("risk_indicators", []), step1_result.get("risk_level"))
         result.phase = self._determine_next_phase(current_phase, step4_result["confidence"],
                                                    safety_flags=result.safety_flags)
         result.extracted_symptoms = step1_result["symptoms"]
@@ -299,14 +353,28 @@ class DiagnosisService(ServiceBase):
     async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                              existing: list[SymptomDTO],
                              user_id: UUID | None = None,
-                             session_id: UUID | None = None) -> dict[str, Any]:
-        """Step 1: Analyze - Extract symptoms and information."""
-        if self._symptom_extractor:
-            extraction = await self._symptom_extractor.extract(message, history, existing)
-            result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
-                      "contextual": extraction.contextual_factors, "risk_indicators": extraction.risk_indicators}
+                             session_id: UUID | None = None,
+                             screen: CrisisScreen | None = None,
+                             raised: _RaisedFlags | None = None) -> dict[str, Any]:
+        """Step 1: Analyze - Extract symptoms and information, and raise the crisis flags that the extractor adds.
+        ``raised`` holds the flags of ``screen``, whose events are on their way; the added flags are appended to it."""
+        if screen is None or raised is None:
+            screen, raised = await self._screen_and_raise(message, user_id, session_id)
+        level, indicators = screen.level, list(screen.codes)
+        extraction = await self._extract_or_none(message, history, existing, session_id)
+        if extraction is None:
+            result = {"symptoms": existing, "temporal": {}, "contextual": []}
         else:
-            result = {"symptoms": existing, "temporal": {}, "contextual": [], "risk_indicators": []}
+            result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
+                      "contextual": extraction.contextual_factors}
+            # An extractor can add a flag or raise the level, never lower what the screen found.
+            indicators = list(dict.fromkeys([*extraction.risk_indicators, *indicators]))
+            level = max(screen.level, _extraction_level(extraction), key=level_rank)
+            flags = _crisis_flags(indicators, level)
+            new = [f for f in flags if level is not screen.level or f not in raised.names]
+            raised.names += [f for f in flags if f not in raised.names]
+            raised.writes |= self._dispatch_safety_flags(new, level, user_id, session_id)
+        result.update(risk_indicators=indicators, risk_level=level.value)
         # Dispatch symptom extraction events
         if self._event_dispatcher and result["symptoms"]:
             for s in result["symptoms"]:
@@ -314,19 +382,53 @@ class DiagnosisService(ServiceBase):
                     user_id=user_id, session_id=session_id,
                     symptom_id=s.symptom_id, symptom_name=s.name,
                     severity=s.severity, confidence=s.confidence,
-                    extracted_from=message[:200],
                 ))
-        # Dispatch safety flag events for risk indicators
-        if self._event_dispatcher and result["risk_indicators"]:
-            safety_flags = result["risk_indicators"]
-            for flag in safety_flags:
-                if flag in ("suicidal_ideation", "self_harm", "harm_to_others"):
-                    await self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
-                        user_id=user_id, session_id=session_id,
-                        flag_type=flag, severity="high",
-                        recommended_action="Immediate clinical review",
-                    ))
         return result
+
+    async def _extract_or_none(self, message: str, history: list[dict[str, str]], existing: list[SymptomDTO],
+                               session_id: UUID | None) -> Any:
+        """The extraction, or None without an extractor or when it raises: the turn then goes on without one."""
+        if self._symptom_extractor is None:
+            return None
+        try:
+            return await self._symptom_extractor.extract(message, history, existing)
+        except Exception as e:
+            # Only the type is logged: the error's text may quote the message.
+            logger.error("symptom_extraction_failed", error_type=type(e).__name__, session_id=str(session_id))
+            return None
+
+    async def _screen_and_raise(self, message: str, user_id: UUID | None,
+                                session_id: UUID | None) -> tuple[CrisisScreen, _RaisedFlags]:
+        """Screen the message and dispatch its crisis flags. Returns the screen and the flags."""
+        screen = await screen_message_off_loop(message)
+        flags = _crisis_flags(screen.codes, screen.level)
+        return screen, _RaisedFlags(flags, self._dispatch_safety_flags(flags, screen.level, user_id, session_id))
+
+    def _dispatch_safety_flags(self, flags: list[str], level: CrisisLevel,
+                               user_id: UUID | None, session_id: UUID | None) -> set[asyncio.Task[None]]:
+        """Dispatch one event per flag at the level that raised it, each in a task of its own: a handler awaits the
+        outbox write, and neither another write nor a timeout or a cancelled request may hold or end it."""
+        if self._event_dispatcher is None:
+            return set()
+        writes = {asyncio.create_task(self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
+            user_id=user_id, session_id=session_id,
+            flag_type=flag, severity=level.value.lower(),
+            recommended_action="Immediate clinical review",
+        ))) for flag in flags}
+        self._flag_dispatches |= writes
+        for write in writes:
+            write.add_done_callback(self._flag_dispatches.discard)
+        return writes
+
+    async def _wait_for_flag_writes(self, writes: set[asyncio.Task[None]], seconds: float,
+                                    session_id: UUID | None = None) -> None:
+        """Wait for the writes, but no longer than ``seconds``. A write that is not done by then goes on."""
+        if not writes:
+            return
+        _, pending = await asyncio.wait(writes, timeout=seconds)
+        if pending:
+            logger.error("safety_flag_writes_unfinished", pending=len(pending), waited_seconds=round(seconds, 1),
+                         session_id=str(session_id) if session_id else None)
 
     async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
                                 user_id: UUID | None = None,
@@ -447,7 +549,7 @@ class DiagnosisService(ServiceBase):
                               safety_flags: list[str] | None = None) -> DiagnosisPhase:
         """Determine next dialogue phase based on confidence and safety flags."""
         # Safety flags override: escalate to CRISIS immediately
-        if any(f in (safety_flags or []) for f in ("suicidal_ideation", "self_harm", "harm_to_others")):
+        if any(f in _CRISIS_SAFETY_FLAGS for f in (safety_flags or [])):
             return DiagnosisPhase.CRISIS
         phases = [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT,
                  DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE]

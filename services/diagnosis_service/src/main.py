@@ -9,6 +9,7 @@ service on top of them. The reasoning knobs live in one place, ``DiagnosisServic
 (``DIAGNOSIS_SERVICE_*``).
 """
 from __future__ import annotations
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from fastapi import FastAPI
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_clinical.lexicon import load_lexicon
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -117,6 +119,10 @@ async def build_diagnosis_components(
             "postgres", "diagnosis repository requires Postgres in strict environments"
         )
 
+    # The crisis screen reads this lexicon on every message. Loading it is slow, so it happens here, once and off the
+    # event loop. A broken lexicon raises and stops the start in every environment.
+    await asyncio.to_thread(load_lexicon)
+
     llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
     await llm_client.initialize()
 
@@ -194,6 +200,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             components.event_dispatcher.subscribe_all(bridge.bridge_event)
             app.state.event_bridge = bridge
             runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
+            # The runtime stops in reverse order, so the bridge stops before the service. The flag events that
+            # outlasted their turns are therefore written in a step of their own, before that.
+            runtime.register_shutdown("diagnosis_flag_writes", components.service.finish_flag_writes)
             logger.info("diagnosis_kafka_bridge_started")
         logger.info("diagnosis_service_started", environment=settings.environment)
         yield

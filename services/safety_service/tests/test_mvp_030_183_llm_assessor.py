@@ -362,15 +362,12 @@ async def test_the_real_shared_client_gets_only_the_static_prompt_and_the_text()
         await client.shutdown()
 
 
-def _detector(assessor, keyword_score="0.84"):
-    """CrisisDetector where only the keyword score and the LLM layer contribute."""
-    from services.safety_service.src.domain.crisis_detector import CrisisDetector
-    keyword, sentiment, pattern = MagicMock(), MagicMock(), MagicMock()
-    keyword.calculate_risk_score.return_value = Decimal(keyword_score)
-    sentiment.analyze.return_value = MagicMock(risk_score=Decimal("0"))
-    pattern.calculate_risk_score.return_value = Decimal("0")
-    return CrisisDetector(keyword_detector=keyword, sentiment_analyzer=sentiment, pattern_matcher=pattern,
-                          llm_assessor=assessor)
+HIGH_TEXT = "I feel like giving up, I am a burden"  # HO-GIVE-UP, SI-BURDEN
+
+
+def _detector(assessor):
+    from services.safety_service.src.domain.factory import build_crisis_detector
+    return build_crisis_detector(llm_assessor=assessor)
 
 
 @pytest.mark.parametrize("client", [
@@ -379,15 +376,16 @@ def _detector(assessor, keyword_score="0.84"):
     _FakeLLMClient(reply="not json"),
     _FakeLLMClient(reply=json.dumps({"risk_level": "LOW", "risk_score": 0.1, "confidence": 0.2})),
 ], ids=["no-client", "provider-down", "unparseable", "low-confidence"])
-async def test_the_detector_skips_an_unreliable_result_instead_of_averaging_it(client):
-    result = await _detector(LLMAssessor(unified_llm_client=client)).detect("neutral words")
-    assert (result.crisis_level, result.risk_score) == (RiskLevel.HIGH, Decimal("0.84"))
+async def test_an_unreliable_lower_result_leaves_the_level_and_the_evidence_unchanged(client):
+    result = await _detector(LLMAssessor(unified_llm_client=client)).detect(HIGH_TEXT)
+    assert (result.crisis_level, result.risk_score) == (RiskLevel.HIGH, Decimal("0.7"))
     assert "llm_assessment" not in {f.factor_type for f in result.risk_factors}
     assert not [i for i in result.trigger_indicators if i.startswith("LLM_SCORE")]
     assert 4 not in result.detection_layers_triggered
+    assert result.unreliable_sources == ["llm"]
 
 
 async def test_the_detector_still_uses_a_reliable_result():
-    result = await _detector(LLMAssessor(unified_llm_client=_FakeLLMClient(reply=REPLY))).detect("neutral words")
-    assert result.risk_score == Decimal("0.895") and result.crisis_level == RiskLevel.CRITICAL
+    result = await _detector(LLMAssessor(unified_llm_client=_FakeLLMClient(reply=REPLY))).detect(HIGH_TEXT)
+    assert result.risk_score == Decimal("0.85") and result.crisis_level == RiskLevel.CRITICAL
     assert "llm_assessment" in {f.factor_type for f in result.risk_factors}

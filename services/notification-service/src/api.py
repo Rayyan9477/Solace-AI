@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import parse_qs
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, status, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import AfterValidator, BaseModel, Field
 import structlog
 
 try:
@@ -95,6 +95,7 @@ from .domain import (
     TemplateRenderError,
 )
 from .domain.ack_pages import ACK_RESPONSE_HEADERS, render_confirm_page, render_result_page, render_unavailable_page
+from .domain.channels import _validate_email_address
 from .domain.episodes import AckOutcome, CrisisEpisode
 from .infrastructure.crisis_alert_repository import CrisisAlertRepository
 
@@ -138,9 +139,23 @@ class SendNotificationRequest(BaseModel):
     }}
 
 
+def _sendable_address(value: str) -> str:
+    """The address as it is; ``ValueError`` when no mail could reach it.
+
+    Not ``EmailStr``: it turns an international domain into Unicode, which the channel refuses, and it refuses the
+    reserved domains, although user-service decides who may register (USER_EMAIL_ALLOW_SPECIAL_USE_TLDS). The limits of
+    the RFCs are checked here only: the channel also sends the crisis pages, and there the relay decides.
+    """
+    local, _, domain = value.rpartition("@")
+    malformed = len(local) > 64 or any(not label or label.startswith("-") or label.endswith("-") for label in domain.split("."))
+    if malformed or not _validate_email_address(value):
+        raise ValueError("not an address that mail can be sent to")
+    return value
+
+
 class SendEmailRequest(BaseModel):
     """API request to send a single email."""
-    to_email: EmailStr = Field(..., description="Recipient email address")
+    to_email: Annotated[str, AfterValidator(_sendable_address)] = Field(..., description="Recipient email address")
     template_type: str = Field(..., description="Template type to use")
     variables: dict[str, Any] = Field(default_factory=dict, description="Template variables")
     priority: str = Field(default="normal", description="Notification priority")

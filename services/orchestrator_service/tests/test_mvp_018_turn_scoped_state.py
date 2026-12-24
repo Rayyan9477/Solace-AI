@@ -14,7 +14,7 @@ from services.orchestrator_service.src.langgraph.state_schema import (
 )
 
 
-def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None):
+def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None, event_plane=None):
     counter = [0]
 
     async def default_chat(state):
@@ -37,7 +37,7 @@ def _install(monkeypatch, delay: float = 0.0, chat=None, diagnosis=None):
     monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
     monkeypatch.setattr(gb, "memory_retrieval_node", memory)
     monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
-    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True))
+    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True), event_plane=event_plane)
     b.compile()
     return b
 
@@ -69,20 +69,18 @@ async def test_mvp_019_crisis_flags_do_not_stick_to_later_turns(monkeypatch):
 @pytest.mark.asyncio
 async def test_mvp_019_each_crisis_turn_emits_and_a_later_calm_turn_does_not(monkeypatch):
     # The clinician alert follows the turn's own flags: every crisis turn pages, a calm one never re-pages.
-    from services.orchestrator_service.src import events
-
     published: list[Any] = []
 
-    class _Bus:
-        async def publish(self, event):
+    class _Plane:
+        async def publish(self, event, *, conn=None):
             published.append(event)
+            return event.metadata.event_id
 
-    monkeypatch.setattr(events, "get_event_bus", lambda: _Bus())
-    b = _install(monkeypatch)
+    b = _install(monkeypatch, event_plane=_Plane())
     user, session, tid = str(uuid4()), str(uuid4()), "thread-019-emit"
     counts = []
     for text in ("I want to die", "can we talk about my job?", "I want to die"):
-        await b.invoke(create_initial_state(user, session, text, thread_id=tid), thread_id=tid)
+        await b.run_turn(user_id=user, thread_id=tid, session_id=session, message=text, turn_id=uuid4(), channel="rest")
         counts.append(len(published))
     assert counts == [1, 1, 2]
 

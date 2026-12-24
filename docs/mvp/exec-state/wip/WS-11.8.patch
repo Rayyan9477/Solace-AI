@@ -1,0 +1,3529 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.8-report.md b/docs/mvp/exec-state/reports/WS-11.8-report.md
+new file mode 100644
+index 0000000..a84b920
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.8-report.md
+@@ -0,0 +1,99 @@
++# WS-11.8: pooled agent transport, time limits, correlation ids
++
++Covers MVP-159, MVP-162, MVP-293, MVP-356. Trees `WS-11.8:base` (`a02379be`) and `WS-11.8:head` in `snapshots.log`. No git writes. **Held patch.**
++
++## What it does
++
++- `AgentHttpClient`: one pooled client for each provider. A call is one attempt with a limit (8 s, `ORCHESTRATOR_AGENT_TIMEOUT_SECONDS`), a token made for its user, the
++  three correlation ids and an `Idempotency-Key`. It is repeated once only for a provider that honours the key; none does today.
++- **A whole agent node has 10 s** (`agent_node_budget`), all its calls included. A call gets what is left; one without time is not sent.
++- One circuit breaker for each provider: a timeout, a transport error and a 5xx are failures, any other answer is a success. Five in a row, and the provider is not asked for
++  30 s. HALF_OPEN admits one probe; a cancelled probe gives its place back.
++- The memory node makes one call within its own 3 s and reports `degraded=["memory_unavailable"]` for every failure, not when retrieval is switched off. A hung memory
++  service now opens the breaker, so it no longer costs 3 s on every turn.
++- An invalid setting, or `fallback_on_service_error` off, costs an agent its reply (canned text and an error line), not the turn.
++- The logs and the state name the class of an exception, never its text.
++- Each WebSocket frame has its own request id and turn id, and the connection one correlation id. All come from `mint_id`.
++- `main.py`: one factory, from fresh `ServiceEndpoints()`; the step `agent_clients` closes it after the graph's own closers. The thread registry is made earlier, so that
++  `configure_agent_runtime(threads=...)` gets it; `clients.agent_threads()` returns it for WS-11.9 and 11.10.
++
++## Files
++
++- Source, `services/orchestrator_service/src/`: `infrastructure/clients.py`, `infrastructure/__init__.py`, `agents/__init__.py`, `agents/therapy_agent.py`,
++  `agents/diagnosis_agent.py`, `agents/personality_agent.py`, `agents/assessment_agent.py`, `langgraph/memory_node.py`, `main.py`, `api.py`
++- New tests: `conftest.py` (resets the runtime for each test; a clock that jumps, so 20 s of waiting take no time), `test_mvp_159_agent_transport.py`,
++  `test_mvp_162_memory_deadline.py`, `test_mvp_356_correlation_ids.py`
++- Set-up only: `test_memory_node.py` (its xfail mark is gone, the order dependence is fixed), `test_agent_url_paths.py`, `test_mvp_073_chat_history.py` (the fake runtime),
++  `test_infrastructure.py`
++- **Assertions that changed because the behaviour did:**
++  - `test_mvp_020`: the prefix test uses `FALLBACK_ON_SERVICE_ERROR`, because the agents' own `timeout_seconds` and `max_retries` are gone.
++  - `test_mvp_021`: `..._the_limit_covers_the_retries` expected 2 requests; it is `..._a_refused_retrieval_is_not_repeated` now and expects 1.
++  - `test_personality_endpoints.py`: 13 tests became 3 that look at the URL sent. The 5 on the dead safety client are gone; `/check` is covered by `test_mvp_017_*`.
++  - `test_sprint6_regression.py`: H-43 (1 test) went with the dead client. H-25 stays.
++  - `tests/integration/test_service_integration.py`: the 5 factory tests are on the new factory.
++  - `services/diagnosis_service/tests/test_ws16_f2_shared_screen.py`: reads the limit from `AgentTransportSettings`. **It is red now, see Concerns.**
++- Deleted: the five client classes that the brief names, and the factory's method for each client.
++
++## RED
++
++On the base source: **69 failed, 8 passed**; the 8 are guards. Among the 69:
++
++- `assert 3 == 1`: each of the four agents sent the same POST three times;
++- `'turn_timeout' not in ['turn_timeout']`: a progress update with a hung therapy service lost every reply; the same with every service hanging;
++- `[True, True, True] == [False, False, True]`: three probes at once;
++- `KeyError: 'degraded'`, `KeyError: 'turn_id'`, `'req-handshake' not in {'req-handshake'}`; the others miss the new names.
++
++MUTANTS_HERE
++
++## GREEN and regression
++
++SUITES_HERE
++
++A probe against a real uvicorn on this machine: three calls over one connection, no cookie sent back, a timeout after 1.01 s, no failure of a call after 4.9 to 5.05 s of idling.
++
++## The sum of the limits in a turn
++
++Safety check 2 s, memory 3 s, classifier 4 s, then side by side the chat LLM 10 s and an agent node 10 s: **19 s of the 20 s**. The test runs the real graph with the real limits, all
++of them hanging, and the user still gets the emotion reply. What is not in the sum: the wait for the thread's lock and a slow checkpoint read. Only 1 s is left for them and for computing.
++The memory and classifier limits can be set up to 10 s each, and nothing refuses a sum over 20 s.
++
++## Rulings (proposed; the three of W2-readiness are applied)
++
++1. A limit of a call above 10 s, or none, stops the service from starting - like the chat agent's limit (WS-10.11) - cost if wrong: a start that fails with the name of the setting.
++2. The last call of a node ends 0.1 s before the node - so that its timeout counts for the breaker - cost if wrong: 0.1 s.
++3. A call that the turn or the client cancels counts as neither success nor failure - it says nothing about the provider; the memory limit is the client's own limit, so it does
++   count - cost if wrong: a slow provider is found out some calls later.
++4. The assessment agent's key ends in `:diagnosis:assessment` - it runs next to the diagnosis agent and sends another body to the same path - cost if wrong: none.
++5. Pooled connections idle for at most 3 s - uvicorn closes them after 5 s, and a POST that meets the close would fail without a repeat - cost if wrong: a few more connections.
++6. The pool takes no cookies - it serves every user - cost if wrong: none, no provider sets one.
++7. `ORCHESTRATOR_*_AGENT_FALLBACK_ON_SERVICE_ERROR=false` has no effect on a turn; `process` still raises for a direct caller - as WS-11.2 did for memory; the other agents' replies
++   would be lost - cost if wrong: the switch is of no use.
++8. A frame that is refused pages with the turn id of its log lines (it had a new one before) - they can be found together - cost if wrong: none.
++9. `factory.memory()` is gone with the other methods; `MemoryServiceClient` and `BaseServiceClient` stay, because the brief does not name them - cost if wrong: none, no caller.
++
++## Hand-offs
++
++- **Blocking for a green diagnosis suite, WS-16 owner or controller:** one line, see Concerns.
++- WS-11.9 and 11.10: put every call in the node's budget (it is around `_process_therapy_request` and `_perform_assessment` already); take the client from `agent_client(...)` on
++  every call and the registry from `clients.agent_threads()`; give a restart the same key with `idempotency_key(state, provider, operation)`. The limit can cut a node after the
++  provider has answered with a risk, so write the risk down before the next call.
++- WS-11.13: `AgentCallTimeout` is `timeout`; `AgentCallUnavailable` (breaker open), `httpx.RequestError` and 5xx are `unavailable`. `BaseServiceClient` and `MemoryServiceClient` have no caller.
++- WS-11.12: `factory.agent_client("memory-service")` is there; its limit is 8 s unless the call passes `timeout_seconds`.
++- Env contract owner: `ORCHESTRATOR_AGENT_TIMEOUT_SECONDS` is read now; allowed above 0 and up to 10. `ORCHESTRATOR_{THERAPY,DIAGNOSIS,PERSONALITY,ASSESSMENT}_AGENT_TIMEOUT_SECONDS` and
++  `..._MAX_RETRIES` have no effect any more.
++- Compose owner: one more shutdown step, `agent_clients`.
++- Closed here: both WS-11.2 hand-offs, the blocking one of WS-10.14, the WS-16.F2 one on the 8 s, and the `clients.py` half of those of WS-12.10 and WS-12.11.
++- Still open from WS-10.11: the agents' settings are not checked at start-up. A bad one costs that agent on every turn, with an error line.
++
++## Concerns
++
++- **`test_ws16_f2_shared_screen.py::test_the_longest_turn_ends_before_the_orchestrators_clients_give_up` is red.** It asks for `TURN_LIMIT_SECONDS <= limit - 1`. It was green
++  only because the orchestrator's clients still waited 15 s. With the 8 s of IF-11 the diagnosis service's 7.5 s leave 0.5 s. I did not touch the assertion or the diagnosis source. Either
++  `TURN_LIMIT_SECONDS = 7.0` in `services/diagnosis_service/src/domain/service.py` (DIAG_HERE), or a ruling that 0.5 s is enough, as WS-16.3 ruling 6 has it.
++- A flapping provider is skipped for 30 s for every user, with its risk detection (accepted in W2-readiness). The orchestrator's own screen and `/check` do not depend on it.
++- The provider answers 422 or 403 to most of these calls until WS-11.9 to 11.12 land (WS-11.2 report), so users still read the canned replies.
++
++## Not verified
++
++- No full stack, no E2E, no TLS, no real provider service, no load on the pool (100 connections for each provider).
++- The limits were tested on a clock that jumps, except for the probe above.
+diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+index 96f62d5..15c5681 100644
+--- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
++++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+@@ -29,8 +29,7 @@ from services.diagnosis_service.src.infrastructure.redis_session_repository impo
+     DiagnosisSessionStore, SessionPersistConflict)
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
+ from services.diagnosis_service.tests.runtime_fakes import fake_runtime
+-from services.orchestrator_service.src.agents.assessment_agent import AssessmentAgentSettings
+-from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgentSettings
++from services.orchestrator_service.src.infrastructure.clients import AgentTransportSettings
+ from solace_clinical import CATEGORIES, level_rank, screen_text
+ from solace_clinical import lexicon as lexicon_module
+ from solace_clinical.phrases import load_phrase_set
+@@ -473,7 +472,7 @@ async def test_a_finished_write_is_not_reported_as_unfinished() -> None:
+ 
+ 
+ def test_the_longest_turn_ends_before_the_orchestrators_clients_give_up() -> None:
+-    gives_up = min(s.model_fields["timeout_seconds"].default for s in (AssessmentAgentSettings, DiagnosisAgentSettings))
++    gives_up = AgentTransportSettings.model_fields["timeout_seconds"].default
+     reasoning = DiagnosisServiceSettings.model_fields["max_reasoning_time_ms"].default / 1000
+     assert reasoning < service_module.TURN_LIMIT_SECONDS <= gives_up - 1
+ 
+diff --git a/services/orchestrator_service/src/agents/__init__.py b/services/orchestrator_service/src/agents/__init__.py
+index b7f05e4..29587aa 100644
+--- a/services/orchestrator_service/src/agents/__init__.py
++++ b/services/orchestrator_service/src/agents/__init__.py
+@@ -2,6 +2,11 @@
+ Solace-AI Orchestrator Service - Agents Module.
+ Specialized agents for multi-agent orchestration via LangGraph.
+ """
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from ..infrastructure.clients import set_agent_runtime
+ from .safety_agent import (
+     SafetyAgent,
+     SafetyAgentSettings,
+@@ -65,7 +70,21 @@ from .chat_agent import (
+     chat_agent_node,
+ )
+ 
++if TYPE_CHECKING:
++    from ..infrastructure.clients import ServiceClientFactory
++    from ..infrastructure.thread_registry import ThreadRegistry
++
++
++def configure_agent_runtime(*, clients: ServiceClientFactory, threads: ThreadRegistry | None = None) -> None:
++    """
++    Give the agents what the service owns: the clients of their providers, which the caller closes, and the registry
++    that keeps a thread's provider sessions. Call it before the graph is built.
++    """
++    set_agent_runtime(clients, threads)
++
++
+ __all__ = [
++    "configure_agent_runtime",
+     # Safety Agent
+     "SafetyAgent",
+     "SafetyAgentSettings",
+diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
+index 130e54b..af80f78 100644
+--- a/services/orchestrator_service/src/agents/assessment_agent.py
++++ b/services/orchestrator_service/src/agents/assessment_agent.py
+@@ -5,13 +5,12 @@ Routes clinical assessment requests to diagnosis service.
+ from __future__ import annotations
+ import time
+ from typing import Any
+-import httpx
+ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from solace_security.service_auth import service_auth_headers
+ 
+ from ..events import session_uuid
++from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key
+ from ..langgraph.state_schema import (
+     OrchestratorState, AgentType, AgentResult, ProcessingPhase,
+ )
+@@ -28,8 +27,6 @@ class AssessmentAgentSettings(BaseSettings):
+         default="http://localhost:8004",
+         validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
+     )
+-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+-    max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+     model_config = SettingsConfigDict(
+         env_prefix="ORCHESTRATOR_ASSESSMENT_AGENT_",
+@@ -39,11 +36,7 @@ class AssessmentAgentSettings(BaseSettings):
+ 
+ 
+ class AssessmentServiceClient:
+-    """HTTP client for Diagnosis Service assessment endpoint."""
+-
+-    def __init__(self, settings: AssessmentAgentSettings) -> None:
+-        self._settings = settings
+-        self._base_url = settings.service_url.rstrip("/")
++    """The assessment call to the Diagnosis Service. The transport, with its token and limits, is ``agent_client``."""
+ 
+     async def assess(
+         self,
+@@ -51,51 +44,33 @@ class AssessmentServiceClient:
+         session_id: str,
+         message: str,
+         conversation_history: list[dict[str, Any]],
++        *,
++        idempotency_key: str | None = None,
+     ) -> dict[str, Any]:
+         """Forward assessment request to the diagnosis service."""
+-        url = f"{self._base_url}/api/v1/diagnosis/assess"
+-        payload = {
+-            "user_id": user_id,
+-            "session_id": session_id,
+-            "message": message,
+-            "conversation_history": conversation_history,
+-        }
+-        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            for attempt in range(self._settings.max_retries + 1):
+-                try:
+-                    response = await client.post(url, json=payload, headers=headers)
+-                    response.raise_for_status()
+-                    return response.json()
+-                except httpx.HTTPStatusError as e:
+-                    logger.warning(
+-                        "assessment_service_http_error",
+-                        status_code=e.response.status_code,
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-                except httpx.RequestError as e:
+-                    logger.warning(
+-                        "assessment_service_request_error",
+-                        error=str(e),
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-        raise RuntimeError("Assessment service request failed after retries")
+-
+-
+-_assessment_settings: AssessmentAgentSettings | None = None
++        response = await agent_client(_DIAGNOSIS_SERVICE).post_json(
++            "/api/v1/diagnosis/assess",
++            {
++                "user_id": user_id,
++                "session_id": session_id,
++                "message": message,
++                "conversation_history": conversation_history,
++            },
++            user_id=user_id,
++            idempotency_key=idempotency_key,
++        )
++        response.raise_for_status()
++        return response.json()
++
++
+ _assessment_client: AssessmentServiceClient | None = None
+ 
+ 
+ def _get_client() -> AssessmentServiceClient:
+     """Get or create a shared assessment service client."""
+-    global _assessment_settings, _assessment_client
++    global _assessment_client
+     if _assessment_client is None:
+-        _assessment_settings = AssessmentAgentSettings()
+-        _assessment_client = AssessmentServiceClient(_assessment_settings)
++        _assessment_client = AssessmentServiceClient()
+     return _assessment_client
+ 
+ 
+@@ -110,12 +85,15 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+ 
+     try:
+         client = _get_client()
+-        result = await client.assess(
+-            user_id=user_id,
+-            session_id=session_id,
+-            message=message,
+-            conversation_history=messages[-10:] if messages else [],
+-        )
++        async with agent_node_budget():
++            result = await client.assess(
++                user_id=user_id,
++                session_id=session_id,
++                message=message,
++                conversation_history=messages[-10:] if messages else [],
++                # Not "assess": the diagnosis agent can send another body to the same path in this turn.
++                idempotency_key=idempotency_key(state, "diagnosis", "assessment"),
++            )
+         response = result.get("response_text", "")
+         next_question = result.get("next_question")
+         if next_question:
+@@ -127,7 +105,7 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+             "current_phase": result.get("current_phase", "RAPPORT"),
+         }
+     except Exception as e:
+-        logger.warning("assessment_service_call_failed", error=str(e))
++        logger.warning("assessment_service_call_failed", error_type=type(e).__name__)
+         response = (
+             "I'd like to help understand what you're experiencing. "
+             "Let me ask a few questions to get a clearer picture. "
+diff --git a/services/orchestrator_service/src/agents/diagnosis_agent.py b/services/orchestrator_service/src/agents/diagnosis_agent.py
+index 2d0b41a..8012fa1 100644
+--- a/services/orchestrator_service/src/agents/diagnosis_agent.py
++++ b/services/orchestrator_service/src/agents/diagnosis_agent.py
+@@ -9,13 +9,12 @@ from decimal import Decimal
+ from enum import Enum
+ from typing import Any, Literal
+ from uuid import UUID, uuid4
+-import httpx
+ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from solace_security.service_auth import service_auth_headers
+ 
+ from ..events import session_uuid
++from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -56,8 +55,6 @@ class DiagnosisAgentSettings(BaseSettings):
+         default="http://localhost:8004",
+         validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
+     )
+-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+-    max_retries: int = Field(default=2, ge=0, le=5)
+     enable_differential: bool = Field(default=True)
+     enable_reasoning_chain: bool = Field(default=True)
+     fallback_on_service_error: bool = Field(default=True)
+@@ -148,11 +145,7 @@ class AssessmentResult:
+ 
+ 
+ class DiagnosisServiceClient:
+-    """HTTP client for Diagnosis Service communication."""
+-
+-    def __init__(self, settings: DiagnosisAgentSettings) -> None:
+-        self._settings = settings
+-        self._base_url = settings.service_url.rstrip("/")
++    """The calls to the Diagnosis Service. The transport, with its token and its limits, is ``agent_client``."""
+ 
+     async def assess(
+         self,
+@@ -162,43 +155,27 @@ class DiagnosisServiceClient:
+         conversation_history: list[dict[str, Any]],
+         existing_symptoms: list[dict[str, Any]] | None = None,
+         current_phase: str | None = None,
++        *,
++        idempotency_key: str | None = None,
+     ) -> AssessmentResult:
+         """Perform full diagnostic assessment."""
+         # REV-31: diagnosis service mounts under /api/v1/diagnosis (main.py). The
+         # bare /assess path 404'd (sibling assessment_agent already used the prefix).
+-        url = f"{self._base_url}/api/v1/diagnosis/assess"
+-        payload = {
+-            "user_id": user_id,
+-            "session_id": session_id,
+-            "message": message,
+-            "conversation_history": conversation_history,
+-            "existing_symptoms": existing_symptoms or [],
+-            "current_phase": current_phase,
+-        }
+-        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            for attempt in range(self._settings.max_retries + 1):
+-                try:
+-                    response = await client.post(url, json=payload, headers=headers)
+-                    response.raise_for_status()
+-                    return AssessmentResult.from_dict(response.json())
+-                except httpx.HTTPStatusError as e:
+-                    logger.warning(
+-                        "diagnosis_service_http_error",
+-                        status_code=e.response.status_code,
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-                except httpx.RequestError as e:
+-                    logger.warning(
+-                        "diagnosis_service_request_error",
+-                        error=str(e),
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-        raise RuntimeError("Diagnosis service assessment failed after retries")
++        response = await agent_client(_DIAGNOSIS_SERVICE).post_json(
++            "/api/v1/diagnosis/assess",
++            {
++                "user_id": user_id,
++                "session_id": session_id,
++                "message": message,
++                "conversation_history": conversation_history,
++                "existing_symptoms": existing_symptoms or [],
++                "current_phase": current_phase,
++            },
++            user_id=user_id,
++            idempotency_key=idempotency_key,
++        )
++        response.raise_for_status()
++        return AssessmentResult.from_dict(response.json())
+ 
+     async def extract_symptoms(
+         self,
+@@ -207,17 +184,13 @@ class DiagnosisServiceClient:
+         user_id: str | None = None,
+     ) -> list[SymptomDTO]:
+         """Extract symptoms from message without full assessment, on behalf of ``user_id`` when given."""
+-        url = f"{self._base_url}/api/v1/diagnosis/extract-symptoms"
+-        payload = {
+-            "message": message,
+-            "conversation_history": conversation_history,
+-        }
+-        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            response = await client.post(url, json=payload, headers=headers)
+-            response.raise_for_status()
+-            data = response.json()
+-            return [SymptomDTO.from_dict(s) for s in data.get("symptoms", [])]
++        response = await agent_client(_DIAGNOSIS_SERVICE).post_json(
++            "/api/v1/diagnosis/extract-symptoms",
++            {"message": message, "conversation_history": conversation_history},
++            user_id=user_id,
++        )
++        response.raise_for_status()
++        return [SymptomDTO.from_dict(s) for s in response.json().get("symptoms", [])]
+ 
+ 
+ class DiagnosisAgent:
+@@ -228,7 +201,7 @@ class DiagnosisAgent:
+ 
+     def __init__(self, settings: DiagnosisAgentSettings | None = None) -> None:
+         self._settings = settings or DiagnosisAgentSettings()
+-        self._client = DiagnosisServiceClient(self._settings)
++        self._client = DiagnosisServiceClient()
+         self._assessment_count = 0
+ 
+     async def process(self, state: OrchestratorState) -> dict[str, Any]:
+@@ -254,16 +227,18 @@ class DiagnosisAgent:
+             message_length=len(message),
+         )
+         try:
+-            result = await self._perform_assessment(
+-                user_id=user_id,
+-                session_id=session_id,
+-                message=message,
+-                messages=messages,
+-                metadata=metadata,
+-            )
++            async with agent_node_budget():
++                result = await self._perform_assessment(
++                    user_id=user_id,
++                    session_id=session_id,
++                    message=message,
++                    messages=messages,
++                    metadata=metadata,
++                    idempotency_key=idempotency_key(state, "diagnosis", "assess"),
++                )
+             return self._build_state_update(result)
+         except Exception as e:
+-            logger.error("diagnosis_agent_error", error=str(e))
++            logger.error("diagnosis_agent_error", error_type=type(e).__name__)
+             if self._settings.fallback_on_service_error:
+                 return self._build_fallback_response(message)
+             raise
+@@ -275,6 +250,7 @@ class DiagnosisAgent:
+         message: str,
+         messages: list[dict[str, Any]],
+         metadata: dict[str, Any],
++        idempotency_key: str | None = None,
+     ) -> AssessmentResult:
+         """Perform diagnostic assessment via Diagnosis Service."""
+         existing_symptoms = metadata.get("existing_symptoms", [])
+@@ -286,6 +262,7 @@ class DiagnosisAgent:
+             conversation_history=messages[-10:] if messages else [],
+             existing_symptoms=existing_symptoms,
+             current_phase=current_phase,
++            idempotency_key=idempotency_key,
+         )
+ 
+     def _build_state_update(self, result: AssessmentResult) -> dict[str, Any]:
+@@ -373,6 +350,9 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for diagnosis agent processing.
+ 
++    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
++    the other agents would be lost with it.
++
+     Args:
+         state: Current orchestrator state
+ 
+@@ -380,6 +360,12 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         State updates dictionary
+     """
+     global _cached_diagnosis_agent
+-    if _cached_diagnosis_agent is None:
+-        _cached_diagnosis_agent = DiagnosisAgent()
+-    return await _cached_diagnosis_agent.process(state)
++    try:
++        if _cached_diagnosis_agent is None:
++            _cached_diagnosis_agent = DiagnosisAgent()
++        return await _cached_diagnosis_agent.process(state)
++    except Exception as e:
++        logger.error("diagnosis_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
++        # With the declared defaults, whatever the environment says.
++        agent = DiagnosisAgent(DiagnosisAgentSettings.model_construct())
++        return agent._build_fallback_response(state.get("current_message", ""))
+diff --git a/services/orchestrator_service/src/agents/personality_agent.py b/services/orchestrator_service/src/agents/personality_agent.py
+index fd68d81..d4cf9ad 100644
+--- a/services/orchestrator_service/src/agents/personality_agent.py
++++ b/services/orchestrator_service/src/agents/personality_agent.py
+@@ -8,13 +8,12 @@ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Any
+ from uuid import UUID, uuid4
+-import httpx
+ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from solace_security.service_auth import service_auth_headers
+ 
+ from ..events import session_uuid
++from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -60,8 +59,6 @@ class PersonalityAgentSettings(BaseSettings):
+         default="http://localhost:8007",
+         validation_alias=AliasChoices("SERVICE_PERSONALITY_SERVICE_URL", "service_url"),
+     )
+-    timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+-    max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+     enable_style_adaptation: bool = Field(default=True)
+     enable_empathy_components: bool = Field(default=True)
+@@ -175,64 +172,41 @@ class StyleResponse:
+ 
+ 
+ class PersonalityServiceClient:
+-    """HTTP client for Personality Service communication.
+-
+-    One client serves every user, so it holds no token: each call mints its own.
+     """
+-
+-    def __init__(self, settings: PersonalityAgentSettings) -> None:
+-        self._settings = settings
+-        self._base_url = settings.service_url.rstrip("/")
++    The calls to the Personality Service. The transport, with its limits and a token for each call, is ``agent_client``.
++    """
+ 
+     async def detect_personality(
+         self,
+         user_id: str,
+         text: str,
+         session_id: str | None = None,
++        *,
++        idempotency_key: str | None = None,
+     ) -> PersonalityDetectionResult:
+         """Detect personality traits from text."""
+-        url = f"{self._base_url}/api/v1/personality/detect"
+-        payload = {
+-            "user_id": user_id,
+-            "text": text,
+-            "session_id": session_id,
+-            "include_evidence": True,
+-            "sources": ["TEXT_ANALYSIS", "LLM_ZERO_SHOT"],
+-        }
+-        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            for attempt in range(self._settings.max_retries + 1):
+-                try:
+-                    response = await client.post(url, json=payload, headers=headers)
+-                    response.raise_for_status()
+-                    return PersonalityDetectionResult.from_dict(response.json())
+-                except httpx.HTTPStatusError as e:
+-                    logger.warning(
+-                        "personality_service_http_error",
+-                        status_code=e.response.status_code,
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-                except httpx.RequestError as e:
+-                    logger.warning(
+-                        "personality_service_request_error",
+-                        error=str(e),
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-        raise RuntimeError("Personality service request failed after retries")
+-
+-    async def get_style(self, user_id: str) -> StyleResponse:
++        response = await agent_client(_PERSONALITY_SERVICE).post_json(
++            "/api/v1/personality/detect",
++            {
++                "user_id": user_id,
++                "text": text,
++                "session_id": session_id,
++                "include_evidence": True,
++                "sources": ["TEXT_ANALYSIS", "LLM_ZERO_SHOT"],
++            },
++            user_id=user_id,
++            idempotency_key=idempotency_key,
++        )
++        response.raise_for_status()
++        return PersonalityDetectionResult.from_dict(response.json())
++
++    async def get_style(self, user_id: str, *, idempotency_key: str | None = None) -> StyleResponse:
+         """Get communication style for user."""
+-        url = f"{self._base_url}/api/v1/personality/style"
+-        payload = {"user_id": user_id}
+-        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            response = await client.post(url, json=payload, headers=headers)
+-            response.raise_for_status()
+-            return StyleResponse.from_dict(response.json())
++        response = await agent_client(_PERSONALITY_SERVICE).post_json(
++            "/api/v1/personality/style", {"user_id": user_id}, user_id=user_id, idempotency_key=idempotency_key
++        )
++        response.raise_for_status()
++        return StyleResponse.from_dict(response.json())
+ 
+ 
+ class PersonalityAgent:
+@@ -243,7 +217,7 @@ class PersonalityAgent:
+ 
+     def __init__(self, settings: PersonalityAgentSettings | None = None) -> None:
+         self._settings = settings or PersonalityAgentSettings()
+-        self._client = PersonalityServiceClient(self._settings)
++        self._client = PersonalityServiceClient()
+         self._detection_count = 0
+ 
+     async def process(self, state: OrchestratorState) -> dict[str, Any]:
+@@ -269,15 +243,17 @@ class PersonalityAgent:
+             has_existing_style=bool(existing_style),
+         )
+         try:
+-            style_params = await self._get_personality_style(
+-                user_id=user_id,
+-                session_id=session_id,
+-                message=message,
+-                existing_style=existing_style,
+-            )
++            async with agent_node_budget():
++                style_params = await self._get_personality_style(
++                    user_id=user_id,
++                    session_id=session_id,
++                    message=message,
++                    existing_style=existing_style,
++                    turn=state,
++                )
+             return self._build_state_update(style_params)
+         except Exception as e:
+-            logger.error("personality_agent_error", error=str(e))
++            logger.error("personality_agent_error", error_type=type(e).__name__)
+             if self._settings.fallback_on_service_error:
+                 return self._build_fallback_response(existing_style)
+             raise
+@@ -288,6 +264,7 @@ class PersonalityAgent:
+         session_id: str,
+         message: str,
+         existing_style: dict[str, Any],
++        turn: OrchestratorState,
+     ) -> StyleParametersDTO:
+         """Get personality style via service or detection."""
+         if existing_style and existing_style.get("confidence", 0) > 0.7:
+@@ -297,13 +274,16 @@ class PersonalityAgent:
+                 user_id=user_id,
+                 text=message,
+                 session_id=session_id,
++                idempotency_key=idempotency_key(turn, "personality", "detect"),
+             )
+             return self._scores_to_style(detection.ocean_scores)
+         try:
+-            style_response = await self._client.get_style(user_id)
++            style_response = await self._client.get_style(
++                user_id, idempotency_key=idempotency_key(turn, "personality", "style")
++            )
+             return style_response.style_parameters
+         except Exception as e:
+-            logger.warning("personality_style_fetch_failed", user_id=str(user_id), error=str(e))
++            logger.warning("personality_style_fetch_failed", user_id=str(user_id), error_type=type(e).__name__)
+             return StyleParametersDTO.default()
+ 
+     def _scores_to_style(self, scores: OceanScoresDTO) -> StyleParametersDTO:
+@@ -395,6 +375,9 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for personality agent processing.
+ 
++    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
++    the other agents would be lost with it.
++
+     Args:
+         state: Current orchestrator state
+ 
+@@ -402,6 +385,12 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         State updates dictionary
+     """
+     global _cached_personality_agent
+-    if _cached_personality_agent is None:
+-        _cached_personality_agent = PersonalityAgent()
+-    return await _cached_personality_agent.process(state)
++    try:
++        if _cached_personality_agent is None:
++            _cached_personality_agent = PersonalityAgent()
++        return await _cached_personality_agent.process(state)
++    except Exception as e:
++        logger.error("personality_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
++        # With the declared defaults, whatever the environment says.
++        agent = PersonalityAgent(PersonalityAgentSettings.model_construct())
++        return agent._build_fallback_response(state.get("personality_style", {}))
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 147daf9..1045d9f 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -8,13 +8,12 @@ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Any
+ from uuid import UUID, uuid4
+-import httpx
+ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from solace_security.service_auth import service_auth_headers
+ 
+ from ..events import session_uuid
++from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -66,8 +65,6 @@ class TherapyAgentSettings(BaseSettings):
+         default="http://localhost:8006",
+         validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
+     )
+-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+-    max_retries: int = Field(default=2, ge=0, le=5)
+     fallback_on_service_error: bool = Field(default=True)
+     default_modality: str = Field(default="CBT")
+     enable_homework: bool = Field(default=True)
+@@ -134,16 +131,7 @@ class TherapyResponse:
+ 
+ 
+ class TherapyServiceClient:
+-    """HTTP client for Therapy Service communication.
+-
+-    TODO: Replace per-request `async with httpx.AsyncClient(...)` with a shared
+-    persistent httpx.AsyncClient for connection pooling. Same applies to
+-    DiagnosisServiceClient, PersonalityServiceClient, and SafetyServiceClient.
+-    """
+-
+-    def __init__(self, settings: TherapyAgentSettings) -> None:
+-        self._settings = settings
+-        self._base_url = settings.service_url.rstrip("/")
++    """The calls to the Therapy Service. The transport, with its token and its limits, is ``agent_client``."""
+ 
+     async def process_message(
+         self,
+@@ -151,53 +139,34 @@ class TherapyServiceClient:
+         user_id: str,
+         message: str,
+         conversation_history: list[dict[str, Any]],
++        *,
++        idempotency_key: str | None = None,
+     ) -> TherapyResponse:
+         """Process a message in the therapy session."""
+         # REV-31: the therapy service mounts its router under /api/v1/therapy
+         # (main.py include_router prefix). The bare /sessions/... path 404'd, and
+         # the orchestrator silently degraded to a canned therapy reply.
+-        url = f"{self._base_url}/api/v1/therapy/sessions/{session_id}/message"
+-        payload = {
+-            "session_id": session_id,
+-            "user_id": user_id,
+-            "message": message,
+-            "conversation_history": conversation_history,
+-        }
+-        headers = await service_auth_headers(_THERAPY_SERVICE, on_behalf_of=user_id)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            for attempt in range(self._settings.max_retries + 1):
+-                try:
+-                    response = await client.post(url, json=payload, headers=headers)
+-                    response.raise_for_status()
+-                    return TherapyResponse.from_dict(response.json())
+-                except httpx.HTTPStatusError as e:
+-                    logger.warning(
+-                        "therapy_service_http_error",
+-                        status_code=e.response.status_code,
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-                except httpx.RequestError as e:
+-                    logger.warning(
+-                        "therapy_service_request_error",
+-                        error=str(e),
+-                        attempt=attempt + 1,
+-                    )
+-                    if attempt == self._settings.max_retries:
+-                        raise
+-        raise RuntimeError("Therapy service request failed after retries")
++        response = await agent_client(_THERAPY_SERVICE).post_json(
++            f"/api/v1/therapy/sessions/{session_id}/message",
++            {
++                "session_id": session_id,
++                "user_id": user_id,
++                "message": message,
++                "conversation_history": conversation_history,
++            },
++            user_id=user_id,
++            idempotency_key=idempotency_key,
++        )
++        response.raise_for_status()
++        return TherapyResponse.from_dict(response.json())
+ 
+     async def get_techniques(self, modality: str | None = None) -> list[TechniqueDTO]:
+         """Get available therapeutic techniques. No user is involved, so the token names none."""
+-        url = f"{self._base_url}/api/v1/therapy/techniques"
+-        params = {"modality": modality} if modality else {}
+-        headers = await service_auth_headers(_THERAPY_SERVICE)
+-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+-            response = await client.get(url, params=params, headers=headers)
+-            response.raise_for_status()
+-            data = response.json()
+-            return [TechniqueDTO.from_dict(t) for t in data.get("techniques", [])]
++        response = await agent_client(_THERAPY_SERVICE).get_json(
++            "/api/v1/therapy/techniques", params={"modality": modality} if modality else {}
++        )
++        response.raise_for_status()
++        return [TechniqueDTO.from_dict(t) for t in response.json().get("techniques", [])]
+ 
+ 
+ class TherapyAgent:
+@@ -208,7 +177,7 @@ class TherapyAgent:
+ 
+     def __init__(self, settings: TherapyAgentSettings | None = None) -> None:
+         self._settings = settings or TherapyAgentSettings()
+-        self._client = TherapyServiceClient(self._settings)
++        self._client = TherapyServiceClient()
+         self._session_count = 0
+ 
+     async def process(self, state: OrchestratorState) -> dict[str, Any]:
+@@ -241,18 +210,20 @@ class TherapyAgent:
+             context_tokens=memory_context.get("total_tokens", 0) if memory_context else 0,
+         )
+         try:
+-            result = await self._process_therapy_request(
+-                user_id=user_id,
+-                session_id=session_id,
+-                message=message,
+-                messages=messages,
+-                intent=intent,
+-                active_treatment=active_treatment,
+-                assembled_context=assembled_context,
+-            )
++            async with agent_node_budget():
++                result = await self._process_therapy_request(
++                    user_id=user_id,
++                    session_id=session_id,
++                    message=message,
++                    messages=messages,
++                    intent=intent,
++                    active_treatment=active_treatment,
++                    assembled_context=assembled_context,
++                    idempotency_key=idempotency_key(state, "therapy", "message"),
++                )
+             return self._build_state_update(result)
+         except Exception as e:
+-            logger.error("therapy_agent_error", error=str(e))
++            logger.error("therapy_agent_error", error_type=type(e).__name__)
+             if self._settings.fallback_on_service_error:
+                 return self._build_fallback_response(message, intent)
+             raise
+@@ -266,6 +237,7 @@ class TherapyAgent:
+         intent: str,
+         active_treatment: dict[str, Any] | None,
+         assembled_context: str = "",
++        idempotency_key: str | None = None,
+     ) -> TherapyResponse:
+         """Process therapy request via Therapy Service."""
+         # Note: assembled_context from memory can be logged or used for future enhancements
+@@ -281,6 +253,7 @@ class TherapyAgent:
+             user_id=user_id,
+             message=message,
+             conversation_history=messages[-10:] if messages else [],
++            idempotency_key=idempotency_key,
+         )
+ 
+     def _build_state_update(self, result: TherapyResponse) -> dict[str, Any]:
+@@ -416,6 +389,9 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for therapy agent processing.
+ 
++    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
++    the other agents would be lost with it.
++
+     Args:
+         state: Current orchestrator state
+ 
+@@ -423,6 +399,12 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         State updates dictionary
+     """
+     global _cached_therapy_agent
+-    if _cached_therapy_agent is None:
+-        _cached_therapy_agent = TherapyAgent()
+-    return await _cached_therapy_agent.process(state)
++    try:
++        if _cached_therapy_agent is None:
++            _cached_therapy_agent = TherapyAgent()
++        return await _cached_therapy_agent.process(state)
++    except Exception as e:
++        logger.error("therapy_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
++        # With the declared defaults, whatever the environment says.
++        agent = TherapyAgent(TherapyAgentSettings.model_construct())
++        return agent._build_fallback_response(state.get("current_message", ""), state.get("intent", "general_chat"))
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index f0176a1..34e91b5 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -898,10 +898,10 @@ class _WsThreads:
+ 
+ 
+ async def _ws_answer(
+-    graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str
++    graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str, turn_id: UUID
+ ) -> list[dict[str, Any]]:
+     """
+-    The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn.
++    The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
+ 
+     Raises:
+         _WsThreadRefusedError: The frame names a thread that is not the user's. Its text has been screened.
+@@ -910,12 +910,11 @@ async def _ws_answer(
+     try:
+         frame, named = await _parsed_frame(raw)
+     except ClientFrameError as refusal:
+-        alert = await _ws_refused(graph_builder, user_id, session_id, refusal.texts, answer_by)
++        alert = await _ws_refused(graph_builder, user_id, session_id, refusal.texts, answer_by, turn_id)
+         logger.info("websocket_frame_refused", code=refusal.code, crisis=bool(alert))
+         return [*alert, error_frame(refusal.code, str(refusal))]
+     if frame.type == "ping":
+         return [{"type": "pong"}]
+-    turn_id = UUID(mint_id())
+     try:
+         place = await threads.place(named, frame.content)
+     except ThreadNotOwned:
+@@ -1148,6 +1147,8 @@ async def websocket_chat_endpoint(
+     outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
+     follower: asyncio.Task[Any] | None = None
+     threads: _WsThreads | None = None
++    # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
++    correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
+     refused: _WsThreadRefusedError | None = None
+     try:
+         await websocket.send_json({
+@@ -1178,8 +1179,11 @@ async def websocket_chat_endpoint(
+                 )
+                 await websocket.close(code=1000, reason="Idle timeout")
+                 return
+-            with acting_as_user(user_id):
+-                frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw)
++            turn_id = mint_id()
++            with acting_as_user(user_id), structlog.contextvars.bound_contextvars(
++                request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
++            ):
++                frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, UUID(turn_id))
+             outbox.put(frames)
+             await outbox.flush()
+     except WebSocketDisconnect:
+diff --git a/services/orchestrator_service/src/infrastructure/__init__.py b/services/orchestrator_service/src/infrastructure/__init__.py
+index e9fbb4c..a0665ba 100644
+--- a/services/orchestrator_service/src/infrastructure/__init__.py
++++ b/services/orchestrator_service/src/infrastructure/__init__.py
+@@ -3,16 +3,17 @@ Solace-AI Orchestrator Service - Infrastructure Module.
+ Service clients, the event bridge and the thread registry. Conversation state is checkpointed by LangGraph.
+ """
+ from .clients import (
++    AgentCallTimeout,
++    AgentCallUnavailable,
++    AgentHttpClient,
++    AgentTransportSettings,
+     BaseServiceClient,
+     CircuitBreaker,
+     CircuitState,
+     ClientConfig,
+-    DiagnosisServiceClient,
+     MemoryServiceClient,
+-    PersonalityServiceClient,
+     ServiceClientFactory,
+     ServiceResponse,
+-    TreatmentServiceClient,
+ )
+ from .thread_registry import (
+     InMemoryThreadRegistry,
+@@ -26,16 +27,17 @@ from .thread_registry import (
+ 
+ __all__ = [
+     # Clients
++    "AgentCallTimeout",
++    "AgentCallUnavailable",
++    "AgentHttpClient",
++    "AgentTransportSettings",
+     "BaseServiceClient",
+     "CircuitBreaker",
+     "CircuitState",
+     "ClientConfig",
+-    "DiagnosisServiceClient",
+     "MemoryServiceClient",
+-    "PersonalityServiceClient",
+     "ServiceClientFactory",
+     "ServiceResponse",
+-    "TreatmentServiceClient",
+     # Thread ownership
+     "InMemoryThreadRegistry",
+     "PostgresThreadRegistry",
+diff --git a/services/orchestrator_service/src/infrastructure/clients.py b/services/orchestrator_service/src/infrastructure/clients.py
+index ea7f867..be612bc 100644
+--- a/services/orchestrator_service/src/infrastructure/clients.py
++++ b/services/orchestrator_service/src/infrastructure/clients.py
+@@ -1,15 +1,19 @@
+ """
+ Solace-AI Orchestrator Service - Service Clients.
+-HTTP clients for service-to-service communication with retry and circuit breaker.
++HTTP clients for service-to-service communication with circuit breaker and time limits.
+ """
+ 
+ from __future__ import annotations
++from collections.abc import AsyncIterator, Mapping
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
++from http.cookiejar import CookieJar, DefaultCookiePolicy
+ from ipaddress import IPv4Address, IPv6Address, ip_address
+ from socket import inet_aton
+-from typing import Any, Generic, TypeVar
++from typing import TYPE_CHECKING, Any, Generic, TypeVar
+ from urllib.parse import urlsplit
+ from uuid import UUID
+ import asyncio
+@@ -17,10 +21,16 @@ import random
+ import re
+ import structlog
+ import httpx
++from pydantic import Field, ValidationError
++from pydantic_settings import BaseSettings, SettingsConfigDict
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
++from solace_security.service_auth import service_auth_headers
+ 
+ from ..config import ServiceEndpoints, get_config
+ 
++if TYPE_CHECKING:
++    from .thread_registry import ThreadRegistry
++
+ logger = structlog.get_logger(__name__)
+ T = TypeVar("T")
+ 
+@@ -33,6 +43,14 @@ _PEER_URL_FIELDS = (
+     "personality_service_url",
+ )
+ 
++# A whole agent node, with every call it makes (WS-10.14). The safety check, memory and the classifier can have used 9 s
++# of the 20 s turn before it, and a turn that times out loses the replies of all agents.
++AGENT_NODE_SECONDS = 10.0
++# The last call of a node ends this much before the node, so that its timeout counts for the circuit breaker.
++_NODE_MARGIN_SECONDS = 0.1
++# uvicorn closes an idle connection after 5 s. A POST that meets the close would fail, and is not sent again.
++_KEEPALIVE_SECONDS = 3.0
++
+ 
+ _HOST_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+ 
+@@ -139,6 +157,7 @@ class CircuitBreaker:
+         self._state = CircuitState.CLOSED
+         self._failure_count = 0
+         self._last_failure_time: datetime | None = None
++        self._probing = False
+         self._lock = asyncio.Lock()
+ 
+     @property
+@@ -150,26 +169,42 @@ class CircuitBreaker:
+         """Record successful call."""
+         async with self._lock:
+             self._failure_count = 0
++            self._probing = False
+             self._state = CircuitState.CLOSED
+ 
+     async def record_failure(self) -> None:
+         """Record failed call."""
+         async with self._lock:
+             self._failure_count += 1
++            self._probing = False
+             self._last_failure_time = datetime.now(timezone.utc)
+             if self._failure_count >= self._failure_threshold:
+                 self._state = CircuitState.OPEN
+                 logger.warning("circuit_breaker_opened", failures=self._failure_count)
+ 
++    def release_probe(self) -> None:
++        """The HALF_OPEN request ended without a result, so the next one may probe. Not async: a cancelled call uses it."""
++        self._probing = False
++
+     async def allow_request(self) -> bool:
+-        """Check if request should be allowed. Handles OPEN→HALF_OPEN transition under lock."""
++        """
++        Check if request should be allowed. Handles OPEN→HALF_OPEN transition under lock.
++
++        HALF_OPEN admits one request at a time, the probe. Whoever made it records its result or releases it.
++        """
+         async with self._lock:
+             if self._state == CircuitState.OPEN and self._last_failure_time:
+                 elapsed = (datetime.now(timezone.utc) - self._last_failure_time).total_seconds()
+                 if elapsed >= self._recovery_timeout:
+                     self._state = CircuitState.HALF_OPEN
++                    self._probing = False
+                     logger.info("circuit_breaker_half_open")
+-            return self._state in (CircuitState.CLOSED, CircuitState.HALF_OPEN)
++            if self._state == CircuitState.HALF_OPEN:
++                if self._probing:
++                    return False
++                self._probing = True
++                return True
++            return self._state == CircuitState.CLOSED
+ 
+ 
+ class BaseServiceClient:
+@@ -232,6 +267,21 @@ class BaseServiceClient:
+         """Execute HTTP request with retry logic."""
+         if not await self._circuit.allow_request():
+             return ServiceResponse(success=False, error="Circuit breaker open", status_code=503)
++        probe = self._circuit.state == CircuitState.HALF_OPEN
++        try:
++            return await self._request_with_retries(method, path, data, params, headers)
++        finally:
++            if probe:
++                self._circuit.release_probe()
++
++    async def _request_with_retries(
++        self,
++        method: str,
++        path: str,
++        data: dict[str, Any] | None,
++        params: dict[str, Any] | None,
++        headers: dict[str, str] | None,
++    ) -> ServiceResponse[dict[str, Any]]:
+         start_time = datetime.now(timezone.utc)
+         last_error: str | None = None
+         for attempt in range(self._config.max_retries + 1):
+@@ -303,117 +353,6 @@ class BaseServiceClient:
+         return {"circuit_state": self._circuit.state.value, "base_url": self._config.base_url}
+ 
+ 
+-class PersonalityServiceClient(BaseServiceClient):
+-    """Client for Personality Service."""
+-
+-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
+-        eps = endpoints or get_config().endpoints()
+-        super().__init__(ClientConfig(base_url=eps.personality_service_url), token_manager=token_manager)
+-
+-    async def get_style(self, user_id: UUID) -> ServiceResponse[dict[str, Any]]:
+-        """Get personality style for user."""
+-        return await self.get(f"/api/v1/personality/{user_id}/style")
+-
+-    async def analyze_text(self, user_id: UUID, text: str) -> ServiceResponse[dict[str, Any]]:
+-        """Analyze text for personality indicators."""
+-        return await self.post(f"/api/v1/personality/{user_id}/analyze", {"text": text})
+-
+-
+-class DiagnosisServiceClient(BaseServiceClient):
+-    """Client for Diagnosis Service."""
+-
+-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
+-        eps = endpoints or get_config().endpoints()
+-        super().__init__(ClientConfig(base_url=eps.diagnosis_service_url), token_manager=token_manager)
+-
+-    async def get_assessment(
+-        self, user_id: UUID, session_id: UUID
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Get current assessment for user."""
+-        return await self.get(
+-            f"/api/v1/diagnosis/{user_id}/assessment", {"session_id": str(session_id)}
+-        )
+-
+-    async def analyze_symptoms(
+-        self, user_id: UUID, symptoms: list[str]
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Analyze symptoms for assessment."""
+-        return await self.post(f"/api/v1/diagnosis/{user_id}/symptoms", {"symptoms": symptoms})
+-
+-
+-class TherapyServiceClient(BaseServiceClient):
+-    """Client for Therapy Service."""
+-
+-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
+-        eps = endpoints or get_config().endpoints()
+-        super().__init__(ClientConfig(base_url=eps.therapy_service_url), token_manager=token_manager)
+-
+-    async def process_message(
+-        self,
+-        session_id: UUID,
+-        user_id: UUID,
+-        message: str,
+-        conversation_history: list[dict[str, Any]] | None = None,
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Process a message in the therapy session."""
+-        return await self.post(
+-            f"/api/v1/therapy/sessions/{session_id}/message",
+-            {
+-                "session_id": str(session_id),
+-                "user_id": str(user_id),
+-                "message": message,
+-                "conversation_history": conversation_history or [],
+-            },
+-        )
+-
+-    async def get_techniques(self, modality: str | None = None) -> ServiceResponse[dict[str, Any]]:
+-        """Get available therapeutic techniques."""
+-        params = {"modality": modality} if modality else None
+-        return await self.get("/api/v1/therapy/techniques", params)
+-
+-    async def start_session(
+-        self, user_id: UUID, treatment_plan_id: UUID
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Start a new therapy session."""
+-        return await self.post(
+-            "/api/v1/therapy/sessions/start",
+-            {"user_id": str(user_id), "treatment_plan_id": str(treatment_plan_id)},
+-        )
+-
+-    async def end_session(
+-        self, session_id: UUID, user_id: UUID, generate_summary: bool = True
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """End a therapy session."""
+-        return await self.post(
+-            f"/api/v1/therapy/sessions/{session_id}/end",
+-            {
+-                "session_id": str(session_id),
+-                "user_id": str(user_id),
+-                "generate_summary": generate_summary,
+-            },
+-        )
+-
+-
+-# Alias for backwards compatibility
+-class TreatmentServiceClient(TherapyServiceClient):
+-    """Client for Treatment Service (alias for TherapyServiceClient)."""
+-
+-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
+-        eps = endpoints or get_config().endpoints()
+-        # Use treatment_service_url for backwards compatibility
+-        BaseServiceClient.__init__(self, ClientConfig(base_url=eps.treatment_service_url), token_manager=token_manager)
+-
+-    async def get_plan(self, user_id: UUID) -> ServiceResponse[dict[str, Any]]:
+-        """Get treatment plan for user."""
+-        return await self.get(f"/api/v1/therapy/{user_id}/plan")
+-
+-    async def get_interventions(
+-        self, user_id: UUID, context: str
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Get recommended interventions."""
+-        return await self.post(f"/api/v1/therapy/{user_id}/interventions", {"context": context})
+-
+-
+ class MemoryServiceClient(BaseServiceClient):
+     """Client for Memory Service."""
+ 
+@@ -458,108 +397,260 @@ class MemoryServiceClient(BaseServiceClient):
+         )
+ 
+ 
+-class SafetyServiceClient(BaseServiceClient):
+-    """Client for Safety Service."""
++class AgentCallTimeout(TimeoutError):  # noqa: N818 - named in the plan's interfaces
++    """A provider gave no answer in time."""
+ 
+-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
+-        eps = endpoints or get_config().endpoints()
+-        super().__init__(ClientConfig(base_url=eps.safety_service_url), token_manager=token_manager)
+ 
+-    async def check_safety(
+-        self,
+-        user_id: UUID,
+-        session_id: UUID,
+-        message: str,
+-        check_type: str = "full_assessment",
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Perform safety check on message content."""
+-        return await self.post(
+-            "/api/v1/safety/check",
+-            {
+-                "user_id": str(user_id),
+-                "session_id": str(session_id),
+-                "content": message,
+-                "check_type": check_type,
+-            },
+-        )
++class AgentCallUnavailable(Exception):  # noqa: N818 - like AgentCallTimeout
++    """A provider was not asked, because it failed too often just now."""
++
++
++class AgentTransportSettings(BaseSettings):
++    """How the agents call their providers."""
++
++    # One call. More than a node has (AGENT_NODE_SECONDS) stops the service from starting.
++    timeout_seconds: float = Field(default=8.0, gt=0.0, le=AGENT_NODE_SECONDS)
++    model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_AGENT_", env_file=".env", extra="ignore")
++
++
++# When the calls of the running agent node must end, on the clock of the event loop; None outside a node.
++_node_deadline: ContextVar[float | None] = ContextVar("orchestrator_agent_node_deadline", default=None)
++
++
++@asynccontextmanager
++async def agent_node_budget() -> AsyncIterator[None]:
++    """
++    Give the block, with all its provider calls, ``AGENT_NODE_SECONDS``.
+ 
+-    async def get_crisis_resources(self, severity: str) -> ServiceResponse[dict[str, Any]]:
+-        """Get crisis resources for given severity level."""
+-        return await self.get("/api/v1/safety/resources", {"severity": severity})
++    Raises:
++        TimeoutError: The block was not done by then. A call gets what is left, and raises ``AgentCallTimeout``.
++    """
++    ends_at = asyncio.get_running_loop().time() + AGENT_NODE_SECONDS
++    token = _node_deadline.set(ends_at - _NODE_MARGIN_SECONDS)
++    try:
++        async with asyncio.timeout_at(ends_at):
++            yield
++    finally:
++        _node_deadline.reset(token)
+ 
+-    async def trigger_escalation(
++
++class AgentHttpClient:
++    """
++    The calls to one provider, for all users, over one connection pool.
++
++    A call is one attempt with a time limit. It carries a token for its user, made for this call, and the correlation
++    ids of the turn. The log names the kind of a failure, never its text, which can quote a message.
++    """
++
++    def __init__(
+         self,
+-        user_id: UUID,
+-        session_id: UUID,
+-        crisis_level: str,
+-        reason: str,
+-    ) -> ServiceResponse[dict[str, Any]]:
+-        """Trigger escalation for crisis situation."""
+-        return await self.post(
+-            "/api/v1/safety/escalate",
+-            {
+-                "user_id": str(user_id),
+-                "session_id": str(session_id),
+-                "crisis_level": crisis_level,
+-                "reason": reason,
+-            },
++        *,
++        service: str,
++        base_url: str,
++        timeout_seconds: float,
++        transport: httpx.AsyncBaseTransport | None = None,
++        honours_idempotency_key: bool = False,
++    ) -> None:
++        """
++        Args:
++            service: The provider's service identity, such as ``therapy-service``
++            base_url: Its URL, without the API path
++            timeout_seconds: The limit of one attempt, with the token and the wait for a connection
++            transport: Used instead of the network
++            honours_idempotency_key: The provider answers a repeated ``Idempotency-Key`` without doing the work again
++        """
++        self._service = service
++        self._base_url = base_url
++        self._timeout = timeout_seconds
++        self._honours_idempotency_key = honours_idempotency_key
++        self._breaker = CircuitBreaker()
++        self._http = httpx.AsyncClient(
++            base_url=base_url,
++            timeout=None,  # noqa: S113 - _call limits the whole attempt; httpx would limit each step of it
++            transport=transport,
++            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=_KEEPALIVE_SECONDS),
++            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),  # none: the pool serves every user
+         )
+ 
++    async def post_json(
++        self,
++        path: str,
++        body: dict[str, Any],
++        *,
++        user_id: str | None,
++        idempotency_key: str | None = None,
++        timeout_seconds: float | None = None,
++    ) -> httpx.Response:
++        """
++        POST ``body`` on behalf of ``user_id``, or as the service itself without one; return any answer.
++
++        It is sent once more, after a 5xx or a transport error, only when the provider honours the idempotency key and
++        there is one. Never after a timeout: the provider may still be at work.
++
++        Raises:
++            AgentCallTimeout: No answer in ``timeout_seconds`` (or the client's own limit), or the node's time is over.
++            AgentCallUnavailable: The provider failed too often just now, and was not asked.
++            httpx.RequestError: The request could not be sent, or its answer not be read.
++        """
++        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else {}
++        may_repeat = self._honours_idempotency_key and idempotency_key is not None
++        try:
++            response = await self._call("POST", path, user_id, timeout_seconds, headers, json=body)
++        except httpx.TransportError:
++            if not may_repeat:
++                raise
++        else:
++            if response.status_code < 500 or not may_repeat:
++                return response
++        return await self._call("POST", path, user_id, timeout_seconds, headers, json=body)
++
++    async def get_json(self, path: str, *, params: Mapping[str, str] | None = None) -> httpx.Response:
++        """GET as the service itself, once. Raises like ``post_json``."""
++        return await self._call("GET", path, None, None, {}, params=params)
++
++    async def _call(
++        self, method: str, path: str, user_id: str | None, timeout_seconds: float | None, headers: dict[str, str],
++        **content: Any,
++    ) -> httpx.Response:
++        limit = self._timeout if timeout_seconds is None else timeout_seconds
++        if (deadline := _node_deadline.get()) is not None:
++            limit = min(limit, deadline - asyncio.get_running_loop().time())
++        if limit <= 0:
++            raise AgentCallTimeout(f"{self._service} was not asked: the agent's time is over")
++        if not await self._breaker.allow_request():
++            logger.warning("agent_call_skipped", service=self._service, reason="circuit_open")
++            raise AgentCallUnavailable(f"{self._service} is not asked: it failed too often")
++        probe = self._breaker.state == CircuitState.HALF_OPEN
++        try:
++            response = await asyncio.wait_for(self._send(method, path, user_id, headers, content), limit)
++            if response.status_code >= 500:
++                await self._breaker.record_failure()
++            else:
++                await self._breaker.record_success()
++        except (TimeoutError, httpx.TimeoutException) as e:
++            await self._breaker.record_failure()
++            logger.warning("agent_call_failed", service=self._service, error_type=type(e).__name__)
++            raise AgentCallTimeout(f"{self._service} gave no answer in time") from None
++        except httpx.RequestError as e:
++            await self._breaker.record_failure()
++            logger.warning("agent_call_failed", service=self._service, error_type=type(e).__name__)
++            raise
++        finally:
++            if probe:
++                self._breaker.release_probe()
++        if not response.is_success:
++            logger.warning("agent_call_refused", service=self._service, status_code=response.status_code)
++        return response
++
++    async def _send(
++        self, method: str, path: str, user_id: str | None, headers: dict[str, str], content: dict[str, Any]
++    ) -> httpx.Response:
++        auth = await service_auth_headers(self._service, on_behalf_of=user_id)
++        return await self._http.request(method, path, headers={**headers, **auth}, **content)
++
++    def get_health(self) -> dict[str, Any]:
++        """The state of the circuit breaker, and the URL."""
++        return {"circuit_state": self._breaker.state.value, "base_url": self._base_url}
++
++    async def aclose(self) -> None:
++        """Close the connection pool."""
++        await self._http.aclose()
++
++
++# The peers by service identity: "therapy-service" has its URL in ``therapy_service_url``.
++_PEER_URLS = {name.removesuffix("_url").replace("_", "-"): name for name in _PEER_URL_FIELDS}
++
+ 
+ class ServiceClientFactory:
+-    """Factory for creating service clients with optional service auth."""
++    """The clients of the providers, one for each. The only source of their URLs for the agents and memory."""
+ 
+     def __init__(
+-        self,
+-        endpoints: ServiceEndpoints | None = None,
+-        token_manager: Any = None,
++        self, transport: httpx.AsyncBaseTransport | None = None, *, endpoints: ServiceEndpoints | None = None
+     ) -> None:
+-        self._endpoints = endpoints or get_config().endpoints()
+-        self._token_manager = token_manager
+-        self._clients: dict[str, BaseServiceClient] = {}
+-
+-    def personality(self) -> PersonalityServiceClient:
+-        """Get personality service client."""
+-        if "personality" not in self._clients:
+-            self._clients["personality"] = PersonalityServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["personality"]  # type: ignore
+-
+-    def diagnosis(self) -> DiagnosisServiceClient:
+-        """Get diagnosis service client."""
+-        if "diagnosis" not in self._clients:
+-            self._clients["diagnosis"] = DiagnosisServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["diagnosis"]  # type: ignore
+-
+-    def treatment(self) -> TreatmentServiceClient:
+-        """Get treatment service client (alias for therapy)."""
+-        if "treatment" not in self._clients:
+-            self._clients["treatment"] = TreatmentServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["treatment"]  # type: ignore
+-
+-    def therapy(self) -> TherapyServiceClient:
+-        """Get therapy service client."""
+-        if "therapy" not in self._clients:
+-            self._clients["therapy"] = TherapyServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["therapy"]  # type: ignore
+-
+-    def memory(self) -> MemoryServiceClient:
+-        """Get memory service client."""
+-        if "memory" not in self._clients:
+-            self._clients["memory"] = MemoryServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["memory"]  # type: ignore
+-
+-    def safety(self) -> SafetyServiceClient:
+-        """Get safety service client."""
+-        if "safety" not in self._clients:
+-            self._clients["safety"] = SafetyServiceClient(self._endpoints, self._token_manager)
+-        return self._clients["safety"]  # type: ignore
++        """
++        Args:
++            transport: Used instead of the network
++            endpoints: The URLs; read from the environment now when omitted
++
++        Raises:
++            ValidationError: ``ORCHESTRATOR_AGENT_TIMEOUT_SECONDS`` is not usable.
++        """
++        self._transport = transport
++        self._endpoints = endpoints or ServiceEndpoints()
++        self._settings = AgentTransportSettings()
++        self._clients: dict[str, AgentHttpClient] = {}
++
++    def agent_client(self, service: str) -> AgentHttpClient:
++        """
++        The client of ``service``, such as ``therapy-service``. It is the same one on every call.
++
++        Raises:
++            ValueError: ``service`` is no provider of the orchestrator.
++        """
++        if service not in _PEER_URLS:
++            raise ValueError(f"unknown provider: {service}")
++        if service not in self._clients:
++            # No provider reads Idempotency-Key today, so none is said to honour it.
++            self._clients[service] = AgentHttpClient(
++                service=service,
++                base_url=getattr(self._endpoints, _PEER_URLS[service]),
++                timeout_seconds=self._settings.timeout_seconds,
++                transport=self._transport,
++            )
++        return self._clients[service]
+ 
+     async def close_all(self) -> None:
+         """Close all clients."""
+-        for client in self._clients.values():
+-            await client.close()
+-        self._clients.clear()
++        clients, self._clients = self._clients, {}
++        for client in clients.values():
++            await client.aclose()
+ 
+     def get_health(self) -> dict[str, Any]:
+         """Get health status of all clients."""
+         return {name: client.get_health() for name, client in self._clients.items()}
++
++
++@dataclass(frozen=True)
++class _AgentRuntime:
++    """What the service gives its agents."""
++
++    clients: ServiceClientFactory
++    threads: ThreadRegistry | None = None
++
++
++# Here and not in ``agents``, which the memory node cannot import: agents imports langgraph.
++_runtime: _AgentRuntime | None = None
++
++
++def set_agent_runtime(clients: ServiceClientFactory, threads: ThreadRegistry | None = None) -> None:
++    """Give the agents and the memory node their clients. ``agents.configure_agent_runtime`` is the public name."""
++    global _runtime
++    _runtime = _AgentRuntime(clients, threads)
++
++
++def agent_client(service: str) -> AgentHttpClient:
++    """
++    The client of ``service``. Ask on every call and do not keep it: the service can be given another factory.
++
++    A process that has not configured the agents gets a factory of its own, with the URLs of its environment.
++    """
++    global _runtime
++    if _runtime is None:
++        _runtime = _AgentRuntime(ServiceClientFactory())
++    return _runtime.clients.agent_client(service)
++
++
++def agent_threads() -> ThreadRegistry | None:
++    """The registry that keeps a thread's provider sessions; None when the agents have none."""
++    return _runtime.threads if _runtime is not None else None
++
++
++def idempotency_key(state: Mapping[str, Any], provider: str, operation: str) -> str | None:
++    """The key of one operation of a turn; it stays the same when the operation is repeated. None without a turn id."""
++    turn_id = state.get("turn_id")
++    return f"{turn_id}:{provider}:{operation}" if turn_id else None
++
++
++def invalid_settings(error: Exception) -> list[str]:
++    """The names of the settings that ``error`` refuses, for the log; never their values. Empty for another error."""
++    return [str(e["loc"][0]) for e in error.errors() if e["loc"]] if isinstance(error, ValidationError) else []
+diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
+index a80d69b..2234e00 100644
+--- a/services/orchestrator_service/src/langgraph/memory_node.py
++++ b/services/orchestrator_service/src/langgraph/memory_node.py
+@@ -3,14 +3,12 @@ Solace-AI Orchestrator Service - Memory Retrieval Node.
+ Retrieves and assembles context from the Memory Service for LLM consumption.
+ """
+ from __future__ import annotations
+-import asyncio
+ from datetime import datetime, timezone
+ from typing import Any
+ from uuid import UUID
+ import structlog
+-from pydantic import Field, ValidationError
++from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+-from solace_security.service_auth import service_auth_headers
+ 
+ from .state_schema import (
+     OrchestratorState,
+@@ -19,11 +17,12 @@ from .state_schema import (
+     ProcessingPhase,
+ )
+ from ..events import session_uuid
+-from ..infrastructure.clients import MemoryServiceClient
++from ..infrastructure.clients import agent_client, idempotency_key, invalid_settings
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ _MEMORY_SERVICE = "memory-service"
++MEMORY_UNAVAILABLE = "memory_unavailable"
+ 
+ 
+ class MemoryNodeSettings(BaseSettings):
+@@ -32,7 +31,7 @@ class MemoryNodeSettings(BaseSettings):
+     include_safety_context: bool = Field(default=True)
+     include_therapeutic_context: bool = Field(default=True)
+     fallback_on_error: bool = Field(default=True)
+-    # The whole retrieval, retries included. It runs before the supervisor asks the LLM about a crisis,
++    # The whole retrieval, which is one call. It runs before the supervisor asks the LLM about a crisis,
+     # so it gets a small part of the turn's time (20 s).
+     timeout_seconds: float = Field(default=3.0, ge=1.0, le=10.0)
+     enable_retrieval: bool = Field(default=True)
+@@ -51,7 +50,6 @@ class MemoryRetrievalNode:
+ 
+     def __init__(self, settings: MemoryNodeSettings | None = None) -> None:
+         self._settings = settings or MemoryNodeSettings()
+-        self._client = MemoryServiceClient()
+         self._retrieval_count = 0
+ 
+     async def process(self, state: OrchestratorState) -> dict[str, Any]:
+@@ -87,12 +85,13 @@ class MemoryRetrievalNode:
+                 user_id=user_id,
+                 session_id=session_id,
+                 current_message=current_message,
++                idempotency_key=idempotency_key(state, "memory", "context"),
+             )
+             return self._build_state_update(result, success=True)
+         except Exception as e:
+-            logger.error("memory_retrieval_error", error=str(e), exc_info=True)
++            logger.error("memory_retrieval_error", error_type=type(e).__name__)
+             if self._settings.fallback_on_error:
+-                return self._build_empty_context(error=str(e))
++                return self._build_empty_context(error=type(e).__name__)
+             raise
+ 
+     async def _retrieve_context(
+@@ -100,43 +99,41 @@ class MemoryRetrievalNode:
+         user_id: str,
+         session_id: str,
+         current_message: str,
++        idempotency_key: str | None = None,
+     ) -> dict[str, Any]:
+         """Retrieve context from Memory Service."""
+         start_time = datetime.now(timezone.utc)
+ 
+         try:
+             user_uuid = UUID(user_id)
+-        except ValueError as e:
+-            logger.warning("invalid_uuid_format", error=str(e))
+-            raise ValueError(f"Invalid UUID format: {e}")
++        except ValueError:
++            raise ValueError("the user id is not a UUID") from None
+ 
+         # Call Memory Service context assembly endpoint
+         limit = self._settings.timeout_seconds
+         try:
+-            async with asyncio.timeout(limit):
+-                response = await self._client.assemble_context(
+-                    user_id=user_uuid,
+-                    session_id=session_uuid(str(session_id)),
+-                    current_message=current_message,
+-                    token_budget=self._settings.token_budget,
+-                    headers=await service_auth_headers(_MEMORY_SERVICE, on_behalf_of=str(user_uuid)),
+-                )
++            response = await agent_client(_MEMORY_SERVICE).post_json(
++                "/api/v1/memory/context",
++                {
++                    "user_id": str(user_uuid),
++                    "session_id": str(session_uuid(str(session_id))),
++                    "current_message": current_message,
++                    "token_budget": self._settings.token_budget,
++                },
++                user_id=str(user_uuid),
++                idempotency_key=idempotency_key,
++                timeout_seconds=limit,
++            )
+         except TimeoutError:
+             raise TimeoutError(f"Memory service gave no answer within {limit} s") from None
+ 
+         elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+ 
+-        if not response.success:
+-            error_msg = response.error or "Unknown error"
+-            logger.error(
+-                "memory_service_error",
+-                error=error_msg,
+-                status_code=response.status_code,
+-            )
+-            raise RuntimeError(f"Memory service request failed: {error_msg}")
++        if not response.is_success:
++            raise RuntimeError(f"Memory service request failed: HTTP {response.status_code}")
++
++        data = response.json()
+ 
+-        data = response.data or {}
+-        
+         logger.info(
+             "memory_retrieval_complete",
+             total_tokens=data.get("total_tokens", 0),
+@@ -199,7 +196,7 @@ class MemoryRetrievalNode:
+ 
+     @staticmethod
+     def _build_empty_context(error: str | None = None) -> dict[str, Any]:
+-        """Build empty context when retrieval fails or is disabled."""
++        """Build empty context when retrieval fails or is disabled. A failure, ``error``, degrades the turn."""
+         agent_result = AgentResult(
+             agent_type=AgentType.MEMORY,
+             success=False,
+@@ -214,6 +211,7 @@ class MemoryRetrievalNode:
+         logger.warning("memory_retrieval_fallback", error=error)
+ 
+         return {
++            **({"degraded": [MEMORY_UNAVAILABLE]} if error else {}),
+             "conversation_context": "",
+             "assembled_context": "",
+             "memory_sources": [],
+@@ -240,11 +238,7 @@ _shared_memory_node: MemoryRetrievalNode | None = None
+ 
+ 
+ def _get_memory_node() -> MemoryRetrievalNode:
+-    """Get or create a shared MemoryRetrievalNode singleton.
+-
+-    Reuses the same httpx connection pool across invocations instead of
+-    creating (and leaking) a new HTTP client per LangGraph call.
+-    """
++    """Get or create a shared MemoryRetrievalNode singleton."""
+     global _shared_memory_node
+     if _shared_memory_node is None:
+         _shared_memory_node = MemoryRetrievalNode()
+@@ -267,6 +261,5 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+     try:
+         return await _get_memory_node().process(state)
+     except Exception as e:
+-        invalid = [str(error["loc"][0]) for error in e.errors() if error["loc"]] if isinstance(e, ValidationError) else []
+-        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid)
++        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+         return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index cbb878d..2a68010 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -35,6 +35,7 @@ from solace_infrastructure.runtime import (
+ from solace_security.middleware import _bearer_scheme, get_current_user
+ from solace_security.rate_limit import RefusedBodyReader, set_refused_message_hook
+ 
++from .agents import configure_agent_runtime
+ from .agents.chat_agent import configure_chat_agent_llm
+ from .api import (
+     CRISIS_ANSWER_SECONDS,
+@@ -48,7 +49,7 @@ from .api import (
+ )
+ from .config import ServiceEndpoints
+ from .events import get_event_bus
+-from .infrastructure.clients import assert_peer_endpoints
++from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
+ from .infrastructure.event_bridge import initialize_event_bridge
+ from .infrastructure.thread_registry import create_thread_registry
+ from .langgraph import OrchestratorGraphBuilder
+@@ -132,11 +133,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         configure_chat_agent_llm(llm_client)
+         configure_supervisor_llm(llm_client)
+ 
++        app.state.thread_registry = await create_thread_registry(runtime)
++        # Before the graph, so that it closes after the graph's own closers.
++        agent_clients = ServiceClientFactory()
++        runtime.register_shutdown("agent_clients", agent_clients.close_all)
++        configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
++
+         # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
+         graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
+         # Closers run in reverse order: this one before the graph sends its last pages.
+         runtime.register_shutdown("refused_screens", _finish_refused_screens)
+-        app.state.thread_registry = await create_thread_registry(runtime)
+         app.state.graph_builder = graph_builder
+         app.state.compiled_graph = graph_builder.get_compiled_graph()
+         app.state.llm_client = llm_client
+diff --git a/services/orchestrator_service/tests/conftest.py b/services/orchestrator_service/tests/conftest.py
+new file mode 100644
+index 0000000..ac03292
+--- /dev/null
++++ b/services/orchestrator_service/tests/conftest.py
+@@ -0,0 +1,81 @@
++"""Fixtures for every test of the orchestrator."""
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++
++from services.orchestrator_service.src.agents import (
++    assessment_agent,
++    diagnosis_agent,
++    personality_agent,
++    therapy_agent,
++)
++from services.orchestrator_service.src.infrastructure import clients
++from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
++from solace_clinical import ScreenResult
++from solace_common.enums import CrisisLevel
++
++
++@pytest.fixture(autouse=True)
++def fresh_agent_runtime(monkeypatch):
++    """The provider clients and the agents are module state: without this, one test's transport serves the next one."""
++    monkeypatch.setattr(clients, "_runtime", None, raising=False)
++    monkeypatch.setattr(therapy_agent, "_cached_therapy_agent", None)
++    monkeypatch.setattr(diagnosis_agent, "_cached_diagnosis_agent", None)
++    monkeypatch.setattr(personality_agent, "_cached_personality_agent", None)
++    monkeypatch.setattr(assessment_agent, "_assessment_client", None)
++    monkeypatch.setattr(memory_node, "_shared_memory_node", None)
++
++
++@pytest.fixture
++def calm_screen(monkeypatch):
++    """Every message is calm, and the crisis lexicon is not loaded, which takes 10 to 15 CPU seconds."""
++    nothing = ScreenResult(level=CrisisLevel.NONE, categories=frozenset(), rule_ids=(), negated_rule_ids=(),
++                           lexicon_version="test")
++    for module in (crisis_screen, graph_builder):
++        monkeypatch.setattr(module, "screen_local", lambda _text: nothing)
++    monkeypatch.setattr(graph_builder, "warm_up", lambda: None)
++
++
++class _VirtualTimeLoop(asyncio.SelectorEventLoop):
++    """Its clock jumps to the next timer as soon as nothing else can run: 20 s of waiting take no time."""
++
++    def __init__(self):
++        super().__init__()
++        self._now, self._in_threads = 0.0, 0
++        poll = self._selector.select
++
++        def select(timeout=None):
++            if not timeout or self._in_threads:
++                return poll(timeout)
++            ready = poll(0)
++            if not ready:
++                self._now += timeout
++            return ready
++        self._selector.select = select
++
++    def time(self):
++        return self._now
++
++    def run_in_executor(self, executor, func, *args):
++        self._in_threads += 1
++        future = super().run_in_executor(executor, func, *args)
++        future.add_done_callback(self._thread_ended)
++        return future
++
++    def _thread_ended(self, _):
++        self._in_threads -= 1
++
++
++@pytest.fixture
++def in_virtual_time():
++    """``in_virtual_time(work)`` awaits ``work()``: its result, and the seconds that passed on the loop's clock."""
++    def run(work):
++        async def timed():
++            loop = asyncio.get_running_loop()
++            started = loop.time()
++            return await work(), loop.time() - started
++        with asyncio.Runner(loop_factory=_VirtualTimeLoop) as runner:
++            return runner.run(timed())
++    return run
+diff --git a/services/orchestrator_service/tests/test_agent_url_paths.py b/services/orchestrator_service/tests/test_agent_url_paths.py
+index 930661e..aebac7c 100644
+--- a/services/orchestrator_service/tests/test_agent_url_paths.py
++++ b/services/orchestrator_service/tests/test_agent_url_paths.py
+@@ -11,86 +11,61 @@ from __future__ import annotations
+ import httpx
+ import pytest
+ 
+-from services.orchestrator_service.src.agents import diagnosis_agent, therapy_agent
+-from services.orchestrator_service.src.agents.therapy_agent import (
+-    TherapyAgentSettings,
+-    TherapyServiceClient,
+-)
+-from services.orchestrator_service.src.agents.diagnosis_agent import (
+-    DiagnosisAgentSettings,
+-    DiagnosisServiceClient,
+-)
++from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisServiceClient
++from services.orchestrator_service.src.agents.therapy_agent import TherapyServiceClient
++from services.orchestrator_service.src.infrastructure import clients
+ 
+ 
+ class _StopAfterRecord(Exception):
+-    """Raised by the fake client once it has captured the request URL."""
+-
+-
+-class _RecordingClient:
+-    """Fake httpx.AsyncClient that records the request URL then short-circuits
+-    (before any response parsing). Not an httpx error type, so the agents' retry
+-    loops don't catch it — it propagates out cleanly for the test to assert on."""
+-
+-    last_url: str | None = None
+-
+-    def __init__(self, *args, **kwargs) -> None:
+-        pass
+-
+-    async def __aenter__(self) -> "_RecordingClient":
+-        return self
+-
+-    async def __aexit__(self, *args) -> bool:
+-        return False
+-
+-    async def post(self, url, json=None, headers=None):  # noqa: ANN001
+-        _RecordingClient.last_url = url
+-        raise _StopAfterRecord
+-
+-    async def get(self, url, params=None, headers=None):  # noqa: ANN001
+-        _RecordingClient.last_url = url
+-        raise _StopAfterRecord
++    """Raised by the transport once it has the request, before any response parsing."""
+ 
+ 
+ @pytest.fixture
+ def record_urls(monkeypatch):
+-    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _RecordingClient())
+-    _RecordingClient.last_url = None
++    """The URLs that are asked for, on the hosts of the compose variables."""
++    monkeypatch.setenv("SERVICE_THERAPY_SERVICE_URL", "http://therapy:8006")
++    monkeypatch.setenv("SERVICE_DIAGNOSIS_SERVICE_URL", "http://diag:8004")
++    urls: list[str] = []
++
++    def record(request: httpx.Request) -> httpx.Response:
++        urls.append(str(request.url))
++        raise _StopAfterRecord
+ 
+     async def token(target, *, on_behalf_of=None):  # noqa: ANN001
+         return {"Authorization": "Bearer test"}
+ 
+-    for module in (therapy_agent, diagnosis_agent):
+-        monkeypatch.setattr(module, "service_auth_headers", token)
+-    return _RecordingClient
++    monkeypatch.setattr(clients, "service_auth_headers", token)
++    clients.set_agent_runtime(clients.ServiceClientFactory(transport=httpx.MockTransport(record)))
++    return urls
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_therapy_process_message_uses_api_v1_prefix(record_urls) -> None:
+-    client = TherapyServiceClient(TherapyAgentSettings(service_url="http://therapy:8006"))
++    client = TherapyServiceClient()
+     with pytest.raises(_StopAfterRecord):
+         await client.process_message("s1", "u1", "hi", [])
+-    assert record_urls.last_url == "http://therapy:8006/api/v1/therapy/sessions/s1/message"
++    assert record_urls == ["http://therapy:8006/api/v1/therapy/sessions/s1/message"]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_therapy_get_techniques_uses_api_v1_prefix(record_urls) -> None:
+-    client = TherapyServiceClient(TherapyAgentSettings(service_url="http://therapy:8006"))
++    client = TherapyServiceClient()
+     with pytest.raises(_StopAfterRecord):
+         await client.get_techniques()
+-    assert record_urls.last_url == "http://therapy:8006/api/v1/therapy/techniques"
++    assert record_urls == ["http://therapy:8006/api/v1/therapy/techniques"]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_diagnosis_assess_uses_api_v1_prefix(record_urls) -> None:
+-    client = DiagnosisServiceClient(DiagnosisAgentSettings(service_url="http://diag:8004"))
++    client = DiagnosisServiceClient()
+     with pytest.raises(_StopAfterRecord):
+         await client.assess("u1", "s1", "hi", [])
+-    assert record_urls.last_url == "http://diag:8004/api/v1/diagnosis/assess"
++    assert record_urls == ["http://diag:8004/api/v1/diagnosis/assess"]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_diagnosis_extract_symptoms_uses_api_v1_prefix(record_urls) -> None:
+-    client = DiagnosisServiceClient(DiagnosisAgentSettings(service_url="http://diag:8004"))
++    client = DiagnosisServiceClient()
+     with pytest.raises(_StopAfterRecord):
+         await client.extract_symptoms("hi", [])
+-    assert record_urls.last_url == "http://diag:8004/api/v1/diagnosis/extract-symptoms"
++    assert record_urls == ["http://diag:8004/api/v1/diagnosis/extract-symptoms"]
+diff --git a/services/orchestrator_service/tests/test_infrastructure.py b/services/orchestrator_service/tests/test_infrastructure.py
+index 488c68e..81c9ba2 100644
+--- a/services/orchestrator_service/tests/test_infrastructure.py
++++ b/services/orchestrator_service/tests/test_infrastructure.py
+@@ -333,23 +333,23 @@ class TestServiceClients:
+         assert breaker.state == CircuitState.CLOSED
+ 
+     def test_service_client_factory_creates_clients(self):
+-        from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory, PersonalityServiceClient, DiagnosisServiceClient
++        from services.orchestrator_service.src.infrastructure.clients import AgentHttpClient, ServiceClientFactory
+         factory = ServiceClientFactory()
+-        personality = factory.personality()
+-        diagnosis = factory.diagnosis()
+-        assert isinstance(personality, PersonalityServiceClient)
+-        assert isinstance(diagnosis, DiagnosisServiceClient)
++        personality = factory.agent_client("personality-service")
++        diagnosis = factory.agent_client("diagnosis-service")
++        assert isinstance(personality, AgentHttpClient)
++        assert isinstance(diagnosis, AgentHttpClient)
+ 
+     def test_service_client_factory_caches_clients(self):
+         from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
+         factory = ServiceClientFactory()
+-        client1 = factory.personality()
+-        client2 = factory.personality()
++        client1 = factory.agent_client("personality-service")
++        client2 = factory.agent_client("personality-service")
+         assert client1 is client2
+ 
+     def test_service_client_health(self):
+-        from services.orchestrator_service.src.infrastructure.clients import PersonalityServiceClient
+-        client = PersonalityServiceClient()
++        from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++        client = ServiceClientFactory().agent_client("personality-service")
+         health = client.get_health()
+         assert "circuit_state" in health
+         assert "base_url" in health
+diff --git a/services/orchestrator_service/tests/test_memory_node.py b/services/orchestrator_service/tests/test_memory_node.py
+index 978fe71..ebc7a11 100644
+--- a/services/orchestrator_service/tests/test_memory_node.py
++++ b/services/orchestrator_service/tests/test_memory_node.py
+@@ -1,9 +1,10 @@
+ """
+ Tests for Memory Retrieval Node integration.
+ """
++import httpx
+ import pytest
+ from uuid import uuid4
+-from unittest.mock import AsyncMock, Mock, patch
++from unittest.mock import AsyncMock, patch
+ 
+ from services.orchestrator_service.src.events import session_uuid
+ from services.orchestrator_service.src.langgraph.memory_node import MemoryRetrievalNode, MemoryNodeSettings, memory_retrieval_node
+@@ -12,13 +13,10 @@ from services.orchestrator_service.src.langgraph.state_schema import create_init
+ 
+ @pytest.fixture
+ def mock_memory_client():
+-    """Mock Memory Service Client, and the service token that the node asks for."""
+-    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock, \
+-            patch("services.orchestrator_service.src.langgraph.memory_node.service_auth_headers",
+-                  AsyncMock(return_value={"Authorization": "Bearer obo-test"})):
+-        client_instance = AsyncMock()
+-        mock.return_value = client_instance
+-        yield client_instance
++    """The client of the Memory Service; ``post_json`` is what the node calls."""
++    client = AsyncMock()
++    with patch("services.orchestrator_service.src.langgraph.memory_node.agent_client", return_value=client):
++        yield client
+ 
+ 
+ @pytest.fixture
+@@ -61,14 +59,7 @@ class TestMemoryRetrievalNode:
+         self, mock_memory_client, sample_state, sample_memory_response
+     ):
+         """Test successful memory retrieval."""
+-        # Setup mock response - assemble_context is what the code calls
+-        mock_response = Mock(
+-            success=True,
+-            data=sample_memory_response,
+-            status_code=200,
+-            response_time_ms=45.0,
+-        )
+-        mock_memory_client.assemble_context.return_value = mock_response
++        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
+ 
+         # Create node and process
+         settings = MemoryNodeSettings(enable_retrieval=True)
+@@ -119,14 +110,7 @@ class TestMemoryRetrievalNode:
+         self, mock_memory_client, sample_state
+     ):
+         """Test memory retrieval with service error and fallback enabled."""
+-        # Setup mock to return error
+-        mock_response = Mock(
+-            success=False,
+-            data=None,
+-            error="Service unavailable",
+-            status_code=503,
+-        )
+-        mock_memory_client.assemble_context.return_value = mock_response
++        mock_memory_client.post_json.return_value = httpx.Response(503, json={"detail": "Service unavailable"})
+ 
+         settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=True)
+         node = MemoryRetrievalNode(settings=settings)
+@@ -144,14 +128,7 @@ class TestMemoryRetrievalNode:
+         self, mock_memory_client, sample_state
+     ):
+         """Test memory retrieval with service error and fallback disabled."""
+-        # Setup mock to return error
+-        mock_response = Mock(
+-            success=False,
+-            data=None,
+-            error="Service unavailable",
+-            status_code=503,
+-        )
+-        mock_memory_client.assemble_context.return_value = mock_response
++        mock_memory_client.post_json.return_value = httpx.Response(503, json={"detail": "Service unavailable"})
+ 
+         settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=False)
+         node = MemoryRetrievalNode(settings=settings)
+@@ -160,17 +137,10 @@ class TestMemoryRetrievalNode:
+         with pytest.raises(RuntimeError, match="Memory service request failed"):
+             await node.process(sample_state)
+ 
+-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
+     @pytest.mark.asyncio
+     async def test_memory_node_function(self, mock_memory_client, sample_state, sample_memory_response):
+         """Test the standalone memory_retrieval_node function."""
+-        # Setup mock response
+-        mock_response = Mock(
+-            success=True,
+-            data=sample_memory_response,
+-            status_code=200,
+-        )
+-        mock_memory_client.assemble_context.return_value = mock_response
++        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
+ 
+         result = await memory_retrieval_node(sample_state)
+ 
+@@ -212,12 +182,12 @@ class TestMemoryRetrievalNode:
+     @pytest.mark.asyncio
+     async def test_client_session_id_is_mapped(self, mock_memory_client, sample_state, sample_memory_response):
+         """A session id that is no UUID maps through session_uuid; only the user id must be one."""
+-        mock_memory_client.assemble_context.return_value = Mock(success=True, data=sample_memory_response)
++        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
+         node = MemoryRetrievalNode(settings=MemoryNodeSettings(enable_retrieval=True))
+ 
+         result = await node.process({**sample_state, "session_id": "also-invalid"})
+ 
+         assert result["assembled_context"] == sample_memory_response["assembled_context"]
+-        sent = mock_memory_client.assemble_context.await_args.kwargs
+-        assert sent["session_id"] == session_uuid("also-invalid")
+-        assert sent["headers"] == {"Authorization": "Bearer obo-test"}
++        sent = mock_memory_client.post_json.await_args
++        assert sent.args[1]["session_id"] == str(session_uuid("also-invalid"))
++        assert sent.kwargs["user_id"] == sample_state["user_id"]
+diff --git a/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+index 2ed9a95..1058b49 100644
+--- a/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
++++ b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+@@ -59,8 +59,8 @@ def test_mvp_020_a_bare_service_url_never_wins_over_the_compose_name(compose_env
+ 
+ @pytest.mark.parametrize("settings,name,variable,default", AGENTS)
+ def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, name, variable, default):
+-    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_TIMEOUT_SECONDS", "7")
+-    assert settings().timeout_seconds == 7.0
++    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_FALLBACK_ON_SERVICE_ERROR", "false")
++    assert settings().fallback_on_service_error is False
+ 
+ 
+ @pytest.mark.parametrize("env", ["production", "staging"])
+diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+index c86e310..1c284ae 100644
+--- a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
++++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+@@ -16,6 +16,7 @@ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManage
+ from structlog.testing import capture_logs
+ from services.orchestrator_service.src.agents import assessment_agent, diagnosis_agent, personality_agent, therapy_agent
+ from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure import clients
+ from services.orchestrator_service.src.infrastructure.clients import MemoryServiceClient
+ from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
+ from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
+@@ -26,8 +27,6 @@ SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
+ LONG = "I have been feeling very low and tired for weeks and I do not know why this keeps happening to me"
+ KEY = "synthetic-test-key-of-48-characters-0123456789ab"
+ _HTTPX_CLIENT = httpx.AsyncClient
+-MODULES = (therapy_agent, diagnosis_agent, personality_agent, assessment_agent, memory_node)
+-
+ 
+ def _therapy():
+     return therapy_agent.TherapyAgent(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006")).process
+@@ -95,8 +94,7 @@ def wire(monkeypatch):
+     async def fake(target, *, on_behalf_of=None):
+         calls.append((target, on_behalf_of))
+         return {"Authorization": f"Bearer obo-{target}"}
+-    for mod in MODULES:
+-        monkeypatch.setattr(mod, "service_auth_headers", fake, raising=False)
++    monkeypatch.setattr(clients, "service_auth_headers", fake)
+     return seen, calls
+ 
+ 
+@@ -152,7 +150,7 @@ async def test_mvp_021_the_style_request_of_a_short_message_carries_the_token(wi
+ @pytest.mark.asyncio
+ async def test_mvp_021_calls_without_a_user_use_a_plain_service_token(wire):
+     seen, calls = wire
+-    client = therapy_agent.TherapyServiceClient(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006"))
++    client = therapy_agent.TherapyServiceClient()
+     with pytest.raises(httpx.HTTPStatusError):
+         await client.get_techniques()
+     assert calls == [("therapy-service", None)]
+@@ -162,8 +160,7 @@ async def test_mvp_021_calls_without_a_user_use_a_plain_service_token(wire):
+ @pytest.mark.asyncio
+ async def test_mvp_021_symptom_extraction_acts_for_the_user_it_is_given(wire):
+     seen, calls = wire
+-    client = diagnosis_agent.DiagnosisServiceClient(
+-        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
++    client = diagnosis_agent.DiagnosisServiceClient()
+     with pytest.raises(httpx.HTTPStatusError):
+         await client.extract_symptoms("hello", [], user_id=USER)
+     assert calls == [("diagnosis-service", USER)]
+@@ -187,8 +184,7 @@ async def test_mvp_021_one_caller_never_reuses_a_token_for_another_user(real_tok
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_021_symptom_extraction_never_reuses_a_token(real_tokens, requests):
+-    client = diagnosis_agent.DiagnosisServiceClient(
+-        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
++    client = diagnosis_agent.DiagnosisServiceClient()
+     for user in (USER, OTHER_USER, None):
+         with pytest.raises(httpx.HTTPStatusError):
+             await client.extract_symptoms("hello", [], user_id=user)
+@@ -249,12 +245,12 @@ async def test_mvp_162_a_memory_service_that_hangs_costs_at_most_the_limit(wire,
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_mvp_162_the_limit_covers_the_retries(wire):
++async def test_mvp_162_a_refused_retrieval_is_not_repeated(wire):
+     seen, _ = wire
+     started = time.perf_counter()
+     assert _fell_back(await asyncio.wait_for(_memory(timeout_seconds=1.5)(_state()), 20))
+     assert time.perf_counter() - started < 3.0
+-    assert len(seen) == 2, "the first retry comes after a second; the next one would come too late"
++    assert len(seen) == 1, "the memory service does not read an idempotency key (IF-11)"
+ 
+ 
+ def test_mvp_162_the_limit_is_a_small_part_of_the_turn():
+@@ -280,8 +276,8 @@ def fresh_memory_node(monkeypatch):
+     monkeypatch.setattr(memory_node, "_shared_memory_node", None)
+ 
+ 
+-def _no_client():
+-    raise RuntimeError("no memory client: hunter2")
++def _no_settings():
++    raise RuntimeError("no memory node: hunter2")
+ 
+ 
+ _BROKEN_MEMORY = [
+@@ -290,7 +286,7 @@ _BROKEN_MEMORY = [
+     pytest.param({"TOKEN_BUDGET": "0"}, id="budget_below_the_range"),
+     pytest.param({"ENABLE_RETRIEVAL": "perhaps"}, id="switch_is_no_boolean"),
+     pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_and_no_fallback"),
+-    pytest.param({}, id="no_client"),
++    pytest.param({}, id="no_node"),
+ ]
+ 
+ 
+@@ -298,7 +294,7 @@ def _break_memory(monkeypatch, env):
+     for name, value in env.items():
+         monkeypatch.setenv(f"ORCHESTRATOR_MEMORY_NODE_{name}", value)
+     if not env:
+-        monkeypatch.setattr(memory_node, "MemoryServiceClient", _no_client)
++        monkeypatch.setattr(memory_node, "MemoryNodeSettings", _no_settings)
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/orchestrator_service/tests/test_mvp_073_chat_history.py b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+index c4059a3..15cea04 100644
+--- a/services/orchestrator_service/tests/test_mvp_073_chat_history.py
++++ b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+@@ -196,9 +196,11 @@ async def test_mvp_073_the_service_does_not_start_with_a_bad_timeout(monkeypatch
+ 
+     @asynccontextmanager
+     async def runtime(app, spec):
+-        yield SimpleNamespace(pg_pool=object(), redis=None, register_shutdown=lambda name, closer: None)
++        yield SimpleNamespace(spec=spec, pg_pool=object(), redis=None, event_plane=None, phi_codec=None,
++                              register_shutdown=lambda name, closer: None,
++                              register_readiness_check=lambda name, check, critical=True: None)
+ 
+-    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, is_available=False)
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, readiness=nothing, is_available=False)
+     monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
+     monkeypatch.setattr(main, "service_runtime", runtime)
+     monkeypatch.setattr(main, "initialize_event_bridge", bridge)
+diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+new file mode 100644
+index 0000000..e4c33be
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+@@ -0,0 +1,555 @@
++"""MVP-159 / MVP-293 / MVP-356: pooled clients, per-hop timeout, no unsafe retries, correlation headers."""
++from __future__ import annotations
++
++import asyncio
++import json
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.agents import (
++    assessment_agent,
++    chat_agent,
++    diagnosis_agent,
++    personality_agent,
++    therapy_agent,
++)
++from services.orchestrator_service.src.agents.therapy_agent import (
++    TherapyAgent,
++    TherapyAgentSettings,
++)
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.langgraph import crisis_screen, memory_node
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++TURN = "4b6f1c2a-0000-4000-8000-000000000002"
++LONG = "I have been feeling very low and tired for weeks and I do not know why this keeps happening to me"
++WORSE = "things are getting worse again since last week"   # a progress update; the chat agent asks the LLM about it
++NODES = [
++    pytest.param(therapy_agent.therapy_agent_node, id="therapy"),
++    pytest.param(diagnosis_agent.diagnosis_agent_node, id="diagnosis"),
++    pytest.param(personality_agent.personality_agent_node, id="personality"),
++    pytest.param(assessment_agent.assessment_agent_node, id="assessment"),
++]
++
++
++@pytest.fixture(autouse=True)
++def headers(monkeypatch):
++    async def fake(target, *, on_behalf_of=None):
++        return {"Authorization": "Bearer obo", "X-Request-ID": "req-1", "X-Correlation-ID": "corr-1", "X-Turn-ID": TURN}
++    for module in (cl, crisis_screen, therapy_agent, diagnosis_agent, personality_agent, assessment_agent, memory_node):
++        monkeypatch.setattr(module, "service_auth_headers", fake, raising=False)
++
++
++def _served(monkeypatch, handler):
++    """Every httpx client of the process talks to ``handler``. Returns the requests and the clients made."""
++    seen, made, real = [], [], httpx.AsyncClient
++
++    async def record(req):
++        seen.append(req)
++        answer = handler(req)
++        return await answer if asyncio.iscoroutine(answer) else answer
++
++    def make(*args, **kwargs):
++        made.append(real(*args, **{**kwargs, "transport": httpx.MockTransport(record)}))
++        return made[-1]
++    monkeypatch.setattr(httpx, "AsyncClient", make)
++    return seen, made
++
++
++async def _hang(_req):
++    await asyncio.sleep(3600)
++    return httpx.Response(200, json={})
++
++
++def _client(handler, timeout=8.0, idem=False):
++    return cl.AgentHttpClient(service="therapy-service", base_url="http://therapy-service:8006", timeout_seconds=timeout,
++                              transport=httpx.MockTransport(handler), honours_idempotency_key=idem)
++
++
++def _state(message=LONG, intent="coping_strategy"):
++    state = create_initial_state(USER, "s1", message, turn_id=TURN)
++    state["intent"] = intent
++    return state
++
++
++def _fell_back(update):
++    return update["agent_results"][0]["metadata"].get("fallback_mode") is True
++
++
++# --- One attempt, unless the provider says that a repeat is safe ---------------------------------------------------
++
++@pytest.mark.asyncio
++async def test_mvp_159_therapy_agent_never_reposts_a_failed_message(monkeypatch):
++    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503))
++    state = create_initial_state(USER, "s1", "I need coping strategies")
++    state["intent"] = "coping_strategy"
++    await TherapyAgent(TherapyAgentSettings(service_url="http://therapy-service:8006")).process(state)
++    assert len([p for p in seen if p.url.path.endswith("/message")]) == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("node", NODES)
++async def test_mvp_159_no_agent_repeats_a_post(monkeypatch, node):
++    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503))
++    assert _fell_back(await node(_state()))
++    assert len(seen) == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status", [404, 409, 500, 503])
++async def test_mvp_159_post_without_idempotency_support_is_single_shot(status):
++    calls = []
++
++    def handler(req):
++        calls.append(req)
++        return httpx.Response(status, json={})
++    resp = await _client(handler).post_json("/api/v1/therapy/sessions/x/message", {"a": 1}, user_id=USER,
++                                            idempotency_key=f"{TURN}:therapy:message")
++    assert resp.status_code == status and len(calls) == 1
++    assert calls[0].headers["Idempotency-Key"] == f"{TURN}:therapy:message"
++    assert json.loads(calls[0].content) == {"a": 1}
++
++
++@pytest.mark.asyncio
++async def test_mvp_159_timeout_is_bounded_and_not_retried():
++    calls = []
++
++    async def handler(req):
++        calls.append(req)
++        await asyncio.sleep(1.0)
++        return httpx.Response(200, json={})
++    with pytest.raises(cl.AgentCallTimeout):
++        await _client(handler, timeout=0.2, idem=True).post_json("/x", {}, user_id=USER, idempotency_key="k")
++    assert len(calls) == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("first", [503, httpx.ConnectError("refused")], ids=["5xx", "transport"])
++async def test_mvp_159_honouring_provider_gets_one_retry_on_5xx_and_transport_errors(first):
++    calls = []
++
++    def handler(req):
++        calls.append(req)
++        if len(calls) > 1:
++            return httpx.Response(200, json={})
++        if isinstance(first, Exception):
++            raise first
++        return httpx.Response(first)
++    assert (await _client(handler, idem=True).post_json("/x", {}, user_id=USER, idempotency_key="k")).status_code == 200
++    assert len(calls) == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_159_an_honouring_provider_gets_no_second_retry_none_on_4xx_and_none_without_a_key():
++    for status, key, expected in ((503, "k", 2), (409, "k", 1), (503, None, 1)):
++        calls = []
++
++        def handler(req, calls=calls, status=status):
++            calls.append(req)
++            return httpx.Response(status)
++        assert (await _client(handler, idem=True).post_json("/x", {}, user_id=USER, idempotency_key=key)).status_code == status
++        assert len(calls) == expected
++
++
++@pytest.mark.asyncio
++async def test_mvp_159_every_post_has_a_key_of_its_own(monkeypatch):
++    # The assessment and the diagnosis agent run in the same turn and send different bodies to the same path.
++    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503))
++    for param in NODES:
++        await param.values[0](_state())
++    await personality_agent.personality_agent_node(_state("hello"))
++    assert [r.headers["Idempotency-Key"] for r in seen] == [
++        f"{TURN}:therapy:message", f"{TURN}:diagnosis:assess", f"{TURN}:personality:detect",
++        f"{TURN}:diagnosis:assessment", f"{TURN}:personality:style",
++    ]
++
++
++@pytest.mark.asyncio
++async def test_mvp_356_every_hop_carries_correlation_headers():
++    seen = []
++
++    def handler(req):
++        seen.append(req)
++        return httpx.Response(200, json={})
++    await _client(handler).post_json("/x", {}, user_id=USER)
++    h = seen[0].headers
++    assert (h["X-Request-ID"], h["X-Correlation-ID"], h["X-Turn-ID"], h["Authorization"]) == ("req-1", "corr-1", TURN, "Bearer obo")
++
++
++# --- One pool for each provider ------------------------------------------------------------------------------------
++
++def test_mvp_293_factory_pools_one_client_per_provider():
++    f = cl.ServiceClientFactory()
++    assert f.agent_client("therapy-service") is f.agent_client("therapy-service")
++    assert f.agent_client("therapy-service") is not f.agent_client("diagnosis-service")
++    with pytest.raises(ValueError, match="billing-service"):
++        f.agent_client("billing-service")
++
++
++@pytest.mark.asyncio
++async def test_mvp_293_two_turns_share_one_client_and_close_all_closes_it(monkeypatch):
++    seen, made = _served(monkeypatch, lambda req: httpx.Response(404))
++    factory = cl.ServiceClientFactory()
++    from services.orchestrator_service.src.agents import configure_agent_runtime
++    configure_agent_runtime(clients=factory)
++    for _ in range(2):
++        await therapy_agent.therapy_agent_node(_state())
++    await diagnosis_agent.diagnosis_agent_node(_state())
++    await assessment_agent.assessment_agent_node(_state())
++    assert len(seen) == 4 and len(made) == 2
++    await factory.close_all()
++    assert all(client.is_closed for client in made)
++
++
++@pytest.mark.asyncio
++async def test_mvp_293_the_agents_look_their_client_up_on_every_call():
++    from services.orchestrator_service.src.agents import configure_agent_runtime
++    seen = []
++    for name in ("first", "second"):
++        def handler(req, name=name):
++            seen.append(name)
++            return httpx.Response(404)
++        configure_agent_runtime(clients=cl.ServiceClientFactory(transport=httpx.MockTransport(handler)))
++        for param in NODES:
++            await param.values[0](_state())
++        await memory_node.memory_retrieval_node(_state())
++    assert seen == ["first"] * 5 + ["second"] * 5
++
++
++@pytest.mark.asyncio
++async def test_mvp_293_the_runtime_keeps_the_thread_registry_for_the_agents():
++    from services.orchestrator_service.src.agents import configure_agent_runtime
++    assert cl.agent_threads() is None
++    registry = object()
++    configure_agent_runtime(clients=cl.ServiceClientFactory(), threads=registry)
++    assert cl.agent_threads() is registry
++
++
++@pytest.mark.asyncio
++async def test_mvp_293_a_pooled_client_keeps_no_cookie_of_a_user():
++    seen = []
++
++    def handler(req):
++        seen.append(req)
++        return httpx.Response(200, json={}, headers={"Set-Cookie": "session=user-1; Path=/"})
++    client = _client(handler)
++    for _ in range(2):
++        await client.post_json("/x", {}, user_id=USER)
++    assert len(seen) == 2 and "cookie" not in seen[1].headers
++
++
++@pytest.mark.asyncio
++async def test_mvp_293_an_idle_connection_is_given_up_before_the_provider_closes_it(monkeypatch):
++    # uvicorn closes one after 5 s. A POST that meets the close fails, and is not repeated.
++    given, real = [], httpx.AsyncClient
++    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: given.append(k) or real(*a, **k))
++    cl.ServiceClientFactory().agent_client("therapy-service")
++    assert given[0]["limits"].keepalive_expiry < 5
++
++
++@pytest.mark.asyncio
++async def test_mvp_020_the_factory_reads_the_peer_urls_when_it_is_made(monkeypatch):
++    cl.get_config().endpoints()  # cached with the defaults
++    monkeypatch.setenv("SERVICE_THERAPY_SERVICE_URL", "http://gateway:8080/therapy/")
++    seen, _ = _served(monkeypatch, lambda req: httpx.Response(404))
++    await cl.ServiceClientFactory().agent_client("therapy-service").post_json("/api/v1/x", {}, user_id=USER)
++    assert str(seen[0].url) == "http://gateway:8080/therapy/api/v1/x"
++
++
++def test_mvp_159_the_timeout_of_a_call_is_a_setting_below_the_time_of_a_node(monkeypatch):
++    monkeypatch.delenv("ORCHESTRATOR_AGENT_TIMEOUT_SECONDS", raising=False)
++    assert cl.AgentTransportSettings().timeout_seconds == 8.0
++    monkeypatch.setenv("ORCHESTRATOR_AGENT_TIMEOUT_SECONDS", "3")
++    assert cl.AgentTransportSettings().timeout_seconds == 3.0
++    for value in ("0", "10.1", "soon"):
++        monkeypatch.setenv("ORCHESTRATOR_AGENT_TIMEOUT_SECONDS", value)
++        with pytest.raises(ValidationError):
++            cl.ServiceClientFactory()
++
++
++# --- A provider that fails is skipped for a while ------------------------------------------------------------------
++
++def _raising(error):
++    def handler(req):
++        raise error
++    return handler
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("handler,failure", [
++    (lambda req: httpx.Response(503), None),
++    (_raising(httpx.ConnectError("refused")), httpx.ConnectError),
++    (_hang, TimeoutError),
++], ids=["5xx", "transport", "timeout"])
++async def test_mvp_162_five_failures_open_the_breaker_of_that_provider(handler, failure):
++    calls = []
++
++    def counted(req):
++        calls.append(req)
++        return handler(req)
++
++    async def hanging(req):
++        calls.append(req)
++        return await handler(req)
++    client = _client(hanging if handler is _hang else counted, timeout=0.02)
++    for _ in range(5):
++        if failure:
++            with pytest.raises(failure):
++                await client.post_json("/x", {}, user_id=USER)
++        else:
++            await client.post_json("/x", {}, user_id=USER)
++    with pytest.raises(cl.AgentCallUnavailable):
++        await client.post_json("/x", {}, user_id=USER)
++    assert len(calls) == 5
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_an_answer_below_500_is_no_failure():
++    calls, status = [], [503, 503, 503, 503, 404, 503, 503, 503, 503, 403, 200]
++
++    def handler(req):
++        calls.append(req)
++        return httpx.Response(status[len(calls) - 1])
++    client = _client(handler)
++    for _ in status:
++        await client.post_json("/x", {}, user_id=USER)
++    assert len(calls) == len(status)
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_call_that_the_turn_cancels_gives_its_probe_back():
++    hanging = True
++
++    async def handler(req):
++        if hanging:
++            await asyncio.sleep(60)
++        return httpx.Response(200, json={})
++    client = _client(handler)
++    client._breaker = breaker = cl.CircuitBreaker(failure_threshold=1, recovery_timeout=0)
++    await breaker.record_failure()
++    call = asyncio.create_task(client.post_json("/x", {}, user_id=USER))
++    await asyncio.sleep(0.05)
++    assert breaker.state is cl.CircuitState.HALF_OPEN
++    with pytest.raises(cl.AgentCallUnavailable):  # the probe is out
++        await client.post_json("/x", {}, user_id=USER)
++    call.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await call
++    hanging = False
++    assert (await client.post_json("/x", {}, user_id=USER)).status_code == 200
++    assert breaker.state is cl.CircuitState.CLOSED
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_token_that_cannot_be_made_is_not_the_providers_failure(monkeypatch):
++    async def no_token(target, *, on_behalf_of=None):
++        raise RuntimeError("service auth is not initialized")
++    monkeypatch.setattr(cl, "service_auth_headers", no_token)
++    client = _client(lambda req: httpx.Response(200))
++    for _ in range(6):
++        with pytest.raises(RuntimeError, match="not initialized"):
++            await client.post_json("/x", {}, user_id=USER)
++
++
++# --- Time: a hop, a node, the turn ---------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("node", NODES)
++def test_mvp_159_a_hung_provider_costs_an_agent_one_hop(monkeypatch, in_virtual_time, node):
++    seen, _ = _served(monkeypatch, _hang)
++    update, seconds = in_virtual_time(lambda: node(_state()))
++    assert _fell_back(update) and len(seen) == 1
++    assert seconds == pytest.approx(8.0, abs=0.1)
++
++
++def test_mvp_159_the_hops_of_one_node_share_ten_seconds(in_virtual_time):
++    calls = []
++
++    async def slow(req):
++        calls.append(req)
++        await asyncio.sleep(7)
++        return httpx.Response(200, json={})
++
++    async def node():
++        client = _client(slow)
++        async with cl.agent_node_budget():
++            await client.post_json("/start", {}, user_id=USER)
++            with pytest.raises(cl.AgentCallTimeout):
++                await client.post_json("/message", {}, user_id=USER)
++            with pytest.raises(cl.AgentCallTimeout):
++                await client.post_json("/message", {}, user_id=USER)
++        return client
++    client, seconds = in_virtual_time(node)
++    assert 9.5 < seconds <= 10.0
++    assert len(calls) == 2, "a hop without time must not be sent"
++    assert client._breaker._failure_count == 1, "a hop that was not sent is not the provider's failure"
++
++
++def test_mvp_159_a_node_ends_after_ten_seconds_whatever_it_does(in_virtual_time):
++    async def node():
++        with pytest.raises(TimeoutError):
++            async with cl.agent_node_budget():
++                await asyncio.sleep(60)
++        return await _client(lambda req: httpx.Response(200)).post_json("/x", {}, user_id=USER)
++    answer, seconds = in_virtual_time(node)
++    assert seconds == pytest.approx(10.0) and answer.status_code == 200  # the limit ends with the node
++
++
++@pytest.mark.parametrize("node,client,method", [
++    (therapy_agent.therapy_agent_node, therapy_agent.TherapyServiceClient, "process_message"),
++    (diagnosis_agent.diagnosis_agent_node, diagnosis_agent.DiagnosisServiceClient, "assess"),
++    (personality_agent.personality_agent_node, personality_agent.PersonalityServiceClient, "detect_personality"),
++    (assessment_agent.assessment_agent_node, assessment_agent.AssessmentServiceClient, "assess"),
++], ids=["therapy", "diagnosis", "personality", "assessment"])
++def test_mvp_159_every_agent_node_has_the_limit(monkeypatch, in_virtual_time, node, client, method):
++    async def many_hops(*args, **kwargs):
++        await asyncio.sleep(3600)
++    monkeypatch.setattr(client, method, many_hops)
++    update, seconds = in_virtual_time(lambda: node(_state()))
++    assert _fell_back(update) and seconds == pytest.approx(10.0)
++
++
++class _HungLLM:
++    is_available = True
++
++    def __init__(self):
++        self.asked = 0
++
++    async def generate(self, **kwargs):
++        self.asked += 1
++        await asyncio.sleep(3600)
++
++
++def _turn(monkeypatch, in_virtual_time, message, *, supervisor_llm=None, chat_llm=None, safety_client=None, checkpointing=False):
++    """One turn on the real graph with the real time limits, and the seconds that it took."""
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: supervisor_llm)
++    monkeypatch.setattr(chat_agent, "_llm_client", chat_llm)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    builder = gb.OrchestratorGraphBuilder(gb.GraphBuilderSettings(enable_checkpointing=checkpointing), safety_client=safety_client)
++    builder.compile()
++    return in_virtual_time(lambda: builder.run_turn(
++        user_id=USER, thread_id=str(uuid4()), session_id="s1", message=message, turn_id=UUID(TURN), channel="rest"))
++
++
++@pytest.mark.parametrize("message,shown", [
++    ("I've been getting better since last week", "chat"), (WORSE, "emotion"),
++])
++def test_mvp_165_a_progress_update_with_a_hung_therapy_service_gets_the_other_replies(
++        monkeypatch, in_virtual_time, calm_screen, message, shown):
++    def handler(req):
++        return _hang(req) if req.url.path.startswith("/api/v1/therapy") else httpx.Response(503)
++    seen, _ = _served(monkeypatch, handler)
++    result, seconds = _turn(monkeypatch, in_virtual_time, message)
++    assert any(r.url.path.startswith("/api/v1/therapy") for r in seen), "therapy was not asked"
++    assert gb.TURN_TIMEOUT not in result.degraded and result.response_text != gb.SAFE_FALLBACK_TEXT
++    assert shown in result.agents and "therapy" not in result.agents
++    assert seconds < 12
++
++
++def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch, in_virtual_time, calm_screen):
++    # Whatever is asked hangs: the safety service (2 s), memory (3 s), the supervisor's LLM (4 s), then side by side the
++    # chat agent's LLM (10 s) and an agent that uses its whole node limit (10 s).
++    async def restarts(*args, **kwargs):
++        await asyncio.sleep(3600)
++    monkeypatch.setattr(therapy_agent.TherapyServiceClient, "process_message", restarts)
++    seen, _ = _served(monkeypatch, _hang)
++    supervisor_llm, chat_llm = _HungLLM(), _HungLLM()
++    safety = crisis_screen.SafetyCheckClient(
++        "http://safety-service:8002", timeout_seconds=gb.TurnSettings().safety_check_timeout_seconds)
++    result, seconds = _turn(monkeypatch, in_virtual_time, WORSE, supervisor_llm=supervisor_llm, chat_llm=chat_llm, safety_client=safety,
++                            checkpointing=True)
++    assert {"/api/v1/safety/check", "/api/v1/memory/context"} <= {r.url.path for r in seen}
++    assert supervisor_llm.asked == chat_llm.asked == 1
++    assert gb.TURN_TIMEOUT not in result.degraded and gb.GRAPH_ERROR not in result.degraded
++    assert {"safety_service_timeout", "memory_unavailable", "llm_unavailable"} <= set(result.degraded)
++    assert "emotion" in result.agents and result.response_text
++    assert 18.5 < seconds <= gb.TurnSettings().turn_timeout_seconds - 0.5
++
++
++# --- A setting that is wrong costs the agent, not the turn ----------------------------------------------------------
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("node,name", [
++    (therapy_agent.therapy_agent_node, "THERAPY"),
++    (diagnosis_agent.diagnosis_agent_node, "DIAGNOSIS"),
++    (personality_agent.personality_agent_node, "PERSONALITY"),
++    (assessment_agent.assessment_agent_node, "ASSESSMENT"),
++], ids=["therapy", "diagnosis", "personality", "assessment"])
++@pytest.mark.parametrize("value", ["hunter2", "false"], ids=["invalid", "no_fallback"])
++async def test_mvp_159_an_agent_node_never_fails_the_graph(monkeypatch, node, name, value):
++    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503, json={"detail": "swordfish"}))
++    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_FALLBACK_ON_SERVICE_ERROR", value)
++    with capture_logs() as logs:
++        update = await node(_state())
++    assert _fell_back(update)
++    assert "hunter2" not in f"{update}{logs}" and "swordfish" not in f"{update}{logs}"
++    if value == "hunter2" and name != "ASSESSMENT":
++        [failure] = [e for e in logs if e.get("invalid_settings")]
++        assert failure["invalid_settings"] == ["fallback_on_service_error"] and failure["log_level"] == "error"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("node", NODES)
++async def test_mvp_159_the_log_names_the_kind_of_a_failure_and_never_its_text(monkeypatch, node):
++    _served(monkeypatch, _raising(httpx.ConnectError(f"hunter2 {LONG}")))
++    with capture_logs() as logs:
++        assert _fell_back(await node(_state()))
++    [call] = [e for e in logs if e["event"] == "agent_call_failed"]
++    assert call["error_type"] == "ConnectError" and call["service"].endswith("-service")
++    assert "hunter2" not in f"{logs}"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("node", NODES)
++async def test_mvp_159_a_cancelled_turn_still_cancels_the_agent(monkeypatch, node):
++    _served(monkeypatch, _hang)
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(node(_state()), 0.1)
++
++
++# --- The service wires it ------------------------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++async def test_mvp_293_the_service_gives_the_agents_one_factory_and_closes_it_after_the_graph(monkeypatch, calm_screen):
++    from fastapi import FastAPI
++
++    from services.orchestrator_service.src import main
++    from services.orchestrator_service.src.langgraph import supervisor
++
++    closers, checks = [], []
++
++    async def nothing(*args, **kwargs):
++        return None
++
++    async def bridge(**kwargs):
++        return SimpleNamespace(stop=nothing)
++
++    @asynccontextmanager
++    async def runtime(app, spec):
++        yield SimpleNamespace(spec=spec, pg_pool=object(), redis=None, event_plane=None, phi_codec=None,
++                              register_shutdown=lambda name, closer: closers.append((name, closer)),
++                              register_readiness_check=lambda name, check, critical=True: checks.append(name))
++
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, readiness=nothing, is_available=False)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
++    monkeypatch.setattr(main, "service_runtime", runtime)
++    monkeypatch.setattr(main, "initialize_event_bridge", bridge)
++    monkeypatch.setattr(main, "UnifiedLLMClient", lambda settings: llm)
++    app = FastAPI()
++    async with main.lifespan(app):
++        client = cl.agent_client("therapy-service")
++        assert cl.agent_threads() is app.state.thread_registry
++        names = [name for name, _ in closers]
++        # Closers run last-registered first.
++        assert names.index("agent_clients") < names.index("safety_check_client")
++        await dict(closers)["agent_clients"]()
++        assert client._http.is_closed
+diff --git a/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py b/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
+new file mode 100644
+index 0000000..b41fc08
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
+@@ -0,0 +1,160 @@
++"""MVP-162: a hung memory service costs at most the node timeout; HALF_OPEN admits one probe."""
++from __future__ import annotations
++
++import asyncio
++import json
++
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.clients import CircuitBreaker, CircuitState
++from services.orchestrator_service.src.langgraph import memory_node
++from services.orchestrator_service.src.langgraph.memory_node import (
++    MemoryNodeSettings,
++    MemoryRetrievalNode,
++)
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
++TURN = "4b6f1c2a-0000-4000-8000-000000000002"
++
++
++@pytest.fixture(autouse=True)
++def headers(monkeypatch):
++    async def fake(target, *, on_behalf_of=None):
++        return {"Authorization": f"Bearer obo-{target}-{on_behalf_of}"}
++    monkeypatch.setattr(memory_node, "service_auth_headers", fake, raising=False)
++    monkeypatch.setattr(cl, "service_auth_headers", fake, raising=False)
++
++
++def _served(monkeypatch, handler):
++    seen = []
++
++    async def record(req):
++        seen.append(req)
++        return await handler(req)
++    real = httpx.AsyncClient
++    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(record)}))
++    return seen
++
++
++async def _hang(req):
++    await asyncio.sleep(3600)
++    return httpx.Response(200, json={})
++
++
++def _state():
++    return create_initial_state(USER, SESSION, "hello", turn_id=TURN)
++
++
++def test_mvp_162_hung_memory_costs_at_most_the_node_timeout(monkeypatch, in_virtual_time):
++    seen = _served(monkeypatch, _hang)
++    out, seconds = in_virtual_time(lambda: MemoryRetrievalNode(MemoryNodeSettings(timeout_seconds=1.0)).process(_state()))
++    assert 0.9 <= seconds < 1.5
++    assert len(seen) == 1, "the time went by before the service was asked"
++    assert out["memory_context"]["fallback_mode"] is True and out["degraded"] == ["memory_unavailable"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_memory_service_that_keeps_hanging_is_not_waited_for_on_every_turn(monkeypatch):
++    seen = _served(monkeypatch, _hang)
++    node = MemoryRetrievalNode(MemoryNodeSettings.model_construct(timeout_seconds=0.05))
++    for _ in range(5):
++        await node.process(_state())
++    out = await node.process(_state())
++    assert len(seen) == 5, "a call that timed out does not count for the circuit breaker"
++    assert out["degraded"] == ["memory_unavailable"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status", [403, 500])
++async def test_mvp_162_an_answer_that_is_no_context_is_reported_and_asked_once(monkeypatch, status):
++    async def refuse(req):
++        return httpx.Response(status, json={"detail": "hunter2"})
++    seen = _served(monkeypatch, refuse)
++    with capture_logs() as logs:
++        out = await MemoryRetrievalNode(MemoryNodeSettings()).process(_state())
++    assert out["degraded"] == ["memory_unavailable"] and len(seen) == 1
++    assert "hunter2" not in f"{out}{logs}"
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_the_request_and_a_good_answer(monkeypatch):
++    async def answer(req):
++        return httpx.Response(200, json={"assembled_context": "The user has a dog.", "total_tokens": 7})
++    seen = _served(monkeypatch, answer)
++    out = await MemoryRetrievalNode(MemoryNodeSettings(token_budget=5000)).process(_state())
++    assert out["assembled_context"] == "The user has a dog." and "degraded" not in out
++    [req] = seen
++    assert (req.method, req.url.path) == ("POST", "/api/v1/memory/context")
++    assert json.loads(req.content) == {"user_id": USER, "session_id": SESSION, "current_message": "hello", "token_budget": 5000}
++    assert req.headers["Authorization"] == f"Bearer obo-memory-service-{USER}"
++    assert req.headers["Idempotency-Key"] == f"{TURN}:memory:context"
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_retrieval_that_is_switched_off_is_not_reported_as_an_outage(monkeypatch):
++    seen = _served(monkeypatch, _hang)
++    out = await MemoryRetrievalNode(MemoryNodeSettings(enable_retrieval=False)).process(_state())
++    assert "degraded" not in out and out["memory_context"]["fallback_mode"] is True and seen == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_node_that_cannot_be_built_is_reported(monkeypatch):
++    monkeypatch.setenv("ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS", "soon")
++    out = await memory_node.memory_retrieval_node(_state())
++    assert out["degraded"] == ["memory_unavailable"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_client_that_cannot_be_built_costs_the_memory_only(monkeypatch):
++    def broken(service):
++        raise RuntimeError("no memory client: hunter2")
++    monkeypatch.setattr(memory_node, "agent_client", broken, raising=False)
++    with capture_logs() as logs:
++        out = await memory_node.memory_retrieval_node(_state())
++    assert out["degraded"] == ["memory_unavailable"]
++    assert "hunter2" not in f"{out}{logs}"
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_half_open_admits_a_single_probe():
++    cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
++    await cb.record_failure()
++    assert sorted(await asyncio.gather(*(cb.allow_request() for _ in range(3)))) == [False, False, True]
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_the_probe_decides_what_comes_next():
++    cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
++    await cb.record_failure()
++    assert await cb.allow_request() is True and cb.state == CircuitState.HALF_OPEN
++    await cb.record_failure()
++    assert cb.state == CircuitState.OPEN
++    assert await cb.allow_request() is True, "a new probe after the recovery time"
++    await cb.record_success()
++    assert [await cb.allow_request() for _ in range(3)] == [True] * 3
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_a_probe_without_a_result_lets_the_next_one_in():
++    cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
++    await cb.record_failure()
++    assert await cb.allow_request() is True
++    cb.release_probe()
++    assert [await cb.allow_request() for _ in range(2)] == [True, False]
++
++
++@pytest.mark.asyncio
++async def test_mvp_162_the_old_client_gives_its_probe_back_after_a_4xx(monkeypatch):
++    status = [503, 404, 200]
++
++    async def answer(req):
++        return httpx.Response(status.pop(0), json={})
++    _served(monkeypatch, answer)
++    client = cl.BaseServiceClient(cl.ClientConfig(base_url="http://memory-service:8005", max_retries=0,
++                                                  circuit_failure_threshold=1, circuit_recovery_timeout=0))
++    assert [(await client.post("/x")).status_code for _ in range(3)] == [503, 404, 200]
+diff --git a/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+new file mode 100644
+index 0000000..52b3a8a
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+@@ -0,0 +1,149 @@
++"""MVP-356: WS turns bind request, correlation and turn ids so every downstream hop can be traced."""
++from __future__ import annotations
++
++from unittest.mock import AsyncMock, MagicMock, patch
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import structlog
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from pydantic import SecretStr
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from solace_infrastructure.runtime.http import RequestContextMiddleware
++from solace_security import service_auth
++from solace_security.auth import AuthSettings
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++BASE = "/api/v1/orchestrator"
++IDS = ("request_id", "correlation_id", "turn_id")
++
++
++class _Builder:
++    """Notes what is bound during a turn, and during the screen of a frame that gets no turn."""
++
++    def __init__(self):
++        self.seen, self.refused = [], []
++
++    async def run_turn(self, **kw):
++        self.seen.append(dict(structlog.contextvars.get_contextvars()))
++        return TurnResult(response_text="ok", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"],
++                          safety_flags={}, crisis_watch_until=None)
++
++    async def crisis_for_refused_message(self, **kw):
++        self.refused.append((str(kw["turn_id"]), dict(structlog.contextvars.get_contextvars())))
++        return None
++
++
++def _socket(builder, *, middleware=False, headers=None):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    if middleware:
++        app.add_middleware(RequestContextMiddleware, service_name="orchestrator-service")
++    app.state.graph_builder, app.state.thread_registry, app.state.active_connections, app.state.replay_buffer = \
++        builder, InMemoryThreadRegistry(), {}, None
++    return TestClient(app).websocket_connect(f"{BASE}/ws/s1?token=t", headers=headers or {})
++
++
++@pytest.fixture(autouse=True)
++def signed_in():
++    m = MagicMock()
++    m.validate_access_token_async = AsyncMock(return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER))
++    with patch("solace_security.middleware._get_jwt_manager", return_value=m):
++        yield
++
++
++def test_mvp_356_ws_frames_bind_ids():
++    builder = _Builder()
++    with _socket(builder) as ws:
++        ws.receive_json()
++        ws.send_json({"type": "chat.message", "content": "hi"})
++        first = ws.receive_json()
++        ws.send_json({"type": "chat.message", "content": "again"})
++        second = ws.receive_json()
++    seen = builder.seen
++    assert seen[0]["turn_id"] == first["turn_id"] and seen[0]["request_id"] and seen[0]["correlation_id"]
++    assert seen[1]["turn_id"] == second["turn_id"] != first["turn_id"]
++    assert seen[0]["request_id"] != seen[1]["request_id"] and seen[0]["correlation_id"] == seen[1]["correlation_id"]
++
++
++def test_mvp_356_the_ids_of_the_handshake_do_not_stay_on_every_frame():
++    # The runtime binds one set of ids for the whole life of a socket.
++    builder, inbound = _Builder(), {"X-Request-ID": "req-handshake", "X-Correlation-ID": "corr-client", "X-Turn-ID": "turn-client"}
++    with _socket(builder, middleware=True, headers=inbound) as ws:
++        ws.receive_json()
++        for _ in range(2):
++            ws.send_json({"type": "chat.message", "content": "hi"})
++            ws.receive_json()
++    assert {s["correlation_id"] for s in builder.seen} == {"corr-client"}
++    assert "req-handshake" not in {s["request_id"] for s in builder.seen}
++    assert "turn-client" not in {s["turn_id"] for s in builder.seen}
++
++
++def test_mvp_356_two_sockets_have_two_correlation_ids():
++    builder = _Builder()
++    for _ in range(2):
++        with _socket(builder) as ws:
++            ws.receive_json()
++            ws.send_json({"type": "chat.message", "content": "hi"})
++            ws.receive_json()
++    assert builder.seen[0]["correlation_id"] != builder.seen[1]["correlation_id"]
++
++
++def test_mvp_356_the_screen_of_a_refused_frame_has_the_ids_too():
++    builder = _Builder()
++    with _socket(builder) as ws:
++        ws.receive_json()
++        ws.send_json({"type": "chat.message", "content": "hi", "thread_id": 7})  # no id: refused, but screened
++        assert ws.receive_json()["type"] == "error"
++    [(turn_id, bound)] = builder.refused
++    assert all(bound.get(key) for key in IDS) and bound["turn_id"] == turn_id
++
++
++def test_mvp_356_the_ids_come_from_the_runtime_that_keeps_clear_of_the_log_sanitizer(monkeypatch):
++    minted = []
++
++    def mint():
++        minted.append(str(uuid4()))
++        return minted[-1]
++    monkeypatch.setattr(api, "mint_id", mint)
++    builder = _Builder()
++    with _socket(builder) as ws:
++        ws.receive_json()
++        ws.send_json({"type": "chat.message", "content": "hi"})
++        ws.receive_json()
++    assert {builder.seen[0][key] for key in IDS} <= set(minted)
++
++
++@pytest.mark.asyncio
++async def test_mvp_356_every_hop_of_a_turn_has_the_three_ids(monkeypatch, calm_screen):
++    # From run_turn through the graph to the wire, with real tokens.
++    hops = {}
++
++    def handler(req):
++        hops[req.url.path] = req.headers
++        return httpx.Response(503)
++    real = httpx.AsyncClient
++    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
++    monkeypatch.setattr(service_auth, "_service_token_manager", ServiceTokenManager(
++        AuthSettings(secret_key=SecretStr("synthetic-test-key-of-48-characters-0123456789ab")),
++        ServiceAuthSettings(service_name="orchestrator-service")))
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    builder = gb.OrchestratorGraphBuilder(gb.GraphBuilderSettings(enable_checkpointing=False))
++    builder.compile()
++    turn = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++    with structlog.contextvars.bound_contextvars(request_id="req-1", correlation_id="corr-1", turn_id="turn-of-the-client"):
++        await builder.run_turn(user_id=USER, thread_id="t", session_id="s1", turn_id=turn, channel="rest",
++                               message="I've been getting better since last week")
++    assert {"/api/v1/memory/context", "/api/v1/personality/style"} <= set(hops)
++    assert any(path.startswith("/api/v1/therapy/sessions/") for path in hops)
++    for headers in hops.values():
++        assert (headers["X-Request-ID"], headers["X-Correlation-ID"], headers["X-Turn-ID"]) == ("req-1", "corr-1", str(turn))
++        assert headers["Idempotency-Key"].startswith(f"{turn}:")
+diff --git a/services/orchestrator_service/tests/test_personality_endpoints.py b/services/orchestrator_service/tests/test_personality_endpoints.py
+index 2b5962c..d90a04b 100644
+--- a/services/orchestrator_service/tests/test_personality_endpoints.py
++++ b/services/orchestrator_service/tests/test_personality_endpoints.py
+@@ -1,138 +1,61 @@
+ """
+ Unit tests for Orchestrator Service - Personality Agent Endpoints.
+-Verifies that PersonalityServiceClient constructs correct API URLs with /api/v1/personality/ prefix,
+-and that SafetyServiceClient uses lowercase check_type.
++Verifies that PersonalityServiceClient asks for the right URLs, with the /api/v1/personality/ prefix.
+ """
+ from __future__ import annotations
+ 
+-import inspect
++import json
++
++import httpx
+ import pytest
+-from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ from services.orchestrator_service.src.agents.personality_agent import (
+-    PersonalityAgent,
+     PersonalityAgentSettings,
+     PersonalityServiceClient,
+ )
+-from services.orchestrator_service.src.infrastructure.clients import (
+-    SafetyServiceClient,
+-)
+-
+-
+-class TestPersonalityAgentEndpoints:
+-    """Verify personality service URLs have correct /api/v1/personality/ prefix."""
+-
+-    def test_detect_url_includes_api_prefix(self) -> None:
+-        """Verify personality detect URL has /api/v1/personality/ prefix."""
+-        settings = PersonalityAgentSettings(service_url="http://personality:8007")
+-        client = PersonalityServiceClient(settings)
+-        # The detect_personality method constructs the URL internally.
+-        # We verify by inspecting the source code of detect_personality
+-        source = inspect.getsource(client.detect_personality)
+-        assert "/api/v1/personality/detect" in source, (
+-            "detect_personality must use /api/v1/personality/detect endpoint"
+-        )
+-
+-    def test_style_url_includes_api_prefix(self) -> None:
+-        """Verify personality style URL has /api/v1/personality/ prefix."""
+-        settings = PersonalityAgentSettings(service_url="http://personality:8007")
+-        client = PersonalityServiceClient(settings)
+-        source = inspect.getsource(client.get_style)
+-        assert "/api/v1/personality/style" in source, (
+-            "get_style must use /api/v1/personality/style endpoint"
+-        )
+-
+-    def test_base_url_trailing_slash_stripped(self) -> None:
+-        """Base URL trailing slash should be stripped to prevent double slashes."""
+-        settings = PersonalityAgentSettings(service_url="http://personality:8007/")
+-        client = PersonalityServiceClient(settings)
+-        assert not client._base_url.endswith("/"), (
+-            f"Base URL should not end with slash: {client._base_url}"
+-        )
++from services.orchestrator_service.src.infrastructure import clients
+ 
+-    def test_detect_url_constructed_from_base_url(self) -> None:
+-        """The detect endpoint should be base_url + /api/v1/personality/detect."""
+-        settings = PersonalityAgentSettings(service_url="http://localhost:8007")
+-        client = PersonalityServiceClient(settings)
+-        expected_base = "http://localhost:8007"
+-        assert client._base_url == expected_base
+-        # Verify the full URL would be correct by checking the method source
+-        source = inspect.getsource(client.detect_personality)
+-        assert 'f"{self._base_url}/api/v1/personality/detect"' in source or \
+-               "/api/v1/personality/detect" in source
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
+ 
+-    def test_default_service_url(self) -> None:
+-        """Default personality service URL should be http://localhost:8007."""
+-        settings = PersonalityAgentSettings()
+-        assert settings.service_url == "http://localhost:8007"
+-
+-
+-class TestPersonalityServiceClientConfig:
+-    """Verify PersonalityServiceClient configuration."""
+-
+-    def test_client_uses_settings_url(self) -> None:
+-        """Client should use the service_url from settings."""
+-        settings = PersonalityAgentSettings(service_url="http://custom:9000")
+-        client = PersonalityServiceClient(settings)
+-        assert client._base_url == "http://custom:9000"
+-
+-    def test_client_timeout_from_settings(self) -> None:
+-        """Client should use timeout_seconds from settings."""
+-        settings = PersonalityAgentSettings(timeout_seconds=30.0)
+-        client = PersonalityServiceClient(settings)
+-        assert client._settings.timeout_seconds == 30.0
+ 
+-    def test_client_max_retries_from_settings(self) -> None:
+-        """Client should use max_retries from settings."""
+-        settings = PersonalityAgentSettings(max_retries=5)
+-        client = PersonalityServiceClient(settings)
+-        assert client._settings.max_retries == 5
++@pytest.fixture
++def asked(monkeypatch):
++    """The requests to the personality service; each gets an empty 200."""
++    seen: list[httpx.Request] = []
+ 
++    def answer(request: httpx.Request) -> httpx.Response:
++        seen.append(request)
++        return httpx.Response(200, json={})
+ 
+-class TestSafetyClientCase:
+-    """Verify SafetyServiceClient uses lowercase check_type."""
++    async def token(target, *, on_behalf_of=None):  # noqa: ANN001
++        return {"Authorization": "Bearer test"}
+ 
+-    def test_check_type_default_is_lowercase(self) -> None:
+-        """SafetyServiceClient.check_safety default check_type should be lowercase."""
+-        sig = inspect.signature(SafetyServiceClient.check_safety)
+-        check_type_param = sig.parameters["check_type"]
+-        default_value = check_type_param.default
+-        assert default_value == "full_assessment", (
+-            f"Expected default check_type='full_assessment', got '{default_value}'"
+-        )
++    monkeypatch.setattr(clients, "service_auth_headers", token)
++    monkeypatch.setattr(clients, "ServiceClientFactory", lambda make=clients.ServiceClientFactory: make(httpx.MockTransport(answer)))
++    return seen
+ 
+-    def test_check_type_default_is_snake_case(self) -> None:
+-        """Default check_type should use snake_case, not camelCase or UPPER_CASE."""
+-        sig = inspect.signature(SafetyServiceClient.check_safety)
+-        check_type_param = sig.parameters["check_type"]
+-        default_value = check_type_param.default
+-        # Snake case: all lowercase with underscores
+-        assert default_value == default_value.lower(), (
+-            f"check_type default should be lowercase: '{default_value}'"
+-        )
+-        assert " " not in default_value, (
+-            "check_type default should not contain spaces"
+-        )
+ 
+-    def test_check_type_is_string_parameter(self) -> None:
+-        """check_type parameter should be typed as str."""
+-        sig = inspect.signature(SafetyServiceClient.check_safety)
+-        check_type_param = sig.parameters["check_type"]
+-        annotation = check_type_param.annotation
+-        assert annotation is str or annotation == "str", (
+-            f"check_type should be typed as str, got {annotation}"
+-        )
+-
+-    def test_safety_check_endpoint_uses_api_prefix(self) -> None:
+-        """SafetyServiceClient.check_safety should POST to /api/v1/safety/check."""
+-        source = inspect.getsource(SafetyServiceClient.check_safety)
+-        assert "/api/v1/safety/check" in source, (
+-            "check_safety must use /api/v1/safety/check endpoint"
+-        )
++class TestPersonalityAgentEndpoints:
++    """Verify personality service URLs have correct /api/v1/personality/ prefix."""
+ 
+-    def test_check_safety_includes_check_type_in_payload(self) -> None:
+-        """The check_type parameter should be included in the request payload."""
+-        source = inspect.getsource(SafetyServiceClient.check_safety)
+-        assert "check_type" in source, (
+-            "check_safety payload should include check_type field"
+-        )
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize("base", ["http://personality:8007", "http://personality:8007/"])
++    async def test_urls_have_the_host_and_the_prefix(self, asked, monkeypatch, base) -> None:
++        """The host is the compose variable's; its trailing slash is not doubled."""
++        monkeypatch.setenv("SERVICE_PERSONALITY_SERVICE_URL", base)
++        client = PersonalityServiceClient()
++        await client.detect_personality(USER, "a synthetic text")
++        await client.get_style(USER)
++        assert [str(request.url) for request in asked] == [
++            "http://personality:8007/api/v1/personality/detect",
++            "http://personality:8007/api/v1/personality/style",
++        ]
++        assert [json.loads(request.content)["user_id"] for request in asked] == [USER, USER]
++
++    @pytest.mark.asyncio
++    async def test_default_host(self, asked, monkeypatch) -> None:
++        """Default personality service URL should be http://localhost:8007."""
++        monkeypatch.delenv("SERVICE_PERSONALITY_SERVICE_URL", raising=False)
++        await PersonalityServiceClient().get_style(USER)
++        assert str(asked[0].url).startswith("http://localhost:8007/")
++        assert PersonalityAgentSettings().service_url == "http://localhost:8007"
+diff --git a/services/orchestrator_service/tests/test_sprint6_regression.py b/services/orchestrator_service/tests/test_sprint6_regression.py
+index 4891575..2f9161a 100644
+--- a/services/orchestrator_service/tests/test_sprint6_regression.py
++++ b/services/orchestrator_service/tests/test_sprint6_regression.py
+@@ -11,9 +11,6 @@ source. These tests prevent silent regressions in a future refactor:
+          LLM+LIWC signal. Phase-B B-4 dropped RoBERTa to 0.0 until a real
+          checkpoint ships (LLM=0.6, LIWC=0.4). See REV-15/B-4.
+   - H-25 Personality agent calls the ``/api/v1/personality/...`` prefix.
+-  - H-43 Orchestrator safety check payload uses the lowercase
+-         ``full_assessment`` value so the safety service's API
+-         validator accepts it.
+ """
+ from __future__ import annotations
+ 
+@@ -88,24 +85,3 @@ class TestH25PersonalityAgentUrlPrefix:
+         assert "/api/v1/personality/style" in src, (
+             "H-25: personality agent must POST to /api/v1/personality/style"
+         )
+-
+-
+-class TestH43SafetyCheckCasing:
+-    """H-43: safety check payload uses lowercase ``full_assessment`` so the
+-    safety service's request validator accepts it. The old uppercase
+-    ``FULL_ASSESSMENT`` was producing 422 on every orchestrator safety call.
+-    """
+-
+-    def test_safety_client_uses_lowercase_full_assessment(self) -> None:
+-        from services.orchestrator_service.src.infrastructure import clients
+-
+-        src = inspect.getsource(clients)
+-        # The default check_type parameter must be lowercase
+-        assert 'check_type: str = "full_assessment"' in src, (
+-            "H-43: safety client default check_type must be lowercase "
+-            "'full_assessment' to match the safety service validator"
+-        )
+-        # And the uppercase legacy value must not be the active default
+-        assert 'check_type: str = "FULL_ASSESSMENT"' not in src, (
+-            "H-43: uppercase FULL_ASSESSMENT default must be gone"
+-        )
+diff --git a/tests/integration/test_service_integration.py b/tests/integration/test_service_integration.py
+index 18e25f6..a8c4d7a 100644
+--- a/tests/integration/test_service_integration.py
++++ b/tests/integration/test_service_integration.py
+@@ -7,11 +7,13 @@ and permission matrix that govern inter-service communication.
+ from __future__ import annotations
+ 
+ import asyncio
++import httpx
+ import pytest
+ from datetime import datetime, timezone, timedelta
+ from unittest.mock import AsyncMock, MagicMock, patch
+ from uuid import uuid4
+ 
++from solace_security import service_auth
+ from solace_security.auth import AuthSettings, JWTManager, TokenType
+ from solace_security.service_auth import (
+     ServiceTokenManager,
+@@ -30,11 +32,7 @@ from services.orchestrator_service.src.infrastructure.clients import (
+     CircuitState,
+     ServiceClientFactory,
+     ServiceResponse,
+-    SafetyServiceClient,
+-    TherapyServiceClient,
+-    MemoryServiceClient,
+-    DiagnosisServiceClient,
+-    PersonalityServiceClient,
++    AgentHttpClient,
+ )
+ from services.orchestrator_service.src.config import ServiceEndpoints
+ 
+@@ -252,45 +250,53 @@ class TestServiceClientFactory:
+     """Tests for ServiceClientFactory creating properly configured clients."""
+ 
+     def test_factory_creates_all_client_types(self, endpoints):
+-        """Factory creates clients for all services."""
++        """Factory creates one client for each service, with that service's URL."""
+         factory = ServiceClientFactory(endpoints=endpoints)
+-        assert isinstance(factory.safety(), SafetyServiceClient)
+-        assert isinstance(factory.therapy(), TherapyServiceClient)
+-        assert isinstance(factory.memory(), MemoryServiceClient)
+-        assert isinstance(factory.diagnosis(), DiagnosisServiceClient)
+-        assert isinstance(factory.personality(), PersonalityServiceClient)
++        for service, port in (("safety-service", 18002), ("therapy-service", 18006), ("memory-service", 18005),
++                              ("diagnosis-service", 18004), ("personality-service", 18007)):
++            client = factory.agent_client(service)
++            assert isinstance(client, AgentHttpClient)
++            assert client.get_health()["base_url"] == f"http://localhost:{port}"
+ 
+     def test_factory_reuses_clients(self, endpoints):
+         """Factory returns same client instance on repeated calls."""
+         factory = ServiceClientFactory(endpoints=endpoints)
+-        client1 = factory.safety()
+-        client2 = factory.safety()
++        client1 = factory.agent_client("safety-service")
++        client2 = factory.agent_client("safety-service")
+         assert client1 is client2
+ 
+-    def test_factory_with_token_manager(self, endpoints, token_manager):
+-        """Factory passes token manager to clients."""
+-        factory = ServiceClientFactory(endpoints=endpoints, token_manager=token_manager)
+-        safety_client = factory.safety()
+-        assert safety_client._token_manager is token_manager
++    @pytest.mark.asyncio
++    async def test_clients_use_the_token_manager_of_the_process(self, endpoints, token_manager, monkeypatch):
++        """A call carries a token of the process's service identity for its user."""
++        monkeypatch.setattr(service_auth, "_service_token_manager", token_manager)
++        seen = []
++
++        def answer(request):
++            seen.append(request)
++            return httpx.Response(200, json={})
++        factory = ServiceClientFactory(httpx.MockTransport(answer), endpoints=endpoints)
++        await factory.agent_client("safety-service").post_json("/api/v1/safety/check", {}, user_id=str(uuid4()))
++        result = token_manager.validate_service_token(seen[0].headers["Authorization"].removeprefix("Bearer "))
++        assert result.authenticated is True and result.service_name == "orchestrator-service"
+ 
+     @pytest.mark.asyncio
+     async def test_factory_close_all(self, endpoints):
+         """Factory closes all client connections."""
+         factory = ServiceClientFactory(endpoints=endpoints)
+-        factory.safety()
+-        factory.therapy()
++        factory.agent_client("safety-service")
++        factory.agent_client("therapy-service")
+         await factory.close_all()
+         assert len(factory._clients) == 0
+ 
+     def test_factory_health_report(self, endpoints):
+         """Factory produces health report for created clients."""
+         factory = ServiceClientFactory(endpoints=endpoints)
+-        factory.safety()
+-        factory.memory()
++        factory.agent_client("safety-service")
++        factory.agent_client("memory-service")
+         health = factory.get_health()
+-        assert "safety" in health
+-        assert "memory" in health
+-        assert health["safety"]["circuit_state"] == "closed"
++        assert "safety-service" in health
++        assert "memory-service" in health
++        assert health["safety-service"]["circuit_state"] == "closed"
+ 
+ 
+ # ---------------------------------------------------------------------------

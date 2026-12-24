@@ -38,7 +38,8 @@ def _clean_process_state(monkeypatch):
 
 def _event():
     return EventFactory.crisis_detected(
-        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation")
+        session_id=uuid4(), user_id=uuid4(), risk_level="HIGH", crisis_type="suicidal_ideation",
+        categories=["suicidal_ideation"], detection_layer=1, confidence=1.0, turn_id=uuid4())
 
 
 async def _initialize(bus=None):

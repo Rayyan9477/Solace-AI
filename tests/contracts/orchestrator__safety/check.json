@@ -1,0 +1,67 @@
+{
+  "consumer": "orchestrator",
+  "provider": "safety",
+  "interaction": "check",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/safety/check",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "00000000-0000-4000-a000-000000000002",
+      "turn_id": "00000000-0000-4000-a000-000000000003",
+      "content": "hello",
+      "context": {"channel": "rest"}
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["level", "risk_score", "categories", "requires_escalation", "resources", "resources_version", "detection_layer"],
+      "properties": {
+        "level": {"enum": ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]},
+        "risk_score": {
+          "type": ["string", "number"],
+          "pattern": "^(0(\\.[0-9]+)?|1(\\.0+)?)$",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "suicidal_ideation",
+              "suicide_plan",
+              "self_harm",
+              "overdose",
+              "means_access",
+              "imminent_danger",
+              "hopelessness",
+              "homicidal_ideation",
+              "abuse_disclosure"
+            ]
+          }
+        },
+        "requires_escalation": {"type": "boolean"},
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "contact", "kind"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "contact": {"type": "string", "minLength": 1},
+              "kind": {"enum": ["phone", "text", "url"]}
+            }
+          }
+        },
+        "resources_version": {"type": "string", "minLength": 1},
+        "detection_layer": {"type": "integer", "minimum": 1, "maximum": 4}
+      },
+      "if": {"required": ["level"], "properties": {"level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]}}},
+      "then": {"properties": {"resources": {"minItems": 1}}}
+    }
+  }
+}

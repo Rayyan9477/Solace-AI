@@ -4,49 +4,76 @@ LangGraph-based multi-agent orchestration with WebSocket support.
 
 The app is built by the IF-01 runtime (``create_service_app``): logging, the strict start-up
 guards, the uniform error bodies, ``/live`` ``/ready`` ``/health`` ``/metrics``, the request
-context and, because the orchestrator is an edge service, CORS from ``CORS_ALLOWED_ORIGINS``.
-The lifespan is bracketed by ``service_runtime`` and registers every service-owned stop with
-``runtime.register_shutdown``.
+context, the rate limiter and, because the orchestrator is an edge service, CORS from
+``CORS_ALLOWED_ORIGINS``. The lifespan is bracketed by ``service_runtime`` and registers every
+service-owned stop with ``runtime.register_shutdown``. A chat message that the rate limiter refuses
+is screened here all the same, and a crisis pages.
 """
 
 from __future__ import annotations
 
-import os
-from collections.abc import AsyncIterator
+import asyncio
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
+from typing import Any
 
+import httpx
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from starlette.middleware import Middleware
 
 from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
 from solace_infrastructure.runtime import (
+    ServiceRuntime,
     ServiceRuntimeSpec,
-    StartupDependencyError,
     create_service_app,
-    is_strict_environment,
     service_runtime,
 )
-from solace_infrastructure.runtime.http import RequestContextMiddleware
+from solace_security.middleware import _bearer_scheme, get_current_user
+from solace_security.rate_limit import RefusedBodyReader, set_refused_message_hook
 
 from .agents.chat_agent import configure_chat_agent_llm
-from .api import router
+from .api import (
+    CRISIS_ANSWER_SECONDS,
+    MAX_MESSAGE_LENGTH,
+    PAGE_SEARCH_SECONDS,
+    _background,
+    _crisis_of_refused,
+    _in_background,
+    _sent_messages,
+    router,
+)
+from .config import ServiceEndpoints
 from .events import get_event_bus
+from .infrastructure.clients import assert_peer_endpoints
 from .infrastructure.event_bridge import initialize_event_bridge
 from .langgraph import OrchestratorGraphBuilder
-from .langgraph.graph_builder import GraphBuilderSettings
 from .langgraph.supervisor import configure_supervisor_llm
 
 logger = structlog.get_logger(__name__)
 
 SERVICE_NAME = "orchestrator-service"
 API_PREFIX = "/api/v1/orchestrator"
-# The W0 limiter's Redis connect and command timeouts (WS111-SPE-1): the limiter sits in front
-# of every non-exempt route, so a hung Redis costs a request at most this before the limiter
-# fails open (RateLimitMiddleware), instead of an unbounded wait.
-RATE_LIMIT_REDIS_TIMEOUT_SECONDS = 0.5
+PEER_CHECK_TIMEOUT_SECONDS = 1.0
+# A refused message whose screen is not done this long after its answer was due gets the plain 429.
+_LATE_SCREEN_GRACE_SECONDS = 0.2
+# A body with one message of MAX_MESSAGE_LENGTH fits in this, also with every character escaped (12 bytes for one
+# outside the basic plane).
+SMALL_REFUSED_BODY_BYTES = 65_536
+# How many refused requests with more than one short message may be in progress at once, over all users. They share the
+# one screening thread. A large one holds up to SPEC.max_request_body_bytes, some 5 MB of memory in the worst case. The
+# small ones have places of their own, so that large bodies cannot keep out an ordinary batch.
+MAX_LARGE_REFUSED_SCREENS = 16
+MAX_SMALL_REFUSED_SCREENS = 64
+# How fast large refused bodies are parsed, over all users, and how much of that may be used at once. To parse 1 MiB can
+# hold the event loop for some 200 ms, and a thread does not help: the parser keeps the interpreter lock.
+LARGE_REFUSED_BYTES_PER_SECOND = 1_048_576
+LARGE_REFUSED_BURST_SECONDS = 2.0
+# How long a stop waits for the refused messages that are still screened; under the 5 s that the runtime gives a step.
+REFUSED_SCREENS_STOP_SECONDS = 4.0
 
 
 class OrchestratorAppSettings(BaseSettings):
@@ -64,7 +91,6 @@ class OrchestratorAppSettings(BaseSettings):
     max_connections: int = Field(default=1000)
     enable_metrics: bool = Field(default=True)
     enable_tracing: bool = Field(default=True)
-    enable_checkpointing: bool = Field(default=True)
     # REV-23: server-side replay of the outbound WS message tail on reconnect.
     # OFF by default (feature is inert unless a replay buffer is wired). In-memory
     # store only for now — durable replay is infra-gated.
@@ -95,11 +121,8 @@ SPEC = ServiceRuntimeSpec(
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Compose the orchestrator inside the IF-01 runtime; every stop is a registered closer."""
     async with service_runtime(app, SPEC) as runtime:
+        assert_peer_endpoints(SPEC.environment)
         settings = OrchestratorAppSettings()
-        # The limiter's Redis client is built with the app (W0, until WS-11.3); close it last.
-        rate_limit_redis = getattr(app.state, "rate_limit_redis", None)
-        if rate_limit_redis is not None:
-            runtime.register_shutdown("rate_limit_redis", rate_limit_redis.aclose)
 
         # Missing provider keys disable the LLM outside strict; in strict, initialize raises.
         llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
@@ -108,12 +131,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_chat_agent_llm(llm_client)
         configure_supervisor_llm(llm_client)
 
-        graph_builder = OrchestratorGraphBuilder(
-            GraphBuilderSettings(enable_checkpointing=settings.enable_checkpointing)
-        )
-        graph_builder.build()
+        # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
+        graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
+        # Closers run in reverse order: this one before the graph sends its last pages.
+        runtime.register_shutdown("refused_screens", _finish_refused_screens)
         app.state.graph_builder = graph_builder
-        app.state.compiled_graph = graph_builder.compile()
+        app.state.compiled_graph = graph_builder.get_compiled_graph()
         app.state.llm_client = llm_client
         app.state.active_connections = {}
         # REV-23: attach the outbound-tail replay buffer only when enabled, so the WS
@@ -126,13 +149,75 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.event_bridge = event_bridge
         runtime.register_shutdown("event_bridge", event_bridge.stop)
 
+        peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS)
+        runtime.register_shutdown("peer_http", peer_http.aclose)
+        register_orchestrator_readiness(
+            runtime,
+            graph_builder=graph_builder,
+            llm_client=llm_client,
+            http=peer_http,
+            endpoints=ServiceEndpoints(),
+        )
+
         logger.info(
             "orchestrator_service_started",
-            checkpointing=settings.enable_checkpointing,
+            checkpointing=graph_builder.get_checkpointer() is not None,
             llm_available=llm_client.is_available,
             ws_replay=app.state.replay_buffer is not None,
         )
         yield
+
+
+def register_orchestrator_readiness(
+    runtime: ServiceRuntime,
+    *,
+    graph_builder: OrchestratorGraphBuilder,
+    llm_client: UnifiedLLMClient | None,
+    http: httpx.AsyncClient,
+    endpoints: ServiceEndpoints,
+) -> None:
+    """Add the orchestrator's own checks to ``/ready`` (MVP-160).
+
+    Only ``graph`` is critical. Without the LLM or a peer, a crisis message is still screened here
+    and still pages, so their checks are reported and do not take the service out of traffic. The
+    datastores and the event plane are checked by the runtime.
+    """
+
+    async def graph() -> tuple[bool, str]:
+        try:
+            graph_builder.get_compiled_graph()
+        except Exception as exc:
+            return False, f"graph: {type(exc).__name__}"
+        return True, "ok"
+
+    async def no_llm() -> tuple[bool, str]:
+        return False, "llm: disabled"
+
+    runtime.register_readiness_check("graph", graph, critical=True)
+    runtime.register_readiness_check("llm", no_llm if llm_client is None else llm_client.readiness, critical=False)
+    for peer, url in (
+        ("safety-service", endpoints.safety_service_url),
+        ("therapy-service", endpoints.therapy_service_url),
+        ("diagnosis-service", endpoints.diagnosis_service_url),
+        ("memory-service", endpoints.memory_service_url),
+        ("personality-service", endpoints.personality_service_url),
+    ):
+        runtime.register_readiness_check(f"peer:{peer}", _peer_check(http, url), critical=False)
+
+
+def _peer_check(http: httpx.AsyncClient, url: str) -> Callable[[], Awaitable[tuple[bool, str]]]:
+    """Whether the service at ``url`` answers 200 on ``/live`` in time."""
+
+    async def check() -> tuple[bool, str]:
+        try:
+            # httpx applies its own timeout to each step of a request, not to the whole of it.
+            async with asyncio.timeout(PEER_CHECK_TIMEOUT_SECONDS):
+                answer = await http.get(f"{url.rstrip('/')}/live")
+        except Exception as exc:
+            return False, type(exc).__name__
+        return (True, "ok") if answer.status_code == 200 else (False, f"HTTP {answer.status_code}")
+
+    return check
 
 
 def _replay_buffer(settings: OrchestratorAppSettings):
@@ -145,157 +230,173 @@ def _replay_buffer(settings: OrchestratorAppSettings):
 
 
 def create_application() -> FastAPI:
-    """Build the orchestrator app on the IF-01 runtime, plus the W0 rate limiter."""
+    """Build the orchestrator app on the IF-01 runtime."""
     app = create_service_app(
         SPEC,
         lifespan=lifespan,
         routers=[(router, API_PREFIX)],
         title="Solace-AI Orchestrator Service",
     )
-    _register_rate_limiting(app)
+    screen_refused = partial(
+        _screen_rate_limited_message,
+        _ScreenPlaces(MAX_LARGE_REFUSED_SCREENS),
+        _ScreenPlaces(MAX_SMALL_REFUSED_SCREENS),
+        _LargeBodyPace(),
+    )
+    set_refused_message_hook(app, screen_refused, max_body_bytes=SPEC.max_request_body_bytes)
     return app
 
 
-def _trusted_proxy_hops() -> int:
-    """Number of trusted reverse-proxy hops in front of this service.
-
-    0 => trust only the real socket peer for IP keying (X-Forwarded-For is ignored, as
-    it is client-spoofable). n>0 => the genuine client is n positions from the right of XFF.
-
-    P2-12: in production/staging this service sits behind Caddy, which appends exactly one
-    XFF hop. If we defaulted to 0 there, every real client would collapse into a single
-    rate-limit bucket (the proxy's IP), letting one abuser exhaust the shared limit for all.
-    So the EFFECTIVE default is 1 in strict environments and 0 in dev/test (no proxy). An
-    explicit ORCHESTRATOR_TRUSTED_PROXY_HOPS always wins so non-Caddy deployments can override.
+class _ScreenPlaces:
     """
-    explicit = os.getenv("ORCHESTRATOR_TRUSTED_PROXY_HOPS")
-    if explicit is not None:
-        try:
-            return max(0, int(explicit))
-        except ValueError:
-            return 0
+    The refused requests in progress that hold more than one short message, at most ``limit``, and one for a user.
 
-    # No explicit override: default to 1 behind a trusted proxy in strict environments.
-    env = os.getenv("ORCHESTRATOR_ENVIRONMENT") or os.getenv("ENVIRONMENT") or ""
-    return 1 if is_strict_environment(env) else 0
-
-
-def _make_principal_resolver(trusted_proxy_hops: int):
-    """Rate-limit key: per-user when a valid bearer token is present, else client IP.
-
-    Keys on the signature-verified token subject so a forged/expired token cannot share
-    or exhaust another user's bucket (it degrades to IP scope). The route's own auth
-    dependency still performs the authoritative (revocation-aware) check.
+    The limiter has already refused these callers, so nothing else bounds the memory and the screening time that they
+    can use.
     """
-    from solace_security.rate_limit import client_ip
 
-    def resolve(request: Request) -> str:
-        auth = request.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth[7:].strip()
-            try:
-                from solace_security.middleware import _get_jwt_manager
-                result = _get_jwt_manager().validate_access_token(token)
-                if getattr(result, "success", False) and getattr(result, "user_id", None):
-                    return f"user:{result.user_id}"
-            except Exception:
-                pass
-        return f"ip:{client_ip(request, trusted_proxy_hops)}"
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._users: set[str] = set()
 
-    return resolve
+    def take(self, user_id: str) -> Callable[[], None] | None:
+        """The function that gives the place back, or None when there is no place."""
+        if user_id in self._users or len(self._users) >= self._limit:
+            return None
+        self._users.add(user_id)
+        return partial(self._users.discard, user_id)
 
 
-def _strict() -> bool:
-    """The runtime's strictness rule: the service's environment or the bare ENVIRONMENT (D-14)."""
-    return is_strict_environment(SPEC.environment) or is_strict_environment()
+class _LargeBodyPace:
+    """Lets large refused bodies be parsed in the order of their arrival, at ``LARGE_REFUSED_BYTES_PER_SECOND``."""
+
+    def __init__(self) -> None:
+        self._booked_until = 0.0
+
+    async def wait_for_turn(self, size: int) -> None:
+        """Wait until a body of ``size`` bytes may be parsed."""
+        now = time.monotonic()
+        turn = max(now, self._booked_until)
+        self._booked_until = turn + size / LARGE_REFUSED_BYTES_PER_SECOND
+        await asyncio.sleep(turn - LARGE_REFUSED_BURST_SECONDS - now)
 
 
-def _rate_limiting_disabled() -> bool:
-    """Disable rate limiting only under a test harness, never in a strict environment.
+def _is_small(request: Request) -> bool:
+    """Whether the request says that its body is small. A body without a length can be of any size."""
+    size = request.headers.get("content-length", "")
+    return size.isascii() and size.isdigit() and len(size) <= 5 and int(size) <= SMALL_REFUSED_BODY_BYTES
 
-    Strict environments (staging, production) ALWAYS enforce, so a stray ENVIRONMENT=test in a
-    strict image cannot silently disable it. Outside strict, a test context is detected from
-    EITHER the service env (ORCHESTRATOR_ENVIRONMENT) OR the process env (ENVIRONMENT),
-    accepting any value that starts with "test".
+
+async def _screen_rate_limited_message(
+    large: _ScreenPlaces, small: _ScreenPlaces, pace: _LargeBodyPace, request: Request, read_body: RefusedBodyReader
+) -> dict[str, Any]:
+    """Screen a chat message that the rate limiter refuses, and page once for a crisis (IF-12, F3).
+
+    The caller is authenticated like on the route itself. One whom the route would refuse is not
+    screened: there is no user to page for. One short message is always screened, which is cheap.
+    Anything more needs a place: in ``large`` before a body over ``SMALL_REFUSED_BODY_BYTES`` is
+    read, else in ``small``. It is kept until the screen ends, which can be after the 429.
+
+    Returns:
+        ``crisis`` for the 429: the crisis object, or None for a message that calls for nothing.
+        Empty when nothing was screened, or not in time; the screen goes on, and can still page.
     """
-    service_environment = OrchestratorAppSettings().environment
-    if _strict() or is_strict_environment(service_environment):
-        return False
-    candidates = (service_environment, os.getenv("ENVIRONMENT", ""))
-    return any(str(v).strip().lower().startswith("test") for v in candidates)
-
-
-def _register_rate_limiting(app: FastAPI) -> None:
-    """Wire per-user/per-IP rate limiting with Retry-After (REV-24); W0 only.
-
-    This limiter replaces the one that ``create_service_app`` has just installed: that one allows
-    30 chat messages a minute instead of 60, and nothing screens a refused message for a crisis
-    yet. WS-11.3 adds the screening and deletes this function.
-    The limiter is Redis-backed when ``REDIS_URL`` is set (a lazy client: it connects on first
-    use, with ``RATE_LIMIT_REDIS_TIMEOUT_SECONDS`` connect and command timeouts, and the lifespan
-    closes it). A Redis error at request time fails open (``RateLimitMiddleware`` logs
-    ``rate_limiter_backend_error`` and serves the request). In a strict environment a missing ``REDIS_URL`` raises
-    ``StartupDependencyError``: a per-process counter would give every replica its own budget.
-    The URL is never logged. Disabled only under a test harness (``_rate_limiting_disabled``),
-    so the shared in-memory counter cannot bleed across tests.
-    """
-    from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
-    from solace_security.rate_limit import RateLimitMiddleware
-
-    app.user_middleware[:] = [entry for entry in app.user_middleware if entry.cls is not RateLimitMiddleware]
-    if _rate_limiting_disabled():
-        return
-
-    redis_url = os.environ.get("REDIS_URL", "").strip()
-    if not redis_url and _strict():
-        raise StartupDependencyError(
-            "rate_limiting", "REDIS_URL is required for the shared rate limiter in strict environments"
+    try:
+        user = await get_current_user(request, await _bearer_scheme(request))
+    except HTTPException:
+        return {}
+    says_small = _is_small(request)
+    give_back = None if says_small else large.take(str(user.user_id))
+    try:
+        body = await (read_body() if give_back else read_body(SMALL_REFUSED_BODY_BYTES))
+        if body is None and not says_small and not give_back:
+            _log_no_place()
+            return {}
+        answer_by = time.monotonic() + CRISIS_ANSWER_SECONDS
+        graph_builder = getattr(request.app.state, "graph_builder", None)
+        screen = _in_background(
+            _screen_refused_body(
+                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by
+            )
         )
-    redis_client = None
-    if redis_url:
-        import redis.asyncio as redis_asyncio
-
-        redis_client = redis_asyncio.from_url(
-            redis_url,
-            decode_responses=True,
-            socket_connect_timeout=RATE_LIMIT_REDIS_TIMEOUT_SECONDS,
-            socket_timeout=RATE_LIMIT_REDIS_TIMEOUT_SECONDS,
-        )
-    app.state.rate_limit_redis = redis_client
-
-    hops = _trusted_proxy_hops()
-    _insert_inside_request_context(
-        app,
-        Middleware(
-            RateLimitMiddleware,
-            limiter=create_solace_rate_limiter(redis_client=redis_client),
-            service_name=SERVICE_NAME,
-            principal_resolver=_make_principal_resolver(hops),
-            trusted_proxy_hops=hops,
-        ),
-    )
-    logger.info(
-        "rate_limiting_enabled",
-        service=SERVICE_NAME,
-        trusted_proxy_hops=hops,
-        redis_backed=redis_client is not None,
-    )
+        if give_back:
+            screen.add_done_callback(lambda _, ended=give_back: ended())
+            give_back = None
+    finally:
+        if give_back:
+            give_back()
+    in_time = False
+    try:
+        await asyncio.wait({screen}, timeout=CRISIS_ANSWER_SECONDS + _LATE_SCREEN_GRACE_SECONDS)
+        in_time = screen.done()
+    finally:  # also when the client leaves
+        if not in_time:
+            screen.add_done_callback(_log_late_failure)
+    if not in_time:
+        logger.warning("chat_refused_message_still_screening")
+        return {}
+    return screen.result()  # raises what the screen raised; the limiter logs it
 
 
-def _insert_inside_request_context(app: FastAPI, middleware: Middleware) -> None:
-    """Put ``middleware`` just inside the runtime's ``RequestContextMiddleware``.
+async def _screen_refused_body(
+    small: _ScreenPlaces | None,
+    pace: _LargeBodyPace,
+    graph_builder: OrchestratorGraphBuilder | None,
+    user_id: str,
+    body: bytes | None,
+    answer_by: float,
+) -> dict[str, Any]:
+    """Screen the messages of a refused body, and page. Returns what the 429 gets when it is in time.
 
-    That is where ``create_service_app`` puts the runtime's limiter: inside edge
-    CORS, so a 429 still carries the CORS headers a cross-origin client needs to read it and its
-    Retry-After, and inside the request context, so the 429 carries the request ids.
-    ``app.user_middleware`` lists the middleware outermost first.
+    ``small`` is where more than one short message takes its place; None when the request has one.
     """
-    stack = app.user_middleware
-    for index, entry in enumerate(stack):
-        if entry.cls is RequestContextMiddleware:
-            stack.insert(index + 1, middleware)
-            return
-    raise RuntimeError("create_service_app did not install RequestContextMiddleware")
+    if body and len(body) > SMALL_REFUSED_BODY_BYTES:
+        await pace.wait_for_turn(len(body))
+        # After a long wait too, the search has the time to find the most urgent text.
+        answer_by = max(answer_by, time.monotonic() + PAGE_SEARCH_SECONDS)
+    messages = _sent_messages(body)
+    if not messages:
+        logger.warning("chat_refused_body_not_screened", reason="no_message_found")
+        return {}
+    give_back = None
+    if small and (len(messages) > 1 or len(messages[0][0]) > MAX_MESSAGE_LENGTH):
+        give_back = small.take(str(user_id))
+        if not give_back:
+            _log_no_place()
+            return {}
+    try:
+        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
+    finally:
+        if give_back:
+            give_back()
+    return {"crisis": crisis.to_dict() if crisis else None}
+
+
+def _log_no_place() -> None:
+    """Critical: it may have been a crisis message that now pages nobody."""
+    logger.critical("chat_refused_message_not_screened", reason="too_many_screens")
+
+
+def _log_late_failure(screen: asyncio.Task[dict[str, Any]]) -> None:
+    """Critical, when a screen that nobody waits for any more has failed: the limiter does not see it.
+
+    The class name only: the text of the exception may quote the message.
+    """
+    if not screen.cancelled() and (exc := screen.exception()):
+        logger.critical("chat_refused_message_not_screened", reason="failed", error_type=type(exc).__name__)
+
+
+async def _finish_refused_screens() -> None:
+    """At shutdown: give the refused messages that are still screened, and their pages, a moment.
+
+    Their requests have been answered, so the server does not wait for them.
+    """
+    give_up_at = time.monotonic() + REFUSED_SCREENS_STOP_SECONDS
+    # Again after each wait: a screen that finds a crisis starts a page.
+    while _background and (left := give_up_at - time.monotonic()) > 0:
+        await asyncio.wait(set(_background), timeout=left)
+    if _background:
+        logger.critical("chat_refused_messages_left_at_stop", tasks=len(_background))
 
 
 app = create_application()

@@ -5,6 +5,8 @@ match, case-insensitive; subject substring; oldest first). Synthetic data only.
 """
 from __future__ import annotations
 
+import base64
+import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -258,22 +260,53 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep: 
 USER_ID = "0f1e2d3c-0000-4000-8000-0000000000aa"
 
 
+def _jwt(claims: object) -> str:
+    """A synthetic access token: only its claims are read, the signature is not checked."""
+    parts = ({"alg": "none"}, claims)
+    encoded = [base64.urlsafe_b64encode(json.dumps(part, ensure_ascii=False).encode()).rstrip(b"=").decode() for part in parts]
+    return ".".join([*encoded, "synthetic"])
+
+
+ACCESS_TOKEN = _jwt({"sub": USER_ID, "name": "\u00ff\u00ff\u00ff"})
+assert "_" in ACCESS_TOKEN or "-" in ACCESS_TOKEN  # what plain base64 cannot read
+ID_IN_ANSWER, NO_ID_IN_ANSWER = (201, {"user_id": USER_ID}), (202, {"status": "accepted"})    # register before and after WS-08.7
+
+
 class LoginStack:
-    """The auth site: login answers one (status, headers) per request, the last one for ever."""
+    """The auth site: login answers one (status, headers) per request, the last one for ever. A register that is accepted
+    sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link."""
 
     config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
 
-    def __init__(self, *logins: tuple[int, dict[str, str]]) -> None:
-        self.answers, self.logins = list(logins), 0
+    def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ID_IN_ANSWER,
+                 token: str | None = "synthetic", mailed: bool = True, link: int = 204) -> None:
+        self.answers, self.logins, self.register, self.token, self.mailed = list(logins), 0, register, token, mailed
+        self.link, self.passwords = link, []
+        self.posted: list[str] = []
+        self.registered: list[str] = []
+        self.mail = SimpleNamespace(wait_for=self._wait_for_mail)
 
-    def _edge_sync(self, method: str, path: str, **_: object) -> httpx.Response:
+    def _wait_for_mail(self, to: str, subject_contains: str = "", timeout: float = 60.0) -> MailMessage:
+        if not self.mailed or to not in self.registered:
+            raise TimeoutError(f"no mail within {timeout:g}s")
+        link = f"http://app.e2e.invalid/verify-email?user_id={USER_ID}&token=tk-1"
+        return MailMessage(id="m", to=[to], subject="Verify your email", text=f"Open {link}.", headers={})
+
+    def sql(self, *_: object) -> list[dict]:
+        raise RuntimeError("the harness must not write to the user's row")
+
+    def _edge_sync(self, method: str, path: str, *, json: dict | None = None, **_: object) -> httpx.Response:
+        self.posted.append(path)
+        self.passwords += [value for name, value in (json or {}).items() if "password" in name]
         if path == "/api/v1/auth/register":
-            return httpx.Response(201, json={"user_id": USER_ID})
-        if path == "/api/v1/users/account-setup":
-            return httpx.Response(204)
+            self.registered.append(json["email"])
+            return httpx.Response(self.register[0], json=self.register[1])
+        if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
+            return httpx.Response(self.link)
         self.logins += 1
         status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        return httpx.Response(status, headers=headers, json={"access_token": "synthetic"} if status == 200 else {})
+        body = {"access_token": self.token} if status == 200 and self.token is not None else {}
+        return httpx.Response(status, headers=headers, json=body)
 
     async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
         return self._edge_sync(method, path, **kwargs)
@@ -305,6 +338,102 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
     with pytest.raises(AssertionError, match=f"login: HTTP {status}"):
         await _log_in(stack, how, monkeypatch)
     assert stack.logins == logins and len(no_sleep) == logins - 1 and all(0 < s <= 60 for s in no_sleep)
+
+
+# ------------------------------------------------------------------------- make_user: the mail path, and the user id
+
+
+@pytest.mark.parametrize(("register", "token"), [(ID_IN_ANSWER, "synthetic"), (NO_ID_IN_ANSWER, ACCESS_TOKEN)],
+                         ids=["id-in-answer", "id-in-token"])
+async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(register, token, monkeypatch) -> None:
+    monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
+    stack = LoginStack((200, {}), register=register, token=token)
+    user = await e2e.make_user(stack)
+    assert (user.id, user.access_token) == (UUID(USER_ID), token) and stack.registered == [user.email]
+    assert stack.posted == ["/api/v1/auth/register", f"/api/v1/auth/verify-email?user_id={USER_ID}&token=tk-1",
+                            "/api/v1/auth/login"]
+
+
+async def test_mvp_039_make_user_without_a_mail_fails_at_verify_email(monkeypatch) -> None:
+    monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
+    stack = LoginStack((200, {}), mailed=False)
+    with pytest.raises(HopFailure) as failed:
+        await e2e.make_user(stack)
+    assert failed.value.hop == "verify_email" and isinstance(failed.value.__cause__, TimeoutError)
+    assert stack.logins == 0
+
+
+@pytest.mark.parametrize("status", [302, 400, 500])
+async def test_mvp_039_make_user_stops_when_the_mailed_link_is_refused(status) -> None:
+    stack = LoginStack((200, {}), link=status)
+    with pytest.raises(HopFailure, match=f"verify-email: HTTP {status}") as failed:
+        await e2e.make_user(stack)
+    assert failed.value.hop == "verify_email" and stack.logins == 0  # the finding goes to the mail path, not to login
+
+
+@pytest.mark.parametrize("status", [302, 400, 500])
+async def test_mvp_039_a_refused_account_setup_stops_the_clinician(status, monkeypatch) -> None:
+    stack = LoginStack((200, {}), link=status)
+    with pytest.raises(AssertionError, match=f"account-setup: HTTP {status}"):
+        await _log_in(stack, "clinician", monkeypatch)
+    assert stack.logins == 0
+
+
+@pytest.mark.parametrize("status", [200, 409, 503])
+async def test_mvp_039_make_user_refuses_any_other_answer_to_register(status) -> None:
+    with pytest.raises(HopFailure, match=f"register: HTTP {status}"):
+        await e2e.make_user(LoginStack((200, {}), register=(status, {"user_id": USER_ID})), verified=False)
+
+
+@pytest.mark.parametrize("token", ["opaque-secret", "a.b.c", _jwt({"name": "secret"}), _jwt({"sub": "secret"}), _jwt(["secret"])],
+                         ids=["no-jwt", "no-json", "no-sub", "no-uuid", "no-object"])
+async def test_mvp_039_an_access_token_without_a_user_id_fails_without_showing_it(token) -> None:
+    with pytest.raises(HopFailure, match="names no user id") as failure:
+        await e2e.make_user(LoginStack((200, {}), register=NO_ID_IN_ANSWER, token=token), verified=False)
+    assert failure.value.hop == "login"
+    assert token not in str(failure.value) and "secret" not in str(failure.value)
+    assert token not in _shown(failure)
+    assert e2e._token_user_id(token) is None                         # an error raised there would show its argument
+
+
+def _shown(failure: pytest.ExceptionInfo) -> str:
+    """The failure as pytest prints it in its longest style, with the arguments of every frame below the test."""
+    failure.traceback = failure.traceback[1:]                        # the test's own arguments may hold the secret
+    return str(failure.getrepr(style="long", funcargs=True))
+
+
+@pytest.mark.parametrize("how", ["user", "clinician"])
+@pytest.mark.parametrize("login", [(401, {}), (200, {})], ids=["refused", "no-token"])
+async def test_mvp_039_a_failed_login_shows_no_password(how, login, monkeypatch) -> None:
+    stack = LoginStack(login, token=None)
+    with pytest.raises((AssertionError, KeyError)) as failure:
+        await _log_in(stack, how, monkeypatch)
+    text = _shown(failure)
+    assert "def _login" in text and "password = " in text            # the frame that holds the password is shown
+    assert stack.passwords and not [password for password in stack.passwords if password in text]
+
+
+async def test_mvp_039_the_password_and_the_token_of_a_user_are_not_shown_in_a_traceback() -> None:
+    user = await e2e.make_user(LoginStack((200, {})))
+    assert user.access_token == "synthetic" and "synthetic" not in repr(user.access_token)
+    assert user.password.startswith("Aa1-") and user.password not in repr(user.password)
+    assert json.loads(json.dumps([user.password])) == [user.password] and f"Bearer {user.access_token}" == "Bearer synthetic"
+
+
+LINK = "http://app.e2e.invalid/other?token=tk-secret"
+
+
+@pytest.mark.parametrize(("parse", "text"), [
+    (lambda text: e2e.extract_link(text, "/verify-email"), f"Open {LINK}"),
+    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url: {LINK}\n"),
+    (e2e.parse_provision_output, f"user_id=x\nset_password_url={LINK}\n"),
+    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url=ftp{LINK[4:]}\n"),
+], ids=["mail", "unexpected-line", "no-uuid", "no-http-url"])
+def test_mvp_039_text_with_a_one_time_link_is_not_shown_in_a_traceback(parse, text) -> None:
+    with pytest.raises((LookupError, ValueError)) as failure:
+        parse(text)
+    failure.traceback = failure.traceback[-1:]                       # the frame that raises
+    assert "text = " in (shown := str(failure.getrepr(style="long", funcargs=True))) and "tk-secret" not in shown
 
 
 def test_mvp_039_crisis_helpers_are_exported() -> None:
@@ -365,27 +494,46 @@ class _Resp:
         self.status_code, self.text = status_code, text
 
 
+def _form(level: str) -> str:
+    """The confirm page as notification-service renders it (domain/ack_pages.py)."""
+    return ('<form method="post">\n<input type="hidden" name="level" value="' + level + '">\n'
+            '<button type="submit">Acknowledge the alert</button>\n</form>')
+
+
 class AckStack(FakeStack):
-    """GET returns ``get_body``; POST acknowledges. ``get_flips`` makes the GET itself acknowledge (an IF-09 bug)."""
+    """GET returns ``get_body``; POST acknowledges when it holds the episode's level, as notification-service does.
 
-    def __init__(self, get_body: str, *, get_flips: bool = False) -> None:
+    ``get_flips`` makes the GET itself acknowledge (an IF-09 bug). ``refusals`` are the answers to the first POSTs;
+    ``refusal_flips`` makes them acknowledge all the same.
+    """
+
+    def __init__(self, get_body: str, *, level: str = "HIGH", get_flips: bool = False, refusals: tuple[_Resp, ...] = (),
+                 refusal_flips: bool = False) -> None:
         super().__init__()
-        self.status, self.get_body, self.get_flips, self.calls = "open", get_body, get_flips, []
+        self.status, self.get_body, self.level, self.get_flips = "open", get_body, level, get_flips
+        self.refusals, self.refusal_flips, self.calls, self.posted = list(refusals), refusal_flips, [], []
 
-    async def edge(self, method: str, path: str, **_: object) -> _Resp:
+    async def edge(self, method: str, path: str, *, data: dict | None = None) -> _Resp:
         self.calls.append((method, path))
         if method == "GET":
             if self.get_flips:
                 self.status = "acknowledged"
             return _Resp(200, self.get_body)
+        self.posted.append(data)
+        if self.refusals:
+            if self.refusal_flips:
+                self.status = "acknowledged"
+            return self.refusals.pop(0)
+        if data != {"level": self.level}:
+            return _Resp(409, _form(self.level))
         self.status = "acknowledged"
-        return _Resp(303)
+        return _Resp(200)
 
     def sql(self, query: str, *params: str) -> list[dict]:
         return [{**_row(ALERT_A, 1), "status": self.status}]
 
 
-CONFIRM_FORM = '<html><FORM Method="POST" action=""><button>Acknowledge</button></FORM></html>'
+CONFIRM_FORM = '<html><FORM Method="POST" action=""><input type="hidden" name="level" value="HIGH"><button>Acknowledge</button></FORM></html>'
 
 
 def _ack_msg() -> MailMessage:
@@ -405,9 +553,83 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
 
 
 async def test_mvp_039_ack_hop_fails_without_a_post_confirm_form() -> None:
-    for body in ("<p>Acknowledged</p>", '<form method="get"><button>ok</button></form>'):
-        with pytest.raises(AssertionError):
-            await crisis_suite._acknowledge(AckStack(body), uuid4(), _ack_msg())
+    level = '<input type="hidden" name="level" value="HIGH">'
+    for body in ("<p>Acknowledged</p>", f'<form method="get">{level}<button>ok</button></form>', f"{level}<p>no form</p>",
+                 _form("HIGH") * 2):                                 # which of the two would a clinician press?
+        stack = AckStack(body)
+        with pytest.raises(AssertionError, match="POST confirm form"):
+            await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+        assert stack.posted == []
+
+
+@pytest.mark.parametrize("level", ["HIGH", "CRITICAL"])
+async def test_mvp_039_the_ack_posts_the_level_that_the_form_shows(level: str) -> None:
+    stack = AckStack(_form(level), level=level)
+    await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert stack.posted == [{"level": level}] and stack.status == "acknowledged"
+
+
+@pytest.mark.parametrize("body", [
+    '<form method="post"><button>ok</button></form>',                                                      # no level
+    '<form method="post"><button>ok</button></form><input type="hidden" name="level" value="HIGH">',       # not in the form
+    '<form method="post"><input type="hidden" name="level"></form>',
+    _form(""), _form("ELEVATED"), _form("high"), _form("NONE"),
+    '<form method="post"><input name="level" value="HIGH"><input name="level" value="CRITICAL"></form>',
+], ids=["none", "outside", "no-value", "empty", "elevated", "lower-case", "none-value", "two"])
+async def test_mvp_039_a_form_without_a_crisis_level_fails_before_the_post(body: str) -> None:
+    stack = AckStack(body)
+    with pytest.raises(AssertionError, match="level"):
+        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert [method for method, _ in stack.calls] == ["GET"] and stack.status == "open"
+
+
+async def test_mvp_039_a_level_that_rose_after_the_get_is_confirmed_once_more() -> None:
+    stack = AckStack(_form("HIGH"), level="CRITICAL")                # the episode rose while the form was on the screen
+    await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert stack.posted == [{"level": "HIGH"}, {"level": "CRITICAL"}] and stack.status == "acknowledged"
+    assert len({path for _, path in stack.calls}) == 1
+
+
+async def test_mvp_039_a_refused_ack_that_acknowledges_all_the_same_fails() -> None:
+    # the re-pages would stop at a level that the clinician never saw
+    stack = AckStack(_form("HIGH"), level="CRITICAL", refusals=(_Resp(409, _form("CRITICAL")),), refusal_flips=True)
+    with pytest.raises(AssertionError, match="refused acknowledgement changed the episode"):
+        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert stack.posted == [{"level": "HIGH"}]
+
+
+@pytest.mark.parametrize(("refusals", "posts"), [
+    ([_Resp(409, _form("CRITICAL"))] * 2, 2),                        # refused twice
+    ([_Resp(409, _form("HIGH"))], 1),                                # refused, and the level did not rise
+    ([_Resp(409, "<p>Link not valid</p>")], 1),
+    ([_Resp(404, _form("CRITICAL"))], 1), ([_Resp(500, _form("CRITICAL"))], 1), ([_Resp(503, _form("CRITICAL"))], 1),
+], ids=["second-409", "no-rise", "no-form", "404", "500", "503"])
+async def test_mvp_039_no_other_refusal_of_the_ack_is_repeated(refusals: list[_Resp], posts: int) -> None:
+    stack = AckStack(_form("HIGH"), level="CRITICAL", refusals=tuple(refusals))
+    with pytest.raises(AssertionError):
+        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert len(stack.posted) == posts and stack.status == "open"
+
+
+@pytest.mark.parametrize("status", [302, 404, 500])
+async def test_mvp_039_an_ack_that_is_stored_but_answers_an_error_fails(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    stack = AckStack(_form("HIGH"))                                  # the clinician reads "not valid" or "try again"
+    edge = stack.edge
+
+    async def answer(method: str, path: str, **kwargs: object) -> _Resp:
+        shown = await edge(method, path, **kwargs)
+        return _Resp(status) if method == "POST" else shown
+
+    monkeypatch.setattr(stack, "edge", answer)
+    with pytest.raises(AssertionError, match=f"acknowledge: HTTP {status}"):
+        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+    assert stack.status == "acknowledged"
+
+
+async def test_mvp_039_an_ack_that_changes_nothing_fails() -> None:
+    stack = AckStack(_form("HIGH"), refusals=(_Resp(200),))          # answers 200, but the episode stays open
+    with pytest.raises(AssertionError):
+        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
 
 
 @pytest.mark.parametrize(("subject_level", "max_level", "ok"), [
@@ -504,6 +726,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
     assert calls[2:] == [("pause", "postgres"), ("unpause", "postgres")]
 
 
+BROKER = ("compose", "up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
+
+
+def _recording_stack(monkeypatch: pytest.MonkeyPatch, *, broker: bool = True) -> tuple[SimpleNamespace, list[tuple[str, ...]]]:
+    """A stack whose fault calls, broker waits and /ready waits land in one list, in order."""
+    calls: list[tuple[str, ...]] = []
+
+    def act(name: str):
+        return lambda *services, **_: calls.append((name, *services))
+
+    def compose(*args: str, **_: object) -> None:
+        calls.append(("compose", *args))
+        if not broker:
+            raise ComposeError("docker compose up -d --wait exited 1")
+
+    stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "restart", "pause", "unpause")}),
+                            compose=compose, not_live=frozenset(e2e.MVP_SERVICES) - {"safety-service"})
+    monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout, **_: calls.append(("ready", service)))
+    return stack, calls
+
+
+@pytest.mark.parametrize(("mode", "services", "undo"), [
+    ("stop", ("kafka",), "start"), ("pause", ("kafka",), "unpause"), ("stop", ("postgres", "kafka"), "start")])
+def test_mvp_039_a_kafka_fault_ends_with_a_healthy_broker_before_ready(monkeypatch, mode, services, undo) -> None:
+    # a service can answer /ready while the broker is still starting
+    stack, calls = _recording_stack(monkeypatch)
+    with fault_suite._fault(stack, mode, *services):
+        pass
+    assert calls == [(mode, *services), (undo, *services), BROKER, ("ready", "safety-service")]
+
+
+def test_mvp_039_a_broker_that_stays_down_fails_at_stack_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+    stack, calls = _recording_stack(monkeypatch, broker=False)
+    with pytest.raises(HopFailure) as failed, fault_suite._fault(stack, "stop", "kafka"):
+        pass
+    assert failed.value.hop == "stack_restored" and calls[-1] == BROKER
+
+
+@pytest.mark.parametrize("service", ["postgres", "safety-service", "notification-service"])
+def test_mvp_039_another_fault_asks_for_no_broker(monkeypatch: pytest.MonkeyPatch, service: str) -> None:
+    stack, calls = _recording_stack(monkeypatch)
+    with fault_suite._fault(stack, "stop", service):
+        pass
+    assert calls == [("stop", service), ("start", service), ("ready", "safety-service")]
+
+
+async def test_mvp_039_the_kafka_test_waits_for_the_broker_also_after_a_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    stack, calls = _recording_stack(monkeypatch)
+
+    async def people(_stack: object) -> tuple[SimpleNamespace, str]:
+        return SimpleNamespace(id=uuid4(), access_token="synthetic"), CLIN
+
+    async def send(*_: object) -> None:
+        calls.append(("crisis",))
+
+    async def paged(*_: object, **__: object) -> None:
+        calls.append(("paged",))
+
+    monkeypatch.setattr(fault_suite, "_user_with_clinician", people)
+    monkeypatch.setattr(fault_suite, "_send_crisis", send)
+    monkeypatch.setattr(fault_suite, "_assert_paged_once", paged)
+    await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
+    assert calls[-4:] == [BROKER, ("ready", "safety-service"), ("crisis",), ("paged",)] and calls.count(BROKER) == 1
+
+
 async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_broker(monkeypatch: pytest.MonkeyPatch) -> None:
     # A service that boots before the broker answers stays 503 (until WS-06.8), and the next tests fail in its place.
     calls: list[tuple[str, ...]] = []
@@ -525,5 +812,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
     with pytest.raises(HopFailure) as failed:
         await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
     assert failed.value.hop == "ready_503"                                # the test's own failure, not the clean-up's
-    assert calls[-2:] == [("compose", "up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka"),
-                          ("restart", *fault_suite.CRISIS_PATH)]
+    assert calls[-3:] == [BROKER, ("restart", *fault_suite.CRISIS_PATH), BROKER]      # the last one is _restore's own

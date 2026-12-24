@@ -6,25 +6,25 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-24 14:08 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-24 15:56 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `0fb51e8`, pushed). `main` is `1a720d3` and is untouched.
-- **Counts (14:08 UTC, from the task rows in TRACKER.md):** 117 of 334 done (W1 50 of 69 without the F tasks); 111 built and reviewed and held in `exec-state/pending/`; 14 in progress; 92 not started.
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `3bea880`, pushed; the W1 landing commit follows). `main` is `1a720d3` and is untouched.
+- **Counts (15:56 UTC, from the task rows in TRACKER.md):** 136 of 334 done (W1 69 of 70 rows; WS-12.3 open); 96 built and reviewed and held in `exec-state/pending/`; 10 in progress; 92 not started.
 - **Decided today (owner, 2026-12-23):**
   - The provisional crisis values are accepted for building (gate R-33 open).
   - Clinician sign-off (X-15, X-04) comes after a controlled launch.
   - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
   - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **Held since 13:16:** WS-05.14, WS-14.19 with WS-14.22, WS-14.18 with WS-14.20 (W3). **Held since 14:08:** WS-14.F3 and WS-18.F1 (W3). **Reviewed clean, check running:** WS-08.11 with WS-08.12 and WS-17.14 (W3). **WS-12.3:** part D's second round in review (tree `2879d52`); E1 and E2 in a fix round (tree `570f3cd`); a trial join has four conflicts that the controller resolves. **Owner (13:41 UTC):** clinician names and AWS details come at the end of W5; full speed without compromise on quality. **Running:** WS-16.7, WS-16.10 and WS-16.11, WS-10.15, WS-11.7, WS-15.9, WS-08.13 with WS-08.21, WS-06.12 and WS-12.12. New: WS-14.F4, WS-09.F4 and WS-12.F4 (W3 and after). Unfinished work is saved as patches in `exec-state/wip/`.
-- **Next:** join WS-12.3 part D (second fix round) with E1 and E2 and land it; land the safety chain 12.6 to 12.11, WS-16.F2, WS-13.F3 and WS-12.6; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3, WS-11.3 last; WS-10.16 with them); then the live checks on the final word list (dev, then strict); then WS-12.F3 and WS-05.F2 (last); then the W1 barrier, run here. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
+- **W1 landing, step 1 (controller):** lexicon A to C, part D after fix round 2, E3 and E5, WS-12.6 to 12.11, 16.F2, 10.2 to 10.8, 10.16, 11.2 to 11.5, 05.22, 12.F2, 12.F3, 13.F3 and 05.F2 go into the next commit (18,360 passed on the same tree, per the controller). **Still open:** WS-12.3 step 2 (part D round 3 with E1 and E2 as one lexicon commit, then the live runs); v1 is then frozen for W1, and later wordings go to WS-12.F5 (v1.1, before launch). **Held since 14:08:** WS-08.11 with WS-08.12, WS-17.14 and WS-12.12. **In the hold check:** WS-11.7 and WS-18.F1. **Running:** WS-16.7, WS-16.10 and WS-16.11, WS-10.15, WS-15.9, WS-11.8, WS-08.13 with WS-08.21 and WS-06.12. Patches of landed tasks stay in `pending/` as history (27 files; listed in HANDOVER section 4). Unfinished work is saved as patches in `exec-state/wip/`.
+- **Next:** WS-12.3 step 2 (part D round 3 and E1 and E2 as one commit), then the live runs in dev, strict and phrase recall; then the W1 barrier, run here. Then W2 and W3 (see HANDOVER sections 4 and 5). Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
 - **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **117 / 334** (active 125, blocked 0, deferred 0).
-- Register entries fixed: **110 / 351**.
+- Tasks done: **136 / 334** (active 106, blocked 0, deferred 0).
+- Register entries fixed: **140 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

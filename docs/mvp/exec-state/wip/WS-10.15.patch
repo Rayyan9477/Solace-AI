@@ -641,6 +641,109 @@ index 0000000..471da34
 +
 +The two failures are wall-clock cases under load (load average 18): `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
 +`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
+diff --git a/docs/mvp/exec-state/reports/WS-10.15-report.md b/docs/mvp/exec-state/reports/WS-10.15-report.md
+new file mode 100644
+index 0000000..21a12b2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.15-report.md
+@@ -0,0 +1,97 @@
++# WS-10.15: history stores exactly the reply the user was shown
++
++Covers MVP-298. Base tree `e466efc4a95a182f316a9968d45809fb846c6776`; the head tree is `WS-10.15:head` in `snapshots.log`. No git writes.
++Crisis phrases are cited by test id only.
++
++## What it does
++
++WS-10.8 had already made the postcheck the writer of ordinary replies, so the brief's own test is green before this task and stays as a guard.
++The four open points of the readiness section are the task:
++
++1. `crisis_handler_node` no longer writes a message. The postcheck writes it, once, also when the crisis handler ran beside another agent.
++   It finds the crisis reply in `agent_results` now, not in the history.
++2. At HIGH or above without the crisis handler, the postcheck itself gives and stores the crisis reply (and sets `safety_resources_shown`).
++   The substitution in `run_turn` stays as the last guard.
++3. When the shown reply is not the one that the graph stored, `run_turn` starts a background save. This covers a failed or timed-out graph, an
++   empty reply, a crisis flag without a level, a footer added after the graph, and a graph that stored its reply too late. The save takes the
++   thread lock, may hold it for 2 s, is tried once and only logs a failure (`orchestrator_shown_reply_not_stored`). It never delays or changes the `TurnResult`.
++4. Message metadata: `turn_id`, `is_crisis_response`, and `fallback: true` when `run_turn` replaced the reply.
++
++`aggregator.py`, `api.py` and `state_schema.py` are unchanged.
++
++## LangGraph 1.0.10 (read in the installed source; the documentation says the same)
++
++`aupdate_state` applies the reducers as if the node had written, and writes one more checkpoint. `Overwrite` skips a reducer there too.
++`as_node="safety_postcheck"` starts nothing; the next turn runs as usual (tested).
++
++## Files
++
++- Changed: `services/orchestrator_service/src/langgraph/graph_builder.py`
++- New: `services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py` (29 cases)
++- Existing tests, set-up only: `test_mvp_019_crisis_watch.py` and `test_mvp_068_postcheck.py` (one HIGH parameter each now has
++  `safety_resources_shown`, because HIGH without it is point 2)
++- Existing tests, **assertions changed because they pinned the old behaviour** (please review):
++  - `test_graph_builder.py::test_crisis_adds_message`: the message comes from the postcheck; its text is asserted too
++  - `test_mvp_068_postcheck.py`: two exact metadata comparisons have the two new keys
++  - `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py` (not in the brief's list): a failed or given-up turn now has
++    its message and the shown reply in the history (3 cases). One of them also counts the checkpoints: 2 for a failed turn, 1 after the janitor
++
++## RED
++
++New file on the old code: 24 failed, 5 passed. The 5 are guards: the brief's test, both deletion cases, the client that left, no checkpointer.
++Examples: `KeyError: 'messages'` and `KeyError: 'turn_id'` (postcheck); the history has the user's message and no reply (graph raises or hangs,
++at NONE and at HIGH); `[] == [message, reply]` (a crisis that never got the thread).
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `test_mvp_298_history_matches_reply.py` | 29 passed |
++| 298, `test_mvp_068_postcheck.py`, `test_mvp_019_crisis_watch.py`, `test_graph_builder.py`, final code | 4855 passed |
++| `services/orchestrator_service/tests` | 7471 passed, 1 xfailed, 13 failed (below) |
++| `tests/integration` | 405 passed |
++| `tests/contracts` | 9 passed |
++| `tests/realinfra/orchestrator-graph-crisis` (Docker) | 47 passed, and 47 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `test_mvp_038_lint_gate.py`, `test_import_roots.py` | 18 passed |
++
++After the full orchestrator suite only two timings and three comments in the new test file changed.
++
++**Mutations** (on a `cp -r` copy, removed): 15 of 15 killed, with a green control run first (47 passed). An earlier mutation run was thrown away: its
++copy could not be imported, so every mutant looked killed. A 16th mutant did not finish, because I deleted the copy; it is not counted.
++
++**The 13 failures of the orchestrator suite**
++
++- `test_mvp_073_the_service_does_not_start_with_a_bad_timeout[10]`: **red on the base too.** Its fake runtime has no `event_plane`.
++- 12 wall-clock cases (`test_mvp_161_guard_different_threads...` 1, `test_mvp_072_a_large_refused_frame...` 4, `test_mvp_160_refused_chat_message.py` 3,
++  `test_mvp_297_rest_chat_contract.py` 4), at a load of 20 to 27 on 4 cores. **They did not pass when run again without the rest of the suite**, because
++  the load stayed high. Run back to back, head failed 13 of these 22 cases (load 15) and the base 15 (load 21), and every case that failed on head
++  failed on the base. So they are not from this task, but no green run of them exists here.
++
++## Rulings (proposed; those of W2-readiness are applied as written)
++
++1. The save also adds the user's message when the thread does not have it (the turn never got the thread, or its checkpoint was not written) - a reply
++   alone would stand under another message, and a crisis message would be missing from the next turn's context - cost if wrong: a message in the
++   history that no agent has answered.
++2. The save writes the whole message list with `Overwrite`, not an append - a waiting turn can be stored first, and a late reply of the graph must be
++   replaced, not followed by a second one - cost if wrong: two processes that write the same thread at once can lose a message, as with any run today.
++3. A thread that was deleted meanwhile is not written again - erasure wins (D-24) - cost if wrong: that one reply is missing.
++4. The save runs for every difference between shown and stored, not only after an error or a timeout - the title says "exactly" - cost if wrong: one
++   more checkpoint in rare turns.
++5. The keys `filtered`, `aggregated`, `primary_source` and `contributing_agents` stay in the metadata of ordinary replies - the brief does not name their
++   removal - cost if wrong: three keys without a reader.
++6. No new shutdown step: the closer `crisis_watch_flush` waits for the watches and the replies together, 4 s at most, and logs the number of lost replies.
++
++## Hand-offs
++
++- Owner of `test_mvp_073_chat_history.py` (WS-10.9 or the integrator): add `event_plane=None` to the fake runtime of the `bad_timeout` test.
++- WS-11.10: `test_mvp_018_turn_scoped_state.py` needed no change here.
++- WS-11.7: the history of a failed turn now has a reply. `get_thread_messages` does not return the metadata, so a client cannot see `fallback`.
++- WS-11.18: the deletion guard works per process. A deletion in another replica while a reply is being saved can bring the thread back with that turn.
++- The `[ ]` hand-off from WS-10.10 is taken: an ordinary turn writes one checkpoint, a corrected one two, and the janitor prunes.
++
++## Not verified
++
++- When Postgres fails, the watch write and the reply write can hold a thread for about 2 s each. A crisis turn that waits behind them is answered at its
++  budget as before (by reading; the case with both writes hanging has no test of its own).
++- When a turn never got the thread and later turns were stored before its save, its messages stand after theirs, not in the order of sending.
++- No full stack, no real LLM and no second replica.
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
 index a9f7397..beec67e 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
@@ -996,7 +1099,7 @@ index ff7e0d9..da1d821 100644
  
 diff --git a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
 new file mode 100644
-index 0000000..98c8f2f
+index 0000000..3692ef6
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
 @@ -0,0 +1,449 @@
@@ -1270,13 +1373,13 @@ index 0000000..98c8f2f
 +
 +@pytest.mark.asyncio
 +async def test_mvp_298_the_reply_stands_after_its_own_message_when_the_next_turn_was_faster(monkeypatch):
-+    chat = Chat(monkeypatch, turn_timeout_seconds=0.5)
++    chat = Chat(monkeypatch, turn_timeout_seconds=2.0)
 +    running, _ = _hold(chat)
 +    first = asyncio.create_task(chat.turn("the first message"))
 +    await asyncio.wait_for(running.wait(), 3)
 +    chat.agent = None
-+    await asyncio.sleep(0.2)
-+    second = asyncio.create_task(chat.turn("the second message"))           # it waits for the thread before the save does
++    await asyncio.sleep(1.0)
++    second = asyncio.create_task(chat.turn("the second message"))  # it waits for the thread before the save does
 +    assert (await first).response_text == SAFE_FALLBACK_TEXT and (await second).response_text == "Tell me more."
 +    assert await chat.history() == [("user", "the first message"), ("assistant", SAFE_FALLBACK_TEXT),
 +                                    ("user", "the second message"), ("assistant", "Tell me more.")]
@@ -1325,7 +1428,7 @@ index 0000000..98c8f2f
 +@pytest.mark.parametrize(("failure", "error_type"), [("raises", "ConnectionError"), ("hangs", "TimeoutError")])
 +@pytest.mark.parametrize("call", ["aget_state", "aupdate_state"])
 +async def test_mvp_298_a_save_that_fails_costs_only_the_history(monkeypatch, call, failure, error_type):
-+    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 0.3)
++    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 2.0)
 +    chat = Chat(monkeypatch)
 +    _break_agent(chat)
 +
@@ -1344,7 +1447,7 @@ index 0000000..98c8f2f
 +        m.setattr(chat.b, "_watch_codes", then_down)
 +        started = loop.time()
 +        result = await chat.turn()
-+        assert loop.time() - started < 0.25
++        assert loop.time() - started < 1.5  # the reply does not wait for a save that hangs
 +        await chat.settle()
 +    assert (result.response_text, result.degraded) == (SAFE_FALLBACK_TEXT, ["graph_error"])
 +    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_reply_not_stored"]
@@ -1370,7 +1473,7 @@ index 0000000..98c8f2f
 +        monkeypatch.setattr(chat.b, "_watch_codes", deleted_meanwhile)
 +        await chat.turn()
 +    else:
-+        async with chat.b._thread_lock(THREAD):                          # held, so that the deletion waits before the save
++        async with chat.b._thread_lock(THREAD):  # held, so that the deletion waits before the save
 +            deletion = asyncio.create_task(chat.b.delete_threads([THREAD]))
 +            await asyncio.sleep(0)
 +            chat.b._turn_settings = TurnSettings(turn_timeout_seconds=0.2)

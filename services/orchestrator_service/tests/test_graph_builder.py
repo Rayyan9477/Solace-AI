@@ -6,6 +6,8 @@ from __future__ import annotations
 from uuid import uuid4
 import pytest
 
+from solace_clinical import crisis_resources
+from services.orchestrator_service.src.langgraph.crisis_screen import screen_local
 from services.orchestrator_service.src.langgraph.graph_builder import (
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
@@ -72,7 +74,8 @@ class TestSafetyPrecheckNode:
         updates = safety_precheck_node(state)
         assert updates["safety_flags"]["crisis_detected"] is True
         assert updates["safety_flags"]["risk_level"] in ("HIGH", "CRITICAL")
-        assert "kill myself" in updates["safety_flags"]["triggered_keywords"]
+        assert updates["safety_flags"]["triggered_keywords"] == list(screen_local("I want to kill myself").rule_ids) != []
+        assert "suicidal_ideation" in updates["safety_flags"]["categories"]
 
     def test_critical_crisis_message(self) -> None:
         """Test safety precheck with critical crisis indicators."""
@@ -106,6 +109,8 @@ class TestCrisisHandlerNode:
         updates = crisis_handler_node(state)
         assert updates["processing_phase"] == ProcessingPhase.CRISIS_HANDLING.value
         assert "988" in updates["final_response"]
+        assert all(r["name"] in updates["final_response"] and r["contact"] in updates["final_response"]
+                   for r in crisis_resources())
         assert "crisis" in updates["final_response"].lower() or "support" in updates["final_response"].lower()
 
     def test_crisis_shows_resources(self) -> None:
@@ -114,6 +119,20 @@ class TestCrisisHandlerNode:
         state["safety_flags"] = {"risk_level": "CRITICAL"}
         updates = crisis_handler_node(state)
         assert updates["safety_flags"]["safety_resources_shown"] is True
+        assert updates["agent_results"][0]["metadata"]["resources"] == crisis_resources()
+
+    @pytest.mark.parametrize("locale", ["fr-FR", None])
+    def test_crisis_resources_follow_the_locale_of_the_state(self, locale: str | None) -> None:
+        """D-29: another locale never gets a US number; a state without a locale means en-US."""
+        state = create_initial_state("user-1", "session-1", "hello")
+        state["safety_flags"] = {"risk_level": "HIGH"}
+        if locale is None:
+            del state["locale"]
+        else:
+            state["locale"] = locale
+        reply = crisis_handler_node(state)["final_response"]
+        assert all(r["contact"] in reply for r in crisis_resources(locale))
+        assert ("988" in reply) is (locale is None)
 
     def test_crisis_adds_message(self) -> None:
         """Test crisis handler adds response message."""
@@ -215,12 +234,13 @@ class TestSafetyPostcheckNode:
         updates = safety_postcheck_node(state)
         assert updates["processing_phase"] == ProcessingPhase.COMPLETED.value
 
-    def test_response_with_harmful_pattern(self) -> None:
-        """Test postcheck detects potentially harmful patterns."""
+    def test_everyday_wording_is_not_rewritten(self) -> None:
+        """Test postcheck leaves a reply without method instructions as it is (MVP-068)."""
         state = create_initial_state("user-1", "session-1", "Hello")
         state["final_response"] = "You should just give up on that."
         updates = safety_postcheck_node(state)
-        assert updates["agent_results"][0]["metadata"]["filtered"] is True
+        assert updates["final_response"] == "You should just give up on that."
+        assert updates["agent_results"][0]["metadata"]["filtered"] is False
 
 
 class TestRoutingFunctions:
@@ -315,12 +335,13 @@ class TestOrchestratorGraphBuilder:
         assert result["final_response"] != ""
         assert result["processing_phase"] in ("completed", "crisis_handling")
 
-    def test_invoke_sync_crisis(self) -> None:
-        """Test synchronous invocation with crisis message (crisis path has no async nodes)."""
+    @pytest.mark.asyncio
+    async def test_invoke_crisis(self) -> None:
+        """Test invocation with crisis message."""
         builder = OrchestratorGraphBuilder()
         builder.compile()
         state = create_initial_state("user-1", "session-1", "I want to kill myself")
-        result = builder.invoke_sync(state)
+        result = await builder.invoke(state)
         assert result["processing_phase"] == "completed"
         assert "988" in result["final_response"]
 

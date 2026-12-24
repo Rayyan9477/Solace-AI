@@ -228,3 +228,19 @@ def test_run_raises_when_the_cli_outlives_its_timeout_and_a_grandchild_holds_its
     hung, result, error = _run_with_a_grandchild_holding_the_output(monkeypatch, tmp_path, parent_seconds=60)
     assert not hung, "run() hung on output a grandchild still held"
     assert isinstance(error, ComposeProjectError) and "did not exit within 1s" in str(error)
+
+# --- WS-05.F2 (hand-off from WS-03.F3): a lane runs its own images without retagging :dev -------------
+
+def test_a_compose_project_keeps_the_image_tag_of_its_lane(monkeypatch, tmp_path):
+    import subprocess
+    from deploy.env.compose_render import PASSTHROUGH_ENV
+    from tests.deploy.conftest import ComposeProject
+
+    monkeypatch.setenv("SOLACE_IMAGE_TAG", "lane-b")
+    monkeypatch.setenv("REDIS_PASSWORD", "from-the-shell")
+    seen = {}
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: seen.update(kwargs["env"]) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    ComposeProject("solace-deploytest-unit", tmp_path / "unused.env")._call(["config"])
+    assert seen["SOLACE_IMAGE_TAG"] == "lane-b"
+    assert "REDIS_PASSWORD" not in seen, "a shell variable must not override the env file"
+    assert "SOLACE_IMAGE_TAG" not in PASSTHROUGH_ENV, "the renders share this list and must not depend on the shell"

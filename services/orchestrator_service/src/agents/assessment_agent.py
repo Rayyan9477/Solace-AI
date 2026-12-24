@@ -7,19 +7,27 @@ import time
 from typing import Any
 import httpx
 import structlog
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_security.service_auth import service_auth_headers
 
+from ..events import session_uuid
 from ..langgraph.state_schema import (
     OrchestratorState, AgentType, AgentResult, ProcessingPhase,
 )
 
 logger = structlog.get_logger(__name__)
 
+_DIAGNOSIS_SERVICE = "diagnosis-service"
+
 
 class AssessmentAgentSettings(BaseSettings):
     """Configuration for the assessment agent."""
-    service_url: str = Field(default="http://localhost:8004")
+    # The peer URL that every service reads; the agent's own prefix does not apply to it.
+    service_url: str = Field(
+        default="http://localhost:8004",
+        validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
+    )
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=5)
     fallback_on_service_error: bool = Field(default=True)
@@ -52,10 +60,11 @@ class AssessmentServiceClient:
             "message": message,
             "conversation_history": conversation_history,
         }
+        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
             for attempt in range(self._settings.max_retries + 1):
                 try:
-                    response = await client.post(url, json=payload)
+                    response = await client.post(url, json=payload, headers=headers)
                     response.raise_for_status()
                     return response.json()
                 except httpx.HTTPStatusError as e:
@@ -95,7 +104,7 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
     start_time = time.perf_counter()
     message = state.get("current_message", "")
     user_id = state.get("user_id", "")
-    session_id = state.get("session_id", "")
+    session_id = str(session_uuid(str(state.get("session_id", ""))))
     messages = state.get("messages", [])
     logger.info("assessment_agent_processing", user_id=user_id, message_length=len(message))
 

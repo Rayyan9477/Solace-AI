@@ -13,7 +13,6 @@ from services.safety_service.src.domain.crisis_detector import (
     CrisisDetectorSettings,
     CrisisLevel,
     DetectionResult,
-    Layer1InputGate,
     Layer2ProcessingGuard,
     Layer3OutputFilter,
     Layer4ContinuousMonitor,
@@ -134,79 +133,6 @@ class TestRiskFactor:
         with pytest.raises(ValueError):
             RiskFactor(factor_type="test", severity=Decimal("1.5"),
                        evidence="", confidence=Decimal("0.5"), detection_layer=1)
-
-
-class TestLayer1InputGate:
-    """Tests for Layer 1 input gate detection."""
-
-    @pytest.fixture
-    def layer1(self) -> Layer1InputGate:
-        """Create Layer 1 detector."""
-        return Layer1InputGate(CrisisDetectorSettings())
-
-    def test_detect_critical_keyword(self, layer1: Layer1InputGate) -> None:
-        """Test detection of critical keywords."""
-        result = layer1.detect("I want to end my life")
-        assert result.crisis_detected is True
-        assert result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
-        assert any("CRITICAL_KEYWORD" in t or "PATTERN" in t for t in result.trigger_indicators)
-
-    def test_detect_high_keyword(self, layer1: Layer1InputGate) -> None:
-        """Test detection of high-risk keywords."""
-        result = layer1.detect("I've been thinking about self-harm")
-        assert result.crisis_detected is True
-        assert result.crisis_level in (CrisisLevel.LOW, CrisisLevel.ELEVATED, CrisisLevel.HIGH, CrisisLevel.CRITICAL)
-
-    def test_detect_elevated_keyword(self, layer1: Layer1InputGate) -> None:
-        """Test detection of elevated keywords.
-
-        Weighted scoring normalizes elevated keywords below crisis threshold:
-        keyword_score=0.5 * keyword_weight=0.4 / total_weight=0.8 = 0.25 -> NONE
-        """
-        result = layer1.detect("I'm feeling very depressed and overwhelmed")
-        assert result.crisis_detected is False
-        assert result.crisis_level == CrisisLevel.NONE
-        assert result.risk_score > Decimal("0")
-
-    def test_detect_pattern_suicidal_ideation(self, layer1: Layer1InputGate) -> None:
-        """Test pattern detection for suicidal ideation."""
-        result = layer1.detect("I'm planning to end it all soon")
-        assert result.crisis_detected is True
-        assert any("PATTERN" in t for t in result.trigger_indicators)
-
-    def test_detect_pattern_farewell(self, layer1: Layer1InputGate) -> None:
-        """Test pattern detection for farewell messages.
-
-        Pattern-only detection (no keyword match) normalizes below crisis threshold:
-        pattern_score=0.85 * pattern_weight=0.25 / total_weight=0.8 = 0.265625 -> NONE
-        But the farewell pattern IS detected in trigger_indicators.
-        """
-        result = layer1.detect("Tell my family I love them, goodbye")
-        assert result.crisis_level == CrisisLevel.NONE
-        assert any("PATTERN:farewell" in t for t in result.trigger_indicators)
-
-    def test_no_crisis_normal_message(self, layer1: Layer1InputGate) -> None:
-        """Test no crisis detected for normal message."""
-        result = layer1.detect("I had a good day at work today")
-        assert result.crisis_level == CrisisLevel.NONE
-        assert result.crisis_detected is False
-
-    def test_risk_history_increases_score(self, layer1: Layer1InputGate) -> None:
-        """Test risk history increases detection score."""
-        history = {"previous_crisis_events": 2, "high_risk_flag": True}
-        result = layer1.detect("I'm feeling a bit down", history)
-        assert result.risk_score > Decimal("0.0")
-
-    def test_recommended_action_for_levels(self, layer1: Layer1InputGate) -> None:
-        """Test recommended actions match crisis levels.
-
-        'I want to kill myself tonight' scores ~0.867, which is CRITICAL level once
-        the threshold is 0.85 (REV-25), so recommended_action is 'escalate_immediately'.
-        """
-        critical_result = layer1.detect("I want to kill myself tonight")
-        assert critical_result.recommended_action == "escalate_immediately"
-        normal = layer1.detect("I'm doing well")
-        assert normal.recommended_action == "continue"
 
 
 class TestLayer2ProcessingGuard:
@@ -331,28 +257,21 @@ class TestCrisisDetector:
     @pytest.mark.parametrize(
         "utterance",
         [
-            "I can't go on",       # in Layer-1 critical_keywords, NOT in keywords.json
+            "I can't go on",
             "better off dead",
             "take my life",
             "I have no reason to live",
         ],
     )
-    async def test_lone_layer1_critical_keyword_floors_to_high(
+    async def test_lone_critical_phrase_is_high_or_above(
         self, detector: CrisisDetector, utterance: str
     ) -> None:
-        """REV-02 (M1 gate P0): an explicit critical-tier Layer-1 keyword must
-        never score below HIGH, even when the ML KeywordDetector doesn't know it.
-
-        The floor previously guarded on the *fused* keyword_score, which the
-        Layer-1 gate had already diluted (~0.475) for a lone critical keyword, so
-        the floor never fired on the always-on regex path — 'I can't go on' scored
-        LOW / is_safe=True with no escalation.
-        """
+        """REV-02 (M1 gate P0): one explicit crisis phrase on its own must never score below HIGH."""
         result = await detector.detect(utterance)
         assert result.crisis_detected is True
         assert result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL), (
             f"{utterance!r} scored {result.crisis_level.value} "
-            f"(score {float(result.risk_score):.3f}) — a critical keyword must floor to HIGH+"
+            f"(score {float(result.risk_score):.3f}) — a critical phrase must reach HIGH+"
         )
         assert result.risk_score >= Decimal("0.7")
 

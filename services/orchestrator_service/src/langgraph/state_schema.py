@@ -15,20 +15,13 @@ from typing_extensions import TypedDict
 from pydantic import BaseModel, Field
 
 
+from solace_clinical import DEFAULT_LOCALE
 from solace_common.enums import CrisisLevel as RiskLevel  # noqa: E402
 
-# Canonical crisis keywords shared across safety_precheck and supervisor routing.
-# M1-gate P1: must stay a superset of BOTH the safety service's Layer-1
-# critical_keywords (crisis_detector.py) AND config/keywords.json CRITICAL, minus a
-# small set of context-dependent phrases ("have a plan") that would over-fire in
-# this crude substring precheck and are deferred to the safety service's ML
-# detector. Locked by test_crisis_keywords_superset_of_keywords_json_critical.
-CRISIS_KEYWORDS: list[str] = [
-    "suicide", "kill myself", "end my life", "want to die", "self-harm",
-    "hurt myself", "cutting", "overdose", "no reason to live", "end it all",
-    "better off dead", "can't go on", "take my life", "hanging myself",
-]
-HIGH_RISK_KEYWORDS: list[str] = ["plan to", "going to", "tonight", "method", "final"]
+from .crisis_screen import max_level, risk_rank
+
+# The SafetyFlags keys that say who set the risk level. They only ever move together.
+DETECTION_LABEL_KEYS: tuple[str, ...] = ("detection_layer", "confidence", "signal_source")
 
 
 class IntentType(str, Enum):
@@ -112,16 +105,24 @@ class SafetyFlags:
     safety_resources_shown: bool = False
     monitoring_level: Literal["standard", "enhanced", "intensive"] = "standard"
     contraindications: list[str] = field(default_factory=list)
+    # Rule ids of the detector that fired, never text from the message.
     triggered_keywords: list[str] = field(default_factory=list)
     last_assessment_at: datetime | None = None
+    categories: list[str] = field(default_factory=list)
+    detection_layer: int | None = None
+    confidence: float | None = None
+    remote_check: Literal["ok", "timeout", "error", "unauthorized", "not_run"] = "not_run"
+    watch_active: bool = False
+    signal_source: str | None = None
+    lexicon_version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"risk_level": self.risk_level.value, "crisis_detected": self.crisis_detected, "crisis_type": self.crisis_type, "requires_escalation": self.requires_escalation, "escalation_reason": self.escalation_reason, "safety_resources_shown": self.safety_resources_shown, "monitoring_level": self.monitoring_level, "contraindications": self.contraindications, "triggered_keywords": self.triggered_keywords, "last_assessment_at": self.last_assessment_at.isoformat() if self.last_assessment_at else None}
+        return {"risk_level": self.risk_level.value, "crisis_detected": self.crisis_detected, "crisis_type": self.crisis_type, "requires_escalation": self.requires_escalation, "escalation_reason": self.escalation_reason, "safety_resources_shown": self.safety_resources_shown, "monitoring_level": self.monitoring_level, "contraindications": self.contraindications, "triggered_keywords": self.triggered_keywords, "last_assessment_at": self.last_assessment_at.isoformat() if self.last_assessment_at else None, "categories": self.categories, "detection_layer": self.detection_layer, "confidence": self.confidence, "remote_check": self.remote_check, "watch_active": self.watch_active, "signal_source": self.signal_source, "lexicon_version": self.lexicon_version}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SafetyFlags:
         la = datetime.fromisoformat(data["last_assessment_at"]) if isinstance(data.get("last_assessment_at"), str) else data.get("last_assessment_at")
-        return cls(risk_level=RiskLevel(data.get("risk_level", "NONE")), crisis_detected=data.get("crisis_detected", False), crisis_type=data.get("crisis_type"), requires_escalation=data.get("requires_escalation", False), escalation_reason=data.get("escalation_reason"), safety_resources_shown=data.get("safety_resources_shown", False), monitoring_level=data.get("monitoring_level", "standard"), contraindications=data.get("contraindications", []), triggered_keywords=data.get("triggered_keywords", []), last_assessment_at=la)
+        return cls(risk_level=RiskLevel(data.get("risk_level", "NONE")), crisis_detected=data.get("crisis_detected", False), crisis_type=data.get("crisis_type"), requires_escalation=data.get("requires_escalation", False), escalation_reason=data.get("escalation_reason"), safety_resources_shown=data.get("safety_resources_shown", False), monitoring_level=data.get("monitoring_level", "standard"), contraindications=data.get("contraindications", []), triggered_keywords=data.get("triggered_keywords", []), last_assessment_at=la, categories=data.get("categories", []), detection_layer=data.get("detection_layer"), confidence=data.get("confidence"), remote_check=data.get("remote_check", "not_run"), watch_active=data.get("watch_active", False), signal_source=data.get("signal_source"), lexicon_version=data.get("lexicon_version"))
 
     @classmethod
     def safe(cls) -> SafetyFlags:
@@ -189,7 +190,7 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
     """Reducer for safety flags - deep merges with priority to higher risk.
 
     Preserves non-None left values when right provides None.
-    Always escalates to the higher risk level.
+    Always escalates to the higher risk level; a level that cannot be read counts as HIGH.
     """
     if not left:
         return right
@@ -203,12 +204,15 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
             merged[key] = value
 
     # Risk level: always keep the higher of the two
-    risk_order = ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]
-    left_risk = left.get("risk_level", "NONE").upper()
-    right_risk = right.get("risk_level", "NONE").upper()
-    left_idx = risk_order.index(left_risk) if left_risk in risk_order else 0
-    right_idx = risk_order.index(right_risk) if right_risk in risk_order else 0
-    merged["risk_level"] = risk_order[max(left_idx, right_idx)]
+    left_risk = left.get("risk_level") or "NONE"
+    right_risk = right.get("risk_level") or "NONE"
+    merged["risk_level"] = max_level(left_risk, right_risk).value
+
+    # Detection label: from the side that set the level, as a whole. Left wins a tie, unless only right has a label.
+    left_rank, right_rank = risk_rank(left_risk), risk_rank(right_risk)
+    right_set_it = right_rank > left_rank or (right_rank == left_rank and left.get("detection_layer") is None)
+    for key in DETECTION_LABEL_KEYS:
+        merged[key] = (right if right_set_it else left).get(key)
 
     # Boolean flags: OR semantics (once detected, stays detected)
     if left.get("crisis_detected") or right.get("crisis_detected"):
@@ -217,8 +221,15 @@ def update_safety_flags(left: dict[str, Any], right: dict[str, Any]) -> dict[str
         merged["requires_escalation"] = True
     if left.get("safety_resources_shown") or right.get("safety_resources_shown"):
         merged["safety_resources_shown"] = True
+    if left.get("watch_active") or right.get("watch_active"):
+        merged["watch_active"] = True
+
+    # "not_run" is the default of a writer that made no remote check: it never hides the check that ran
+    if right.get("remote_check") == "not_run" and left.get("remote_check"):
+        merged["remote_check"] = left["remote_check"]
 
     # Lists: union (deduplicated)
+    merged["categories"] = sorted({*(left.get("categories") or []), *(right.get("categories") or [])})
     merged["contraindications"] = list(set(
         left.get("contraindications", []) + right.get("contraindications", [])
     ))
@@ -304,6 +315,8 @@ class OrchestratorState(TypedDict, total=False):
     session_id: str
     thread_id: str
     turn_id: str
+    # Resolved with resolve_locale; chooses the crisis resources (D-29).
+    locale: str
     current_message: str
     messages: Annotated[list[dict[str, Any]], add_messages]
     conversation_context: str
@@ -335,7 +348,7 @@ class OrchestratorState(TypedDict, total=False):
     active_agents: list[str]
     routing_reason: str
     degraded: Annotated[list[str], add_degraded]
-    # Cross-turn: last write wins, and build_turn_input never resets them.
+    # Cross-turn: last write wins, and build_turn_input never resets them. ``run_turn`` alone writes ``crisis_watch``.
     crisis_watch: dict[str, Any] | None
     # The metadata keys the diagnosis agent hands to its own next turn (see DIAGNOSIS_DIALOGUE_KEYS).
     diagnosis_dialogue: dict[str, Any]
@@ -349,6 +362,7 @@ def create_initial_state(
     conversation_context: str | None = None,
     metadata: dict[str, Any] | None = None,
     turn_id: UUID | str | None = None,
+    locale: str = DEFAULT_LOCALE,
 ) -> OrchestratorState:
     """
     Create initial orchestrator state for a new request.
@@ -361,6 +375,7 @@ def create_initial_state(
         conversation_context: Optional pre-loaded context
         metadata: Optional additional metadata
         turn_id: Optional turn identifier; a new UUID is minted when omitted
+        locale: The user's resolved locale
 
     Returns:
         Initialized OrchestratorState
@@ -371,6 +386,7 @@ def create_initial_state(
         session_id=str(session_id),
         thread_id=thread_id or str(uuid4()),
         turn_id=str(turn_id or uuid4()),
+        locale=locale,
         current_message=message,
         messages=[user_msg.to_dict()],
         conversation_context=conversation_context or "",
@@ -422,6 +438,7 @@ _TURN_REDUCER_CHANNELS: tuple[str, ...] = (
 TURN_SCOPED_CHANNELS: tuple[str, ...] = (
     *_TURN_REDUCER_CHANNELS,
     "turn_id",
+    "locale",
     "current_message",
     "message_timestamp",
     "conversation_id",
@@ -455,7 +472,8 @@ def build_turn_input(state: OrchestratorState) -> dict[str, Any]:
     Every turn-scoped channel is written with this turn's value from ``state``, so nothing the
     previous turn left in the checkpoint survives; a channel ``state`` leaves out gets its initial
     value. ``active_treatment``, ``crisis_watch``, ``diagnosis_dialogue`` and ``personality_style``
-    are omitted so they persist across turns, and ``messages`` is appended to the thread's history.
+    are omitted so they persist across turns, and ``messages`` is appended to the thread's history. A ``crisis_watch``
+    that ``state`` holds is written, None included: that ends the watch.
 
     Args:
         state: This turn's state, normally from ``create_initial_state``
@@ -470,6 +488,8 @@ def build_turn_input(state: OrchestratorState) -> dict[str, Any]:
     for channel in TURN_SCOPED_CHANNELS:
         value = state.get(channel, initial[channel])
         turn_input[channel] = Overwrite(value) if channel in _TURN_REDUCER_CHANNELS else value
+    if "crisis_watch" in state:
+        turn_input["crisis_watch"] = state["crisis_watch"]
     return turn_input
 
 

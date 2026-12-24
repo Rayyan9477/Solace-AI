@@ -11,6 +11,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from services.orchestrator_service.src.agents import diagnosis_agent, therapy_agent
 from services.orchestrator_service.src.agents.therapy_agent import (
     TherapyAgentSettings,
     TherapyServiceClient,
@@ -41,11 +42,11 @@ class _RecordingClient:
     async def __aexit__(self, *args) -> bool:
         return False
 
-    async def post(self, url, json=None):  # noqa: ANN001
+    async def post(self, url, json=None, headers=None):  # noqa: ANN001
         _RecordingClient.last_url = url
         raise _StopAfterRecord
 
-    async def get(self, url, params=None):  # noqa: ANN001
+    async def get(self, url, params=None, headers=None):  # noqa: ANN001
         _RecordingClient.last_url = url
         raise _StopAfterRecord
 
@@ -54,6 +55,12 @@ class _RecordingClient:
 def record_urls(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _RecordingClient())
     _RecordingClient.last_url = None
+
+    async def token(target, *, on_behalf_of=None):  # noqa: ANN001
+        return {"Authorization": "Bearer test"}
+
+    for module in (therapy_agent, diagnosis_agent):
+        monkeypatch.setattr(module, "service_auth_headers", token)
     return _RecordingClient
 
 

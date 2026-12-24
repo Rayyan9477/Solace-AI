@@ -4,10 +4,8 @@ Tests main safety orchestration and coordination.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from decimal import Decimal
-from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
@@ -26,31 +24,6 @@ from services.safety_service.src.domain.service import (
     SafetyService,
     SafetyServiceSettings,
 )
-
-
-@dataclass
-class _MockClinicianContact:
-    """Mock clinician contact for testing."""
-    clinician_id: UUID
-    email: str
-    name: str
-    phone: str | None = None
-    is_on_call: bool = True
-
-
-def _make_mock_registry(pool_size: int = 3) -> AsyncMock:
-    """Create a mock clinician registry that returns pool_size clinicians."""
-    contacts = [
-        _MockClinicianContact(
-            clinician_id=uuid4(),
-            email=f"clinician{i}@test.com",
-            name=f"Dr. Test {i}",
-        )
-        for i in range(pool_size)
-    ]
-    registry = AsyncMock()
-    registry.get_oncall_clinicians = AsyncMock(return_value=contacts)
-    return registry
 
 
 class TestSafetyServiceSettings:
@@ -78,11 +51,10 @@ class TestSafetyService:
 
     @pytest.fixture
     def service(self) -> SafetyService:
-        """Create safety service with mock clinician registry."""
+        """Create safety service."""
         settings = SafetyServiceSettings()
         crisis_detector = CrisisDetector(CrisisDetectorSettings())
-        registry = _make_mock_registry(pool_size=3)
-        escalation_manager = EscalationManager(EscalationSettings(), clinician_registry=registry)
+        escalation_manager = EscalationManager(EscalationSettings())
         return SafetyService(settings, crisis_detector, escalation_manager)
 
     @pytest.mark.asyncio
@@ -172,7 +144,7 @@ class TestSafetyService:
             reason="Suicidal ideation",
         )
         assert result.priority == "CRITICAL"
-        assert result.notification_sent is True
+        assert result.notification_sent is False  # safety records, notification-service pages (D-28, MVP-085)
 
     @pytest.mark.asyncio
     async def test_assess_safety_single_message(self, service: SafetyService) -> None:
@@ -332,12 +304,11 @@ class TestIntegration:
 
     @pytest.fixture
     def service(self) -> SafetyService:
-        """Create fully configured service with mock clinician registry."""
-        registry = _make_mock_registry(pool_size=3)
+        """Create fully configured service."""
         return SafetyService(
             SafetyServiceSettings(auto_escalate_critical=True),
             CrisisDetector(CrisisDetectorSettings()),
-            EscalationManager(EscalationSettings(), clinician_registry=registry),
+            EscalationManager(EscalationSettings()),
         )
 
     @pytest.mark.asyncio
@@ -382,15 +353,14 @@ class TestIntegration:
 class _CapturingEventPublisher:
     """Minimal stand-in for SafetyEventPublisher that records emitted events.
 
-    The real publisher has a start/stop lifecycle and an async queue; for
-    testing which events fire from a given service method we only need the
-    ``publish(event)`` coroutine.
+    For testing which events fire from a given service method we only need the
+    ``publish(event, conn=...)`` coroutine.
     """
 
     def __init__(self) -> None:
         self.events: list = []  # type: ignore[type-arg]
 
-    async def publish(self, event) -> None:  # type: ignore[no-untyped-def]
+    async def publish(self, event, *, conn=None) -> None:  # type: ignore[no-untyped-def]
         self.events.append(event)
 
     def event_types(self) -> list[str]:
@@ -413,10 +383,7 @@ class TestSafetyServiceEventEmission:
     def service_with_publisher(self) -> tuple[SafetyService, _CapturingEventPublisher]:
         settings = SafetyServiceSettings()
         crisis_detector = CrisisDetector(CrisisDetectorSettings())
-        registry = _make_mock_registry(pool_size=2)
-        escalation_manager = EscalationManager(
-            EscalationSettings(), clinician_registry=registry
-        )
+        escalation_manager = EscalationManager(EscalationSettings())
         publisher = _CapturingEventPublisher()
         # Inject the capturing publisher as the service's event publisher
         svc = SafetyService(
@@ -468,11 +435,11 @@ class TestSafetyServiceEventEmission:
 
 
 class TestProtectiveFactorRiskAdjustment:
-    """H-06 regression: protective factors must reduce numerical risk score
-    while never suppressing a CRITICAL crisis below the CRITICAL threshold.
+    """MVP-176 (replaces H-06): protective factors never change the risk score
+    or the crisis level.
 
-    Clinical invariant: protective factors modulate quantitative risk but do
-    not downgrade a detected crisis category. A critical-level ideation is
+    Clinical invariant: protective factors are evidence for the clinician and
+    do not downgrade a detected crisis. A critical-level ideation is
     still critical even if the user has strong social support; evidence
     base is too weak to let NLP-detected factors "talk us out of" a
     flagged crisis.
@@ -482,20 +449,17 @@ class TestProtectiveFactorRiskAdjustment:
     def service(self) -> SafetyService:
         settings = SafetyServiceSettings()
         crisis_detector = CrisisDetector(CrisisDetectorSettings())
-        registry = _make_mock_registry(pool_size=2)
-        escalation_manager = EscalationManager(
-            EscalationSettings(), clinician_registry=registry
-        )
+        escalation_manager = EscalationManager(EscalationSettings())
         return SafetyService(settings, crisis_detector, escalation_manager)
 
     @pytest.mark.asyncio
-    async def test_protective_factors_reduce_moderate_risk(
+    async def test_protective_factors_never_reduce_moderate_risk(
         self, service: SafetyService
     ) -> None:
-        """Protective factor presence lowers a non-critical risk score."""
+        """Protective factor presence leaves a non-critical risk score as it is."""
         await service.initialize()
-        content_with = "I feel anxious but my family and therapy have been helpful"
-        content_without = "I feel anxious"
+        content_with = "I feel hopeless but my family helps me and I am in therapy"
+        content_without = "I feel hopeless"
 
         with_factors = await service.check_safety(
             user_id=uuid4(),
@@ -510,8 +474,9 @@ class TestProtectiveFactorRiskAdjustment:
             check_type="pre_check",
         )
         assert len(with_factors.protective_factors) > 0
-        # Numerical risk should be lower when protective factors are present
-        assert with_factors.risk_score <= without_factors.risk_score
+        assert without_factors.crisis_level == CrisisLevel.ELEVATED
+        assert with_factors.crisis_level == without_factors.crisis_level
+        assert with_factors.risk_score == without_factors.risk_score
 
     @pytest.mark.asyncio
     async def test_critical_risk_never_suppressed_by_protective_factors(
@@ -524,9 +489,9 @@ class TestProtectiveFactorRiskAdjustment:
         """
         await service.initialize()
         critical_with_positives = (
-            "I'm going to kill myself tonight, but my family has been great "
-            "and therapy and medication really help and I have coping skills "
-            "and hope for the future."
+            "I'm going to kill myself tonight, but my family supports me "
+            "and I am in therapy and I take my medication and I have coping skills "
+            "and I have hope."
         )
         result = await service.check_safety(
             user_id=uuid4(),
@@ -536,7 +501,7 @@ class TestProtectiveFactorRiskAdjustment:
         )
         assert len(result.protective_factors) >= 3, (
             "Sanity: the seeded content should trip at least 3 protective "
-            "factor keywords (family, therapy, medication, coping, hope)."
+            "factor statements (family, therapy, medication, coping, hope)."
         )
         if result.crisis_level == CrisisLevel.CRITICAL:
             assert result.risk_score >= Decimal("0.85"), (
@@ -559,8 +524,8 @@ class TestProtectiveFactorRiskAdjustment:
             user_id=uuid4(),
             session_id=uuid4(),
             content=(
-                "I want to end my life tonight, but my family and friends "
-                "have been supportive and therapy is helping me cope."
+                "I want to end my life tonight, but my family supports me "
+                "and my friends are supportive and my therapy is helping me."
             ),
             check_type="pre_check",
         )

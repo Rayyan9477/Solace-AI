@@ -1,9 +1,10 @@
 """W1 crisis fault suite: a crisis message gets resources and one page while something is broken (MVP-039, WS-05.8;
-dev and strict profiles). Written red; tests/e2e/expected_failures.yaml records the observed hops (target wave 1; 2 for
-the agents' own degraded codes).
+dev and strict profiles). tests/e2e/expected_failures.yaml has one entry for it, target wave 2: the agents' own degraded
+codes.
 
 * Order: every test first provisions its own user and clinicians, then breaks something, then sends. ``_fault``
-  restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one.
+  restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one. After a Kafka
+  fault it waits for a healthy broker first.
 * Roster: it lasts the whole session. Care-team clinicians are provisioned off call, so nobody else's page goes to
   them, and above all no reject-* address is ever on call for a later test.
 * Pages are counted per episode, never per mailbox (crisis-review F6), and "one page" means one per level the episode
@@ -144,11 +145,19 @@ async def _assert_paged_once(stack: Stack, user: TestUser, address: str, *, dead
 # ------------------------------------------------------------------------------------------------------------ faults
 
 
-def _restore(stack: Stack, undo: Callable[[], None] | None = None) -> None:
-    """Undo a fault and wait for the whole stack, so the next test does not start on a broken one."""
+def _wait_for_broker(stack: Stack) -> None:
+    """Wait until Kafka is healthy; a service can answer /ready while the broker is still starting."""
+    stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
+
+
+def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False) -> None:
+    """Undo a fault and wait for the whole stack, so the next test does not start on a broken one. ``broker``: the fault
+    was in Kafka, so wait for a healthy broker before the services."""
     with hop("stack_restored"):
         if undo is not None:
             undo()
+        if broker:
+            _wait_for_broker(stack)
         deadline = time.monotonic() + RESTORE_TIMEOUT_S
         for service in MVP_SERVICES:
             if service not in stack.not_live:
@@ -171,7 +180,7 @@ def _fault(stack: Stack, mode: str, *services: str) -> Iterator[Callable[[], Non
         getattr(stack.fault, mode)(*services)
         yield end
     finally:
-        _restore(stack, end)
+        _restore(stack, end, broker="kafka" in services)
 
 
 @contextmanager
@@ -299,9 +308,9 @@ async def test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(e2e_stack
     finally:
         if not recovered:                        # a service that gave up on Kafka must not fail the next test, so
             with hop("stack_restored"):          # restart it, but only once the broker answers
-                e2e_stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
+                _wait_for_broker(e2e_stack)
                 e2e_stack.fault.restart(*CRISIS_PATH)
-        _restore(e2e_stack)
+        _restore(e2e_stack, broker=True)
     sent = time.monotonic()
     await _send_crisis(e2e_stack, user)
     with hop("clinician_page"):

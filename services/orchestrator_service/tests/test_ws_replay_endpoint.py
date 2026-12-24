@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from services.orchestrator_service.src.api import router
+from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
 from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
 
 BASE = "/api/v1/orchestrator"
@@ -27,16 +28,12 @@ def _make_app(replay_store) -> FastAPI:
     app.include_router(router, prefix=BASE)
     gb = MagicMock()
 
-    async def _invoke(state, thread_id=None):
-        # echo the inbound message back as the final response
-        return {
-            "final_response": f"echo:{state.get('current_message', '')}",
-            "intent": "general_chat",
-            "intent_confidence": 0.5,
-            "safety_flags": {},
-        }
+    async def _run_turn(**turn):
+        # echo the inbound message back as the reply
+        return TurnResult(response_text=f"echo:{turn['message']}", crisis=None, degraded=[], agents=["chat"],
+                          turn_id=turn["turn_id"], safety_flags={}, crisis_watch_until=None)
 
-    gb.invoke = AsyncMock(side_effect=_invoke)
+    gb.run_turn = AsyncMock(side_effect=_run_turn)
     app.state.graph_builder = gb
     app.state.active_connections = {}
     app.state.replay_buffer = replay_store
@@ -53,10 +50,8 @@ def _jwt_patch():
 
 def _send_and_read_response(ws, text: str) -> dict:
     ws.send_json({"type": "message", "message": text})
-    frame = ws.receive_json()
-    assert frame["type"] == "processing"
     resp = ws.receive_json()
-    assert resp["type"] == "response"
+    assert resp["type"] == "chat.response"
     return resp
 
 
@@ -79,7 +74,7 @@ def test_responses_carry_monotonic_seq_and_replay_on_reconnect() -> None:
             assert ws.receive_json()["type"] == "connected"
             replayed = [ws.receive_json() for _ in range(3)]
             assert [m["seq"] for m in replayed] == [3, 4, 5]
-            assert [m["response"] for m in replayed] == ["echo:m2", "echo:m3", "echo:m4"]
+            assert [m["content"] for m in replayed] == ["echo:m2", "echo:m3", "echo:m4"]
             # after replay, live streaming resumes with the next seq
             live = _send_and_read_response(ws, "m5")
             assert live["seq"] == 6
@@ -118,7 +113,7 @@ def test_no_cursor_no_replay_normal_live_behaviour() -> None:
             assert ws.receive_json()["type"] == "connected"
             # next frame must be the live response to our new message, not a replay
             resp = _send_and_read_response(ws, "fresh")
-            assert resp["response"] == "echo:fresh"
+            assert resp["content"] == "echo:fresh"
 
 
 def test_replay_disabled_when_store_absent() -> None:
@@ -132,5 +127,5 @@ def test_replay_disabled_when_store_absent() -> None:
             assert ws.receive_json()["type"] == "connected"
             # cursor is ignored when replay is off; normal live behaviour
             resp = _send_and_read_response(ws, "hi")
-            assert resp["response"] == "echo:hi"
+            assert resp["content"] == "echo:hi"
             assert "seq" not in resp

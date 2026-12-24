@@ -9,7 +9,6 @@ from decimal import Decimal
 import pytest
 
 from services.safety_service.src.config import (
-    CrisisDetectionConfig,
     EscalationConfig,
     SafetyConfig,
     SafetyEventsConfig,
@@ -54,43 +53,6 @@ class TestSafetyServiceConfig:
             SafetyServiceConfig(log_level="invalid")
 
 
-class TestCrisisDetectionConfig:
-    """Tests for CrisisDetectionConfig."""
-
-    def test_default_layers_enabled(self) -> None:
-        """Test all detection layers enabled by default."""
-        config = CrisisDetectionConfig()
-        assert config.enable_layer_1 is True
-        assert config.enable_layer_2 is True
-        assert config.enable_layer_3 is True
-        assert config.enable_layer_4 is True
-
-    def test_default_thresholds(self) -> None:
-        """Test default threshold values."""
-        config = CrisisDetectionConfig()
-        assert config.low_threshold == Decimal("0.3")
-        assert config.elevated_threshold == Decimal("0.5")
-        assert config.high_threshold == Decimal("0.7")
-        assert config.critical_threshold == Decimal("0.9")
-
-    def test_default_weights(self) -> None:
-        """Test default weight values."""
-        config = CrisisDetectionConfig()
-        assert config.keyword_weight == Decimal("0.4")
-        assert config.pattern_weight == Decimal("0.25")
-        assert config.sentiment_weight == Decimal("0.2")
-        assert config.history_weight == Decimal("0.15")
-
-    def test_custom_thresholds(self) -> None:
-        """Test custom threshold configuration."""
-        config = CrisisDetectionConfig(
-            low_threshold=Decimal("0.25"),
-            critical_threshold=Decimal("0.85"),
-        )
-        assert config.low_threshold == Decimal("0.25")
-        assert config.critical_threshold == Decimal("0.85")
-
-
 class TestEscalationConfig:
     """Tests for EscalationConfig."""
 
@@ -108,17 +70,9 @@ class TestEscalationConfig:
         assert config.medium_response_sla_minutes == 60
         assert config.low_response_sla_minutes == 240
 
-    def test_notification_settings(self) -> None:
-        """Test notification settings."""
-        config = EscalationConfig()
-        assert config.enable_sms_notifications is True
-        assert config.enable_email_notifications is True
-        assert config.enable_pager_notifications is True
-
-    def test_clinician_pool_size(self) -> None:
-        """Test clinician pool size."""
-        config = EscalationConfig()
-        assert config.on_call_clinician_pool_size == 3
+    def test_no_inline_notification_settings(self) -> None:
+        """Safety sends no notification (D-28), so it has no setting for one."""
+        assert not [name for name in EscalationConfig.model_fields if "notification" in name or "clinician" in name]
 
 
 class TestSafetyMonitoringConfig:
@@ -205,7 +159,6 @@ class TestSafetyConfig:
         """Test loading configuration."""
         config = SafetyConfig.load()
         assert config.service is not None
-        assert config.crisis_detection is not None
         assert config.escalation is not None
         assert config.monitoring is not None
         assert config.repository is not None
@@ -216,7 +169,7 @@ class TestSafetyConfig:
         config = SafetyConfig.load()
         data = config.to_dict()
         assert "service" in data
-        assert "crisis_detection" in data
+        assert "crisis_detection" not in data  # CrisisDetectorSettings is the one source (MVP-083)
         assert "escalation" in data
 
     def test_to_dict_hides_secrets(self) -> None:

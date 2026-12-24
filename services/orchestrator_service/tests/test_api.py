@@ -25,16 +25,14 @@ class TestChatMessageRequest:
         """Test creating valid chat message request."""
         request = ChatMessageRequest(
             message="Hello, how are you?",
-            user_id="user-123",
             session_id="session-456",
         )
         assert request.message == "Hello, how are you?"
-        assert request.user_id == "user-123"
         assert request.session_id == "session-456"
         assert request.thread_id is None
 
     def test_request_with_optional_fields(self) -> None:
-        """Test request with all optional fields."""
+        """Test request with all optional fields; every other field of the client is dropped (IF-12)."""
         request = ChatMessageRequest(
             message="Test message",
             user_id="user-123",
@@ -44,15 +42,15 @@ class TestChatMessageRequest:
             metadata={"source": "test"},
         )
         assert request.thread_id == "thread-789"
-        assert request.conversation_context == "Previous context"
-        assert request.metadata == {"source": "test"}
+        assert request.model_dump() == {
+            "message": "Test message", "thread_id": "thread-789", "session_id": "session-456",
+        }
 
     def test_request_validates_message_length(self) -> None:
         """Test that message length is validated."""
         with pytest.raises(ValueError):
             ChatMessageRequest(
                 message="",
-                user_id="user-123",
                 session_id="session-456",
             )
 
@@ -66,16 +64,18 @@ class TestChatMessageResponse:
             response="I'm here to help.",
             thread_id="thread-123",
             session_id="session-456",
-            intent="general_chat",
-            intent_confidence=0.75,
-            safety_flags={"risk_level": "NONE"},
-            processing_time_ms=150.5,
-            agents_used=["safety", "chat"],
+            turn_id="turn-789",
+            crisis={"level": "HIGH", "categories": [], "resources": [], "resources_version": "v1"},
+            degraded=["graph_error"],
+            agents=["safety", "chat"],
+            request_id="request-1",
         )
         assert response.response == "I'm here to help."
-        assert response.intent == "general_chat"
-        assert response.processing_time_ms == 150.5
-        assert "safety" in response.agents_used
+        assert response.turn_id == "turn-789"
+        assert response.crisis["level"] == "HIGH"
+        assert response.degraded == ["graph_error"]
+        assert "safety" in response.agents
+        assert response.request_id == "request-1"
 
 
 class TestSessionCreateRequest:
@@ -173,11 +173,11 @@ class TestChatMessageRequestValidation:
 
     def test_message_max_length(self) -> None:
         """Test message max length validation."""
-        long_message = "a" * 10001
+        long_message = "a" * 4001
+        assert ChatMessageRequest(message=long_message[:4000]).message == long_message[:4000]
         with pytest.raises(ValueError):
             ChatMessageRequest(
                 message=long_message,
-                user_id="user-123",
                 session_id="session-456",
             )
 
@@ -185,8 +185,6 @@ class TestChatMessageRequestValidation:
         """Test required fields validation."""
         with pytest.raises(ValueError):
             ChatMessageRequest(
-                message="Hello",
-                user_id="",
                 session_id="session-456",
             )
 
@@ -200,15 +198,14 @@ class TestAPIModelsEdgeCases:
             response="Default response",
             thread_id="thread-123",
             session_id="session-456",
-            intent="error",
-            intent_confidence=0.0,
-            safety_flags={},
-            processing_time_ms=0.0,
-            agents_used=[],
-            metadata={"error": "timeout"},
+            turn_id="turn-789",
+            crisis=None,
+            degraded=["internal_error"],
+            agents=[],
+            request_id="request-1",
         )
-        assert len(response.agents_used) == 0
-        assert response.metadata["error"] == "timeout"
+        assert len(response.agents) == 0
+        assert response.degraded == ["internal_error"]
 
     def test_session_response_empty_metadata(self) -> None:
         """Test session response with empty metadata."""
@@ -239,7 +236,6 @@ class TestAPIEndpointBehavior:
         """Test that chat request without thread_id still works."""
         request = ChatMessageRequest(
             message="Hello",
-            user_id="user-123",
             session_id="session-456",
             thread_id=None,
         )
@@ -251,22 +247,25 @@ class TestAPIEndpointBehavior:
             response="Test",
             thread_id="thread-123",
             session_id="session-456",
-            intent="general_chat",
-            intent_confidence=0.5,
-            safety_flags={},
-            processing_time_ms=100.0,
-            agents_used=["chat"],
+            turn_id="turn-789",
+            crisis=None,
+            degraded=[],
+            agents=["chat"],
+            request_id="request-1",
         )
         assert all([
             response.response,
             response.thread_id,
             response.session_id,
-            response.intent,
-            response.intent_confidence >= 0,
-            response.safety_flags is not None,
-            response.processing_time_ms >= 0,
-            response.agents_used is not None,
+            response.turn_id,
+            response.crisis is None,
+            response.degraded is not None,
+            response.agents is not None,
+            response.request_id,
         ])
+        assert set(response.model_dump()) == {
+            "response", "thread_id", "session_id", "turn_id", "crisis", "degraded", "agents", "request_id",
+        }
 
 
 class TestBatchProcessing:
@@ -275,9 +274,9 @@ class TestBatchProcessing:
     def test_batch_request_format(self) -> None:
         """Test batch request is list of ChatMessageRequest."""
         messages = [
-            ChatMessageRequest(message="Hello", user_id="user-1", session_id="session-1"),
-            ChatMessageRequest(message="Hi there", user_id="user-1", session_id="session-1"),
-            ChatMessageRequest(message="How are you?", user_id="user-1", session_id="session-1"),
+            ChatMessageRequest(message="Hello", session_id="session-1"),
+            ChatMessageRequest(message="Hi there", session_id="session-1"),
+            ChatMessageRequest(message="How are you?", session_id="session-1"),
         ]
         assert len(messages) == 3
         for msg in messages:
@@ -290,11 +289,11 @@ class TestBatchProcessing:
                 response=f"Response {i}",
                 thread_id=f"thread-{i}",
                 session_id="session-1",
-                intent="general_chat",
-                intent_confidence=0.5,
-                safety_flags={},
-                processing_time_ms=100.0,
-                agents_used=["chat"],
+                turn_id=f"turn-{i}",
+                crisis=None,
+                degraded=[],
+                agents=["chat"],
+                request_id="request-1",
             )
             for i in range(3)
         ]

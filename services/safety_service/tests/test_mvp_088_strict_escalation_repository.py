@@ -1,7 +1,9 @@
 """MVP-088: strict environments never keep crisis escalation records in process memory."""
 from __future__ import annotations
 
+import asyncio
 import importlib
+from functools import partial
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +12,8 @@ from services.safety_service.src.domain.escalation import (
     InMemoryEscalationRepository,
     PostgresEscalationRepository,
 )
+from solace_events import service_plane
+from solace_events.errors import EventPlaneConfigError
 from solace_infrastructure.runtime import StartupDependencyError
 
 
@@ -94,8 +98,6 @@ def adopted_dev_app(monkeypatch):
     publisher and bridge singletons are reset so this lifespan builds them on its own event loop.
     """
     monkeypatch.setenv("SAFETY_ENVIRONMENT", "development")
-    monkeypatch.setenv("SAFETY_KAFKA_ENABLED", "true")
-    monkeypatch.setenv("SAFETY_KAFKA_USE_MOCK", "true")
     monkeypatch.delenv("REDIS_URL", raising=False)
 
     async def _unreachable(*args, **kwargs):
@@ -103,8 +105,6 @@ def adopted_dev_app(monkeypatch):
 
     monkeypatch.setattr(
         "solace_infrastructure.database.connection_manager.ConnectionPoolManager.get_pool", _unreachable)
-    from functools import partial
-
     from solace_infrastructure.runtime import bootstrap
     monkeypatch.setattr(bootstrap, "start_service_event_plane",
                         partial(bootstrap.start_service_event_plane, use_mock=True))
@@ -117,7 +117,7 @@ def adopted_dev_app(monkeypatch):
     main = importlib.reload(main)
     from solace_security.middleware import AuthenticatedService, get_current_service
     main.app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
-        service_name="orchestrator-service", permissions=["safety:read", "safety:write"])
+        service_name="orchestrator-service", permissions=["service:read:safety"])
     try:
         yield main
     finally:
@@ -133,11 +133,14 @@ def test_ws_12_1_crisis_check_in_the_adopted_app_reaches_the_safety_outbox(adopt
     with TestClient(main.app) as client:
         runtime = main.app.state.runtime
         closers = [name for name, _ in runtime._shutdown_closers]
-        for name in ("safety_service", "event_publisher", "notification_bridge"):
+        for name in ("safety_service", "event_publisher", "notification_bridge", "safety_record_retry"):
             assert name in closers, f"{name} stop is not a runtime shutdown closer: {closers}"
-        # Stop order (reverse registration): bridge, publisher, service, then the runtime's own.
+        # Stop order (reverse registration): bridge, publisher, service, retry task, then the runtime's own. The
+        # service writes the open crisis records when it stops, so the event plane and the pool stop after it.
         assert closers.index("notification_bridge") > closers.index("event_publisher") > closers.index(
-            "safety_service")
+            "safety_service") > closers.index("safety_record_retry") > closers.index("event_plane")
+        assert "safety_record_retry" in runtime._background_tasks and client.get("/live").status_code == 200
+        assert main.app.state.event_publisher._plane is runtime.event_plane is not None
 
         bridge = main.app.state.notification_bridge
         kafka_bridge = bridge._bridge
@@ -197,8 +200,9 @@ def strict_composition(monkeypatch, request):
     bare_env, service_env = getattr(request, "param", ("production", "production"))
     monkeypatch.setenv("ENVIRONMENT", bare_env)
     monkeypatch.setenv("SAFETY_ENVIRONMENT", service_env)
-    monkeypatch.setenv("SAFETY_KAFKA_ENABLED", "true")
-    monkeypatch.delenv("SAFETY_KAFKA_USE_MOCK", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")  # the only LLM route a strict boot accepts (D-04)
+    monkeypatch.delenv("LLM_PHI_EGRESS_APPROVED", raising=False)
+    monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", secrets.token_hex(32))
     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
     monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
@@ -207,15 +211,24 @@ def strict_composition(monkeypatch, request):
     import services.safety_service.src.infrastructure.event_bridge as event_bridge
     import services.safety_service.src.main as main
     monkeypatch.setattr(events, "_publisher", None)
+    monkeypatch.setattr(service_plane, "_planes", {})
 
     stopped: list[str] = []
     checks: dict[str, bool] = {}
 
     class _Runtime:
-        pg_pool = object()
+        event_plane = object()
 
         def __init__(self) -> None:
+            self.pg_pool = composition.pg_pool
             self.closers: list = []
+
+        def register_background_task(self, name, task) -> None:
+            async def cancel() -> None:
+                task.cancel()
+                await asyncio.wait({task})
+
+            self.register_shutdown(name, cancel)
 
         def register_shutdown(self, name, closer) -> None:
             self.closers.append((name, closer))
@@ -234,7 +247,12 @@ def strict_composition(monkeypatch, request):
                 stopped.append(name)
 
     monkeypatch.setattr(main, "service_runtime", _service_runtime)
-    yield SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks)
+    composition = SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks, pg_pool=object())
+    yield composition
+
+
+# The closers of a boot that fails after the composition of the service: publisher, service, retry task, LLM client.
+_COMPOSED = ["event_publisher", "safety_service", "safety_record_retry", "llm_client"]
 
 
 @pytest.mark.parametrize("strict_composition", STRICT_CASES[1:], indirect=True)
@@ -255,7 +273,7 @@ def test_ws_12_1_strict_bridge_failure_stops_the_boot(strict_composition, monkey
     with pytest.raises(BrokerDownError):
         with TestClient(main.app):
             pass
-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
+    assert strict_composition.stopped == _COMPOSED
     assert main.EVENT_BRIDGE_CHECK not in strict_composition.checks
 
 
@@ -264,24 +282,78 @@ def test_ws_12_1_strict_mock_producer_fails_the_boot(strict_composition, monkeyp
     """WS121-CRI-1: a strict environment never runs the crisis bridge on a mock producer.
 
     A mock producer "publishes" crisis rows to an in-process list and marks them PUBLISHED, so
-    no human is paged and the rows are never redelivered. The boot must fail before the bridge
-    starts; the closers registered so far still run.
+    no human is paged and the rows are never redelivered. The event plane refuses it, and the
+    closers registered so far still run.
     """
-    monkeypatch.setenv("SAFETY_KAFKA_USE_MOCK", "true")
-    bridge_starts: list[dict] = []
-
-    async def _record(**kwargs):
-        bridge_starts.append(kwargs)
-        raise AssertionError("the crisis bridge must not start on a mock producer in strict")
-
-    monkeypatch.setattr(strict_composition.event_bridge, "initialize_notification_bridge", _record)
+    bridge = strict_composition.event_bridge
+    monkeypatch.setattr(bridge, "initialize_notification_bridge",
+                        partial(bridge.initialize_notification_bridge, use_mock=True))
     main = strict_composition.main
-    with pytest.raises(StartupDependencyError, match="mock Kafka producer is not allowed"):
+    with pytest.raises(EventPlaneConfigError, match="mock Kafka broker is not allowed"):
         with TestClient(main.app):
             pass
-    assert bridge_starts == []
-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
+    assert strict_composition.stopped == _COMPOSED
     assert main.EVENT_BRIDGE_CHECK not in strict_composition.checks
+
+
+@pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
+def test_ws_12_9_strict_bridge_gets_the_pool_and_no_mock_switch(strict_composition, monkeypatch):
+    """The bridge always starts, and a left-over ``SAFETY_KAFKA_*`` variable cannot switch it off or to a mock."""
+    monkeypatch.setenv("SAFETY_KAFKA_ENABLED", "false")
+    monkeypatch.setenv("SAFETY_KAFKA_USE_MOCK", "true")
+    starts: list[dict] = []
+
+    async def _record(**kwargs):
+        starts.append(kwargs)
+        raise ConnectionError("synthetic")
+
+    monkeypatch.setattr(strict_composition.event_bridge, "initialize_notification_bridge", _record)
+    with pytest.raises(ConnectionError):
+        with TestClient(strict_composition.main.app):
+            pass
+    assert starts == [{"postgres_pool": strict_composition.pg_pool}]
+
+
+@pytest.mark.parametrize("missing", ["pool", "broker"])
+@pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
+def test_ws_12_9_strict_event_plane_without_pool_or_broker_fails_the_boot(strict_composition, monkeypatch, missing):
+    """What ``_require_event_delivery_in_strict`` refused is refused by the event plane (its deleted guard test)."""
+    from solace_events.service_plane import start_service_event_plane
+
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "" if missing == "broker" else "kafka:9092")
+    pool = None if missing == "pool" else strict_composition.pg_pool
+    text = "Postgres pool is required" if missing == "pool" else "KAFKA_BOOTSTRAP_SERVERS is not set"
+    with pytest.raises(EventPlaneConfigError, match=text):
+        asyncio.run(start_service_event_plane("safety-service", pool=pool, strict=False))
+    monkeypatch.setattr(strict_composition.event_bridge, "initialize_notification_bridge",
+                        lambda postgres_pool: strict_composition.event_bridge.SafetyCrisisNotificationBridge(
+                            postgres_pool=pool))
+    with pytest.raises(EventPlaneConfigError, match=text):
+        with TestClient(strict_composition.main.app):
+            pass
+    assert strict_composition.stopped == _COMPOSED
+
+
+async def test_ws_12_9_the_retry_loop_survives_an_error(monkeypatch):
+    """A task that ends turns /live red, and the container restarts with the open crisis records in memory."""
+    import services.safety_service.src.main as main
+    monkeypatch.setattr(main, "RECORD_RETRY_INTERVAL_SECONDS", 0)
+    calls = []
+    enough = asyncio.Event()
+
+    class _Service:
+        def start_due_records(self):
+            calls.append(None)
+            if len(calls) == 3:
+                enough.set()
+            raise RuntimeError("synthetic")
+
+    task = asyncio.create_task(main._retry_records_forever(_Service()))
+    await asyncio.wait_for(enough.wait(), timeout=5)
+    assert not task.done()
+    task.cancel()
+    await asyncio.wait({task})
+    assert task.cancelled()
 
 
 @pytest.mark.parametrize("strict_composition", STRICT_CASES[1:], indirect=True)
@@ -303,7 +375,66 @@ def test_ws_12_1_strict_phi_encryption_failure_stops_the_boot(strict_composition
         with TestClient(strict_composition.main.app):
             pass
     assert bridge_starts == []
-    assert strict_composition.stopped == ["event_publisher", "safety_service"]
+    assert strict_composition.stopped == _COMPOSED
+
+
+@pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)
+def test_ws_12_6_strict_refuses_an_unsafe_llm_provider(strict_composition, monkeypatch):
+    """The LLM client gets safety's own environment: strict never sends a message through another route (D-04)."""
+    from services.shared.infrastructure import LLMConfigurationError
+    monkeypatch.setenv("LLM_PROVIDER", "portkey")
+    with pytest.raises(LLMConfigurationError, match="LLM_PROVIDER must be bedrock"):
+        with TestClient(strict_composition.main.app):
+            pass
+    assert strict_composition.stopped == []
+
+
+def test_ws_12_6_a_missing_llm_never_makes_the_service_unready(adopted_dev_app, monkeypatch):
+    """No LLM configured: the check is reported as non-critical and the detector runs on the lexicon alone."""
+    for name in ("LLM_PROVIDER", "LLM_PORTKEY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    main = adopted_dev_app
+    with TestClient(main.app) as client:
+        check = client.get("/ready").json()["checks"]["llm"]
+        assert (check["ok"], check["critical"]) == (False, False)
+        assert main.app.state.crisis_detector._llm_assessor is None
+
+
+def test_ws_12_6_the_lifespan_wires_an_available_llm_into_the_detector(adopted_dev_app, monkeypatch):
+    """With a client available, a message the lexicon calls neutral is raised by the model's answer."""
+    import json
+    from uuid import uuid4
+
+    import services.shared.infrastructure as shared
+
+    stopped = []
+
+    class _Client:
+        is_available = True
+
+        def __init__(self, settings):
+            self.settings = settings
+
+        async def initialize(self):
+            return None
+
+        async def readiness(self):
+            return True, "ok"
+
+        async def generate(self, **kwargs):
+            return json.dumps({"risk_level": "HIGH", "risk_score": 0.8, "confidence": 0.9, "risk_factors": []})
+
+        async def shutdown(self):
+            stopped.append(self.settings.service_environment)
+
+    monkeypatch.setattr(shared, "UnifiedLLMClient", _Client)
+    main = adopted_dev_app
+    with TestClient(main.app) as client:
+        response = client.post("/api/v1/safety/check", json={
+            "user_id": str(uuid4()), "content": "Thanks, that helps", "check_type": "pre_check"})
+        assert response.status_code == 200, response.text
+        assert response.json()["crisis_level"] == "HIGH" and response.json()["is_safe"] is False
+    assert stopped == ["development"]
 
 
 def test_mvp_088_blank_service_env_under_strict_bare_env_requires_pool(monkeypatch):

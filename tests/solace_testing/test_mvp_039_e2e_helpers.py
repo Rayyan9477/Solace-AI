@@ -81,6 +81,14 @@ def test_mvp_039_kafka_lag_reads_the_table_from_stdout_whatever_stderr_says(noti
     assert calls[0][:3] == ("exec", "-T", "kafka") and calls[0][-2:] == ("--group", "g")
 
 
+def test_mvp_039_kafka_lag_does_not_take_the_heap_of_the_broker():
+    # a second JVM with the broker's 512m does not fit the memory limit of the container
+    stack, calls = _stack_with_kafka_output(TABLE, "")
+    stack.kafka_lag("g")
+    (args,) = calls
+    assert args[3:6] == ("env", "KAFKA_HEAP_OPTS=-Xms32m -Xmx96m", "kafka-consumer-groups")
+
+
 @pytest.mark.parametrize("notice", NOTICES)
 def test_mvp_039_a_notice_after_the_table_is_not_a_row(notice):
     assert e2e.parse_consumer_groups_describe(TABLE + notice + "\n") == {"t1": 2}
@@ -589,6 +597,17 @@ def test_mvp_039_call_script_makes_one_request_and_reports_status_and_body(echo_
     assert json.loads(result.json["body"]) == {"message": "hi \"there\" 'x' $HOME"} and result.json["ct"] == "application/json"
     teapot = e2e._parse_call_output(_run_call(e2e._call_argv(echo_port, "GET", "/teapot", timeout=5)).stdout)
     assert teapot.status == 418 and teapot.json["method"] == "GET"
+
+
+async def test_mvp_039_edge_posts_a_form_as_a_browser_does(echo_port):
+    stack, _ = _stack_with_kafka_output("", "")
+    stack.edge_url = f"http://127.0.0.1:{echo_port}"
+    seen = (await stack.edge("POST", "/ack/t", data={"level": "HIGH", "note": "a b&c"})).json()
+    assert seen["ct"] == "application/x-www-form-urlencoded" and seen["body"] == "level=HIGH&note=a+b%26c"
+    seen = (await stack.edge("POST", "/chat", json={"message": "hi"})).json()
+    assert seen["ct"] == "application/json" and json.loads(seen["body"]) == {"message": "hi"}
+    seen = (await stack.edge("POST", "/ack/t")).json()
+    assert (seen["ct"], seen["body"]) == (None, "")
 
 
 def test_mvp_039_call_script_reports_a_refused_connection(echo_port):

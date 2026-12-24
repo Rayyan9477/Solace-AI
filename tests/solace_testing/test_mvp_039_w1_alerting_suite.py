@@ -372,19 +372,8 @@ async def test_mvp_039_the_quiet_wait_is_longer_than_the_hold_of_each_alert(suit
 # --------------------------------------------------------------------------------------------------- the manifest
 
 
-def test_mvp_039_alerting_entries_pin_the_observed_hop_and_cause():
-    """Observed by WS-05.9 in a dev and a strict run. Any other failure at the hop, above all a lost Alertmanager, must
-    FAIL instead of reading XFAIL."""
+def test_mvp_039_no_alerting_test_has_a_manifest_entry():
+    """W1 delivers the chat, the pager and the metrics, so every alert mail must arrive (WS-05.F2)."""
     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
-    found = {e.test_id.rsplit("::", 1)[1]: e for e in entries if "::" in e.test_id and "test_w1_crisis_alerting.py" in e.test_id}
-    # The dead-letter alert passes in both profiles since WS-13.8, so an entry for it would read as an early pass.
-    assert set(found) == set(SUITE_TESTS) - {"test_dlq_unresolved_alert_reaches_the_ops_mailbox"}
-    hop_name, cause = "rest_crisis_object", "AssertionError: chat: HTTP 422\nassert 422 == 200"
-    for name, entry in found.items():
-        assert (entry.expected_failing_hop, entry.profiles, entry.target_wave) == (hop_name, ("dev", "strict"), 1), name
-        assert entry.cause and entry.cause_matches(cause), name
-        assert "WS-" in entry.reason, name
-        for other in ("AssertionError: chat: HTTP 500\nassert 500 == 200", "ConnectError: connection refused",
-                      "AssertionError: an alert mail holds an address",
-                      "ComposeError: docker compose exec -T kafka exited 1"):
-            assert not entry.cause_matches(other), (name, other)
+    nodeids = [f"tests/e2e/test_w1_crisis_alerting.py::{name}" for name in SUITE_TESTS]
+    assert [e.test_id for e in entries if any(e.matches(nodeid) for nodeid in nodeids)] == []

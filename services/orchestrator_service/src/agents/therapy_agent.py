@@ -10,9 +10,11 @@ from typing import Any
 from uuid import UUID, uuid4
 import httpx
 import structlog
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_security.service_auth import service_auth_headers
 
+from ..events import session_uuid
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
@@ -20,6 +22,8 @@ from ..langgraph.state_schema import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_THERAPY_SERVICE = "therapy-service"
 
 
 class SessionPhase(str, Enum):
@@ -57,7 +61,11 @@ class TechniqueCategory(str, Enum):
 
 class TherapyAgentSettings(BaseSettings):
     """Configuration for the therapy agent."""
-    service_url: str = Field(default="http://localhost:8006")
+    # The peer URL that every service reads; the agent's own prefix does not apply to it.
+    service_url: str = Field(
+        default="http://localhost:8006",
+        validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
+    )
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=5)
     fallback_on_service_error: bool = Field(default=True)
@@ -155,10 +163,11 @@ class TherapyServiceClient:
             "message": message,
             "conversation_history": conversation_history,
         }
+        headers = await service_auth_headers(_THERAPY_SERVICE, on_behalf_of=user_id)
         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
             for attempt in range(self._settings.max_retries + 1):
                 try:
-                    response = await client.post(url, json=payload)
+                    response = await client.post(url, json=payload, headers=headers)
                     response.raise_for_status()
                     return TherapyResponse.from_dict(response.json())
                 except httpx.HTTPStatusError as e:
@@ -180,11 +189,12 @@ class TherapyServiceClient:
         raise RuntimeError("Therapy service request failed after retries")
 
     async def get_techniques(self, modality: str | None = None) -> list[TechniqueDTO]:
-        """Get available therapeutic techniques."""
+        """Get available therapeutic techniques. No user is involved, so the token names none."""
         url = f"{self._base_url}/api/v1/therapy/techniques"
         params = {"modality": modality} if modality else {}
+        headers = await service_auth_headers(_THERAPY_SERVICE)
         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            response = await client.get(url, params=params)
+            response = await client.get(url, params=params, headers=headers)
             response.raise_for_status()
             data = response.json()
             return [TechniqueDTO.from_dict(t) for t in data.get("techniques", [])]
@@ -214,7 +224,7 @@ class TherapyAgent:
         """
         self._session_count += 1
         user_id = state.get("user_id", "")
-        session_id = state.get("session_id", "")
+        session_id = str(session_uuid(str(state.get("session_id", ""))))
         message = state.get("current_message", "")
         messages = state.get("messages", [])
         intent = state.get("intent", "general_chat")

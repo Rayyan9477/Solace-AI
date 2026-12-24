@@ -6,8 +6,8 @@ environment (staging or production) refuses to start: an escalation held in proc
 lost on a restart, and an escalated crisis must stay visible to a human. Development and test
 fall back to ``InMemoryEscalationRepository`` with one WARNING.
 
-``build_crisis_detector`` holds today's detector composition unchanged (it still reads
-``config.crisis_detection``); WS-12.6 corrects the threshold mapping test-first.
+``build_crisis_detector`` loads the crisis lexicon, so a broken lexicon stops the start-up instead of
+failing on a crisis message, and takes every threshold from ``CrisisDetectorSettings`` (MVP-083).
 """
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from solace_clinical.lexicon import load_lexicon
 from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
 
-from ..config import SafetyConfig, get_safety_config
 from .crisis_detector import CrisisDetector, CrisisDetectorSettings
 from .escalation import (
     EscalationRepository,
@@ -67,22 +67,20 @@ def build_escalation_repository(
 
 
 def build_crisis_detector(
-    config: SafetyConfig | None = None, *, llm_assessor: Any | None = None
+    *, llm_assessor: Any | None = None, settings: CrisisDetectorSettings | None = None
 ) -> CrisisDetector:
-    """The crisis detector, configured from the centralized ``SafetyConfig`` (M-06).
+    """The crisis detector on the shared lexicon (WS-12.6).
 
     Args:
-        config: The safety configuration; ``get_safety_config()`` when None.
-        llm_assessor: Passed to ``CrisisDetector``; None keeps its own default assessor.
+        llm_assessor: The LLM signal; None means the lexicon decides without it.
+        settings: Thresholds and crisis watch; ``CrisisDetectorSettings()`` (``CRISIS_*``) when None.
+
+    Raises:
+        LexiconError: the crisis lexicon file cannot be used.
+        ValidationError: a ``CRISIS_*`` setting is out of range or the thresholds are not ordered.
     """
-    safety_config = config if config is not None else get_safety_config()
-    return CrisisDetector(
-        CrisisDetectorSettings(
-            **{k: v for k, v in safety_config.crisis_detection.model_dump().items()
-               if k in CrisisDetectorSettings.model_fields},
-        ),
-        llm_assessor=llm_assessor,
-    )
+    load_lexicon()
+    return CrisisDetector(settings, llm_assessor=llm_assessor)
 
 
 __all__ = [

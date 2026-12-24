@@ -1,6 +1,6 @@
 """REV-01 (Sprint A.2): end-to-end crisis event flow over a mocked broker.
 
-Detection -> local SafetyEventPublisher -> KafkaEventBridge -> outbox -> poller
+Detection -> SafetyEventPublisher -> outbox of the service event plane -> poller
 drain -> mock Kafka producer. This is the A.2 acceptance path: it guards that
 SafetyService, once given an event publisher, actually delivers
 ``safety.crisis.detected`` to the bus (the wiring main.py must perform).
@@ -24,18 +24,17 @@ from services.safety_service.src.domain.service import (
     SafetyService,
     SafetyServiceSettings,
 )
-from services.safety_service.src.events import EventType, SafetyEventPublisher
-from services.safety_service.src.infrastructure.event_bridge import KafkaEventBridge
+from services.safety_service.src.events import SafetyEventPublisher
+from solace_events import service_plane
+from solace_events.service_plane import start_service_event_plane
 
 
 @pytest.mark.asyncio
-async def test_crisis_detection_publishes_to_bus() -> None:
+async def test_crisis_detection_publishes_to_bus(monkeypatch) -> None:
+    monkeypatch.setattr(service_plane, "_planes", {})  # no plane of another test
+    plane = await start_service_event_plane("safety-service", pool=None, strict=False, use_mock=True)
     publisher = SafetyEventPublisher()
     await publisher.start()
-
-    bridge = KafkaEventBridge(use_mock=True)
-    await bridge.start()
-    publisher.register_handler(EventType.CRISIS_DETECTED, bridge)
 
     service = SafetyService(
         settings=SafetyServiceSettings(),
@@ -57,7 +56,8 @@ async def test_crisis_detection_publishes_to_bus() -> None:
 
         messages: list = []
         for _ in range(60):
-            messages = bridge._publisher._producer.get_messages()
+            messages = [m for m in plane.publisher._producer.get_messages()
+                        if m[2]["event_type"] == "safety.crisis.detected"]
             if messages:
                 break
             await asyncio.sleep(0.05)
@@ -69,5 +69,5 @@ async def test_crisis_detection_publishes_to_bus() -> None:
         topics = [t for t, _k, _v in messages]
         assert any("crisis" in t.lower() or "safety" in t.lower() for t in topics), topics
     finally:
-        await bridge.stop()
         await publisher.stop()
+        await plane.stop()

@@ -5,14 +5,17 @@ import pytest
 from uuid import uuid4
 from unittest.mock import AsyncMock, Mock, patch
 
+from services.orchestrator_service.src.events import session_uuid
 from services.orchestrator_service.src.langgraph.memory_node import MemoryRetrievalNode, MemoryNodeSettings, memory_retrieval_node
 from services.orchestrator_service.src.langgraph.state_schema import create_initial_state, OrchestratorState, ProcessingPhase
 
 
 @pytest.fixture
 def mock_memory_client():
-    """Mock Memory Service Client."""
-    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock:
+    """Mock Memory Service Client, and the service token that the node asks for."""
+    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock, \
+            patch("services.orchestrator_service.src.langgraph.memory_node.service_auth_headers",
+                  AsyncMock(return_value={"Authorization": "Bearer obo-test"})):
         client_instance = AsyncMock()
         mock.return_value = client_instance
         yield client_instance
@@ -205,3 +208,16 @@ class TestMemoryRetrievalNode:
         # Should fallback due to error
         assert result["memory_context"]["fallback_mode"] is True
         assert result["agent_results"][0]["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_client_session_id_is_mapped(self, mock_memory_client, sample_state, sample_memory_response):
+        """A session id that is no UUID maps through session_uuid; only the user id must be one."""
+        mock_memory_client.assemble_context.return_value = Mock(success=True, data=sample_memory_response)
+        node = MemoryRetrievalNode(settings=MemoryNodeSettings(enable_retrieval=True))
+
+        result = await node.process({**sample_state, "session_id": "also-invalid"})
+
+        assert result["assembled_context"] == sample_memory_response["assembled_context"]
+        sent = mock_memory_client.assemble_context.await_args.kwargs
+        assert sent["session_id"] == session_uuid("also-invalid")
+        assert sent["headers"] == {"Authorization": "Bearer obo-test"}

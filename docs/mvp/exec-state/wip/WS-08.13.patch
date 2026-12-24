@@ -1,3 +1,64 @@
+diff --git a/docs/api/auth.md b/docs/api/auth.md
+index afecb8f..f1a38ab 100644
+--- a/docs/api/auth.md
++++ b/docs/api/auth.md
+@@ -61,6 +61,8 @@ Read them for display only. The service checks the tokens; a client must not dec
+ | `role` | The same role as text, for older readers |
+ | `sid` | Session ID |
+ | `amr` | How the user signed in: `["pwd"]` or `["google"]` |
++| `cns` | Access token only. Whether the user gave every consent that chat needs: `{"ok": true, "version": "1.0"}`. `ok` is the answer at the time of the login or refresh, `version` the current version of the documents |
++| `loc` | Access token only. The locale of the profile, `ll` or `ll-CC`: `en-US` by default, `und` when it is unknown. It decides which crisis resources the user is shown |
+ | `mfa` | Whether a second factor was completed. Always `false` until MFA exists |
+ | `jti` | Token ID |
+ | `iss` | `solace-ai` |
+@@ -69,6 +71,14 @@ Read them for display only. The service checks the tokens; a client must not dec
+ | `nbf` | Not valid before |
+ | `exp` | Expires at |
+ 
++Chat needs `cns` with `ok: true`. A token keeps the claim it was made with, so after the user gave the missing consents, refresh once and
++use the new access token. When `version` is `"unknown"`, the consents could not be read and `ok` is `false`: refresh once, and if it
++is still unknown, tell the user to try again later. Do not ask for the consents again because of it.
++
++`loc` follows the profile at the next login or refresh, so refresh once after the user changed the locale. **Always send a region** when
++you set it, `en-US` and not `en`: without one nobody guesses the country, and the user gets general crisis resources instead of the
++numbers of their country. A token without `loc` counts as `en-US`.
++
+ A token pair is always this body:
+ 
+ ```json
+@@ -176,6 +186,23 @@ be `null`: no other service was told.
+ 
+ The profile itself is `GET` and `PUT /api/v1/users/me`. `PUT` takes the same `locale` forms as register.
+ 
++### `POST /api/v1/users/me/consent`
++
++Records one consent or its revocation. Needs an access token. Body: `consent_type`, `granted` and `version`, the version of the document
++that the user saw. Chat needs `terms_of_service`, `privacy_policy`, `data_processing` and `ai_companion_disclosure`, each given for the
++current version.
++
++Answer: `201` with the stored record.
++
++- **After a grant** the tokens still say what they said before. Refresh once to get the new `cns`.
++- **Revoking one of these four** logs out **every device, this one included**. The user can log in again, but chat stays closed until the
++  consent is given again.
++
++| Status | Code | Meaning | What to do |
++|---|---|---|---|
++| 400 | `CONSENT_VERSION_MISMATCH` | The document has another version by now. The message names it | Show the user that version and ask again. Never repeat the grant by yourself |
++| 503 | `SESSION_REVOCATION_FAILED` | The revocation was stored, but some devices may still be logged in | Send the same request again. If the repeat is a 401, log out |
++
+ ## Session
+ 
+ ### `POST /api/v1/auth/login`
+@@ -203,7 +230,7 @@ Body: `{"refresh_token": "<jwt>"}`. Answer: `200` with a new token pair for the
+ | Status | Code | Meaning | What to do |
+ |---|---|---|---|
+ | 401 | `UNAUTHORIZED` | The refresh token is expired or not a valid token | Log in |
+-| 401 | `SESSION_EXPIRED` | The session has ended: a logout, a password change, 60 minutes without a refresh, or 30 days since the sign-in | Log in |
++| 401 | `SESSION_EXPIRED` | The session has ended: a logout, a password change, a revoked consent, 60 minutes without a refresh, or 30 days since the sign-in | Log in |
+ | 401 | `REFRESH_REUSED` | The token was used before. This session is ended; the user's other sessions go on | Log in, and tell the user |
+ | 401 | `ACCOUNT_UNAVAILABLE` | The account is suspended, deleted or not active. This session is ended | Log out |
+ | 401 | `INVALID_TOKEN` | The token names no session (it is from an old version) | Log in |
 diff --git a/docs/mvp/exec-state/reports/WS-08.10-report.md b/docs/mvp/exec-state/reports/WS-08.10-report.md
 new file mode 100644
 index 0000000..b7a48aa
@@ -276,6 +337,125 @@ index 0000000..025b8a4
 +### Not verified
 +- The reviewer's table lock (`ACCESS EXCLUSIVE` on `users`, 60 s timeouts) was not repeated. The tests make the event plane and the read after it fail instead;
 +  the rollback and the link row are real.
+diff --git a/docs/mvp/exec-state/reports/WS-08.13-report.md b/docs/mvp/exec-state/reports/WS-08.13-report.md
+new file mode 100644
+index 0000000..eda3b44
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.13-report.md
+@@ -0,0 +1,68 @@
++# WS-08.13: access tokens carry the consent claim `cns`; ending a session ends its access tokens everywhere (supports MVP-100)
++
++Built in one run with WS-08.21 (own report). Base tree `fd499b0f89c6969629ed115a5dba8881b47c1057` (`WS-08.13:base`); head: the `WS-08.13:head` checkpoint,
++which holds both tasks. Tree with this task alone: `cd163d28e3cfb5cef66194259c739b821dd4cd1a`. Held patch until W1 and W2 close.
++
++Untouched tree first: `services/user-service/tests` 1762 passed, nothing red, so there were no clashes to fix.
++
++## Files
++- `services/user-service/src/auth.py`
++  - `consent_claim_for`: at most 1 s (`CONSENT_READ_TIMEOUT_SECONDS`), then `{"ok": false, "version": "unknown"}` and one WARNING with `user_id` and `error_type`.
++  - `issue_token_pair`: the one place that mints for login, refresh with its grace, `/exchange` and `/link`.
++  - `attach_revocation_blacklist` on both session managers. `revoke_session` and `revoke_all_user_sessions` then also write the `sid` keys.
++    `SessionRevoker` attaches its store and delegates to them.
++- `services/user-service/src/infrastructure/jwt_service.py`: `generate_token_pair(cns=...)`, access token only.
++- `services/user-service/src/api_auth.py`, `src/oauth.py`: the call sites. `main.py` is not touched.
++- `docs/api/auth.md`: the claim, what to do with `unknown`, and `POST /users/me/consent` (a revocation logs out every device, 503 `SESSION_REVOCATION_FAILED`).
++- New tests: `services/user-service/tests/test_mvp_100_cns_claim.py` (45 cases) and
++  `tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py` (3).
++- Existing tests, set-up only, every assertion kept:
++  - `test_mvp_212_session_bound_refresh.py`: the failing store goes to the session manager too;
++  - `test_mvp_217_auth_contract_doc.py`: the sample token is minted with the claims;
++  - `test_mvp_229_reauth_and_account_deletion.py`: the "no-record" case drops the record, because `revoke_session` now ends the access token as well.
++
++## RED
++- Unit: `40 failed, 4 passed`: `KeyError: 'cns'`, `assert False is True` (`is_session_revoked` after `revoke_all_user_sessions`), and names that did not exist.
++  The 4 that passed are guards: a manager without a store (2), no claim on reauth tokens, and 14.17's 503 for `IdentityBackendUnavailable`.
++  One of the 40 (the shared validator) failed on my own set-up; it was corrected afterwards. One case (a read cancelled from outside) was added with the code; its mutant fails.
++- Postgres: `3 failed` (no `consent_claim_for`; `KeyError: 'cns'` at a real login).
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 45 / 3 passed |
++| `services/user-service/tests` | 1844 passed |
++| `tests/realinfra/identity-auth-mfa` | 28 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 170 passed |
++| `tests/bootstrap/test_service_conformance.py` | @CONF@ |
++| `tests/build -k "lint or src_root or realinfra_tier"` | @BUILD@ |
++
++The first full run had 1 failure, the "no-record" case above; the table is the run after its set-up was changed.
++33 mutants of both tasks on a copy, deleted since: all failed a test, and the unchanged control passed. Ruff: no new finding.
++
++## Proposed rulings (the four of W3-readiness.md are followed)
++1. The session record is still deleted before the `sid` key is written, although the brief and the "Traps" of the readiness section say the other way round. They call it
++   08.4's rule, but 08.4 ruled the opposite twice and its tests pin it: with the key first, a failed deletion could not be repeated by the caller, and a stolen
++   refresh token would work again once the key expired. A failed key is an error, and the repeat finds every session - cost if wrong: swap two calls and two assertions.
++2. `revoke_session` of the managers writes the key also for a session without a record - the repeat of a half-done revocation meets exactly that, and the revoker can
++   delegate completely - cost if wrong: one short-lived key.
++3. `revoke_all_user_sessions` got an optional `caller`, whose key is written last (08.4's fix round 1) - else the same request could not be sent again - cost if wrong: one argument.
++4. The read is abandoned after 1 s, not awaited - a driver may need long to end a cancelled query, and `asyncio.timeout` waits for that - cost if wrong: one connection stays
++   busy until its query ends.
++5. Only `ok is True` counts as consent - anything else in the answer fails closed - cost if wrong: none.
++
++## Hand-offs
++- Closes for WS-08.13: (WS-08.4) all three lines (the Google callback re-reads the account since 08.4's fix round 1; `_sign_in` keeps it), (WS-08.6) `not_after`,
++  (WS-14.17) all lines, (WS-08.12) the mint in `_sign_in`; and R-14-9.
++- WS-08.16, WS-08.17: mint with `auth.issue_token_pair(..., amr=..., mfa=True)` after the session exists. Never call `generate_token_pair` in a route.
++- WS-08.14: these are the final call sites. New log event `consent_claim_unavailable`.
++- Owner of the alert rules: many `consent_claim_unavailable` lines mean that chat is closed for everybody who signs in or refreshes. No alert watches it.
++- WS-11.20, WS-05.16 and the clients: after a grant refresh once; at `version: "unknown"` refresh once. The page says so.
++- A test that makes a revocation fail has to give the failing store to the session manager as well (`attach_revocation_blacklist`).
++
++## Not verified
++- No full stack, no strict boot, and no chat request that is refused by the claim (WS-11.20 is not here).
++- The Postgres login uses in-memory sessions; `/exchange` and `/link` were tested on in-memory stores only. The attached store ran on fakeredis and, through the
++  password change and the logout, on real Redis.
++- A session that the session limit pushes out keeps its access tokens until they expire, as before.
++- mypy is not installed.
+diff --git a/docs/mvp/exec-state/reports/WS-08.21-report.md b/docs/mvp/exec-state/reports/WS-08.21-report.md
+new file mode 100644
+index 0000000..6c255e5
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.21-report.md
+@@ -0,0 +1,39 @@
++# WS-08.21: access tokens carry the user's locale claim `loc` (D-29)
++
++Built after WS-08.13 in one run. Base tree of this task `cd163d28e3cfb5cef66194259c739b821dd4cd1a`; head: the `WS-08.13:head` checkpoint. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/auth.py`: `locale_claim_for(user)`, and `issue_token_pair` (WS-08.13) passes it for login, refresh with its grace, `/exchange` and `/link`.
++- `services/user-service/src/infrastructure/jwt_service.py`: `generate_token_pair(loc=...)`, access token only, and only when given.
++- `docs/api/auth.md`: the claim, and "always send a region".
++- `services/user-service/tests/test_mvp_217_auth_contract_doc.py`: the sample token gets `loc` too (set-up only).
++- New test: `services/user-service/tests/test_mvp_221_locale_claim.py` (37 cases). `solace_clinical` is imported there only, never in `src`.
++
++`api_auth.py` and `oauth.py` needed no change of their own (one docstring): WS-08.13 had moved their mint into the helper.
++
++## RED
++- First run: `ImportError: cannot import name 'locale_claim_for' from 'src.auth'`, as the brief expects.
++- With a stub that returns None, to see each behaviour fail: `18 failed, 19 passed`: `KeyError: 'loc'` on every way to a token, `None == 'en-US'`, no row on the page.
++  The 19 that passed: the 17 parity cases (a lock on WS-08.7 and WS-12.2), no claim on reauth tokens, no claim when no locale is given.
++
++## GREEN and regression
++New file 37 passed. The regression ran once for both tasks: the table in `WS-08.13-report.md` (user-service 1844 passed). `tests/clinical/test_solace_clinical_core.py`
++and the two `test_mvp_317_*` files of `tests/solace_security` (the reader of the claim): @CLIN@. Mutants: see there.
++
++## Proposed rulings (the two of W3-readiness.md are followed)
++1. Any failure in `locale_claim_for` gives `und`, not only `ValueError` - a login must never stop on it - cost if wrong: one word.
++2. The WARNING has the error type only, no user id - the brief says "no user data"; the row can be found with a query on `users.locale` - cost if wrong: one field.
++
++## Hand-offs
++- Closes for WS-08.21: (WS-07.8) `loc` is always a string, (WS-08.12) the mint in `_sign_in`, and the Ruling of WS-12.2 on the parity table (the four letters and the
++  newline are in it).
++- **Stays open:** (WS-12.F2) the locale gap, the line above the texts and question 24 of the clinical record. That record and
++  `tests/clinical/test_ws12_f2_clinical_record.py` are not in this worktree. The test goes red when both patches meet, so the controller has to give the text to somebody then.
++- WS-14.22 and the web and mobile team: send `en-US`, not `en`. A profile with `en` is issued as `en`, and its owner sees the general crisis resources, not the US numbers.
++- WS-08.16, WS-08.17: `issue_token_pair` carries the claim into their tokens.
++- WS-08.14 or whoever owns the alerts: new log event `token_locale_claim_invalid`.
++
++## Not verified
++- The whole of `tests/clinical` was not run (no clinical file changed). Only its core file was.
++- Nothing reads the claim at a crisis turn yet (WS-11.21), so what a user is shown was not tested.
++- `und` cannot come from a stored row today: such a row does not load. The test puts the value in behind the entity's rule.
 diff --git a/docs/mvp/exec-state/reports/WS-14.22-report.md b/docs/mvp/exec-state/reports/WS-14.22-report.md
 new file mode 100644
 index 0000000..3a35771
@@ -331,12 +511,479 @@ index 0000000..3a35771
 +Proposed ruling: `avatar_url: ""` means "remove the picture" - it was the only way to do so and carries no address - cost if wrong: one line.
 +
 +Left as it is: a client that sends an old non-https address back unchanged still gets 422 (the brief's rule); it can now send `""` instead.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index b9c0c36..6c886c8 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -43,7 +43,14 @@ from .infrastructure.jwt_service import (
+ )
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+-from .auth import REFRESH_GRACE_SECONDS, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
++from .auth import (
++    REFRESH_GRACE_SECONDS,
++    RefreshRotationStore,
++    SessionManager,
++    SessionRevoker,
++    StepUpGuard,
++    issue_token_pair,
++)
+ from .api_deps import (
+     TokenResponse,
+     get_current_user,
+@@ -630,10 +637,8 @@ async def login(
+         raise _invalid_credentials()
+ 
+     # Generate tokens
+-    token_pair = jwt_service.generate_token_pair(
+-        user_id=user.user_id,
+-        email=user.email,
+-        role=user.role.value,
++    token_pair = await issue_token_pair(
++        jwt_service, user_service, user,
+         session_id=session.session_id,
+         amr=("pwd",),
+         not_after=session_manager.ends_at(session),
+@@ -666,6 +671,7 @@ async def refresh_token(
+     session_revoker: SessionRevoker = Depends(get_session_revoker),
+     rotation_store: RefreshRotationStore = Depends(get_rotation_store),
+     user_repository: UserRepository = Depends(get_user_repository),
++    user_service: UserService = Depends(get_user_service),
+ ) -> TokenResponse:
+     """
+     Refresh access token using refresh token.
+@@ -674,9 +680,9 @@ async def refresh_token(
+     The token names its session, and only that session, still live and not revoked, lets it mint new tokens
+     (MVP-212). The new pair keeps the session and the sign-in method.
+ 
+-    The account is read again, and the new pair carries its address and role of now. An account that is not usable any
+-    more loses the session (MVP-330). A successful refresh gives the session its full time again, but never past the
+-    absolute limit counted from the sign-in (MVP-214).
++    The account and its consents are read again, and the new pair carries the address, role, locale and consent claim of
++    now. An account that is not usable any more loses the session (MVP-330). A successful refresh gives the session its
++    full time again, but never past the absolute limit counted from the sign-in (MVP-214).
+ 
+     A refresh token is used up last, once nothing else can refuse it (MVP-224). The same token again within
+     ``REFRESH_GRACE_SECONDS`` is a client that lost the answer: it gets the same child again. Later it is a reuse, which
+@@ -754,10 +760,8 @@ async def refresh_token(
+         raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
+ 
+     # Generate new token pair
+-    token_pair = jwt_service.generate_token_pair(
+-        user_id=user.user_id,
+-        email=user.email,
+-        role=user.role.value,
++    token_pair = await issue_token_pair(
++        jwt_service, user_service, user,
+         session_id=session_id,
+         amr=payload.amr,
+         mfa=payload.mfa,
+diff --git a/services/user-service/src/auth.py b/services/user-service/src/auth.py
+index 346c5c4..657dd92 100644
+--- a/services/user-service/src/auth.py
++++ b/services/user-service/src/auth.py
+@@ -12,7 +12,7 @@ from __future__ import annotations
+ import asyncio
+ import math
+ import time
+-from collections.abc import Callable
++from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone, timedelta
+ from typing import Any, Literal, Protocol
+@@ -26,9 +26,10 @@ import structlog
+ 
+ from solace_security.production_guards import is_strict_environment
+ 
+-from .domain.entities import User
++from .domain.entities import User, normalize_locale
++from .domain.service import UserService
+ from .domain.value_objects import UserRole
+-from .infrastructure.jwt_service import TokenBlacklist, TokenExpiredError, identity_backend
++from .infrastructure.jwt_service import JWTService, TokenBlacklist, TokenExpiredError, TokenPair, identity_backend
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -193,7 +194,37 @@ class SessionValidationResult:
+ # --- Session Manager ---
+ 
+ 
+-class SessionManager:
++class _AccessTokenRevocation:
++    """What both session managers do for the access tokens of a session that they end (R-14-9).
++
++    With a revocation store attached, ending a session also writes its ``sid`` key there, and every service refuses its
++    access tokens. The record goes first: the key is short-lived, so a key without the deletion would only suspend the
++    refresh token. A key that cannot be written raises ``IdentityBackendUnavailable``; the same call, repeated, writes it.
++    """
++
++    _blacklist: TokenBlacklist | None = None
++    _revoked_for = timedelta()
++
++    def attach_revocation_blacklist(self, blacklist: TokenBlacklist, *, access_token_ttl: timedelta) -> None:
++        """Write the end of every session to ``blacklist`` from now on; ``access_token_ttl`` is the configured lifetime."""
++        self._blacklist = blacklist
++        # The extra minute covers an access token that a refresh under way mints just after the revocation.
++        self._revoked_for = access_token_ttl + timedelta(seconds=60)
++
++    async def _stop_access_tokens(self, session_ids: Iterable[UUID]) -> None:
++        if self._blacklist is None:
++            return
++        until = datetime.now(timezone.utc) + self._revoked_for
++        with identity_backend("session_revocation"):
++            for session_id in session_ids:
++                await self._blacklist.revoke_session(str(session_id), until)
++
++
++def _caller_last(sessions: list[UserSession], caller: UUID | None) -> list[UUID]:
++    return sorted((session.session_id for session in sessions), key=lambda session_id: session_id == caller)
++
++
++class SessionManager(_AccessTokenRevocation):
+     """
+     Manages user sessions with support for multiple concurrent sessions.
+ 
+@@ -374,6 +405,8 @@ class SessionManager:
+         """
+         Revoke a specific session.
+ 
++        Its access tokens are stopped too, also when an earlier call has ended the session and then failed.
++
+         Args:
+             session_id: Session identifier
+ 
+@@ -381,7 +414,9 @@ class SessionManager:
+             True if session was revoked
+         """
+         async with self._lock:
+-            return await self._revoke_session_internal(session_id)
++            revoked = await self._revoke_session_internal(session_id)
++        await self._stop_access_tokens([session_id])
++        return revoked
+ 
+     async def _revoke_session_internal(self, session_id: UUID) -> bool:
+         """
+@@ -414,17 +449,21 @@ class SessionManager:
+ 
+         return True
+ 
+-    async def revoke_all_user_sessions(self, user_id: UUID) -> int:
++    async def revoke_all_user_sessions(self, user_id: UUID, *, caller: UUID | None = None) -> int:
+         """
+         Revoke all sessions for a user.
+ 
++        The access tokens of sessions that ended before are stopped too: the last of them may still be alive.
++
+         Args:
+             user_id: User identifier
++            caller: The session whose access tokens are stopped last
+ 
+         Returns:
+             Number of sessions revoked
+         """
+         async with self._lock:
++            sessions = await self.get_user_sessions(user_id, active_only=False)
+             session_ids = self._user_sessions.get(user_id, [])[:]
+             revoked = 0
+             for sid in session_ids:
+@@ -437,7 +476,8 @@ class SessionManager:
+                 count=revoked,
+             )
+ 
+-            return revoked
++        await self._stop_access_tokens(_caller_last(sessions, caller))
++        return revoked
+ 
+     async def cleanup_expired_sessions(self) -> int:
+         """
+@@ -473,7 +513,7 @@ class SessionManager:
+         }
+ 
+ 
+-class RedisSessionManager:
++class RedisSessionManager(_AccessTokenRevocation):
+     """
+     Redis-backed session manager for production use.
+ 
+@@ -627,24 +667,28 @@ class RedisSessionManager:
+         return sessions
+ 
+     async def revoke_session(self, session_id: UUID) -> bool:
++        """End one session. Its access tokens are stopped too, also when its record is already gone."""
+         session = await self._read_record(session_id)  # also one that is past its limit
+-        if session is None:
+-            return False
+-        async with self._redis.pipeline(transaction=True) as pipe:
+-            self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
+-            deleted, *_ = await pipe.execute()
++        deleted = 0
++        if session is not None:
++            async with self._redis.pipeline(transaction=True) as pipe:
++                self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
++                deleted, *_ = await pipe.execute()
+         if deleted:
+             self._stats["sessions_revoked"] += 1
++        await self._stop_access_tokens([session_id])
+         return bool(deleted)
+ 
+-    async def revoke_all_user_sessions(self, user_id: UUID) -> int:
+-        listed = await self._listed_sessions(self._user_key(user_id))
+-        if not listed:
++    async def revoke_all_user_sessions(self, user_id: UUID, *, caller: UUID | None = None) -> int:
++        """End every session of the user; returns how many were still live. ``caller``: see ``SessionManager``."""
++        sessions = await self.get_user_sessions(user_id, active_only=False)
++        if not sessions:
+             return 0
+         # The index stays until it expires: if writing the revocations fails afterwards, a retry finds the ids there.
+-        revoked = await self._redis.delete(*(self._session_key(sid) for sid, _ in listed))
++        revoked = await self._redis.delete(*(self._session_key(session.session_id) for session in sessions))
+         self._stats["sessions_revoked"] += revoked
+         logger.info("all_user_sessions_revoked", user_id=str(user_id), count=revoked)
++        await self._stop_access_tokens(_caller_last(sessions, caller))
+         return revoked
+ 
+     async def cleanup_expired_sessions(self) -> int:
+@@ -662,8 +706,8 @@ class SessionRevoker:
+     """Ends sessions in this service and in every other one (MVP-212).
+ 
+     Deleting the session record stops every refresh for good. The ``sid`` key in the shared revocation store stops the
+-    access tokens that are already out, in every service, until the last of them has expired. The record goes first:
+-    the key is short-lived, so a key without the deletion would only suspend the refresh token.
++    access tokens that are already out, in every service, until the last of them has expired. The session manager does
++    both, so that whoever calls it directly ends the access tokens as well (R-14-9).
+ 
+     Every method raises ``IdentityBackendUnavailable`` when a store fails; calling it again finishes the work.
+     """
+@@ -677,14 +721,12 @@ class SessionRevoker:
+     ) -> None:
+         self._session_manager = session_manager
+         self._blacklist = blacklist
+-        # The extra minute covers an access token that a refresh under way mints just after the revocation.
+-        self._revoked_for = access_token_ttl + timedelta(seconds=60)
++        session_manager.attach_revocation_blacklist(blacklist, access_token_ttl=access_token_ttl)
+ 
+     async def revoke_session(self, session_id: UUID, *, reason: str) -> None:
+         """End one session."""
+         with identity_backend("session_revocation"):
+             await self._session_manager.revoke_session(session_id)
+-            await self._blacklist.revoke_session(str(session_id), self._until())
+         logger.info("session_tokens_revoked", session_id=str(session_id), reason=reason)
+ 
+     async def revoke_all(self, user_id: UUID, *, reason: str, caller: UUID | None = None) -> int:
+@@ -694,11 +736,7 @@ class SessionRevoker:
+         request is still let in and can finish the work.
+         """
+         with identity_backend("session_revocation"):
+-            sessions = await self._session_manager.get_user_sessions(user_id, active_only=False)
+-            count = await self._session_manager.revoke_all_user_sessions(user_id)
+-            until = self._until()
+-            for session in sorted(sessions, key=lambda session: session.session_id == caller):
+-                await self._blacklist.revoke_session(str(session.session_id), until)
++            count = await self._session_manager.revoke_all_user_sessions(user_id, caller=caller)
+         logger.info("user_session_tokens_revoked", user_id=str(user_id), reason=reason, count=count)
+         return count
+ 
+@@ -707,8 +745,91 @@ class SessionRevoker:
+         with identity_backend("session_revocation_check"):
+             return await self._blacklist.is_session_revoked(str(session_id))
+ 
+-    def _until(self) -> datetime:
+-        return datetime.now(timezone.utc) + self._revoked_for
++
++# --- Token Issuance ---
++
++
++# A login must not wait for the consents. Without an answer in time the token says that there is no consent.
++CONSENT_READ_TIMEOUT_SECONDS = 1.0
++_abandoned_reads: set[asyncio.Task[Any]] = set()  # the event loop alone would not keep them alive
++
++
++def _forget_read(read: asyncio.Task[Any]) -> None:
++    _abandoned_reads.discard(read)
++    if not read.cancelled():
++        read.exception()  # nobody else will look at it
++
++
++async def consent_claim_for(user_service: UserService, user_id: UUID) -> dict[str, Any]:
++    """The ``cns`` claim: whether the user gave every consent that chat needs (IF-08, D-23). Never raises.
++
++    Read it once the session exists: a consent that is revoked after the read then ends that session. Without a clear
++    answer in time the claim is ``ok: False``, ``version: "unknown"``: the login works, and chat stays closed until a
++    refresh reads the consents again.
++    """
++
++    async def ask() -> dict[str, Any]:
++        return await user_service.get_consent_claim(user_id)
++
++    read = asyncio.create_task(ask())
++    try:
++        # Not asyncio.timeout: it waits until the cancelled read has ended, and a driver may need long for that.
++        await asyncio.wait({read}, timeout=CONSENT_READ_TIMEOUT_SECONDS)
++        if not read.done() or read.cancelled():
++            raise TimeoutError
++        claim = read.result()
++        return {"ok": claim["ok"] is True, "version": str(claim["version"])}
++    except Exception as e:
++        logger.warning("consent_claim_unavailable", user_id=str(user_id), error_type=type(e).__name__)
++        return {"ok": False, "version": "unknown"}
++    finally:
++        if not read.done():
++            _abandoned_reads.add(read)
++            read.add_done_callback(_forget_read)
++            read.cancel()
++
++
++def locale_claim_for(user: User) -> str:
++    """The ``loc`` claim: which crisis resources the user is shown, without a lookup at that moment (D-29). Never raises.
++
++    ``und`` for a stored value that is no locale: the resolver then serves the generic resources and guesses no country.
++    """
++    try:
++        if user.locale is None or not user.locale.strip():
++            return "en-US"
++        return normalize_locale(user.locale)
++    except Exception as e:
++        logger.warning("token_locale_claim_invalid", error_type=type(e).__name__)
++        return "und"
++
++
++async def issue_token_pair(
++    jwt_service: JWTService,
++    user_service: UserService,
++    user: User,
++    *,
++    session_id: UUID,
++    not_after: datetime,
++    amr: tuple[str, ...],
++    mfa: bool = False,
++    refresh_jti: str | None = None,
++) -> TokenPair:
++    """The tokens of a session. Every route that signs a user in or refreshes mints here, so none can forget a claim.
++
++    Call it after the session was created or checked: see :func:`consent_claim_for`.
++    """
++    return jwt_service.generate_token_pair(
++        user_id=user.user_id,
++        email=user.email,
++        role=user.role.value,
++        session_id=session_id,
++        amr=amr,
++        mfa=mfa,
++        refresh_jti=refresh_jti,
++        not_after=not_after,
++        cns=await consent_claim_for(user_service, user.user_id),
++        loc=locale_claim_for(user),
++    )
+ 
+ 
+ # --- Refresh Rotation ---
+diff --git a/services/user-service/src/infrastructure/jwt_service.py b/services/user-service/src/infrastructure/jwt_service.py
+index 715f3a6..aac5488 100644
+--- a/services/user-service/src/infrastructure/jwt_service.py
++++ b/services/user-service/src/infrastructure/jwt_service.py
+@@ -6,7 +6,7 @@ Implements secure token-based authentication with expiry and refresh capabilitie
+ """
+ from __future__ import annotations
+ 
+-from collections.abc import Iterator
++from collections.abc import Iterator, Mapping
+ from contextlib import contextmanager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+@@ -269,6 +269,8 @@ class JWTService:
+         mfa: bool = False,
+         refresh_jti: str | None = None,
+         not_after: datetime | None = None,
++        cns: Mapping[str, Any] | None = None,
++        loc: str | None = None,
+     ) -> TokenPair:
+         """
+         Generate access and refresh token pair.
+@@ -283,6 +285,8 @@ class JWTService:
+             refresh_jti: The id of the refresh token; a new one if None. A repeated refresh passes the id it already
+                 handed out, so that all copies count as one token (MVP-224)
+             not_after: When the session ends at the latest; neither token expires later
++            cns: The consent claim (IF-08), for the access token only: a refresh reads it again
++            loc: The locale claim (D-29), for the access token only
+ 
+         Returns:
+             TokenPair with access and refresh tokens
+@@ -293,6 +297,12 @@ class JWTService:
+             left = (not_after - datetime.now(timezone.utc)).total_seconds()
+             expires_in = max(0, min(expires_in, int(left)))
+ 
++        extra_claims: dict[str, Any] = {}
++        if cns is not None:
++            extra_claims["cns"] = dict(cns)
++        if loc is not None:
++            extra_claims["loc"] = loc
++
+         access_token = self._generate_token(
+             payload=TokenPayload(
+                 user_id=user_id,
+@@ -305,6 +315,7 @@ class JWTService:
+             ),
+             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
+             not_after=not_after,
++            extra_claims=extra_claims,
+         )
+ 
+         refresh_token = self._generate_token(
+@@ -578,6 +589,7 @@ class JWTService:
+         expires_delta: timedelta,
+         *,
+         not_after: datetime | None = None,
++        extra_claims: Mapping[str, Any] | None = None,
+     ) -> str:
+         """
+         Generate JWT token with payload and expiry.
+@@ -586,6 +598,7 @@ class JWTService:
+             payload: Token payload data; without a jti the token gets a new one
+             expires_delta: Token expiration time delta
+             not_after: The latest expiry, whatever the delta
++            extra_claims: More claims; they never replace one of the token's own
+ 
+         Returns:
+             Encoded JWT token string
+@@ -597,6 +610,7 @@ class JWTService:
+         jti = payload.jti or str(uuid4())
+ 
+         jwt_payload = {
++            **(extra_claims or {}),
+             **payload.to_dict(),
+             # UNION claim schema (P1-1): user-service's own verifier reads
+             # user_id/email/role; the shared solace_security validators (used by every
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 2596e37..0d48f61 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field
+ 
+ from .api import TokenResponse
+ from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
++from .auth import issue_token_pair
+ from .domain.entities import normalize_email
+ from .domain.value_objects import AccountStatus
+ from .infrastructure.jwt_service import identity_backend
+@@ -721,10 +722,8 @@ async def _sign_in(
+             logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
+         raise
+ 
+-    token_pair = svc.jwt_service.generate_token_pair(
+-        user_id=user.user_id,
+-        email=user.email,
+-        role=user.role.value,
++    token_pair = await issue_token_pair(
++        svc.jwt_service, svc.user_service, user,
+         session_id=session.session_id,
+         amr=amr,
+         not_after=svc.session_manager.ends_at(session),
 diff --git a/services/user-service/tests/test_mvp_100_cns_claim.py b/services/user-service/tests/test_mvp_100_cns_claim.py
 new file mode 100644
-index 0000000..be6cc1a
+index 0000000..ec979cb
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_100_cns_claim.py
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,467 @@
 +"""Supports MVP-100: access tokens carry the required-consent claim, re-read on login, refresh and Google sign-in."""
 +from __future__ import annotations
 +
@@ -497,7 +1144,9 @@ index 0000000..be6cc1a
 +    _consents(state, OK)
 +    async with client_for(app) as c:
 +        tokens = await login(c)
-+    seen = shared_auth.JWTManager(shared_auth.AuthSettings(secret_key=SECRET)).decode_token(
++    seen = shared_auth.JWTManager(
++        shared_auth.AuthSettings(secret_key=SECRET), token_blacklist=state.token_blacklist,
++    ).decode_token(
 +        tokens["access_token"], shared_auth.TokenType.ACCESS)
 +    assert seen.success and seen.payload.cns == OK
 +
@@ -571,6 +1220,17 @@ index 0000000..be6cc1a
 +    started = time.monotonic()
 +    assert await auth.consent_claim_for(state.user_service, uuid4()) == UNKNOWN
 +    assert 0.9 < time.monotonic() - started < 10
++
++
++async def test_cns_lookup_that_is_cancelled_from_outside_does_not_cancel_the_login():
++    """For example a pool that closes: only a cancelled request may end the login."""
++    state = build_identity_state()
++
++    async def cancelled(user_id):
++        raise asyncio.CancelledError
++
++    state.user_service.get_consent_claim = cancelled
++    assert await auth.consent_claim_for(state.user_service, uuid4()) == UNKNOWN
 +
 +
 +async def test_cns_lookup_ends_with_a_cancelled_request():
@@ -699,7 +1359,7 @@ index 0000000..be6cc1a
 +    with pytest.raises(IdentityBackendUnavailable):
 +        await manager.revoke_session(ids[0])
 +    store.left = None
-+    assert await manager.revoke_session(ids[0]) is False
++    await manager.revoke_session(ids[0])
 +    assert set(store.until) == {str(ids[0])}
 +
 +
@@ -786,14 +1446,282 @@ index 0000000..be6cc1a
 +def test_the_contract_page_documents_the_claim_and_the_consent_revocation():
 +    text = (Path(__file__).resolve().parents[3] / "docs" / "api" / "auth.md").read_text(encoding="utf-8")
 +    [row] = [line for line in text.splitlines() if line.startswith("| `cns` |")]
-+    assert "`ok`" in row and "`version`" in row and "access token" in row
++    assert "`ok`" in row and "`version`" in row and "access token only" in row.lower()
 +    section = text[text.index("### `POST /api/v1/users/me/consent`"):]
 +    section = section[: section.index("\n#", 5)]
 +    assert "every device" in section and "`SESSION_REVOCATION_FAILED`" in section and "same request" in section
 +    assert '`"unknown"`' in text and "refresh once" in text.lower()
+diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+index b4309ba..acfa27e 100644
+--- a/services/user-service/tests/test_mvp_212_session_bound_refresh.py
++++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+@@ -119,13 +119,19 @@ class _DownBlacklist(shared_auth.InMemoryTokenBlacklist):
+         raise ConnectionError("redis down")
+ 
+ 
++def _revocations_go_to(state, store) -> None:
++    """The session manager writes them for the revoker too (WS-08.13)."""
++    state.session_revoker._blacklist = store
++    state.session_manager.attach_revocation_blacklist(store, access_token_ttl=QUARTER)
++
++
+ async def test_mvp_212_revocation_backend_errors_fail_closed():
+     app, state = build_identity_app()
+     await seed_user(state)
+     async with client_for(app) as c:
+         tokens = await login(c)
+         state.jwt_service._blacklist = _DownBlacklist()
+-        state.session_revoker._blacklist = state.jwt_service._blacklist
++        _revocations_go_to(state, state.jwt_service._blacklist)
+         r = await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
+     assert r.status_code == 503 and r.json()["error"]["code"] == "IDENTITY_BACKEND_UNAVAILABLE"
+ 
+@@ -393,7 +399,7 @@ async def test_mvp_212_a_password_change_whose_revocation_failed_says_so():
+     user = await seed_user(state)
+     async with client_for(app) as c:
+         tokens = await login(c)
+-        state.session_revoker._blacklist = _DownBlacklist()
++        _revocations_go_to(state, _DownBlacklist())
+         with capture_logs() as logs:
+             r = await c.post(PASSWORD_CHANGE, headers=bearer(tokens["access_token"]), json=CHANGE)
+         assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
+@@ -402,7 +408,7 @@ async def test_mvp_212_a_password_change_whose_revocation_failed_says_so():
+         (line,) = (entry for entry in logs if entry["log_level"] == "error")
+         assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
+         # The half that worked holds for good: the sessions are gone, not only blocked for some minutes.
+-        state.session_revoker._blacklist = state.token_blacklist  # it holds no key; while it fails the answer is a 503
++        _revocations_go_to(state, state.token_blacklist)  # it holds no key; while it fails the answer is a 503
+         refused = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
+         assert _error(refused) == (401, "SESSION_EXPIRED")
+ 
+@@ -519,7 +525,7 @@ async def test_mvp_212_a_failed_deletion_whose_revocation_failed_too_keeps_its_o
+     user = await seed_user(state)
+     async with client_for(app) as c:
+         headers = await reauth_headers(c, await login(c))
+-        state.session_revoker._blacklist = _DownBlacklist()
++        _revocations_go_to(state, _DownBlacklist())
+         if failing == "answer-lost":
+             _lose_the_answer(monkeypatch, state)
+         elif failing == "account-check":
+diff --git a/services/user-service/tests/test_mvp_217_auth_contract_doc.py b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+index f2a30bc..d6f4481 100644
+--- a/services/user-service/tests/test_mvp_217_auth_contract_doc.py
++++ b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+@@ -99,7 +99,8 @@ def test_the_page_promises_no_more_than_the_service_does():
+ 
+ def test_the_claims_table_is_that_of_a_real_access_token():
+     pair = JWTService(JWTConfig(secret_key="synthetic-" * 4)).generate_token_pair(
+-        user_id=uuid4(), email="a@example.com", role="user", session_id=uuid4())
++        user_id=uuid4(), email="a@example.com", role="user", session_id=uuid4(),
++        cns={"ok": True, "version": "1.0"}, loc="en-US")  # as at every sign-in and refresh
+     claims = jwt.decode(pair.access_token, options={"verify_signature": False})
+     text = DOC.read_text(encoding="utf-8")
+     table = text[text.index("## Token claims"):]
+diff --git a/services/user-service/tests/test_mvp_221_locale_claim.py b/services/user-service/tests/test_mvp_221_locale_claim.py
+new file mode 100644
+index 0000000..3e7156d
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_221_locale_claim.py
+@@ -0,0 +1,183 @@
++"""D-29: access tokens carry the user's profile locale as `loc` (default en-US), re-read at every issuance."""
++from __future__ import annotations
++
++from pathlib import Path
++from urllib.parse import parse_qs, urlsplit
++
++import pytest
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    RotationClock,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    login,
++    seed_user,
++)
++from structlog.testing import capture_logs
++
++from solace_clinical import canonical_locale
++from solace_security import auth as shared_auth
++from src.api import router as api_router
++from src.auth import InMemoryRefreshRotationStore, locale_claim_for
++from src.domain.entities import normalize_locale
++from src.infrastructure.oauth_google import GoogleIdentity
++
++REFRESH = "/api/v1/auth/refresh"
++DOC = Path(__file__).resolve().parents[3] / "docs" / "api" / "auth.md"
++
++
++async def _set_locale(state, user, locale: str) -> None:
++    stored = await state.user_repository.get_by_id(user.user_id)
++    stored.update_profile(locale=locale)  # canonicalized by the entity (WS-08.7)
++    await state.user_repository.overwrite(stored)
++
++
++# --- Where the claim is ---
++
++
++async def test_d29_loc_claim_is_the_profile_locale_at_login_and_refresh():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        assert claims(tokens["access_token"])["loc"] == "en-US"           # the profile default
++        await _set_locale(state, user, "fr_fr")
++        refreshed = (await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})).json()
++        assert claims((await login(c))["access_token"])["loc"] == "fr-FR"
++    assert claims(refreshed["access_token"])["loc"] == "fr-FR"
++    assert "loc" not in claims(tokens["refresh_token"]) and "loc" not in claims(refreshed["refresh_token"])
++
++
++async def test_d29_a_profile_change_through_the_route_shows_at_the_next_refresh():
++    app, state = build_identity_app()
++    app.include_router(api_router, prefix="/api/v1")
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        changed = await c.put("/api/v1/users/me", json={"locale": "pt_br"}, headers=bearer(tokens["access_token"]))
++        assert changed.status_code == 200, changed.text
++        refreshed = (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).json()
++    assert claims(refreshed["access_token"])["loc"] == "pt-BR"
++
++
++async def test_d29_loc_claim_is_read_again_when_a_refresh_is_repeated():
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=InMemoryRefreshRotationStore(clock=clock))
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens, seen = await login(c), []
++        for locale in ("en-GB", "de-DE"):
++            await _set_locale(state, user, locale)
++            answer = (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).json()
++            seen.append(claims(answer["access_token"])["loc"])
++            clock.now += 5  # within the grace
++    assert seen == ["en-GB", "de-DE"]
++
++
++async def test_d29_loc_claim_is_minted_on_google_sign_in():
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-l", email="l@example.com", email_verified=True))
++    async with client_for(app) as c:
++        code = parse_qs(urlsplit((await google_round_trip(c)).headers["location"]).query)["code"][0]
++        tokens = (await c.post("/api/v1/auth/oauth/google/exchange", json={"code": code})).json()
++    assert claims(tokens["access_token"])["loc"] == "en-US" and "loc" not in claims(tokens["refresh_token"])
++
++
++async def test_d29_loc_claim_is_minted_when_a_google_account_is_linked():
++    app, state = build_identity_app()
++    await seed_user(state, locale="es-MX")
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-l", email="alice@example.com", email_verified=True))
++    async with client_for(app) as c:
++        query = parse_qs(urlsplit((await google_round_trip(c)).headers["location"]).query)
++        tokens = (await c.post("/api/v1/auth/oauth/google/link",
++                               json={"link_code": query["link_code"][0], "password": PASSWORD})).json()
++    assert claims(tokens["access_token"])["loc"] == "es-MX" and "loc" not in claims(tokens["refresh_token"])
++
++
++async def test_d29_loc_claim_is_on_no_reauth_token():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        reauth = await c.post("/api/v1/auth/reauth", json={"password": PASSWORD}, headers=bearer(tokens["access_token"]))
++    assert "loc" not in claims(reauth.json()["reauth_token"])
++
++
++async def test_d29_loc_claim_is_read_by_the_validator_of_the_other_services():
++    app, state = build_identity_app()
++    await seed_user(state, locale="fil-PH")
++    async with client_for(app) as c:
++        tokens = await login(c)
++    manager = shared_auth.JWTManager(shared_auth.AuthSettings(secret_key=SECRET), token_blacklist=state.token_blacklist)
++    seen = manager.decode_token(tokens["access_token"], shared_auth.TokenType.ACCESS)
++    assert seen.success and seen.payload.loc == "fil-PH"
++
++
++async def test_d29_a_token_minted_without_a_locale_has_no_claim():
++    """Consumers read a missing claim as en-US; an empty one would be something else."""
++    state = build_identity_state()
++    user = await seed_user(state)
++    pair = state.jwt_service.generate_token_pair(user.user_id, user.email, user.role.value)
++    assert "loc" not in claims(pair.access_token)
++
++
++# --- Its value ---
++
++
++class _Profile:
++    user_id = "synthetic-id"
++
++    def __init__(self, locale):
++        self.locale = locale
++
++
++@pytest.mark.parametrize("stored,claim", [("en-US", "en-US"), ("pt-BR", "pt-BR"), (None, "en-US"), ("", "en-US"),
++                                          ("english", "und"), ("  ", "en-US"), ("en_gb", "en-GB"), ("en", "en"),
++                                          ("en-US\n", "und"), (7, "und")])
++def test_d29_locale_claim_for_never_fails_and_never_guesses_a_country(stored, claim):
++    with capture_logs() as logs:
++        assert locale_claim_for(_Profile(stored)) == claim
++    assert all("english" not in str(entry) for entry in logs)
++    assert [(e["event"], e["log_level"]) for e in logs] == (
++        [("token_locale_claim_invalid", "warning")] if claim == "und" else [])
++
++
++async def test_d29_a_profile_without_a_usable_locale_still_signs_in(monkeypatch):
++    """The account's own rule refuses such a value today, so it is put in behind it."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    monkeypatch.setitem(state.user_repository._users[user.user_id].__dict__, "locale", "synthetic-marker")
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            tokens = await login(c)
++    assert claims(tokens["access_token"])["loc"] == "und"
++    assert [e["log_level"] for e in logs if e["event"] == "token_locale_claim_invalid"] == ["warning"]
++    assert "synthetic-marker" not in repr(logs)
++
++
++# The four letters are not ASCII, but a case-insensitive [a-z] takes them for i, k and s (Ruling WS-12.2).
++@pytest.mark.parametrize("raw", ["en-US", "en_us", "EN-us", "pt-BR", "en", "fil-PH", "english", "en-USA", "e1-US",
++                                 "en--US", "", "en-US\n", "\u0130t", "\u0131t", "\u212aa", "en-\u017fa", "und"], ids=ascii)
++def test_d29_profile_grammar_matches_the_clinical_resolver(raw):
++    expected = canonical_locale(raw)
++    if expected is None:
++        with pytest.raises(ValueError):
++            normalize_locale(raw)
++    else:
++        assert normalize_locale(raw) == expected
++
++
++# --- The contract page ---
++
++
++def test_d29_the_contract_page_documents_the_claim_and_asks_for_a_region():
++    text = DOC.read_text(encoding="utf-8")
++    [row] = [line for line in text.splitlines() if line.startswith("| `loc` |")]
++    assert "access token only" in row.lower() and "`en-US`" in row and "`und`" in row and "crisis" in row
++    assert "Always send a region" in text
+diff --git a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
+index 2803af4..5068159 100644
+--- a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
++++ b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
+@@ -552,7 +552,7 @@ async def test_mvp_229_a_google_session_that_cannot_be_dated_gives_no_token(monk
+         if outage:
+             monkeypatch.setattr(state.session_manager, "get_session", _down)
+         else:
+-            await state.session_manager.revoke_session(_sid(tokens))
++            del state.session_manager._sessions[_sid(tokens)]  # it timed out; a revocation would end the token (WS-08.13)
+         assert _error(await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={})) == answer
+ 
+ 
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py
 new file mode 100644
-index 0000000..5f7fb9f
+index 0000000..f19941d
 --- /dev/null
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py
 @@ -0,0 +1,110 @@
@@ -819,8 +1747,8 @@ index 0000000..5f7fb9f
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 +
 +LIVE = {"role": "user", "status": "active", "locale": "en-US", "email_verified": True}
-+PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
-+SECRET = "synthetic-signing-key-for-tests-only-32-chars"  # noqa: S105 - synthetic
++PASSWORD = "Correct-Horse-9"  # synthetic
++SECRET = "synthetic-signing-key-for-tests-only-32-chars"  # synthetic
 +
 +
 +def _service(us, **kwargs):

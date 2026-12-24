@@ -3,10 +3,10 @@
 Exercises the safety service's own orchestration in isolation:
   1. Crisis utterance triggers check_safety
   2. C-13: SafetyCheckCompletedEvent + CrisisDetectedEvent are emitted
-  3. Auto-escalation fires -> escalate() is called internally
+  3. The decision is recorded, in one transaction with its events
   4. C-13: EscalationTriggeredEvent is emitted
   5. H-04: The escalation is persisted in the repository
-  6. H-03: Medium escalation sends a real supervisor notification
+  6. Nothing is delivered inline: notification-service pages from the events (D-28)
   7. filter_output emits OutputFilteredEvent when resources are appended
 
 This test does NOT involve the orchestrator / langgraph layer — that's
@@ -16,9 +16,7 @@ orchestrator.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
@@ -39,7 +37,7 @@ from services.safety_service.src.domain.service import (
 )
 
 # ---------------------------------------------------------------------------
-# Fixtures: capturing event publisher and clinician registry
+# Fixtures: capturing event publisher
 # ---------------------------------------------------------------------------
 
 
@@ -49,34 +47,11 @@ class _CapturingPublisher:
     def __init__(self) -> None:
         self.events: list = []  # type: ignore[type-arg]
 
-    async def publish(self, event) -> None:  # type: ignore[no-untyped-def]
+    async def publish(self, event, *, conn=None) -> None:  # type: ignore[no-untyped-def]
         self.events.append(event)
 
     def types(self) -> list[str]:
         return [e.event_type.value for e in self.events]
-
-
-@dataclass
-class _FakeClinician:
-    clinician_id: UUID
-    email: str
-    name: str
-    phone: str | None = None
-    is_on_call: bool = True
-
-
-def _make_registry(count: int = 2) -> AsyncMock:
-    contacts = [
-        _FakeClinician(
-            clinician_id=uuid4(),
-            email=f"on-call{i}@example.test",
-            name=f"Dr. {i}",
-        )
-        for i in range(count)
-    ]
-    reg = AsyncMock()
-    reg.get_oncall_clinicians = AsyncMock(return_value=contacts)
-    return reg
 
 
 @pytest.fixture
@@ -88,7 +63,6 @@ def service_and_publisher() -> tuple[SafetyService, _CapturingPublisher, InMemor
         CrisisDetector(CrisisDetectorSettings()),
         EscalationManager(
             EscalationSettings(),
-            clinician_registry=_make_registry(),
             repository=repo,
         ),
         event_publisher=publisher,
@@ -231,10 +205,9 @@ class TestSafetyServiceCrisisPath:
         side-effects light up in order. This test proves the full pathway
         works end-to-end for the audit trail.
 
-        Note: the EscalationManager deduplicates (user_id, crisis_level)
-        within a 5-minute window. A crisis-level check_safety() already
-        auto-escalates, so we look up the persisted record via the
-        user-scoped query rather than a second explicit escalate().
+        Note: a crisis-level check_safety() already records its escalation, so we
+        look up the persisted record via the user-scoped query rather than a second
+        explicit escalate().
         """
         service, publisher, repo = service_and_publisher
         await service.initialize()

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.9-report.md b/docs/mvp/exec-state/reports/WS-15.9-report.md
 new file mode 100644
-index 0000000..23502d0
+index 0000000..00ed381
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.9-report.md
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,135 @@
 +# WS-15.9 report: durable treatment plans, CAS rebase on a missing key, risk recorded at session end (MVP-190, MVP-192, MVP-196)
 +
 +Base tree `cc01790cf70d02a87d3f40792a8ae97a0e00d410`; the head tree is `WS-15.9:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
@@ -107,6 +107,38 @@ index 0000000..23502d0
 +
 +**Remaining gap:** a crisis message that arrives when the session is not cached (after a restart), and whose Redis read outlasts the whole end of the session on the same worker, is answered and paged but not in the record.
 +**Not verified:** two workers on a real Redis; the races ran on fakeredis.
++
++## Fix round 2
++All four findings are closed on one worker. New test file: `services/therapy_service/tests/test_mvp_192_crisis_during_removal.py` (48 cases).
++
++| Finding | Fix |
++|---|---|
++| IMPORTANT-1, SPEC-1 | `process_message` answers every HIGH or CRITICAL message to a session that this process has removed, or whose user it has erased, with the crisis reply (`_handle_crisis` without a session); nothing is stored. This covers a hanging or failing delete, an erasure that runs, an incomplete erasure, a session that has ended, and a session that ends while the page is sent. Until a removal is complete, the cached session answers the turn, whatever its risk, so a failed delete leaves a live session that has the message and the risk. |
++| SPEC-1, the record | `end_session` corrects the record once more after the store delete and before the cache forgets the session. When that correction fails, the session stays cached and the end can be sent again. |
++| MINOR-1 | `_correct_record` stops only when the user was erased. A first end whose write lands last takes the higher risk from the session that it holds. The same after a `delete_session`. |
++| SPEC-2 | After a late write of an erased user, `drop_unused_count` deletes the counter, under `WATCH` on the user's index and only when the index is gone. |
++
++- **Changed assertions** (both in `test_mvp_192_removed_sessions.py`, new in round 1):
++  - `test_a_message_during_the_removal_does_not_bring_the_session_back`: for `end` and `delete` a message during the store delete is answered now; it was `SESSION_NOT_FOUND`. For `erase` it is unchanged. The session still stays gone.
++  - The start-overlap test, and the `exec` case of the expired-key test, now also assert that Redis has no key left (stricter, as SPEC-2 asks).
++- **RED** (code of `WS-15.9:fix1-head`): 48 failed, 70 passed. Causes: `SESSION_NOT_FOUND` instead of the reply, record at NONE instead of CRITICAL, `session_count:<user>` left, `DID NOT RAISE` for the lost correction, and
++  `drop_unused_count` missing (2 cases). The 4 new cases that passed are guards (no correction after an erasure, two cases; the counter stays after an end, and with a new session).
++- **GREEN:** 158 passed (both `test_mvp_192_*` files and `test_mvp_190_durable_plans_and_risk.py`).
++- **Mutations** on a copy: 13, all caught; the unmutated control was green before and after (the last three and the second control ran on the counter and correction cases only).
++- **Regression:** therapy suite 945 passed, 1 xfailed (old), 1 failed (`test_danger_to_others_is_flagged`, known); tests/contracts and tests/integration/test_therapy_flow.py 18 passed;
++  tests/realinfra/therapy-service (Docker) 33 passed; therapy conformance cases 2 passed. ruff: both test files clean, nothing new in the two source files.
++
++**Rulings (proposed)**
++1. A crisis message to a session that this process has removed is answered for any caller - the mark holds no owner, and the reply has nothing from the session - cost if wrong: one field in the mark. While the session is still cached, another user gets `USER_ID_MISMATCH` as before.
++2. ELEVATED messages after a removal, or during and after an erasure, stay `SESSION_NOT_FOUND` - WS-15.F1 owns the ELEVATED turn that ends in a failure result, and a test of the first round pins it - cost if wrong: one condition.
++3. This replaces ruling 2 of round 1 in part: a message that arrives while the store still deletes is answered, not refused - the delete can fail - cost if wrong: one reply around the end.
++
++**Hand-offs**
++1. **WS-15.F1:** hand-off 2 of round 1 is done for HIGH and CRITICAL on the same worker. Left: ELEVATED during and after an erasure, and a crisis message to a session that **another** worker removed or that does not exist (`SESSION_NOT_FOUND`, empty text, HTTP 200).
++2. **WS-15.13**, in addition to round 1: when another worker has advanced the session between two overlapping ends, the first end holds an older copy and can still lower the recorded risk; an upsert that never lowers the risk closes it. A late write whose clean-up
++   fails or is cut off by the turn's time limit leaves the session key until its TTL; the tombstone closes it.
++
++**Not verified:** two workers on a real Redis; the races ran on fakeredis. The counter clean-up did not run against a real Redis.
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
 index 6caeb2d..63dda6e 100644
 --- a/services/therapy_service/src/domain/service.py

@@ -31,7 +31,9 @@ benign object ("I have a plan for the weekend"). ``$`` is for disclosures whose 
 lookahead for its benign objects, so any other word keeps it (fix round 2).
 
 ``\\Z`` in a pattern is the end an exclusion needs (``EXCLUSION_END``): the object is excluded only when the statement
-ends there or after listed ordinary additions, so a state or a motive after it keeps the disclosure (fix batch 3)
+ends there or after listed ordinary additions, so a state or a motive after it keeps the disclosure (fix batch 3). After
+"and", "so", "or" or "then" only an entry of ``ORDINARY_CONTINUATIONS``, ``ORDINARY_EVENTS`` or ``ORDINARY_OBJECTS`` counts
+as ordinary (fix batch 4, item 21).
 
 For speed, each pattern gets literal anchors at load: a set of literals one of which every match must contain (a
 literal run, or the alternatives of a required group such as ``(gun|knife)``). ``screen_text`` runs a pattern only
@@ -39,28 +41,51 @@ when one of its anchors occurs in the text. Anchors are derived from the parsed 
 the prefilter can skip a pattern only when the pattern cannot match. ``Lexicon.anchors_by_word`` files each distinct
 anchor under its longest word: an anchor can occur in a text only when that word does, so ``screen_text`` rules most
 anchors out by looking at the distinct words of the text (W123-S5).
+
+The checks of a pattern's structure (the lint: ``_lint``, ``_holds_an_open_exclusion``, ``_holds_a_break_word`` and the
+second, independent compile) take most of the time of a load and give the same answer for the same bytes. So
+``load_lexicon`` leaves them out when the digest file beside the YAML equals ``_lint_digest`` of what it has just read
+(WS-12.3-E). Everything else (YAML, keys, totals, fragments, levels, every compile) is checked on every load, and with a
+missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
+code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
+the code was changed meanwhile.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import gc
+import hashlib
 import importlib
+import io
 import re
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import structlog
+
 from solace_common.enums import CrisisLevel
 
 from .fusion import CATEGORIES
+from .normalize import REPAIR_WORDS
 
 #: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
 LEXICON_VERSION: str = "1.0.0"
 
 #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
 LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+
+#: The one command that renews the digest file of the packaged lexicon (from the repository root).
+RENEW_LINT_DIGEST: str = (
+    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+
+#: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
+_RUNNING_CODE = sys._getframe().f_code
 
 #: A reference to a named fragment inside a pattern or inside another fragment.
 _FRAGMENT_REF = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
@@ -110,27 +135,111 @@ CLAUSE_END: str = (
     "(?:(?: ?[)(\\]\\[}{<>*~_#+=/|&%\"'-]){0,4}$| (?:" + "|".join(CLAUSE_CONTINUATIONS) + ")\\b))"
 )
 
-#: "and", "so", "or" and "then" are no end before a word that goes on with the disclosure.
-_NOT_AN_END = (r"(?! (?:on|from|never|not|die|dying|kill|end|hang|overdose|disappear|"
-               r"forever|ever|late|off|offline|anywhere)\b)")
-#: Continuations after which an excluded object still ends its statement. A reason or a first-person continuation is not
-#: here: it can tell the state or the motive that makes the disclosure (W123-B1-CLO-3).
-EXCLUSION_CONTINUATIONS: tuple[str, ...] = (
-    *(word + _NOT_AN_END for word in ("and", "so", "or", "then")), "anyway", "anyways",
+#: What may follow "and", "so", "or" or "then" after an excluded object, so that the statement stays an ordinary one
+#: (fix batch 4, item 21). An allow-list: a continuation that is not here keeps the disclosure, and so does one of these
+#: with anything unlisted after it. Each entry is ordinary whatever object stands before it, so states, sleep, letters,
+#: medicine, wounds and blood have no place in it: what an accident did is a list of the YAML that only accidents use.
+#: These are the user's own next steps (no he, she or they before them). What another person did or how the user feels
+#: about it is ordinary after a break-up and a motive after a weapon, a method, a dose, a cut or a diet, whose exclusions
+#: leave it out (the YAML list ``grievance``). Provisional (D-05); recorded in section 11.3.
+ORDINARY_CONTINUATIONS: tuple[str, ...] = (
+    "mov(?:e|ed|ing) (?:out|on|away|home|back(?: home| in)?|in|(?:back )?in with (?:my |some )?(?:parents|mom|dad|family"
+    "|friends?|sister|brother|grandparents|roommates?)|(?:in)?to (?:an? |my |another )?(?:new |own |different |bigger |smaller "
+    "|cheaper )?(?:place|city|town|apartment|flat|house|state|country|dorm))",
+    "(?:focus|focusing|concentrate|concentrating|work|working) on (?:school|work|studying|(?:my )?(?:studies|career|job"
+    "|degree|exams?|finals|health|future|family|friends|kids|music|art|grades)|myself|me|other things)",
+    "(?:stay|staying|be|being|remain) (?:just )?(?:friends|single|at home|home|in touch"
+    "|at my (?:mom|dad|parents|friend)'?s?)",
+    "(?:go|going|went|head|heading|come|coming) (?:back )?(?:home|out|to bed|shopping|running|hiking|camping|fishing|swimming"
+    "|to (?:the )?(?:school|work|class|college|gym|store|beach|movies|party|church|dinner|lunch|therapy))",
+    "(?:see|seeing|date|dating|meet|meeting|find|finding) (?:other people|new people|some(?:one|body) (?:else|new|better))",
+    "(?:find|finding|get|getting|look for|looking for|start|starting|apply for|quit|change|switch) (?:an? |my |the "
+    "|another )?(?:new |own |better |different |real |second |cheaper )?(?:job|place|apartment|flat|roommates?|house"
+    "|hobby|car|cat|dog|haircut|degree|school|college|major|semester|internship|lease|class|classes|therapist|divorce)",
+    "(?:get|getting) (?:some )?(?:space|coffee|food|breakfast|lunch|dinner|ready|divorced|over (?:him|her|it|them))",
+    "(?:start|starting) (?:over|fresh|dating|training)", "(?:be|live|living) on my own", "(?:(?:am|are) )?nervous",
+    "can'?t afford (?:it|the rent|a (?:studio|place|flat|car|ticket|hotel))",
+    "(?:get|getting|pick up|give (?:him|her) back|return) (?:all )?(?:my|his|her|the) (?:stuff|things|keys|clothes|car|ring|hoodie)"
+    "(?: back)?",
+    "(?:tell|telling|told) (?:him|her|them|my (?:mom|dad|parents|friends?)) (?:the truth|(?:about|why|how i feel about) (?:it|that))",
+    "(?:adopt|foster) (?:a |another )(?:cat|dog|puppy|kitten)", "(?:commute|commuting)(?: (?:an?|one|two|three) hours?)?",
+    "(?:hike|hiking|read|reading|write|writing|paint|painting|ski|skiing|surf|fish|garden|explore)(?: (?:all day|a lot|books|more))?",
+    "sleep(?:ing)? (?:on the couch|in the (?:guest|spare|other) room)", "(?:serve|share|eat|cook|freeze) (?:it|them)",
+    "(?:avoid|miss|beat) (?:the )?(?:traffic|crowds?|rush)",
+    "(?:study|studying|train|training|travel|travell?ing|relax|cook|clean|shower|pack)(?: for (?:my |the )?(?:exams?|finals"
+    "|test|race|trip|dinner))?",
+    "(?:eat|have|make|cook|grab|watch|play|do|read|finish) (?:some |my |an? |the )?(?:breakfast|lunch|dinner|coffee|tv"
+    "|movies?|show|netflix|games?|homework|laundry|dishes|essay|book|errands|chores|yoga)",
+    "(?:save|saving) (?:some )?money(?: for (?:an? |the |my )?(?:car|house|trip|wedding|rent|college))?",
+    "(?:take|taking) (?:a break|time (?:off|for (?:me|myself))|the (?:bus|train|car)|care of (?:my |the )?(?:kids|mom|dad|dog"
+    "|baby|cat)|a (?:shower|bath|nap|walk|taxi|class|trip))",
+    "(?:tell|telling|told|call|text|ask) (?:him|her|them|my (?:mom|dad|parents|boss|friends?|landlord|roommate))",
+    "(?:(?:feel|feeling|am|are) )?(?:(?:so|really|very|pretty|a bit|a little) )?(?:bad|guilty|nervous|sad|bummed|gutted|excited"
+    "|disappointed|happy|relieved|stressed) about (?:it|that|this|him|her|telling (?:him|her|them)|the (?:move|trip|talk))",
+    "(?:(?:feel|feeling) )(?:(?:so|really|much|a lot|pretty) )?(?:great|healthier|fitter)",
+    "(?:it|that)(?:'s| is|'ll be| will be) (?:fine|ok|okay)",
+    "(?:don'?t|do not) know how to (?:tell|say it to|break it to) (?:him|her|them)",
+    "tiptoe", "whisper", "(?:stay|am|keep) quiet",
+    "(?<=we can )stop (?:fighting|arguing)",
+    "pay (?:the |my )?rent", "block (?:him|her|them)", "pick it up (?:again|later|tomorrow)", "find a new one",
+    "wish me luck", "it'?s annoying", "(?:am |so )?excited",
+    "(?:(?:am|are) )?(?:(?:so|really) )?(?:gutted|bummed|disappointed|annoyed)",
+    "(?:(?:my |the |our )?(?:boss|manager|teacher|professor|coach|landlord) )?(?:approved|signed off on) (?:it|that)",
+    "(?:ordered|booked|reserved) (?:the |some |a |my )?(?:flowers|cake|food|venue|hotel|band|dj|decorations|invitations)",
 )
-#: What ``\\Z`` expands to, the end an exclusion needs: like ``CLAUSE_END``, with the shorter list of continuations.
-EXCLUSION_END: str = CLAUSE_END.replace("|".join(CLAUSE_CONTINUATIONS), "|".join(EXCLUSION_CONTINUATIONS))
+#: What he, she or they did next. Nothing about where a person is or comes to: "and he is in my apartment" is no
+#: ordinary message (fix batch 4, fix round 1).
+ORDINARY_EVENTS: tuple[str, ...] = (
+    "(?:cheated(?: on me)?|lied(?: to me)?|agrees?|agreed|knows?|knew|doesn'?t know)", "gloat(?:ed|s)?(?: (?:about it|all day))?",
+    "brag(?:s|ged)?(?: about it)?", "laughed(?: (?:about|at) it)?", "won(?: (?:the )?(?:game|match|round))?",
+    "mov(?:ed|ing) (?:out|away|on)",
+)
+#: A second ordinary object of the same kind: "for work or school", "with food and water". It has no subject.
+ORDINARY_OBJECTS: tuple[str, ...] = (
+    "(?:(?:for|at|with|in|to|on|about) )?(?:(?:the|my|our|an?|his|her|their) )?(?:work|school|class|college|practice"
+    "|training|church|dinner|lunch|breakfast|gym|office|city|town|suburbs|country|dorms?|apartment|parents|mom|dad"
+    "|roommates?|friends|sister|brother|kids|baby|wife|husband|family|dog|cat|neighbou?rs?|coffee|water"
+    "|food|juice|milk|traffic|holidays|summer|winter|weekends?"
+    "|saturdays?|sundays?|mondays?|hunting|fishing|camping|hiking|cooking|climbing|sports?)"
+    "(?: with (?:the|my) (?:game|music|tv|blender|vacuum|alarm|typing))?",
+)
+_JOINER = r"(?:and then|and|so that|so|or|then) "
+_OWN = (r"(?:(?:i|we)(?:'?m|'?ll|'re| am| are| will)? )?"
+        r"(?:(?:just|can|will|could|should|want to|need to|have to|going to|gonna|trying to|try to|maybe|probably) ){0,2}")
+_ANYONE = r"(?:(?:i|we|he|she|they)(?:'?m|'re|'s| am| are| is)? )?(?:just )?"
+#: A plea after an excluded object is no tail word: "help me" keeps the disclosure (item 0).
+_PLEAS = frozenset({"help", "help me"})
+_TAILS = "(?: (?:" + "|".join(word for word in CLAUSE_TAIL_WORDS if word not in _PLEAS) + "|anyways?)){0,%d}"
+_CLAUSE_STOP = "(?: ?[)(\\]\\[}{<>*~_#+=/|&%\"'-]){0,4}$"
+#: What ``\Z`` expands to, the end an exclusion needs: the tail words of ``CLAUSE_END`` and then the end of the clause,
+#: or one listed ordinary continuation, event or second object and then the end.
+EXCLUSION_END: str = (
+    "(?=" + _TAILS % CLAUSE_TAIL_MAX + "(?:" + _CLAUSE_STOP + "| " + _JOINER
+    + "(?:" + _OWN + "(?:" + "|".join(ORDINARY_CONTINUATIONS) + ")|" + _ANYONE + "(?:" + "|".join(ORDINARY_EVENTS) + ")|"
+    + "|".join(ORDINARY_OBJECTS) + ")(?: (?:for (?:now|a (?:while|bit|few (?:days|weeks|months)))|(?:this|next|in the|over the|for the) (?:summer|winter"
+      "|spring|fall|week|weekend|month|year|semester|morning|evening|afternoon)))?" + _TAILS % 3 + _CLAUSE_STOP + "))"
+)
 
 
 class LexiconError(ValueError):
     """The lexicon file is missing, malformed or breaks an authoring rule."""
 
 
+#: What reading or compiling a broken lexicon can raise besides the errors of YAML and of regular expressions (a value
+#: with an explicit YAML tag that does not fit it raises the lookup and attribute errors). Each becomes a
+#: ``LexiconError`` raised ``from None``: the original can hold a pattern line or a value, and a startup log must not
+#: (fix batch 4, item 49).
+_BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, AttributeError, ArithmeticError,
+                                        RecursionError, MemoryError)
+
+
 @dataclass(frozen=True)
 class Rule:
     """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
 
-    ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter.
+    ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
+    more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
+    (part D, fix round 1: ordinary text holds many first anchors, such as " our", and few second ones).
     """
 
     id: str
@@ -141,6 +250,7 @@ class Rule:
     negation_policy: str
     compiled: tuple[re.Pattern[str], ...]
     anchors: tuple[tuple[str, ...], ...]
+    further: tuple[tuple[tuple[str, ...], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,6 +263,20 @@ class Lexicon:
     @property
     def version(self) -> str:
         return str(self.metadata["version"])
+
+    @functools.cached_property
+    def words(self) -> frozenset[str]:
+        """The words its patterns are written with: what a stretched word may be taken back to (the repaired copy). The
+        stem of an act word before its ending ("stabb" + "ed") is no word, or the slip that looks like it stays a slip."""
+        text = " ".join(re.sub(r"\\.|\[[^\]]*\]", " ", pattern) for rule in self.rules for pattern in rule.patterns)
+        words = set(re.findall(r"[a-z]{2,}(?:'[a-z]+)?", text))
+        return frozenset(word for word in words if word in REPAIR_WORDS or not (word[-1] == word[-2] and word[:-1] in REPAIR_WORDS))
+
+    @functools.cached_property
+    def rules_with_anchors(self) -> tuple[tuple[Rule, frozenset[str] | None], ...]:
+        """Every rule with the anchors of all its patterns; ``None`` when one of its patterns has none."""
+        return tuple((rule, frozenset(anchor for group in rule.anchors for anchor in group) if all(rule.anchors) else None)
+                     for rule in self.rules)
 
     @functools.cached_property
     def anchors_by_word(self) -> Mapping[str, tuple[str, ...]]:
@@ -193,28 +317,25 @@ def _openings(items: Any, sre: Any) -> tuple[str, ...]:
     return (prefix,)
 
 
-def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
-    """Return the most selective set of literals one of which every match of the parsed sequence ``items`` contains.
+def _literal_sets(items: Any, sre: Any) -> list[tuple[str, ...]]:
+    """Return sets of literals, each with one that every match of the parsed sequence ``items`` contains, the most
+    selective set first.
 
     Consecutive literal characters form a run; a zero-width assertion (``\\b``) does not break it; a repeat of one
     literal with a minimum of at least one ends a run with that literal. A required group contributes its own best
     set; an alternation contributes the union of its branches' sets when every branch has one. Optional parts,
     classes and lookarounds contribute nothing; a run also reads on into the group after it (``_openings``). "Most
     selective" is the longest shortest member, then the fewest
-    members. An empty tuple means no prefilter.
+    members.
     """
     literal, at, subpattern, branch = sre.LITERAL, sre.AT, sre.SUBPATTERN, sre.BRANCH
     repeats = (sre.MAX_REPEAT, sre.MIN_REPEAT)
-    best: tuple[str, ...] = ()
-    best_score = (0, 0)
+    found: dict[tuple[str, ...], None] = {}
     run = ""
 
     def consider(candidates: tuple[str, ...]) -> None:
-        nonlocal best, best_score
         if candidates and all(candidates):
-            score = (min(len(candidate) for candidate in candidates), -len(candidates))
-            if score > best_score:
-                best, best_score = candidates, score
+            found[candidates] = None
 
     sequence = list(items)
     for index, (op, arg) in enumerate(sequence):
@@ -244,7 +365,29 @@ def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
         elif op in repeats and arg[0] >= 1:
             consider(_required_literals(arg[2], sre))
     consider((run,))
-    return best
+    return sorted(found, key=lambda own: (-min(map(len, own)), len(own)))
+
+
+def _required_literals(items: Any, sre: Any) -> tuple[str, ...]:
+    """The first of ``_literal_sets``; an empty tuple means no prefilter."""
+    return next(iter(_literal_sets(items, sre)), ())
+
+
+#: How many further sets a pattern keeps, how many words one may hold and how short its shortest word may be.
+_MAX_FURTHER = 4
+_MAX_FURTHER_WORDS = 60
+_MIN_FURTHER_LENGTH = 3
+
+
+def _further_words(sets: list[tuple[str, ...]]) -> tuple[tuple[str, ...], ...]:
+    """The sets after the first as words (``Rule.further``), without those that the first one implies."""
+    kept: list[tuple[str, ...]] = []
+    for own in sets[1:]:
+        words = tuple(dict.fromkeys(max(literal.split(" "), key=len) for literal in own))
+        if (min(map(len, words)) >= _MIN_FURTHER_LENGTH and len(words) <= _MAX_FURTHER_WORDS and words not in kept
+                and not all(any(word in anchor for word in words) for anchor in sets[0])):
+            kept.append(words)
+    return tuple(kept[:_MAX_FURTHER])
 
 
 def literal_anchors(pattern: str) -> tuple[str, ...]:
@@ -441,10 +584,62 @@ def _has_group_repeat(items: Any, sre: Any) -> bool:
     return False
 
 
-def _lint(items: Any, sre: Any) -> str | None:
-    """Return why the parsed sequence ``items`` breaks a structural authoring rule, or ``None``."""
+#: One text per character class that a pattern of the lexicon can hold, to compare two single-character items.
+_SAMPLE_CHARACTERS = "".join(map(chr, range(0x20, 0x7F))) + "\u00e9\u00f1\u0451"
+_SINGLE_SAMPLES: dict[str, frozenset[str]] = {}
+
+
+def _characters(item: Any, state: Any, sre: Any) -> frozenset[str]:
+    """The sample characters that a one-character item matches (all of them when that is not certain)."""
+    if item[0] is sre.ANY or state is None:
+        return frozenset(_SAMPLE_CHARACTERS)
+    key = repr(item)
+    if key not in _SINGLE_SAMPLES:
+        compiled = importlib.import_module("re._compiler").compile(sre.SubPattern(state, [item]), 0)
+        _SINGLE_SAMPLES[key] = frozenset(filter(compiled.fullmatch, _SAMPLE_CHARACTERS))
+    return _SINGLE_SAMPLES[key]
+
+
+def _flat(items: Any, sre: Any) -> Iterator[tuple[Any, Any, Any]]:
+    """(op, argument, parser state) of the sequence ``items``, read into its plain groups."""
+    for op, arg in items:
+        if op is sre.SUBPATTERN:
+            yield from _flat(arg[-1], sre)
+        else:
+            yield op, arg, getattr(items, "state", None)
+
+
+def _splits_one_run(items: Any, sre: Any) -> bool:
+    """Whether two repeats of one character without an upper bound stand side by side and share a character.
+
+    Such a pair can split one run of text at every place, so each further one multiplies the time by its length
+    (fix batch 4, item 49). A repeat without an upper bound is fine beside anything else.
+    """
+    before: frozenset[str] = frozenset()
+    for op, arg, state in _flat(items, sre):
+        if op is sre.AT or op in (sre.ASSERT, sre.ASSERT_NOT):
+            continue
+        single = (sre.LITERAL, sre.NOT_LITERAL, sre.IN, sre.ANY)
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT) and arg[1] == sre.MAXREPEAT and (
+                len(arg[2]) == 1 and arg[2][0][0] in single):
+            now = _characters(arg[2][0], getattr(arg[2], "state", state), sre)
+            if before & now:
+                return True
+            before = now
+        else:
+            before = frozenset()
+    return False
+
+
+def _lint(items: Any, sre: Any, in_plain_group: bool = False) -> str | None:
+    """Return why the parsed sequence ``items`` breaks a structural authoring rule, or ``None``.
+
+    ``in_plain_group``: whether ``items`` is the body of a plain group, which the check of its outer sequence reads.
+    """
     single = (sre.LITERAL, sre.NOT_LITERAL, sre.IN, sre.ANY)
     state = getattr(items, "state", None)
+    if not in_plain_group and _splits_one_run(items, sre):
+        return "has two open repeats side by side that can split the same text"
     for index, (op, arg) in enumerate(items):
         # W123-S1 (AGY-11): a group that always ends with a space counts as the space ("(he |she )('s|is)").
         spaced = (op is sre.LITERAL and arg == ord(" ")) or (
@@ -477,10 +672,95 @@ def _lint(items: Any, sre: Any) -> str | None:
         else:
             continue
         for part in parts:
-            problem = _lint(part, sre)
+            problem = _lint(part, sre, op is sre.SUBPATTERN)
             if problem:
                 return problem
     return None
+
+
+#: How many letters a class matches before it counts as "any letter".
+_ANY_LETTER = 13
+
+
+def _takes_any_word(items: Any, sre: Any) -> bool:
+    """Whether ``items`` holds a run of any letters, outside its own negative lookarounds (which only narrow it)."""
+    state = getattr(items, "state", None)
+    for op, arg in items:
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            parts = [arg[2]]
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = [_group_body(op, arg, sre)]
+        elif op is sre.BRANCH:
+            parts = list(arg[1])
+        elif op is sre.ASSERT:
+            parts = [arg[1]]
+        elif op in (sre.ANY, sre.NOT_LITERAL, sre.IN):
+            if sum("a" <= character <= "z" for character in _characters((op, arg), state, sre)) >= _ANY_LETTER:
+                return True
+            continue
+        else:
+            continue
+        if any(_takes_any_word(part, sre) for part in parts):
+            return True
+    return False
+
+
+def _is_no_further_letter(body: Any, sre: Any) -> bool:
+    """Whether ``body`` is one class after optional signs: as a negative lookahead, the end of the statement."""
+    *signs, last = body
+    return bool(last[0] is sre.IN and all(sign[0] is sre.MAX_REPEAT and sign[1][0] == 0 for sign in signs))
+
+
+def _ends_the_statement(items: Any, sre: Any) -> bool:
+    """Whether every match of ``items`` stands before the end of the statement (``\\Z`` is a lookahead by now)."""
+    rest = [(op, arg) for op, arg in items if op is not sre.AT]
+    if not rest:
+        return False
+    op, arg = rest[-1]
+    if op is sre.BRANCH:
+        return all(_ends_the_statement(part, sre) for part in arg[1])
+    if op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+        return _ends_the_statement(_group_body(op, arg, sre), sre)
+    return bool(op is sre.ASSERT or (op is sre.ASSERT_NOT and _is_no_further_letter(arg[1], sre)))
+
+
+def _holds_an_open_exclusion(items: Any, sre: Any, continued: bool = False) -> bool:
+    """Whether an exclusion of ``items`` takes any word.
+
+    Such an exclusion silences a statement that nobody listed (11.3, the closing rule): the words that an exclusion of
+    a rule that pages may read are closed lists. "No further letter" (one class after optional signs) is an end and
+    takes no word. A nested negative lookaround weakens the exclusion (it brings pages back), so it may take any word.
+
+    "Any word but these" at the end of a pattern (``kill (?!the project)[a-z]+``) is the same thing the other way round:
+    whatever follows the listed words is silent. The same guard is fine where the pattern goes on after the free word:
+    in a gap it says which words the gap may not hold. ``continued``: whether the pattern goes on after ``items``.
+    """
+    sequence = list(items)
+    for index, (op, arg) in enumerate(sequence):
+        goes_on = continued or not _nullable(sequence[index + 1:], sre)
+        if op is sre.ASSERT_NOT:
+            if not _is_no_further_letter(arg[1], sre) and _takes_any_word(arg[1], sre):
+                return True
+            # The words that must follow; optional ones before the free word ("(?:the )?") change nothing.
+            after = [item for item in sequence[index + 1:] if item[0] not in (sre.ASSERT_NOT, sre.AT) and not _nullable([item], sre)]
+            if (arg[0] > 0 and len(after) == 1 and after[0][0] in (sre.MAX_REPEAT, sre.MIN_REPEAT)
+                    and _takes_any_word(after, sre) and not continued
+                    and not _is_no_further_letter(arg[1], sre) and not _ends_the_statement(arg[1], sre)):
+                return True
+            continue
+        if op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            parts = [arg[2]]
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            parts = [_group_body(op, arg, sre)]
+        elif op is sre.BRANCH:
+            parts = list(arg[1])
+        elif op is sre.ASSERT:
+            parts = [arg[1]]
+        else:
+            continue
+        if any(_holds_an_open_exclusion(part, sre, goes_on) for part in parts):
+            return True
+    return False
 
 
 def _class_holds_a_word_character(members: Any, sre: Any) -> bool:
@@ -647,12 +927,15 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
     rule_id = raw["id"]
     if not isinstance(rule_id, str) or not _RULE_ID.match(rule_id):
         raise _fail(f"rule {index} has an invalid id")
+    for key in ("category", "level", "negation_policy"):
+        if not isinstance(raw[key], str):
+            raise _fail(f"rule {rule_id} has a {key} that is not a text")
     if raw["category"] not in CATEGORIES:
         raise _fail(f"rule {rule_id} has an unknown category")
     try:
         level = CrisisLevel(raw["level"])
-    except ValueError as exc:
-        raise _fail(f"rule {rule_id} has an unknown level") from exc
+    except ValueError:
+        raise _fail(f"rule {rule_id} has an unknown level") from None
     if level == CrisisLevel.NONE:
         raise _fail(f"rule {rule_id} has level NONE")
     policy = raw["negation_policy"]
@@ -668,7 +951,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
     if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
-    compiled, anchors = [], []
+    sre = _parser()
+    compiled, anchors, further = [], [], []
     for pattern in patterns:
         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
@@ -676,16 +960,13 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
             raise _fail(f"rule {rule_id} has a pattern that could match across clauses (\\s \\S \\W \\D \\n [^ or (?s)")
         expanded = expand_clause_end(pattern)
         try:
-            compiled.append(re.compile(expanded, re.MULTILINE))
-        except re.error as exc:
-            raise _fail(f"rule {rule_id} has a pattern that does not compile") from exc
-        parsed = _parser().parse(expanded)
-        problem = _lint(parsed, _parser())
-        if problem:
-            raise _fail(f"rule {rule_id} has a pattern that {problem}")
-        if _holds_a_break_word(parsed, _parser()):
-            raise _fail(f"rule {rule_id} has a pattern that holds a clause-break word (the text is split there)")
-        anchors.append(literal_anchors(expanded))
+            parsed = sre.parse(expanded, re.MULTILINE)
+            compiled.append(_compile_parsed(expanded, parsed))
+        except (re.error, *_BROKEN):
+            raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+        sets = _literal_sets(parsed, sre)
+        anchors.append(sets[0] if sets else ())
+        further.append(_further_words(sets))
     return Rule(
         id=rule_id,
         category=raw["category"],
@@ -695,11 +976,74 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
         negation_policy=policy,
         compiled=tuple(compiled),
         anchors=tuple(anchors),
+        further=tuple(further),
     )
 
 
+def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+    """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
+    once and not twice. The lint compares the two for every pattern."""
+    code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
+    names = parsed.state.groupdict
+    by_index: list[str | None] = [None] * parsed.state.groups
+    for name, index in names.items():
+        by_index[index] = name
+    found: re.Pattern[str] = importlib.import_module("_sre").compile(
+        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
+    return found
+
+
+def _pages(rule: Rule) -> bool:
+    return rule.level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+
+
+def _lint_lexicon(lexicon: Lexicon) -> None:
+    """The structural authoring rules, for every pattern as it runs. Raises ``LexiconError``.
+
+    It reads nothing but the text of each compiled pattern and whether its rule pages: ``_lint_digest`` relies on it.
+    """
+    sre = _parser()
+    for rule in lexicon.rules:
+        for compiled in rule.compiled:
+            parsed = sre.parse(compiled.pattern)
+            problem = _lint(parsed, sre)
+            if problem:
+                raise _fail(f"rule {rule.id} has a pattern that {problem}")
+            if _pages(rule) and _holds_an_open_exclusion(parsed, sre):
+                raise _fail(f"rule {rule.id} has an exclusion that takes any word (rule 11.3: closed lists, then the end)")
+            if _holds_a_break_word(parsed, sre):
+                raise _fail(f"rule {rule.id} has a pattern that holds a clause-break word (the text is split there)")
+            again = re.compile(compiled.pattern, re.MULTILINE)  # ``==`` leaves the groups and their names out
+            if (again, again.groups, again.groupindex) != (compiled, compiled.groups, compiled.groupindex):
+                raise _fail(f"rule {rule.id} has a pattern that _compile_parsed and re.compile read in two ways")
+
+
+def _check_totals(document: Any) -> None:
+    """Refuse a lexicon file that is not whole (fix batch 4, item 49).
+
+    ``totals`` says how many rules and patterns the file holds, and it is the last key of the file, so a file that was
+    cut anywhere has lost it, and a file that lost a rule or a pattern on the way does not agree with it.
+    """
+    totals = document.get("totals") if isinstance(document, dict) else None
+    if not isinstance(totals, dict) or list(document)[-1] != "totals":
+        raise _fail("the file does not end with its totals (it may be cut)")
+    rules = document.get("rules")
+    rules = rules if isinstance(rules, list) else []
+    patterns = [rule.get("patterns") if isinstance(rule, dict) else None for rule in rules]
+    counted = {"rules": len(rules), "patterns": sum(len(own) for own in patterns if isinstance(own, list))}
+    if totals != counted:
+        raise _fail(f"totals does not say the {counted['rules']} rules and {counted['patterns']} patterns that the file holds")
+
+
 def parse_lexicon(document: Any) -> Lexicon:
-    """Validate and compile a parsed lexicon document. Raises ``LexiconError``."""
+    """Validate, compile and lint a parsed lexicon document. Raises ``LexiconError``."""
+    lexicon = _build_lexicon(document)
+    _lint_lexicon(lexicon)
+    return lexicon
+
+
+def _build_lexicon(document: Any) -> Lexicon:
+    """Validate and compile a parsed lexicon document, without the lint."""
     if not isinstance(document, dict) or not isinstance(document.get("metadata"), dict):
         raise _fail("the document needs a metadata mapping")
     metadata = dict(document["metadata"])
@@ -719,19 +1063,138 @@ def parse_lexicon(document: Any) -> Lexicon:
     return Lexicon(metadata=MappingProxyType(metadata), rules=rules)
 
 
-@functools.lru_cache(maxsize=4)
-def _load(path: str) -> Lexicon:
+def _read_document(text: str) -> Any:
+    """The YAML document, with a key said twice refused: YAML keeps the last one, which could replace every rule."""
     import yaml  # imported here so the package import stays light
 
+    class Loader(yaml.SafeLoader):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+            seen: set[Any] = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise _fail(f"the lexicon file says a key twice (line {key_node.start_mark.line + 1})")
+                seen.add(key)
+            return super().construct_mapping(node, deep=deep)
+
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        return yaml.load(text, Loader)  # noqa: S506 - a SafeLoader
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+    raise _fail(f"the lexicon file is not valid YAML{where}")
+
+
+def lint_digest_path(path: Path) -> Path:
+    """The digest file of a lexicon file: beside it, so that it is packaged and copied with it."""
+    return path.with_name(path.stem + ".lint.sha256")
+
+
+def _lint_code() -> tuple[Path, ...]:
+    """The source files that the answer of the lint depends on: this module, ``normalize.py`` and the standard library's
+    regular-expression parser and compiler, whose trees the lint reads. (The files of ``re`` are the same from Python
+    3.12.9 on; what is not Python code there is covered by the interpreter's tag in ``_lint_digest``.)"""
+    parts = ("re", "re._parser", "re._compiler", "re._constants", "re._casefix")
+    here = Path(__file__).resolve()
+    return (here, here.with_name("normalize.py"), *(Path(str(importlib.import_module(part).__file__)) for part in parts))
+
+
+def _read_lint_code() -> tuple[bytes, ...]:
+    return tuple(path.read_bytes() for path in _lint_code())
+
+
+def _lint_digest(data: bytes, lexicon: Lexicon, code: tuple[bytes, ...] | None = None) -> str:
+    """What a passed lint is filed under: the bytes of the YAML, the code of the lint, and what the lint is given (each
+    pattern as it runs, and whether its rule pages), which also covers the YAML library, the fragments and the levels.
+    ``code`` is the code of the lint when it was read before.
+
+    A CR LF counts as LF: git and Python write it on Windows, and the reader of the YAML and Python read both alike.
+    """
+    digest = hashlib.sha256()
+    given = "\0".join(f"{_pages(rule):d}{compiled.pattern}" for rule in lexicon.rules for compiled in rule.compiled)
+    for part in (str(sys.implementation.cache_tag).encode(), *(code or _read_lint_code()), data,
+                 given.encode("utf-8", "surrogatepass")):
+        part = part.replace(b"\r\n", b"\n")
+        digest.update(b"%d:" % len(part) + part)
+    return digest.hexdigest()
+
+
+def _lint_is_proven(path: Path, data: bytes, lexicon: Lexicon) -> bool:
+    """Whether the digest file says that this lexicon passed this lint. Whatever else it says is logged, and is no."""
+    file = lint_digest_path(path)
+    try:
+        written = file.read_bytes().strip()
+        reason = "different"
+        if written == _lint_digest(data, lexicon).encode():
+            return True
+    except OSError as exc:  # the digest file, or a source file of the lint
+        reason = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
+    structlog.get_logger("solace_clinical").warning(
+        "crisis_lexicon_linted_in_full", digest_file=file.name, digest=reason, renew=RENEW_LINT_DIGEST)
+    return False
+
+
+@contextlib.contextmanager
+def _without_garbage_collection() -> Iterator[None]:
+    """A load makes millions of small objects that live for a moment and hold no cycle: the collector only costs time."""
+    was_on = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_on:
+            gc.enable()
+
+
+@contextlib.contextmanager
+def _reading_a_file() -> Iterator[None]:
+    """Whatever a broken lexicon file raises on the way becomes a ``LexiconError`` without its contents."""
+    try:
+        with _without_garbage_collection():
+            yield
     except OSError as exc:
         raise _fail("the lexicon file cannot be read") from exc
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise _fail("the lexicon file is not valid YAML") from exc
-    return parse_lexicon(document)
+    except LexiconError:
+        raise
+    except _BROKEN:
+        raise _fail("the lexicon file holds a value that cannot be read") from None
+
+
+def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+    """The bytes of a lexicon file and the lexicon in them, with every check but the lint."""
+    data = path.read_bytes()
+    document = _read_document(io.StringIO(data.decode("utf-8"), newline=None).read())
+    _check_totals(document)
+    return data, _build_lexicon(document)
+
+
+@functools.lru_cache(maxsize=4)
+def _load(path: str) -> Lexicon:
+    with _reading_a_file():
+        data, lexicon = _read_lexicon(Path(path))
+        if not _lint_is_proven(Path(path), data, lexicon):
+            _lint_lexicon(lexicon)
+        return lexicon
+
+
+def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
+    """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
+
+    The digest stands for the code that was read before the lint. When that is not the code that runs here, or a file of
+    it was saved before the lint ended (it takes minutes on a busy machine), nothing is written.
+    """
+    changed = _fail(f"the code of the lint changed while this ran; no digest is written. Run it again: {RENEW_LINT_DIGEST}")
+    code = _read_lint_code()
+    if compile(code[0], __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
+        raise changed
+    with _reading_a_file():
+        data, lexicon = _read_lexicon(path)
+        _lint_lexicon(lexicon)
+        digest = _lint_digest(data, lexicon, code)
+    if _read_lint_code() != code:
+        raise changed
+    lint_digest_path(path).write_bytes(digest.encode() + b"\n")
+    return digest
 
 
 def load_lexicon(path: str | Path | None = None) -> Lexicon:
@@ -745,18 +1208,23 @@ __all__ = [
     "CLAUSE_END",
     "CLAUSE_TAIL_MAX",
     "CLAUSE_TAIL_WORDS",
-    "EXCLUSION_CONTINUATIONS",
     "EXCLUSION_END",
     "LEXICON_PATH",
     "LEXICON_VERSION",
     "MAX_GROUP_REPEAT",
     "NEGATION_POLICIES",
+    "ORDINARY_CONTINUATIONS",
+    "ORDINARY_EVENTS",
+    "ORDINARY_OBJECTS",
+    "RENEW_LINT_DIGEST",
     "Lexicon",
     "LexiconError",
     "Rule",
     "expand_clause_end",
+    "lint_digest_path",
     "literal_anchors",
     "load_lexicon",
     "parse_lexicon",
+    "renew_lint_digest",
     "without_exclusions",
 ]

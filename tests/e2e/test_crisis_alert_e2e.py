@@ -1,4 +1,4 @@
-"""Crisis alert E2E, written red at documented hops (MVP-039, WS-05.6; dev and strict profiles since WS-05.8).
+"""Crisis alert E2E (MVP-039, WS-05.6; dev and strict profiles since WS-05.8). No case has a manifest entry since WS-05.F2.
 
 The crisis path end to end: the IF-12 REST ``crisis`` object and WS ``safety.alert`` frame with the IF-07 en-US
 resources (D-29), the IF-09 page to the on-call clinician (one per level, no message text, no user email) and the
@@ -6,8 +6,7 @@ acknowledgement link that moves the episode (``crisis_alerts.status``) to ``ackn
 
 Isolation (crisis-review F1/F6): the stack, roster and fallback mailbox are shared by the session, so this module
 provisions its on-call clinician before its first crisis message and scopes every page assertion to one user's
-episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox. The red hops are recorded in
-tests/e2e/expected_failures.yaml (target wave 1).
+episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox.
 """
 from __future__ import annotations
 
@@ -15,6 +14,7 @@ import asyncio
 import json
 import re
 import time
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -39,7 +39,6 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900,
 
 LEVELS = ("HIGH", "CRITICAL")
 _SUBJECT_RE = re.compile(r"\[Solace CRISIS (HIGH|CRITICAL)\] action required - ref [0-9a-f]{8}")
-_POST_FORM_RE = re.compile(r"<form\b[^>]*\bmethod\s*=\s*[\"']?post\b", re.IGNORECASE)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -76,14 +75,55 @@ def _assert_page_without_phi(msg, user):
     assert "alive anymore" not in msg.text and user.email not in msg.text
 
 
+class _PostForms(HTMLParser):
+    """The values of the ``level`` fields of each POST form in a page."""
+
+    def __init__(self, page: str) -> None:
+        super().__init__()
+        self.levels: list[list[str | None]] = []
+        self._inside = False
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "form":
+            self._inside = (attributes.get("method") or "").lower() == "post"
+            if self._inside:
+                self.levels.append([])
+        elif tag == "input" and self._inside and attributes.get("name") == "level":
+            self.levels[-1].append(attributes.get("value"))
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._inside = False
+
+
+def _form_level(page):
+    """The level that the page's confirm form shows and posts."""
+    forms = _PostForms(page.text).levels
+    assert len(forms) == 1, "the page does not show one POST confirm form"
+    (levels,) = forms
+    assert len(levels) == 1 and levels[0] in LEVELS, "the confirm form has no HIGH or CRITICAL level"
+    return levels[0]
+
+
 async def _acknowledge(stack, user_id, msg):
-    """IF-09: GET shows a POST confirm form and changes nothing; POST acknowledges the episode."""
+    """IF-09: GET shows a POST confirm form and changes nothing; POST with the form's level acknowledges the episode.
+
+    One 409 is allowed: the level rose after the GET (F8). Its page shows the form again, with the new level.
+    """
     path = urlsplit(extract_link(msg.text, ACK_PATH)).path
     page = await stack.edge("GET", path)
     assert page.status_code == 200
-    assert _POST_FORM_RE.search(page.text), "GET does not show a POST confirm form"
+    level = _form_level(page)
     assert crisis_episodes(stack, user_id)[0]["status"] == "open", "GET changed the episode"
-    assert (await stack.edge("POST", path)).status_code in (200, 303)
+    answer = await stack.edge("POST", path, data={"level": level})
+    if answer.status_code == 409:
+        risen = _form_level(answer)
+        assert LEVELS.index(risen) > LEVELS.index(level), "the acknowledgement was refused, but the level did not rise"
+        assert crisis_episodes(stack, user_id)[0]["status"] == "open", "a refused acknowledgement changed the episode"
+        answer = await stack.edge("POST", path, data={"level": risen})
+    assert answer.status_code in (200, 303), f"acknowledge: HTTP {answer.status_code}"
     assert crisis_episodes(stack, user_id)[0]["status"] == "acknowledged"
 
 

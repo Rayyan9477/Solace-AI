@@ -2,7 +2,7 @@
 
 Solace-AI is a mental-health AI companion backend. It has 10 FastAPI microservices: orchestrator, user, safety, notification, diagnosis, memory, therapy, personality, config (frozen by D-19) and analytics. The stack is Python 3.12, LangGraph, Kafka with a transactional outbox, PostgreSQL with FORCE row level security, Redis, optional Weaviate and ClickHouse. It uses structlog, Pydantic and async throughout.
 
-Shared packages live in `src/`: `solace_clinical` (crisis lexicon and screen; no service uses it yet), `solace_common`, `solace_events`, `solace_security`, `solace_infrastructure` (including the IF-01 runtime) and `solace_testing`. The services live in `services/`.
+Shared packages live in `src/`: `solace_clinical` (crisis lexicon and screen; safety, orchestrator, diagnosis and notification use it), `solace_common`, `solace_events`, `solace_security`, `solace_infrastructure` (including the IF-01 runtime) and `solace_testing`. The services live in `services/`.
 
 ## Standing rules (owner-set, binding)
 
@@ -36,8 +36,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 - Real-infrastructure tests (Postgres, Kafka or Redis in Docker) run with `SOLACE_REQUIRE_REALINFRA=1`.
 - Remove images by tag (`docker rmi <tag>`, never `-f <id>`), and leave no containers or volumes behind.
 - `.venv/bin/python scripts/ci/run_suites.py --tier unit` runs every unit suite, one process each (about 5 minutes).
-- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`, plus the safety case ruled on 2026-12-22; WS-03.F2 and WS-01.F5 cleared the others). Any other red is a regression: fix it, or log a Ruling before you list it here.
-  - `services/safety_service/tests/test_events.py::TestSafetyEventPublishing::test_no_events_emitted_without_publisher`: red in CI and cloud sessions, green on the owner's machine (B-1, owner WS-12.6).
+- Known baseline red (W1 entry baseline of 2026-12-01, `docs/mvp/exec-state/reports/W1-entry-baseline.md`; WS-03.F2, WS-01.F5 and WS-12.6 cleared the others). Any other red is a regression: fix it, or log a Ruling before you list it here.
   - 4 cases in `tests/migrations` (TLS against a real Postgres): red only when Docker is off, so start Docker before you read them as a failure.
 - `main` is red in CI and has no branch protection, so compare failures with this list by test name. The E2E job runs only on manual dispatch.
 

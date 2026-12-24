@@ -136,10 +136,30 @@ index 0000000..363c0e1
 +
 +The publisher is a fake: the outbox, Kafka and a live page are covered elsewhere (WS-16.5, WS-13.8).
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
-index da8fecc..445eaba 100644
+index da8fecc..fd1fe92 100644
 --- a/services/diagnosis_service/src/domain/differential.py
 +++ b/services/diagnosis_service/src/domain/differential.py
-@@ -389,14 +389,15 @@ class DifferentialGenerator:
+@@ -4,6 +4,7 @@ Generates clinical hypotheses with confidence scores and dimensional mapping.
+ """
+ from __future__ import annotations
+ import json
++import re
+ from dataclasses import dataclass, field
+ from decimal import Decimal
+ from typing import TYPE_CHECKING, Any
+@@ -34,6 +35,11 @@ DIFFERENTIAL_PROMPT = (
+ )
+ 
+ 
++def _plain(name: str) -> str:
++    """The name of a symptom without the differences in spelling that the LLM may bring in."""
++    return re.sub(r"[\s_-]+", "_", name.strip().lower())
++
++
+ class DifferentialSettings(BaseSettings):
+     """Differential generator configuration."""
+     max_hypotheses: int = Field(default=5)
+@@ -389,14 +395,15 @@ class DifferentialGenerator:
  
      async def generate(self, symptoms: list[SymptomDTO],
                         user_context: dict[str, Any]) -> DifferentialResult:
@@ -157,7 +177,7 @@ index da8fecc..445eaba 100644
                  hypotheses.append((disorder, confidence, details))
          hypotheses.sort(key=lambda x: x[1], reverse=True)
          for disorder, confidence, details in hypotheses[:self._settings.max_hypotheses]:
-@@ -419,7 +420,7 @@ class DifferentialGenerator:
+@@ -419,7 +426,7 @@ class DifferentialGenerator:
              result.hypotheses.append(hypothesis)
  
          # Enhance with LLM differential when available
@@ -166,19 +186,26 @@ index da8fecc..445eaba 100644
              llm_hypotheses = await self._llm_generate_differential(symptoms, result)
              if llm_hypotheses:
                  existing_codes = {h.dsm5_code for h in result.hypotheses}
-@@ -465,6 +466,11 @@ class DifferentialGenerator:
+@@ -460,11 +467,18 @@ class DifferentialGenerator:
+                 max_tokens=600,
+             )
+             parsed = json.loads(response.strip())
++            given = {_plain(s.name): s.name for s in symptoms}
+             llm_hypotheses: list[HypothesisDTO] = []
+             for item in parsed["hypotheses"]:
                  confidence = float(item.get("confidence", 0.5))
                  if confidence < self._settings.min_confidence_threshold:
                      continue
 +                criteria = item.get("criteria_met")
-+                criteria_met = [c for c in criteria if isinstance(c, str) and c.strip()] if isinstance(
-+                    criteria, list) else []
++                # Only a symptom that the model was given can support a hypothesis. It may name others.
++                names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
++                criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
 +                if not criteria_met:
 +                    continue
                  llm_hypotheses.append(HypothesisDTO(
                      hypothesis_id=uuid4(),
                      name=item.get("name", "Unknown"),
-@@ -475,7 +481,7 @@ class DifferentialGenerator:
+@@ -475,7 +489,7 @@ class DifferentialGenerator:
                          Decimal(str(max(0, confidence - 0.15))),
                          Decimal(str(min(1, confidence + 0.15))),
                      ),
@@ -187,7 +214,7 @@ index da8fecc..445eaba 100644
                      criteria_missing=[],
                      supporting_evidence=[item.get("reasoning", "")],
                      severity=SeverityLevel.MODERATE,
-@@ -554,7 +560,10 @@ class DifferentialGenerator:
+@@ -554,7 +568,10 @@ class DifferentialGenerator:
  
      def _identify_missing_info(self, symptoms: list[SymptomDTO],
                                  hypotheses: list[tuple[str, float, dict[str, Any]]]) -> list[str]:
@@ -200,35 +227,47 @@ index da8fecc..445eaba 100644
          has_duration = any(s.duration for s in symptoms)
          has_onset = any(s.onset for s in symptoms)
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
-index 4831937..cdda3b8 100644
+index 4831937..2f40934 100644
 --- a/services/diagnosis_service/src/domain/models.py
 +++ b/services/diagnosis_service/src/domain/models.py
-@@ -57,6 +57,8 @@ class AssessmentResult:
+@@ -24,6 +24,9 @@ class SessionState:
+     phase: DiagnosisPhase = DiagnosisPhase.RAPPORT
+     symptoms: list[SymptomDTO] = field(default_factory=list)
+     differential: DifferentialDTO | None = None
++    # What the differential was generated from. If the symptoms are others by now (two turns at once), the next turn
++    # generates again. None: not known, as in a session that comes from the store.
++    differential_symptoms: list[SymptomDTO] | None = field(default=None, compare=False)
+     messages: list[dict[str, str]] = field(default_factory=list)
+     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+     reasoning_history: list[ReasoningStepResultDTO] = field(default_factory=list)
+@@ -57,6 +60,10 @@ class AssessmentResult:
      risk_categories: list[str] = field(default_factory=list)
      degraded: list[str] = field(default_factory=list)  # what the turn had to do without; never a safety flag
      detection_layer: int = 1
 +    timing: dict[str, str] = field(default_factory=dict)  # what the message states, for the symptoms of the session
-+    differential_is_new: bool = False  # generated by this turn; otherwise it is the one that the session had
++    named_again: list[SymptomDTO] = field(default_factory=list)  # known to client and session, and in the message
++    # What this turn has generated its differential from. None: the differential is the one that the session had.
++    differential_symptoms: list[SymptomDTO] | None = None
  
  
  @dataclass
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..783e64b 100644
+index c1f5979..97bc315 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -35,6 +35,7 @@ from .erasure import build_user_data_erasure
  from .risk import (
      DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
  )
-+from .symptom_extractor import fill_in
++from .symptom_extractor import fill_in, is_worse, restate
  from ..events import (
      SERVICE_NAME, EventDispatcher, EventFactory, SymptomExtractedEvent, HypothesisGeneratedEvent,
      DiagnosisRecordedEvent, build_crisis_detected_event,
-@@ -573,22 +574,42 @@ class DiagnosisService(ServiceBase):
+@@ -573,22 +574,44 @@ class DiagnosisService(ServiceBase):
          step1_start = time.perf_counter()
          step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
                                                    user_id=user_id, session_id=session_id, raised=raised)
-+        timing = step1_result.pop("timing", {})
++        timing, named_again = step1_result.pop("timing", {}), step1_result.pop("named_again", [])
          reasoning_chain.append(ReasoningStepResultDTO(
              step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
              output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
@@ -243,11 +282,13 @@ index c1f5979..783e64b 100644
 +        # _update_session merges them into the session only AFTER this chain, so this is a local view of the same merge;
 +        # session.symptoms is left untouched here.
 +        prior_symptoms = list(session.symptoms) if session else []
-+        working_symptoms = self._working_set(prior_symptoms, step1_result["symptoms"], timing)
++        working_symptoms = self._working_set(prior_symptoms, [*step1_result["symptoms"], *named_again], timing)
 +        # A turn without new clinical content leaves the differential of the session as it was. So does one that
 +        # generates nothing, but what is missing is then that of the new set.
 +        kept = session.differential if session and session.differential and session.differential.primary else None
-+        generate = kept is None or working_symptoms != prior_symptoms
++        known = session.differential_symptoms if session else None
++        generate = kept is None or not self._same_content(
++            working_symptoms, prior_symptoms if known is None else known)
 +        step2_result: dict[str, Any] = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
 +        if generate:
 +            step2_result = await self._step2_hypothesize(working_symptoms, user_context, user_id=user_id,
@@ -272,7 +313,7 @@ index c1f5979..783e64b 100644
          # Forward missing_info from step 2 so step 4 can use it
          step3_result["missing_info"] = step2_result.get("missing_info", [])
          reasoning_chain.append(ReasoningStepResultDTO(
-@@ -597,33 +618,18 @@ class DiagnosisService(ServiceBase):
+@@ -597,33 +620,19 @@ class DiagnosisService(ServiceBase):
              duration_ms=int((time.perf_counter() - step3_start) * 1000), details=step3_result,
          ))
          step4_start = time.perf_counter()
@@ -306,41 +347,57 @@ index c1f5979..783e64b 100644
 -        result.differential = step4_result["differential"]
 +                                                   safety_flags=raised.screen.flags, kept=kept is not None)
 +        result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
-+        result.differential, result.differential_is_new = step4_result["differential"], generate
++        result.named_again, result.differential = named_again, step4_result["differential"]
++        result.differential_symptoms = working_symptoms if generate else None
          result.reasoning_chain = reasoning_chain
          result.next_question = step4_result["next_question"]
          result.response_text = step4_result["response"]
-@@ -631,6 +637,20 @@ class DiagnosisService(ServiceBase):
+@@ -631,6 +640,26 @@ class DiagnosisService(ServiceBase):
          result.processing_time_ms = int((time.perf_counter() - start_time) * 1000)
          return result
  
 +    @staticmethod
 +    def _working_set(prior: list[SymptomDTO], extracted: list[SymptomDTO], timing: dict[str, str]) -> list[SymptomDTO]:
 +        """The symptoms of a session with those of one turn, each name once (case-insensitive). A known symptom keeps
-+        its entry and its details; it gets the details that it lacks from a turn that names it again, and the timing
-+        of a turn that names no new symptom, which answers a question about the known ones."""
++        its entry and its details; it gets the details that it lacks and a higher severity from a turn that names it
++        again, and the timing of a turn that names no new symptom, which answers a question about the known ones."""
 +        merged: dict[str, SymptomDTO] = {}
 +        for s in [*prior, *extracted]:
 +            known = merged.get(s.name.lower())
-+            merged[s.name.lower()] = s if known is None else fill_in(known, {
-+                "duration": s.duration, "onset": s.onset, "frequency": s.frequency, "triggers": s.triggers})
++            merged[s.name.lower()] = s if known is None else restate(known, s)
 +        if {s.name.lower() for s in extracted} <= {s.name.lower() for s in prior}:
 +            return [fill_in(s, timing) for s in merged.values()]
 +        return list(merged.values())
 +
++    @staticmethod
++    def _same_content(one: list[SymptomDTO], other: list[SymptomDTO]) -> bool:
++        """Whether two sets say the same to the generator. Their order and the ids say nothing."""
++        def content(symptoms: list[SymptomDTO]) -> dict[str, tuple[Any, ...]]:
++            return {s.name.lower(): (s.severity, s.duration, s.onset, s.frequency, s.triggers) for s in symptoms}
++        return content(one) == content(other)
++
      async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                               existing: list[SymptomDTO],
                               user_id: UUID | None = None,
-@@ -647,7 +667,7 @@ class DiagnosisService(ServiceBase):
+@@ -646,8 +675,15 @@ class DiagnosisService(ServiceBase):
+         if extraction is None:
              result = {"symptoms": existing, "temporal": {}, "contextual": []}
          else:
-             result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
+-            result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
 -                      "contextual": extraction.contextual_factors}
-+                      "contextual": extraction.contextual_factors, "timing": getattr(extraction, "timing", {})}
++            # The client's list may come from another session. A symptom of the message that only the client knows, or
++            # that got worse, is news of this session; the others only bring their details.
++            session = self._own_session(session_id, user_id)
++            known = {s.name.lower(): s for s in session.symptoms} if session else {}
++            listed = getattr(extraction, "named_again", [])
++            news = [s for s in listed if s.name.lower() not in known or is_worse(s, known[s.name.lower()])]
++            result = {"symptoms": [*extraction.symptoms, *news], "temporal": extraction.temporal_info,
++                      "contextual": extraction.contextual_factors, "timing": getattr(extraction, "timing", {}),
++                      "named_again": [s for s in listed if s not in news]}
              # An extractor can add a flag or raise the level, never lower what the screen found.
              raised.screen = self._raised_by(extraction, before)
              raised.degraded += getattr(extraction, "degraded", [])
-@@ -774,11 +794,13 @@ class DiagnosisService(ServiceBase):
+@@ -774,11 +810,13 @@ class DiagnosisService(ServiceBase):
  
      async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
                                  user_id: UUID | None = None,
@@ -357,7 +414,7 @@ index c1f5979..783e64b 100644
                        "hitop_scores": differential.hitop_scores,
                        "degraded": getattr(differential, "degraded", [])}
          else:
-@@ -794,6 +816,14 @@ class DiagnosisService(ServiceBase):
+@@ -794,6 +832,14 @@ class DiagnosisService(ServiceBase):
                  ))
          return result
  
@@ -372,7 +429,7 @@ index c1f5979..783e64b 100644
      async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
          """Step 3: Challenge - Devil's Advocate adversarial review."""
          if not self._settings.enable_anti_sycophancy:
-@@ -822,17 +852,22 @@ class DiagnosisService(ServiceBase):
+@@ -822,17 +868,22 @@ class DiagnosisService(ServiceBase):
      async def _step4_synthesize(self, hypotheses: list[HypothesisDTO], challenge_result: dict[str, Any],
                                   phase: DiagnosisPhase, message: str,
                                   session: SessionState | None = None,
@@ -404,7 +461,7 @@ index c1f5979..783e64b 100644
          next_question = self._generate_next_question(phase, differential, challenge_result)
          response = self._generate_response(phase, differential, next_question)
          return {"differential": differential, "next_question": next_question,
-@@ -893,8 +928,9 @@ class DiagnosisService(ServiceBase):
+@@ -893,8 +944,9 @@ class DiagnosisService(ServiceBase):
          return f"{response} {next_question}" if next_question else response
  
      def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
@@ -416,7 +473,7 @@ index c1f5979..783e64b 100644
          # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
          if safety_flags:
              return DiagnosisPhase.CRISIS
-@@ -904,7 +940,7 @@ class DiagnosisService(ServiceBase):
+@@ -904,7 +956,7 @@ class DiagnosisService(ServiceBase):
          # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
          if current == DiagnosisPhase.CRISIS:
              return DiagnosisPhase.CRISIS
@@ -425,7 +482,7 @@ index c1f5979..783e64b 100644
              return phases[idx + 1]
          return current
  
-@@ -950,11 +986,11 @@ class DiagnosisService(ServiceBase):
+@@ -950,11 +1002,15 @@ class DiagnosisService(ServiceBase):
                  session.messages.append({"role": "user", "content": message})
              if result.response_text:
                  session.messages.append({"role": "assistant", "content": result.response_text})
@@ -434,15 +491,19 @@ index c1f5979..783e64b 100644
 -            new_symptoms = [s for s in result.extracted_symptoms if s.name.lower() not in existing_names]
 -            session.symptoms.extend(new_symptoms)
 -            session.differential = result.differential
-+            session.symptoms = self._working_set(session.symptoms, result.extracted_symptoms, result.timing)
-+            # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding,
-+            # and another turn may have found one meanwhile (MVP-124).
-+            if result.differential_is_new and result.differential.primary is not None:
++            session.symptoms = self._working_set(
++                session.symptoms, [*result.extracted_symptoms, *result.named_again], result.timing)
++            # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
++            # And not if another turn has meanwhile generated one from all the symptoms (MVP-124).
++            if (result.differential_symptoms is not None and result.differential.primary is not None
++                    and (session.differential_symptoms is None
++                         or not self._same_content(session.differential_symptoms, session.symptoms))):
 +                session.differential = result.differential
++                session.differential_symptoms = result.differential_symptoms
              session.reasoning_history.extend(result.reasoning_chain)
              session.safety_flags.extend(result.safety_flags)
              return session
-@@ -1056,8 +1092,11 @@ class DiagnosisService(ServiceBase):
+@@ -1056,8 +1112,11 @@ class DiagnosisService(ServiceBase):
          duration = datetime.now(timezone.utc) - session.started_at
          summary = self._generate_session_summary(session) if generate_summary else None
          self._store_session_history(user_id, session)
@@ -455,7 +516,7 @@ index c1f5979..783e64b 100644
              try:
                  from .entities import DiagnosisRecordEntity
                  primary = session.differential.primary if session.differential else None
-@@ -1081,7 +1120,7 @@ class DiagnosisService(ServiceBase):
+@@ -1081,7 +1140,7 @@ class DiagnosisService(ServiceBase):
                  logger.error("session_record_persist_failed", session_id=str(session_id), error=str(e))
                  raise
          # Dispatch diagnosis recorded event (C-14)
@@ -465,10 +526,10 @@ index c1f5979..783e64b 100644
              await self._event_dispatcher.dispatch(DiagnosisRecordedEvent(
                  user_id=user_id, session_id=session_id,
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0c82288..82888f3 100644
+index 0c82288..32837ec 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
-@@ -68,6 +68,12 @@ _ONSET_TIME = (
+@@ -68,6 +68,24 @@ _ONSET_TIME = (
  )
  
  
@@ -478,18 +539,31 @@ index 0c82288..82888f3 100644
 +    return symptom.model_copy(update=missing) if missing else symptom
 +
 +
++def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
++    """Whether a symptom is said to be more severe than it is known to be."""
++    order = list(SeverityLevel)  # ascending
++    return order.index(said.severity) > order.index(known.severity)
++
++
++def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
++    """A known symptom that is named again: it gets the details that it lacks and the higher severity of the two."""
++    known = fill_in(known, {name: getattr(said, name) for name in ("duration", "onset", "frequency", "triggers")})
++    return known.model_copy(update={"severity": said.severity}) if is_worse(said, known) else known
++
++
  def _risks_of(item: object) -> list[str]:
      """The risk names of one item of an answer: a symptom with a name, or the name alone."""
      names = [item.get(key) for key in _NAME_KEYS] if isinstance(item, dict) else [item]
-@@ -101,6 +107,7 @@ class ExtractionResult:
+@@ -101,6 +119,8 @@ class ExtractionResult:
      detection_layer: int = 1
      llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
      degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
 +    timing: dict[str, str] = field(default_factory=dict)  # of this message alone: duration, onset, frequency
++    named_again: list[SymptomDTO] = field(default_factory=list)  # in this message, but listed by the caller already
  
  
  class SymptomExtractor:
-@@ -388,9 +395,9 @@ class SymptomExtractor:
+@@ -388,9 +408,9 @@ class SymptomExtractor:
          return [
              (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
              (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
@@ -501,7 +575,17 @@ index 0c82288..82888f3 100644
              (r"(getting\s+worse|getting\s+better|same)", "progression"),
              (r"(suddenly|gradually|slowly)", "onset_type"),
          ]
-@@ -446,6 +453,10 @@ class SymptomExtractor:
+@@ -431,6 +451,9 @@ class SymptomExtractor:
+         result.risk_indicators = self._detect_risk_indicators(message, screen)
+         combined_text = self._build_context(message, conversation_history)
+         result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
++        if existing_symptoms:
++            listed = {s.name for s in existing_symptoms}
++            result.named_again = [s for s in self._extract_symptoms(message, [], screen) if s.name in listed]
+ 
+         # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
+         if (
+@@ -446,6 +469,11 @@ class SymptomExtractor:
          if self._settings.enable_temporal_extraction:
              result.temporal_info = self._extract_temporal_info(combined_text)
          result.contextual_factors = self._extract_contextual_factors(combined_text)
@@ -509,10 +593,53 @@ index 0c82288..82888f3 100644
 +        result.timing = self._stated_timing(message)
 +        stated = {**result.timing, "triggers": self._extract_contextual_factors(message)}
 +        result.symptoms = [fill_in(s, stated) for s in result.symptoms]
++        result.named_again = [fill_in(s, stated) for s in result.named_again]
          self._stats["symptoms_found"] += len(result.symptoms)
          self._stats["risks_detected"] += len(result.risk_indicators)
          logger.debug("extraction_completed", symptoms=len(result.symptoms),
-@@ -585,6 +596,16 @@ class SymptomExtractor:
+@@ -456,8 +484,8 @@ class SymptomExtractor:
+     async def _llm_extract_symptoms(
+         self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
+     ) -> list[SymptomDTO]:
+-        """Use LLM to extract symptoms when regex finds few. The risk that it reports, and its failure, go to
+-        ``result``."""
++        """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
++        that the caller knows already, go to ``result``."""
+         response = ""
+         try:
+             response = await self._llm_client.generate(
+@@ -475,20 +503,19 @@ class SymptomExtractor:
+             result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
+             existing_names = {s.name for s in existing_symptoms}
+             symptoms: list[SymptomDTO] = []
++            named_again: list[SymptomDTO] = []
+             unusable = False
+             for item, found in zip(items, risks, strict=True):
+                 name = item.get("name")
+                 if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name):
+                     unusable = unusable or not found
+                     continue
+-                if name in existing_names:
+-                    continue
+                 sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
+                 severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
+                 confidence = float(item.get("confidence", 0.6))
+                 if confidence < self._settings.min_symptom_confidence:
+                     continue
+-                symptoms.append(SymptomDTO(
++                (named_again if name in existing_names else symptoms).append(SymptomDTO(
+                     symptom_id=uuid4(),
+                     name=name,
+                     description=f"LLM-extracted: {name}",
+@@ -498,6 +525,7 @@ class SymptomExtractor:
+                 ))
+             if unusable:  # what the item said is lost
+                 result.degraded.append("llm_unavailable")
++            result.named_again = self.merge_symptoms(result.named_again, named_again)
+             logger.info("llm_symptom_extraction", count=len(symptoms))
+             return symptoms
+         except (json.JSONDecodeError, KeyError, ValueError) as e:
+@@ -585,6 +613,16 @@ class SymptomExtractor:
                  temporal[info_type] = " ".join(match.group(0).lower().split())
          return temporal
  
@@ -529,6 +656,21 @@ index 0c82288..82888f3 100644
      def _extract_contextual_factors(self, text: str) -> list[str]:
          """Extract contextual factors from text."""
          factors: list[str] = []
+@@ -619,13 +657,9 @@ class SymptomExtractor:
+     def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
+         """Merge new symptoms with existing, updating severity if needed."""
+         merged: dict[str, SymptomDTO] = {s.name: s for s in existing}
+-        severity_order = [SeverityLevel.MINIMAL, SeverityLevel.MILD, SeverityLevel.MODERATE,
+-                         SeverityLevel.MODERATELY_SEVERE, SeverityLevel.SEVERE]
+         for symptom in new_symptoms:
+             if symptom.name in merged:
+-                existing_idx = severity_order.index(merged[symptom.name].severity)
+-                new_idx = severity_order.index(symptom.severity)
+-                if new_idx > existing_idx:
++                if is_worse(symptom, merged[symptom.name]):
+                     merged[symptom.name] = symptom
+             else:
+                 merged[symptom.name] = symptom
 diff --git a/services/diagnosis_service/tests/test_edge_cases.py b/services/diagnosis_service/tests/test_edge_cases.py
 index 6159fa1..ebb7475 100644
 --- a/services/diagnosis_service/tests/test_edge_cases.py
@@ -604,10 +746,10 @@ index 4375d9e..db64948 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 new file mode 100644
-index 0000000..a080701
+index 0000000..c0ebb7e
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,607 @@
 +"""MVP-124 / MVP-125 / MVP-131: the differential reflects the whole session, empty input is not a diagnosis, stated timing is kept."""
 +from __future__ import annotations
 +
@@ -629,10 +771,15 @@ index 0000000..a080701
 +    SymptomExtractor,
 +    SymptomExtractorSettings,
 +)
-+from services.diagnosis_service.src.events import DiagnosisRecordedEvent, HypothesisGeneratedEvent
++from services.diagnosis_service.src.events import (
++    DiagnosisRecordedEvent,
++    HypothesisGeneratedEvent,
++    SymptomExtractedEvent,
++)
 +from services.diagnosis_service.src.schemas import (
 +    DiagnosisPhase,
 +    HypothesisDTO,
++    SeverityLevel,
 +    SymptomDTO,
 +    SymptomType,
 +)
@@ -851,6 +998,160 @@ index 0000000..a080701
 +    assert svc._active_sessions[sid].differential == result.differential
 +
 +
++@pytest.mark.asyncio
++@pytest.mark.parametrize("sent_back", [True, False])
++async def test_mvp_124_a_symptom_that_got_worse_reaches_the_differential(sent_back) -> None:
++    generator, dispatcher = _Generator(), CapturingDispatcher()
++    svc, uid, sid = await _svc_and_session(dispatcher=dispatcher, generator=generator)
++    first = await _turn(svc, uid, sid, "I feel a little sad for 3 weeks")
++    [mild] = svc._active_sessions[sid].symptoms
++    assert mild.severity is SeverityLevel.MINIMAL
++    dispatcher.events.clear()
++    second = await _turn(svc, uid, sid, "I feel extremely sad", existing=first.extracted_symptoms if sent_back else [])
++    [worse] = svc._active_sessions[sid].symptoms
++    assert worse == mild.model_copy(update={"severity": SeverityLevel.SEVERE})  # the id and the duration stay
++    assert generator.calls[1:] == [[worse]] and svc._active_sessions[sid].differential == second.differential
++    assert second.differential.primary.confidence > first.differential.primary.confidence
++    # The client and the subscribers hear of it, also when the client has listed the milder one.
++    assert [s.severity for s in second.extracted_symptoms] == [SeverityLevel.SEVERE]
++    assert [e.severity for e in dispatcher.events if isinstance(e, SymptomExtractedEvent)] == [SeverityLevel.SEVERE]
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_a_milder_word_does_not_lower_a_symptom() -> None:
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(generator=generator)
++    await _turn(svc, uid, sid, "I feel extremely sad")
++    await _turn(svc, uid, sid, "I feel a little sad")
++    assert [s.severity for s in svc._active_sessions[sid].symptoms] == [SeverityLevel.SEVERE]
++    assert len(generator.calls) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_the_list_of_the_client_does_not_hide_what_the_message_says() -> None:
++    """The session is new, but the client still lists the symptoms of the last one."""
++    repo, dispatcher = InMemoryDiagnosisRepository(), CapturingDispatcher()
++    svc, uid, sid = await _svc_and_session(repo, dispatcher)
++    result = await _turn(svc, uid, sid, "I still feel sad for 3 weeks",
++                         existing=[_symptom("depressed_mood"), _symptom("anxiety")])
++    assert result.differential.primary.criteria_met == ["depressed_mood"]
++    # What the client lists and nobody has said in this session stays out of it.
++    assert [(s.name, s.duration) for s in svc._active_sessions[sid].symptoms] == [("depressed_mood", "for 3 weeks")]
++    assert [s.name for s in result.extracted_symptoms] == ["depressed_mood"]
++    assert [e.symptom_name for e in dispatcher.events if isinstance(e, SymptomExtractedEvent)] == ["depressed_mood"]
++    await svc.end_session(uid, sid, True)
++    assert [r.symptom_summary for r in await repo.list_user_records(uid)] == [["depressed_mood"]]
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_the_list_of_the_client_does_not_hide_a_symptom_of_the_llm() -> None:
++    llm = _LLM({"symptoms": [{"name": "synthetic_complaint", "type": "SOMATIC", "severity": "SEVERE", "confidence": 0.9},
++                             {"name": "synthetic_other", "confidence": 0.01}]})
++    svc, uid, sid = await _svc_and_session(extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm))
++    result = await _turn(svc, uid, sid, "Something odd for 3 weeks",
++                         existing=[_symptom("synthetic_complaint"), _symptom("synthetic_other")])
++    [symptom] = svc._active_sessions[sid].symptoms
++    assert (symptom.name, symptom.severity, symptom.duration) == (
++        "synthetic_complaint", SeverityLevel.SEVERE, "for 3 weeks")
++    assert result.extracted_symptoms == [symptom]
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_a_symptom_that_client_and_session_know_is_not_reported_again() -> None:
++    dispatcher = CapturingDispatcher()
++    svc, uid, sid = await _svc_and_session(dispatcher=dispatcher)
++    first = await _turn(svc, uid, sid, "I feel sad")
++    dispatcher.events.clear()
++    second = await _turn(svc, uid, sid, "I feel sad and I can't sleep", existing=first.extracted_symptoms)
++    assert [s.name for s in second.extracted_symptoms] == ["sleep_disturbance"]
++    assert [e.symptom_name for e in dispatcher.events if isinstance(e, SymptomExtractedEvent)] == ["sleep_disturbance"]
++    assert "named_again" not in second.reasoning_chain[0].details
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_known_symptoms_do_not_keep_a_message_from_the_llm() -> None:
++    """The LLM is asked when the rules find little that is new. A crisis that only it sees depends on that."""
++    llm = _LLM({"symptoms": []})
++    extractor = SymptomExtractor(SymptomExtractorSettings(), llm_client=llm)
++    result = await extractor.extract("I feel sad and I can't sleep", [],
++                                     [_symptom("depressed_mood"), _symptom("sleep_disturbance")])
++    assert llm.calls == 1 and result.symptoms == []
++    assert [s.name for s in result.named_again] == ["depressed_mood", "sleep_disturbance"]
++
++
++async def _two_turns_at_once(svc, uid, sid, generator, slow_message, fast_message):
++    """Both turns start from the same session; the slow one ends last."""
++    generator.entered, generator.release = asyncio.Event(), asyncio.Event()
++    release = generator.release
++    slow = asyncio.create_task(_turn(svc, uid, sid, slow_message))
++    await asyncio.wait_for(generator.entered.wait(), 5)
++    generator.release = None
++    fast = await _turn(svc, uid, sid, fast_message)
++    release.set()
++    return await slow, fast
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_two_turns_at_once_get_a_differential_of_both_at_the_next_turn() -> None:
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(generator=generator)
++    await _two_turns_at_once(svc, uid, sid, generator, "I can't sleep", "I feel sad")
++    session = svc._active_sessions[sid]
++    assert [s.name for s in session.symptoms] == ["depressed_mood", "sleep_disturbance"]
++    calm = await _turn(svc, uid, sid, SMALL_TALK)
++    assert generator.calls[2:] == [session.symptoms]
++    assert {"depressed_mood", "sleep_disturbance"} <= set(calm.differential.primary.criteria_met)
++    assert session.differential == calm.differential
++    await _turn(svc, uid, sid, SMALL_TALK)
++    assert len(generator.calls) == 3  # once
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_a_worse_severity_of_a_turn_at_the_same_time_is_made_up_for_too() -> None:
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(generator=generator)
++    await _turn(svc, uid, sid, "I feel a little sad")
++    await _two_turns_at_once(svc, uid, sid, generator, "I can't sleep", "I feel extremely sad")
++    await _turn(svc, uid, sid, SMALL_TALK)
++    assert {s.name: s.severity for s in generator.calls[-1]}["depressed_mood"] is SeverityLevel.SEVERE
++    assert len(generator.calls) == 4
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_making_up_for_a_gap_does_not_replace_a_newer_differential() -> None:
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(generator=generator)
++    await _two_turns_at_once(svc, uid, sid, generator, "I can't sleep", "I feel sad")
++    _, newer = await _two_turns_at_once(svc, uid, sid, generator, SMALL_TALK, "I have no energy")
++    assert [len(c) for c in generator.calls[2:]] == [2, 3]
++    assert svc._active_sessions[sid].differential == newer.differential
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_a_set_that_yields_nothing_is_judged_once() -> None:
++    generator = _Generator(DifferentialResult(hypotheses=[_hypothesis("Synthetic")]), DifferentialResult())
++    svc, uid, sid = await _svc_and_session(extractor=_Extractor(), generator=generator)
++    await _turn(svc, uid, sid, "depressed_mood")
++    await _turn(svc, uid, sid, "sleep_disturbance")
++    await _turn(svc, uid, sid, SMALL_TALK)
++    assert len(generator.calls) == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_symptoms_of_a_turn_that_timed_out_reach_the_next_differential() -> None:
++    """Such a turn keeps the symptoms that the client lists, but it has generated nothing."""
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(
++        generator=generator, settings=DiagnosisServiceSettings(max_reasoning_time_ms=300))
++    await _turn(svc, uid, sid, "I feel sad")
++    generator.release = asyncio.Event()
++    late = await _turn(svc, uid, sid, "I can't sleep", existing=[_symptom("fatigue")])
++    assert late.degraded == ["reasoning_timeout"]
++    generator.release = None
++    await _turn(svc, uid, sid, SMALL_TALK)
++    assert [s.name for s in generator.calls[-1]] == ["depressed_mood", "fatigue"]
++
++
 +# --- 2. no symptom, no diagnosis ----------------------------------------------------------------------------
 +
 +
@@ -911,11 +1212,37 @@ index 0000000..a080701
 +async def test_mvp_125_an_llm_hypothesis_without_a_met_criterion_is_dropped_alone(criteria) -> None:
 +    item = {"name": "Synthetic", "dsm5_code": "X1", "confidence": 0.9}
 +    llm = _LLM({"hypotheses": [{**item, "criteria_met": criteria}, item,
-+                               {**item, "dsm5_code": "X2", "name": "Supported", "criteria_met": ["anxiety"]}]})
++                               {**item, "dsm5_code": "X2", "name": "Supported", "criteria_met": ["synthetic_complaint"]}]})
 +    result = await DifferentialGenerator(DifferentialSettings(), llm_client=llm).generate(
 +        [_symptom("synthetic_complaint")], {})
-+    assert [(h.name, h.criteria_met) for h in result.hypotheses] == [("Supported", ["anxiety"])]
++    assert [(h.name, h.criteria_met) for h in result.hypotheses] == [("Supported", ["synthetic_complaint"])]
 +    assert result.degraded == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("criteria", "met"), [
++    (["elevated_mood", "grandiosity"], None), (["mood"], None), (["not synthetic_complaint"], None),
++    (["grandiosity", "synthetic_complaint"], ["synthetic_complaint"]),
++    ([" Synthetic Complaint ", "synthetic_complaint", "OTHER-one"], ["synthetic_complaint", "Other_One"])])
++async def test_mvp_125_an_llm_criterion_that_nobody_reported_does_not_count(criteria, met) -> None:
++    """The model may only name what it was given. The names are then spelled as those of the session."""
++    llm = _LLM({"hypotheses": [{"name": "Synthetic", "dsm5_code": "X1", "confidence": 0.9, "criteria_met": criteria}]})
++    result = await DifferentialGenerator(DifferentialSettings(), llm_client=llm).generate(
++        [_symptom("synthetic_complaint"), _symptom("Other_One")], {})
++    assert [h.criteria_met for h in result.hypotheses] == ([met] if met else [])
++
++
++@pytest.mark.asyncio
++async def test_mvp_125_an_invented_hypothesis_never_becomes_the_diagnosis_of_the_session() -> None:
++    llm = _LLM({"hypotheses": [{"name": "Invented", "dsm5_code": "X1", "confidence": 0.95,
++                                "criteria_met": ["elevated_mood", "grandiosity"]}]})
++    repo = InMemoryDiagnosisRepository()
++    svc, uid, sid = await _svc_and_session(repo, generator=DifferentialGenerator(DifferentialSettings(), llm_client=llm))
++    first = await _turn(svc, uid, sid, "I feel sad")
++    assert llm.calls == 1 and "Invented" not in _ids(first.differential)
++    await svc.end_session(uid, sid, True)
++    [record] = await repo.list_user_records(uid)
++    assert record.primary_diagnosis == first.differential.primary.name
 +
 +
 +# --- 3. stated timing ---------------------------------------------------------------------------------------
@@ -955,6 +1282,18 @@ index 0000000..a080701
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("sent_back", [True, False])
++async def test_mvp_131_a_known_symptom_brings_its_triggers_to_this_very_turn(sent_back) -> None:
++    generator = _Generator()
++    svc, uid, sid = await _svc_and_session(generator=generator)
++    first = await _turn(svc, uid, sid, "I feel sad")
++    second = await _turn(svc, uid, sid, "I feel sad about my job", existing=first.extracted_symptoms if sent_back else [])
++    assert [s.triggers for s in generator.calls[-1]] == [["work_related"]]
++    assert generator.calls[-1] == svc._active_sessions[sid].symptoms
++    assert "triggers" not in second.differential.missing_info
++
++
++@pytest.mark.asyncio
 +async def test_mvp_131_timing_that_is_known_is_not_overwritten() -> None:
 +    svc, uid, sid = await _svc_and_session()
 +    await _turn(svc, uid, sid, "I feel sad for 3 weeks")
@@ -964,11 +1303,13 @@ index 0000000..a080701
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_131_the_timing_of_a_new_symptom_is_not_given_to_the_others() -> None:
-+    """Only a known symptom that the message names again gets it too."""
++@pytest.mark.parametrize("sent_back", [True, False])
++async def test_mvp_131_the_timing_of_a_new_symptom_is_not_given_to_the_others(sent_back) -> None:
++    """Only a known symptom that the message names again gets it too, whether or not the client lists it."""
 +    svc, uid, sid = await _svc_and_session()
-+    await _turn(svc, uid, sid, "I feel sad and I worry, I am anxious")
-+    await _turn(svc, uid, sid, "I feel sad and I can't sleep for 4 days")
++    first = await _turn(svc, uid, sid, "I feel sad and I worry, I am anxious")
++    await _turn(svc, uid, sid, "I feel sad and I can't sleep for 4 days",
++                existing=first.extracted_symptoms if sent_back else [])
 +    assert {s.name: s.duration for s in svc._active_sessions[sid].symptoms} == {
 +        "depressed_mood": "for 4 days", "anxiety": None, "sleep_disturbance": "for 4 days"}
 +

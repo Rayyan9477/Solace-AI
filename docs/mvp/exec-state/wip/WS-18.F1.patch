@@ -85,10 +85,10 @@ index 0000000..3c83557
 +Concern 1 above stays open: an assigned clinician can still write into the patient's memory as `user`.
 diff --git a/docs/mvp/exec-state/reports/WS-18.F1-report.md b/docs/mvp/exec-state/reports/WS-18.F1-report.md
 new file mode 100644
-index 0000000..d2450b9
+index 0000000..ffee167
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-18.F1-report.md
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,102 @@
 +# WS-18.F1 report: access audit in personality-service
 +
 +Status: DONE_WITH_CONCERNS. Base tree `2bafee960584e9dcdb677a03085f4e16bc144d8c`; the head tree is in `snapshots.log` under the last `WS-18.F1:head`.
@@ -154,6 +154,43 @@ index 0000000..d2450b9
 +- Malformed JSON is refused by FastAPI before any dependency runs, so it gives no row (no data is touched).
 +- When the orchestrator is not initialised (503) the row of a body route has no subject.
 +- `mypy` was not run.
++
++# Fix round 1
++
++Files: `services/personality_service/src/api.py`, `services/personality_service/tests/test_ws18_f1_access_audit.py`, this report.
++The head tree is in `snapshots.log` under `WS-18.F1:fix1-head`.
++
++| Finding | Fix | Evidence |
++|---|---|---|
++| IMPORTANT-1: `urn:uuid:<id>` and `{<id>}` took the person out of the row | `_path_subject` parses the path with Pydantic's `UUID`, the parser of the handler, and gives the canonical id | RED `20 failed, 97 passed`, GREEN `117 passed` |
++| SPEC-1: the `/profile/update` case did not overlap | The two requests have different users (by a header) and both wait in the orchestrator; now for all six routes, with the actor and subject of each row; the comment is gone | Mutant, module global for the ContextVar: old file fails 3 cases, not `/profile/update`; new file fails all 4 body routes |
++| SPEC-2: the DELETE failure was one that cannot happen | The case raises `ErasureIncomplete` and asserts a FAILURE row with 500 for the target | Mutant, handler returns a `JSONResponse`: old file `57 passed`; new file fails this case |
++
++- SPEC-1 and SPEC-2 are test gaps: the code was right, so their RED is the mutant on a copy (removed).
++- Of the 20 RED cases, 10 are `urn:uuid:` and `{}` (the real loss). The other 10 (upper case, no hyphens) fail only because
++  `audit()` now gets the canonical id; the writer already stored those two correctly.
++- The new cases check five spellings on allowed, refused and admin requests, body routes too, and what the real
++  `AuditWriter._prepare` stores.
++- Not `UUID()`, as the finding proposed: it also reads `uuid:<id>`, `{<id>` and `..._1`, which the route refuses with 422, so a
++  person nobody could reach would be named. That mutant fails 6 new cases.
++- Not `_requested_subject` in the two path handlers: the row would lose its subject when the orchestrator is not
++  initialised (503).
++- A path that is not an id still gives no subject and `subject_not_a_uuid`, as before.
++
++Hand-off for every adopter with the id in the path (the example in the docstring of `audit_phi_access`,
++`request.path_params["user_id"]`, has the same loss): parse it as above, or let WS-09.x do it in `_subject_of`.
++
++Regression after the fix:
++
++| Suite | Result |
++|---|---|
++| the new file | 117 passed |
++| `services/personality_service/tests` | 685 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build/test_mvp_038_lint_gate.py`, `test_import_roots.py` | 18 passed (9 minutes under load; a first run hit a 560 s limit) |
++
++Ruff: `api.py` has the same 8 findings as before; the test file is clean.
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index c730fa8..135501b 100644
 --- a/services/personality_service/src/api.py

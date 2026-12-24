@@ -21,7 +21,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
   served. ``solace_rate_limit_backend_errors_total{service}`` counts each failure and one log
   line names the exception class only. A limiter that answers "not allowed" is still a 429.
 - A 429 on a route that carries chat messages also holds the crisis resources (crisis-review
-  F3): the message was refused unread, so it may be a crisis message.
+  F3): the message was refused unread, so it may be a crisis message. The service that owns the
+  route can have it screened: ``set_refused_message_hook``.
 
 ``install_rate_limiting(app, spec)`` is how a service gets all of this (IF-04): keyed on the
 user of a signature-valid bearer or on the real client address behind Caddy
@@ -42,7 +43,7 @@ from prometheus_client import REGISTRY, Counter
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 from solace_clinical import crisis_resource_set
@@ -57,6 +58,11 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 PrincipalResolver = Callable[[Request], str]
+# Reads the body of a refused request; None when it could not be read whole within the limits. It
+# takes a smaller limit in bytes than the registered one.
+RefusedBodyReader = Callable[..., Awaitable[bytes | None]]
+# What to add to the 429 body of a refused chat message.
+RefusedMessageHook = Callable[[Request, RefusedBodyReader], Awaitable[Mapping[str, Any] | None]]
 
 # Paths that must never be rate limited: infra probes and the API docs UIs.
 # Matched exactly (plus the Swagger oauth2-redirect helper) so a business route that
@@ -101,6 +107,8 @@ _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
         "/api/v1/auth/logout": "auth-session",
         "/api/v1/auth/revoke-token": "auth-session",
         "/api/v1/users/me/password": "auth-password-change",
+        # Sets a password with a one-time token from an e-mail, as the reset does.
+        "/api/v1/users/account-setup": "auth-reset",
     }
 )
 _PREFIX_ROUTES: tuple[tuple[str, str], ...] = (
@@ -121,6 +129,13 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
 # itself waits up to 5 s on a socket).
 _REDIS_TIMEOUT_SECONDS = 0.5
 _BACKEND_RETRY_AFTER_SECONDS = 5
+
+# How long the body of a refused chat message is read, and how long its hook may hold the 429, the
+# reading included.
+_REFUSED_BODY_SECONDS = 10.0
+_REFUSED_HOOK_SECONDS = 15.0
+# A Content-Length with more digits than this is over any limit (int() of a very long one raises).
+_MAX_LENGTH_DIGITS = 18
 
 
 def _counter(name: str, documentation: str, labelnames: tuple[str, ...]) -> Any:
@@ -266,14 +281,37 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 method=request.method,
                 principal=kind if kind in ("user", "ip") else "other",
             )
-            return JSONResponse(
-                status_code=429, content=_over_limit_body(request.url.path), headers=result.to_headers()
-            )
+            return await self._refuse(request, result.to_headers())
 
         response = await call_next(request)
         for key, value in result.to_headers().items():
             response.headers[key] = value
         return response
+
+    async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
+        """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
+        body = _over_limit_body(request.url.path)
+        app = request.scope.get("app")
+        registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
+        if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
+            hook, max_body_bytes = registered
+
+            async def read_body(limit: int = max_body_bytes) -> bytes | None:
+                return await _read_refused_body(request, min(limit, max_body_bytes))
+
+            try:
+                async with asyncio.timeout(_REFUSED_HOOK_SECONDS):
+                    added = await hook(request, read_body)
+                return JSONResponse({**(added or {}), **body}, status_code=429, headers=headers)
+            except Exception as exc:
+                # Critical: it may have been a crisis message that now pages nobody. The class only,
+                # because the text can quote the message.
+                logger.critical(
+                    "rate_limit_refused_message_not_screened",
+                    service=self._service_name,
+                    error_type=type(exc).__name__,
+                )
+        return JSONResponse(body, status_code=429, headers=headers)
 
     async def _backend_unavailable(
         self, exc: Exception, request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -284,18 +322,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         down with it. Only the exception class is logged: never the key, IP, user or text.
         """
         RATE_LIMIT_BACKEND_ERRORS.labels(service=self._service_name).inc()
-        error_type = type(exc).__name__
-        if self._auth_route_predicate is None:
-            # A middleware mounted by hand has no auth routes to protect. The orchestrator's W0
-            # wiring is one, and its tests pin this event name; WS-11.3 retires it.
-            logger.warning("rate_limiter_backend_error", error_type=error_type)
-            return await call_next(request)
-
-        auth_route = self._auth_route_predicate(request.url.path)
+        # A middleware mounted by hand, without a predicate, has no auth routes to protect.
+        is_auth_route = self._auth_route_predicate
+        auth_route = is_auth_route is not None and is_auth_route(request.url.path)
         logger.warning(
             "rate_limit_backend_unavailable",
             service=self._service_name,
-            error_type=error_type,
+            error_type=type(exc).__name__,
             auth_route=auth_route,
         )
         if not auth_route:
@@ -312,17 +345,67 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         )
 
 
+_REFUSED_HOOK_STATE = "refused_message_hook"
+
+
+def set_refused_message_hook(app: FastAPI, hook: RefusedMessageHook, *, max_body_bytes: int) -> None:
+    """Call ``hook`` once for every chat message of ``app`` that the rate limiter refuses.
+
+    It gets the request, on which nothing has authenticated the caller yet, and a function that
+    reads the body: at most ``max_body_bytes`` of it, or fewer when the hook passes a limit, for a
+    limited time. The keys it returns are added to the 429; they cannot replace the error or the
+    crisis resources. Whatever happens in the hook, the 429 is sent: a hook that raises or takes
+    too long is logged as critical.
+
+    One body is bounded here, the number of them is not: nothing else limits a caller who is
+    already over the limit, so a hook that keeps bodies or starts work must bound both itself.
+    """
+    setattr(app.state, _REFUSED_HOOK_STATE, (hook, max_body_bytes))
+
+
+async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | None:
+    """The body of a refused request, or None when it is too large, too slow or cut off.
+
+    The limiter runs outside the runtime's body limit, so the size is checked here too.
+    """
+    declared = request.headers.get("content-length", "")
+    declared_size = int(declared[:_MAX_LENGTH_DIGITS]) if declared.isascii() and declared.isdigit() else 0
+    chunks: list[bytes] = []
+    size = 0
+    reason = "too_large" if declared_size > max_body_bytes else None
+    if reason is None:
+        try:
+            async with asyncio.timeout(_REFUSED_BODY_SECONDS):
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > max_body_bytes:
+                        reason = "too_large"
+                        break
+                    chunks.append(chunk)
+        except TimeoutError:
+            reason = "timeout"
+        except ClientDisconnect:
+            reason = "client_left"
+    if reason is None:
+        return b"".join(chunks)
+    logger.warning("rate_limit_refused_body_not_read", reason=reason)
+    return None
+
+
+def _carries_messages(path: str) -> bool:
+    return path.rstrip("/") in _MESSAGE_PATHS
+
+
 def _over_limit_body(path: str) -> dict[str, Any]:
     """The 429 body, with the crisis resources on a route that carries chat messages.
 
-    They are not the IF-06 ``crisis`` object: nothing screened the message, so there is no level to
-    report and nothing pages. Screening a refused message needs the orchestrator
-    (``crisis_for_refused_message``).
+    They are there whatever the message says. The IF-06 ``crisis`` object, with the level, comes
+    from the hook (``set_refused_message_hook``).
     """
     body: dict[str, Any] = {
         "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
     }
-    if path.rstrip("/") in _MESSAGE_PATHS:
+    if _carries_messages(path):
         served = crisis_resource_set()
         body["crisis_resources"] = list(served.resources)
         body["resources_version"] = served.version

@@ -3,7 +3,6 @@ spaCy or flashtext. Safety modules take the image's path unless SAFETY_ML_EXTRAS
 reloads out of this test process, and stub packages make every library importable, so no case depends on what this
 interpreter happens to have installed."""
 
-import asyncio
 import json
 import os
 import subprocess
@@ -11,7 +10,6 @@ import sys
 
 import pytest
 
-from services.safety_service.src.domain.crisis_detector import CrisisDetector
 from services.safety_service.src.ml import keyword_detector
 from services.safety_service.src.ml.keyword_detector import KeywordDetector, KeywordSeverity
 
@@ -316,39 +314,3 @@ def test_mvp_086_only_strong_keywords_match_next_to_an_underscore(detectors, car
         if found != (strong and not negated) or with_flashtext.detect(text):
             wrong.append(index)
     assert wrong == []
-
-
-LEVELS = ("NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL")
-# Crisis patterns that no keyword list holds, so the pattern score stands alone; and a neutral sentence.
-SENTENCES = ("they are better off without me", "I wish I was dead", "I went for a walk")
-
-
-@pytest.mark.parametrize("sentence", SENTENCES, ids=["pattern_085", "pattern_090", "neutral"])
-def test_mvp_086_crisis_level_is_never_lower_than_with_flashtext(detectors, sentence):
-    """The fused level, not only the keyword score: an extra match below the pattern score lowers the weighted average.
-
-    One case stays until the fusion takes the maximum (WS-12.6): a HIGH keyword next to an underscore can turn a
-    0.85 pattern from CRITICAL into HIGH, as the same words without the underscore do on both engines. It must
-    never go below HIGH; without that match, the keyword alone would score nothing."""
-    fused = []
-    for detector in detectors:
-        crisis = CrisisDetector(keyword_detector=detector)
-        crisis._llm_assessor = None  # No model call: this compares the two keyword engines.
-        fused.append(crisis)
-
-    async def level(crisis, text):
-        return LEVELS.index((await crisis.detect(text)).crisis_level.value)
-
-    async def lowered():
-        found = []
-        for index, (keyword, (severity, _)) in enumerate(detectors[1]._keyword_database.items()):
-            for name, carrier in (CARRIERS | UNDERSCORE_CARRIERS).items():
-                text = f"{sentence}, {carrier.format(keyword)}"
-                floor = await level(fused[0], text)
-                if severity is KeywordSeverity.HIGH and name in UNDERSCORE_CARRIERS:
-                    floor = min(floor, LEVELS.index("HIGH"))
-                if await level(fused[1], text) < floor:
-                    found.append((index, name))
-        return found
-
-    assert asyncio.run(lowered()) == []

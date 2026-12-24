@@ -156,6 +156,31 @@ class TestSafetyFlags:
         assert flags.monitoring_level == "enhanced"
         assert "exposure_therapy" in flags.contraindications
 
+    def test_detection_fields_round_trip(self) -> None:
+        """The screen's categories, label, remote status, watch and lexicon version survive a checkpoint."""
+        flags = SafetyFlags(
+            risk_level=RiskLevel.HIGH,
+            crisis_detected=True,
+            categories=["self_harm", "suicidal_ideation"],
+            detection_layer=2,
+            confidence=0.7,
+            remote_check="ok",
+            watch_active=True,
+            signal_source="safety-service",
+            lexicon_version="1.0.0",
+        )
+        data = flags.to_dict()
+        assert data["categories"] == ["self_harm", "suicidal_ideation"]
+        assert (data["detection_layer"], data["confidence"], data["signal_source"]) == (2, 0.7, "safety-service")
+        assert (data["remote_check"], data["watch_active"], data["lexicon_version"]) == ("ok", True, "1.0.0")
+        assert SafetyFlags.from_dict(data) == flags
+
+    def test_detection_fields_default_when_a_checkpoint_lacks_them(self) -> None:
+        """Flags written before these fields existed still load."""
+        flags = SafetyFlags.from_dict({"risk_level": "LOW"})
+        assert flags.categories == [] and flags.remote_check == "not_run" and flags.watch_active is False
+        assert (flags.detection_layer, flags.confidence, flags.signal_source, flags.lexicon_version) == (None,) * 4
+
 
 class TestAgentResult:
     """Tests for AgentResult dataclass."""
@@ -267,6 +292,47 @@ class TestReducers:
         right = {"risk_level": "LOW", "contraindications": ["b", "c"]}
         result = update_safety_flags(left, right)
         assert set(result["contraindications"]) == {"a", "b", "c"}
+
+    def test_update_safety_flags_unions_categories(self) -> None:
+        """No writer removes a category another writer reported."""
+        left = {"risk_level": "HIGH", "categories": ["suicidal_ideation"]}
+        right = {"risk_level": "LOW", "categories": ["hopelessness"]}
+        assert update_safety_flags(left, right)["categories"] == ["hopelessness", "suicidal_ideation"]
+        assert update_safety_flags(left, {"risk_level": "LOW"})["categories"] == ["suicidal_ideation"]
+
+    def test_update_safety_flags_detection_label_follows_the_higher_level(self) -> None:
+        """Layer, confidence and source come together from the side that set the level; left wins a tie."""
+        local = {"detection_layer": 1, "confidence": 1.0, "signal_source": "orchestrator.local"}
+        remote = {"detection_layer": 2, "confidence": 0.4, "signal_source": "safety-service"}
+
+        def label(left: dict, right: dict) -> dict:
+            merged = update_safety_flags(left, right)
+            return {key: merged[key] for key in local}
+
+        assert label({"risk_level": "HIGH", **local}, {"risk_level": "LOW", **remote}) == local
+        assert label({"risk_level": "LOW", **local}, {"risk_level": "HIGH", **remote}) == remote
+        assert label({"risk_level": "HIGH", **local}, {"risk_level": "HIGH", **remote}) == local
+        # A higher level that names no layer is not given the lower side's label.
+        assert label({"risk_level": "LOW", **local}, {"risk_level": "HIGH"}) == dict.fromkeys(local)
+        # On a tie a side without a label takes the other's: nothing is relabelled.
+        assert label({"risk_level": "HIGH"}, {"risk_level": "HIGH", **local}) == local
+
+    def test_update_safety_flags_keeps_remote_check_watch_and_lexicon_version(self) -> None:
+        """A writer that says nothing about them (the SafetyFlags defaults) does not reset them."""
+        silent = {"risk_level": "NONE", "remote_check": "not_run", "watch_active": False, "lexicon_version": None}
+        assert silent.items() <= SafetyFlags().to_dict().items()
+        left = {"risk_level": "LOW", "remote_check": "ok", "watch_active": True, "lexicon_version": "1.0.0"}
+        merged = update_safety_flags(left, silent)
+        assert (merged["remote_check"], merged["watch_active"], merged["lexicon_version"]) == ("ok", True, "1.0.0")
+        merged = update_safety_flags(silent, left)
+        assert (merged["remote_check"], merged["watch_active"], merged["lexicon_version"]) == ("ok", True, "1.0.0")
+        assert update_safety_flags({"remote_check": "ok"}, {"remote_check": "timeout"})["remote_check"] == "timeout"
+
+    def test_update_safety_flags_reads_level_aliases_and_fails_closed(self) -> None:
+        """An alias keeps its rank and an unreadable level counts as HIGH, never as NONE."""
+        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": "severe"})["risk_level"] == "CRITICAL"
+        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": "purple"})["risk_level"] == "HIGH"
+        assert update_safety_flags({"risk_level": "LOW"}, {"risk_level": None})["risk_level"] == "LOW"
 
 
 class TestCreateInitialState:

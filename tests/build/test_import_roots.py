@@ -74,9 +74,7 @@ def test_mvp_270_scanner_detects_every_form() -> None:
     assert not _scan_source("from solace_events.config import X")
 
 
-@pytest.mark.parametrize("owner", [
-    pytest.param(o, marks=pytest.mark.xfail(strict=True, reason="WS-10.3 (W1 phase B) rewrites the import; marker removed by Ruling"))
-    if o == "WS-10" else o for o in sorted(OWNERS)])
+@pytest.mark.parametrize("owner", sorted(OWNERS))
 def test_mvp_270_no_src_root_imports(owner: str) -> None:
     found = {f: h for f, h in _violations().items() if f in OWNERS[owner]}
     assert found == {}

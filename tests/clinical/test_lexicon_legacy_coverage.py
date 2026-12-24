@@ -1,11 +1,10 @@
 """MVP-182/MVP-178: lexicon v1 is not weaker than the legacy safety lists it replaces (snapshot v0).
 
-Every CRITICAL/HIGH term of ``services/safety_service/config/keywords.json``, every critical/high keyword of
-``crisis_detector.KeywordSet`` and every CRITICAL/HIGH ``patterns.json`` explanation is listed in
+Every CRITICAL/HIGH term of ``services/safety_service/config/keywords.json``, every critical/high keyword of the
+deleted ``crisis_detector.KeywordSet`` and every CRITICAL/HIGH ``patterns.json`` explanation is listed in
 ``legacy_terms_v0.yaml`` with a first-person example that lexicon v1 screens at or above the entry's floor. A floor
 below the legacy tier is a deliberate, recorded v1 change (``downgrade``), never an accident.
 """
-import ast
 import json
 from pathlib import Path
 
@@ -30,16 +29,8 @@ def _keywords_json_terms():
 
 
 def _keyword_set_terms():
-    """Read KeywordSet's critical and high defaults from the source, without importing the safety service."""
-    tree = ast.parse((SAFETY / "src" / "domain" / "crisis_detector.py").read_text(encoding="utf-8"))
-    [cls] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KeywordSet"]
-    terms = set()
-    for node in cls.body:
-        if isinstance(node, ast.AnnAssign) and node.target.id in ("critical_keywords", "high_keywords"):
-            [factory] = [kw.value for kw in node.value.keywords if kw.arg == "default_factory"]
-            terms |= {elt.value for elt in factory.body.elts}
-    assert terms, "KeywordSet critical/high defaults not found"
-    return terms
+    """KeywordSet's critical and high defaults, frozen in the snapshot (WS-12.6 deleted the class)."""
+    return [entry["term"] for entry in ENTRIES if any(s.startswith("KeywordSet.") for s in entry["sources"])]
 
 
 def _patterns_json_explanations():
@@ -51,7 +42,7 @@ def test_snapshot_lists_every_legacy_critical_and_high_term():
     terms = {entry["term"] for entry in ENTRIES}
     assert len(ENTRIES) >= 40 and len(terms) == len(ENTRIES)
     assert _keywords_json_terms() <= terms
-    assert _keyword_set_terms() <= terms
+    assert len(_keyword_set_terms()) == 19  # 9 critical and 10 high, the whole class at its deletion
     assert _patterns_json_explanations() <= terms
 
 

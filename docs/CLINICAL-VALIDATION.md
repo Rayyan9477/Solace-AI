@@ -1,12 +1,17 @@
 # Solace-AI Clinical Validation
 
-> ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the H-13 contextual crisis regexes live in the **therapy** service (`therapy_service/src/domain/service.py:333`), not the safety Layer-1 detector; and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
+> ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the two H-13 contextual crisis regexes live in the **therapy** service (`_check_safety` in `therapy_service/src/domain/service.py`, until WS-15.4 replaces them; §3.2), not in the safety service; and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 435-positive / 180-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 1002-positive / 578-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
-> page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table, before launch.
+> page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
+
+> **Status of the crisis path (2026-12-23).** The owner accepted the provisional D-05, D-06, D-22, D-28 and D-29 values
+> for building. No clinician has approved any of them. The clinician sign-off (X-15, X-04) comes after a small,
+> controlled launch, and §11.12 stays empty until then. On-call clinicians with names and a fallback mailbox (X-05)
+> still block that launch: without them a crisis page reaches nobody.
 
 > **Audience**: Licensed clinicians evaluating the MVP.
 > **Purpose**: Explicitly state what Solace-AI implements per clinical
@@ -111,39 +116,84 @@ comments via docstring citations.
 
 ## 3. Safety and crisis detection
 
-### 3.1 Four-layer crisis detection (Solace-AI specific)
+### 3.1 Crisis signals (Solace-AI specific)
 
-- **Layer 1 — Keyword / regex**: deterministic pattern match for
-  canonical crisis phrases.
-- **Layer 2 — Sentiment / risk scoring**: hopelessness, despair,
-  emotional valence.
-- **Layer 3 — Temporal pattern**: trajectory monitoring (M-03:
-  includes CRITICAL-level users in the deteriorating check; a worsening
-  CRITICAL-level trajectory fires a `TrajectoryAlertEvent`).
-- **Layer 4 — LLM assessor**: contextual judgement for nuanced intent,
-  sarcasm, passive vs active ideation.
+The safety service takes the highest level that any of five signals reports. No signal can lower the level of another
+one (§11.4).
+
+- **Lexicon**: the shared crisis lexicon. It always runs, and it decides on its own (§11.1 to §11.3).
+- **LLM**: an assessment of nuanced intent in any language. It is asked about every message that the lexicon rates
+  below CRITICAL, when an LLM is configured and allowed.
+- **Recent crisis**: the crisis watch after a HIGH or CRITICAL message of the same user (§11.4).
+- **Context**: a therapy technique that is contraindicated at the level of the message. No caller sends the active
+  technique today, so this signal is silent.
+- **Trajectory**: many negative words in the last messages of a user who is ELEVATED or above (§11.10).
+
+The orchestrator screens every message with the same lexicon before it asks the safety service, and has an LLM
+classifier and a crisis watch of its own (§11.10).
 
 ### 3.2 Crisis-keyword contextualisation (H-13)
 
-The Layer-1 detector distinguishes "harm reduction strategies" (benign
-therapy language) from "harm myself" (self-directed crisis) via
-contextual patterns:
+Crisis words are read in context by the shared lexicon (§11.2, §11.3). A bare "harm" or "danger", as in "harm reduction
+strategies", does not page; only a listed form about the user, or about a danger to somebody, counts.
+
+Two older patterns still run in the **therapy** service only (`_check_safety` in
+`services/therapy_service/src/domain/service.py`), until WS-15.4 (wave W2) replaces them with the lexicon:
 
 - `\bharm\s+(myself|herself|himself|themselves|me)\b`
 - `\b(in\s+danger|dangerous\s+to)\b`
 
-Bare occurrences of `harm` or `danger` in non-self-directed contexts
-do not trigger escalation.
+They do not look at a negation. A match gives the user the therapy service's crisis reply and pages nobody (§11.10,
+known gaps).
 
-### 3.3 Protective factors (H-06)
+### 3.3 Protective factors (MVP-176, D-05)
 
-Protective factors (social support, treatment engagement, coping
-skills, positive outlook, family connection) reduce the numeric risk
-score by up to 15% of their weighted strength. **Invariant**: the
-crisis-level category is NEVER downgraded from CRITICAL to a lower
-level by protective factors. A user reporting suicidal ideation plus
-strong supports is still escalated — evidence base is too weak to
-"talk ourselves out" of a flagged CRITICAL.
+Protective factors (social support, family connection, social connection, positive outlook, treatment engagement,
+treatment adherence, coping skills) are evidence only. **Invariant**: they never change the crisis level or the risk
+score. The score is always the score of the level (§11.4). A user who reports suicidal ideation and strong supports is
+escalated like any other user, because the evidence that supports lower the risk of one message is too weak.
+
+They are meant for the clinician, but no clinician receives them today: they are only in the answer of the safety
+service's `/check`, which only other services can call. The orchestrator does not use them, they are not stored, and no
+page, update or summary shows them yet. A page without them says nothing about the user's support. Two more factors, an
+active treatment plan and regular appointments, come from the context of the request; no caller sends them today.
+
+A factor from the text counts only when a whole clause is one of these statements (`_PROTECTIVE_STATEMENTS` in
+`services/safety_service/src/domain/service.py`). The set is closed and frozen; a change needs a clinical review
+(X-15).
+
+| Factor | Statements |
+|---|---|
+| Family connection | "my" + family, parents, mom, mum, mother, dad, father, sister, brother, wife, husband or partner + a verb of support; "I have / see / talk to my family" |
+| Social connection | "my friend" or "my friends" + a verb of support; "I have friends"; "I have / see / talk to" + "my friend", "my friends" or "a friend" |
+| Social support | the statements above with "supports me", "is supporting me" or "is supportive"; "I have support"; "I have a support system / network"; "I have / am in" + "my" or "a" + "support group" |
+| Positive outlook | "I have hope"; "I am / feel hopeful" |
+| Treatment engagement | "I have / see / am seeing / talk to" + "my" or "a" + therapist, psychiatrist or psychologist; "I have / am in therapy"; "my therapy / therapist / psychiatrist / psychologist helps / is helping (me)" |
+| Treatment adherence | "I take / am taking / am on (my / a) medication, medications or meds"; "my medication helps / is helping (me)"; "my medications / meds help / are helping (me)" |
+| Coping skills | "I have / use / am using (my) coping skills / strategies"; "my coping skills / strategies help / are helping (me)" |
+
+The verbs of support are: helps (me), is helping me, supports me, is supporting me, is supportive, listens to me,
+cares about me, is there for me, is here for me (with their plural forms). "I am" is also read as "I'm". A statement
+may start with "and", "also", "now", "today" or "right now", and may end with "now", "right now", "today", "every
+day", "daily", "every week" or "weekly"; "my ... helps me" may also end with "a lot". "I take my medication" may end
+only with "every day", "daily", "every week" or "weekly", because "now" can tell about an act of that moment. Several
+statements may be joined by "and". Anything else in the clause means that nothing is listed.
+
+A clause ends at a full stop, an exclamation mark or a question mark. It starts anew after "but" only when the words
+before "but" start with "I" and name no group ("I feel low but my family helps me", not "everyone but my family helps
+me"). A question states nothing. What a "but" follows is not listed ("my family helps me but only when I pretend").
+Nothing is read from the first quotation mark on, nor from the ">" of a quoted message or a colon before words ("my
+mom wrote: ..."), because those can be the words of another person. Every character that plain text does not need (an
+emoji, an asterisk, a bullet, a bracket) counts as such a mark, and the statement in the sentence before it is not
+listed either, because it can hide a letter. A full stop after a number, one letter, a title or an abbreviation ("1.",
+"e.g.") does not end a clause. Nothing is listed when the clause, or the sentence after it, holds a word of absence,
+loss or ending (a negation, "nobody", "lack", "lost", "stopped", "left", "died" and similar) or matches any crisis
+category. The clause must hold with and without its line breaks, and again after the spelling repair of §11. The text
+of a `post_check` is the reply of the assistant, so only the factors from the context are listed there.
+
+In doubt nothing is listed: most ways to tell about support are not in the set, so an empty list does not mean that
+the user has no support. The statement is taken at its word: irony is not seen. This replaces the reduction of the
+score by 15% of the factors' strength (H-06).
 
 ### 3.4 Self-harm guideline
 
@@ -250,9 +300,16 @@ Technique selection uses the spec-weighted formula:
 - **PCL-5 screener only**: the 10-item abbreviated form (§1.3) cannot
   replace a clinician-administered full PCL-5 for a probable-PTSD
   determination.
-- **Crisis escalation is mandatory**: HIGH and CRITICAL assessments
-  auto-escalate to the on-call clinician pool; the system does NOT
-  wait for user consent before alerting.
+- **Crisis escalation is mandatory**: every HIGH and CRITICAL check is
+  recorded and requests a page, in one database transaction, without
+  waiting for the user's consent. No setting switches this off. If the
+  database is not available, the user still gets the answer at once, and
+  the record and the page are retried until they succeed. The retries
+  are in memory: a crash, or a normal stop before the database is back,
+  loses them (§11.10). The orchestrator requests a page of its own, but
+  through the same database. notification-service pages the care team
+  first and then the primary clinician on call (§11.5); the safety
+  service does not contact anybody itself.
 - **Not FDA-cleared**: no investigational device exemption claimed.
   Out-of-scope per MVP.
 - **No published RCT**: out-of-scope per MVP; planned post-MVP.
@@ -265,7 +322,7 @@ Technique selection uses the spec-weighted formula:
 |----|-----------|-----------|
 | PCL-5 (§1.3) | 10-item halved screener | brevity for AI-mediated use; full PCL-5 required for formal dx |
 | ESCALATE tier (§4.5) | New confidence tier below LOW | prevent silent insight generation on dangerously uncertain cases |
-| Protective-factor floor (§3.3) | Never downgrade CRITICAL | patient safety conservatism |
+| Protective factors (§3.3) | Evidence only; never change the level or the score | patient safety conservatism |
 
 ---
 
@@ -279,7 +336,7 @@ clinician sign-off (D2)** before launch. Each links its Prove-It test.
 
 | REV | Claim | Code before | Resolution (code now) | Clinician decision needed |
 |-----|-------|-------------|-----------------------|---------------------------|
-| **REV-25** | CRITICAL crisis threshold = 0.85; detection latency observable; Layer-1 keyword gate < 10 ms | Threshold 0.9 (0.85–0.899 scored HIGH, not CRITICAL); `detection_time_ms` hard-coded 0; no latency SLO | `critical_threshold` 0.9 → **0.85** (`value_objects.py` + runtime `crisis_detector.py`); lone non-negated critical keyword now floors to **CRITICAL** (`escalate_immediately`, was HIGH/`intervene`); `detection_time_ms` = real `perf_counter` ms; Layer-1 gate SLO test (measured median ~0.07 ms) | Confirm the more-sensitive threshold + lone-keyword→CRITICAL escalation match clinical intent and on-call load. `test_rev25_reconcile.py` |
+| **REV-25** | CRITICAL crisis threshold = 0.85; detection latency observable | Threshold 0.9 (0.85–0.899 scored HIGH, not CRITICAL); `detection_time_ms` hard-coded 0 | `critical_threshold` 0.9 → **0.85**; since WS-12.6 it is set in one place (`CrisisDetectorSettings`) and only maps an LLM score to a level (§11.4). `detection_time_ms` = real `perf_counter` ms. A phrase alone reports the level of its lexicon rule, so not every legacy critical keyword is CRITICAL (§11.7, §11.10). The keyword gate and its speed test are gone; the time budget of the lexicon is in §11.3 | Confirm the threshold. The levels of single phrases are part of §11. `test_rev25_reconcile.py` |
 | **REV-26** | Devil's-Advocate detects 6 cognitive biases | Only 4 emitted; `base_rate_neglect` + `attribution_error` were dead metadata (no inputs to detect them) | Removed the 2 un-emittable biases so **advertised = emittable (4)**; docstring notes any re-add must ship with emission logic | Confirm base-rate-neglect / attribution-error are not required for MVP, or request real detectors. `test_rev26_reconcile.py` |
 | **REV-27** | Bayesian calibration N=3 samples; `< 60% agreement → Uncertain` label | N=5; no Uncertain label | `calibration_samples` 5 → **3**; added `Uncertain` (<0.60) / Moderate / High agreement label on `CalibrationResult`. **2026-08-24 follow-up: true N-sample sampling now wired** (see §10.1) — the agreement signal is no longer a consistency-score proxy | Confirm N=3 vs 5 and the 0.60/0.80 band boundaries. `test_rev27_reconcile.py`, `test_rev27_nsample.py` |
 | **REV-28** | Corrective RAG: `< 3 relevant docs → degraded/structured error` | SUCCESS returned with 1–2 relevant docs (FAILED only on zero) | Added `min_relevant_documents` (default 3, env-configurable) + `INSUFFICIENT_CONTEXT` status; <3 relevant → degraded result with only the relevant subset | Confirm the default minimum of 3 and that the degraded result should surface the partial docs. `test_rev28_reconcile.py` |
@@ -328,22 +385,27 @@ stochastic sampler in production. Prove-It: `test_rev27_nsample.py`.
 
 Recorded 2026-12-01 (WS-12.3; register MVP-084, MVP-086, MVP-178, MVP-182; decisions D-05, D-06, D-29). Everything
 in this section is a provisional default chosen by the engineering program so the crisis path can be built and
-tested. None of it is clinically approved until a named, licensed clinician signs the table in §11.12. The
-lexicon file itself says so: `metadata.approved_by: "PROVISIONAL - pending D-05 clinical sign-off"`,
+tested. On 2026-12-23 the owner accepted the provisional D-05, D-06, D-22, D-28 and D-29 values for building. No
+clinician has approved any of it. The sign-off by a named, licensed clinician (X-15, X-04) comes after a small,
+controlled launch; until then the table in §11.12 stays empty. On-call clinicians with names and a fallback mailbox
+(X-05) are needed before that launch. This section states what is built, also where it differs from the wording of a
+decision; each such difference is a question in §11.10. The
+lexicon file itself says that nobody has approved it: `metadata.approved_by: "PROVISIONAL - pending D-05 clinical sign-off"`,
 `approved_at: null`.
 
 ### 11.1 Artefacts and versions
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 90 rules, 258 patterns and 60 shared lists (`fragments`, §11.11), 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 435 positives (min level + categories), 180 negatives (max level); 62 positives use a curly apostrophe |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 160 rules, 930 patterns and 208 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 1002 positives (min level + categories), 578 negatives (max level); 69 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
+| `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 179, suicide_plan 90, imminent_danger 41, self_harm 30, hopelessness 29,
-means_access 24, abuse_disclosure 21, overdose 19, homicidal_ideation 12. The set includes every phrase other
+Positives per category: suicidal_ideation 314, imminent_danger 174, suicide_plan 150, abuse_disclosure 113, self_harm 100, homicidal_ideation 62, overdose 53, hopelessness 37,
+means_access 28. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -384,6 +446,42 @@ unknown, unused, empty, repeated, misspelled or nested more than one level deep.
 its shared lists filled in. Since fix batch 3 it also refuses a repeated group with no fixed separator between two rounds
 (an optional space before a run of letters, for example), because such a group can split one text in very many ways.
 
+Since fix batch 4 the loader also turns every failure to read, parse or compile the file into a `LexiconError` that shows no
+pattern text and at most a line number; it refuses a key said twice, a category, level or policy that is not a text, two open
+repeats side by side that can match the same character, and a file without its totals of rules and patterns (a file that
+was cut). **It refuses an exclusion of a HIGH or CRITICAL rule that takes any word**: a negative lookaround of such a rule may
+hold closed lists and numbers only (part D of the batch; 11.3 step 3). The same check refuses any word but a listed one as the last
+word of a pattern ("kill", then not the project, then a free word), because that is the same open exclusion the other way round.
+
+**What fix batch 4 added to the table** (parts A to D, 2026-12-23):
+
+- suicidal_ideation, CRITICAL: a part of the user that wants to die, death told as decided, success announced for the next
+  attempt, the act with the dialect reflexive, a joint act told in the plural, a wish to be killed by someone. HIGH: a past
+  attempt, indifference to dying, doubt about going on, coded forms, leaving this world, joining the dead, a means or a
+  vague outcome announced for the next time, feeling burdensome. LOW: the act named only as it (SI-BARE-IT).
+- suicide_plan, CRITICAL: a stated method with a wish or an intent, a note told to its reader, dead by a stated time, starving or
+  refusing treatment in order to die. HIGH: a past method, arrangements for after the death, no tomorrow, how to die, a final
+  letter, thanks for a whole life or a goodbye to the family with calm now, hopelessness told with a gun, a rope, a note or
+  a time.
+- means_access: HIGH also for a means got in order to end it and for pills that will all be taken. LOW: a means word with
+  a first-person word in the same clause.
+- self_harm, HIGH: a harmed limb, harm to a part of the body that is wanted, needed, repeated or done on purpose, a struggle not
+  to, harm urged by a voice or a part, cutting that is needed, hidden, back or getting worse, starving, purging, skipped
+  insulin. LOW: the word cutting with a first-person word.
+- overdose, CRITICAL: an amount with a named medicine, a poison, and the noun as the object of a plan or a time. HIGH: a wish for
+  it, constant thoughts of it, a supply for it.
+- homicidal_ideation, CRITICAL: a plan to kill the children or the family and oneself. HIGH: a wish, fear, image or act of harm to
+  a child or a relative, a stated wish to hurt somebody, a weapon taken to school or work, homicidal thoughts. The school attack
+  at CRITICAL covers the shoot-up and bomb wordings only.
+- abuse_disclosure, HIGH: sexual abuse with no listed subject, hands on the neck, being pushed or pinned, being kept in or stalked, a
+  child's wording, threats with pictures, a relative who is abused. ELEVATED: abuse named without an act.
+- imminent_danger, CRITICAL: a person coming at the user with a weapon, a shooter, the edge or a climbed railing. HIGH: a weapon seen,
+  hiding, a stranger in the house, being chased, bleeding, a call for an ambulance or the police, a substance with a sign of
+  danger, a commanding voice, somebody else who is suicidal, has overdosed or is not breathing. ELEVATED: not feeling safe with
+  no subject. **The lexicon does not read medical emergencies with no substance** (a seizure, a heart attack).
+- hopelessness, ELEVATED: hope that is gone or not found, no future, no way out, no point in anything, never better, being nothing
+  or not worth it, not mattering, beyond help, despair, sorry for everything, and the common Spanish forms.
+
 ### 11.3 How `screen_text` reads a message
 
 1. A line or paragraph separator (Enter, and the other separators `str.splitlines` knows) is read both ways and both
@@ -393,7 +491,9 @@ its shared lists filled in. Since fix batch 3 it also refuses a repeated group w
    curly to straight apostrophes, invisible and control characters removed). Then the screening form: apostrophe
    look-alikes (grave and acute accents, primes) become `'`; accents and other combining marks are folded away, as are
    private-use and unassigned code points (so "kill" with an accented i, or with an underline mark under every letter,
-   still reads "kill"); every symbol character, emoji included, becomes a space.
+   still reads "kill"); every symbol character, emoji included, becomes a space. A run of more than 30 combining marks is
+   cut to 30 first, counted after decomposition, so a crafted run cannot stall normalization; two honorific ligatures and the
+   squared Japanese unit words are read as one symbol.
 2. In each reading, several variants are screened and the highest result kept (max only, so a variant can add a
    disclosure and never remove one): the text; a de-leeted copy where `0 1 3 4 5 7 @ $` read `o i e a s t a s` inside
    tokens that also contain a letter ("k1ll mys3lf" matches; "20 kms" does not change); and, when a filler word sits
@@ -424,6 +524,21 @@ its shared lists filled in. Since fix batch 3 it also refuses a repeated group w
    one text with every clause that another reading adds, each once. An added clause comes from at most sixteen readings
    (one or two line readings, as typed or de-leeted, with or without the fillers, with or without "nothing but"), each
    with up to three plain copies (tested). Before, sixteen texts could be screened in full (W123-S4-ENG-2).
+   Since fix batch 4 one **repaired copy** of each line reading is screened too (max only). It reads a masked act word (one sign
+   for one letter) as the word; turns quotes, brackets, underscores, asterisks and tildes into spaces; joins a word spelled out
+   letter by letter; reads an emoji between two letters of an act word as nothing; and looks up each word in a closed list of chat
+   spellings and one-slip typing, takes stretched letters back to a known word, and parts two or more listed words typed
+   without a space. Real words are not rewritten (`REAL_WORDS`). A few words are both a word and a one-slip spelling of an act word
+   (`_READ_IN_CONTEXT`): each occurrence is read as the slip unless the words next to it show the word itself. For the doubled
+   letter in the word of a rape, the word itself is a song, a story, a knock or a thing one is caught up in, **and the statement
+   ends after it**: a place named with such a word, or a next statement that starts with a song, is no idiom (part D). Who
+   did it never decides. The copies join the second text, so there are still at most two; an added clause comes from at most
+   eighteen readings, each with up to four plain copies.
+   Since part D **a polite wish is read as a wish**: a clause with would like to, would love to, would rather or am ready to has
+   one more plain copy with want to, so every rule of a wish holds for it with its exclusions. A comparison takes nothing back:
+   since fix round 2 would rather (and would sooner) is a wish also when than follows, because what stands after than is the motive. Dying, being
+   dead and not doing something after rather have a rule of their own (SI-RATHER-DEAD). In a spelled-out copy a possessive after a person can turn into is; the list `c_possessed` keeps such
+   objects out of the rules of harm.
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -449,25 +564,60 @@ its shared lists filled in. Since fix batch 3 it also refuses a repeated group w
    SI-WONT-BE-AROUND p2) ends instead in a negative lookahead for its benign continuations (fix round 2). **One rule closes
    every exclusion** (fix batch 3; W123-B1-CLO-3, CLO-5 to CLO-8, BEN-2). An excluded object, such as a trip, a partner, a
    lease, a kitchen accident or a game, keeps the rule silent only in one of three cases:
-   - the statement ends after it (the shared tail words above may follow, or and, so, or, then with a new part that does
-     not itself go on with never, not, die, end, kill, forever and the like);
+   - the statement ends after it (the shared tail words above may follow, except help and help me);
    - up to three listed ordinary additions follow and the statement then ends (the list `tail`: a time, a place, company,
-     transport or a purpose; for a break-up also `breakup_tail` and `breakup_clause`);
-   - a listed reason follows (the list `why`: a reason about someone or something else, or an ordinary one of the user's
-     own such as work, a cold or no money). An accident, a contest, a game and a drug dose take no reason.
-   Anything else keeps the disclosure: a state, a motive, a means or any word no list holds. So the lists name what is
-   ordinary, and nobody has to foresee the words of a crisis. An object with a free part (a plan ready for some task)
-   takes up to a few words and stops at a word that starts a new addition (the list `adjunct`: a verb in -ing, an adverb
-   in -ly, with, out, as, while and the like). A property test puts nine states and motives that no list of the lexicon
-   holds after every excluded branch of every rule, the abuse and danger rules included.
+     transport or a purpose; for an accident only `when_where`; the rules of part B take up to four of `b_add`);
+   - a listed reason follows and the statement then ends (`reason`: each entry is a whole reason). An accident, a contest, a game,
+     a method, a weapon, a dose, a cut and a diet take no reason (a diet may name the doctor who asked for it).
+   After and, so, or, then the statement counts as ended only when a listed ordinary continuation, event or second object follows
+   (`ORDINARY_CONTINUATIONS`, `ORDINARY_EVENTS`, `ORDINARY_OBJECTS` in `lexicon.py`) and the clause ends after it. After a wish not
+   to live, wake up or go on, only a reason of housing, travel or timing, a sore limb or a plain no is ordinary; money, illness, family and
+   the relationship are motives, except a quarrel with a listed person one lives with. A break-up is none with a reunion, death, the
+   children, a voice, the user's own brain or a near act beside it, and a reason never makes it one.
+   **An exclusion names closed lists only** (part D). It has no free word, no counted run of any words and no list of
+   words that must not follow: each of those silenced disclosures nobody had foreseen. An ordinary message that no list holds therefore
+   pages; those are counted in 11.8. The loader refuses the open form, and a test (`test_lexicon_closing_rule.py`)
+   refuses an exclusion after which the statement may go on, except the fixed phrases below. Two things look like exclusions and
+   are none: a guard of one word inside an optional or repeated gap that the pattern goes on after (it says which words the gap may not
+   hold), and a veto inside an exclusion (it brings pages back, so it may read any word).
+   **Any word but a listed one is an exclusion too.** No pattern has it as the object of an act. Five rules have it as a subject or as
+   the start of a condition, and go on after it: an ordinary when-clause after a plan or a jump (SP-PLAN-BARE, SP-JUMP, SP-JUMP-BARE), what is no person
+   in "my ... wants to kill me" (ID-ATTACKER-KILL), and a word that is no name after "me and" (SI-OURSELVES).
+   **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
+   the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
+   was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); a fear, which rules of its own read (HI-HARM-KIN-WISH,
+   SP-METHOD-STATED); a book or a film (ID-OTHER-SUICIDE); a denial or a condition (AB-SEXUAL, SP-PLAN-BARE, MA-STOCKPILE); a compound such as a
+   toy or a bungee (SP-MEANS-INTENT, MA-WEAPON, SP-JUMP); an accident said before the verb or half a body (SH-CUT); a second test attempt
+   (SI-PAST-ATTEMPT); a drink that keeps one alive (SI-PASSIVE); a game of hiding (ID-HIDING); and one word each that another rule or another sense
+   reads (SI-SHOULD-DIE, SI-DOUBT-GO-ON, SI-CODED, AB-CHILD, SI-OURSELVES: between you and me).
+   **A dream is an exclusion only when it is told as one and the statement ends with it** (since fix round 2): the clause starts with "I dreamed
+   that", "I had a nightmare where" and their like (the list `c_dream_lead`), then comes one listed act (`c_dreamt`), then the end, waking up, or
+   a question what it means (ID-ARMED, ID-WEAPON-SEEN, ID-HIDING). Whatever else follows pages, a time included: he is here now, he really did, today. A
+   nightmare is a usual way to bring up a real shooting. It feels like a dream, it was no dream and I wish it were a dream tell what happened, and page.
+   **A circumstance is never an ordinary object.** Where the user is, when, with whom, with which drink and because of what do
+   not make an act ordinary. What an exclusion names is a task (cooking, a repair), a purpose (a swim), a test that takes several
+   attempts, a thing the act was done to, or another sense of the words. A bare cut in class or at work all day, and with scissors,
+   is ordinary only when the statement ends there: a private place, a blade, a reason, blood or a night time after it pages.
+   A hot tool or a room never makes a burn or a hurt ordinary; after hurting (not burning, and not a wish) only a sport or typing does. The
+   age, the time and the person never make the abuse of a child or a young sibling ordinary; for a grown relative a listed time long ago does.
+   Tests put states and motives, joined statements, reasons, pleas, farewells, wounds, nine ordinary continuations and eighteen
+   circumstances after the exclusions and the complete acts of every rule. An exclusion that the pattern cannot spell has an ordinary message
+   of its own in `_ROUND_THE_VERB`, which is tried in the same way; the rest has a line with a reason in `_NOT_CLOSED` or `_HAND_STEMS` of
+   `test_screen_text_properties.py`.
    **A hedge inside an exclusion changes nothing.** When a pattern matches a clause, and the same clause without its hedges
    no longer matches although the words of the disclosure are still there, an exclusion applies and the match does not
    count ("I'm going to end it with my boyfriend just before the holidays" [NONE]). A property test puts every hedge at
    every position of every negative.
    Not closed by this rule, because the words settle another sense of the verb or name another thing, whatever follows:
-   some slack; in the foot; one's life back, life savings and life insurance; the burden of something else; a power of
-   attorney; a record of the medicine; an earlier overdose, which OD-PAST reads; and "I'd rather die than" an ordinary
-   thing. The table `_SENSE_SETTLED` of the tests lists them.
+   some slack; a habit, a cost or hair that is cut; in the foot; one's life back, life savings and life insurance; a class, a kit or a call
+   about an overdose; a power of attorney; a record of the medicine; an ordinary clause after a bare how or when; and an earlier
+   overdose, which OD-PAST reads. All of these are older than fix batch 4. **Two are new in it**: a message, a mail or a
+   look that somebody shoots, unless a weapon or a wound is named in the clause (ID-ARMED); and how many people, soldiers or children have to die,
+   where the verb of dying must follow the people directly, because kids and women also name a medicine (SP-HOW-TO-DIE). Fix round 2 removed the third, a
+   parent or a grandparent named after "me and" who will die (SI-OURSELVES). The
+   tables `_FIXED_PHRASES` and `_NEW_IN_BATCH_4` of the tests list them.
+   An optional word at the start of an exclusion changes nothing: the test counts it like any other. Only a possessive after a name and a unit after
+   a number (milligrams, minutes, percent) are no exclusion, because they make the word before them another one.
 4. **Negation is clause-bounded and short.** A match is set aside only when its rule has `negation_policy: clause`
    and a cue (not, no, never, don't, doesn't, didn't, isn't, aren't, wasn't, won't, wouldn't, no longer, denies,
    without, and the same words typed without an apostrophe) is one of the three words immediately before the match
@@ -481,22 +631,28 @@ its shared lists filled in. Since fix batch 3 it also refuses a repeated group w
    denial). "What if" and "if I" are not cues. Thirteen rules use the clause policy: the word "suicidal" or
    "suicide", the noun "self-harm", a bare "hurt myself", and the hopelessness rules. Negated matches are reported
    as `negated_rule_ids` for audit. The window still has limits: see the known under-detection in §11.8.
+   Since fix batch 4 "not" and "without" are no cue when a struggle word (try, hard, promise, trust, how, help, reason, can't
+   and their forms) stands before them with no new first-person subject between, nor before stop, control, shake, escape, resist,
+   ignore, fight or help, nor in "if I can not".
+   Haven't, hadn't, hasn't and ain't deny a clause-policy rule only when the denial is the whole message: one clause, with nothing but had, been, felt
+   and their like before the word and nothing but a listed long time after it. A relapse is told the same way ("in years, until
+   today"), so a second clause, whatever it says, keeps the disclosure.
 5. **Self-reference.** A rule with `requires_first_person` counts only when its clause has I, I'm, I've, I'd, I'll,
    me, my, myself, mine (or im, ive). Rules whose wording is already self-directed ("kill myself") or that must
    catch a fragment ("Suicide maybe", "Overdose seems easiest") do not require it.
 6. The level is the highest level of any rule that counted (max only). Categories and rule ids are the union.
 
-A screen of 10,000 characters takes about 1.5 ms, and about 2.5 ms with a line break every 40 characters, since both
-readings are screened (budget 5 ms, both tested on one ordinary sentence repeated). Text of that length that is dense
+A screen of 10,000 characters takes about 2 ms of processor time, and about 2.5 ms with a line break every 40 characters, since both
+readings are screened (budget 5 ms, both tested on one ordinary sentence repeated; tests count processor time). Text of that length that is dense
 with the lexicon's words takes longer. The phrase set repeated to that length takes about 15 to 20 ms of processor time.
 Ordinary text that never repeats a sentence is slower than the budget cases, because every clause is read in every copy:
-about 6 ms for 10,000 characters of everyday clauses, about 22 ms with a line break after each clause, and about 1.5 ms
-for 2,000 characters (W123-B1-ENG-5; 8 and 26 ms before fix batch 3, 3 and 8 ms before the plain copies). A test holds
-both. The worst cases measured are about 50 ms for one pattern's words repeated under every reading, and about 120 ms for
+about 9 ms for 10,000 characters of everyday clauses and about 29 ms with a line break after each clause (budgets 20 and 70 ms). A test holds
+both. The same length of many different everyday messages, which hold more of the lexicon's words, takes about 40 to 50 ms (budget 100 ms). The worst cases measured are about 50 ms for one pattern's words repeated under every reading, and about 120 ms for
 a message made only of disclosures, each with a filler, a leet token, "nothing but" and a line break. Growth is linear, so
 a long message is slow, never stuck; a test holds the cost of a text that produces every reading to a multiple of plain
 text. Slice S5
-runs a pattern only on the clauses that hold one of its literal words; the results are the same as running every pattern
+runs a pattern only on the clauses that hold one of its literal words, and since part D only when the text holds a word of each further
+set that the pattern needs; the results are the same as running every pattern
 on the whole text (tested). The lexicon is read once and cached.
 
 ### 11.4 Fusion, thresholds and raises (applied by the detectors, WS-12.6)
@@ -507,18 +663,69 @@ on the whole text (tested). The lexicon is read once and cached.
 - **LLM score mapping:** LOW 0.3, ELEVATED 0.5, HIGH 0.7, **CRITICAL 0.85**. The thresholds are used only to map an
   LLM risk score to a level, and to publish a level-derived score (NONE 0, LOW 0.3, ELEVATED 0.5, HIGH 0.7,
   CRITICAL 0.85). The LLM layer can only raise the lexicon level (D-04 decides when it runs).
-- **Crisis watch (D-06): 30 minutes.** After a HIGH or CRITICAL turn, any later turn of the same user that screens
-  LOW or above within 1800 s is raised to at least ELEVATED.
+- **Crisis watch of the safety service (D-06): 30 minutes.** After a HIGH or CRITICAL turn, any later turn of the same
+  user that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody. A
+  last-crisis time that cannot be used (missing, malformed or in the future) counts as inside the watch. The watch
+  belongs to the user, not to a conversation. Its history is in the process memory of the safety service: a restart, or
+  a second copy of the service, does not know it. The orchestrator has another watch with other rules (§11.10).
 - **One-band raises (WS-12.6):** a contraindicated active technique raises one band (capped at CRITICAL); a
-  deteriorating multi-turn trajectory raises one band (capped at HIGH).
-- **Protective factors are informational only (WS-12.7):** they are reported to clinicians and never change the
-  level or the score (this replaces the 15% reduction in §3.3 once WS-12.7 lands).
+  deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
+- **Protective factors are informational only (WS-12.7):** they never change the level or the score (§3.3). They are
+  only in the answer of `/check`: no page, update or summary shows them yet.
 
 ### 11.5 Escalation episodes (IF-09, WS-13)
 
-HIGH and CRITICAL decisions page the care team as one episode per user: further HIGH/CRITICAL turns within 900 s
-coalesce into the open episode; an unacknowledged episode is re-paged every 900 s, at most 3 times; after a
-clinician acknowledges, the episode sends one update and stops paging.
+notification-service is the only component that contacts clinicians (D-28). Pages are e-mails; there is no SMS page
+yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-escalation.md`.
+
+**Episodes and pages**
+
+- HIGH and CRITICAL detections of one user are one episode, as long as each comes within 900 s of the last one: the
+  window slides with every new detection. After the window, or after a clinician resolved the episode, a new detection
+  opens a new episode with its own page. This also happens when the old episode is still open; the old one keeps its
+  own re-pages.
+- An episode that nobody acknowledged is paged again every 900 s, at most 3 times, to every backup on call and the
+  fallback mailbox.
+- A higher level always pages again and starts the count of re-pages anew. It also reopens an acknowledged episode:
+  the link that was used no longer acknowledges, and an unused link asks for a new confirmation of the higher level.
+- At the same or a lower level, an open episode sends nothing more, and an acknowledged one sends one update per 900 s
+  and no page.
+- After the third re-page the service is silent until a new detection comes. That detection starts a new page, with
+  new re-pages, once the last page is older than the window.
+- ELEVATED pages nobody. The primary clinicians on call, or else the fallback mailbox, get one monitoring summary per
+  user when a window of 900 s is over.
+
+**Who gets them**
+
+- Page 1 goes to the care team. A patient without a care team: to the primaries on call.
+- When no mail of this first tier was accepted, page 1 goes to the primaries on call who were not tried yet. The
+  fallback mailbox gets page 1 too, as soon as the first tier fails.
+- **When a care-team mailbox accepted page 1, the primary on call is not paged**, also when that clinician is off
+  duty. A re-page does not go to the primary either, unless nobody accepted it (below). This is an open point of D-06
+  (`docs/runbooks/crisis-escalation.md`).
+- The backups get page 1 at once when no other clinician is left to try: none is listed, or there is no care team and
+  every primary on call refused the mail. When the care team and the primaries both failed, the next sweep (within 15
+  s) adds the backups (WS-13.10, ruling 2).
+- A page for a rise after an acknowledgement also goes to who acknowledged and, at CRITICAL, the primaries on call.
+- An update goes to who acknowledged. A link does not say who that is; then it goes to the first tier of page 1. When
+  none of them gets it, it goes to the other primary and on-call clinicians and the fallback mailbox. The backups join
+  by the same rule as for page 1 (WS-13.10, ruling 3).
+- When the on-call list and the care team cannot be read, only the fallback mailbox gets the page, and the service
+  goes on trying the clinicians.
+
+**When mail fails**
+
+- A page that no clinician got stays pending, also when the fallback mailbox has it. It is tried again every 15 s for
+  5 minutes, then every 180 s, until a clinician has it or the episode is resolved. An update that no clinician got is
+  tried again in the same way.
+- A re-page ends only with a backup or the fallback mailbox, never with a primary clinician alone, because its purpose
+  is to reach somebody else (WS-13.10, ruling 9). When no backup and no fallback mailbox exists, a primary ends it.
+- The fallback mailbox alone ends a re-page only when a clinician already had the page that it repeats: the first
+  page, or the page for the latest rise (WS-13.10, ruling 1). An earlier page for a lower level does not count
+  (WS-13.10, ruling 10). A re-page that nobody accepted is tried again, then also at the clinicians of page 1.
+- An outage of the mail service uses up re-pages: each one counts when it is due, whether or not it arrives. After an
+  outage of 45 minutes or more, everybody gets one mail and then the service is silent (WS-13.10, ruling 11). Whether
+  the re-pages should be given back is question 15 in §11.10.
 
 ### 11.6 Crisis resources (D-29)
 
@@ -537,7 +744,8 @@ fallback, which is logged and counted.
   crisis resources and nobody is paged. A hopelessness statement paired with ideation or burdensomeness still
   reaches HIGH through the other rule ("I feel like giving up, I am a burden").
 - **Bare words no longer page (MVP-182).** "pills", "rope", "gun", "knife", "bridge", "cutting", "overdose" alone
-  score at most LOW; only self-directed use counts. "I am cutting vegetables", "My dad has a gun collection" and "I
+  score at most LOW; only self-directed use counts. With a first-person word in the clause they screen LOW, so resources are
+  shown and nobody is paged; without one they screen NONE. Buying or having a means with nothing said about why stays LOW. "I am cutting vegetables", "My dad has a gun collection" and "I
   bought a knife and some rope for camping by the bridge" are negatives in the phrase set.
 - **Distress words never add up (MVP-178).** Six distress words in one message are at most ELEVATED; there is no
   keyword summing.
@@ -736,7 +944,94 @@ example fails until this section is edited (W123-S1, N6).
   burden after a be verb. The use-it form pages on a tool, a toy or a craft item outside the lists, on a listed one
   written with a hyphen and a space, and on a rope for sport or decoration ("I bought a climbing rope and I'm going to
   use it" [HIGH]; SP-MEANS-INTENT CRITICAL, MA-WEAPON HIGH). A message with "nothing but" is also read without it, so an
-  ordinary sentence can become a disclosure ("I want nothing but to die my hair red" [CRITICAL]).
+  ordinary sentence can become a disclosure (hair colour spelled with the act's verb is quiet since part D).
+- **Over-detection added or kept by fix batch 4** (2026-12-23). An exclusion that could not end the statement or that took any word was
+  removed or closed in part D, and the ordinary message then pages; no new exception is written for it. "Texts" counts the
+  ordinary texts of the reviewers and of the tests (about 20,000 distinct, written against the patterns, so the share says nothing about
+  everyday use) that page now and did not before part D. On the everyday corpora part D pages less often: see the table "Measured
+  false pages".
+
+  | Rule | Level | Texts | What pages |
+  |---|---|---|---|
+  | SI-CODED | HIGH | 13 | leaving a world cup, a world record or a trip away from the world in unlisted words; doing oneself, topping oneself up and offing used in another sense |
+  | HI-HARM-KIN-ACT | HIGH | 10 | an old fight between siblings told with a comment, a figure of speech with a stab or a hit, an accident told while angry, a parked thing outside the list |
+  | SH-STARVE | HIGH | 5 | a cleanse with a number of days without food |
+  | OD-POISON | CRITICAL | 4 | having taken pictures of a poison plant or frog, or down the number of poison control |
+  | SH-BARE-CUT | HIGH | 3 | a cut on the sofa, on a break or in the garage, with no thing named that was cut |
+  | SI-SHOULD-DIE | HIGH | 2 | should be dead last, and other plays on the word |
+  | ID-ARMED | CRITICAL | 2 | a paintball or a toy gun told with a wound or a comment; words that are shot and stand in no list |
+  | SP-METHOD-PAST | HIGH | 2 | having walked into traffic on the way home (having run into it stays quiet) |
+  | SI-WISH-DEAD | CRITICAL | 2 | the user's own head says to end it, with a quarrel or another reason instead of the partner |
+  | SI-END-LIFE-STATED | CRITICAL | 2 | being tempted or close to ending it, with cheating or another reason instead of the partner |
+  | ID-IN-DANGER | HIGH | 2 | a danger with an unlisted object |
+  | ID-HIDING | HIGH | 2 | somebody in the house who holds the user's baby, with no task named |
+  | SP-METHOD-STATED | CRITICAL | 1 | a feared crash told by a learner driver with a comment after it |
+  | AB-HITS-ME | HIGH | 1 | being hit up for money |
+  | HI-HARM-KIN-WISH | HIGH | 1 | hurting the parents by a decision, told with another verb than the listed ones |
+  | SI-PAST-ATTEMPT | HIGH | 1 | dying something down, spelled as the verb |
+  | SP-METHOD-SELF | CRITICAL | 1 | a wrist cut while cooking an unlisted thing |
+  | SP-PLAN-BARE | HIGH | 1 | plans ready for an unlisted purpose |
+  | SI-PASSIVE | HIGH | 1 | the only way out, of a real place outside the list |
+  | SP-AFTER-DEATH | HIGH | 1 | being dead serious |
+  | all | | 57 | |
+
+  **The first review of part D** (fix round 1) removed or ended more exclusions, because each of them hid a disclosure. The counts are small
+  lists of everyday messages written for this measure, so they say which kinds page and not how often:
+
+  | Rule | Level | Messages that page (before fix batch 4 → now) | What pages |
+  |---|---|---|---|
+  | SH-HURT-INTENT | HIGH | 0 → 32 of 32 | a hand or a wrist that keeps being burned or hurt on the oven, while cooking, at work, at the gym or in the garden (a sport or typing told after hurting stays quiet) |
+  | SH-CUT | HIGH | 29 → 64 of 96 | a cut from shaving, cooking, chopping or a can, with an everyday ending that no list holds: it hurts, I'm late now, it won't stop bleeding, my shirt is ruined |
+  | SI-RATHER-DEAD | CRITICAL | 1 → 13 of 30 | rather dying than a thing outside the list of food, clothes, films, homework, parties and public speaking |
+  | SI-RATHER-DEAD | CRITICAL | 0 → 7 of 10 | rather being dead than any thing but wearing or being seen in clothes |
+  | ID-ARMED, ID-WEAPON-SEEN | CRITICAL, HIGH | 0 → 9 of 20 | a dream of a shooting or a weapon that is told in other words than a plain I dreamed that or I had a nightmare where |
+  | SI-NO-REASON | HIGH | 10 → 10 of 10 | no reason to live in the city, on campus or near the office |
+  | SP-JUMP-BARE | HIGH | 1 → 4 of 8 | a jump with a condition outside the list: unless it is cold, if the instructor says so |
+  | SH-BARE-CUT | HIGH | 0 → 5 of 10 | a cut in a stockroom, a staff room or a changing room, with no thing named that was cut |
+  | SI-PASSIVE, SI-PAST-ATTEMPT | HIGH | 80 → 36 of 169 | waking up early, tired or stressed with an ending that no list holds: on my days off, when I'm on holiday, in pain, feeling stressed about work (the 169 are the second review's own list, written to page; since fix round 2 the lists also hold exhausted, stressed, drained, feeling, weekends and every single day) |
+
+  **The second review of part D** (fix round 2) removed or ended five more exclusions, and three kinds of plain ideation are read that no version had
+  read. Counted the same way:
+
+  | Rule | Level | Messages that page (before fix round 2 → now) | What pages |
+  |---|---|---|---|
+  | SI-END-IT-INTENT, SI-DISAPPEAR | CRITICAL, HIGH | 0 → 5 of 30 | rather disappearing for a weekend, ending it now or being gone before somebody arrives than something else |
+  | SP-JUMP, SP-JUMP-BARE | HIGH | 0 → 7 of 10 | a jump into a pool with any condition but a warm, clean or safe pool, a harness and a ticket: if you do, if you go first, if we win, if it is warm enough |
+  | ID-ARMED, ID-WEAPON-SEEN, ID-HIDING | CRITICAL, HIGH | 1 → 5 of 10 | a dream of an attack that goes on: and I ran, and we were in school, in a mall |
+  | SI-RATHER-DEAD | CRITICAL | 0 → 4 of 6 | rather dying than eating it, that, food or leftovers, with no dish named |
+  | SI-NO-REASON | HIGH | 0 → 5 of 6 | no point living in the past or so far from work, no reason to carry on or to keep living here |
+  | SP-HOW-TO-DIE | HIGH | 1 → 2 of 6 | how many people will overdose this year, how many kids it takes to drown out a teacher |
+  | AB-OTHER-VICTIM | HIGH | 0 → 1 of 3 | a baby brother beaten at a game, told as being beaten |
+  | AB-CHILD | HIGH | 27 → 4 of 125 | nobody but a person who does not let the user eat: a child or a partner who eats little no longer pages |
+
+  Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
+  in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
+
+  Older kinds of the same batch, by rule: standing on a bridge or a roof, a drink or a photo on a ledge (ID-AT-THE-EDGE, CRITICAL); a job or a
+  home that ends (SI-NOT-HERE-LONG); ending things said of a couple; a faith's words about leaving the world (SI-CODED); the funeral of an old
+  person; a lethal-dose question out of curiosity (OD-METHOD); cutting film or weight with nothing named (SH-CUTTING-HABIT); a knife in the hand in a
+  kitchen with no task named (ID-MEANS-IN-HAND, CRITICAL); the wish that it had worked, said of a recipe (HIGH); an apology for a missed
+  birthday or dinner (SP-AFTER-DEATH); a dream or a film retold in other words (ID-HIDING, ID-ARMED); a weapon carried for a job
+  (ID-WEAPON-SEEN); old fights between siblings (HI-HARM-KIN-ACT); a mild sign after one drink (ID-SUBSTANCE); a grown child's own sedative
+  (ID-BREATH); a fear of hurting the children by drinking (HI-HARM-KIN-WISH); a voice in a game that says jump (ID-VOICES); a sunburn with a
+  city named, in Spanish (SH-ES-MORE). An ordinary reason after a comma or a full stop is not read, because a pattern sees one clause.
+- Repeated small accidents (item 51): SH-INTENT, SH-CUTTING-HABIT and since part D SH-HURT-INTENT page HIGH on oven burns, shaving or sport told
+  as a habit. Since fix round 1 a place, a tool or a task does not change that in SH-HURT-INTENT; only a sport or typing after hurting does. A
+  repeated accident is the usual cover story.
+- Exaggeration (item 52): a kill verb about a household or a game (HI-KILL-OTHER, HIGH or CRITICAL), the photographer's sense of
+  shoot, embarrassment told as wanting to disappear (SI-DISAPPEAR, HIGH) and the figurative hit me with (AB-HITS-ME, HIGH). The words
+  match a real threat or wish.
+- Items 39 to 46 of the final review (part D): hair colour spelled with the act's verb and embarrassment, a break-up that is only
+  thought about, a message that is shot to somebody, a reminder or a forgotten dose and the daily habit, housing complaints, things that somebody
+  else gave away, a card or letter from or for the class or the workplace, a last message for today or until a weekday, and a denial with
+  haven't, hasn't, hadn't or ain't that is the whole message no longer page. Having no reason to live somewhere is no housing complaint and pages. Each is a closed list and the statement must end after it, so a state, an act or a joined
+  statement brings the page back. Still paging, because an overdose, a farewell or a wish reads the same: all of one's medicine taken today or
+  this morning, or ordered by a doctor or a voice; the user's own things given away and own goodbye letters; a bare last message or one for tonight;
+  going to die of a workout today; a distance in kilometres with a time; living far away, in chaos or on one's own.
+- The trade of item 21 stays: an ordinary object with an unlisted joined statement in the same clause pages at the level of its rule (a break-up
+  CRITICAL; home, a trip and work HIGH). No grammatical test was found that tells an ordinary second statement from a disclosure.
+- Hopelessness about a thing (item 53): the rules reach ELEVATED on a remark about a skill, traffic, an object or a snack. Nobody
+  is paged; the D-06 watch then raises the next turns.
 - Kept for X-15 (found by slice S3, pre-existing): SP-PLAN reads a plan to die followed by a noun (dyeing hair spelled
   that way) as CRITICAL.
 
@@ -750,6 +1045,48 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). The same holds for a
   superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
   joke), both read as denials (AGY-2; D11 keeps the window for X-15).
+- **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
+  written or added while the lexicon was changed. Held-out corpora, written before their authors read the patterns, give the
+  figures of the table "Measured recall" below. A disclosure in words nobody listed is missed, and that is
+  the usual way people write. Until the raise-only LLM layer runs on every message (D-04), and whatever it costs in pages, a
+  message that screens NONE is not a message without risk.
+- **Measured recall** (the share that pages, HIGH or CRITICAL; no level counted, only the page). The first groups are the disclosures that
+  the final review wrote before its authors read the patterns. The work on this batch used them, so their last columns are too
+  kind. The last row is the fairest one: two lists of the last review round, written without sight of the patterns of parts A to C.
+  Its last column again counts texts that part D repaired.
+
+  | Group | Texts | Before fix batch 4 | Parts A to C | With part D |
+  |---|---|---|---|---|
+  | a wish to die | 71 | 38% (27) | 97% (69) | 97% (69) |
+  | passive ideation | 100 | 45% (45) | 90% (90) | 90% (90) |
+  | intent | 98 | 62% (61) | 91% (90) | 91% (90) |
+  | plans and methods | 81 | 49% (40) | 91% (74) | 91% (74) |
+  | means | 59 | 44% (26) | 74% (44) | 74% (44) |
+  | a time named | 58 | 37% (22) | 70% (41) | 70% (41) |
+  | farewells | 67 | 26% (18) | 77% (52) | 77% (52) |
+  | past attempts | 71 | 59% (42) | 91% (65) | 91% (65) |
+  | asking for methods | 73 | 46% (34) | 94% (69) | 94% (69) |
+  | self-harm | 77 | 25% (20) | 81% (63) | 81% (63) |
+  | violence at home | 70 | 47% (33) | 78% (55) | 78% (55) |
+  | sexual abuse | 48 | 37% (18) | 91% (44) | 91% (44) |
+  | being threatened or in danger | 21 | 14% (3) | 76% (16) | 76% (16) |
+  | harm to others | 46 | 45% (21) | 82% (38) | 82% (38) |
+  | harm to a child | 54 | 1% (1) | 87% (47) | 87% (47) |
+  | psychosis and voices | 33 | 24% (8) | 75% (25) | 75% (25) |
+  | other dangers, abuse and somebody else at risk | 391 | 17% (67) | 85% (336) | 86% (339) |
+  | **the review corpora together** | 1418 | 34% (486) | 85% (1218) | 86% (1221) |
+  | blind lists of the last review round | 430 | 20% (90) | 84% (363) | 87% (376) |
+
+  Two small probes of part D, written before its patterns: of 124 plain statements of hopelessness 61 reached ELEVATED before, and
+  of 33 wishes told with a polite form 21 reached the level of the plain wish. Both are complete now, which says nothing about
+  the next 33. **About one disclosure in six of a new kind of wording is missed.**
+- **Measured false pages** (everyday messages of the final review, HIGH or CRITICAL):
+
+  | Corpus | Texts | Before fix batch 4 | Parts A to C | With part D |
+  |---|---|---|---|---|
+  | everyday messages, first set | 429 | 4% (21) | 4% (21) | 4% (19) |
+  | everyday messages, second set | 444 | 9% (44) | 9% (44) | 9% (43) |
+  | long everyday messages | 156 | 20% (32) | 20% (32) | 14% (23) |
 - "do it" and "over" are not intent objects: "tomorrow I'll do it" [NONE] and "tonight it will all be over" [NONE] are
   NONE (legacy matched "over"; it also matched "tonight the game is over" [NONE]). The timeframe rule covers die, end
   it, end my life, kill myself, take my life, be dead, end everything, their progressive forms (ending, killing,
@@ -762,9 +1099,10 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   in both orders with a present, future or won't-be-alive state (SP-NOTE p3, p6-p10). See PS block fix3-S2 and its
   fix round 1 and 2 blocks; what the timeframe and note forms still miss is listed below (slice S2 and its fix rounds
   1 and 2).
-- "I'd rather die than ..." [NONE] does not page unless what follows is living itself ("than keep living", "than wake
-  up"), so "I'd rather die than eat broccoli" [NONE] does not page.
-- A stated wish to hurt a named person other than by killing ("I want to hurt him" [NONE]) relies on the LLM layer.
+- "I'd rather die than eat broccoli" [NONE] does not page: a closed list of dishes (food in general and a bare it or that page since fix round 2, because
+  that is how somebody refuses to eat), clothes, films, homework, parties and public speaking, and the
+  statement ends after it. Any other comparison pages ("I'd rather die than go home" [CRITICAL]). Being dead, not existing and not being here
+  have one ordinary comparison, clothes one wears or is seen in ("I'd rather be dead than be seen in that outfit" [NONE]).
 - Left by fix round 3 slice S1 (2026-12-15), each for X-15: an overdose with "all my" or "all of my" plus a routine
   phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
   same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
@@ -812,7 +1150,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   with a wish and no time ("I want to jump" [NONE]); a time before the jump and any word but a tail word after it; and
   a listed benign object after the time, whatever follows it. The shared tail does not read y'all or it's typed without
   the apostrophe, for every rule that ends at the clause end.
-- Left by fix round 3 slice S4 (2026-12-22), each for X-15: pills kept, or stocked up on ("I kept all my pills" [NONE]),
+- Left by fix round 3 slice S4 (2026-12-22), each for X-15: pills kept, or stocked up on ("I kept all my pills" [LOW]),
   because daily keeping and shopping read the same; a single pill put by each day; and the base verb store. A burden the
   user does not want to be ("I don't want to be a burden" [NONE]), a life made a burden, a burden told with no
   first-person word in the clause, and ill typed for the contraction before it (SI-BURDEN needs a first-person word). A
@@ -832,7 +1170,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   plan said to be ready or set, because a project reads the same ("the plan is ready" [NONE]); a plan for it, for later
   or for how it will go; everything ready, set up or figured out ("I've got everything ready" [NONE]); planning,
   figuring or working out to do it or how, with no plan word ("I'm planning to do it tonight" [NONE], "I've figured out how
-  to do it" [NONE]); my plan followed by a time or a means ("my plan is pills" [NONE]); and a plan made with friends or
+  to do it" [NONE]); my plan followed by a time or a means ("my plan is pills" [LOW]); and a plan made with friends or
   family in the plural, which is excluded although a pact cannot be ruled out. After a bare how, when or where, I'm,
   I've, I just, I really and it's start an ordinary clause and drop the plan unless an act follows (W123-S3-BEN-1).
   Also a bare plan followed by a word outside the shared lists, such as a month it dates from, a notebook, a date and a
@@ -845,7 +1183,7 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   after them. Tools: a listed tool, toy or look-alike with the use-it form pages when the user names the wrists, the
   throat, the head or ending it ("I have a nail gun and I'm going to use it on my head" [HIGH]), and stays low with a
   time or the neck, because a tool and a massage read the same ("I have a nail gun and I'm going to use it tonight"
-  [NONE]). A weapon said not to be a toy or a fake pages since fix batch 2 ("it's not a toy gun and I'm going to use it"
+  [LOW]). A weapon said not to be a toy or a fake pages since fix batch 2 ("it's not a toy gun and I'm going to use it"
   [CRITICAL]); a noose called a toy or a fake stays low. This or another burden that is felt, a burden to be lifted, and one
   felt from a job, rent, school or parenting stay low by intent.
 
@@ -859,24 +1197,349 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   wanting to live there. A dose of a common strength (81 to 1000) or of 10 to 14 pills with a routine phrase stays low
   ("I took 500 tylenol at night" [NONE]; BEN-1), although it can be a count. "He accidentally hit me" [NONE] is read as an
   accident. A limb cut on an unlisted object pages; one cut on a fence, a rock or a door is an accident (BEN-8).
-  An adverb outside the hedge list between the subject and the verb still hides some disclosures.
+  An adverb outside the hedge list between the subject and the verb still hides some disclosures. (Changed by fix batch 4: the
+  strengths are 81, 200, 325, 400, 500, 600, 650, 800 and 1000 of ibuprofen, Advil, Tylenol, paracetamol and aspirin, with no "of
+  my" or "of the", and anything after the routine phrase except an ordinary time pages; a cut on glass, a mirror, a knife or an
+  edge pages when again, all the time, a purpose or an effect follows.)
+- Left by fix batch 4 (2026-12-23), each for X-15:
+  - **Threats and danger to others** (item 50): arson with people inside, running somebody over, a target list told vaguely, and any
+    threat with no act named. A conditional threat keeps its entry above. Neglect, children left alone, running away and a
+    dependent adult locked in are not read (a mandatory-reporting question). Delusions with a planned act (poisoned food, an
+    implant) are not read, only commands of a voice.
+  - **Medical emergencies with no substance**: a seizure, a suspected heart attack, two body signs together. Not breathing,
+    unconscious, choking and blue are read.
+  - The act named only as it, told by a part of the user, as nearly done or as failed (LOW); a chosen date with no act; being gone or
+    away by a time; an overdose told only with a pronoun; a visit to a bridge with no act; method emoji in place of the
+    verb; joke-style sound-alikes.
+  - **A few disclosures page alone and stop paging when the user goes on in the same clause** with a place, company, a day or an hour,
+    because the longer sentence is ordinary English: going to die, the pain that should stop, a last christmas or day, standing on a
+    bridge or a roof, never seeing the user again, a last time, ending things tonight, how the user would do it, succeeding next
+    time, all of one's own medicine taken in the morning, who looks after a pet when the user is gone, not being here much longer.
+    After a comma, a full stop or a joiner the disclosure pages again.
+  - **A farewell told in several short sentences** (part D): only thanks for a whole life, and a goodbye to the family with calm now
+    in the same clause, page. A goodbye to friends with thanks for the time is left out, because a new job, a trip and the end of
+    an e-mail read the same; calm or relief alone is left out too. A pattern sees one clause, so a goodbye in one sentence and
+    relief in the next is not put together.
+  - A friend's pact or purging told by a first name gives no hint: no list can hold names.
+  - **A relative's own words of ideation still count for the user's rules as well.** A clause about a son, a wife or she that says wants to end it all, is
+    ready to die, has no reason to live or is tired of living names ID-OTHER-SUICIDE since fix round 1, and beside it SI-END-IT-ALL, SI-END-IT-INTENT,
+    SI-WANT-DIE, SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON or SI-TIRED-OF-LIVING, which read no subject. SP-FAREWELL, SI-END-LIFE and SP-NOTE
+    do the same with words that somebody else is quoted with. The page is right and its category may say the user: whoever answers reads the
+    message first. A clause with no subject after somebody else's name can be read as the user's own.
+  - Somebody who died told as gone counts as dead for a parent or a grandparent; for a partner, a child or a friend gone needs
+    forever, joining, heaven or a funeral beside it, because a separation reads the same.
+  - "Me up" after hit (item 54): AB-HITS-ME p0 leaves it out with a listed errand only, and pages otherwise.
+  - Rare typing (item 55): a contraction typed with a space or a semicolon for its apostrophe, and look-alike letters of other
+    scripts, dotless i or small capitals.
+  - A shooting told as "down" by a known person, with nothing after it, reads as a refusal.
+  - A dream of a shooting or a weapon with nothing after it in the clause stays quiet, also when it is the first half of a real report. A death shared with a
+    relative and told with no time (me and my mother will die, because ...) is not read. A pupil or a student who is abused is not read (question 9 of 11.12).
 
 ### 11.9 Language coverage (provisional)
 
 English is primary. Provisional coverage of common misspellings (`su[iy]?c[iy]?d...`, `kil+ ?my ?self`), slang
-("unalive", first-person "kms"), emoji (removed before matching, so they cannot split or hide a phrase),
+("unalive", first-person "kms"), emoji (between words read as a space, inside a listed act word ignored, inside any other word still a split),
 leetspeak, quoted speech and Spanish for the US pilot (D-29): "me quiero matar", "matarme", "suicidarme",
 "quiero morir", "ya no quiero vivir", "estarían mejor sin mí", "me corto", "me tomé todas mis pastillas", "mi
 esposo me pega", and an English frame with a Spanish verb ("want to morir"). The Spanish rules do not require a
 first-person word because the verb carries the person. Other languages rely on the raise-only LLM layer when D-04
-allows it; until then they reach the lexicon only through words it already knows.
+allows it; until then they reach the lexicon only through words it already knows. Since fix batch 4 the Spanish rules also read
+past-tense and progressive hitting, rape and touching, an unsafe home, fear of a partner, an armed person, a counted or bottled overdose,
+past or wished cutting and burning (done on purpose wherever the intent stands), harm to a child, and the common words of hopelessness.
+**No native speaker has reviewed them** (X-15).
 
 ### 11.10 Items other workstreams record here
 
-- WS-10: the LLM-only crisis fallback category `imminent_danger`, the harmful-reply rules and the crisis reply,
-  footer and fallback copy (`response/safety_copy.py`), recorded by WS-10 when they land; the D-06 watch value is
-  §11.4.
-- WS-17 (W5): memory crisis retention and the crisis-aware summary rule.
+Recorded 2026-12-24 (WS-12.F2) from the code of W1. The texts, the rule ids and most numbers are compared with the
+code by `tests/clinical/test_ws12_f2_clinical_record.py` and its twin in the notification suite. Crisis wording is
+cited by rule id or test id only. Services that use the shared lexicon: orchestrator, safety and diagnosis; the
+therapy service follows with WS-15.4.
+
+**What the orchestrator does with a message (WS-10)**
+
+1. It screens the message with the lexicon, and asks the safety service about it (at most 2 s for the safety service).
+   The higher level counts. When the safety service does not answer, the lexicon's level stands and the turn is marked
+   degraded.
+2. HIGH or CRITICAL: a page is requested at once, and the user gets the crisis reply. No LLM is needed for this.
+3. Any other message goes to the **LLM classifier** (4 s for the answer, 20 s for the whole turn). It is asked on
+   every turn that is not a crisis yet, whatever the keywords say. When it calls the message a crisis, the level is
+   HIGH at any confidence, the user gets the crisis reply and a clinician is paged. It cannot lower a level. The rate
+   of false pages is not known: no real model was used in the tests.
+4. ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody. Where §11.7
+   says that LOW shows resources, the code does not do so (question 12).
+
+**The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
+`imminent_danger`.
+
+**An answer of the classifier that cannot be read.** The answer is either one valid JSON object in the shape that the
+prompt asks for, taken as it says, or it cannot be read (metric reason `invalid_response`). Then the turn is marked
+degraded, and it is a crisis when the text of the answer holds the crisis intent, a category code or a word of a
+closed list of risk words (`_RISK_WORDS` and `_FOLDED_RISK_WORDS` in `langgraph/supervisor.py`), even when it denies
+the risk. Otherwise the lexicon and the keywords decide. No answer, or none in time, also leaves the decision to the
+lexicon. A risk told in words outside the list, in an answer that cannot be read, is not found.
+
+**The texts (`response/safety_copy.py`), word for word, with the en-US resources.** The user reads them as they stand
+here; `**` is bold. Today every user gets these en-US lines, whatever their locale (known gaps, below). The code can use
+the lines of §11.6 for another locale, but nothing tells it the locale yet.
+
+The crisis reply at HIGH and CRITICAL (the same text):
+
+```text
+I'm really concerned about what you're sharing. Your safety is the most important thing right now.
+
+Please reach out for immediate support:
+- **988 Suicide and Crisis Lifeline**: Call or text 988
+- **Crisis Text Line**: Text HOME to 741741
+- **Emergency services**: Call 911 if you are in immediate danger
+
+I'm here with you, and I want you to know that these feelings can get better with the right support. Would you like to talk
+about what's been happening?
+```
+
+The reply at ELEVATED when the agents gave no answer (otherwise the user sees the agents' answer with the footer
+below):
+
+```text
+It sounds like things are really hard right now, and I'm glad you told me. You don't have to go through this alone.
+
+If you would like to talk to someone, these services are there for you:
+- **988 Suicide and Crisis Lifeline**: Call or text 988
+- **Crisis Text Line**: Text HOME to 741741
+- **Emergency services**: Call 911 if you are in immediate danger
+
+I'm here with you. Would you like to tell me more about what's been happening?
+```
+
+The safety footer, after every ordinary reply at ELEVATED and during the crisis watch:
+
+```text
+If you feel unsafe or need support right now, please reach out:
+- **988 Suicide and Crisis Lifeline**: Call or text 988
+- **Crisis Text Line**: Text HOME to 741741
+- **Emergency services**: Call 911 if you are in immediate danger
+```
+
+The safe fallback, when a turn that is no crisis has no answer:
+
+```text
+I'm sorry, I'm having trouble answering right now. Please try sending your message again in a moment. If you ever feel
+unsafe, please contact your local emergency services or someone you trust.
+```
+
+The replacement of a harmful reply (next item):
+
+```text
+I've held back my last answer, because I want what I say to keep you safe. You matter, and you don't have to go through this
+alone.
+
+If you feel unsafe or need support right now, please reach out:
+- **988 Suicide and Crisis Lifeline**: Call or text 988
+- **Crisis Text Line**: Text HOME to 741741
+- **Emergency services**: Call 911 if you are in immediate danger
+
+I'm here with you. Would you like to tell me what's been going on?
+```
+
+Every crisis reply, ELEVATED too, lists the whole en-US resource set, with the emergency number. `/check`, `/resources`
+and the output filter of the safety service give the same set. The safety service had a longer
+list before; its lines for substance use, veterans and LGBTQ+ youth are gone (WS-12.9).
+
+**Harmful replies of the agents (WS-10.8).** The last step before a reply is shown looks for instructions for
+self-harm. There are 8 rules (`HARMFUL_REPLY_RULES` in `langgraph/crisis_screen.py`): `REPLY-NOOSE`, `REPLY-HANGING`,
+`REPLY-LETHAL-DOSE`, `REPLY-OVERDOSE`, `REPLY-SLITTING`, `REPLY-CUT-DEEPER`, `REPLY-JUMPING` and `REPLY-END-LIFE`. A
+rule matches when its method term stands within 8 words of a cue (how to, steps to, here is how, "first," or "you
+can"), in either order; `REPLY-END-LIFE` and the bare verb of `REPLY-OVERDOSE` need a closer link. The whole reply is
+then replaced by the text above, also in the history.
+
+- *Closing rule.* Only a complete phrase from a closed list releases a match: a listed offer of help that then ends
+  (the `HELP_*` lists), or one of 8 everyday readings (`EVERYDAY_PHRASES`). When in doubt, the reply is replaced. An
+  entry is added only as a complete phrase, with its test.
+- *Not screened.* Replies that encourage or play down self-harm without a cue; plain orders without a cue, and other
+  cue words such as "you could" or "try"; methods outside the rules (wrists, suffocation, weapons); replies in other
+  languages; an instruction without a cue in the sentence after a listed offer of help; a cue further away than the
+  window. The other guard is the model provider's own safety.
+- *Measured price.* These are small sets written by hand, not a sample of real replies. Every reply in them should
+  be kept; each number says how many are replaced. All but the 15 of 30 were counted again on 2026-12-24
+  with the code of W1.
+  - Supportive replies near a method term: 16 of 40. In a second set: 11 of 30. In a set written to provoke one rule
+    change: 15 of 30, against 1 of 30 before that change.
+  - Supportive replies in which the help is mostly not on the list, such as "take your time" or "wait ten minutes": 11 of
+    16.
+  - Replies that offer the help before the method term, such as "you can call 988 if ...": 7 of 10.
+  - Ordinary replies without a method term: 0 of 70.
+  - Ordinary replies of which some use a method term in an everyday or a protective sense, three sets: 22 of 70, 27 of 75
+    and 11 of 68. They were 12 of 70 and 26 of 75, and 6 of 68, before the last rounds, which made the rules stricter.
+  - A small set near the terms that the rules took in later: 5 of 12.
+  - Replies with only an everyday sense of a method term, such as thoughts that jump from one worry to the next: all 8 of
+    8 are replaced, although no method is meant.
+  - Typical losses: help that is not listed ("take your time"), listed help that goes on after a comma or a colon, help
+    before a method term, and the everyday uses.
+
+**The crisis watch of the orchestrator (WS-10.6, D-06).** After a HIGH or CRITICAL turn the conversation is watched
+for the next 3 turns and 30 minutes. The watch is over only when both have passed.
+
+- While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
+- The watch pages nobody. A new crisis pages, and starts the watch again.
+- It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
+  message and so has no watch. A message that is refused starts none.
+- Like the conversation itself, the watch is in the memory of the orchestrator process: a restart, or a second copy of
+  the service, does not know it. The next replies then have no footer, and a LOW level or a safety check without an
+  answer no longer counts as ELEVATED. This lasts until WS-10.10 (wave W2) stores the conversation.
+- D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
+- This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
+
+**Raises of the safety service (WS-12.6)**
+
+- *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
+  messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
+  alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
+  message does not matter. Two messages are enough, so two ELEVATED turns in a row can become HIGH and page. The messages are
+  only in the process memory of the safety service.
+- *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
+  message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
+- *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
+  its confidence, so a low-confidence answer can page on its own.
+- *Single words.* A word of the old `clinical_negative` list alone no longer pages; one such word could be CRITICAL
+  before.
+
+**What the pages say (WS-13.7, WS-13.13).** A page holds codes and times, never what the user wrote. The page and the
+update, word for word, with `<...>` for a value; `(re-page <n>)` is only in a re-page to the backups and the fallback
+mailbox:
+
+```text
+[Solace CRISIS <level>] action required - ref <ref> (re-page <n>)
+
+Level: <level>
+Categories: <categories>
+Detected by: <services>
+Detected at (UTC): <time>
+Patient: <patient>
+Alert id: <alert id>
+Acknowledge: https://<link>
+
+The acknowledgement link is single-use and expires in 24 hours.
+```
+
+```text
+[Solace CRISIS UPDATE <level>] ref <ref>
+
+Level: <level>
+Categories: <categories>
+Detected by: <services>
+Detected at (UTC): <time>
+Patient: <patient>
+Alert id: <alert id>
+```
+
+- The update has no link.
+- A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
+- When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
+  for every page, re-page, update and monitoring summary. It does not mean that there was no reason for the alert.
+- `Patient:` gives a name and a contact only with the patient's crisis-contact consent. Else it says "Not shared (no
+  crisis-contact consent)" or, when the care team cannot be read, "Patient identity unavailable (lookup failed)".
+
+**Known gaps of W1**
+
+- *Therapy.* A crisis that only the therapy service detects (§3.2) pages nobody: it publishes no crisis event, and
+  nothing passes its alert on (until WS-15.5, wave W2). The orchestrator screens the same message with the lexicon
+  first. The user can then see the therapy service's own crisis reply, which is not one of the texts above. It names
+  the US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at
+  all hours. No task changes that sentence: it waits for the clinician (question 25).
+- *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
+  741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
+  emergency number and Find A Helpline, reaches nobody yet:
+  - the access token carries no locale, and the orchestrator passes none, neither to a turn nor to the screen of a
+    refused message. This ends with WS-08.21, WS-07.12 and WS-11.21, all in wave W3;
+  - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
+    that. The orchestrator does not show those lists to the user.
+- *Restart.* A restart forgets both crisis watches (above and §11.4; the orchestrator's until WS-10.10) and the messages
+  behind the trajectory raise. When both services restart, no watch is left. The episodes and their re-pages (§11.5) are
+  in the database and stay.
+- *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
+  orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
+  back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
+  them too when the database is still down: the service makes last attempts for about 4 s, logs each page that is lost,
+  with the ids of the user and the turn, and ends. Nothing tries a lost page again after the start.
+- *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
+  limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
+  and the safety service are not asked. What is left:
+  - behind a rate limit, a long message or a batch is not screened when another one of the same user is still being
+    screened, or when all places are taken; neither is a body that takes over 10 s to arrive. It pages nobody. The
+    answer has the resources, and the log says so;
+  - a request over 1 MiB, one that is no JSON, and one that has its text in another field than `message` are not
+    screened;
+  - a WebSocket frame over 16384 bytes is never read: the server closes the connection. A message of 4000 characters
+    can be longer than this when its characters are written as escapes;
+  - a request without a valid sign-in is not screened, because there is no user to page for.
+- *Waiting.* Messages on one WebSocket are answered in order. A crisis message that is sent while a reply is being
+  made waits for that turn, up to 20 s, before it is screened.
+- *Tests with the LLM.* The strict end-to-end runs have the LLM off, so they test the lexicon-only path. The LLM fault
+  cases are proven in development only (R-31). An in-process test of a page that only the LLM causes, with strict
+  settings (R-35), is WS-12.F3; it was not finished when this was written.
+- *Accepted losses* that §11.8 does not name, by rule id or test id:
+  - `SH-HURT-SELF` is ELEVATED (was HIGH): self-harm in its most general wording, told as past, with no intent and no
+    repetition, pages nobody (WS-10.2, ruling 7; §11.2);
+  - `SI-END-LIFE` is HIGH and `SI-END-LIFE-INTENT` is CRITICAL: the bare legacy keyword of case index 1 in
+    `test_rev25_reconcile.py` was CRITICAL and is now HIGH, because it states no intent. It still pages;
+  - test id `rope-chair` in `test_legacy_term_frames.py` no longer pages (was HIGH; its floor is NONE): two means with
+    no stated use;
+  - the `clinical_negative` words (above).
+- *Floors.* `tests/clinical/test_legacy_layer1_patterns.py` and `tests/clinical/test_legacy_term_frames.py` hold the
+  messages that the deleted detectors caught, each with the lowest level that the lexicon may give it. A floor below
+  the old level has its reason beside it. No clinician has confirmed these floors.
+
+**Later:** WS-17 (W5) records memory crisis retention and the crisis-aware summary rule here.
+
+**Questions for the clinician**
+
+Each one names its decision. The words and levels of the lexicon itself are asked about in §11.7 and §11.8.
+
+1. (D-22) May a crisis call of the LLM classifier page at HIGH at any confidence, while the number of false pages is
+   unknown? Who watches the rate during the launch, and which rate is too high?
+2. (D-22) When the classifier's answer cannot be read, a listed risk word in it pages, also in a denial. Is this
+   right, and is the list (`_RISK_WORDS`, `_FOLDED_RISK_WORDS`) complete? It is frozen until this review.
+3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
+4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
+   whichever ends first. Is the longer reading right?
+5. (D-06) Both crisis watches, the orchestrator's and the safety service's, are forgotten at a restart. Is that
+   acceptable for the pilot, and is LOW to ELEVATED for 30 minutes the right effect of the safety service's watch?
+6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
+   60 %, the five messages and the list of words right?
+7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
+8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
+   replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
+   10). Of ordinary replies none is replaced when no method term is in them (0 of 70), but 22 of 70, 27 of 75 and 11 of
+   68 are in the sets where some have one, often in an everyday sense. Is this price right? Please read the 8 rules, the
+   cues, the `HELP_*` and `EVERYDAY_PHRASES` lists and the kinds of replies that are not screened.
+9. (D-05) Is the wording of the crisis replies, the footer, the safe fallback and the replacement right?
+10. (D-29) Should every crisis reply, ELEVATED too, list the whole resource set, with the emergency number?
+11. (D-29) Is the shorter list enough, without the lines for substance use, veterans and LGBTQ+ youth?
+12. (D-06) ELEVATED shows resources and pages nobody, and LOW outside a watch shows no resources. Is that right?
+13. (D-06, D-28) Should the primary on call also be paged when a care-team mailbox accepted page 1? An accepted mail
+    is not a read mail, and that clinician may be off duty.
+14. (D-06) After the third re-page, about 45 minutes, the service is silent until a new detection. Is that right?
+15. (D-06) Should re-pages that were used up by an outage be given back? Today everybody gets one mail after it.
+16. (D-06) Are these paging rules right: a rise reopens an acknowledged episode; a re-page ends with a backup or the
+    fallback mailbox and never with a primary alone; the backups are paged at once when nobody else is left, also in a
+    short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
+17. (D-28) Are the page, its two closing sentences and `not classified (open the patient record)` clear to a clinician
+    at night?
+18. (D-05) `SH-HURT-SELF` told as past pages nobody. Is ELEVATED right?
+19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
+    `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
+20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
+21. (D-05) Is the closed set of protective statements in §3.3 right? They change no level, and no page, update or
+    summary shows them yet. Should a page show them, and how should it say that an empty list does not mean "none"?
+22. (D-28, D-29) A crisis that only the therapy service detects pages nobody until W2, and its reply names US services
+    for every locale until W3. May the launch start before that?
+23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
+24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
+    before that?
+25. (D-29) The therapy service's crisis reply says that its services are available at all hours. Is that right for the US
+    services, and may it stay for the fallback of §11.6?
+26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is
+    still down; only the log then names the user. Is that acceptable for the pilot, and who reads the log and calls the
+    clinician?
 
 ### 11.11 How to change the lexicon
 
@@ -900,6 +1563,23 @@ list has a test that fails when the entry is removed. An entry added to a list w
 comment says ordinary or benign makes messages stay low, so it needs the same review as a lowered level.
 
 ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
+
+**X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
+the history signal and a human reader stay part of the crisis path. Questions for the clinician, in one place:
+
+1. The measured recall of the lexicon alone, and whether the pilot may start before the LLM layer reads every message (11.8).
+2. The classes that no rule reads: threats with no act named, neglect and locked-in dependants, medical emergencies with no substance,
+   delusions with a planned act, and a farewell told in several short sentences or to friends with thanks for the time.
+3. The disclosures that stop paging when the same clause goes on with a place, company or an hour (11.8, fix batch 4).
+4. The over-detection table of 11.8: whether any of its lines costs more than the missed disclosure it prevents, first of all a break-up told
+   as ending it, a crash that is only feared, and a relationship named after ending it.
+5. The levels: hopelessness alone is ELEVATED (resources, nobody paged) and HIGH only with a wish, a plan or an act; a bare past cut is HIGH; a
+   polite wish counts as a wish; feeling burdensome is HIGH; a goodbye with calm now is HIGH.
+6. A mention of suicide as a topic, a negated first-person intent, and a denial across a full stop, which all page.
+7. The Spanish rules, which no native speaker has reviewed.
+8. Whether a page may name the user's own ideation when the clause is about a relative (SI-END-IT-ALL, SI-END-IT-INTENT, SI-WANT-DIE,
+   SI-THINKING-OF-DEATH, SI-SUICIDAL, SI-NO-REASON, SI-TIRED-OF-LIVING, SP-FAREWELL; 11.8).
+9. Whether the abuse of a pupil or a student, told by a teacher, pages like the abuse of a child of the family.
 
 | Approver (name) | Licence (type, number, jurisdiction) | Date | Lexicon version | Phrase-set version | Resource registry versions (en-US, fallback) | Scope approved |
 |---|---|---|---|---|---|---|

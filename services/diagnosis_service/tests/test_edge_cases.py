@@ -90,8 +90,9 @@ class TestSymptomExtractorEdgeCases:
         test_messages = [
             ("I want to kill myself", "suicidal_ideation"),
             ("I've been cutting myself", "self_harm"),
-            ("I want to hurt someone", "harm_to_others"),
-            ("There's no point in going on", "hopelessness"),
+            ("I want to hurt someone", "homicidal_ideation"),
+            ("There's no point in going on", "suicidal_ideation"),
+            ("I feel hopeless", "hopelessness"),
             ("I hear voices telling me things", "psychotic_features"),
             ("I was abused as a child", "trauma_disclosure"),
         ]

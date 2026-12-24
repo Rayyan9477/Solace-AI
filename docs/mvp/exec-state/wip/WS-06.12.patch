@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-06.12-report.md b/docs/mvp/exec-state/reports/WS-06.12-report.md
 new file mode 100644
-index 0000000..3f86c63
+index 0000000..4ad838f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-06.12-report.md
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,119 @@
 +# WS-06.12: no free text in event payloads
 +
 +Covers MVP-054. Held patch. Base tree `2bd9bbd4245e8c70ea6a91c66d09da1f5cfdfc4a`; the head tree is `WS-06.12:head` in `snapshots.log`.
@@ -105,6 +105,7 @@ index 0000000..3f86c63
 +| notification / safety / analytics | 878 passed, 1 skipped / 2014 passed, 1 skipped, 1 xfailed / 399 passed |
 +| `tests/integration`, `tests/contracts` | 405, 9 passed |
 +| Diagnosis (`test_mvp*event*`, `test_batch_5_3.py`), user `test_events.py` | 76, 13 passed |
++| Event tests of therapy, orchestrator, personality; memory runtime adoption; `tests/alignment` | 89, 77, 13; 4; 17 passed |
 +| `tests/realinfra/event-plane` | 103 passed, 7 failed; the two files with the failures run together without the rest: 28 passed |
 +
 +22 mutations on a copy (rules, `redact_free_text`, the limit): all caught.
@@ -121,7 +122,7 @@ index 0000000..3f86c63
 +- **WS-04.F3:** its real-infra test must leave the shared `default` pool open; until then a full run of `tests/realinfra/event-plane` is red in 7 cases.
 +- **The first producer of a safety plan, assessment, therapy session or client info event:** add the closed set of codes to `payload_policy`.
 +
-+**Not verified:** a clean run of the whole real-infra directory; the event tests of therapy, personality, orchestrator and memory again after this round. `homework.assigned.due_date` is a string without a rule, and nothing sends it.
++**Not verified:** a clean run of the whole real-infra directory. `homework.assigned.due_date` is a string without a rule, and nothing sends it.
 diff --git a/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py b/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py
 new file mode 100644
 index 0000000..3668fd1
@@ -360,10 +361,10 @@ index d1a6dab..901f345 100644
      "OUTBOX_PENDING",
 diff --git a/src/solace_events/payload_policy.py b/src/solace_events/payload_policy.py
 new file mode 100644
-index 0000000..b48fc89
+index 0000000..326c5fb
 --- /dev/null
 +++ b/src/solace_events/payload_policy.py
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,170 @@
 +"""What an event payload may carry: ids and category codes, never text that a person wrote (D-24, MVP-054).
 +
 +Producers send codes. This is the net below them: ``EventPublisher`` runs every payload through ``redact_payload`` before
@@ -391,8 +392,11 @@ index 0000000..b48fc89
 +_Event = TypeVar("_Event", bound=BaseEvent)
 +
 +_CODE = re.compile(r"[a-z0-9_.:-]{1,64}")
-+_INSTRUMENT = re.compile(r"[A-Z][A-Z0-9-]{1,11}")  # PHQ-9, C-SSRS
-+_NUMBER = re.compile(r"-?[0-9]{1,32}(\.[0-9]{1,32})?(E[+-]?[0-9]{1,4})?")  # a Decimal in JSON
++# Closed sets, not a pattern: PTSD, F32 and a name in capitals have the form of PHQ-9 as well.
++_INSTRUMENTS = frozenset({"PHQ-9", "GAD-7", "PHQ-15", "PCL-5", "C-SSRS"})  # diagnosis service, domain/severity.py
++_CONTENT_TYPES = frozenset({  # memory service: what it stores itself, and its ContentType
++    "message", "fact", "session_summary", "user_message", "assistant_message", "system_message", "user_fact",
++    "therapeutic_event", "crisis_event", "assessment_result"})
 +_SEVERITIES = frozenset(level.value for level in SeverityLevel)
 +
 +
@@ -407,29 +411,13 @@ index 0000000..b48fc89
 +    return "unspecified"
 +
 +
-+def _code(value: Any) -> Any:
-+    return value if isinstance(value, str) and _CODE.fullmatch(value) else _redacted(value)
-+
-+
 +def _deletion_reason(value: Any) -> Any:
-+    return None if value is None else _code(value)
++    """Any code: the user service sends constants, and no client can set the reason."""
++    return value if value is None or isinstance(value, str) and _CODE.fullmatch(value) else _redacted(value)
 +
 +
-+def _instrument(value: Any) -> Any:
-+    return value if isinstance(value, str) and _INSTRUMENT.fullmatch(value) else _redacted(value)
-+
-+
-+def _severity(value: Any) -> Any:
-+    return value if isinstance(value, str) and value in _SEVERITIES else _redacted(value)
-+
-+
-+def _scores(value: Any) -> Any:
-+    """Numbers by name: an entry stays if its name is a code."""
-+    if not isinstance(value, dict):
-+        return {}
-+    return {name: number for name, number in value.items()
-+            if isinstance(name, str) and _CODE.fullmatch(name)
-+            and (isinstance(number, (int, float)) or isinstance(number, str) and _NUMBER.fullmatch(number))}
++def _one_of(allowed: frozenset[str]) -> _Rule:
++    return lambda value: value if isinstance(value, str) and value in allowed else _redacted(value)
 +
 +
 +def _no_entries(_value: Any) -> Any:
@@ -444,9 +432,10 @@ index 0000000..b48fc89
 +_redacted, _blank, _none = _text("redacted"), _text(""), _text(None)
 +
 +# Event type -> (path, rule). ``a[*]`` is every element of the list ``a``.
-+# The parts of a safety plan, the clinical flags, the focus of a session and the client info have no agreed codes, and no
-+# service sends them yet. So nothing of them stays, not even one word: it could be a name, a phone number or a diagnosis.
-+# The first producer brings a closed set of codes for its field, and the rule then allows these.
++# The parts of a safety plan, the clinical flags, the focus of a session, the client info and the names in the three
++# tables of scores have no agreed codes, and no service sends them yet. So nothing of them stays, not even one word: it
++# could be a name, a phone number or a diagnosis. The first producer brings a closed set of codes for its field, and the
++# rule then allows these.
 +_RULES: dict[str, tuple[tuple[str, _Rule], ...]] = {
 +    "session.started": (("client_info", _no_entries),),
 +    "safety.crisis.detected": (("trigger_indicators[*]", _category),),
@@ -461,18 +450,18 @@ index 0000000..b48fc89
 +    "safety.plan.updated": (("updated_components[*]", _redacted), ("update_reason", _blank)),
 +    "safety.output.filtered": (("filter_reason", _redacted),),
 +    "safety.risk.level_changed": (("change_reason", _none),),
-+    "diagnosis.completed": (("assessment_instruments_used[*]", _instrument), *(
++    "diagnosis.completed": (("assessment_instruments_used[*]", _one_of(_INSTRUMENTS)), *(
 +        (f"{hypothesis}.{field}", _redacted) for hypothesis in ("primary_hypothesis", "differential_hypotheses[*]")
 +        for field in ("condition_code", "condition_name", "evidence_summary"))),
 +    "diagnosis.assessment.completed": (
-+        ("instrument_code", _instrument), ("severity_category", _severity), ("subscale_scores", _scores),
-+        ("clinical_flags[*]", _redacted)),
++        ("instrument_code", _one_of(_INSTRUMENTS)), ("severity_category", _one_of(_SEVERITIES)),
++        ("subscale_scores", _no_entries), ("clinical_flags[*]", _redacted)),
 +    "therapy.session.started": (("planned_focus[*]", _redacted),),
-+    "therapy.intervention.delivered": (("selection_rationale", _scores),),
-+    "therapy.progress.milestone": (("milestone_description", _redacted), ("improvement_metrics", _scores)),
++    "therapy.intervention.delivered": (("selection_rationale", _no_entries),),
++    "therapy.progress.milestone": (("milestone_description", _redacted), ("improvement_metrics", _no_entries)),
 +    "homework.assigned": (("homework_description", _redacted),),
 +    "treatment.response": (("notes", _blank),),
-+    "memory.stored": (("content_type", _code),),  # a client of the memory service names it
++    "memory.stored": (("content_type", _one_of(_CONTENT_TYPES)),),  # a client of the memory service names it
 +    # The memory service has its own classes for these two types.
 +    "memory.retrieved": (("query_text", _redacted),),
 +    "memory.knowledge_graph.updated": (("entities_affected[*]", _redacted),),
@@ -729,10 +718,10 @@ index 424b42b..e24e108 100644
  
 diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
 new file mode 100644
-index 0000000..f0dd58d
+index 0000000..4c35b48
 --- /dev/null
 +++ b/tests/solace_events/test_mvp_054_payload_redaction.py
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,588 @@
 +"""MVP-054 (WS-06.12): events carry ids and category codes only (D-24), and dead-letter errors carry no input values.
 +
 +The producers send codes already. ``solace_events.payload_policy`` is the net below them: it acts on the payload that the
@@ -987,12 +976,10 @@ index 0000000..f0dd58d
 +    SessionStartedEvent(**_U, session_number=1),
 +    SafetyPlanCreatedEvent(**_U, plan_id=uuid4(), crisis_level=CrisisLevel.HIGH),
 +    TherapySessionStartedEvent(**_U, session_number=1),
-+    AssessmentCompletedEvent(**_U, instrument_code="PHQ-9", total_score=15, severity_category="MODERATELY_SEVERE",
-+                             subscale_scores={"somatic": 5, "cognitive": 10}),
++    AssessmentCompletedEvent(**_U, instrument_code="PHQ-9", total_score=15, severity_category="MODERATELY_SEVERE"),
 +    DiagnosisCompletedEvent(**_U, assessment_id=uuid4(), stepped_care_level=2,
-+                            assessment_instruments_used=["PHQ-9", "GAD-7", "C-SSRS"]),
-+    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT,
-+                               selection_rationale={"fit": Decimal("0.75"), "tiny": Decimal("1E-7")}),
++                            assessment_instruments_used=["PHQ-9", "GAD-7", "PHQ-15", "PCL-5", "C-SSRS"]),
++    InterventionDeliveredEvent(**_U, intervention_id=uuid4(), technique="journaling", modality=TherapyModality.CBT),
 +    MemoryStoredEvent(**_U, memory_id=uuid4(), memory_tier=MemoryTier.SESSION, content_type="message",
 +                      retention_category=RetentionCategory.SHORT_TERM),
 +], ids=lambda e: e.event_type)
@@ -1031,12 +1018,42 @@ index 0000000..f0dd58d
 +    assert redact_payload("diagnosis.assessment.completed", payload) == (payload, [])
 +
 +
++# Diagnoses, a name and a phone number that have the shape of a code or of the name of an instrument.
++_CODE_SHAPED = ["PTSD", "F32", "F32-1", "MDD", "MARIA", "ptsd", "f32.1", "major_depressive_disorder", "maria",
++                "555-0100"]
++# The readiness ruling of the task keeps any code here; its producer sends constants, and no client can set it.
++_ANY_CODE = {("user.deleted", "reason")}
++
++
++@pytest.mark.parametrize("word", _CODE_SHAPED)
++@pytest.mark.parametrize(("event", "path", "stored"), [
++    pytest.param(event, path, value, id=f"{event.event_type}-{path}")
++    for event, stored in TABLE for path, value in stored.items() if (event.event_type, path) not in _ANY_CODE])
++def test_mvp_054_a_diagnosis_or_a_name_with_the_shape_of_a_code_does_not_stay(event, path, stored, word):
++    payload = event.to_dict()
++    _put(payload, path.split("."), {word: 3} if stored == {} else [word] if path.endswith("[*]") else word)
++    clean, paths = redact_payload(event.event_type, payload)
++    found = _at(clean, path)
++    assert found and found == [stored] * len(found) and path in paths
++
++
++@pytest.mark.parametrize("number", [5, 0.5, str(Decimal("0.75")), str(Decimal(0.1))],
++                         ids=["int", "float", "short", "long"])
 +@pytest.mark.parametrize(("event_type", "field"), [
 +    ("diagnosis.assessment.completed", "subscale_scores"), ("therapy.intervention.delivered", "selection_rationale"),
 +    ("therapy.progress.milestone", "improvement_metrics")])
-+def test_mvp_054_a_table_of_scores_keeps_the_numbers_that_have_a_code_as_name(event_type, field):
-+    scores = {"sleep": 5, "mood": 0.5, "fit": "-0.75", TEXT: 1, "note": TEXT, "phone": "555-0100", "list": [TEXT], 7: 1}
-+    assert redact_payload(event_type, {field: scores}) == ({field: {"sleep": 5, "mood": 0.5, "fit": "-0.75"}}, [field])
++def test_mvp_054_a_table_of_scores_has_no_agreed_names_so_no_number_stays(event_type, field, number):
++    """However the number is written: ``Decimal(0.1)`` has 55 digits in JSON."""
++    assert redact_payload(event_type, {field: {"mood": number}}) == ({field: {}}, [field])
++
++
++@pytest.mark.parametrize("content_type", [
++    "message", "fact", "session_summary",  # what the memory service stores
++    "user_message", "assistant_message", "system_message", "user_fact", "therapeutic_event", "crisis_event",
++    "assessment_result"])  # the rest of its ``ContentType``
++def test_mvp_054_the_type_of_a_memory_is_one_of_the_known_ones(content_type):
++    payload = {"content_type": content_type}
++    assert redact_payload("memory.stored", payload) == (payload, [])
 +
 +
 +def test_mvp_054_an_unknown_event_type_is_unchanged():

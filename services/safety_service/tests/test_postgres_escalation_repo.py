@@ -16,13 +16,15 @@ catch Postgres-specific edge cases.
 """
 from __future__ import annotations
 
-import json
+import asyncio
+import time
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from services.safety_service.src.domain import escalation as escalation_module
 from services.safety_service.src.domain.escalation import (
     EscalationPriority,
     EscalationRecord,
@@ -71,6 +73,10 @@ class FakeAsyncpgConnection:
                 "created_at": args[11],
                 "acknowledged_at": args[12],
                 "resolved_at": args[13],
+                "correlation_id": args[14],
+                "source": args[15],
+                "categories": args[16],
+                "detection_layer": args[17],
             }
             existing = self._rows.get(args[0])
             if existing:
@@ -146,6 +152,10 @@ def _make_record(**overrides: Any) -> EscalationRecord:
         "created_at": datetime.now(UTC),
         "acknowledged_at": None,
         "resolved_at": None,
+        "correlation_id": uuid4(),
+        "source": "manual",
+        "categories": ["self_harm"],
+        "detection_layer": 3,
     }
     base.update(overrides)
     return EscalationRecord(**base)
@@ -175,6 +185,7 @@ class TestPostgresEscalationRepository:
         assert NotificationType.SMS in loaded.notifications_sent
         assert loaded.actions_taken == original.actions_taken
         assert loaded.context == original.context
+        assert loaded == original
 
     @pytest.mark.asyncio
     async def test_get_missing_returns_none(
@@ -256,27 +267,32 @@ class TestPostgresEscalationRepository:
         assert loaded.status == EscalationStatus.RESOLVED
 
     @pytest.mark.asyncio
-    async def test_jsonb_serialisation_is_json_string(
+    async def test_jsonb_parameters_are_python_objects(
         self, pool: FakeAsyncpgPool, repo: PostgresEscalationRepository
     ) -> None:
-        """The repo serialises JSONB columns via ``json.dumps``; the stored
-        column should therefore be a string that round-trips through
-        ``json.loads``. This guards against accidentally passing native
-        lists/dicts that asyncpg can't bind to a ``$N::jsonb`` cast."""
+        """IF-03: the codec of the pool encodes JSONB. ``json.dumps`` here would encode it twice."""
         record = _make_record(
             context={"session_phase": "closing", "turn_count": 12}
         )
         await repo.save_escalation(record)
         stored_row = pool._rows[record.escalation_id]
-        for key in ("notifications_sent", "actions_taken", "context"):
-            stored_val = stored_row[key]
-            assert isinstance(stored_val, str), (
-                f"{key} stored form must be a JSON string for asyncpg JSONB binding, "
-                f"got {type(stored_val).__name__}"
-            )
-            # Parseable back to the original shape
-            parsed = json.loads(stored_val)
-            assert parsed is not None
+        assert stored_row["notifications_sent"] == ["EMAIL", "SMS"]
+        assert stored_row["actions_taken"] == record.actions_taken
+        assert stored_row["context"] == record.context
+
+    @pytest.mark.asyncio
+    async def test_a_row_from_before_ws_12_9_is_still_read(
+        self, pool: FakeAsyncpgPool, repo: PostgresEscalationRepository
+    ) -> None:
+        """Those rows hold a JSON string in the JSONB columns."""
+        record = _make_record()
+        await repo.save_escalation(record)
+        pool._rows[record.escalation_id].update(
+            notifications_sent='["EMAIL", "SMS"]', actions_taken='["one"]', context='{"turn": 7}')
+        loaded = await repo.get_escalation(record.escalation_id)
+        assert loaded is not None
+        assert loaded.notifications_sent == record.notifications_sent
+        assert loaded.actions_taken == ["one"] and loaded.context == {"turn": 7}
 
     def test_inherits_escalation_repository_interface(
         self, repo: PostgresEscalationRepository
@@ -290,5 +306,63 @@ class TestPostgresEscalationRepository:
 
         assert isinstance(repo, EscalationRepository)
         for method in ("save_escalation", "get_escalation",
-                       "get_active_escalations", "update_status"):
+                       "get_active_escalations", "update_status", "transaction", "insert_decision"):
             assert hasattr(repo, method), f"missing {method}"
+
+
+class _SilentConnection:
+    """A connection that opened a transaction and then never answers again."""
+
+    def __init__(self) -> None:
+        self.terminated = False
+
+    def transaction(self) -> _SilentConnection:
+        return self
+
+    async def start(self) -> None: ...
+
+    async def execute(self, sql: str) -> None: ...
+
+    async def rollback(self) -> None:
+        await asyncio.sleep(60)
+
+    async def commit(self) -> None:
+        await asyncio.sleep(60)
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+class _SilentPool:
+    def __init__(self) -> None:
+        self.conn = _SilentConnection()
+
+    async def acquire(self, *, timeout: float) -> _SilentConnection:
+        return self.conn
+
+    async def release(self, conn: Any, *, timeout: float) -> None:
+        await asyncio.sleep(60)  # asyncpg has a case in which it does not apply the limit
+
+
+@pytest.mark.parametrize("ends", ["cancelled", "failed", "commit cancelled"])
+async def test_a_silent_connection_leaves_the_pool_soon_after_its_transaction(ends: str, monkeypatch) -> None:
+    """Otherwise each crisis during an outage would hold a place in the pool until TCP gives up."""
+    monkeypatch.setattr(escalation_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.02)
+    pool, inside = _SilentPool(), asyncio.Event()
+
+    async def work() -> None:
+        async with PostgresEscalationRepository(pool).transaction():
+            inside.set()
+            if ends == "failed":
+                raise ConnectionError("synthetic")
+            if ends == "cancelled":
+                await asyncio.sleep(60)
+
+    task, began = asyncio.create_task(work()), time.monotonic()
+    await inside.wait()
+    await asyncio.sleep(0.01)
+    if ends != "failed":
+        task.cancel()
+    await asyncio.wait({task}, timeout=10)
+    assert task.done() and time.monotonic() - began < 10 and pool.conn.terminated
+    assert task.cancelled() if ends != "failed" else isinstance(task.exception(), ConnectionError)

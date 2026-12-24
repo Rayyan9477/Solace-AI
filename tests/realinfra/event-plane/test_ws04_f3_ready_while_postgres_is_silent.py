@@ -34,6 +34,9 @@ async def test_ready_says_no_in_time_while_postgres_is_frozen(pg_migrated, monke
         return pool
 
     monkeypatch.setattr(ds.ConnectionPoolManager, "get_pool", get_pool)
+    # The stop of the runtime closes every registered pool, and pg_migrated.app_pool of the later tests is one.
+    for registry in ("_pools", "_pool_configs", "_locks"):
+        monkeypatch.setattr(ds.ConnectionPoolManager, registry, {})
     monkeypatch.setattr(ds, "DATASTORE_PROBE_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(bs, "READINESS_CACHE_SECONDS", 0.0)
     monkeypatch.setattr(bs.ProductionGuards, "assert_startup", classmethod(lambda cls, env, **kw: None))

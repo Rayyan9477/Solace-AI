@@ -187,8 +187,12 @@ def _looks_like_phi(value: str) -> bool:
     return any(pattern.search(value) for pattern in _PHI_PATTERNS)
 
 
-def _mint_id() -> str:
-    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is)."""
+def mint_id() -> str:
+    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is).
+
+    An id that is sent in one of the three id headers must come from here: the runtime of the
+    next service replaces a flagged id, and the two services then log different ids.
+    """
     candidate = str(uuid.uuid4())
     for _ in range(_MAX_MINT_ATTEMPTS):
         if not _looks_like_phi(candidate):
@@ -201,15 +205,15 @@ def _accept_or_mint(raw: bytes | None) -> tuple[str, bool]:
     """Return ``(id, phi_like_replaced)``: the inbound id when it is well formed and not
     PHI-like, else a minted one. The flag is True only when a PHI-like value was replaced."""
     if raw is None:
-        return _mint_id(), False
+        return mint_id(), False
     try:
         value = raw.decode("ascii")
     except UnicodeDecodeError:
-        return _mint_id(), False
+        return mint_id(), False
     if not ID_PATTERN.fullmatch(value):
-        return _mint_id(), False
+        return mint_id(), False
     if _looks_like_phi(value):
-        return _mint_id(), True
+        return mint_id(), True
     return value, False
 
 
@@ -675,6 +679,7 @@ __all__ = [
     "cors_allowed_origins",
     "install_cors",
     "install_exception_handlers",
+    "mint_id",
     "route_template",
     "spec_is_strict",
 ]

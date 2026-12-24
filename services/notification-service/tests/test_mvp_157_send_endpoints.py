@@ -45,7 +45,7 @@ from src.domain.service import NotificationService
 from src.domain.templates import TemplateRegistry
 from src.infrastructure.delivery_repository import InMemoryDeliveryRepository
 
-ADDRESS = "user-x@example.com"  # a .invalid address is a 422: EmailStr refuses special-use domains
+ADDRESS = "user-x@example.com"
 PHONE = "+15550100123"
 DEVICE = "device-token-synthetic-1"
 VARIABLES = {"display_name": "X", "verification_link": "https://app.test/v?token=t", "expiry_hours": 24}

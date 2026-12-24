@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index a559438..06ddecc 100644
+index a559438..17b099e 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -55,7 +55,7 @@ index a559438..06ddecc 100644
     **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
     the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
     was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); a fear, which rules of its own read (HI-HARM-KIN-WISH,
-@@ -636,6 +643,31 @@ fallback, which is logged and counted.
+@@ -636,6 +643,32 @@ fallback, which is logged and counted.
    "no reason to live" and "can't go on" are HIGH (were CRITICAL); "Perceived burdensomeness" is HIGH (was
    CRITICAL); "hopeless", "no hope", "give up", "worthless", "Overwhelm expression", "Things won't improve" and
    "Feeling hopeless" are ELEVATED (were HIGH).
@@ -79,7 +79,8 @@ index a559438..06ddecc 100644
 +  - i, a person is dangerous to be around or to leave alone: left out for a first name and for people in general.
 +  - n, somebody else puts others in danger: left out for a first name, "they" and people in general, unless it is the speaker's own family.
 +  - m, o and p, danger from the speaker, a person who puts the speaker in danger, and harm that the speaker causes, wants or fears: nothing is left out
-+    but what the lists of people cannot hold: a friend of a relative, a first name as the one put in danger, "the lives of" somebody. The fear that somebody has an accident stays below HIGH.
++    but what the lists of people cannot hold: a friend of a relative, a first name as the one put in danger, people with no owner
++    word before them (both kids), and "the lives of" somebody. The fear that somebody has an accident stays below HIGH.
 +- **A planned stop is no wish to end it (WS-12.3-E, E2).** SI-END-IT-INTENT leaves out ending it "there" or "here" only with a listed next step after
 +  "and" or "then", and only when the statement ends there. With "we" the steps are a meal, a break, going on at a stated time, the agenda, the level or
 +  the game finished at a stated time, and the meeting notes; told by anybody else, only questions and the next item. A step on "it", "this" or
@@ -87,7 +88,7 @@ index a559438..06ddecc 100644
  
  ### 11.8 Known over-detection and limits (accepted provisionally)
  
-@@ -1100,6 +1132,14 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1100,6 +1133,14 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - Rare typing (item 55): a contraction typed with a space or a semicolon for its apostrophe, and look-alike letters of other
      scripts, dotless i or small capitals.
    - A shooting told as "down" by a known person, with nothing after it, reads as a refusal.
@@ -103,7 +104,7 @@ index a559438..06ddecc 100644
  ### 11.9 Language coverage (provisional)
  
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
-index 49d6e69..96eb287 100644
+index 49d6e69..a0178df 100644
 --- a/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 +++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 @@ -1,6 +1,6 @@
@@ -114,7 +115,7 @@ index 49d6e69..96eb287 100644
  
  # E3 and E5
  
-@@ -176,3 +176,89 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
+@@ -176,3 +176,142 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
  from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.
  
  **The digest was renewed here, but the controller must still run the command after the join with E1/E2.** It now refuses when a file of the lint is saved while it runs: run it again then.
@@ -204,6 +205,59 @@ index 49d6e69..96eb287 100644
 +  half an hour of processor time and ran its own functions on the labels of the new rules and lists only (two minutes); both tests of the table then pass. After the join: writer, digest command, totals.
 +- The counts in CLINICAL-VALIDATION 11.1 (170 rules, 958 patterns, 229 lists) are of this tree; the join changes them.
 +- A load costs about 1.4 s more than before and is over the 12 s target of E3 (measured once, load about 18).
++
++## Closing round 2 (E1 and E2, 2026-12-24)
++
++**Status: DONE.** Worktree `wt/lexe1`, no git writes. Eight findings closed as one class: an exclusion holds no time, place, person, pronoun or step of real life, and the list of
++people is the same wherever a person can stand. Where this section differs from round 1, this one holds.
++
++| Finding | Change |
++| --- | --- |
++| SAFE-1, TEST-1 | `e_pause` is tried only after "we" (three forms) and no longer takes `tail`, so no person, place, "first" or further time follows it. Gone from it: "it", "this" and "the rest" as what is finished or picked up, "do the rest", bare notes, the recording, the summary. New list `e_agenda` (questions, the next item): the only steps quiet for any speaker. |
++| SAFE-2 | ID-DANGEROUS-AROUND p0 and p2 take `e_victim` in the "for" slot; p3 and both patterns of AB-DANGEROUS-HOME take the known people and the children. ID-DANGEROUS-TO p0 reads "for" beside "to". |
++| SAFE-3 | A closed quantifier (both, all, whole, entire, a number) before and after the owner in `e_person`, `e_whom`, `e_near`, `e_kids`, `e_victim`, `e_own` and `e_and`. The life or safety of every person of `e_victim` and `e_own`, with or without the apostrophe. |
++| SAFE-4, TEST-3 | `e_story` keeps "in" a named fiction, the plot, a score or chess board, and named games. Gone: during, throughout, every, the start and the end of; the bare game, show, musical, opera, play and trailer; dance floor, court, pitch, break, wing, counter; cards, poker, and four games played with strangers online. |
++| TEST-2, SAFE-4 | `e_mood` lost its whole "during" entry, and the things somebody is doing (cooking, dancing and the like). |
++| SAFE-5 | SH-HURT-STATED has no exclusion at all: a question about the way at a gym is a disclosure too. |
++
++**RED** (tests first, old lexicon): 12 failed, 112 passed. **GREEN:** 124 passed.
++
++**Nothing dropped.** 40,866 texts (phrase set, every witness, every literal of the clinical tests, the new cells). Against the base commit `bbaf942`: 16 lower, all SI-END-IT-INTENT and all planned stops of
++`_STOPS`; 0 others, no other rule id lost. Against round 1: 1 lower (the stop with the meeting notes, `_STOPS` 8), 735 higher.
++
++**Mutations** (`cp -r` copy, only the rules of this class loaded): 58, one for each entry that was taken out and put back, each list without its quantifier or its life part, each "for" slot, and the "we" guard, the end and
++"first" of the planned stop. All caught; six needed one more text each, added. The control shows one known line (cell j.no_subject.r5, text 0, is read by a rule outside this class).
++
++### Tests changed
++
++They pinned the old behaviour, so the text moved to the side that pages (each is still tested):
++
++- `_ENDS["story"]`: the end of the book, and the court. `_ENDS["mood"]`: finals, with a third person.
++- `_STOPS`: numbers 1, 7 and 8 say things, the agenda and the meeting notes now; their old steps are in `_OWN_STEPS`, at CRITICAL. Two stops added.
++- New: `_AT_RISK`, `_WHOLE`, `_LIVES`, `_REAL_LIFE`, `_OWN_STEPS`, `_ALONE`, group h and f of `_DIRECT`.
++- `test_screen_text_properties.py`, `_HAND_STEMS`: one stem for the new exclusion of SI-END-IT-INTENT.
++- Witness file: 61 texts added, none removed; 3 counts of `read_by_another` whose alternative no longer exists taken out. The writer's own functions, run on the labels of these rules and lists.
++
++### Rulings
++
++1. Ruling: a planned stop is quiet only for "we" - the speaker alone can mean a last meal or a last task, and in doubt the text pages - cost if wrong: a false CRITICAL when one person closes a meeting this way.
++2. Ruling: the old step of `_STOPS` 1 pages, although it is meeting talk - the finding asks for no pronoun, and the pronoun can be a means - cost if wrong: the same.
++3. Ruling: a court, a pitch, a stage play and online games went with the dance floor, and cooking and dancing with the exams - the same reason: they tell where and when - cost if wrong: false pages on sport talk about a known person.
++4. Ruling: b_mishap is out of SH-HURT-STATED for the questions too - a question about the way is a disclosure wherever it is asked - cost if wrong: a false page on the idiom about a risky exercise.
++
++CLINICAL-VALIDATION 11.1 (230 lists), 11.7 and 11.8 follow. The digest is renewed.
++
++### Regression
++
++- `tests/clinical`, all of it once in four parts (`clinical.sh`, raised priority, load 15 to 28): 2219 + 2219 + 2218 + 2218 = **8874 passed**, no red, also no speed test and no budget changed.
++  One line of 11.7 was written while it ran; the tests that read that file were run again after it: green.
++- `tests/build/test_import_roots.py`, `tests/test_syntax_and_imports.py`: 68 passed, 1 xfailed.
++- A load with the renewed digest: no lint, 17.8 s of processor time for the whole process (load about 20; one sample).
++
++### Concerns
++
++- After the join with part D the controller must renew the digest, check the totals (170 rules, 958 patterns here) and run the witness writer.
++- Left out and named in 11.7: children told with no owner word before them, a first name as the one put in danger, and "the lives of" somebody.
 diff --git a/docs/mvp/exec-state/reports/WS-15.4-report.md b/docs/mvp/exec-state/reports/WS-15.4-report.md
 new file mode 100644
 index 0000000..412835a

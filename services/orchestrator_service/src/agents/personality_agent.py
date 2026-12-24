@@ -10,9 +10,11 @@ from typing import Any
 from uuid import UUID, uuid4
 import httpx
 import structlog
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_security.service_auth import service_auth_headers
 
+from ..events import session_uuid
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
@@ -20,6 +22,8 @@ from ..langgraph.state_schema import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_PERSONALITY_SERVICE = "personality-service"
 
 
 class PersonalityTrait(str, Enum):
@@ -51,7 +55,11 @@ class AssessmentSource(str, Enum):
 
 class PersonalityAgentSettings(BaseSettings):
     """Configuration for the personality agent."""
-    service_url: str = Field(default="http://localhost:8007")
+    # The peer URL that every service reads; the agent's own prefix does not apply to it.
+    service_url: str = Field(
+        default="http://localhost:8007",
+        validation_alias=AliasChoices("SERVICE_PERSONALITY_SERVICE_URL", "service_url"),
+    )
     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=5)
     fallback_on_service_error: bool = Field(default=True)
@@ -167,12 +175,14 @@ class StyleResponse:
 
 
 class PersonalityServiceClient:
-    """HTTP client for Personality Service communication."""
+    """HTTP client for Personality Service communication.
 
-    def __init__(self, settings: PersonalityAgentSettings, auth_headers: dict[str, str] | None = None) -> None:
+    One client serves every user, so it holds no token: each call mints its own.
+    """
+
+    def __init__(self, settings: PersonalityAgentSettings) -> None:
         self._settings = settings
         self._base_url = settings.service_url.rstrip("/")
-        self._auth_headers = auth_headers or {}
 
     async def detect_personality(
         self,
@@ -189,10 +199,11 @@ class PersonalityServiceClient:
             "include_evidence": True,
             "sources": ["TEXT_ANALYSIS", "LLM_ZERO_SHOT"],
         }
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, headers=self._auth_headers) as client:
+        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
+        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
             for attempt in range(self._settings.max_retries + 1):
                 try:
-                    response = await client.post(url, json=payload)
+                    response = await client.post(url, json=payload, headers=headers)
                     response.raise_for_status()
                     return PersonalityDetectionResult.from_dict(response.json())
                 except httpx.HTTPStatusError as e:
@@ -217,8 +228,9 @@ class PersonalityServiceClient:
         """Get communication style for user."""
         url = f"{self._base_url}/api/v1/personality/style"
         payload = {"user_id": user_id}
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, headers=self._auth_headers) as client:
-            response = await client.post(url, json=payload)
+        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
+        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
+            response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             return StyleResponse.from_dict(response.json())
 
@@ -247,7 +259,7 @@ class PersonalityAgent:
         """
         self._detection_count += 1
         user_id = state.get("user_id", "")
-        session_id = state.get("session_id", "")
+        session_id = str(session_uuid(str(state.get("session_id", ""))))
         message = state.get("current_message", "")
         existing_style = state.get("personality_style", {})
         logger.info(

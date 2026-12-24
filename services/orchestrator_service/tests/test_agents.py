@@ -187,8 +187,8 @@ class TestSafetyAgent:
         result = agent._build_fallback_response("I want to kill myself", {})
         safety_flags = result["safety_flags"]
         assert safety_flags["crisis_detected"] is True
-        assert safety_flags["risk_level"] == RiskLevel.HIGH.value
-        assert "kill myself" in safety_flags["triggered_keywords"]
+        assert safety_flags["risk_level"] == RiskLevel.CRITICAL.value
+        assert "SI-KILL-SELF" in safety_flags["triggered_keywords"]
 
     def test_build_fallback_response_safe(self):
         """Test fallback response for safe message."""

@@ -170,7 +170,7 @@ async def test_mvp_014_safety_events_of_the_publisher_are_sent_once_after_a_rest
     await bridge.stop()
     await bridge.start()
     try:
-        await get_event_publisher().publish_sync(_event())
+        await get_event_publisher().publish(_event())
         assert await _messages(bridge._bridge._publisher._producer, count=2, timeout=0.5) == [KAFKA_TYPE]
     finally:
         await bridge.stop()

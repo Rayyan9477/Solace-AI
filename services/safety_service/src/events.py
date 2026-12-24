@@ -3,7 +3,6 @@ Solace-AI Safety Service - Domain Events.
 Safety domain events for inter-service communication and audit logging.
 """
 from __future__ import annotations
-import asyncio
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Awaitable
@@ -11,12 +10,39 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from uuid import UUID, uuid4
 from pydantic import BaseModel, Field
 import structlog
 
+from solace_clinical import CATEGORIES, parse_escalation_reason
+from solace_events.errors import EventPlaneNotStartedError, EventPublishError
+from solace_events.schemas import (
+    EventMetadata as KafkaMetadata,
+    CrisisLevel as KafkaCrisisLevel,
+    CrisisDetectedEvent as KafkaCrisisDetected,
+    CrisisResolvedEvent as KafkaCrisisResolved,
+    RiskFactor as KafkaRiskFactor,
+    SafetyAssessmentEvent as KafkaSafetyAssessment,
+    EscalationTriggeredEvent as KafkaEscalationTriggered,
+    EscalationAcknowledgedEvent as KafkaEscalationAcknowledged,
+    EscalationResolvedEvent as KafkaEscalationResolved,
+    RiskLevelChangedEvent as KafkaRiskLevelChanged,
+    IncidentCreatedEvent as KafkaIncidentCreated,
+    IncidentResolvedEvent as KafkaIncidentResolved,
+    SafetyPlanCreatedEvent as KafkaSafetyPlanCreated,
+    SafetyPlanActivatedEvent as KafkaSafetyPlanActivated,
+    SafetyPlanUpdatedEvent as KafkaSafetyPlanUpdated,
+    OutputFilteredEvent as KafkaOutputFiltered,
+    TrajectoryAlertEvent as KafkaTrajectoryAlert,
+)
+from solace_events.service_plane import ServiceEventPlane, get_service_event_plane, record_publish_failure
+
+if TYPE_CHECKING:  # pragma: no cover - static typing only
+    import asyncpg
+
 logger = structlog.get_logger(__name__)
+SERVICE_NAME = "safety-service"
 T = TypeVar("T", bound="SafetyEvent")
 
 
@@ -68,7 +94,6 @@ class CrisisDetectedEvent(SafetyEvent):
     trigger_indicators: list[str] = Field(default_factory=list)
     detection_layers: list[int] = Field(default_factory=list)
     detection_time_ms: int = Field(default=0, ge=0)
-    content_preview: str | None = Field(default=None)
     requires_escalation: bool = Field(default=False)
     requires_human_review: bool = Field(default=False)
 
@@ -118,6 +143,8 @@ class SafetyCheckCompletedEvent(SafetyEvent):
     is_safe: bool = Field(...)
     crisis_level: str = Field(default="NONE")
     risk_score: Decimal = Field(default=Decimal("0.0"))
+    detection_layer: int = Field(default=1, ge=1, le=4)
+    categories: list[str] = Field(default_factory=list)
     detection_time_ms: int = Field(default=0, ge=0)
 
 
@@ -188,52 +215,34 @@ class TrajectoryAlertEvent(SafetyEvent):
     risk_score_delta: Decimal = Field(default=Decimal("0.0"))
 
 
+def _category_codes(values: list[str]) -> list[str]:
+    """The values that are risk category codes. Anything else, message text included, stays in the service."""
+    return [value for value in values if value in CATEGORIES]
+
+
 def to_kafka_event(event: SafetyEvent) -> Any:
     """Convert local safety event to canonical Kafka event for inter-service messaging.
 
-    Returns a canonical BaseEvent subclass, or None if no mapping exists
-    or solace_events is not available.
+    Crisis, escalation and assessment events carry category codes, never message text (IF-06).
+    Returns a canonical BaseEvent subclass, or None if no mapping exists or the event has no user.
     """
-    try:
-        from solace_events.schemas import (
-            EventMetadata as KafkaMetadata,
-            CrisisLevel as KafkaCrisisLevel,
-            CrisisDetectedEvent as KafkaCrisisDetected,
-            CrisisResolvedEvent as KafkaCrisisResolved,
-            SafetyAssessmentEvent as KafkaSafetyAssessment,
-            EscalationTriggeredEvent as KafkaEscalationTriggered,
-            EscalationAcknowledgedEvent as KafkaEscalationAcknowledged,
-            EscalationResolvedEvent as KafkaEscalationResolved,
-            RiskLevelChangedEvent as KafkaRiskLevelChanged,
-            IncidentCreatedEvent as KafkaIncidentCreated,
-            IncidentResolvedEvent as KafkaIncidentResolved,
-            SafetyPlanCreatedEvent as KafkaSafetyPlanCreated,
-            SafetyPlanActivatedEvent as KafkaSafetyPlanActivated,
-            SafetyPlanUpdatedEvent as KafkaSafetyPlanUpdated,
-            OutputFilteredEvent as KafkaOutputFiltered,
-            TrajectoryAlertEvent as KafkaTrajectoryAlert,
-        )
-    except ImportError:
-        logger.debug("solace_events_not_available_for_bridge")
-        return None
-
     if not event.user_id:
         return None
 
     meta = KafkaMetadata(
         event_id=event.event_id, timestamp=event.timestamp,
-        correlation_id=event.correlation_id, source_service="safety-service",
+        correlation_id=event.correlation_id, source_service=SERVICE_NAME,
     )
     base: dict[str, Any] = {"user_id": event.user_id, "session_id": event.session_id, "metadata": meta}
 
     if isinstance(event, CrisisDetectedEvent):
         return KafkaCrisisDetected(
             **base, crisis_level=KafkaCrisisLevel(event.crisis_level),
-            trigger_indicators=event.trigger_indicators,
-            detection_layer=event.detection_layers[0] if event.detection_layers else 1,
+            trigger_indicators=_category_codes(event.trigger_indicators),
+            detection_layer=max(event.detection_layers, default=1),
             confidence=event.risk_score,
-            escalation_action="escalate" if event.requires_escalation else "monitor",
-            requires_human_review=event.requires_human_review,
+            escalation_action="page_on_call",
+            requires_human_review=True,
         )
 
     if isinstance(event, CrisisResolvedEvent):
@@ -245,7 +254,9 @@ def to_kafka_event(event: SafetyEvent) -> Any:
 
     if isinstance(event, EscalationTriggeredEvent):
         return KafkaEscalationTriggered(
-            **base, escalation_reason=event.reason, priority=event.priority,
+            **base,
+            escalation_reason=event.reason if parse_escalation_reason(event.reason) else "unspecified",
+            priority=event.priority,
             assigned_clinician_id=event.assigned_clinician_id,
             notification_sent=bool(event.notification_channels),
         )
@@ -267,7 +278,12 @@ def to_kafka_event(event: SafetyEvent) -> Any:
     if isinstance(event, SafetyCheckCompletedEvent):
         return KafkaSafetyAssessment(
             **base, risk_level=KafkaCrisisLevel(event.crisis_level),
-            risk_score=event.risk_score, detection_layer=1,
+            risk_score=event.risk_score, detection_layer=event.detection_layer,
+            risk_factors=[
+                KafkaRiskFactor(factor_type=code, severity=event.risk_score, evidence=code,
+                                confidence=event.risk_score)
+                for code in _category_codes(event.categories)
+            ],
             recommended_action="monitor" if event.is_safe else "review",
         )
 
@@ -342,79 +358,75 @@ class SafetyEventHandler(ABC):
         pass
 
 
-class SafetyEventPublisher:
-    """Publisher for safety domain events."""
+# These events page a human, so one that has no Kafka mapping is an error, never a skip.
+_PAGING_EVENT_TYPES = frozenset({EventType.CRISIS_DETECTED, EventType.ESCALATION_TRIGGERED})
 
-    def __init__(self) -> None:
-        self._handlers: dict[EventType, list[SafetyEventHandler]] = {}
-        self._async_callbacks: list[Callable[[SafetyEvent], Awaitable[None]]] = []
-        self._event_queue: asyncio.Queue[SafetyEvent] = asyncio.Queue()
-        self._processing_task: asyncio.Task | None = None
-        self._running = False
+
+class SafetyEventPublisher:
+    """Writes safety domain events to the service's transactional outbox (MVP-081).
+
+    ``publish`` returns once the event is in the outbox, so there is no queue to lose at shutdown, and a
+    failure reaches the caller.
+    """
+
+    def __init__(self, plane: ServiceEventPlane | None = None) -> None:
+        self._plane = plane
+        self._ignored_handler_logged = False
 
     async def start(self) -> None:
-        """Start the event publisher."""
-        self._running = True
-        self._processing_task = asyncio.create_task(self._process_events())
-        logger.info("safety_event_publisher_started")
+        """Nothing to start: the event plane has its own lifecycle."""
 
     async def stop(self) -> None:
-        """Stop the event publisher."""
-        self._running = False
-        if self._processing_task:
-            self._processing_task.cancel()
-            try:
-                await self._processing_task
-            except asyncio.CancelledError:
-                pass
-        logger.info("safety_event_publisher_stopped")
+        """Nothing to stop or to drain."""
 
     def register_handler(self, event_type: EventType, handler: SafetyEventHandler) -> None:
-        """Register a handler for an event type."""
-        if event_type not in self._handlers:
-            self._handlers[event_type] = []
-        self._handlers[event_type].append(handler)
-        logger.debug("event_handler_registered", event_type=event_type.value)
+        """Deprecated, has no effect: events go to the outbox only."""
+        self._log_ignored_handler()
 
     def register_callback(self, callback: Callable[[SafetyEvent], Awaitable[None]]) -> None:
-        """Register an async callback for all events."""
-        self._async_callbacks.append(callback)
+        """Deprecated, has no effect: events go to the outbox only."""
+        self._log_ignored_handler()
 
-    async def publish(self, event: SafetyEvent) -> None:
-        """Publish a safety event."""
-        await self._event_queue.put(event)
+    def _log_ignored_handler(self) -> None:
+        if not self._ignored_handler_logged:
+            self._ignored_handler_logged = True
+            logger.warning("safety_event_handler_ignored")
+
+    async def publish(self, event: SafetyEvent, *, conn: asyncpg.Connection | None = None) -> UUID | None:
+        """Write ``event`` to the outbox. With ``conn`` the row joins the caller's open transaction.
+
+        Returns the event id, or None for an event type that has no Kafka mapping.
+
+        Raises:
+            EventPublishError: the event could not be mapped or captured.
+            EventPlaneNotStartedError: the event plane does not run.
+
+        Both are already counted in ``solace_event_publish_failures_total``.
+        """
+        try:
+            kafka_event = to_kafka_event(event)
+        except Exception as e:
+            record_publish_failure(SERVICE_NAME)
+            # Type only, and no cause: a validation error quotes the event (PHI).
+            raise EventPublishError(
+                f"{event.event_type.value} could not be mapped: {type(e).__name__}") from None
+        if kafka_event is None:
+            if event.user_id is None or event.event_type in _PAGING_EVENT_TYPES:
+                record_publish_failure(SERVICE_NAME)
+                raise EventPublishError(f"{event.event_type.value} has no user or no Kafka mapping")
+            logger.debug("safety_event_not_mapped", event_type=event.event_type.value)
+            return None
+        plane = self._plane
+        if plane is None:
+            try:
+                plane = get_service_event_plane()
+            except EventPlaneNotStartedError:
+                record_publish_failure(SERVICE_NAME)
+                raise
+        event_id = await plane.publish(kafka_event, conn=conn)
         logger.info("safety_event_published", event_type=event.event_type.value,
-                    event_id=str(event.event_id), user_id=str(event.user_id) if event.user_id else None)
-
-    async def publish_sync(self, event: SafetyEvent) -> None:
-        """Publish and immediately process a safety event."""
-        await self._dispatch_event(event)
-
-    async def _process_events(self) -> None:
-        """Process events from the queue."""
-        while self._running:
-            try:
-                event = await asyncio.wait_for(self._event_queue.get(), timeout=1.0)
-                await self._dispatch_event(event)
-                self._event_queue.task_done()
-            except asyncio.TimeoutError:
-                continue
-            except Exception as e:
-                logger.error("event_processing_error", error=str(e))
-
-    async def _dispatch_event(self, event: SafetyEvent) -> None:
-        """Dispatch event to handlers and callbacks."""
-        handlers = self._handlers.get(event.event_type, [])
-        for handler in handlers:
-            try:
-                await handler.handle(event)
-            except Exception as e:
-                logger.error("event_handler_error", handler=type(handler).__name__, error=str(e))
-        for callback in self._async_callbacks:
-            try:
-                await callback(event)
-            except Exception as e:
-                logger.error("event_callback_error", error=str(e))
+                    event_id=str(event_id), user_id=str(event.user_id))
+        return event_id
 
 
 class AuditEventHandler(SafetyEventHandler):

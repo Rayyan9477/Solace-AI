@@ -11,9 +11,11 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 import httpx
 import structlog
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_security.service_auth import service_auth_headers
 
+from ..events import session_uuid
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
@@ -21,6 +23,8 @@ from ..langgraph.state_schema import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_DIAGNOSIS_SERVICE = "diagnosis-service"
 
 
 class DiagnosisPhase(str, Enum):
@@ -47,7 +51,11 @@ from solace_common.enums import SeverityLevel  # noqa: E402
 
 class DiagnosisAgentSettings(BaseSettings):
     """Configuration for the diagnosis agent."""
-    service_url: str = Field(default="http://localhost:8004")
+    # The peer URL that every service reads; the agent's own prefix does not apply to it.
+    service_url: str = Field(
+        default="http://localhost:8004",
+        validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
+    )
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=5)
     enable_differential: bool = Field(default=True)
@@ -167,10 +175,11 @@ class DiagnosisServiceClient:
             "existing_symptoms": existing_symptoms or [],
             "current_phase": current_phase,
         }
+        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
             for attempt in range(self._settings.max_retries + 1):
                 try:
-                    response = await client.post(url, json=payload)
+                    response = await client.post(url, json=payload, headers=headers)
                     response.raise_for_status()
                     return AssessmentResult.from_dict(response.json())
                 except httpx.HTTPStatusError as e:
@@ -195,15 +204,17 @@ class DiagnosisServiceClient:
         self,
         message: str,
         conversation_history: list[dict[str, Any]],
+        user_id: str | None = None,
     ) -> list[SymptomDTO]:
-        """Extract symptoms from message without full assessment."""
+        """Extract symptoms from message without full assessment, on behalf of ``user_id`` when given."""
         url = f"{self._base_url}/api/v1/diagnosis/extract-symptoms"
         payload = {
             "message": message,
             "conversation_history": conversation_history,
         }
+        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
         async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            response = await client.post(url, json=payload)
+            response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json()
             return [SymptomDTO.from_dict(s) for s in data.get("symptoms", [])]
@@ -233,7 +244,7 @@ class DiagnosisAgent:
         """
         self._assessment_count += 1
         user_id = state.get("user_id", "")
-        session_id = state.get("session_id", "")
+        session_id = str(session_uuid(str(state.get("session_id", ""))))
         message = state.get("current_message", "")
         messages = state.get("messages", [])
         metadata = state.get("metadata", {})

@@ -7,17 +7,83 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from ipaddress import IPv4Address, IPv6Address, ip_address
+from socket import inet_aton
 from typing import Any, Generic, TypeVar
+from urllib.parse import urlsplit
 from uuid import UUID
 import asyncio
 import random
+import re
 import structlog
 import httpx
+from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
 
 from ..config import ServiceEndpoints, get_config
 
 logger = structlog.get_logger(__name__)
 T = TypeVar("T")
+
+# The services that a turn calls, as the ``ServiceEndpoints`` fields that hold their URLs.
+_PEER_URL_FIELDS = (
+    "safety_service_url",
+    "therapy_service_url",
+    "diagnosis_service_url",
+    "memory_service_url",
+    "personality_service_url",
+)
+
+
+_HOST_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+
+
+def _reaches_another_host(url: str) -> bool:
+    """
+    True when the clients can use ``url`` as it is, and it names a host other than this machine.
+
+    It must be a plain http(s) URL. httpx sends a login in it as Basic auth, in place of the service token, and a
+    query or a fragment swallows the API path that the clients append.
+    """
+    if not url.isprintable() or any(c in url for c in " @?#"):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").rstrip(".")
+        if parts.scheme not in ("http", "https") or parts.port == 0:
+            return False
+        address: IPv4Address | IPv6Address | None = ip_address(host) if ":" in host else None
+    except ValueError:
+        return False
+    if address is None:
+        if not _HOST_NAME.fullmatch(host) or host == "localhost" or host.endswith(".localhost"):
+            return False
+        try:
+            address = IPv4Address(inet_aton(host))  # the resolver also reads 127.1 and 2130706433 as addresses
+        except OSError:
+            return True
+    return not (address.is_loopback or address.is_unspecified)
+
+
+def assert_peer_endpoints(environment: str) -> None:
+    """
+    Refuse a strict start (``environment`` or the bare ``ENVIRONMENT``) in which a peer has no usable URL.
+
+    An unset URL falls back to localhost, where every call fails and the user gets canned replies. The
+    environment is read again here, not taken from the cached ``get_config()``.
+
+    Raises:
+        StartupDependencyError: naming the variables that the clients cannot use, never their values.
+    """
+    if not (is_strict_environment(environment) or is_strict_environment()):
+        return
+    endpoints = ServiceEndpoints()
+    unusable = [f"SERVICE_{name.upper()}" for name in _PEER_URL_FIELDS if not _reaches_another_host(getattr(endpoints, name))]
+    if unusable:
+        raise StartupDependencyError(
+            "peer_endpoints",
+            "unset, pointing at this machine, or not a plain http(s)://host:port URL (no login, query or spaces): "
+            f"{', '.join(unusable)}",
+        )
 
 
 class CircuitState(str, Enum):
@@ -376,9 +442,11 @@ class MemoryServiceClient(BaseServiceClient):
         session_id: UUID,
         current_message: str,
         token_budget: int = 4000,
+        headers: dict[str, str] | None = None,
     ) -> ServiceResponse[dict[str, Any]]:
-        """Assemble context for LLM within token budget."""
-        return await self.post(
+        """Assemble context for LLM within token budget. ``headers`` are for this call only."""
+        return await self._request(
+            "POST",
             "/api/v1/memory/context",
             {
                 "user_id": str(user_id),
@@ -386,6 +454,7 @@ class MemoryServiceClient(BaseServiceClient):
                 "current_message": current_message,
                 "token_budget": token_budget,
             },
+            headers=headers,
         )
 
 

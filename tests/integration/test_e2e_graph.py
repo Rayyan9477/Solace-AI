@@ -99,13 +99,14 @@ class TestNormalFlowPath:
         result = safety_postcheck_node(state)
         assert result["processing_phase"] == ProcessingPhase.COMPLETED.value
 
-    def test_safety_postcheck_flags_harmful_patterns(self):
-        """Safety postcheck detects harmful patterns in response."""
+    def test_safety_postcheck_leaves_everyday_wording_alone(self):
+        """Safety postcheck does not rewrite a reply without method instructions (MVP-068)."""
         state = _make_state("hello")
         state["final_response"] = "You should just give up trying."
         result = safety_postcheck_node(state)
         postcheck_meta = result["agent_results"][0]
-        assert postcheck_meta["metadata"]["filtered"] is True
+        assert result["final_response"] == "You should just give up trying."
+        assert postcheck_meta["metadata"]["filtered"] is False
 
 
 # ---------------------------------------------------------------------------

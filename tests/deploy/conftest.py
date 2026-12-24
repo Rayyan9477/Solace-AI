@@ -80,8 +80,9 @@ class ComposeProjectError(RuntimeError):
     """A docker compose step of a ComposeProject failed (the message carries compose's stderr tail)."""
 
 def _scrubbed_env() -> dict:
-    # the same allow-list as the renders: no shell variable can override the --env-file
-    allowed = {name.upper() for name in PASSTHROUGH_ENV}
+    # the same allow-list as the renders, and the tag of a lane's own images: no other shell variable
+    # can override the --env-file
+    allowed = {name.upper() for name in PASSTHROUGH_ENV} | {"SOLACE_IMAGE_TAG"}
     return {k: v for k, v in os.environ.items() if k.upper() in allowed}
 
 def _free_port() -> int:

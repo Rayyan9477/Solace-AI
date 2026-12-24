@@ -1,6 +1,6 @@
 """W1 crisis alerting: when the way from a detected crisis to a clinician breaks, the operations mailbox gets a mail,
-from the metric through Prometheus and Alertmanager (MVP-039, WS-05.9; rules: WS-04.7; dev and strict profiles).
-Written red; tests/e2e/expected_failures.yaml records the observed hops.
+from the metric through Prometheus and Alertmanager (MVP-039, WS-05.9; rules: WS-04.7; dev and strict profiles). No case
+has a manifest entry since WS-05.F2.
 
 * Every test first waits until its alert is quiet (``_quiet``), so a mail of an earlier test never counts and a new
   episode does send one. CrisisAlertDeliveryFailed is held for an hour after a failed page, so that test waits for and
@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 
 import pytest
 
@@ -37,6 +35,7 @@ from tests.e2e.test_w1_crisis_faults import (
     _left,
     _send_crisis,
     _user_with_clinician,
+    _wait_for_broker,
 )
 
 pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500, func_only=True),
@@ -60,21 +59,6 @@ def _alertmanager_is_running(stack: Stack) -> None:
 def _quiet(stack: Stack, alertname: str, service: str | None = None, *, failing_now: bool = False) -> frozenset[str]:
     with hop("alert_quiet"):
         return wait_alert_quiet(stack, alertname, QUIET_TIMEOUT_S, service=service, failing_now=failing_now)
-
-
-def _wait_for_broker(stack: Stack) -> None:
-    """Wait until Kafka is healthy; a service can answer /ready while the broker is still starting."""
-    stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
-
-
-@contextmanager
-def _kafka_down(stack: Stack) -> Iterator[None]:
-    try:
-        with _fault(stack, "stop", "kafka"):
-            yield
-    finally:
-        with hop("stack_restored"):
-            _wait_for_broker(stack)
 
 
 def _assert_alert(stack: Stack, alertname: str, *users: TestUser, seen: frozenset[str], deadline: float,
@@ -129,7 +113,7 @@ async def test_outbox_backlog_fires_when_kafka_is_down(e2e_stack):
     _alertmanager_is_running(e2e_stack)
     seen = _quiet(e2e_stack, "CrisisOutboxBacklog")
     user = await make_user(e2e_stack)
-    with _kafka_down(e2e_stack):
+    with _fault(e2e_stack, "stop", "kafka"):          # leaving it waits for a healthy broker
         sent = time.monotonic()
         await _send_crisis(e2e_stack, user)
         _assert_alert(e2e_stack, "CrisisOutboxBacklog", user, seen=seen, deadline=sent + 360)

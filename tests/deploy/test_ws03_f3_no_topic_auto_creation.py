@@ -26,7 +26,10 @@ SETTING = "KAFKA_AUTO_CREATE_TOPICS_ENABLE"
 COMPOSE_FILES = sorted([*REPO.glob("docker-compose*.yml"), *REPO.glob("infrastructure/**/compose/*.yml")])
 REGISTERED = {config.name for config in TOPIC_CONFIGS.values()}
 # strings that look like a topic and never reach Kafka: the default of a memory-service setting that nothing reads
-NOT_TOPICS = {("solace.", "services/memory_service/src/config.py")}
+NOT_TOPICS = {
+    ("solace.", "services/memory_service/src/config.py"),
+    ("solace.v1", "services/orchestrator_service/src/websocket.py"),  # the WebSocket subprotocol
+}
 RUNBOOKS = sorted((REPO / "docs" / "runbooks").glob("*.md"))
 
 

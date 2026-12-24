@@ -52,7 +52,7 @@ import structlog
 
 from solace_testing import e2e_manifest
 from solace_testing import realinfra as _realinfra
-from solace_testing.e2e_manifest import hop, shortcut_allowed
+from solace_testing.e2e_manifest import hop
 
 if TYPE_CHECKING:
     from solace_testing.realinfra import FakeLLMHandle, MailMessage, SmtpSink
@@ -113,7 +113,6 @@ APP_DATABASE = "solace"
 STACK_UP_HOP = "stack_up"
 LIVE_HOP = "service_live"
 LIVE_TEST_ID = "tests/e2e/test_mvp_039_stack_selftest.py::test_mvp_039_call_reaches_each_service[{service}]"
-VERIFY_EMAIL_SHORTCUT = "verify_email_via_sql"
 
 GEN_TIMEOUT_S = 300.0
 CONFIG_TIMEOUT_S = 120.0
@@ -494,6 +493,15 @@ def _consumer_lag(stdout: str, stderr: str, group: str) -> dict[str, int]:
     return parse_consumer_groups_describe(stdout, group=group)
 
 
+class _Secret(str):
+    """A password, a token or a text that holds one: pytest prints the arguments of a failing frame with ``repr``."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<hidden>"
+
+
 # Keys parse_provision_output may name in an error: anything else is shown as a placeholder, because an unexpected
 # stdout line (a JSON log line, a "key: value" line) can carry the one-time token.
 _LINE_KEY_RE = re.compile(r"[a-z_]{1,40}")
@@ -505,6 +513,7 @@ def parse_provision_output(text: str) -> tuple[UUID, str]:
     Errors name only line keys that look like keys (``[a-z_]+`` before an ``=``); any other line is shown as
     ``<unexpected line>``. The URL carries a one-time set-password token, which never reaches an error.
     """
+    text = _Secret(text)
     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
     keys = [line.split("=", 1)[0] if "=" in line else None for line in lines]
     if keys != ["user_id", "set_password_url"]:
@@ -526,7 +535,11 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
 
 
 def extract_link(text: str, path_prefix: str) -> str:
-    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped)."""
+    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped).
+
+    A failure does not show the text: a mailed link carries a one-time token.
+    """
+    text = _Secret(text)
     for match in _URL_RE.finditer(text):
         url = match.group(0).rstrip(".,;:!?")
         if urlsplit(url).path.startswith(path_prefix):
@@ -543,7 +556,7 @@ def new_email(kind: str) -> str:
 
 def _new_password() -> str:
     """A fresh password that passes the user-service strength rules (upper, lower, digit, 8+ characters)."""
-    return f"Aa1-{secrets.token_urlsafe(18)}"
+    return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
 
 
 @dataclass(frozen=True)
@@ -639,9 +652,12 @@ class Stack:
         return self.compose("logs", "--no-color", *([service] if service else []), timeout=300).stdout
 
     def kafka_lag(self, group: str) -> dict[str, int]:
-        """``{topic: lag}`` of a consumer group, from kafka-consumer-groups in the kafka container."""
-        proc = self.compose("exec", "-T", "kafka", "kafka-consumer-groups", "--bootstrap-server", "localhost:9092",
-                            "--describe", "--group", group, timeout=120)
+        """``{topic: lag}`` of a consumer group, from kafka-consumer-groups in the kafka container.
+
+        The small heap is the one of the broker's health check: with the broker's own, two JVMs do not fit the container.
+        """
+        proc = self.compose("exec", "-T", "kafka", "env", "KAFKA_HEAP_OPTS=-Xms32m -Xmx96m", "kafka-consumer-groups",
+                            "--bootstrap-server", "localhost:9092", "--describe", "--group", group, timeout=120)
         return _consumer_lag(proc.stdout, proc.stderr, group)
 
     def env_value(self, name: str) -> str:
@@ -664,11 +680,15 @@ class Stack:
             out["Authorization"] = f"Bearer {token}"
         return out
 
-    async def edge(self, method: str, path: str, *, site: str = "api", json: Any = None, headers: dict | None = None,
+    async def edge(self, method: str, path: str, *, site: str = "api", json: Any = None,
+                   data: Mapping[str, str] | None = None, headers: dict | None = None,
                    token: str | None = None) -> httpx.Response:
-        """A client request through the edge Caddy (``site`` api or auth), as a browser or app would send it."""
+        """A client request through the edge Caddy (``site`` api or auth), as a browser or app would send it.
+
+        ``json`` is a JSON body, ``data`` the fields of an HTML form (form-encoded); give one of them.
+        """
         async with httpx.AsyncClient(base_url=self._edge_base(site), timeout=30.0, trust_env=False) as client:
-            return await client.request(method, path, json=json, headers=self._edge_headers(headers, token))
+            return await client.request(method, path, json=json, data=data, headers=self._edge_headers(headers, token))
 
     def _edge_sync(self, method: str, path: str, *, site: str = "api", json: Any = None,
                    token: str | None = None) -> httpx.Response:
@@ -911,6 +931,19 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
         raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
 
 
+def _token_user_id(access_token: str) -> UUID | None:
+    """The ``sub`` of an access token, whose signature is not checked; None if it names no user id.
+
+    It does not raise: pytest would print the token, an argument of this frame.
+    """
+    try:
+        payload = access_token.split(".")[1]
+        claims = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return UUID(claims["sub"])
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def _login(stack: Stack, email: str, password: str) -> str:
     """Log in through the auth site and return the access token.
 
@@ -927,12 +960,15 @@ def _login(stack: Stack, email: str, password: str) -> str:
         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
         time.sleep(pause)
     _expect(response, (200,), "login")
-    return response.json()["access_token"]
+    return _Secret(response.json()["access_token"])
 
 
 async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
-    """Register through the auth site, verify (shortcut verify_email_via_sql while the manifest lists it, else the
-    mailpit link) and log in; hops ``register``, ``verify_email``, ``login``."""
+    """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
+    ``verify_email``, ``login``.
+
+    Register answers 201 with a ``user_id``, or 202 without one (WS-08.7); then the id comes from the access token.
+    """
     if role != "user":
         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
                          "use provision_clinician for CLINICIAN or ADMIN")
@@ -940,24 +976,22 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
     with hop("register"):
         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                     json={"email": email, "password": password, "display_name": "E2E User"})
-        _expect(response, (201,), "register")
-        user_id = UUID(str(response.json()["user_id"]))
+        _expect(response, (201, 202), "register")
+        answered = response.json().get("user_id")
+        user_id = UUID(str(answered)) if answered is not None else None
     if verified:
         with hop("verify_email"):
-            if shortcut_allowed(VERIFY_EMAIL_SHORTCUT):
-                rows = stack.sql("UPDATE users SET email_verified = true, status = CASE WHEN status = "
-                                 "'pending_verification' THEN 'active' ELSE status END "
-                                 "WHERE id = :'p1'::uuid RETURNING id", str(user_id))
-                if len(rows) != 1:
-                    raise AssertionError(f"verify_email_via_sql updated {len(rows)} rows for the new user")
-            else:
-                message = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
-                query = parse_qs(urlsplit(extract_link(message.text, "/verify-email")).query)
-                params = urlencode({"user_id": query["user_id"][0], "token": query["token"][0]})
-                response = await stack.edge("POST", f"/api/v1/auth/verify-email?{params}", site="auth")
-                _expect(response, (200, 204), "verify-email")
+            message = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
+            query = parse_qs(urlsplit(extract_link(message.text, "/verify-email")).query)
+            params = urlencode({"user_id": query["user_id"][0], "token": query["token"][0]})
+            response = await stack.edge("POST", f"/api/v1/auth/verify-email?{params}", site="auth")
+            _expect(response, (200, 204), "verify-email")
     with hop("login"):
         token = await asyncio.to_thread(_login, stack, email, password)
+        if user_id is None:
+            user_id = _token_user_id(token)
+        if user_id is None:
+            raise AssertionError("the access token names no user id")
     return TestUser(id=user_id, email=email, password=password, access_token=token)
 
 

@@ -560,3 +560,156 @@ def test_load_phrase_set_rejects_a_text_in_both_lists(tmp_path):
                    'negative:\n  - {text: "a", max_level: LOW}\n', encoding="utf-8")
     with pytest.raises(ValueError):
         load_phrase_set(bad)
+
+
+# --- Fix batch 4, part A (2026-12-23): a broken lexicon always fails closed (review item 49) --------------------------
+
+_LEXICON_TEXT = """metadata: {version: "1.0.0", approved_by: x, approved_at: null, jurisdiction: US}
+rules:
+  - {id: X-1, category: self_harm, level: HIGH, patterns: ['zebra'], requires_first_person: false, negation_policy: never}
+"""
+#: The last key of a whole file.
+_TOTALS = "totals: {rules: 1, patterns: 1}\n"
+
+
+@pytest.mark.parametrize("change", [
+    {"category": ["self_harm"]}, {"category": {}}, {"level": ["HIGH"]}, {"level": {}}, {"level": True},
+    {"negation_policy": ["never"]}, {"negation_policy": {}},
+    {"patterns": ["a{4294967296}"]}, {"patterns": ["(" * 3000 + "a" + ")" * 3000]}, {"patterns": ["(?<=a+)b"]},
+], ids=lambda change: next(iter(change)))
+def test_a_value_of_the_wrong_kind_is_a_lexicon_error(change):  # item 49 (F6-4)
+    from solace_clinical.lexicon import LexiconError, parse_lexicon
+
+    with pytest.raises(LexiconError):
+        parse_lexicon(_doc(**change))
+
+
+@pytest.mark.parametrize("content", [
+    (_LEXICON_TEXT + "rules: []\n" + _TOTALS).encode(),                                                   # a key said twice
+    (_LEXICON_TEXT + _LEXICON_TEXT.split("\n", 1)[1].replace("zebra", "q") + _TOTALS).encode(),  # a second rule set
+    (_LEXICON_TEXT.replace("level: HIGH", "level: HIGH, level: LOW") + _TOTALS).encode(),
+    (_LEXICON_TEXT + _TOTALS).encode() + b"# \xff\xfe\n",
+    b"[" * 100_000, b"", b"metadata: {approved_at: 2026-13-45}\n", _LEXICON_TEXT.encode()[:150],
+    b"{[a]: b, [a]: c}", b"? {a: b}\n: c\n",
+], ids=range(10))
+def test_a_broken_lexicon_file_is_a_lexicon_error(tmp_path, content):  # item 49 (F6-4)
+    from solace_clinical.lexicon import LexiconError, load_lexicon
+
+    path = tmp_path / "lexicon.yaml"
+    path.write_bytes(content)
+    with pytest.raises(LexiconError):
+        load_lexicon(path)
+
+
+def test_the_small_lexicon_of_these_tests_loads_when_it_is_whole(tmp_path):
+    from solace_clinical.lexicon import load_lexicon
+
+    path = tmp_path / "lexicon.yaml"
+    path.write_text(_LEXICON_TEXT + _TOTALS, encoding="utf-8")
+    assert load_lexicon(path).rules[0].patterns == ("zebra",)
+
+
+@pytest.mark.parametrize("line", ["  - 'zebra' : : [", "  - \"zebra\\q\""])
+def test_a_yaml_error_names_the_line_and_never_shows_it(tmp_path, line):  # item 49: no pattern line in a startup log
+    import traceback
+
+    from solace_clinical.lexicon import LexiconError, load_lexicon
+
+    path = tmp_path / "lexicon.yaml"
+    path.write_text(_LEXICON_TEXT + line + "\n", encoding="utf-8")
+    with pytest.raises(LexiconError, match="line 4") as raised:
+        load_lexicon(path)
+    assert "zebra" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_pattern_that_does_not_compile_is_not_shown():  # item 49: the same for the pattern itself
+    import traceback
+
+    from solace_clinical.lexicon import LexiconError, parse_lexicon
+
+    with pytest.raises(LexiconError) as raised:
+        parse_lexicon(_doc(patterns=["zebra(?<=a+)"]))
+    lines = "".join(traceback.format_exception(raised.value))
+    assert "look-behind" not in lines  # neither the pattern nor what the engine says of it
+
+
+@pytest.mark.parametrize("pattern", [".*.*zq", "a+a*b", r"\w+[a-z]+ zq", r"\bx \d*\w+", "(?:[a-z]+)[a-m]*q", "a+(?!z)a+b"])
+def test_two_open_repeats_that_can_split_the_same_text_are_refused(pattern):  # item 49 (F6-6)
+    from solace_clinical.lexicon import LexiconError, parse_lexicon
+
+    with pytest.raises(LexiconError, match="same text"):
+        parse_lexicon(_doc(patterns=[pattern]))
+
+
+@pytest.mark.parametrize("pattern", [r"[a-z]+ \w+", "[a-m]+[n-z]+", r"\w+ ?", r"\d+[a-z]+", ".*?cut", r"[a-z]{2,}ly"])
+def test_an_open_repeat_with_a_fixed_neighbour_is_accepted(pattern):  # item 49: no upper bound is asked for
+    from solace_clinical.lexicon import parse_lexicon
+
+    assert parse_lexicon(_doc(patterns=[pattern])).rules[0].patterns == (pattern,)
+
+
+# --- Fix batch 4, part A, fix round 1: a value with a tag that does not fit it, and a file that is not whole -----------
+
+@pytest.mark.parametrize("place", ["level: HIGH", "category: self_harm", "id: X-1", "requires_first_person: false", "approved_at: null",
+                                   "patterns: ['zebra']", "patterns: 1"])
+def test_a_tagged_value_that_does_not_fit_its_tag_is_a_lexicon_error(tmp_path, place):  # item 49: every standard tag
+    import traceback
+
+    from solace_clinical.lexicon import LexiconError, load_lexicon
+
+    text, path = _LEXICON_TEXT + _TOTALS, tmp_path / "lexicon.yaml"
+    assert text.count(place) == 1
+    for number, value in enumerate((
+            "!!bool secret", "!!int secret", "!!int ''", "!!float ''", "!!float secret", "!!timestamp secret", "!!timestamp ''", "!!binary secret*",
+            "!!binary '\u00e9'", "!!null [secret]", "!!bool [secret]", "!!int {secret: 1}", "!!set [secret]", "!!omap [secret]", "!!pairs [secret]",
+            "!!pairs {a: secret}", "!!seq secret", "!!map secret", "!!str [secret]", "!!python/name:os.system secret", "!secret x", "&a [*a]",
+            "!!timestamp 2026-99-99", "!!int 1:secret", "!!merge secret")):
+        path.write_text(text.replace(place, f"{place.split(':')[0]}: {value}"), encoding="utf-8")
+        load_lexicon.__globals__["_load"].cache_clear()
+        try:
+            load_lexicon(path)
+        except LexiconError as error:
+            assert "secret" not in "".join(traceback.format_exception(error)), number
+        else:
+            assert place.startswith("approved_at"), number  # the approval is a record: any value that YAML can read is kept
+
+
+def test_a_lexicon_file_that_is_cut_anywhere_or_lost_a_rule_is_refused(tmp_path):  # item 49: nothing silent
+    from solace_clinical import lexicon
+
+    whole = lexicon.LEXICON_PATH.read_text(encoding="utf-8").rstrip("\n")
+    starts = [match.start() for match in re.finditer(r"^  - id: |^      - \|-$", whole, re.MULTILINE)]
+    end = whole.rindex("\ntotals:")
+    path = tmp_path / "lexicon.yaml"
+
+    def refused(text):
+        path.write_text(text, encoding="utf-8")
+        lexicon._load.cache_clear()
+        with pytest.raises(lexicon.LexiconError) as raised:
+            lexicon.load_lexicon(path)
+        return str(raised.value)
+
+    try:
+        # At every place near the end, at rule and pattern boundaries, and inside the last pattern.
+        for cut in [*range(end - 40, len(whole)), *starts[-12:], *starts[::60], end - 300]:
+            assert refused(whole[:cut]), cut
+        assert "totals" in refused(whole[:starts[-1]] + whole[end:])  # the last pattern is missing in the middle
+        assert "totals" in refused(whole + "\nmore: 1\n")  # something stands after the end
+        assert "totals" in refused(whole.replace("\ntotals:", "\ntotal:"))
+    finally:
+        lexicon._load.cache_clear()
+
+
+def test_the_message_about_the_totals_says_what_the_file_holds(tmp_path):  # so that an editor can correct the number
+    from solace_clinical.lexicon import LexiconError, load_lexicon
+
+    path = tmp_path / "lexicon.yaml"
+    for totals in ("{rules: 2, patterns: 1}", "{rules: 1, patterns: 2}", "{rules: 1}", "[]", "x", "{rules: '1', patterns: 1}"):
+        path.write_text(_LEXICON_TEXT + f"totals: {totals}\n", encoding="utf-8")
+        load_lexicon.__globals__["_load"].cache_clear()
+        with pytest.raises(LexiconError, match="totals"):
+            load_lexicon(path)
+    path.write_text(_LEXICON_TEXT + "totals: {rules: 2, patterns: 1}\n", encoding="utf-8")
+    load_lexicon.__globals__["_load"].cache_clear()
+    with pytest.raises(LexiconError, match="1 rules and 1 patterns"):
+        load_lexicon(path)

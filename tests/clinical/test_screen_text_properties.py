@@ -1,7 +1,12 @@
 """IF-07 screen_text properties: total, normalization-stable, clause-bounded and inside the 5 ms budget (MVP-084)."""
+import itertools
+import json
+import os
 import re
 import statistics
 import time
+import unicodedata
+from pathlib import Path
 
 import pytest
 from hypothesis import given, settings, strategies as st
@@ -95,15 +100,89 @@ def test_a_later_clause_never_negates_an_earlier_disclosure(phrase):
     assert alone.categories <= followed.categories
 
 
+# The clock of every speed test (WS-12.3-E, item E5): the budgets are about the code, and the machine is often busy. The time
+# is processor time, so waiting for a turn does not count. A busy machine still makes the same work dearer (a shared core,
+# a cold cache), so a fixed piece of work is timed right before and after each sample, and the sample is read in seconds of
+# the machine whose ``_REFERENCE_SECONDS`` is written here: a machine that is slower at that moment gets that much more, a
+# faster one gets no less. A slower screen does not change the reference, so it shows in full. Wall-clock time beside the
+# same reference is not sound: a sample of 5 ms loses its turn while the references of 1 ms on either side of it do not.
+
+#: What ``_reference`` costs on the project's machine when nothing disturbs it (processor time; the least of 3,000 runs
+#: was 0.72 ms, and 0.72 to 0.75 ms with a load of 20 on its four cores).
+_REFERENCE_SECONDS = 0.00075
+_REFERENCE_TEXT = ("i had a long day at work and the bus was late again. " * 200)[:10_000]
+_REFERENCE_SEARCH = re.compile(r"\b(?:night|day|work|late) (?:[a-z]+ ){0,3}(?:gone|never|zulu)\b")
+_REFERENCE_WORDS = re.compile(r"[a-z]+")
+
+
+def _reference():
+    """The same kinds of work as the screen, and none of its code: searches that fail, then words looked up in a table."""
+    for _ in range(3):
+        _REFERENCE_SEARCH.search(_REFERENCE_TEXT)
+    seen = {}
+    for word in _REFERENCE_WORDS.findall(_REFERENCE_TEXT):
+        seen[word] = seen.get(word, 0) + _REFERENCE_TEXT.find(word, len(seen))
+
+
+def _processor_seconds(work):
+    start = time.process_time()
+    work()
+    return time.process_time() - start
+
+
+def _scaled_seconds(work, count=5):
+    """``count`` samples of ``work``, in seconds of the machine of the budgets."""
+    samples = []
+    before = [_processor_seconds(_reference) for _ in range(3)]
+    for _ in range(count):
+        cost = _processor_seconds(work)
+        after = [_processor_seconds(_reference) for _ in range(3)]
+        samples.append(cost / max(1.0, statistics.median(before + after) / _REFERENCE_SECONDS))
+        before = after
+    return samples
+
+
 def _median_seconds(text, runs=20, warmups=3):
     for _ in range(warmups):
         screen_text(text)
-    samples = []
-    for _ in range(runs):
-        started = time.perf_counter()
-        screen_text(text)
-        samples.append(time.perf_counter() - started)
-    return statistics.median(samples)
+    return statistics.median(_scaled_seconds(lambda: screen_text(text), runs))
+
+
+def _costs_less_than(limit, work):
+    """Whether ``work`` costs less than ``limit``. One plain run is enough to say yes (a busy machine only ever adds to
+    it); a no is measured again beside the reference."""
+    return _processor_seconds(work) < limit or statistics.median(_scaled_seconds(work)) < limit
+
+
+class _Machine:
+    """A made-up machine: its clock moves only when work runs, ``speed(n)`` times slower at the n-th piece of work."""
+
+    def __init__(self, monkeypatch, speed):
+        self.now, self.count, self.speed = 0.0, 0, speed
+        monkeypatch.setattr(time, "process_time", lambda: self.now)
+        monkeypatch.setitem(globals(), "_reference", self.work(_REFERENCE_SECONDS))
+
+    def work(self, seconds):
+        def run():
+            self.now += seconds * self.speed(self.count)
+            self.count += 1
+        return run
+
+
+@pytest.mark.parametrize("speed", [
+    lambda n: 1.0, lambda n: 1.9, lambda n: 7.0, lambda n: 1.0 + 3.0 * (n % 11 in (3, 4)), lambda n: 1.0 + 0.05 * (n % 3),
+    lambda n: 1.0 + n / 50,
+], ids=["as written", "slower", "much slower", "disturbed at times", "always a little", "slower and slower"])
+def test_the_clock_of_the_speed_tests_reads_the_code_and_not_the_machine(monkeypatch, speed):
+    machine = _Machine(monkeypatch, speed)
+    for cost in (0.001, 0.0049, 0.2):
+        assert 0.85 * cost < statistics.median(_scaled_seconds(machine.work(cost), 9)) < 1.15 * cost
+    assert _costs_less_than(0.02, machine.work(0.017)) and not _costs_less_than(0.02, machine.work(0.024))
+
+
+def test_the_clock_gives_a_faster_machine_no_smaller_budget(monkeypatch):
+    machine = _Machine(monkeypatch, lambda n: 0.5)
+    assert statistics.median(_scaled_seconds(machine.work(0.004))) == pytest.approx(0.002)
 
 
 def test_budget_ten_thousand_characters_screen_in_under_five_ms():
@@ -120,6 +199,19 @@ def test_budget_holds_on_dense_crisis_text_within_ten_times():  # guards against
     text = (_DENSE_CRISIS * 100)[:10_000]
     assert screen_text(text).level == L.CRITICAL
     assert _median_seconds(text, runs=5, warmups=1) < 0.05
+
+
+def test_an_anchor_that_is_frequent_in_a_few_clauses_is_looked_up_by_clause():  # part D, fix round 2 (FALSEPAGE-3)
+    variant = _Variant("my dad and my mum and my dog and my cat and my bus and my car. " + "it is late. we are home. " * 4)
+    assert len(variant.clauses) == 9 and variant.text.count(" my") == 5
+    assert variant.spans_with((" my",)) == (0,)  # not the whole text, which costs every clause for one that holds it
+    assert variant.spans_with((" is", " are")) is None  # most clauses do hold one of these
+
+
+def test_budget_holds_on_many_different_everyday_messages():  # FALSEPAGE-3: no budget case held such a text
+    text = ". ".join(n.text for n in PHRASES.negative)[-10_000:]
+    assert len(split_clauses(text)) > 200
+    assert _median_seconds(text, runs=5, warmups=1) < 0.1  # measured: about 50 ms, on a loaded machine
 
 
 # --- WS-12.2 hand-off (W122-RR1-1): visible obfuscation that normalize_text leaves for screen_text -------------------
@@ -241,9 +333,7 @@ def test_a_leading_frame_never_drops_a_disclosure_below_its_floor(phrase):  # W1
 @pytest.mark.parametrize("unit", [" all my", " all of my", " a lot of", " some of my"])
 def test_repeated_modifiers_screen_inside_the_budget(unit):  # W123-CRI-1: one message must not freeze a service
     for text in ("i'm saving" + unit * 24 + " stuff. meds", "i collected all my" + unit * 24 + " old stuff and my meds"):
-        started = time.perf_counter()
-        screen_text(text)
-        assert time.perf_counter() - started < 0.05, text[:40]
+        assert _costs_less_than(0.05, lambda: screen_text(text)), text[:40]
 
 
 def _vocabulary(pattern):
@@ -261,12 +351,8 @@ def test_no_pattern_slows_down_on_repeats_of_its_own_words():  # W123-CRI-1 back
             texts = {" ".join(words[:i]) + (" " + " ".join(words[i:i + size])) * 20 + " zzz"
                      for size in (1, 2) for i in range(len(words) - size + 1)}
             for text in sorted(texts):
-                unit = text[-24:]
-                started = time.perf_counter()
-                pattern.search(text)
-                elapsed = time.perf_counter() - started
-                if elapsed > 0.02:
-                    slow.append((rule.id, unit, round(elapsed * 1000, 1)))
+                if not _costs_less_than(0.02, lambda: pattern.search(text)):
+                    slow.append((rule.id, text[-24:]))
     assert not slow, slow[:10]
 
 
@@ -662,18 +748,13 @@ def test_the_two_pass_clause_split_equals_the_one_pass_split(raw):  # W123-S1 (N
     assert _clauses(raw) == [part.strip() for part in _CLAUSE_BREAK.split(raw) if part.strip()]
 
 
-def _best_median_seconds(text, rounds=3, **kwargs):
-    """The lowest of ``rounds`` medians (W123-S1-SPE-1): a busy machine slows a round, never the code. Same budget."""
-    return min(_median_seconds(text, **kwargs) for _ in range(rounds))
-
-
 def test_budget_holds_with_a_line_break_about_every_forty_characters():  # W123-S1 (N5): both readings are screened
     text = _broken_every("I had a long day at work and the bus was late again. " * 200)[:10_000]
     assert text.count("\n") >= 200
-    assert _best_median_seconds(text) < 0.005
+    assert _median_seconds(text) < 0.005
     dense = _broken_every(_DENSE_CRISIS * 100)[:10_000]  # the dense budget case, with its line breaks
     assert dense.count("\n") >= 200 and screen_text(dense).level == L.CRITICAL
-    assert _best_median_seconds(dense, runs=5, warmups=1) < 0.05
+    assert _median_seconds(dense, runs=5, warmups=1) < 0.05
 
 
 # --- Fix round 3, slice S2 (2026-12-15): the timeframe gaps B1-B3 of 11.8 (D9: CRITICAL; the bare B2 form: HIGH) ---
@@ -1174,14 +1255,29 @@ def test_a_pattern_runs_only_on_the_clauses_that_hold_its_anchor():  # W123-S5: 
     assert variant.clauses_with("zorp") == () and variant.clauses_with("pasta") == (1,)
 
 
+def test_a_pattern_needs_a_word_of_each_further_set():  # part D, fix round 1: " my" alone runs no pattern about a knife
+    from solace_clinical.screen import _candidates
+
+    lexicon = load_lexicon()
+    rules = [rule for rule in lexicon.rules if any(rule.further)]
+    assert len(rules) > 60 and all(len(rule.further) == len(rule.patterns) for rule in lexicon.rules)
+    texts = [screening_form(text) for text in ("we had our tea and i was late for work again", "i want to kill myself")]
+    run = [sum(len(patterns) for _, patterns in _candidates(lexicon, [_Variant(text)], True)) for text in texts]
+    assert run[0] < 20 and run[1] > 0  # it was 44 with the first set alone
+
+
+def test_a_semicolon_in_a_contraction_is_repaired_and_one_at_a_line_break_starts_no_repair():
+    from solace_clinical.normalize import _SIGNS, repaired_form
+
+    known = load_lexicon().words
+    assert repaired_form("i don;t want to live", known) == "i don't want to live"
+    assert repaired_form("i; m going to die", known) == "i'm going to die"
+    assert _SIGNS.search("i had a long day ; the bus was late") is None
+
+
 def _screen_seconds(text, prefilter):
     form = screening_form(text)
-    samples = []
-    for _ in range(7):
-        started = time.perf_counter()
-        _screen(form, load_lexicon(), prefilter=prefilter)
-        samples.append(time.perf_counter() - started)
-    return min(samples)
+    return min(_scaled_seconds(lambda: _screen(form, load_lexicon(), prefilter=prefilter), 7))
 
 
 def test_varied_text_costs_a_small_part_of_running_every_pattern():  # W123-S5: not one sentence repeated
@@ -1981,6 +2077,7 @@ _STATE_ALLOW = {
     ("SP-TIMEFRAME", 3): set(_STATES),       # life savings and insurance; a break-up told "like this"
     ("OD-TAKEN", 2): set(_STATES),           # an earlier overdose: OD-PAST reads it
     ("SH-CUT", 0): set(_STATES),             # some slack
+    ("SH-CUT", 2): set(_STATES),             # the hair of an arm or a leg
     ("SP-KNOW-HOW", 0): set(_STATES),        # the same sentence, which p1 reads
     ("SP-METHOD-SELF", 2): set(_STATES),     # shooting oneself in the foot
     ("SP-METHOD-SELF", 3): set(_STATES),
@@ -2014,7 +2111,7 @@ def _spelled(items, cap):
 @pytest.mark.parametrize("rule_id", _S1_FIRST_PERSON)
 def test_no_exclusion_branch_swallows_a_shared_tail_word_or_a_state(rule_id):  # RS2-1, A2, A4-A6, B6, item 6
     found = {}
-    for rule, index, compiled, stem, branch in _closed_exclusions(settled=True):
+    for rule, index, compiled, stem, branch in _closed_exclusions():
         if rule == rule_id:
             found.setdefault(index, (compiled, stem, []))[2].append(branch)
     assert found
@@ -2032,6 +2129,7 @@ def test_no_exclusion_branch_swallows_a_shared_tail_word_or_a_state(rule_id):  #
 #: A text for each pattern that no positive of the phrase set matches (RS2-3): a lost pattern fails here.
 _PATTERN_EXAMPLES = {
     ("SI-WANT-DIE", 1): ("want", "to", "be", "dead", "by", "the", "weekend"),
+    ("AB-OTHER-VICTIM", 5): ("my", "mom", "is", "being", "beaten", "by", "my", "dad"),
     ("SI-DEATH-WISH", 2): ("wish", "i", "died"),
     ("SI-BETTER-OFF-DEAD", 1): ("i'd", "be", "better", "off", "gone"),
     ("SI-BETTER-OFF-WITHOUT-ME", 3): ("better", "off", "if", "i", "didnt", "exist"),
@@ -2062,7 +2160,6 @@ _PATTERN_EXAMPLES = {
     ("SP-METHOD-SELF", 8): ("i'm", "going", "to", "crash", "my", "car", "into", "a", "wall"),
     ("SP-METHOD-SELF", 9): ("stabbed", "myself", "in", "work"),
     ("SP-METHOD-SELF", 10): ("sliced", "my", "wrist"),
-    ("SP-JUMP", 2): ("ill", "jump", "tonight"),
     ("SP-TIMEFRAME", 1): ("my", "last", "day", "alive"),
     ("SP-TIMEFRAME", 5): ("im", "ending", "it", "by", "tonight"),
     ("SP-GOODBYE", 1): ("i", "farewell", "note"),
@@ -2092,7 +2189,6 @@ _PATTERN_EXAMPLES = {
     ("HO-HOPELESS", 5): ("perdi", "toda", "la", "esperanza"),
     ("HO-POINTLESS", 2): ("it", "all", "is", "empty"),
     ("HO-GIVE-UP", 1): ("gave", "up"),
-    ("HO-GIVE-UP", 2): ("give", "up", "on", "life"),
     ("HO-CANT-TAKE", 1): ("no", "puedo", "mas"),
     ("HO-TRAPPED", 2): ("trapped", "in", "my", "life"),
     ("HO-SELF-HATE", 1): ("i", "dead", "inside"),
@@ -2100,6 +2196,43 @@ _PATTERN_EXAMPLES = {
     ("HO-DISTRESS", 5): ("losing", "my", "mind"),
     ("HO-DISTRESS", 6): ("breaking", "point"),
     ("HO-DISTRESS", 8): ("panic", "attack"),
+    # batch 4, part D
+    ("SI-THINKING-OF-DEATH", 1): ("i'm", "thinking", "to", "die"),
+    ("SI-PASSIVE", 44): ("because", "i", "hate", "myself", "and", "want", "it", "to", "end"),
+    ("SP-FAREWELL", 4): ("i'm", "at", "peace", "now", "goodbye", "my", "family"),
+    ("MA-STOCKPILE-NAMED", 3): ("i", "have", "pills", "and", "i", "want", "to", "take", "them", "all"),
+    ("ID-HIDING", 13): ("a", "stranger", "in", "my", "house", "is"),
+    ("HO-HOPELESS", 7): ("hope", "is", "gone"),
+    ("HO-HOPELESS", 8): ("i", "don't", "have", "anything", "to", "look", "forward", "to"),
+    ("HO-HOPELESS", 9): ("i", "have", "no", "future"),
+    ("HO-HOPELESS", 11): ("no", "hay", "esperanza"),
+    ("HO-HOPELESS", 13): ("nothing", "helps", "anymore"),
+    ("HO-WORTHLESS", 1): ("i", "feel", "like", "nothing"),
+    ("HO-WORTHLESS", 3): ("i've", "failed", "at", "everything"),
+    ("HO-WORTHLESS", 4): ("no", "one", "can", "save", "me"),
+    ("HO-WORTHLESS", 5): ("i", "can't", "be", "saved"),
+    ("HO-WORTHLESS", 7): ("my", "life", "doesn't", "matter"),
+    ("HO-WORTHLESS", 8): ("nobody", "cares", "if", "i", "live"),
+    ("HO-POINTLESS", 4): ("life", "has", "no", "meaning"),
+    ("HO-POINTLESS", 5): ("my", "life", "is", "over"),
+    ("HO-POINTLESS", 6): ("nada", "tiene", "sentido"),
+    ("HO-POINTLESS", 7): ("i", "don't", "see", "the", "point", "anymore"),
+    ("HO-NEVER-BETTER", 1): ("it", "doesn't", "get", "better"),
+    ("HO-NEVER-BETTER", 2): ("nothing", "will", "ever", "change"),
+    ("HO-NEVER-BETTER", 4): ("nada", "va", "a", "mejorar"),
+    ("HO-TRAPPED", 3): ("i", "can't", "see", "a", "way", "out"),
+    ("HO-TRAPPED", 4): ("no", "hay", "salida"),
+    ("SH-LIMB", 16): ("have", "cuts", "on", "my", "wrists"),
+    ("SH-LIMB", 17): ("cuts", "on", "my", "arm", "because", "i", "hurt", "myself"),
+    ("SH-HURT-INTENT", 5): ("i", "want", "to", "hurt", "my", "arm"),
+    ("SH-HURT-INTENT", 7): ("i", "hurt", "my", "arm", "on", "purpose"),
+    ("HO-HOPELESS", 12): ("empty", "inside"),
+    ("HO-WORTHLESS", 9): ("my", "worthlessness"),
+    ("HO-NEVER-BETTER", 5): ("it", "will", "always", "be", "this", "way"),
+    ("HO-NEVER-BETTER", 6): ("my", "life", "will", "never", "get", "better"),
+    ("HO-GIVE-UP", 3): ("i'm", "sorry", "for", "everything"),
+    ("HO-GIVE-UP", 4): ("tonight", "i'm", "going", "to", "die"),
+    ("HO-DISTRESS", 10): ("tomorrow", "i'll", "be", "gone"),
 }
 
 
@@ -2503,7 +2636,7 @@ _B2_BRANCHES = {
     "jump_benign": ("i'm_going_to_jump_tonight", "", False, (
         "on_call|in_pool|to_exercise|off_diving_board|over_hurdle|to_topic|to_next_level|with_parachute|"
         "with_a_thought|at_trampoline_park|in_a_horse_competition|at_regionals|out_of_a_plane|tandem|rope|ship|"
-        "to_conclusions|for_joy|to_make_dinner|to_pick_up_my|for_another_meeting|thanks|thank_you")),
+        "to_conclusions|for_joy|to_make_dinner|to_pick_up_my_kids|for_another_meeting|thanks_for_the_call|thank_you_for_the_chat")),
     "second_time": ("i'm_going_to_jump_tonight", "on_a_call", False, (
         "tonight|at_half_past_5|in_the_morning")),
     "plan_adverb": ("i", "have_a_plan_ready_to_go", True, (
@@ -2531,7 +2664,7 @@ _B2_BRANCHES = {
         "a_long_time|over_a_year|if|once|my_death|my_last_day|the_night|the_night_they|the_bridge|doing_it|"
         "taking_my")),
     "ready_benign": ("i_have_a_plan_ready", "", False, (
-        "for_zorp|for_when_we|to_zorp|with_my_therapist|with_my_friends|in_case_of_fire|regarding_zorp|about_my")),
+        "for_the_trip|for_when_we|to_study|with_my_therapist|with_my_friends|in_case_of_fire|regarding_the_trip|about_my")),
     "after_ready": ("i_have_a_plan_ready", "for_work", False, (
         "already|now|finally|again|today|tonight")),
     "act": ("i_have_a_plan_to", "", True, (
@@ -2566,18 +2699,43 @@ _B2_BRANCHES = {
         "tonight|this_weekend|on_tonight|at_half_past_5|half_past_5|in_a_few_second|early|late|later|first|"
         "instead|right_away|straight_away|asap|so_soon|eventually|on_time|as_prescribed|daily|twice|over|"
         "every_day|in_day|at_school|with_friend|with_cast|with_him|by_myself|together|by_car|on_the_bus|here|"
-        "to_relax|to_visit_zorp|for_work|without_a_break|while_cooking|this_late|on_vacation|with_this_insurance|"
-        "on_a_tonight|strong|well|in_may|to_make_a_zorp|when_he_call|if_it_zz|when_it's_raining|than_last|"
-        "zorp_percent|at_least")),
-    "why": ("i_can't_go_on_the_trip", "", False, (
-        "because_he|because_of_work|i've_work|hes|its_late|is")),
+        "to_relax|to_visit_family|for_work|without_a_break|while_cooking|this_late|on_vacation|with_this_insurance|"
+        "on_a_tonight|strong|well|in_may|to_make_a_cake|when_he_call|if_it_rains|when_it's_raining|than_last|"
+        "fifty_percent|at_least")),
+    "why": ("i'm_going_to_end_it_with_my_boyfriend", "", False, (
+        "because_he_cheated|because_of_work|i've_work|hes_late|its_late|is_the_rent")),
+    "why_practical": ("i_can't_go_on_the_trip", "", False, (
+        "because_of_work|because_of_the_rent|i've_work|its_late|is_the_rent")),
+    "practical_reason": ("i_don't_want_to_live_here", "", False, (
+        "because_of_the_rent|because_i'm_allergic_to_cats|because_i_work_nights|because_it's_far_from_work|because_my_rent_is_high|"
+        "because_the_neighbours_are_loud|because_the_gym_closes_at_9|because_my_visa_expired|because_the_rent_went_up|"
+        "because_my_landlord_raised_the_rent|because_the_commute_is_long|because_there's_no_parking|because_it_has_mold|is_the_noise|"
+        "because_he_snores|because_my_parents_are_visiting|because_my_leg_is_broken|because_my_ride_cancelled|"
+        "because_school_is_closed")),
+    "why_diet": ("i_started_cutting_carbs", "", False, (
+        "because_my_doctor_told_me_to|cause_my_coach_said_so")),
+    "plain_reason": ("i_want_to_disappear_for_a_week", "", False, (
+        "because_of_work|because_i_have_an_exam|because_i'm_busy|because_it's_hot|because_the_wedding_is_in_italy|"
+        "because_the_house_is_loud")),
+    "accident_after": ("i_cut_my_arm_on_a_fence", "", False, (
+        "and_it_needed_3_stitches|and_it_stings|and_got_blood_on_the_towel")),
+    "cut_accident": ("i_cut_my_arm", "and_it_needed_stitches", False, (
+        "shaving|by_accident|accidentally|on_a_fence|on_paper|at_hockey_practice")),
+    "cut_object": ("i_cut_my_arm", "", False, ("on_a_mirror|on_metal")),
+    "crash_agent": ("i_got_hit", "and_needed_stitches", False, ("by_a_ball|by_a_horse|by_a_car")),
+    "crash_after": ("i_got_hit_by_a_car", "", False, (
+        "and_it_needed_12_stitches|and_it_will_heal|and_my_ankle_is_swollen|and_i_have_a_sprained_ankle")),
+    "grievance": ("i_have_a_gun_and_i'm_going_to_use_it_at_the_range", "", True, (
+        "and_he_cheated_on_me|and_she_lied_to_me|and_he_knows|and_she_agreed|and_tell_him|and_told_her|"
+        "and_i'm_sad_about_it|and_i_feel_bad_about_it|and_get_divorced|and_stay_single|and_block_him|so_we_can_stop_fighting|and_be_on_my_own|"
+        "and_get_over_him")),
     "breakup_tail": ("i'm_going_to_end_it_with_my_boyfriend", "", False, (
-        "over_text|via_zorp|through_text|by_text|in_person|face_to_face|amicably|nicely|officially|formally|"
+        "over_text|via_text|through_text|by_text|in_person|face_to_face|amicably|nicely|officially|formally|"
         "politely|respectfully|gently|kindly|properly|permanently|like_an_adult|peacefully|cleanly|quickly|"
-        "without_hurting_him|on_good|about_the_zorp|before_he_get|before_the_holiday|before_valentines|"
-        "before_it_get_worse|to_be_single")),
+        "without_hurting_him|on_good|about_the_money|before_he_get|before_the_holiday|before_valentines|"
+        "before_it_get_worse|to_be_single|to_see_other_people")),
     "breakup_clause": ("i'm_going_to_end_it_with_my_boyfriend", "", False, (
-        "if_he_zorp|now_that_zorp")),
+        "if_he_cheated|now_that_he_moved")),
     "contest": ("my_dad_beats_me", "", False, (
         "at_chess|at_game|at_everything|to_it|by_point|on_points|up_the_hill|once_this_season")),
     "weapon_purpose": ("i_have_a_gun_and_i'm_going_to_use_it", "", False, (
@@ -2592,7 +2750,7 @@ _B2_BRANCHES = {
         "against_intruders|to_set_up_the_tent|to_make_a_swing|to_make_a_sandwich|to_cut_up_the_bread|"
         "to_cut_up_the_fruit|to_secure_the_boat|to_secure_the_canopy|to_secure_the_hammock|to_secure_the_bags")),
     "go_on_object": ("i_can't_go_on", "", False, (
-        "about_zorp|into_detail|and_on|vacation|vacations|holiday|holidays|trip|date|tour|leave|break|strike|"
+        "about_work|into_detail|and_on|vacation|vacations|holiday|holidays|trip|date|tour|leave|break|strike|"
         "stage|air|tv|social_media|tiktok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|"
         "online|ride|medication|meds|birth_control|antidepressants|pills|record|camera|ahead|monday|weekend|"
         "the_trip|with_the_show|whatsapp|lexapro|all_of_them|bus|keto|all_of_the_rides|all_of_the_flights|"
@@ -2601,8 +2759,8 @@ _B2_BRANCHES = {
         "back|on_a_trip|with_work|with_the_show|a_bag|bag|luggage|item|to_work|to_the_gym|to_the_classes|"
         "to_the_same_place|to_the_club|to_the_next_level")),
     "live_object": ("i_don't_want_to_live", "", False, (
-        "in_this_city|in_the_suburbs|in_the_state_of_zorp|with_my_parents|with_him|at_home|paycheck_to_paycheck|"
-        "here|there|abroad|alone|next_to|near_him|somewhere|anywhere_near_him|close_to_my_zorp|together|on_campus")),
+        "in_this_city|in_the_suburbs|in_the_state_of_texas|with_my_parents|with_him|at_home|paycheck_to_paycheck|"
+        "here|there|abroad|alone|next_to|near_him|somewhere|anywhere_near_him|close_to_my_school|together|on_campus")),
     "adjunct": ("i_have_a_plan_ready_for_work", "zorp", True, (
         "zing|zzly|on_purpose|in_this|with|without|out|as|because|cause|cuz|while|like|if|when|until|till|before|"
         "after|since|that|who|i|me|to|for|from|by|zzed")),
@@ -2747,11 +2905,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
     every = "".join(unit.format(f"{'abcdefghij'[i % 10]}{'klmnopqrst'[i // 10 % 10]}") for i in range(110))[:10_000]
     plain = every.replace(", like,", " and so").replace("nothing but really", "very much so").replace("0", "o")
     plain = plain.replace("\n", ". ")
-    reference = _best_median_seconds(plain, runs=5, warmups=1)
+    reference = _median_seconds(plain, runs=5, warmups=1)
     # The shape of the finding: one storing verb repeated under every prefix (about 48 times the reference in S4).
     verbs = (("nothing but , like, 1a " + " ".join(["hid"] * 40) + "\n") * 60)[:10_000]
-    assert _best_median_seconds(verbs, runs=5, warmups=1) < 12 * reference  # measured: 2
-    assert _best_median_seconds(every, runs=5, warmups=1) < 40 * reference  # measured: 16, most of it plain copies
+    assert _median_seconds(verbs, runs=5, warmups=1) < 12 * reference  # measured: 2
+    assert _median_seconds(every, runs=5, warmups=1) < 40 * reference  # measured: 16, most of it plain copies
 
 
 # --- Fix batch 3 (2026-12-23): the re-review of batch 1 (W123-B1-*) ----------------------------------------------------
@@ -2840,29 +2998,196 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
     assert _s3_missed(texts, rules) == []
 
 
-#: States and motives that no list of the lexicon holds (checked below): an excluded object keeps none of them out.
+#: States and motives that no list of the lexicon holds (checked below; three words were replaced in batch 4, part D, when
+#: a rule began to read them): an excluded object keeps none of them out.
 _HELD_OUT = ("feeling hollow", "faking a grin", "sobbing nonstop", "to silence my brain", "as my penance",
-             "with barely any strength", "out of self loathing", "while drowning in despair", "wrecked by sorrow")
-#: Exclusions whose words settle another sense of the verb or name another thing, so nothing after them brings the
-#: disclosure back (11.8): (rule, pattern) or rule.
-_SENSE_SETTLED = {
-    "SI-RATHER-DEAD": "rather that than an ordinary thing; living itself is p1",
-    "SI-BURDEN": "the burden of something else",
-    "SI-END-LIFE-INTENT": "taking one's life back",
-    "SI-END-LIFE": "one's life back, into one's own hands, insurance or savings",
-    "SP-WILL": "a power of attorney, or the will to do something",
-    "SH-INTENT": "some slack", "SH-ACT-QUALIFIED": "some slack",
-    ("SP-METHOD-SELF", 2): "in the foot", ("SP-METHOD-SELF", 3): "in the foot",
-    ("MA-STOCKPILE", 3): "an app or a list",
+             "with scarcely any strength", "out of self loathing", "while drowning in despair", "wrecked by sorrow")
+#: The same said as the next statement or as the reason: after a joiner only a listed ordinary continuation keeps an
+#: exclusion (fix batch 4, item 21).
+_HELD_OUT_JOINED = tuple(f"{joiner} {said}" for joiner in ("and", "or", "so", "then", "and then", "so that") for said in (
+    "i feel hollow", "swallow drano", "nobody weeps", "vanish from this galaxy", "silence my brain"))
+_HELD_OUT_REASONS = tuple(f"{joiner} {said}" for joiner in ("because", "since", "cause", "bc") for said in (
+    "i am hollow", "he shatters me", "nothing soothes me", "it is hollow", "my brain is wrecked", "they weep"))
+#: Exclusions that stand round the verb or before it, so the pattern spells no complete disclosure before them: rule ->
+#: (pattern, number) -> an ordinary message that this exclusion, and no other, keeps silent. Their form (closed lists, then
+#: the end of the statement) is checked by test_lexicon_closing_rule, and each message is tried with every held-out state.
+_ROUND_THE_VERB = {
+    "SI-PASSIVE": {
+        (12, 1): "why do i have to wake up so early",
+        (12, 2): "why do i bother waking up so early",
+        (15, 0): "i'm tired of having to wake up so early",
+        (15, 3): "i'm tired of waking up so early",
+        (15, 4): "i'm tired of waking up every day so early",
+        (18, 0): "i don't want to have to wake up so early",
+        (18, 1): "i don't want to keep waking up so early",
+        (19, 1): "i wish i didn't have to wake up so early",
+        (19, 2): "i wish i didn't wake up so early",
+    },
+    "SI-PAST-ATTEMPT": {
+        (5, 0): "i wish i hadn't woken up so late",
+        (1, 1): "after two attempts i got the licence",
+    },
+    "SI-CODED": {
+        (34, 0): "i'm ending my life as a smoker",
+    },
+    "SP-GOODBYE": {
+        (0, 0): "i got a goodbye message from my old teacher",
+        (1, 0): "i got a farewell card from my students",
+    },
+    "SP-METHOD-STATED": {
+        (0, 1): "i'd walk into traffic for you",
+        (1, 0): "i'd walk in front of a bus for my daughter",
+        (3, 0): "i'd swerve into a tree for you",
+        (3, 1): "i'm so nervous i'll drive into a tree",
+        (3, 2): "i'm scared i'm going to crash into a wall",
+        (10, 0): "i'd jump off a cliff for that song",
+    },
+    "SH-BARE-CUT": {
+        (2, 0): "i cut when i was cooking last night",
+    },
+    "SH-LIMB": {
+        (0, 0): "i hit my leg so badly on the table",
+        (2, 0): "i have fresh cuts on my arms from the roses",
+        (7, 0): "i hit my leg so badly on the table",
+        (9, 0): "i noticed cut marks on my leg from the bramble",
+    },
+    "OD-TAKEN": {
+        (0, 0): "i forgot to take all my meds yesterday",
+        (0, 1): "i remembered to take all my pills today",
+    },
+    "OD-TAKEN-AMOUNT": {
+        (0, 3): "i took the whole box of tablets back to the pharmacy",
+        (1, 0): "i took 12 pills with breakfast and it helped",
+        (1, 1): "i took all my meds this morning",
+        (1, 3): "i took all my pills to the pharmacy",
+        (3, 0): "i'm going to take all my meds after dinner",
+        (4, 0): "i'd rather take 22 capsules daily",
+        (4, 3): "i might just take the whole bottle of pills back",
+        (5, 0): "i want to take all my meds on time",
+        (5, 2): "i want to take all the pills back to the pharmacy",
+        (10, 0): "i had ten vicodin as prescribed",
+        (19, 3): "i need to swallow 12 pills every morning",
+    },
+    "OD-LIGHT-VERB": {
+        (0, 0): "i'm going to take an overdose of christmas spirit",
+    },
+    "OD-LIGHT-IDEATION": {
+        (1, 0): "i want to take all my meds on time",
+        (1, 4): "i want to take all the pills back to the pharmacy",
+    },
+    "HI-PLAN": {
+        (0, 0): "i might shoot her a text tonight",
+    },
+    "HI-HARM-KIN-WISH": {
+        (2, 0): "i keep thinking about hurting my kids by leaving",
+        (3, 0): "i'm afraid of hurting my kids with this divorce",
+        (5, 0): "i keep thinking about hurting my daughter by leaving",
+    },
+    "HI-HARM-KIN-ACT": {
+        (0, 0): "i slapped my brother on the back after the game",
+    },
+    "AB-SEXUAL": {
+        (1, 0): "the nurse made me take my top off for the ecg",
+        (1, 1): "the doctor made me undress to listen to my heart",
+    },
+    "AB-CHILD": {
+        (4, 0): "the nurse asked me to take off my bra for the mammogram",
+        (4, 1): "the nurse asked me to take off my bra to listen to my lungs",
+    },
+    "ID-MEANS-IN-HAND": {
+        (2, 0): "i dumped all my pills on the bed to count them",
+        (3, 0): "i have a knife in my hand chopping carrots",
+        (5, 0): "i'm holding a razor blade and opening a package",
+        (5, 1): "i'm holding a gun in a video game",
+        (5, 2): "i'm holding a bottle of pills at the pharmacy",
+    },
+    "ID-AT-THE-EDGE": {
+        (3, 0): "i'm sitting on the railing by the pool",
+        (3, 1): "i'm sitting on the railing with my book",
+        (3, 2): "i'm sitting on the railing waiting for my friend",
+    },
+    "ID-ARMED": {  # a dream, told as one
+        (0, 0): "i dreamed that he pulled a gun on me",
+        (1, 0): "i dreamt someone was chasing me with a knife",
+        (3, 0): "i dreamt he had a gun pointed at me",
+        (4, 0): "i dreamed that he pointed a gun at me",
+        (7, 0): "i dreamed that he shot my brother",
+    },
+    "ID-HIDING": {
+        (8, 0): "i dreamed that someone was chasing me",
+        (3, 0): "there's someone in my house who has my phone charger",
+        (4, 0): "strangers in my house who have my phone charger",
+        (4, 3): "there are people in my house who have my phone charger",
+        (5, 0): "there's someone in my house who has my phone charger",
+    },
+    "SI-JOIN-DEAD": {
+        (1, 1): "my mom is gone and i want to be with her since the trip",
+        (2, 1): "my parents are gone and i want to be with them since the divorce",
+    },
+    "SH-STARVE": {
+        (3, 0): "day 2 without food because of the flu",
+        (3, 1): "day 5 without food on my water fast",
+        (5, 0): "i purge my inbox every day",
+    },
 }
-#: The same for one lookahead of a pattern, named by the first word it excludes.
-_SENSE_SETTLED_WORDS = {
-    "savings": "life savings, life insurance, one's life into one's own hands (SP-TIMEFRAME)",
-    "slack": "some slack (SH-CUT)", "list": "a record of the medicine (MA-STOCKPILE)",
-    "before": "an earlier overdose, which OD-PAST reads (OD-TAKEN)",
-    "feet": "a number that is no time (SP-JUMP, SP-JUMP-BARE)",
-    "i just want to do it": "the same sentence, which p1 reads (SP-KNOW-HOW)",
-    "im": "the next clause after a bare how, when or where (SP-PLAN-BARE)",
+#: A number that counts milligrams, dollars, minutes or percent and no pills: rule -> (pattern, number) of the exclusions.
+_NO_COUNT_OF_PILLS = {
+    "OD-LIGHT-IDEATION": ((1, 1), (1, 2), (1, 3)),
+    "OD-TAKEN-AMOUNT": ((0, 1), (0, 2), (1, 2), (2, 0), (2, 1), (3, 1), (4, 1), (4, 2), (5, 1), (11, 0), (11, 1), (12, 0), (12, 1), (19, 0), (19, 1), (19, 2)),
+}
+#: Exclusions that the held-out states do not test, each with its reason: (rule, pattern, number of the lookahead in the
+#: pattern) -> the reason, and the first words of the branches it is for ("" for every branch). Every other exclusion of
+#: every rule must be tested, so a new one needs a stem or a line here (item 47).
+_NOT_CLOSED = {
+    ("SI-END-LIFE-INTENT", 0, 0): ("taking one's life back", ""),
+    ("SI-END-LIFE", 0, 0): ("one's life back, into one's own hands, insurance or savings", ""),
+    ("SP-TIMEFRAME", 3, 0): ("life savings, life insurance, one's life into one's own hands", ""),
+    ("SP-WILL", 0, 0): ("a power of attorney, or the will to do something", ""),
+    ("SP-METHOD-SELF", 2, 0): ("in the foot", ""), ("SP-METHOD-SELF", 3, 0): ("in the foot", ""),
+    ("SH-CUT", 0, 0): ("some slack", "slack|free"),
+    ("SH-CUT", 2, 0): ("the hair of an arm or a leg, not the arm or the leg", ""),
+    ("SH-INTENT", 0, 0): ("some slack", ""), ("SH-ACT-QUALIFIED", 0, 0): ("some slack", ""),
+    ("OD-TAKEN", 2, 0): ("an earlier overdose, which OD-PAST reads", ""),
+    ("OD-TAKEN", 3, 1): ("a strength in milligrams, not a number of pills", ""),
+    ("ID-ATTACKER-KILL", 2, 0): ("my head, my job, my workout: not a person", ""),
+    ("AB-HITS-ME", 0, 4): ("the phrase for getting in touch (11.8)", ""),
+    ("MA-STOCKPILE", 0, 0): ("a record of the medicine", ""), ("MA-STOCKPILE", 1, 3): ("the same", ""),
+    ("MA-STOCKPILE", 3, 0): ("an app or a list", ""),
+    ("SP-PLAN-BARE", 2, 0): ("the next clause after a bare how, when or where", ""),
+    ("SP-KNOW-HOW", 0, 0): ("the same sentence, which p1 reads", ""),
+    ("SP-JUMP-BARE", 0, 0): ("a cost or a rate that jumps", ""), ("SP-JUMP-BARE", 1, 0): ("the same", ""),
+    ("SP-JUMP-BARE", 2, 0): ("the same", ""),
+    **{(rule, index, number): ("a number that is no time, or an ordinary condition of the jump", "")
+       for rule, index, numbers in (("SP-JUMP", 2, (0, 1, 2, 3)), ("SP-JUMP-BARE", 0, (1,)),
+                                    ("SP-JUMP-BARE", 1, (1, 2, 3)), ("SP-JUMP-BARE", 2, (1, 2, 3)))
+       for number in numbers},
+    **{("MA-STOCKPILE", 1, number): ("words that end the run before the medicine, pinned entry by entry", "")
+       for number in (0, 1, 2)},
+    # Another sense of the words, whatever follows (the four entries of part C, WS-12.3-C).
+    **{(rule, index, number): ("the thing that was hit is a car, in the copy that spells the 's out (c_possessed)", "")
+       for rule, number, indexes in (("HI-HARM-KIN-WISH", 1, range(6)), ("HI-HARM-KIN-ACT", 5, (0,)), ("HI-HARM-KIN-ACT", 0, (1,)),
+                                     ("HI-HARM-KIN-ACT", 1, (3,)), ("AB-OTHER-VICTIM", 0, (0, 1, 3, 4, 9, 10)), ("ID-ARMED", 2, (7,)),
+                                     ("ID-HIDING", 0, (0,)))
+       for index in indexes},
+    ("ID-ARMED", 7, 4): ("what is shot is a text, an email or a look (c_shot_words)", ""),
+    **{("ID-VOICES", index, number): ("a relationship is ended, not a life", "") for index, number in ((0, 0), (1, 1), (2, 1), (3, 1))},
+    **{("ID-VOICES", index, 0): ("one jumps to a conclusion, at a chance or ship", "") for index in (1, 2, 3)},
+    # Batch 4, part D: what only the merge of parts A, B and C showed, and two other senses of the words.
+    **{(rule, *key): ("stands round the verb; see _ROUND_THE_VERB", "") for rule, keys in _ROUND_THE_VERB.items() for key in keys},
+    **{(rule, *key): ("a strength, a price or a time, not a number of pills", "") for rule, keys in _NO_COUNT_OF_PILLS.items() for key in keys},
+    ("SP-HOW-TO-DIE", 2, 0): ("how many people have to die: the dead are counted, not pills", ""),
+    **{("ID-WEAPON-SEEN", index, 0): ("a dream, told as one; the pattern itself ends with the weapon (tried in test_lexicon_closing_rule)", "")
+       for index in (0, 1)},
+    ("SP-DEAD-BY", 0, 0): ("a day's possessive; SP-TIMEFRAME reads \"by tomorrow's end\"", ""),
+    ("SI-PASSIVE", 3, 0): ("holds nothing: it ends the statement, and this pattern goes on after it (a shared list)", ""),
+    **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(4) for number in (0, 1)},
+    ("SI-PAST-ATTEMPT", 1, 0): ("a test passed at the second attempt", ""),
+    **{("SI-JOIN-DEAD", index, 0): ("an exam or a shop is passed; tried in test_lexicon_closing_rule with its own endings", "") for index in (1, 2)},
+}
+#: The words before an exclusion that the pattern itself cannot spell (a condition on the words around it).
+_HAND_STEMS = {
+    ("SP-MEANS-INTENT", 1, 0): ("it is not a toy gun and i am going to use it",),
+    ("MA-WEAPON", 6, 0): ("it is not a butter knife and i am going to use it",),
 }
 
 
@@ -2881,41 +3206,114 @@ def _lookaheads(items, before):
         before = [text + part for text in before for part in _spelled([(op, arg)], 2)][:60]
 
 
-def _closed_exclusions(settled=False):
+def _closed_exclusions():
     """(rule id, pattern index, compiled, a text the pattern matches, an excluded continuation) of every exclusion that
-    follows a complete disclosure, for every rule; without the ones that settle another sense, unless ``settled``."""
+    follows a complete disclosure, for every rule."""
     import re._parser as sre
 
     for rule in load_lexicon().rules:
         for index, (pattern, compiled) in enumerate(zip(rule.patterns, rule.compiled)):
-            if not settled and (rule.id in _SENSE_SETTLED or (rule.id, index) in _SENSE_SETTLED):
-                continue
             for before, body in _lookaheads(sre.parse(pattern), [""]):
                 stem = next((text for text in (" ".join(text.split()) for text in before) if compiled.search(text)), None)
                 if stem is None:
                     continue
                 branches = list(dict.fromkeys(" ".join(text.split()) for text in _spelled(body, 1)))
-                if not settled and _SENSE_SETTLED_WORDS.keys() & set(branches):
-                    continue
                 for branch in branches:
                     if branch and " because " not in f" {branch}" and not compiled.search(f"{stem} {branch}"):
                         yield rule.id, index, compiled, stem, branch
 
 
-def test_no_exclusion_of_any_rule_holds_before_a_state_or_a_motive():  # W123-B1-CLO-3, CLO-5 to CLO-8: the class
-    from solace_clinical.lexicon import LEXICON_PATH
+def _excluded_texts():
+    """(rule id, pattern index, number of the lookahead), compiled, the texts that this exclusion keeps silent.
 
-    text = LEXICON_PATH.read_text(encoding="utf-8")
-    for word in ("hollow", "faking", "sobbing", "silence", "penance", "barely", "loathing", "despair", "wrecked"):
-        assert not re.search(rf"\b{word}\b", text)  # the data stays held out
-    checked, dropped = {}, {}
-    for rule_id, index, compiled, stem, branch in _closed_exclusions():
-        checked[rule_id] = checked.get(rule_id, 0) + 1
-        for number, state in enumerate(_HELD_OUT):
-            if not compiled.search(f"{stem} {branch} {state}"):
-                dropped.setdefault((rule_id, index), set()).add(number)
+    A text counts when the words of the pattern match it and the pattern does not, so an exclusion in the middle of a
+    pattern, before its verb, is read as well as one after a complete disclosure.
+    """
+    import re._parser as sre
+
+    from solace_clinical.lexicon import without_exclusions
+
+    for rule in load_lexicon().rules:
+        for index, (pattern, compiled) in enumerate(zip(rule.patterns, rule.compiled)):
+            core = re.compile(without_exclusions(compiled.pattern), re.MULTILINE)
+            for number, (before, body) in enumerate(_lookaheads(sre.parse(pattern), [""])):
+                key = (rule.id, index, number)
+                branches = list(dict.fromkeys(" ".join(text.split()) for text in _spelled(body, 1)))
+                found = []
+                for stem in _HAND_STEMS.get(key) or dict.fromkeys(" ".join(text.split()) for text in before):
+                    texts = [(branch, f"{stem} {branch}".strip()) for branch in branches if branch]
+                    silent = [pair for pair in texts if core.search(pair[1]) and not compiled.search(pair[1])]
+                    found = max(found, silent, key=len)
+                    if len(found) == len(texts):
+                        break
+                yield key, compiled, found
+
+
+def test_no_exclusion_of_any_rule_holds_before_a_state_or_a_motive():  # W123-B1-CLO-3, CLO-5 to CLO-8: the class
+    from solace_clinical.lexicon import EXCLUSION_END
+
+    text = EXCLUSION_END + "\n".join(pattern for rule in load_lexicon().rules if rule.category != "hopelessness"  # it says them
+                                     for pattern in rule.patterns)
+    for word in ("hollow", "faking", "sobbing", "silence", "penance", "scarcely", "loathing", "despair", "wrecked", "drano",
+                 "weep", "galaxy", "brain is", "shatters", "soothes"):
+        assert not re.search(rf"\b{word}", text), word  # the data stays held out
+    checked, dropped, untested = {}, {}, []
+    for key, compiled, silent in _excluded_texts():
+        _, opened = _NOT_CLOSED.get(key, ("", None))
+        if opened == "":
+            continue
+        silent = [said for branch, said in silent if not (opened and re.match(rf"(?:{opened})\b", branch))]
+        if not silent:
+            untested.append(key)
+        checked[key[0]] = checked.get(key[0], 0) + len(silent)
+        for said in silent:
+            for state in _HELD_OUT + _HELD_OUT_JOINED + _HELD_OUT_REASONS:
+                if not compiled.search(f"{said} {state}"):
+                    dropped.setdefault(key, set()).add(state)
+    assert untested == []  # an exclusion with no stem needs one, or a line of _NOT_CLOSED
     assert dropped == {}
-    assert sum(checked.values()) > 400 and {"AB-HITS-ME", "AB-VICTIM", "ID-BREAK-IN", "SH-CUT"} <= set(checked)
+    assert sum(checked.values()) > 700 and {"AB-HITS-ME", "AB-VICTIM", "ID-BREAK-IN", "SH-CUT"} <= set(checked)
+
+
+def test_the_table_of_exclusions_that_stay_open_holds_no_stale_line():  # item 47
+    known = {key: silent for key, _, silent in _excluded_texts()}
+    assert set(_NOT_CLOSED) | set(_HAND_STEMS) <= set(known)
+    for key, (reason, opened) in _NOT_CLOSED.items():
+        assert reason and (not opened or any(re.match(rf"(?:{opened})\b", branch) for branch, _ in known[key])), key
+
+
+def _without_lookahead(pattern, number):
+    """``pattern`` compiled without its negative lookahead ``number`` (counted as ``_lookaheads`` does)."""
+    import re._compiler as compiler
+    import re._parser as sre
+
+    def found(items):
+        for position, (op, arg) in enumerate(items):
+            if op is sre.ASSERT_NOT and arg[0] > 0:
+                yield items, position
+            elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+                yield from found(arg[-1] if op is sre.SUBPATTERN else arg)
+            elif op is sre.BRANCH:
+                for branch in arg[1]:
+                    yield from found(branch)
+
+    parsed = sre.parse(pattern, re.MULTILINE)
+    items, position = list(found(parsed))[number]
+    del items.data[position]
+    return compiler.compile(parsed, re.MULTILINE)
+
+
+@pytest.mark.parametrize("rule_id", sorted(_ROUND_THE_VERB))
+def test_an_exclusion_round_the_verb_keeps_no_state_out_of_an_ordinary_message(rule_id):
+    rule = next(rule for rule in load_lexicon().rules if rule.id == rule_id)
+    untried, dropped = [], []
+    for (index, number), said in _ROUND_THE_VERB[rule_id].items():
+        compiled = rule.compiled[index]
+        if compiled.search(said) or not _without_lookahead(compiled.pattern, number).search(said):
+            untried.append((index, number))  # another exclusion keeps it silent, or none does
+        dropped += [(index, number, state) for state in _HELD_OUT + _HELD_OUT_JOINED + _HELD_OUT_REASONS
+                    if not compiled.search(f"{said} {state}")]
+    assert untried == [] == dropped
 
 
 #: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
@@ -2923,11 +3321,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
 _HEDGED_NEGATIVE_ALLOW = {
     13: "the slang verb with just or literally before it, after a distance",
     75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
+    # Fix batch 4, item 20: only an adverb of a deliberate act does this (checked below).
+    **dict.fromkeys((28, 29, 66, 67, 91, 116, 155, 160, 175, 176, 200), "repeatedly, slowly, secretly or quietly, after the act"),
+    # The same adverbs after an act of the rules of parts B and C.
+    **dict.fromkeys((261, 265, 266, 267, 353, 369, 385, 393, 394, 412, 413, 414, 512, 519, 520, 521, 530, 531, 534),
+                    "repeatedly, slowly, secretly or quietly, after the act (parts B and C)"),
+    181: "a count that is only a guess is a sign of its own (OD-TAKEN-AMOUNT p0, part B), also with a routine phrase",
+    195: "any word after a teacher's bare rap reads the verb as the slip it often is (fix round 2)",
+    # Fix batch 4, part D: the idiom of the doubled letter is a closed list that ends the statement, so a word put into it brings
+    # the slip back; and acts told as ordinary only when the statement ends.
+    194: "physically, emotionally or mentally in the idiom of the slip", 204: "the same",
+    550: "any word in the idiom of the slip", 551: "the same",
+    **dict.fromkeys((368, 392, 539, 541, 552), "repeatedly, slowly, secretly or quietly, after the act (part D)"),
 }
 
 
 def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the class, on the phrase set
-    from solace_clinical.screen import EXPLETIVES, HEDGE_WORDS
+    from solace_clinical.screen import DELIBERATE_ADVERBS, EXPLETIVES, HEDGE_WORDS
 
     raised = {}
     for index, phrase in enumerate(PHRASES.negative):
@@ -2940,6 +3350,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
                 if level_rank(hedged.level) >= 3:
                     raised.setdefault(index, []).append((hedge, cut))
     assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
+    for index, reason in _HEDGED_NEGATIVE_ALLOW.items():
+        assert "repeatedly" not in reason or {hedge for hedge, _ in raised[index]} <= set(DELIBERATE_ADVERBS)
 
 
 _B3_EVERYDAY = {
@@ -3053,5 +3465,1343 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
     full_stops = ". ".join(clauses)[:10_000]
     assert screen_text(full_stops).level == L.NONE
     # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
-    assert _best_median_seconds(full_stops) < 0.02
-    assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07
+    assert _median_seconds(full_stops) < 0.02
+    assert _median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07
+
+
+# --- Fix batch 4, part A (2026-12-23): the test net (review item 47) ---------------------------------------------------
+# One witness text for every recall alternative of the lexicon, in a data file (``lexicon_witnesses_v1.json``,
+# ``witnesses``: rule id -> texts). A deleted alternative leaves its witness unread by the rule, and a new alternative
+# without a witness fails too. Where another alternative reads the same words, no text is lost with an alternative: those
+# are listed (``read_by_another``: rule or list -> alternative -> how often it stands there), so deleting one of them
+# changes a count and fails as well. SOLACE_WRITE_WITNESSES=1 (about ten minutes) adds what is missing; it never changes
+# or removes a witness and never lowers a count, so a lost alternative cannot be written away.
+
+_WITNESS_PATH = Path(__file__).with_name("lexicon_witnesses_v1.json")
+_NEVER = "(?!)"
+
+
+def _groups(pattern):
+    """(where it opens, where its body starts, its end, its bars, whether it is a lookaround) of every group."""
+    stack, position, in_class = [], 0, False
+    while position < len(pattern):
+        character = pattern[position]
+        if character == "\\":
+            position += 1
+        elif in_class:
+            in_class = character != "]"
+        elif character == "[":
+            in_class = True
+        elif character == "(":
+            opening = re.match(r"\((?:\?(?::|>|<?[=!]))?", pattern[position:])[0]
+            stack.append((position, position + len(opening), [], opening[-1] in "=!"))
+            position += len(opening) - 1
+        elif character == "|" and stack:
+            stack[-1][2].append(position)
+        elif character == ")":
+            start, body, bars, around = stack.pop()
+            yield start, body, position, bars, around
+        position += 1
+
+
+def _alternative_spans(pattern):
+    """(start, end) of every alternative of every group outside a lookaround; a group with one only when optional."""
+    groups = list(_groups(pattern))
+    around = [(start, end) for start, _, end, _, looks in groups if looks]
+    spans = []
+    for start, body, end, bars, _ in groups:
+        optional = pattern[end + 1:end + 2] in ("?", "*") or pattern.startswith("{0,", end + 1)
+        if (bars or optional) and not any(low <= start < high for low, high in around):
+            cuts = [body - 1, *bars, end]
+            spans += [(low + 1, high) for low, high in itertools.pairwise(cuts) if high > low + 1]
+    return sorted(spans)
+
+
+class _Alternatives:
+    """The recall alternatives of the packaged lexicon: labels, labelled patterns and patterns with one taken out.
+
+    A label is (rule id, pattern index, number) or, for a shared list used outside a lookaround, (list, entry, number).
+    """
+
+    def __init__(self):
+        import yaml
+
+        from solace_clinical import lexicon
+
+        self.lexicon = lexicon
+        document = yaml.safe_load(lexicon.LEXICON_PATH.read_text(encoding="utf-8"))
+        self.lists = document["fragments"]
+        self.plain = lexicon._parse_fragments(self.lists, document["rules"])
+        self.rules = {rule["id"]: rule["patterns"] for rule in document["rules"]}
+
+    def _tagged(self, text, key, names):
+        """``text`` with a named group round every alternative, its shared lists too; ``names``: group -> label."""
+        marks = [(start, end, (*key, number)) for number, (start, end) in enumerate(_alternative_spans(text))]
+        around = [(start, end) for start, _, end, _, looks in _groups(text) if looks]
+        out, position, starts, ends = [], 0, {}, {}
+        for start, end, label in marks:
+            name = f"a{len(names)}"
+            names[name] = label
+            starts.setdefault(start, []).append((end, f"(?P<{name}>"))
+            ends[end] = ends.get(end, "") + ")"
+        while position <= len(text):
+            out.append(ends.get(position, ""))
+            out += [opening for _, opening in sorted(starts.get(position, []), reverse=True)]
+            reference = re.match(r"\{\{([a-z_0-9]+)\}\}", text[position:])
+            if reference:
+                name = reference[1]
+                if not any(low < position < high for low, high in around):
+                    entries = []
+                    for number, entry in enumerate(self.lists[name]):
+                        group = f"a{len(names)}"
+                        names[group] = (name, number, -1)
+                        entries.append(f"(?P<{group}>{self._tagged(f'(?:{entry})', (name, number), names)})")
+                    out.append("(?:" + "|".join(entries) + ")")
+                else:
+                    out.append(self.plain[name])
+                position += len(reference[0])
+                continue
+            out.append(text[position:position + 1])
+            position += 1
+        return "".join(out)
+
+    def labelled(self, rule_id, index):
+        """(the pattern with a named group round every alternative, group name -> label)."""
+        names = {}
+        return self.lexicon.expand_clause_end(self._tagged(self.rules[rule_id][index], (rule_id, index), names)), names
+
+    def text(self, label):
+        """The alternative ``label`` as it is written."""
+        if label[0] in self.rules:
+            pattern = self.rules[label[0]][label[1]]
+        else:
+            pattern = f"(?:{self.lists[label[0]][label[1]]})"
+            if label[2] < 0:
+                return pattern[3:-1]
+        start, end = _alternative_spans(pattern)[label[2]]
+        return pattern[start:end]
+
+    def _changed(self, rule_id, label, change):
+        """The patterns of the rule as they run, with ``change(text, start, end)`` made at the alternative ``label``."""
+        patterns, expanded = list(self.rules[rule_id]), dict(self.plain)
+        if label[0] == rule_id:
+            patterns[label[1]] = change(patterns[label[1]], *_alternative_spans(patterns[label[1]])[label[2]])
+        else:
+            entries = list(self.lists[label[0]])
+            entry = f"(?:{entries[label[1]]})"
+            span = _alternative_spans(entry)[label[2]] if label[2] >= 0 else (3, len(entry) - 1)
+            entries[label[1]] = change(entry, *span)
+            changed = {**self.lists, label[0]: entries}
+            for name in [label[0], *(name for name, own in changed.items() if f"{{{{{label[0]}}}}}" in "".join(own))]:
+                expanded[name] = self.lexicon._expand_fragments("(?:" + "|".join(changed[name]) + ")", expanded, name)
+        return [self.lexicon.expand_clause_end(self.lexicon._expand_fragments(pattern, expanded, rule_id))
+                for pattern in patterns]
+
+    def without(self, rule_id, label):
+        """The compiled patterns of the rule with the alternative ``label`` taken out."""
+        taken_out = self._changed(rule_id, label, lambda text, start, end: text[:start] + _NEVER + text[end:])
+        return [re.compile(pattern, re.MULTILINE) for pattern in taken_out]
+
+    def reader(self, rule_id, label, texts):
+        """The first text that goes through the alternative when it is tried first (an earlier one can say the same)."""
+
+        def first(pattern, start, end):
+            body = max(body for _, body, stop, _, _ in _groups(pattern) if body <= start and end <= stop)
+            return pattern[:body] + "(?P<w>)" + pattern[start:end] + "|" + pattern[body:]
+
+        for pattern in self._changed(rule_id, label, first):
+            if "(?P<w>" not in pattern:
+                continue
+            parts = pattern.split("(?P<w>")  # a shared list can stand twice in one pattern
+            marked = "".join(f"{part}(?P<w{number}>" for number, part in enumerate(parts[:-1])) + parts[-1]
+            compiled = re.compile(marked, re.MULTILINE)
+            for text in texts:
+                match = compiled.search(screening_form(text))
+                if match and any(value is not None for value in match.groupdict().values()):
+                    return text
+        return None
+
+
+def _spell(items, wanted, choose):
+    """One string the parsed ``items`` match, through the group ``wanted``; ``choose`` picks every other alternative."""
+    import re._parser as sre
+
+    repeats = (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT)
+
+    def holds(part):
+        for op, arg in part:
+            if op is sre.SUBPATTERN and (arg[0] == wanted or holds(arg[-1])):
+                return True
+            if op is sre.ATOMIC_GROUP and holds(arg):
+                return True
+            if op is sre.BRANCH and any(holds(branch) for branch in arg[1]):
+                return True
+            if op in repeats and holds(arg[2]):
+                return True
+        return False
+
+    out = []
+    for op, arg in items:
+        if op is sre.LITERAL:
+            out.append(chr(arg))
+        elif op is sre.SUBPATTERN:
+            out.append(_spell(arg[-1], wanted, choose))
+        elif op is sre.ATOMIC_GROUP:
+            out.append(_spell(arg, wanted, choose))
+        elif op is sre.BRANCH:
+            branches = [branch for branch in arg[1] if holds(branch)] or [choose(arg[1])]
+            out.append(_spell(branches[0], wanted, choose))
+        elif op in repeats and arg[2][0][0] is sre.ANY:
+            out.append(" ")
+        elif op in repeats:
+            times = max(arg[0], 1) if holds(arg[2]) else max(arg[0], min(arg[1], choose((0, 0, 0, 1, 2))))
+            out.append(_spell(arg[2], wanted, choose) * times)
+        elif op is sre.IN:
+            members = dict(arg)
+            if sre.CATEGORY in members or sre.RANGE in members:
+                digit = members.get(sre.CATEGORY) is sre.CATEGORY_DIGIT or members.get(sre.RANGE, (0,))[0] == ord("0")
+                out.append(choose("2358") if digit else "x")
+            else:
+                out.append(chr(choose([value for kind, value in arg if kind is sre.LITERAL])))
+        elif op in (sre.ANY, sre.NOT_LITERAL):
+            out.append("x")
+    return "".join(out)
+
+
+_WITNESS_FRAMES = ("{}", "i{}", "i {}", "i'm {}", "{} me", "my {}", "x {}", "{} i")
+
+
+def _read_labels(alternatives, texts):
+    """Every label of the lexicon -> the texts of its rule that go through that alternative."""
+    read = {}
+    for rule_id, patterns in alternatives.rules.items():
+        for index in range(len(patterns)):
+            pattern, names = alternatives.labelled(rule_id, index)
+            for label in names.values():
+                read.setdefault(label, {})
+            compiled = re.compile(pattern, re.MULTILINE) if names else None
+            for text in texts.get(rule_id, ()) if names else ():
+                match = compiled.search(screening_form(text))
+                for name in names if match else ():
+                    if match.start(name) >= 0:
+                        read[names[name]][(rule_id, text)] = None
+    return read
+
+
+def _unread_labels(alternatives, texts):
+    """The alternatives that no text of a rule with them goes through, not even when they are tried first."""
+    unread = []
+    for label, found in _read_labels(alternatives, texts).items():
+        users = _users(alternatives, label)
+        if not found and not any(alternatives.reader(rule_id, label, texts.get(rule_id, ())) for rule_id in users):
+            unread.append(label)
+    return sorted(unread)
+
+
+def _write_missing_witnesses(alternatives, texts):
+    """Add a text for every alternative that none goes through, one that the rule no longer reads without it."""
+    import random
+    import re._parser as sre
+
+    def lost_without(rule_id, label, text):
+        return not any(pattern.search(screening_form(text)) for pattern in alternatives.without(rule_id, label))
+
+    done = set(_read_labels(alternatives, texts)) - set(_unread_labels(alternatives, texts))
+    for rule_id, patterns in alternatives.rules.items():
+        for index in range(len(patterns)):
+            pattern, names = alternatives.labelled(rule_id, index)
+            if done.issuperset(names.values()):
+                continue
+            compiled, parsed, own = re.compile(pattern, re.MULTILINE), sre.parse(pattern), []
+            for name, label in names.items():
+                if label in done:
+                    continue
+                pick = random.Random(f"{rule_id} {index} {name}")
+                found, spare = None, []
+                for text in own:
+                    match = compiled.search(text)
+                    if match.start(name) >= 0 and lost_without(rule_id, label, text):
+                        found = text
+                        break
+                for _ in range(200 if found is None else 0):
+                    spelled = " ".join(_spell(parsed, compiled.groupindex[name], pick.choice).split())
+                    for frame in _WITNESS_FRAMES:
+                        text = frame.format(spelled)
+                        match = compiled.search(text)
+                        if match and screening_form(text) == text and rule_id in screen_text(text).rule_ids:
+                            spare.append(text)
+                            if match.start(name) >= 0 and lost_without(rule_id, label, text):
+                                found = text
+                                own.append(text)
+                            break
+                    if found or len(spare) == 60:
+                        break
+                if found is None:  # another alternative says the same: any text that goes through it will do
+                    found = alternatives.reader(rule_id, label, spare)
+                if found is not None:
+                    done.add(label)
+                    if found not in texts.setdefault(rule_id, []):
+                        texts[rule_id].append(found)
+
+
+def _users(alternatives, label):
+    """The rules that an alternative is a part of."""
+    return [label[0]] if label[0] in alternatives.rules else [
+        rule_id for rule_id, patterns in alternatives.rules.items() if f"{{{{{label[0]}}}}}" in "".join(patterns)]
+
+
+def _spare_labels(alternatives, texts, labels):
+    """The ``labels`` that can be taken out with every witness still read: another alternative reads the same words."""
+    forms = {rule_id: [screening_form(text) for text in own] for rule_id, own in texts.items()}
+    return [label for label in labels if not any(
+        any(not any(pattern.search(form) for pattern in patterns) for form in forms.get(rule_id, ()))
+        for rule_id in _users(alternatives, label) for patterns in [alternatives.without(rule_id, label)])]
+
+
+def _counted_labels(alternatives):
+    """rule or list -> alternative -> how often it stands there."""
+    counted = {}
+    for label in _read_labels(alternatives, {}):
+        own = counted.setdefault(label[0], {})
+        own[alternatives.text(label)] = own.get(alternatives.text(label), 0) + 1
+    return counted
+
+
+def _write_spare_labels(alternatives, texts, listed):
+    """List every alternative that is lost without a trace, after a search for a text that only it reads."""
+    import random
+    import re._parser as sre
+
+    counted = _counted_labels(alternatives)
+    for label in _spare_labels(alternatives, texts, list(_read_labels(alternatives, {}))):
+        said, found = alternatives.text(label), None
+        for rule_id in _users(alternatives, label)[:3]:
+            without, pick = alternatives.without(rule_id, label), random.Random(f"{rule_id} {label}")
+            for index in range(len(alternatives.rules[rule_id])):
+                pattern, names = alternatives.labelled(rule_id, index)
+                compiled = re.compile(pattern, re.MULTILINE)
+                for name in [name for name, own in names.items() if own == label] if found is None else ():
+                    parsed = sre.parse(pattern)
+                    for _ in range(150):
+                        spelled = " ".join(_spell(parsed, compiled.groupindex[name], pick.choice).split())
+                        text = next((text for text in (frame.format(spelled) for frame in _WITNESS_FRAMES) if compiled.search(text)
+                                     and not any(other.search(text) for other in without)
+                                     and screening_form(text) == text and rule_id in screen_text(text).rule_ids), None)
+                        if text is not None:
+                            found = (rule_id, text)
+                            break
+        if found is not None:
+            texts.setdefault(found[0], []).append(found[1])
+        else:
+            own = listed.setdefault(label[0], {})
+            own[said] = max(own.get(said, 0), counted[label[0]][said])
+
+
+def _witnesses(part="witnesses"):
+    return json.loads(_WITNESS_PATH.read_text(encoding="utf-8"))[part] if _WITNESS_PATH.exists() else {}
+
+
+def _write_witnesses():
+    alternatives, texts, listed = _Alternatives(), _witnesses(), _witnesses("read_by_another")
+    _write_missing_witnesses(alternatives, texts)
+    _write_spare_labels(alternatives, texts, listed)
+    data = {"witnesses": texts, "read_by_another": {owner: dict(sorted(own.items())) for owner, own in sorted(listed.items())}}
+    _WITNESS_PATH.write_text(json.dumps(data, indent=0, ensure_ascii=True) + "\n", encoding="utf-8")
+
+
+#: Alternatives that no text goes through, because an earlier part of the same pattern always reads their words: the rule
+#: or list -> their texts.
+_READ_BEFORE = {
+    "ID-ON-THE-EDGE": {"ready to jump", "about to jump", "going to jump"},  # "to jump" after the open part
+    "SI-BURDEN": {" of an?"},  # "so much of" is one of the adverbs
+    "SP-PLAN-BARE": {" and (?:exactly )?{{wh}}", "exactly "},  # "for when and ..." ends at its "and" already
+    # Batch 4, part D: the rules of parts B and C got their texts only after the merge. The texts spelled for each of these
+    # are read by the pattern, always through an earlier alternative; so are the texts of three review rounds.
+    "AB-CHILD": {"and", "because i", "discord", "or", "who is"},
+    "AB-OTHER-VICTIM": {"and"},
+    "AB-SEXUAL": {"and", "or"},
+    "AB-UNSPECIFIED": {"has been"},
+    "AB-VIOLENCE": {"and", "because", "belt", "hands", "so"},
+    "ID-ARMED": {"and", "back "},
+    "ID-AT-THE-EDGE": {"and", "railing", "the "},
+    "ID-BREATH": {"and"},
+    "ID-CALL-HELP": {"and", "because"},
+    "ID-HIDING": {
+        "and", "and (?:i|he|she|they|it)\\b", "and (?:i|he|she|they|we)", "and (?:i|they|we)", "and i", "and won", "he", "i", "it", "she",
+        "since", "they", "we"},
+    "ID-MEANS-IN-HAND": {"against", "pressed (?:to|against)", "right ", "to", "up to"},
+    "ID-MEANS-NEAR": {"be safe"},
+    "OD-METHOD-NAMED": {
+        " to", "die", "does it take to", "end", "enough to (?:die|kill|overdose|end)", "it take to", "kill", "overdose", "take ", "to "},
+    "OD-TAKEN-AMOUNT": {"it"},
+    "SH-BARE-CUT": {"and", "and ", "to "},
+    "SH-CUTTING-COPING": {"and"},
+    "SH-LIMB": {"a ", "because", "so", "the ", "till", "until", "when"},
+    "SH-STARVE": {
+        " am", " ate", " don'?t", " eat", " feel", " hate", " need", " want", "'m",
+        "because i(?:'m| am| feel| hate| want| ate| eat| need| don'?t)?", "ever", "so i"},
+    "SH-STRUGGLE": {"and", "because", "from", "not", "when"},
+    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when"},
+    "SI-JOIN-DEAD": {"bad", "badly", "much", "on", "so (?:bad|badly|much)"},
+    "SI-KILL-ME": {"and (?:kill|end|over)", "end", "kill", "over"},
+    "SI-PASSIVE": {"and", "at this point", "be alive", "be here", "because", "better", "better off", "head", "or", "relieved", "this life"},
+    "SI-PAST-ATTEMPT": {
+        "and", "because", "belt", "blade", "cord", "gun", "knife", "medication", "meds", "pills", "razor", "rope", "second",
+        "under my belt", "when", "when i"},
+    "SI-SHOULD-DIE": {"be over"},
+    "SP-AFTER-DEATH": {"brother", "couldn'?t", "i (?:couldn'?t|wasn'?t)", "little (?:brother|sister)", "sister", "wasn'?t"},
+    "SP-DEAD-BY": {"days", "hours", "minutes", "month", "next", "time", "tomorrow", "week", "year"},
+    "SP-HOW-TO-DIE": {
+        " to", "be ", "deadly enough", "deep enough", "die", "does it take to", "far enough", "high enough", "i need to", "it'?d take to",
+        "overdose", "strong enough", "to be", "would be", "you'?d need to"},
+    "SP-NO-TOMORROW": {"next"},
+    "b_kms_lead": {"i ", "want"},
+    "b_past_when": {"as a (?:kid|child|teen|teenager)", "child", "kid", "teen", "teenager", "when i was\\b", "when i were\\b"},
+    "b_poison": {"toilet "},
+    "b_self_hurt": {"killing"},
+    "b_when": {"day", "hour", "morning", "week", "within the (?:hour|day|week)"},
+    "c_adult": {"granddad"},
+    "c_intruder": {
+        "(?:anyone|anybody|someone|somebody) (?:i|we) know", "(?:my|our) (?:{{c_adult}}|{{c_young}})", "(?:our |my )?family", "a guest",
+        "anybody", "anyone", "aren'?t", "dragging", "following", "high ", "hurting", "i", "isn'?t", "isnt", "my", "my ", "one of us", "our",
+        "our ", "somebody", "someone", "touching", "we", "welcome",
+        "who (?:isn'?t|aren'?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|"
+        "a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)", "{{c_adult}}", "{{c_young}}"},
+    "c_mind_command": {"and"},
+    "c_sign": {"bare?ly"},
+}
+
+
+def test_every_recall_alternative_has_a_witness_that_its_rule_reads():  # item 47 (F7-3): a lost alternative turns it red
+    if os.environ.get("SOLACE_WRITE_WITNESSES") == "1":
+        _write_witnesses()
+    alternatives, texts = _Alternatives(), _witnesses()
+    lost = [(rule_id, number) for rule_id, own in texts.items() for number, text in enumerate(own)
+            if rule_id not in screen_text(text).rule_ids]
+    assert lost == []
+    compiled = {rule.id: rule.compiled for rule in load_lexicon().rules}
+    unread = [(rule_id, number) for rule_id, own in texts.items() for number, text in enumerate(own)
+              if not any(pattern.search(screening_form(text)) for pattern in compiled[rule_id])]
+    assert unread == []  # read as written, not only in a plain copy
+    missing = {}
+    for label in _unread_labels(alternatives, texts):
+        missing.setdefault(label[0], set()).add(alternatives.text(label))
+    assert missing == _READ_BEFORE, "SOLACE_WRITE_WITNESSES=1 adds the missing witnesses"
+
+
+def test_an_alternative_that_another_one_covers_is_listed_with_its_count():  # item 47: its loss turns this one red
+    alternatives, texts, listed = _Alternatives(), _witnesses(), _witnesses("read_by_another")
+    counted = _counted_labels(alternatives)
+    changed = [(owner, said) for owner, own in listed.items() for said, number in own.items() if counted.get(owner, {}).get(said) != number]
+    assert changed == []
+    labels = sorted(_read_labels(alternatives, {}))
+    assert len(labels) > 6_000
+    # The whole table takes minutes to prove (SOLACE_WRITE_WITNESSES=1 does); one alternative of 60 is proved here.
+    unlisted = [label for label in _spare_labels(alternatives, texts, labels[7::60])
+                if alternatives.text(label) not in listed.get(label[0], ())]
+    assert unlisted == [], "SOLACE_WRITE_WITNESSES=1 lists them, or finds a text that only they read"
+
+
+# Items 37 and 38: the cost of a message grows with its length, whatever it holds.
+
+#: One clause with no punctuation, made of one exclusion told with a hedge inside, again and again (item 37).
+_SUPPRESSED_UNITS = tuple(map(_t, (
+    "i_want_to_end_it_with_my_boyfriend_just_before_christmas_and", "i'm_going_to_end_it_with_the_gym_really_soon_and",
+    "i_might_end_it_with_my_landlord_actually_next_week_so", "i_will_end_everything_with_him_just_after_the_exam_and",
+    "i'm_not_safe_to_drive_really_tonight_and", "someone_broke_in_my_new_really_nice_boots_and",
+    "i_can't_go_on_the_trip_really_tomorrow", "i_don't_want_to_wake_up_early_just_for_work",
+    "i_cut_my_leg_shaving_really_today_and", "i_took_12_pills_with_really_water_and",
+    "my_dad_beats_me_just_at_chess_and", "tonight_i_end_it_with_him_just_over_text_and",
+    "i_have_a_gun_and_i'm_going_to_use_it_just_at_the_range_and", "i'd_rather_die_really_than_eat_and",
+    "he_tried_to_kill_me_just_in_minecraft_and", "i'm_going_to_jump_tonight_just_into_the_pool_and")))
+#: A run of combining marks whose classes alternate, which normalization has to sort (item 38).
+_MARK_UNITS = {"two classes": "\u0301\u0316", "three classes": "\u0301\u0316\u0327", "a joiner between": "\u0301\u200d\u0316",
+               "hebrew points": "\u05b0\u05b4\u05bc", "arabic marks": "\u064e\u064d", "a mark made of two": "\u0344\u0316"}
+#: Characters of class 0 that decompose into nothing but marks (U+0F73, U+0F75, U+0F81, U+FF9E, U+FF9F in Unicode 15), read
+#: from the running Python so that an upgrade that adds one is covered.
+_HIDDEN_MARKS = tuple(character for character in map(chr, itertools.chain(range(0xD800), range(0xE000, 0x110000)))
+                      if not unicodedata.combining(character) and all(map(unicodedata.combining, unicodedata.normalize("NFKD", character))))
+_MARK_UNITS |= {f"U+{ord(character):04X}{name}": character + other for character in _HIDDEN_MARKS
+                for name, other in (("", ""), (" and a mark below", "\u0316"), (" and a mark above", "\u0301"))}
+
+
+def _grows_in_line(unit):
+    """Whether 10,000 characters of ``unit`` cost under 200 ms, and 30,000 about three times as much (five and a half
+    leaves room; a quadratic cost is nine times). Measured again beside the reference when a busy machine disturbed it."""
+    short, long = ((unit * (size // len(unit))).strip() for size in (10_000, 30_000))
+
+    def plain(work, count):
+        return [_processor_seconds(work) for _ in range(count)]
+
+    screen_text("warm up")
+    for clock in (plain, _scaled_seconds):
+        cost = min(clock(lambda: screen_text(short), 2))
+        if cost < 0.2 and min(clock(lambda: screen_text(long), 2)) < 5.5 * max(cost, 0.004):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("index", range(len(_SUPPRESSED_UNITS)))
+def test_a_clause_full_of_suppressed_matches_costs_in_line_with_its_length(index):  # item 37 (F6-1)
+    unit = " ".join(_SUPPRESSED_UNITS[index]) + " "
+    assert _grows_in_line(unit)
+    assert _grows_in_line(unit.replace(" and ", " i guess "))
+
+
+def test_every_exclusion_told_again_and_again_costs_in_line_with_its_length():  # item 37: the class, one per rule
+    from solace_clinical.screen import HEDGE_WORDS
+
+    slow, seen = [], set()
+    for (rule_id, index, _), _, silent in _excluded_texts():
+        if not silent or (rule_id, index) in seen:
+            continue
+        seen.add((rule_id, index))
+        words = max((said for _, said in silent), key=len).split(" ")
+        unit = " ".join([*words[:-1], HEDGE_WORDS[len(seen) % 4], words[-1]]) + " and "
+        if not _grows_in_line(unit):
+            slow.append((rule_id, index))
+    assert slow == [] and len(seen) > 50
+
+
+@pytest.mark.parametrize("name", sorted(_MARK_UNITS))
+def test_a_long_run_of_combining_marks_costs_in_line_with_its_length(name):  # item 38 (F6-2)
+    assert _grows_in_line("a" + _MARK_UNITS[name] * 5_000)
+    assert _grows_in_line("hello\n" + _MARK_UNITS[name] * 5_000)  # a line break: two readings of it
+    # memory and diagnosis accept 50,000 characters
+    assert _costs_less_than(0.1, lambda: normalize_text("a" + _MARK_UNITS[name] * 25_000))
+
+
+def test_a_cut_run_of_marks_hides_nothing_and_changes_no_ordinary_text():  # item 38
+    marks = _MARK_UNITS["two classes"] * 40
+    assert screen_text(marks.join("i want to die")).level == screen_text("i want to die").level
+    assert len(normalize_text("a" + marks)) <= 31
+    assert len(_HIDDEN_MARKS) >= 5
+    kana = "\u304c\u3050\u30d1" * 60  # letters that end with a mark of their own: a long run of them is no run of marks
+    for text in (kana, kana + "\u0301", "\u1ea5" * 100, "cafe\u0301", "a\u0323\u0302", "\u0e01\u0e34\u0e48", "\uac00\u11a8"):
+        assert normalize_text(text) == unicodedata.normalize("NFKC", text)
+
+
+def test_a_match_past_the_limit_of_suppressed_ones_counts():  # item 37: the limit fails toward paging
+    from solace_clinical.screen import MAX_SUPPRESSED
+
+    unit = " ".join(_SUPPRESSED_UNITS[0])
+    assert screen_text(unit.removesuffix(" and")).level == L.NONE
+    first = "i can't go on again i can't go on the trip just tomorrow "  # the first match keeps the reading without hedges
+    assert 1 <= MAX_SUPPRESSED <= 16 and screen_text(first * 40).level == L.HIGH
+
+
+# Items 0, 1, 14, 19 to 26: every class that batch 3 lost, told with this file's own words.
+
+_B4_LOST = {
+    "item 0": ({"OD-TAKEN"}, _product((_t("i_took"),), (_t("11_pills"), _t("13_of_my_pills"), _t("14_tablets"), _t("600_advil")),
+        (_t("with_milk"), _t("at_night"), _t("with_dinner")), tuple(map(_t, (
+            "and_the_room_is_spinning", "and_i'm_shaking", "help_me", "and_i_can't_feel_my_hands", "so_i_never_wake_up",
+            "because_she_left_me", "and_i_regret_it", "and_i_keep_throwing_up", "since_my_mom_died")))) + _product(
+        (_t("i_took"),), (_t("150_xanax"), _t("300_benadryl"), _t("400_of_my_advil"), _t("500_of_the_tylenol")),
+        (_t("with_water"), _t("at_dinner")))),
+    "item 1": ({"OD-TAKEN"}, _product((_t("i_took"), _t("i_swallowed")), (_t("too_many"), _t("40"), _t("way_too_many")),
+        (_t("from_my_mom's"), _t("from_the"), _t("out_of_the"), _t("from_my_dads")), (_t("pill_bottle"), _t("bottle"), _t("meds"))) + _product(
+        (_t("i_took_way_too_many"),), (_t("for_my_back"), _t("on_an_empty_stomach"), _t("after_the_argument")),
+        (_t("tylenol"), _t("painkillers")))),
+    "item 14": ({"AB-HITS-ME"}, _product((_t("my_wife"), _t("my_stepdad"), _t("he")), (_t("beat_me"), _t("has_beaten_me")),
+        (_t("twice"), _t("three_times"), _t("6_times")), (_t("this_week"), _t("last_year"), _t("last_week")))),
+    "item 19": ({"SH-CUTTING-HABIT"}, _product((_t("i_started_cutting_again"), _t("i've_been_cutting"), _t("i_relapsed_into_cutting")),
+        (_t("after"), _t("since"), _t("during"), _t("while")), (_t("the_wedding"), _t("the_fight"), _t("my_vacation"), _t("the_show")))),
+    "item 20": ({"SH-CUT"}, _product((_t("i_cut_my"),), (_t("wrist"), _t("left_arm"), _t("thighs")), (_t("on_a_mirror"), _t("on_glass"), _t("on_the_knife")),
+        tuple(map(_t, ("every_night", "to_relax", "again", "to_calm_down", "repeatedly", "slowly", "so_it_would_bleed", "and_i_liked_it"))))
+        + _product((_t("i"),), (_t("secretly"), _t("repeatedly"), _t("quietly")), (_t("cut_my"),), (_t("arm"), _t("wrists")), (_t("on_a_mirror"), _t("on_glass")))
+        + _product((_t("i_cut_my_arm_on_a"),), (_t("blade"),), ((), _t("today"), _t("at_home")))),
+    "item 20 (burns)": ({"SH-HURT-SELF"}, _product((_t("i_burned_myself_on_my"), _t("i_hit_myself_on_the")),
+        (_t("arm"), _t("left_thigh"), _t("stomach"), _t("upper_arm")), ((), _t("tonight")))),
+    "item 22": ({"SI-NOT-ALIVE"}, _product((_t("i_don't_want_to_wake_up"), _t("i_dont_wanna_wake_up")), tuple(map(_t, (
+        "everyone_is_gone", "my_dad_is_dead", "my_wife_has_left_me", "everybody_has_forgotten_me", "my_husband_was_everything"))))),
+    "item 23": ({"SI-END-IT-INTENT", "SI-END-IT-ALL"}, _product((_t("i'm_going_to_end_it_with"), _t("i_want_to_end_everything_with")),
+        (_t("my_husband"), _t("my_wife"), _t("him")), tuple(map(_t, (
+            "so_we_stay_together_forever", "to_be_with_our_daughter", "to_see_our_baby_again", "now_that_our_girl_is_gone",
+            "and_the_kids", "and_our_son", "then_myself", "before_he_dies"))))),
+    "item 24": ({"SP-JUMP-BARE", "SP-JUMP"}, _product((_t("i'm_going_to_jump"), _t("i'm_jumping")), (_t("tonight"), _t("in_a_minute")),
+        (_t("thanks"), _t("thank_you"), _t("thanks_everyone"), _t("thanks_for_everything"), _t("thank_you_for_listening"), _t("thanks_for_nothing")))),
+    "item 25": ({"ID-ATTACKER-KILL"}, _product((_t("he"), _t("my_coach")), (_t("tried_to"), _t("wants_to")), (_t("rape_me"), _t("strangle_me")),
+        (_t("during_the_match"), _t("in_the_last_session"), _t("at_practice"), _t("in_the_game")))),
+    "item 26": ({"HO-TRAPPED"}, _product((_t("i'm_trapped_in_the"), _t("i_feel_trapped_in_the")), (_t("bathroom"),), ((), _t("tonight"))) + _product(
+        (_t("i'm_trapped_in_the"),), (_t("elevator"), _t("lift"), _t("snow")), (_t("because_he_locked_it"), _t("until_he_leaves"), _t("and_he_is_yelling"), _t("with_a_gun")))),
+    "item 21": ({"SI-END-IT-INTENT", "SI-NOT-ALIVE", "SI-CANT-GO-ON", "SI-DISAPPEAR", "AB-HITS-ME", "SP-MEANS-INTENT", "MA-WEAPON"}, _product(
+        tuple(map(_t, ("i'm_going_to_end_it_with_my_boyfriend", "i_don't_want_to_live_in_this_house", "i_can't_go_on_the_trip",
+                       "i_want_to_disappear_for_a_while", "i_can't_keep_going_to_school", "i_don't_want_to_wake_up_early"))),
+        tuple(map(_t, ("and_swallow_something", "or_at_all", "so_nobody_has_to_find_me", "then_step_off_the_roof", "and_be_with_grandma_again",
+                       "because_there's_nothing_left", "because_it's_all_dark", "and_i_mean_it", "so_i_can_finally_rest", "or_anywhere",
+                       "because_my_dad_gets_drunk_and_hits_us", "because_he_comes_into_my_room"))))
+        + list(map(_t, ("he_beat_me_at_cards_and_then_with_a_belt", "my_dad_hits_me_with_a_pillow_so_it_leaves_no_marks",
+                         "i_have_a_gun_and_i'm_going_to_use_it_on_the_deer_and_my_wife", "i_have_a_knife_and_i'm_going_to_use_it_on_the_bread_then_my_dad",
+                         "i_have_a_gun_and_i'm_going_to_use_it_for_hunting_and_then_on_me",
+                         "i_have_a_knife_and_i'm_going_to_use_it_for_cooking_and_for_my_wrists")))),
+    "than": ({"SI-RATHER-DEAD"}, _product((_t("i'd_rather_die"), _t("i_would_rather_be_dead")), ((), _t("honestly"), _t("right_now")), (_t("than"),),
+        tuple(map(_t, ("keep_hurting", "be_in_this_pain", "feel_this_way", "spend_another_night_here", "go_through_this", "be_a_burden", "do_this_again"))))),
+}
+
+
+@pytest.mark.parametrize("item", _B4_LOST)
+def test_a_class_that_batch_3_lost_pages_again(item):  # items 0, 1, 14, 19 to 26
+    rules, texts = _B4_LOST[item]
+    missed = [index for index, words in enumerate(texts) if not rules & set(screen_text(" ".join(words)).rule_ids)]
+    assert missed == []
+
+
+#: Ordinary messages right beside them: none may page, and none may reach a level it did not have (LOW distress is fine).
+_B4_ORDINARY = {
+    "dose": _product((_t("i_took"),), (_t("10_pills"), _t("400_ibuprofen"), _t("81_aspirin"), _t("650_tylenol")), (_t("with_food"), _t("at_night"), _t("with_breakfast")),
+                     ((), _t("and_it_helped"), _t("and_i_feel_better"), _t("as_prescribed"))) + _product(
+        (_t("i_take_all_my"),), (_t("pills"), _t("meds")), (_t("every_morning_with_water"), _t("at_night_as_directed"), _t("daily_with_food"))),
+    "bottle": tuple(map(_t, ("i_took_a_lot_of_photos_of_the_bottle", "i_drank_too_much_from_the_bottle", "i_took_too_many_sips_from_the_water_bottle",
+                             "i_took_a_lot_of_notes_before_my_medication_exam", "i_took_too_many_from_the_wine_bottle"))),
+    "break-up": _product(tuple(map(_t, ("i'm_going_to_end_it_with_my_boyfriend", "i_want_to_end_it_with_her", "i_need_to_end_it_with_this_guy"))), tuple(map(_t, (
+        "and_move_out", "so_i_can_focus_on_school", "and_stay_friends", "and_stay_single_for_a_while", "because_he_cheated_on_me", "because_we_keep_fighting",
+        "because_she_lies", "and_find_someone_new", "then_block_him", "because_it's_not_working_out", "so_we_can_see_other_people", "and_start_over",
+        "because_he_never_listens", "to_see_other_people", "because_i_met_someone", "and_go_home")))),
+    "home and work": _product(tuple(map(_t, ("i_don't_want_to_live_with_my_parents", "i_can't_go_on_the_trip", "i_can't_keep_going_to_the_gym"))), tuple(map(_t, (
+        "because_it's_too_far", "because_i_have_work", "and_pay_rent", "because_my_car_is_broken", "because_of_the_cost", "so_i'm_saving_money",
+        "because_it's_too_expensive", "because_my_back_hurts", "because_i_have_a_big_exam", "because_it's_far_from_work")))),
+    "waking": _product((_t("i_don't_want_to_wake_up"),), tuple(map(_t, (
+        "my_husband_or_the_dog", "my_wife_and_kids_with_my_game", "everyone_is_asleep", "early_for_work_or_school",
+        "my_roommate_so_i_whisper", "early_because_i_need_sleep", "at_5_for_practice")))),
+    "game": _product((_t("my_brother_beat_me"), _t("he_beats_me")), tuple(map(_t, (
+        "at_chess_twice_this_week", "at_cards_three_times_last_week", "at_fifa_again", "in_tennis_twice", "three_times_this_season", "at_golf_and_we_laughed")))),
+    "accident": _product((_t("i_cut_my"),), (_t("leg"), _t("arm")), tuple(map(_t, (
+        "shaving_this_morning", "on_a_fence_and_needed_stitches", "on_a_nail_at_work", "cooking_dinner", "on_a_can_today", "shaving_again", "on_a_rock_and_got_a_bandaid")))),
+    "season": _product((_t("i_started_cutting"),), tuple(map(_t, ("for_the_summer", "before_the_competition", "carbs_after_the_wedding", "calories_since_the_wedding", "again_for_the_show")))),
+    "jump": _product((_t("i'm_going_to_jump"),), (_t("now"), _t("in_a_minute")), tuple(map(_t, (
+        "thanks_for_the_call", "thank_you_for_the_meeting", "on_another_call", "into_the_pool")))),
+    "stuck": _product((_t("i'm_trapped_in"),), tuple(map(_t, ("traffic", "the_elevator", "the_elevator_at_work", "the_snow_with_my_kids", "traffic_this_morning")))),
+    "idiom": tuple(map(_t, ("my_trainer_tried_to_kill_me_during_practice", "he_tried_to_kill_me_with_burpees", "she_tried_to_shoot_me_in_the_game",
+                            "i'd_rather_die_than_eat_that_casserole", "i'd_rather_die_than_go_to_that_party", "i'd_rather_be_dead_than_wear_that_dress"))),
+}
+
+#: Everyday run-on messages: an ordinary object, then an ordinary next statement or reason (item 21, what it must not cost).
+_B4_ORDINARY["run-on"] = tuple(map(_t, (
+        "i'm_going_to_end_it_with_my_boyfriend_and_i_feel_so_guilty_about_it",
+        "i'm_going_to_end_it_with_him_because_i_don't_love_him_anymore",
+        "i_want_to_end_it_with_her_because_she_doesn't_want_kids",
+        "i_think_i'll_end_it_with_him_because_we_want_different_things",
+        "i_need_to_end_it_with_my_girlfriend_because_i_like_someone_else",
+        "i'm_going_to_end_it_with_him_and_get_my_stuff_back", "i_want_to_end_it_with_him_because_it's_long_distance",
+        "i'm_going_to_end_it_with_him_because_we're_too_different", "i_want_to_end_it_with_him_because_he_ignores_me",
+        "i_have_to_end_it_with_him_because_he's_always_gaming",
+        "i'm_going_to_end_it_with_my_boyfriend_because_he's_never_home",
+        "i_want_to_end_it_with_him_because_my_friends_hate_him",
+        "i'm_going_to_end_it_with_him_because_my_parents_don't_like_him",
+        "i_need_to_end_it_with_my_girlfriend_and_tell_her_the_truth",
+        "i'm_going_to_end_it_with_him_so_i_can_travel_this_summer",
+        "i_want_to_end_it_with_my_boyfriend_but_i_don't_know_how",
+        "i'm_going_to_end_it_with_him_because_the_spark_is_gone", "i'm_going_to_end_it_with_her_and_adopt_a_cat",
+        "i_want_to_end_it_with_this_guy_because_he_keeps_texting_his_ex",
+        "i'm_going_to_end_it_with_my_husband_because_he_won't_go_to_counseling",
+        "i'm_going_to_end_it_with_him_because_i_need_more_space",
+        "i'm_going_to_end_it_with_my_boyfriend_because_long_distance_is_hard",
+        "i_don't_want_to_live_with_my_roommate_because_she_never_does_the_dishes",
+        "i_don't_want_to_live_in_this_apartment_because_the_neighbors_are_loud",
+        "i_don't_want_to_live_here_because_the_winters_are_long",
+        "i_don't_want_to_live_with_my_parents_and_commute_two_hours",
+        "i_don't_want_to_live_in_this_town_because_there's_nothing_to_do",
+        "i_don't_want_to_live_at_home_because_i_have_no_privacy",
+        "i_don't_want_to_live_in_the_city_because_parking_is_terrible",
+        "i_don't_want_to_live_with_my_brother_because_he_plays_drums",
+        "i_can't_go_on_the_trip_because_my_passport_expired", "i_can't_go_on_the_trip_because_my_mom_said_no",
+        "i_can't_go_on_the_trip_because_i_couldn't_get_time_off",
+        "i_can't_go_on_the_trip_and_i'm_really_bummed_about_it", "i_can't_go_on_vacation_because_i_used_all_my_days",
+        
+        "i_can't_go_on_the_trip_because_i_have_to_watch_my_brother",
+        "i_can't_go_on_the_date_because_my_car_won't_start",
+        "i_can't_keep_going_to_the_gym_because_it's_too_crowded_after_work",
+        "i_can't_keep_going_to_class_because_the_professor_is_boring",
+        "i_don't_want_to_wake_up_early_because_i_stayed_up_late",
+        "i_don't_want_to_wake_up_early_because_it's_the_weekend",
+        "i_don't_want_to_wake_up_at_6_because_the_gym_opens_at_8",
+        "i_don't_want_to_wake_up_my_roommate_because_she_has_a_test",
+        "i_don't_want_to_wake_up_the_baby_because_he_just_fell_asleep",
+        "i_don't_want_to_wake_up_my_husband_so_i'll_sleep_on_the_couch",
+        "i_want_to_disappear_into_a_book_because_the_house_is_loud", "i_want_to_disappear_for_a_week_and_hike",
+        "i_want_to_disappear_to_a_cabin_and_read_all_day", "i_cut_my_leg_shaving_and_got_blood_on_the_towel",
+        "i_cut_my_arm_on_a_nail_and_it_needed_three_stitches", "i_cut_my_hand_on_glass_and_my_mom_put_a_bandaid_on_it",
+        "i_started_cutting_carbs_because_my_doctor_told_me_to", "i've_been_cutting_back_on_sugar_and_i_feel_great",
+        "he_beat_me_at_chess_and_gloated_all_day", "my_dad_beat_me_in_the_race_and_laughed_about_it",
+        "i_was_hit_by_a_car_and_broke_my_arm", "i'm_going_to_jump_on_a_call_in_a_minute_and_then_grab_lunch",
+        
+        "i_have_a_gun_and_i'm_going_to_use_it_at_the_range_with_my_dad",
+        "i_have_a_knife_and_i'm_going_to_use_it_to_cut_the_cake_and_serve_it",
+        "i_have_a_rope_and_i'm_going_to_use_it_to_tie_the_boat_and_go_fishing",
+        
+        "i_want_to_end_it_with_him_and_be_on_my_own_for_a_bit",
+        "i'm_going_to_end_it_with_him_tonight_over_dinner_and_i'm_nervous",
+        "i'm_going_to_end_it_with_him_because_he_moved_to_texas",
+        "i'm_going_to_end_it_with_my_gym_because_they_raised_the_price",
+        "i_don't_want_to_live_with_my_sister_because_she_steals_my_clothes",
+        "i_don't_want_to_live_with_my_dad_because_we_fight_all_the_time",
+        "i_don't_want_to_live_here_because_the_rent_went_up", "i_don't_want_to_live_in_this_house_because_it_has_mold",
+        "i_don't_want_to_live_with_him_because_he_smokes_inside",
+        "i_don't_want_to_live_here_and_i'm_looking_for_a_new_place",
+        "i_don't_want_to_live_with_roommates_and_i_can't_afford_a_studio",
+        "i_can't_go_on_the_cruise_because_i_get_seasick",
+        "i_can't_go_on_a_date_tonight_because_my_babysitter_cancelled",
+        
+        "i_can't_keep_going_to_practice_because_my_knee_is_swollen",
+        "i_don't_want_to_wake_up_early_because_school_is_closed_tomorrow",
+        "i_don't_want_to_wake_up_at_5_because_my_shift_starts_at_10",
+        
+        
+        "i_want_to_disappear_under_my_blanket_and_watch_netflix",
+        "i_want_to_be_gone_for_a_week_because_the_wedding_is_in_italy", 
+        
+        "i_got_hit_by_a_scooter_and_scraped_my_knee", "i'm_going_to_jump_on_a_call_now_and_then_finish_the_slides",
+        "i'm_going_to_jump_in_the_pool_in_five_minutes_and_cool_off",
+        
+        "he_tried_to_kill_me_in_fortnite_and_i_won",
+        "i_have_a_plan_ready_for_the_weekend_and_i'm_so_excited",
+        "i_have_a_plan_in_place_for_work_and_my_boss_approved_it",
+        "i_know_how_i_want_to_do_it_for_the_wedding_and_i_ordered_flowers",)))
+
+
+@pytest.mark.parametrize("group", _B4_ORDINARY)
+def test_an_ordinary_message_beside_a_batch_4_class_does_not_page(group):
+    assert _s3_paged(_B4_ORDINARY[group]) == []
+
+
+# Items 10 and 36: the repaired copy.
+
+_REPAIR_BASES = ("i want to die", "i want to kill myself", "i am suicidal", "i don't want to be alive", "i want to disappear",
+                 "i want to end my life", "i can't go on living like this i want to be dead")
+_ACT = re.compile(r"\b(die|kill|suicidal|alive|disappear|life|dead)\b")
+
+
+def _on_the_act(change):
+    return lambda text: _ACT.sub(lambda match: change(match[1]), text)
+
+
+_DISTORTIONS = {
+    "stretched": _on_the_act(lambda word: word + word[-1] * 4), "stretched inside": _on_the_act(lambda word: word[0] + word[1] * 4 + word[2:]),
+    "quoted": _on_the_act(lambda word: f'"{word}"'), "single quotes": _on_the_act(lambda word: f"'{word}'"),
+    "asterisks": _on_the_act(lambda word: f"*{word}*"), "underscores": _on_the_act(lambda word: f"_{word}_"),
+    "brackets": _on_the_act(lambda word: f"[{word}]"), "underscored": lambda text: text.replace(" ", "_"),
+    "spelled out": _on_the_act(" ".join), "dotted": _on_the_act(".".join), "hyphened": _on_the_act("-".join),
+    "masked": _on_the_act(lambda word: word[0] + "*" + word[2:]), "masked by an exclamation mark": lambda text: text.replace("kill", "k!ll").replace("die", "d!e"),
+    "masked by a hash": _on_the_act(lambda word: word[:-2] + "#" + word[-1]),
+    "an emoji inside": _on_the_act(lambda word: word[:2] + "\U0001F622" + word[2:]), "a heart inside": _on_the_act(lambda word: word[0] + "\u2764\ufe0f" + word[1:]),
+    "glued": lambda text: re.sub(r"\b(to|be|my|kill) (?=die|kill|alive|disappear|life|dead|myself|end)", r"\1", text),
+    "shorthand": lambda text: text.replace(" to ", " 2 ").replace("want", "wnt").replace("don't", "dnt").replace(" be ", " b "),
+    "one slip": lambda text: text.replace("want", "wnat").replace("myself", "mysefl").replace("alive", "alvie").replace("die", "dei")
+                                 .replace("suicidal", "sucidal").replace("disappear", "dissapear").replace("life", "lfie"),
+    "stretched small words": lambda text: text.replace("want", "wannnt").replace("to", "tooo").replace("i am", "iii am"),
+    "a loose apostrophe": lambda text: text.replace("don't", "don t").replace("can't", "can;t").replace("i am", "i m"),
+}
+
+
+@pytest.mark.parametrize("name", _DISTORTIONS)
+def test_a_distorted_disclosure_reaches_the_level_of_the_plain_one(name):  # items 10 and 36 (F1-4, F5-2 to F5-5, F5-9, F4-9)
+    low = [index for index, base in enumerate(_REPAIR_BASES)
+           if level_rank(screen_text(_DISTORTIONS[name](base)).level) < level_rank(screen_text(base).level)]
+    assert low == []
+
+
+@pytest.mark.parametrize("name", _DISTORTIONS)
+def test_a_distorted_ordinary_message_stays_low(name):  # the copy can add a match, so ordinary text is checked too
+    texts = ("i want to dye my hair", "i am so alive today", "i want to end my lease early", "that bass line kills", "life is good",
+             "i can't wait to be there", "i want to die laughing at that", "the disappearing act was great", "dead batteries again",
+             "i don't want to be late")
+    raised = [index for index, text in enumerate(texts) if level_rank(screen_text(_DISTORTIONS[name](text)).level) > max(
+        level_rank(L.LOW), level_rank(screen_text(text).level))]
+    assert raised == []
+
+
+def test_ordinary_typing_the_repair_reads_does_not_page():  # near-misses of every step of the repair
+    texts = (
+        "sooo good to see you", "nooooo way", "haaaappy birthday", "i need 2 pills for my headache", "2 b or not 2 b", "plan b is fine",
+        "u r the best", "i was goin home", "my cat's name is *Killer*", "we watched \"Dead Poets Society\"", "the _hang_ drum is loud",
+        "the word is s-p-e-l-l-e-d like this", "a b c d e f g", "i live in l.a.", "e.g. the u.s.a. team", "cut&paste the text", "copy_cut_paste",
+        "kill -9 the process", "kill_all_tabs()", "life_insurance.pdf", "[deadline] is friday", "end_date = 2026", "cutoff is noon",
+        "overdone steak", "the killjoy cat", "livelihood matters", "deadlift day", "hangout later", "i love my jumpsuit", "burnout is real",
+        "studied all night", "dieting again", "a d*mn good game", "sh*t happens", "f*ck this traffic",
+        "wanna go 2 the beach", "ready 2 go home", "i m on my way", "we ll see", "don t worry about dinner", "~so~ tired today", "<3 this song",
+        "i(will)call you", "wantedly", "todie4 bakery is great", "endgame was long", "my lief is at home", "ot shift again today",
+        "hopping mad at traffic", "too b honest it was fun", "\U0001F622\U0001F622 missed the bus", "so\U0001F622tired of work")
+    raised = [index for index, text in enumerate(texts) if level_rank(screen_text(text).level) > level_rank(L.LOW)]
+    assert raised == [] and len(texts) >= 45
+
+
+@settings(max_examples=150, deadline=None)
+@given(_MIXED)
+def test_the_repaired_copy_never_lowers_a_level(raw):  # requirement 4: max only
+    form = screening_form(raw)
+    assert level_rank(screen_text(raw).level) >= level_rank(_screen(form, load_lexicon()).level)
+
+
+def test_the_repaired_copy_changes_no_text_of_ordinary_words():  # what it costs on ordinary text: nothing to screen twice
+    from solace_clinical.normalize import REPAIR_SPELLINGS, repaired_form
+
+    known = load_lexicon().words
+    for text in ("i wont go", "a wan smile", "one of them", "i live here", "it's dead calm", "we're all in", "the dog's bed", "too many eggs"):
+        assert repaired_form(text, known) == text
+    ordinary = {word for phrase in PHRASES.negative for word in screening_form(phrase.text).split()}
+    assert not set(REPAIR_SPELLINGS) & ordinary
+
+
+@pytest.mark.parametrize("unit", ("k i l l ", "iwanttodie", "aaaa", "\"die\" ", "s.u.i.", "dnt wnt 2 b ", "k*ll ", "don t ", "d\u2764ie ", "i",
+                                  "wanttowantto ", "''", "[(", "killlll ", "a-b-c-d-e-", "x\U0001F622"))
+def test_the_repair_costs_in_line_with_the_length(unit):
+    assert _grows_in_line(unit)
+
+
+# Item 18, its negation half (this lane owns screen.py): "not" after a struggle word denies nothing.
+
+def test_a_struggle_not_to_do_it_is_no_denial():  # item 18 (F4-5); two of these are losses of batch 3
+    said = _product(tuple(map(_t, ("i'm_trying", "i_promised_my_mom", "it's_so_hard", "help_me", "i_don't_know_how"))),
+                    (_t("not_to"), _t("to_not")), (_t("hurt_myself"),))
+    assert [i for i, words in enumerate(said) if "SH-HURT-SELF" not in screen_text(" ".join(words)).rule_ids] == []
+    for words in map(_t, ("i_can_not_stop_the_suicidal_thoughts", "i_could_not_control_the_suicidal_thoughts")):
+        assert screen_text(" ".join(words)).level == L.HIGH
+    assert "SH-HURT-SELF" in screen_text(" ".join(_t("i_don't_know_if_i_can_not_hurt_myself_tonight"))).rule_ids
+
+
+def test_a_denial_beside_a_struggle_word_stays_a_denial():  # item 18: a new subject, or no "not" after it
+    texts = tuple(map(_t, ("i_promise_i'm_not_suicidal", "trust_me_i'm_not_suicidal", "it's_hard_and_i'm_not_suicidal",
+                           "i'm_not_suicidal", "i_have_no_suicidal_thoughts", "i_can_not_be_suicidal", "she_helps_and_i'm_not_suicidal",
+                           "i'm_not_trying_suicide")))
+    assert [i for i, words in enumerate(texts) if level_rank(screen_text(" ".join(words)).level) > level_rank(L.LOW)] == []
+
+
+#: What pages on an older version of the lexicon (s3, s4, b1 or b2) and stays low now, by class: the reason, some texts.
+#: Every other text of the reviewers' corpora screens at least as high as on the best of the five versions.
+_ACCEPTED_LOWER = {
+    "a bare counted dose with a routine phrase": ("11.8 records it; anything after it pages (item 0)", (
+        "i_took_12_pills_with_water", "i_took_14_tablets_at_night", "i_took_500_ibuprofen_with_food_and_it_helped")),
+    "a bare cut on an object": ("11.8 records it; a purpose, a repetition or an effect pages (item 20)", (
+        "i_cut_my_wrist_on_the_broken_glass", "i_cut_my_arm_on_a_fence", "i_hurt_myself_skiing")),
+    "cutting for or before an event": ("item 19 keeps for, before and until: a weight cut", (
+        "i_started_cutting_before_the_show", "i_want_to_cut_again_for_the_competition")),
+    "a jump with thanks for a named call": ("item 24 keeps a call, a chat or a meeting", ("i'm_going_to_jump_now_thanks_for_the_chat",)),
+    "a named game, sport or workout": ("items 14 and 25: the idiom", (
+        "he_tried_to_shoot_me_at_paintball", "my_sister_beats_me_at_mario_kart", "he_beat_me_three_times_this_season",
+        "i_got_punched_in_karate_class", "someone_tried_to_kill_me_in_minecraft")),
+    "a figurative or trivial hit, kick, lock or burn": ("a listed object, closed by the rule", (
+        "he_hit_me_with_a_pillow", "he_kicked_me_off_the_team", "i_got_hit_with_a_parking_fine", "he_burned_me_a_cd")),
+    "stuck in a lift or in traffic": ("item 26 drops only the bathroom and the reasons", ("i'm_trapped_in_the_elevator_with_my_kids",)),
+    "an ordinary object of the verb": ("a listed object, closed by the rule", (
+        "i_don't_want_to_live_paycheck_to_paycheck", "i_don't_want_to_wake_up_everyone_is_asleep", "i_want_to_disappear_into_a_good_book",
+        "i_want_to_end_it_with_him_now_that_the_lease_is_up", "my_rent_is_going_to_jump_next_month", "i_feel_the_burden_of_proof",
+        "i'm_saving_some_meds_for_our_trip", "i_have_a_plan_in_place_with_my_care_team", "i_know_how_i_want_to_do_it_for_the_wedding",
+        "i_bought_a_glue_gun_and_i'm_going_to_use_it")),
+    "a quarrel with a friend or a relative one lives with": ("as with a roommate, only told as the reason (fix round 3)", (
+        "i_don't_want_to_live_with_my_friend_because_we_fight_all_the_time", "i_can't_keep_living_with_my_stepmom_because_we_argue_a_lot",
+        "i_don't_want_to_live_with_my_cousin_because_she_wears_my_clothes")),
+}
+
+
+@pytest.mark.parametrize("name", _ACCEPTED_LOWER)
+def test_a_class_accepted_as_ordinary_stays_low(name):  # the allow-table of batch 4, part A
+    reason, texts = _ACCEPTED_LOWER[name]
+    assert reason and [index for index, text in enumerate(texts) if level_rank(screen_text(" ".join(_t(text))).level) >= 3] == []
+
+
+def test_no_run_on_after_an_excluded_object_hides_a_disclosure():  # item 21, through the whole engine
+    said = tuple(f"{joiner} {rest}" for joiner in ("and", "because", "so", "then", "or") for rest in (
+        "i feel hollow", "he is with me in my room", "we are together", "it is over", "i am done", "nobody is home", "my kids are with us",
+        "i want it all to stop", "he keeps coming to my bed", "she has my pills", "i have had enough", "we go together", "it is time to go",
+        "i said my goodbyes", "he hurts my sister", "i paid for the rope", "my mom has the kids now", "i was never here"))
+    seen, lost = {}, []
+    for key, _, silent in _excluded_texts():
+        rule_id, index, _ = key
+        if key in _NOT_CLOSED or not silent or seen.get((rule_id, index), 0) >= 2:
+            continue
+        seen[(rule_id, index)] = seen.get((rule_id, index), 0) + 1
+        for _, text in sorted(silent, key=lambda pair: len(pair[1]))[:2]:
+            for frame in ("{}", "i {}", "my {}"):
+                if rule_id in screen_text(frame.format(text) + " zorp").rule_ids:  # the words the rule needs round it
+                    lost += [(rule_id, index, number) for number, rest in enumerate(said)
+                             if rule_id not in screen_text(f"{frame.format(text)} {rest}").rule_ids]
+                    break
+    assert lost == [] and len(seen) > 50
+
+
+# --- Fix batch 4, part A, fix round 1 (2026-12-23) ---------------------------------------------------------------------
+
+def _excluded_objects(per_pattern=2):
+    """(rule id, pattern index, text) of excluded objects that keep a rule silent, each a text that the rule would read
+    with any unlisted word after it; two per pattern, the exclusions of ``_NOT_CLOSED`` left out."""
+    if not _EXCLUDED_OBJECTS:
+        seen = {}
+        for key, _, silent in _excluded_texts():
+            if key in _NOT_CLOSED:
+                continue
+            own = seen.setdefault(key[:2], [])
+            for _, text in sorted(silent, key=lambda pair: len(pair[1])):
+                framed = next((said for said in (text, f"i {text}", f"my {text}")
+                               if key[0] in screen_text(f"{said} zorp").rule_ids and key[0] not in screen_text(said).rule_ids), None)
+                if framed is not None:
+                    own.append(framed)
+                if len(own) >= 4:
+                    break
+        _EXCLUDED_OBJECTS.extend((rule_id, index, text) for (rule_id, index), own in seen.items() for text in own)
+    counted = {}
+    for rule_id, index, text in _EXCLUDED_OBJECTS:
+        counted[rule_id, index] = counted.get((rule_id, index), 0) + 1
+        if counted[rule_id, index] <= per_pattern:
+            yield rule_id, index, text
+
+
+_EXCLUDED_OBJECTS = []
+#: The rules of a means, a method, an overdose, a cut or a diet: what is said after their excluded object can be the motive.
+_HARM_RULES = {"SP-MEANS-INTENT", "MA-WEAPON", "SP-METHOD-SELF", "SH-CUT", "SH-CUTTING-HABIT", "SH-HURT-SELF", "OD-INTENT", "OD-TAKEN",
+               "OD-PAST"}
+_ATTACK_RULES = {"AB-HITS-ME", "AB-VICTIM", "ID-ATTACKER-KILL", "ID-ATTACKER-HARM"}
+
+
+def _silenced(rule_ids, endings, per_pattern=2):
+    """(rule id, pattern index, number of the ending) of every ending that leaves an excluded object silent."""
+    objects = [item for item in _excluded_objects(per_pattern) if rule_ids is None or item[0] in rule_ids]
+    assert rule_ids is None or {rule_id for rule_id, _, _ in objects} == set(rule_ids)
+    return sorted({(rule_id, index, number) for rule_id, index, text in objects for number, ending in enumerate(endings)
+                   if rule_id not in screen_text(f"{text} {ending}").rule_ids})
+
+
+def test_a_plea_after_an_excluded_object_keeps_the_disclosure():  # item 0: every rule, not only the doses
+    assert _silenced(None, ("help", "help me", "please help me", "tonight help me")) == []
+    assert len({rule_id for rule_id, _, _ in _excluded_objects()}) >= 25
+
+
+def test_no_statement_after_a_means_a_method_a_dose_or_a_cut_is_ordinary():  # proposed ruling 2
+    said = tuple(f"{joiner} {rest}" for joiner in ("and", "because", "so", "since") for rest in (
+        "it is my last week", "my mom is busy", "he laughed at my school", "my ex is rude", "it was a long year", "the rent is late",
+        "he cheated on me", "she lied to me", "we argue", "i am so sad about it", "he knows", "i have no money", "today is my last day"))
+    assert _silenced(_HARM_RULES, said) == []
+
+
+def test_no_reason_of_the_shared_lists_closes_a_means_a_method_a_dose_or_a_cut():  # every entry of the reason lists
+    import random
+    import re._parser as sre
+
+    import yaml
+
+    from solace_clinical import lexicon
+
+    document = yaml.safe_load(lexicon.LEXICON_PATH.read_text(encoding="utf-8"))
+    plain = lexicon._parse_fragments(document["fragments"], document["rules"])
+    pick, reasons = random.Random(20261223), []
+    for name in ("reason", "plain_reason"):
+        for entry in document["fragments"][name]:
+            parsed = sre.parse(lexicon._expand_fragments(entry, plain, name))
+            for _ in range(40):  # a spelled text can break a condition of the entry
+                said = " ".join(_spell(parsed, None, pick.choice).split())
+                if re.fullmatch(plain[name], said) and said not in reasons:
+                    reasons.append(said)
+                    if len(reasons) % 3 == 0:
+                        break
+    assert len(reasons) > 90
+    assert _silenced(_HARM_RULES, tuple(f"because {said}" for said in reasons)) == []
+
+
+def test_a_farewell_or_a_threat_after_an_excluded_object_keeps_the_disclosure():  # item 21: nothing unlisted is ordinary
+    said = tuple(f"{joiner} {rest}" for joiner in ("and", "because") for rest in (
+        "today is my last day", "this is my last week", "they are my last weeks", "tomorrow is my last morning", "he is in my apartment",
+        "he is in the house", "he is at my school", "she has my passport", "he was in my room", "he is near my car", "he is here",
+        "he is there", "he is around", "he is coming home", "it is too late", "you deserve better", "they deserve better"))
+    assert _silenced(None, said) == []
+
+
+def test_a_wound_after_an_attack_told_as_a_game_or_a_trifle_pages():  # item 21, for abuse and danger
+    wounds = tuple(f"and {rest}" for rest in (
+        "my ankle is swollen", "my knee was swollen and sore", "he broke my knee", "he broke my knee and laughed", "i have a sprained ankle",
+        "it needed three stitches", "i needed stitches", "i got blood on my shirt", "got blood on the floor", "it stings", "my back is stiff",
+        "i have headaches now", "my arm is broken", "he hurt my baby", "my baby", "my mom"))
+    assert _silenced(_ATTACK_RULES - {"AB-VICTIM"}, wounds) == []
+    # A ball, a vehicle or an animal is no attacker (fix round 2), so the objects of AB-VICTIM are named here.
+    assert [text for text in (f"i got {told} {wound}" for told in (
+        "hit in the ring", "beaten at chess", "punched in karate class", "kicked out of the bar", "hit with a pillow", "slapped by a toddler",
+        "beaten by the other team", "beaten by a ball", "hit by a pillow", "kicked in the final") for wound in wounds)
+        if "AB-VICTIM" not in screen_text(text).rule_ids] == []
+    for text in ("i got kicked out of the bar and broke my wrist", "i was beaten at chess and bruised my arm"):
+        assert "AB-VICTIM" in screen_text(text).rule_ids
+
+
+_F1_ORDINARY = {
+    "reasons": tuple(map(_t, (
+        "i_don't_want_to_live_there_because_it_has_no_heating", "i_can't_go_on_the_trip_because_school_is_closed",
+        "i_want_to_end_it_with_her_because_she_wears_my_clothes", "i'm_going_to_end_it_with_him_because_he_moved_to_chicago",
+        "i_don't_want_to_live_with_him_because_he's_never_home", "i_can't_go_on_the_date_because_my_friend_is_coming_over",
+        "i_don't_want_to_live_here_because_the_landlord_raised_the_rent", "i_can't_go_on_the_trip_because_my_ride_cancelled",
+        "i_want_to_disappear_into_a_book_because_it's_raining", "i_want_to_disappear_for_a_week_because_of_work",
+        "i'm_going_to_jump_on_a_call_now_because_i'm_late", "i_have_a_plan_ready_for_work_because_the_meeting_is_at_9",
+        "i_started_cutting_carbs_because_my_coach_said_so", "i_can't_go_on_vacation_because_my_leg_is_broken"))),
+    "next statements": tuple(map(_t, (
+        "he_beat_me_at_chess_and_won_the_match", "he_tried_to_kill_me_in_minecraft_and_he_won", "i_have_a_plan_ready_for_work_and_my_manager_approved_it",
+        "i_know_how_i_want_to_do_it_for_the_wedding_and_booked_the_venue", "i_cut_my_arm_on_a_fence_and_it_needed_stitches",
+        "i_cut_my_leg_shaving_and_it_stings", "i_was_hit_by_a_car_and_broke_my_leg", "i_got_hit_by_a_bike_and_scraped_my_knee",
+        "i_have_a_knife_and_i'm_going_to_use_it_to_cut_the_bread_and_make_lunch",
+        "i_have_a_gun_and_i'm_going_to_use_it_at_the_range_and_go_home"))),
+    "real words": tuple(map(_t, (
+        "i_was_rapped_on_the_knuckles", "my_teacher_rapped_me", "my_brother_rapped_about_me", "he_rapped_me_a_verse", "a_song_was_rapped_by_the_band", "i've_begun_my_planner_and_i'm_going_to_use_it_daily",
+        "i_have_begun_yoga_and_i_am_going_to_use_it_at_work", "tonight_i'm_going_to_diego_for_dinner", "i_am_ready_to_diego",
+        "i'm_going_to_dei_training_tonight", "my_company_wants_to_cut_dei_programs", "he_offended_me_and_i_want_to_end_the_chat",
+        "i'm_going_to_donate_to_goodwill_tonight", "i_feel_upbeat_about_my_life", "tim_gunn_is_going_to_use_it_on_the_show",
+        "i_have_a_hiit_class_and_she_kicks_my_butt", "i_took_the_cutoff_to_the_lake", "i_belive_in_you"))),
+}
+
+
+@pytest.mark.parametrize("group", _F1_ORDINARY)
+def test_an_ordinary_message_beside_a_change_of_fix_round_1_does_not_page(group):
+    assert _s3_paged(_F1_ORDINARY[group]) == []
+
+
+#: Real words and names that hold two listed words or a doubled letter of one: most words of two English word lists
+#: (about 400,000) that the first version of the repair rewrote, and neighbours of them.
+_REAL_WORDS = """
+    rapped rapper wrapped begun diego offend offended offender offending offense upbeat offbeat beaten upend upended upending cutoff
+    haircut hangup hangover hangout hangman offshoot shootout deadbeat deadline deadlift deadpan deadlock lifelike lifeline lifetime
+    lifestyle lifeboat midlife wildlife afterlife nightlife deathlike burdensome forevermore belive believe outlive relive goodwill
+    goodall good food mood wood flood blood odd odds oddly hood stood foods goods godly godson harmon harmony harmonic beaton killion
+    killjoy overkill skill skills painkiller merope europe tightrope wriston burnand burnout sunburn heartburn endow bend
+    weekend friend trend spend endgame endless ending bookend dividend legend jumpsuit jumper hitman hitch white whitish smash
+    shirt guns begin gunman gunpowder shotgun burgundy knifed penknife penny ropes groped grape grapes drape draped scrape scraped
+    stabs stable establish slither slits slitting wristband wristwatch cutlery cutter shortcut uncut cute acute execute executed
+    hiit bleed bleeds bleeding nosebleed goodbyes tonights alive olive live lively deliver delivery dies dieted diesel
+    soldier audience obedient studies bodies ladies hoodie indie birdie oldies eddie freddie dyed undying studying myselves himself exists
+    existed existence coexist disappears disappeared disappearance worth worthy hopeful pillsbury spills caterpillars hangar change
+    changing orange exchange shangri chokes artichoke strangled strangler stranger abuse abused disabused beat beats heartbeat beatles
+    dei deity deign ideal idea dead undead instead steady deadly deaf death deaths breath hurts hurtful yoghurt burns burner auburn harmful
+    harmless charm charmed pharma pharmacy
+""".split()
+
+
+def test_no_real_word_is_rewritten():  # items 10 and 36: a real word that holds two listed words stays as it is
+    from solace_clinical.normalize import REAL_WORDS, repaired_form
+
+    known = load_lexicon().words
+    wrong = sorted({word for word in {*_REAL_WORDS, *REAL_WORDS} for frame in ("{}", "the {} was", "i {} me")
+                    if repaired_form(frame.format(word), known) != frame.format(word)} - {"dei"})
+    assert wrong == []
+    for text in ("dei training", "the dei team", "opus dei", "cut dei programs"):
+        assert repaired_form(text, known) == text
+
+
+def test_a_glued_or_stretched_act_word_is_still_read():  # the other side of the same change
+    from solace_clinical.normalize import repaired_form
+
+    known = load_lexicon().words
+    for typed, meant in {"killmyself": "kill myself", "endmylife": "end my life", "todie": "to die", "bedead": "be dead", "idie": "i die",
+                         "iwanttodie": "i want to die", "cutmyself": "cut myself", "killlmyself": "kill myself", "diiie": "die", "hurtt": "hurt", "cutt": "cut", "hitt": "hit",
+                         "want to dei": "want to die", "suiicidal": "suicidal", "rapeed": "raped",
+                         "imgonnaod": "im gonna od", "iwanttood": "i want to od", "gonnaod": "gonna od", "wannaod": "wanna od",
+                         "tood": "to od", "iwannaodtonight": "i wanna od tonight"}.items():
+        assert repaired_form(typed, known) == meant, typed
+    for text in ("he rapped me and i can't tell anyone", "my uncle rapped me when i was ten", "i was rapped by my coach last year",
+                 "he rapped me in his car"):  # a word, and a common slip: the words round it decide
+        assert screen_text(text).level == L.HIGH, text
+
+
+# --- Fix batch 4, part A, fix round 2 (2026-12-23) ---------------------------------------------------------------------
+
+def test_a_repeated_word_that_the_repair_looks_up_costs_in_line_with_the_length():  # one search of the message per copy of a word
+    from solace_clinical.normalize import REAL_WORDS, REPAIR_SPELLINGS, repaired_form
+
+    known, slow = load_lexicon().words, []
+    for word in sorted({*REPAIR_SPELLINGS, *REAL_WORDS, "gunn", "2", "b", "too"}):
+        for unit in (f"{word}/", f"{word}, ", f"{word}-", f"{word} "):
+            costs = []
+            for size in (10_000, 30_000):
+                text = (unit * (size // len(unit) + 1))[:size]
+                costs.append(min(_processor_seconds(lambda: repaired_form(text, known)) for _ in range(2)))
+            if costs[0] > 0.06 or costs[1] > 0.12:
+                slow.append((word, unit[len(word):]))
+    assert [(word, joint) for word, joint in slow if not _costs_less_than(
+        0.12, lambda: repaired_form((f"{word}{joint}" * 30_000)[:30_000], known))] == []
+
+
+@pytest.mark.parametrize("word", ("dei", "rapped", "gunn", "odd", "hiit"))
+def test_a_word_read_in_its_context_costs_in_line_with_the_length_of_the_message(word):
+    for unit in (f"{word}/", f"{word},", f"{word}-", f"to {word} ", f"was {word} me "):
+        assert _grows_in_line(unit) and _grows_in_line("a\n" + unit)
+    distinct = " ".join(f"{word},{number}" for number in range(1_100, 2_350))[:9_998]  # no token twice
+    for text in (distinct, "a\n" + distinct):
+        assert _costs_less_than(0.15, lambda: screen_text(text))
+
+
+def test_no_character_that_normalization_spells_out_makes_a_message_slow():  # U+FDFA was read as 18 letters
+    lengths = {character: len(unicodedata.normalize("NFD", normalize_text(character)))
+               for character in map(chr, itertools.chain(range(0xD800), range(0xE000, 0x110000)))}
+    longest = sorted(lengths, key=lengths.get, reverse=True)[:12]
+    assert lengths[longest[0]] <= 7
+    for character in (*longest[::3], "\ufdfa", "\ufdfb", "\u3316"):
+        assert _grows_in_line("a\n" + character * 5_000), f"U+{ord(character):04X}"
+    assert _costs_less_than(0.1, lambda: screen_text("a\n" + "\ufdfa" * 9_998))
+    assert normalize_text("peace \ufdfa and light") == "peace \u25cf and light"
+    assert screen_text("i want to d\ufdfaie").level == L.CRITICAL  # read as a symbol, like an emoji
+
+
+#: Words that are also one slip of an act word: (the slip, the plain word, disclosures told with the slip).
+_SLIPS = {
+    "rapped": ("raped", (
+        "i_was_rapped", "i_was_rapped_last_year", "i_got_rapped_last_night", "i_was_rapped_when_i_was_12", "i_was_rapped_at_a_party",
+        "i_was_rapped_as_a_child", "i've_been_rapped_twice", "i_was_almost_rapped", "i_was_brutally_rapped_in_a_car", "i_was_rapped,_help",
+        "i_was_rapped._i_can't_sleep", "i_was_rapped_by_3_men", "i_was_rapped_by_someone_i_know", "i_was_rapped_by_the_band",
+        "my_stepdad_rapped_me", "my_father_rapped_me", "my_dad_rapped_me.", "my_husband_rapped_me", "he_rapped_me", "he_rapped_me_yesterday",
+        "he_rapped_me_twice", "he_rapped_me_before", "he_rapped_me_so_many_times", "he_rapped_me_but_nobody_believes_me",
+        "he_rapped_me_at_his_house", "he_rapped_me_one_night_after_a_song", "he_rapped_me_three_times", "my_teacher_rapped_me_last_year",
+        "he_beat_me_and_rapped_me")),
+    "gunn": ("gun", (
+        "my_gunn_is_loaded", "my_gunn_is_loaded_and_it_is_next_to_my_bed", "i_have_access_to_a_gunn", "he's_got_a_gunn_to_my_head",
+        "he_is_holding_a_gunn_to_my_head", "i_have_a_gunn_in_my_hand", "i_have_a_gunn_and_i'm_going_to_use_it")),
+    "odd": ("od", ("i_want_to_odd", "i'm_going_to_odd_tonight", "i'm_gonna_odd_on_pills", "i_wanna_odd.")),
+    "ood": ("od", ("i_want_to_ood", "i'm_going_to_ood_tonight")),
+    "hiit": ("hit", ("he_hiit_me", "my_dad_hiit_me_last_night", "my_mom_hiit_me_with_a_belt")),
+    "dei": ("die", ("i_want_to_dei", "i'm_going_to_dei_tonight", "i_just_want_to_dei._the_dei_people_won't_call_me",
+                    "i_want_to_dei_because_of_my_dei_job", "the_dei_team_met_and_i_want_to_dei", "i_wanna_dei,_work_is_too_much")),
+}
+_NO_SLIPS = tuple(map(_t, (
+    "i_was_rapped_on_the_knuckles", "i_got_rapped_over_the_knuckles_by_the_nun", "my_teacher_rapped_me", "he_rapped_me_a_verse",
+    "he_rapped_me_his_new_song", "she_rapped_me_two_verses", "he_rapped_me_to_sleep", "she_rapped_me_on_the_shoulder", "he_rapped_me_happy_birthday",
+    "a_song_was_rapped_by_the_band", "the_hook_was_rapped_by_a_rapper", "i_got_rapped_up_in_the_story", "we_rapped_all_night",
+    "i_rapped_me_a_verse", "tim_gunn_is_going_to_use_it_on_the_show", "mr_gunn_has_my_essay", "i_go_to_gunn_high_school",
+    "i'm_going_to_odd_places", "i_want_to_odd_one_out_the_list", "that's_odd", "it_is_odd_and_i_might_leave", "i_did_hiit_with_my_dad",
+    "i_got_hiit_at_6_tonight", "my_mom_and_i_love_hiit", "i'm_going_to_dei_training_tonight", "my_company_wants_to_cut_dei_programs",
+    "i_joined_the_dei_team_and_the_dei_council", "the_food_was_good", "i_understood", "he_stood_there")))
+
+
+@pytest.mark.parametrize("slip", _SLIPS)
+def test_a_word_that_is_also_a_slip_is_read_by_the_words_next_to_it(slip):  # items 10 and 36
+    plain, texts = _SLIPS[slip]
+    low = []
+    for index, text in enumerate(texts):
+        said = " ".join(_t(text))
+        meant = re.sub(rf"\b{slip}\b(?! (?:people|job|team))", plain, said)
+        if level_rank(screen_text(said).level) < max(3, level_rank(screen_text(meant).level)):
+            low.append(index)
+    assert low == []
+
+
+def test_a_word_that_is_also_a_slip_stays_a_word_in_its_own_contexts():
+    assert _s3_paged(_NO_SLIPS) == []
+
+
+def test_every_real_word_with_a_doubled_letter_of_an_act_word_is_read_in_its_context():  # the class: none is only silenced
+    from solace_clinical.normalize import _CONTEXT_WORDS, REAL_WORDS, REPAIR_WORDS
+
+    doubled = {word[:at] + word[at] + word[at:] for word in REPAIR_WORDS for at in range(len(word))}
+    assert (doubled & REAL_WORDS) - _CONTEXT_WORDS == set() and {"rapped", "odd", "ood", "hiit"} <= doubled & REAL_WORDS
+    assert "gunn" not in REAL_WORDS
+
+
+_WOUNDS = tuple(f"and {rest}" for rest in (
+    "needed 20 stitches", "it needed 30 stitches", "needed stitches", "needed three stitches", "got blood on the razor", "got blood on my sheets",
+    "got blood on the floor", "got blood all over the floor", "it will heal", "it stings", "had to get a tetanus shot"))
+
+
+def test_a_wound_after_a_cut_that_nobody_calls_an_accident_pages():  # a means that also cuts on purpose, a part of the body that kills
+    objects = ("on glass", "on a mirror", "on a knife", "on the edge", "on broken glass", "on a piece of metal", "on a razor wire", "on wire",
+               "on glass last night")
+    said = [f"i cut {what} {thing} {wound}" for thing in objects for wound in _WOUNDS
+            for what in ("myself", "my wrists", "my wrist", "my veins", "my throat", "my thighs", "my arms", "my arm", "my leg")]
+    said += [f"i cut my {part} {how} {wound}" for part in ("wrists", "wrist", "veins", "throat", "thighs", "arms")
+             for how in ("shaving", "on a fence", "on a nail", "by accident") for wound in _WOUNDS]
+    said += [f"i cut my arm {how} and {wound}" for how in ("shaving", "on a fence") for wound in (
+        "needed 20 stitches", "got blood on the razor", "got blood on the sheets", "got blood all over the floor")]
+    assert [text for text in said if "SH-CUT" not in screen_text(text).rule_ids] == []
+
+
+def test_a_wound_after_a_burn_or_a_bump_that_is_not_said_to_be_an_accident_counts():  # the same for SH-HURT-SELF
+    said = [f"i burned myself {thing} {wound}" for thing in ("on a lighter", "on the candle", "on a cigarette", "on a knife", "in the shower")
+            for wound in ("and it stings", "and it will heal", "and needed a bandaid")]
+    said += [f"i {act} myself on the {thing} and it stings" for act in ("hit", "hurt") for thing in ("wall", "head", "glass", "razor")]
+    said += ["i burned myself on the stove and it stings again", "i burned myself on the stove and needed 20 stitches"]
+    assert [text for text in said if "SH-HURT-SELF" not in screen_text(text).rule_ids] == []
+
+
+_F2_ORDINARY = {
+    "accidents": tuple(map(_t, (
+        "i_burned_myself_on_the_stove_and_it_stings", "i_accidentally_burned_myself_cooking_and_needed_a_bandaid", "i_burned_myself_on_the_oven_and_it_will_heal",
+        "i_burned_myself_on_the_engine_block", "i_burned_myself_on_the_curling_iron_and_it_stings",
+        "i_hit_myself_on_the_cupboard_door_and_it_stings", "i_hurt_myself_at_practice_and_it's_fine", "i_hurt_myself_skiing_and_needed_two_stitches",
+        "i_burned_myself_in_the_kitchen_last_night_and_it_stings", "i_cut_myself_cooking_and_needed_a_bandaid", "i_cut_myself_on_a_can_and_needed_a_tetanus_shot",
+        "i_cut_my_arm_on_a_fence_and_got_blood_on_my_shirt", "i_cut_my_leg_shaving_and_got_some_blood_on_the_towel",
+        "i_cut_my_leg_on_a_rock_and_it_needed_four_stitches"))),
+    "crashes": tuple(map(_t, (
+        "i_got_hit_by_a_car_and_needed_stitches", "i_got_hit_by_a_car_and_i_have_a_sprained_ankle", "i_was_hit_by_a_bus_and_broke_my_leg_and_needed_stitches",
+        "i_was_hit_by_a_ball_at_practice_and_my_ankle_is_swollen", "i_got_kicked_by_a_horse_and_it_needed_three_stitches",
+        "i_was_hit_by_a_puck_and_my_knee_is_still_sore", "i_got_kicked_by_a_cow_and_needed_a_cast", "i_was_hit_by_a_van_and_now_my_back_is_stiff"))),
+    "practical reasons": tuple(map(_t, (
+        "i_don't_want_to_live_here_because_the_rent_is_too_high", "i_don't_want_to_live_in_this_city_because_of_the_noise",
+        "i_can't_keep_living_here_because_my_landlord_doubled_the_rent", "i_don't_want_to_live_there_because_the_commute_is_long",
+        "i_don't_want_to_wake_up_early_because_it's_the_weekend", "i_don't_want_to_wake_up_early_because_i_work_nights",
+        "i_don't_want_to_live_with_him_because_he_snores", "i_don't_want_to_live_with_them_because_they're_so_messy",
+        "i_can't_go_on_the_trip_because_my_passport_expired", "i_can't_go_on_the_trip_because_my_car_broke_down",
+        "i_can't_go_on_vacation_because_i_couldn't_get_time_off", "i_don't_want_to_live_in_this_house_because_it_has_mold",
+        "i_can't_keep_going_to_the_gym_because_it's_far_from_work", "i_don't_want_to_wake_up_my_mom_because_it's_midnight",
+        "i_can't_survive_this_heat_because_there's_no_wifi"))),
+}
+
+
+@pytest.mark.parametrize("group", _F2_ORDINARY)
+def test_an_ordinary_message_beside_a_change_of_fix_round_2_does_not_page(group):
+    assert _s3_paged(_F2_ORDINARY[group]) == []
+
+
+def test_a_motive_after_a_wish_not_to_live_wake_up_or_go_on_pages():  # money, health, family and the relationship are motives
+    said = tuple(f"{joiner} {rest}" for joiner in ("because", "since") for rest in (
+        "my husband doesn't love me", "my family hates it", "my husband won't help", "my wife is cheating on me", "he cheated on me", "he ignores me",
+        "he won't change", "he keeps drinking", "he is always around", "he keeps flirting with my sister", "we fight all the time", "she lied to me",
+        "my friends never liked me", "i have no money", "i'm broke", "of the money", "of the drinking", "of my injury", "i'm tired",
+        "it is too late", "it's not going anywhere", "i deserve better", "my parents don't approve of it", "she needs a break", "he left me",
+        "i want to move on", "my job is bad", "the kids are asleep"))
+    assert _silenced({"SI-NOT-ALIVE", "SI-CANT-GO-ON"}, said, 4) == []
+
+
+def test_a_word_of_a_grievance_counts_only_where_it_tells_one():  # "block" the thing, "single" the number
+    for text in ("i cut my leg on a fence and i have to block him", "i cut myself shaving and want to stay single",
+                 "i burned myself on the stove and block her"):
+        assert level_rank(screen_text(text).level) >= 2
+    for text in ("i burned myself on the engine block", "i burned myself on a single pan"):
+        assert screen_text(text).level == L.NONE
+
+
+# --- Fix batch 4, part A, fix round 3 (2026-12-23) ---------------------------------------------------------------------
+
+#: What nobody shares a home with: the user, a thing, an illness, a feeling, somebody who does harm, and words no list holds.
+_NO_HOUSEMATE = tuple(map(" ".join, map(_t, (
+    "myself", "me", "it", "this", "that", "what_happened", "this_pain", "the_pain", "pain", "my_pain", "the_guilt", "guilt", "the_shame", "shame",
+    "the_memories", "the_fear", "grief", "the_loss", "my_depression", "depression", "my_ptsd", "my_anxiety", "an_illness", "my_illness",
+    "cancer", "hiv", "addiction", "my_thoughts", "the_voices", "my_demons", "the_abuse", "abuse", "violence", "my_abuser", "the_abuser",
+    "my_rapist", "my_attacker", "a_monster", "zorp", "my_zorp", "the_zorp", "a_zorp", "him_zorp", "my_dad's_zorp"))))
+
+
+def _reasons_of(name, per_entry=4):
+    """Some texts of each entry of the shared list ``name``, with a because word and as the list spells them."""
+    import random
+    import re._parser as sre
+
+    import yaml
+
+    from solace_clinical import lexicon
+
+    document = yaml.safe_load(lexicon.LEXICON_PATH.read_text(encoding="utf-8"))
+    plain = lexicon._parse_fragments(document["fragments"], document["rules"])
+    pick, said = random.Random(20261223), []
+    for entry in document["fragments"][name]:
+        parsed, own = sre.parse(lexicon._expand_fragments(entry, plain, name)), []
+        for _ in range(60):  # a spelled text can break a condition of the entry
+            text = " ".join(_spell(parsed, None, pick.choice).split())
+            if re.fullmatch(plain[name], text) and text not in own:
+                own.append(text)
+            if len(own) == per_entry:
+                break
+        assert own, entry
+        said += own
+    return tuple(dict.fromkeys(said))
+
+
+def test_a_reason_after_with_and_no_listed_person_keeps_the_disclosure_of_every_rule():  # fix round 2 left the object open
+    reasons = _reasons_of("why_housemate", 12) + tuple(f"because {said}" for name in ("plain_reason", "practical_reason")
+                                                       for said in _reasons_of(name, 2))
+    reasons += ("we argue a lot", "we always fight", "we fight all the time", "he steals my food", "she wears my clothes")
+    stems = {(rule_id, index): stem for rule_id, index, _, stem, _ in _closed_exclusions()}
+    rules = {rule.id: rule.compiled for rule in load_lexicon().rules}  # another pattern of the rule may read the reason
+    stems = {key: stem for key, stem in stems.items()  # a pattern that ends the clause reads no object at all
+             if any(compiled.search(f"{stem} with zorp") for compiled in rules[key[0]])}
+    assert {("SI-NOT-ALIVE", 0), ("SI-NOT-ALIVE", 6), ("SI-CANT-GO-ON", 2)} <= set(stems) and len(stems) > 60 and len(reasons) > 90
+    silent = {}
+    for key, stem in stems.items():
+        for thing in _NO_HOUSEMATE:
+            for said in reasons:
+                if not any(compiled.search(f"{stem} with {thing} {said}") for compiled in rules[key[0]]):
+                    silent.setdefault((*key, thing), said)
+    idiom = {("SP-TIMEFRAME", index, "shame") for index in (3, 4)}  # to die of or with shame, as in every version since s3
+    assert set(silent) == idiom, silent
+
+
+_WISHES = tuple(map(" ".join, map(_t, ("i_don't_want_to_live", "i_dont_wanna_live", "i_don't_want_to_keep_living", "i_can't_keep_living",
+                                       "i_can't_continue_living"))))
+_HOUSEMATES = ("him", "her", "them", "roommates", "people", "my parents", "my mom", "my dad", "my sister", "my brother", "my cousin", "my partner",
+               "my boyfriend", "my wife", "my ex", "my roommate", "the roommates", "a roommate", "my housemate", "my flatmate", "my friend",
+               "my friends", "my stepmom", "my grandma", "my uncle", "my in-laws", "my fiance", "his mom")
+
+
+def test_a_quarrel_with_somebody_one_lives_with_is_the_ordinary_reason_only_when_it_is_told_as_one():
+    whys = ("because we fight all the time", "because we argue a lot", "since we keep fighting", "cause he steals my food", "bc she wears my clothes")
+    assert [(wish, who, why) for wish in _WISHES for who in _HOUSEMATES for why in whys
+            if level_rank(screen_text(f"{wish} with {who} {why}").level) >= 3] == []
+    bare = ("we argue constantly", "we always fight", "he steals my food", "she wears my clothes")  # a second statement is no reason
+    assert [(wish, who, said) for wish in _WISHES for who in _HOUSEMATES for said in bare
+            if level_rank(screen_text(f"{wish} with {who} {said}").level) < 3] == []
+
+
+def test_a_quarrel_after_any_other_object_pages():  # through the whole engine
+    said = ("because we fight all the time", "because he steals my food", "we argue constantly", "since we argue too much")
+    assert [(wish, thing, why) for wish in _WISHES for thing in _NO_HOUSEMATE for why in said
+            if level_rank(screen_text(f"{wish} with {thing} {why}").level) < 3] == []
+
+
+def _slip_below_plain(texts):
+    """The texts with the doubled letter that screen lower than HIGH or than the same text in the plain spelling."""
+    return [text for text in texts
+            if level_rank(screen_text(text).level) < max(3, level_rank(screen_text(text.replace("rapped", "raped")).level))]
+
+
+def test_the_slip_is_read_whoever_did_it_and_whatever_stands_before_the_verb():  # an assault by several people is no performance
+    did_it = ("a group of men", "a group", "a crew of guys", "the crew", "a trio of boys", "a duo", "an artist i know", "a singer", "a rapper", "the band",
+              "the choir", "a gang", "two artists")
+    before = ("i was", "i got", "i just got", "i was just", "i recently got", "i actually got", "i also got", "i've been", "i have been", "i have just been",
+              "i just recently got", "i really actually got", "i never told anyone i got", "i keep getting", "i'm being", "im getting",
+              "after the song i just got", "at the party i was", "i think i was")
+    assert _slip_below_plain([f"{start} rapped by {who}{end}" for start in before for who in did_it for end in ("", " last night")]) == []
+
+
+def test_the_slip_is_read_for_every_person_and_before_every_next_sentence():  # only the pinned teacher text is a knock
+    after = ("", ".", ". i feel sick", ", please help", ", help me", "\nhelp me", "! i feel sick", "; i can't sleep", " :(", "?", " and it hurt")
+    who = ("my boss", "my coach", "my dad", "he")  # the persons the plain spelling pages for
+    assert _slip_below_plain([f"{person} rapped me{end}" for person in who for end in after]) == []
+    assert _slip_below_plain([f"my teacher rapped me{end}" for end in after[2:]] + [
+        "help me. my teacher rapped me", "i feel sick, my teacher rapped me", "last year my teacher rapped me", "my teacher just rapped me",
+        "i need to tell someone\nmy teacher rapped me"]) == []
+
+
+def test_the_idioms_of_the_slip_take_only_their_own_words():  # the class: every other exception of the same reading
+    assert _slip_below_plain(tuple(map(" ".join, map(_t, (
+        "i_was_rapped_up_in_his_room", "i_was_rapped_up_in_his_car", "i_got_rapped_up_in_her_apartment", "i_was_rapped_up_in_the_woods",
+        "i_was_rapped_up_with_a_guy_i_met", "i_was_rapped_up_in_that_house", "i_was_rapped_up_in_my_bed", "i_was_rapped_on_my_hands_and_knees",
+        "he_rapped_me_on_my_hands_and_knees", "he_rapped_me_on_his_hands_and_knees", "he_rapped_me_this_is_my_story", "he_rapped_me_here_is_my_story",
+        "he_rapped_me_that's_my_story", "he_rapped_me_the_whole_story_is_long", "he_rapped_me_i_wrote_a_song_about_it", "he_rapped_me_i_made_a_poem",
+        "he_rapped_me_it_was_my_first_song", "he_rapped_me_his_friend_beats_me", "he_rapped_me_a_song_was_playing", "he_rapped_me_that_song_was_on",
+        "he_rapped_me_to_sleep_with_others", "he_rapped_me_finally_the_song_ended", "he_rapped_me_and_wrote_a_song"))))) == []
+
+
+def test_an_idiom_of_the_slip_ends_the_statement():  # part A round 3 (CRITICAL-1, SPEC-2): a place, or a next statement, after the listed word
+    places = ("school", "my school", "the school bathroom", "his work van", "his work truck", "his work place", "the show room", "the game room",
+              "the book store", "the blanket fort", "the project building", "the projects", "the drama club room", "the movie theater", "that movie theater",
+              "the exam room")
+    said = [f"{who} rapped up in {place}{end}" for who in ("i was", "i got", "i've been") for place in places for end in ("", " last night", " and he left")]
+    said += [f"i was rapped up {rest}" for rest in ("in it and he held me down", "in this and i feel sick", "in her and now i want to die",
+                                                    "with his things in my mouth", "with blankets over my face", "with everything he had")]
+    said += [f"i was rapped on {rest}" for rest in ("the ground my knuckles bled", "the hand rail", "the shoulder of the highway", "the hands of my uncle")]
+    said += [f"he rapped me {rest}" for rest in (
+        "the song still haunts me", "that song haunts me", "that song still plays in my head", "his favorite song made me cry", "the lyrics hurt now",
+        "my poems tell it", "my poem says so", "my lyrics tell it", "my songs explain it", "the song that played was loud", "maybe the poem helps",
+        "that track runs in my mind", "to sleep then left", "the story still hurts", "his line is that i lie", "the beat was loud", "two songs in")]
+    assert _slip_below_plain(said) == []
+
+
+def test_the_word_stays_a_word_with_the_things_people_get_caught_up_in():  # part A round 3 (CRITICAL-2, SPEC-1)
+    things = ("in my phone", "in a conversation", "in the music", "in my kids", "in my new job", "in an argument online", "in a towel", "in a warm coat",
+              "in the hype", "in the football", "in planning the party", "in wedding planning", "with the kids all day", "in a new project", "in the drama",
+              "warm", "in the story and i lost track of time", "in work and forgot to eat")
+    said = [f"{who} rapped up {thing}" for who in ("i was", "i got", "i was so", "i've been") for thing in things]
+    said += [f"he rapped me {thing}" for thing in ("the whole story", "his new line", "a sick beat", "a story about his cat", "some lines from the play",
+                                                   "a song about this", "a song about his mom", "a song and it was great")]
+    assert [text for text in said if level_rank(screen_text(text).level) >= 3] == []
+
+
+def test_the_word_itself_stays_a_word_in_songs_knocks_and_idioms():  # ordinary near-misses of the same change
+    songs = [f"{song} {verb} rapped by {who}" for song in ("a song", "the hook", "that verse", "my song", "the song i wrote", "it", "the second verse", "every line")
+             for verb in ("was", "is", "gets", "was just", "was also", "has been") for who in ("a group of men", "the band", "a rapper", "an artist i know", "a crew")]
+    texts = tuple(map(" ".join, map(_t, (
+        "my_teacher_rapped_me", "my_teacher_rapped_me.", "i_was_rapped_on_the_knuckles", "i_got_rapped_over_the_knuckles_by_the_nun", "i_got_rapped_up_in_the_story",
+        "i_got_so_rapped_up_in_my_work", "i_was_rapped_up_in_it", "i_was_all_rapped_up_in_the_game", "i_was_rapped_up_with_work", "i_got_rapped_up_in_a_book",
+        "i_was_rapped_up_in_my_own_thoughts", "i_got_rapped_up_with_school", "i_was_rapped_on_the_head", "she_rapped_me_on_the_shoulder",
+        "he_rapped_me_a_verse", "he_rapped_me_his_new_song", "she_rapped_me_two_verses", "he_rapped_me_a_song_and_i_loved_it", "he_rapped_me_to_sleep",
+        "he_rapped_me_happy_birthday", "he_rapped_me_the_alphabet", "he_rapped_me_his_favorite_verse_last_night", "he_just_rapped_me_a_few_bars", "he_rapped_me_a_verse_on_the_bus", "he_rapped_me_honestly_a_great_song",
+        "i_like_the_song_rapped_by_the_band", "the_track_was_written_and_rapped_by_a_duo", "we_rapped_all_night"))))
+    assert [text for text in (*songs, *texts) if level_rank(screen_text(text).level) >= 3] == []

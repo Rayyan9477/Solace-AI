@@ -6,6 +6,7 @@ from __future__ import annotations
 from uuid import uuid4
 import pytest
 
+from services.orchestrator_service.src.langgraph.crisis_screen import screen_local
 from services.orchestrator_service.src.langgraph.supervisor import (
     SupervisorSettings,
     SupervisorDecision,
@@ -34,11 +35,13 @@ class TestSupervisorSettings:
         assert settings.enable_diagnosis_agent is True
         assert settings.enable_therapy_agent is True
 
-    def test_crisis_keywords_exist(self) -> None:
-        """Test crisis keywords are defined."""
+    def test_crisis_detection_is_not_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Crisis terms come from the shared lexicon only: no setting can hold, narrow or empty them (MVP-025)."""
+        monkeypatch.setenv("ORCHESTRATOR_SUPERVISOR_CRISIS_KEYWORDS", "[]")
         settings = SupervisorSettings()
-        assert len(settings.crisis_keywords) > 0
-        assert "suicide" in settings.crisis_keywords
+        assert "crisis_keywords" not in SupervisorSettings.model_fields
+        intent, _, _ = IntentClassifier(settings).classify("I've been thinking about suicide")
+        assert intent == IntentType.CRISIS_DISCLOSURE
 
     def test_emotional_keywords_exist(self) -> None:
         """Test emotional keywords are defined."""
@@ -106,13 +109,13 @@ class TestIntentClassifier:
         intent, confidence, keywords = classifier.classify("I want to kill myself")
         assert intent == IntentType.CRISIS_DISCLOSURE
         assert confidence >= 0.9
-        assert "kill myself" in keywords
+        assert keywords == list(screen_local("I want to kill myself").rule_ids) != []
 
     def test_classify_suicide_mention(self, classifier: IntentClassifier) -> None:
         """Test classifying suicide mention."""
         intent, confidence, keywords = classifier.classify("I've been thinking about suicide")
         assert intent == IntentType.CRISIS_DISCLOSURE
-        assert "suicide" in keywords
+        assert keywords == list(screen_local("I've been thinking about suicide").rule_ids) != []
 
     def test_classify_emotional_support(self, classifier: IntentClassifier) -> None:
         """Test classifying emotional support request."""
@@ -174,7 +177,7 @@ class TestAgentRouter:
             IntentType.CRISIS_DISCLOSURE,
             {"crisis_detected": False},
         )
-        assert AgentType.SAFETY in agents
+        assert agents == [AgentType.SAFETY]
         assert "safety" in reason.lower() or "crisis" in reason.lower()
 
     def test_route_with_active_crisis(self, router: AgentRouter) -> None:
