@@ -75,6 +75,105 @@ index 0000000..dfb143d
 +- WS-13.15 is not in this tree. `mypy` was not run.
 +
 +No containers, volumes or images of this task are left.
+diff --git a/docs/mvp/exec-state/reports/WS-14.18-report.md b/docs/mvp/exec-state/reports/WS-14.18-report.md
+new file mode 100644
+index 0000000..261e285
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.18-report.md
+@@ -0,0 +1,55 @@
++# WS-14.18 report: audit rows for provisioning, on-call, assignments, consent, deletion and PHI reads; the chain verifier runs in user-service
++
++Status: DONE. Built in one run with WS-14.20, which has its own report. Base tree `da3f963e62f422ba8904fe90839490c7177b6b7b`
++(`WS-14.18:base`). `WS-14.18:done` = `8f39b4e328fa1c81db6412840159704d5b8114ec`: this task before 14.20, with 14.20's failing
++test already in the tree. Head tree: the last `WS-14.18:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/api.py`: both on-call routes, assignments and consent write a row after the change is stored; `GET /users/me`, `/consent` and `/preferences` have `audit_phi_access` first in `dependencies`.
++- `services/user-service/src/internal_api.py`: the care-team read is audited from a background task, for 200 and 404.
++- `services/user-service/src/domain/service.py`: `delete_user` writes `ACCOUNT_DELETED` after the commit, outside its `try`.
++- `services/user-service/src/main.py`: starts and stops `audit_chain_verifier`, only when the trail is configured.
++- `scripts/provision_clinician.py`: configures the trail, writes both rows; `AUDIT_HMAC_KEY` is a required strict secret.
++- New: `services/user-service/tests/test_mvp_105_audit_events.py` (36 cases).
++- One new case in `tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py`: the real command leaves two rows that verify.
++- Setup only, every assertion kept: `test_api.py`, `test_oauth_endpoints.py`, `test_mvp_100_consent_gate.py` (the shared token manager is patched, because the read audit checks the token too), `test_mvp_218_user_pii_codec.py` (the "safe strict shell" has an audit key; its list of refused secrets also covers `AUDIT_HMAC_KEY`).
++
++## RED
++30 failed, 5 passed. `assert [] == [ADMIN_CLINICIAN_PROVISIONED, ADMIN_ASSIGNMENT_CHANGED]`; `expected 1, got 0` for each on-call, assignment, consent, profile, care-team and deletion row; a strict command without an audit key reached the database; no verifier started. The 5 are guards (a refused change writes no row, and so on).
++The brief's consent test recorded consent for an account that does not exist; it now creates one and overrides `get_session_revoker` (hand-off of WS-14.17). One case (a stuck audit during a deletion) was added after the code; its mutant proves it.
++
++## GREEN and regression (final code)
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1458 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 163 passed, 2 failed; see below |
++| the same `test_mvp_105_provision_cli_pg.py`, in the foreground | 7 passed |
++| `tests/contracts`, `tests/bootstrap/test_service_conformance.py` | 30 passed |
++| `tests/alignment`, `tests/test_syntax_and_imports.py`, `tests/deploy/test_env_contract.py` | 87 passed |
++
++- The 2 failures are the two Ctrl-C cases. I had started that run as a background job, where the shell makes child processes ignore SIGINT. Both pass in the foreground.
++- The first full user-service run had 5 failures, all from this task: the strict shell without a key, and an event-loop fixture of my new file that broke `test_oauth_endpoints.py`. Both are fixed; the table shows the run after that. The full real-infra run and the last two rows ran before these two test-only fixes.
++- 26 mutants on a copy (now deleted), 14.20's five included: all fail a test. The two care-team ones were run again after the copy had missed the `infrastructure` folder.
++- A throwaway test on real PostgreSQL as `solace_app`, through the real routes with real tokens: 13 requests and changes gave 13 rows, the chain verified, nothing was redacted.
++
++## Proposed rulings (beyond the accepted ones in W3-readiness)
++1. Consent, on-call, assignment and deletion rows go through `bounded()`, 1 s at most - a revocation or deletion ends sessions right after, and must not wait 4.5 s for a stuck trail - cost if wrong: a crash in that time loses a row.
++2. `stores` and `count` of a deletion leave out the users row - it is anonymised, not erased, and a longer list would pass 128 characters and be redacted - cost if wrong: one name.
++3. A deletion that is not `user_request` has the actor `system` / `user-service` - `delete_user` does not know the admin - cost if wrong: the admin's id is missing. No caller does this today.
++4. The CLI waits for its row after the first Ctrl-C, then skips the assignment and prints the link - the account exists, so the trail must say so - cost if wrong: up to 5 s.
++5. An assignment row has the patient as subject and the clinician as `resource_id` - otherwise it would not say who got access - cost if wrong: none.
++6. `main.py` reads `audit_runtime._runtime` - the module has no public "is configured", and it is not a file of this task - cost if wrong: one line once there is one.
++
++## Hand-offs
++- Closes: (from WS-09.12) and (from WS-04.10) start of `audit_chain_verifier`; (from WS-14.17) consent audit test.
++- WS-08.14: the row here has `action="delete_user"`. Its own row needs `action="DELETE /api/v1/users/me"` and the same `erasure_request_id`.
++- WS-08.17 and WS-08.18: two more erasure stores (`identity_mfa`, `identity_reset_tokens`) make `stores` 116 characters. One more would be redacted (limit 128).
++- Owner of `docs/runbooks/clinician-onboarding.md`: use `/app/docker/entrypoint.sh` in the example. Without it the command has no audit key: strict refuses, and dev creates the account without an audit row.
++- WS-04.12: the verifier checks the whole chain at every start and then once a day.
++
++## Limits and not verified
++- Not audited, because the brief does not name them: `PUT /users/me`, `PUT /users/me/preferences` and the two on-call roster reads.
++- A care-team read that fails with a 5xx, or is refused with 401 or 403, gives no row.
++- If the reply to the COMMIT of a deletion is lost, the result is `DELETE_FAILED` and there is no row here; `erasure_requests` has it.
++- No boot of the service or the stack: the verifier was started by the real lifespan on a real `ServiceRuntime`, with a stand-in for the check itself.
++- `mypy` was not run.
+diff --git a/docs/mvp/exec-state/reports/WS-14.20-report.md b/docs/mvp/exec-state/reports/WS-14.20-report.md
+new file mode 100644
+index 0000000..af42949
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.20-report.md
+@@ -0,0 +1,32 @@
++# WS-14.20 report: a user can be read by id only by themself or by a clinician with a reason (supports MVP-120)
++
++Status: DONE. Built in one run with WS-14.18. Base for this task: `8f39b4e328fa1c81db6412840159704d5b8114ec` (`WS-14.18:done`).
++Head tree: the last `WS-14.18:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/api.py`: `GET /users/{user_id:uuid}` uses the shared token check and awaits `authorize_subject` before any read; the role-only check is gone; new `get_subject_checker`; every lookup is audited with the patient as subject. OpenAPI tag "Users" instead of "Admin".
++- New: `services/user-service/tests/test_mvp_120_user_lookup_scoping.py` (17 cases).
++
++## RED
++14 failed, 3 passed: an unassigned clinician, an admin and `system` got 200 with the profile, the user themself got 403, an unknown id gave 404 and so could be told from a foreign one, and no row was written. The tokens in the test come from this service's own `JWTService`; with the brief's hand-made ones the old route answered 500 for the lack of a JWT service, which would have hidden the bypass.
++
++## GREEN and regression
++17 passed. The suites ran once for both tasks: see `WS-14.18-report.md`. Five mutants, all fail: no check, checker ignored, check after the read, audit subject taken from the caller, `subject_checker` required on the state.
++On real PostgreSQL (throwaway test): 403 for an unassigned clinician, 200 once assigned, 403 for another clinician and an admin, 200 for the patient.
++
++## Behaviour
++- An unknown id and a foreign id give the same 403 `SUBJECT_FORBIDDEN`.
++- A clinician who acknowledged a crisis episode in the last 72 hours gets 200; the 73rd hour gives 403.
++- A failed lookup is a 500, never an answer. The row is read with the data owner as the RLS user.
++- An on-behalf-of token of orchestrator-service can read its own user's profile here (IF-04).
++
++## Proposed rulings
++None beyond the accepted one (admins and `system` lose this read).
++
++## Hand-offs
++- Closes the WS-14.20 part of (from WS-07.8), two lines, and of (from WS-09.12) on adopters.
++- WS-05.15: the `unassigned_clinician` case for this route should be green now.
++
++## Not verified
++- The `unassigned_clinician` case of WS-05.15 (needs the full stack).
++- The 72 hours were tested here with a stand-in checker; the SQL is covered by WS-07.8.
 diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
 index 8b8984f..7d09a9d 100644
 --- a/scripts/provision_clinician.py

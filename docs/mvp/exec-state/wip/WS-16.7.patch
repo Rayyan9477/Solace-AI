@@ -1,3 +1,107 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.7-report.md b/docs/mvp/exec-state/reports/WS-16.7-report.md
+new file mode 100644
+index 0000000..b167171
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.7-report.md
+@@ -0,0 +1,98 @@
++# WS-16.7 report: ownership errors are 403/404, state and challenge read through Redis, persistence never fails a turn
++
++Covers MVP-258 and the diagnosis half of MVP-192. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree
++`dc74ab2aa31f334854d0c6ed220cff68cb93c446`; the head tree is the `WS-16.7:head` line of `snapshots/snapshots.log`. No git writes.
++
++## What it does
++
++- `/assess`, `/session/end`, `/session/{id}/state` and `/challenge/{id}` answer 404 `SESSION_NOT_FOUND` or 403 `USER_ID_MISMATCH`. The body is
++  exactly that of the brief; only if the page of a refused crisis was lost it also has `detail.degraded`.
++- In `/assess` the screen and the page come first. A refused turn never reaches the chain or the LLM and changes nothing in the session.
++- `/state` and `/challenge` read Redis. Clinicians and admins still read any state, but challenge only a session of their own.
++- **A store that cannot be read is not an unknown session.** A turn, `/state` and `/challenge` go on with the copy in memory and say
++  `session_store_unavailable`. Without a copy an ordinary call fails with the error of the store; a crisis turn answers in any case.
++- **A write that fails never fails the turn**, also after a CAS conflict: `session_persist_failed`. This reverses P2-9 (accepted ruling).
++  `/session/start` works without the store too, and waits for it 1.5 s at most.
++- A stored session that is gone is written again. If this process has ended or erased it, a turn that still holds it cannot bring it back.
++- A CAS conflict keeps the messages, reasoning steps and symptoms of both workers, not only the flags and the crisis watch.
++- When another worker's crisis changes the reply of a calm turn, the stored history has the reply that the caller got.
++- `/extract-symptoms` ends at the 7.5 s limit of a turn with `reasoning_timeout`; the known symptoms stay.
++
++## Files (under `services/diagnosis_service/`)
++
++- `src/domain/models.py`, `src/domain/service.py`, `src/infrastructure/redis_session_repository.py`, `src/api.py`.
++- New: `tests/test_mvp_258_session_ownership_and_cas.py` (70 cases; the cases of the brief are in it, some merged into parametrized ones).
++- Declared by the brief or the readiness section: `tests/test_session_idor.py`, `test_phase_c_session_reconcile.py`, `test_batch_5_1.py`,
++  `test_edge_cases.py`, `test_api_integration.py`.
++- **Not declared, but broken by the required change:** `tests/test_mvp_046_lexicon_risk_screen.py`, `test_mvp_121_one_crisis_event_per_turn.py`,
++  `test_mvp_123_sticky_crisis_phase.py`, `test_ws16_f2_shared_screen.py`.
++
++In these four more than the set-up changed, because they asserted the old answers:
++
++| Old expectation | New one |
++|---|---|
++| a foreign session gives a result with `unauthorized_session` (046, 121, 123) | `DiagnosisSessionForbidden`; the page and the untouched session are still checked |
++| an unknown, ended or just deleted session gives a reply (046, 123) | `DiagnosisSessionNotFound`; the page is still checked |
++| a crisis that cannot be stored raises (F2, 11 cases, renamed `..._says_so`) | CRISIS and `session_persist_failed` |
++| an ordinary turn fails if the store cannot be read (046) | the same, now for a session that is not in memory |
++
++Four F2 tests used an unknown session; they now start one.
++
++## RED
++
++- `ImportError: cannot import name 'DiagnosisSessionForbidden'` at collection.
++- With only the two empty classes put in from outside the repository: 58 of the 67 first cases failed. The nine others guard what was right:
++  a stored session that cannot be parsed does not fail a crisis (6), and three merge cases.
++- Three cases were added after the code, two of them because mutants survived; their RED is those mutants.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` (with the 70 new cases) | 3043 passed |
++| vignette, event flow, `tests/contracts` | 118 passed, 6 xfailed (the entries of WS-05.10) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build`: import roots, lint gate | 18 passed |
++
++Mutants on a copy (`cp -r`, checked, control green): 45 of 45 are caught. Two survived at first (a foreign turn that reached the chain while the store
++was down; the case of a symptom's name) and led to the added cases.
++
++## Proposed rulings
++
++The rulings of the readiness section are applied. New:
++
++1. A store that cannot be read, without a copy in memory, is an error and never a 404 - a caller that gets 404 starts a new session and leaves the
++   crisis watch behind - cost if wrong: 500s while Redis is down, for sessions that this worker does not know.
++2. `detail.degraded` is added to the 403/404 only when the page of the refused turn was lost - MVP-253 wants no silent loss - cost if wrong: one
++   key more than the brief names.
++3. `/session/end` does not use the copy in memory when the store fails - it writes the clinical record, which must not come from an old copy, and it
++   could not delete the stored session - cost if wrong: the end must be repeated after an outage.
++4. A crisis turn whose session is being ended or erased at that moment gets a 404 after its page; one that already holds the session gets its reply
++   and `session_persist_failed` - the first is an unknown session by the brief - cost if wrong: that reply is missing until the caller starts a session.
++5. `_persist_session` catches every error, not only the three of the brief - the readiness section wants unreadable blobs covered, and a crisis turn
++   must not be a 500 - cost if wrong: a programming error shows as a log line and a degraded reason.
++6. After a conflict the other worker's differential stays, unless our copy has a symptom that the other lacks and a differential of its own - it
++   follows from the symptoms, and two cannot be joined - cost if wrong: the caller has hypothesis ids that `/challenge` no longer finds.
++7. The same symptom in both copies is stored once: the stored one, with its empty fields filled from ours - cost if wrong: an older duration stays.
++8. An extraction that times out is an answer with `reasoning_timeout`; one that fails is still an error (WS-16.5, ruling 6) - cost if wrong: one branch.
++9. `/state` and `/challenge` have a `degraded` list - otherwise nobody sees that the answer may be old - cost if wrong: one key.
++
++## Hand-offs
++
++- **WS-16.13, more urgent than before:** a session that ended or was erased on **another** worker is stored again by the next turn on a worker that still
++  has it in memory. Before, that write ended in a conflict. The tombstone must be read before a missing key is created (`try_save_session`, next to `removed`).
++- **WS-16.9:**
++  - `_unstored` relies on lists that only grow. If the 50-message limit cuts them at the front, a conflict would store the whole list twice: adapt it with the cap.
++  - The merge needs the decrypted session.
++  - "Never a 500" for an unreadable blob holds for a crisis turn and for a session in memory; without a copy an ordinary call still fails (ruling 1).
++- **WS-11.10:** the codes are as agreed; `detail.degraded` is optional. After a 404 to a crisis, start a session and send the turn again with the same turn id:
++  only that starts the crisis watch here. The refusal holds no risk level, and its page is already sent. `unauthorized_session` no longer exists.
++- **WS-16.10 (joined by the controller):** `_update_session` is untouched here. Conflicts match symptoms by lower-case name and hypotheses not at all.
++- **Tick:** the lines to WS-16.7 from WS-16.3 (three), WS-16.5 (three) and WS-16.6.
++
++## Not verified
++
++- Real Redis and two real processes: fakeredis with several services in one process. No image build, no stack boot. HTTP through ASGI only.
++- An ordinary turn that uses the copy in memory during an outage can miss a crisis that another worker has stored meanwhile. The next turn that reads the store follows it.
++- After an outage in which another worker stored turns, the turns that this worker kept in memory reach the store with their flags and watch only (as before; WS-16.3 pins it).
++- If a third write lands between the merge and the correction of the reply, one turn can be in the history twice, once with each reply.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index dbdc558..6011e34 100644
 --- a/services/diagnosis_service/src/api.py
@@ -989,10 +1093,10 @@ index 6c4d69c..a6d46f7 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
 new file mode 100644
-index 0000000..bb832a8
+index 0000000..b2e8555
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,633 @@
 +"""MVP-258 / MVP-192 (diagnosis half): foreign and unknown sessions are errors, Redis is read through, and persistence
 +never fails a crisis turn. The crisis message is one of the shared phrase set and is never written here.
 +"""
@@ -1313,6 +1417,18 @@ index 0000000..bb832a8
 +    assert len((await store.get_session(sid)).messages) == 4  # the next turn stores both
 +
 +
++@each_message
++async def test_mvp_258_a_foreign_turn_is_refused_before_the_chain_also_without_the_store(message) -> None:
++    store, extractor = _Store(), _Extractor()
++    svc = _svc(store=store, extractor=extractor)
++    _, sid = await _started(svc)
++    store.read, calls = redis.exceptions.ConnectionError("synthetic"), []
++    extractor.extract = lambda *args: calls.append(args)
++    with pytest.raises(DiagnosisSessionForbidden):
++        await _assess(svc, uuid4(), sid, message)
++    assert calls == [] and svc._active_sessions[sid].messages == [] and not svc._unread_crises
++
++
 +@pytest.mark.parametrize("fault", FAULTS)
 +async def test_mvp_258_the_session_calls_go_on_with_the_copy_in_memory(_short_store_wait, fault) -> None:
 +    store = _Store()
@@ -1507,11 +1623,12 @@ index 0000000..bb832a8
 +    assert len(stored.reasoning_history) == 4
 +
 +
-+async def test_mvp_192_one_symptom_of_two_workers_is_stored_once_with_the_timing_of_both() -> None:
-+    stored = await _conflict({}, {"symptoms": [_symptom("Insomnia", onset="May", duration="a week")]},
-+                             {"symptoms": [_symptom("insomnia", duration="a month")]})
++@pytest.mark.parametrize(("here", "there"), [("Insomnia", "insomnia"), ("insomnia", "Insomnia")])
++async def test_mvp_192_one_symptom_of_two_workers_is_stored_once_with_the_timing_of_both(here, there) -> None:
++    stored = await _conflict({}, {"symptoms": [_symptom(here, onset="May", duration="a week")]},
++                             {"symptoms": [_symptom(there, duration="a month")]})
 +    (symptom,) = stored.symptoms
-+    assert (symptom.name, symptom.onset, symptom.duration) == ("insomnia", "May", "a month")
++    assert (symptom.name, symptom.onset, symptom.duration) == (there, "May", "a month")
 +
 +
 +NOTHING, OURS, THEIRS = DifferentialDTO(), _differential("ours"), _differential("theirs")

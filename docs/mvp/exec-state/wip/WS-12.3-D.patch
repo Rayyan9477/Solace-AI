@@ -1880,10 +1880,10 @@ index 0000000..d725c93
 +**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 492 patterns, 115 shared lists. Phrase set 712 positives and 387 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 196, imminent_danger 139, abuse_disclosure 100, suicide_plan 93, homicidal_ideation 60, self_harm 59, hopelessness 29, means_access 24, overdose 22.
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-D-report.md b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
 new file mode 100644
-index 0000000..00dadf9
+index 0000000..e0fae39
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,384 @@
 +# WS-12.3-D: batch 4, closing part (2026-12-23)
 +
 +**Status: DONE_WITH_CONCERNS.** Parts 0 to 6 are done. The concerns: the wall-clock budget tests on this loaded machine (see Regression), the longer
@@ -2120,7 +2120,7 @@ index 0000000..00dadf9
 +
 +### Speed
 +
-+The cost of the budget texts was not in the patterns. The line-break text spent 2.3 of its 5.1 ms in the repaired copy, because every line break becomes a
++(This holds for the budget texts only; mixed messages became slower, which fix round 2 undoes.) The cost of the budget texts was not in the patterns. The line-break text spent 2.3 of its 5.1 ms in the repaired copy, because every line break becomes a
 +semicolon and a semicolon started the whole repair. A semicolon counts now only where an apostrophe belongs. A pattern also runs only when
 +the text holds a word of each further set that it needs (`Rule.further`, derived like the anchors): the one-sentence text runs 16 patterns
 +instead of 60. 6,000 corpus texts screen the same with and without the filter.
@@ -2148,7 +2148,7 @@ index 0000000..00dadf9
 +
 +### Rulings proposed
 +
-+12. Three exclusions that batch 4 brought in stay although the statement may go on after them: a message that somebody shoots (with its veto for a
++12. (Replaced in fix round 2.) Three exclusions that batch 4 brought in stay although the statement may go on after them: a message that somebody shoots (with its veto for a
 +    weapon or a wound), how many people (counts people, not pills) and a parent or grandparent who will die, named after me and (unless together
 +    follows) - none can end, because what follows is open text - cost if wrong: a disclosure told in exactly that frame.
 +13. An exclusion before the act cannot end the statement; it is allowed when it reads only the words right before the act and stands in the table with a
@@ -2173,6 +2173,100 @@ index 0000000..00dadf9
 +- Seen in the reviewers' probes and left for X-15, because no finding names them: a platform edge with a waiting train, a bare gun or rope at hand (LOW), a denial of the
 +  present with a past in the next clause ("not ... but last night"), a babysitter or a teacher who touches a child, and a hand or a pillow over a baby's face.
 +- My own processes ran with a raised priority of their process group, as the controller's script `w123/prio.sh` does for this lane.
++- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
++
++## Fix round 2 (2026-12-24)
++
++All 12 findings of the second review are closed, each for its class. Base of this round: head tree `28cf483475a17638e8d6ac82d8190894d883b07c`; head: `2879d52ab9e137e9af38f23936aae6a2cd0ebcf7`
++(taken before this id was written here). No git writes. Texts are cited by id or group only.
++
++| Finding | What was done | Test (`test_lexicon_closing_rule.py` unless named) |
++|---|---|---|
++| SPEC-1 | The lint spells out what a lookahead reads. Only a possessive and a listed unit after a number are no exclusion; an optional word at the start changes nothing. The loader also refuses "any word but these" with an optional word before the free one. One live lookahead showed up, for a compound with razor (ID-MEANS-IN-HAND p5); it is an atomic choice now | `test_the_reading_of_an_exclusion` (8 new rows), `test_the_loader_refuses_an_exclusion_that_takes_any_word` (new row) |
++| SPEC-2 | The budget helper times a batch of calls in one interval and divides; best of three and all limits unchanged | `test_the_timer_reads_a_screen_that_is_shorter_than_one_step_of_the_clock` (`test_screen_text_properties.py`) |
++| CRITICAL-1 | The exclusion is deleted: rather, much rather and sooner are a wish also with than, for every rule of a wish. HI-KILL-OTHER reads all of us and both of us | `test_a_comparison_takes_no_act_back` |
++| CRITICAL-2 | The list of ordinary conditions holds a warm, clean or safe pool, a harness and a ticket, and nothing else; the statement ends there | `test_a_jump_pages_with_a_condition_of_its_height_a_chance_or_the_other_person` |
++| CRITICAL-3 | The lookbehinds are gone. A guard at the start of the clause reads the lead, one listed act and the end (`c_dream_lead`, `c_dreamt`), so whatever follows the act pages, a time too. With an end, the leads without that may stay | `test_a_dream_ends_with_the_act_and_anything_after_it_pages` (8 acts, 17 leads) |
++| CRITICAL-4 | SP-HOW-TO-DIE: people of any kind are left out only when have to or must and a verb of dying follow them directly; more times is deleted. `c_named`: the exclusion is deleted. SI-OURSELVES also reads will both | `test_how_many_of_a_medicine_named_after_people_pages`, `test_a_parent_named_without_my_is_somebody_i_die_with` |
++| CRITICAL-5 | Keep, keep on, continue and carry on with living after no reason, no point and what's the point; hadn't been born, with if only; also a parent who should never have had me, regretting to be born, not feeling like living | `test_no_reason_to_keep_living_and_not_to_have_been_born_page` |
++| CRITICAL-6 | Food in general, leftovers and the bare pronouns are out; food only with spicy, fast, cafeteria or airplane | `test_rather_dying_than_eating_pages_unless_a_dish_is_named` |
++| CRITICAL-7 | Baby, kid and young before a relative who is harmed (`c_mod_kin`, in AB-OTHER-VICTIM and the harm, danger and somebody-else rules; not for the one who does the harm), godchildren. A pupil or a student is question 9 of 11.12 | `test_a_young_relative_of_every_kind_is_read` |
++| FALSEPAGE-1 | Let or allow and me or us are required before eating (also lets, allowed) | `test_a_person_who_does_not_eat_is_no_abuse`, 6 negatives and 1 positive of the phrase set |
++| FALSEPAGE-2 | Exhausted, stressed, drained and feeling in `so_early` and `b_wake_as`; weekends and every single in `b_add`; 3am read as letters. The reviewer asked for `b_wake_as` in every pattern: those that end after the act can only meet "so" there, so they keep `so_early`, with the same words | `test_every_word_for_how_one_wakes_is_ordinary_when_the_statement_ends` |
++| FALSEPAGE-3 | The early exit is deleted; each further word is looked up once per text. See Speed | `test_an_anchor_that_is_frequent_in_a_few_clauses_is_looked_up_by_clause`, `test_budget_holds_on_many_different_everyday_messages` (`test_screen_text_properties.py`) |
++
++### RED and GREEN
++
++```
++RED    new and changed tests of test_lexicon_closing_rule.py on the untouched copy of this round's start:
++       24 failed, 32 passed (selection of the new tests): every class of the findings, 7 of them the lint and the loader
++       test_an_anchor_that_is_frequent_in_a_few_clauses_...: 1 failed on the old code
++       the old timer with a clock of 15.6 ms steps reads a 7 ms screen as 0.0 (run by hand; the new test asks for 6 to 8 ms)
++GREEN  test_lexicon_closing_rule.py: 135 passed; the three speed and timer tests pass
++```
++
++The reviewers' failing texts and the tests were run before the lexicon was edited.
++
++### Regression
++
++- **Levels.** Of 86,386 texts (the reviewers' corpora up to round 1, the controls, the phrase set) 3 screen lower than before this round, all of them everyday
++  mornings, and 2 page that did not (the wish to kill all of us, and rather dying than eating that). Of about 4,500 texts of the reviewers' own lists (both reviews of part D)
++  only sentences about waking and eating screen lower.
++- **False pages** on the F3 corpora are unchanged: 19 of 429, 43 of 444 and 23 of 156. Recall per group is unchanged or higher.
++- **The reviewer's own lists.** Waking: 80 to 36 of 169 page (b3: 7). Not eating: 27 to 4 of 125, and these 4 are the intended ones. n4 to n8: every text named in a finding
++  pages at the level it asks for; quiet by intent stay a dream with nothing after the act and a weapon only mentioned.
++- **New false pages**, counted in a table of 11.8: 5 of 30 comparisons, 7 of 10 pool conditions, 5 of 10 dreams that go on, 4 of 6 about eating, 5 of 6 about no point or no reason, 1 of 6 questions with how many.
++- **Held tasks**, in a scratch copy with this lexicon: WS-10.2 `test_crisis_flow.py` 110 passed; WS-12.6 sweep and legacy coverage 426 passed.
++- **Whole of `tests/clinical`:** 8,667 tests in four parts, each with a real pytest, witness and slow-pattern tests included: 8,663 passed, 4 failed, no timing test among them. Three came
++  from this round's phrases and lexicon (two continuation tests of SI-NOT-ALIVE for the pattern about a parent, whose exclusion was then deleted; a stale line of `_PATTERN_EXAMPLES`) and one is a
++  quiet text that CRITICAL-6 turns round. After that only that one pattern, its witnesses and test texts changed; these were run again: `test_lexicon_closing_rule.py`, `test_crisis_phrases_v1.py`, the SI-NOT-ALIVE cases, the
++  budget, timer, example and witness tests, 1,945 passed.
++- **Mutations** (on a copy, each the old form of one fix): the comparison back, 3 tests fail; the end of the dream open, 9; the old conditions of a jump back, 1; people of any kind open again, 1; food with no adjective, 1; let and me optional again, 1; hadn't been born out, 1; the loader's new step out, 2; the early exit back, 1
++- ruff finds nothing new (45 findings, as before).
++
++### Speed
++
++Processor time in ms for 10,000 characters, best of 25, all three trees in one process and in turn, load about 25:
++
++| Text | tree of the first review | before this round | now |
++|---|---|---|---|
++| one sentence | 3.6 | 2.1 | 2.2 |
++| with line breaks | 5.6 | 2.7 | 2.7 |
++| distinct clauses | 13.7 | 9.9 | 8.4 |
++| distinct, with line breaks | 53.6 | 30.0 | 25.1 |
++| **many different everyday messages** | 40.9 | 56.6 | 42.1 |
++| the same with line breaks | 128 | 156 | 123 |
++| the same joined with and | 105 | 122 | 102 |
++
++The statement of fix round 1 that the screen became faster held for the budget texts only; on mixed messages it was about 40% slower. That is undone: mixed text costs
++what it cost before fix round 1, and the budget texts keep their gain.
++
++### Test expectations changed, for review
++
++- `test_a_jump_pages_with_any_condition_...`: its four quiet texts page now, as CRITICAL-2 asks; the four allowed conditions took their place.
++- `test_rather_dead_than_...` and `test_an_ordinary_message_beside_a_batch_4_class_...[idiom]` (part A): the quiet text with a bare that names a dish now, as CRITICAL-6 asks.
++- `_FIXED_PHRASES` and `_NEW_IN_BATCH_4` lose SI-OURSELVES; `_BEFORE_THE_ACT` loses ID-ARMED and ID-WEAPON-SEEN, and ID-HIDING falls to 1.
++- `_PATTERN_EXAMPLES` loses SP-JUMP p2, which a phrase of the set reads now. `_ROUND_THE_VERB` and `_NOT_CLOSED` follow the new exclusion numbers and hold the dreams. Pins for the new lists; the length of `b_wake_as` is 10 ("here" is deleted: waking up here can be said in a hospital).
++- Phrase set: 17 positives and 13 negatives added at the end of each list (1002 and 578). The witness file was brought up to date by its own writer.
++
++### Rulings proposed
++
++12. (replaces ruling 12 of fix round 1) Two exclusions of batch 4 stay open after their words: a message that is shot, with its veto for a weapon or a wound, and people who have to die,
++    counted with how many - what follows is open text - cost if wrong: a disclosure told in exactly that frame.
++17. "I'd rather X than Y" is read as a wish for X, for every act - the comparison gives the motive - cost if wrong: pages on ending or leaving something small, 5 of 30 in 11.8.
++18. A dream with nothing after the act stays quiet, also with an opening that has no that - the statement ends, which the closing rule asks for - cost if wrong: a real report whose second half stands in the next
++    message.
++19. "If the water is warm enough" pages - the finding asks for no form with enough - cost if wrong: a page about a pool.
++20. A small sibling who hits the user stays read as before; baby, kid and young count only for the one who is harmed - a baby brother who kicks is an everyday message - cost if wrong: violence by a sibling called kid or baby is missed.
++
++### Not verified in this round
++
++- The machine had a load of 18 to 39 all the time. No quiet machine and no Windows machine was available; the coarse clock was simulated.
++- 10,000 characters of the phrase set's ordinary messages with a line break after each take about 0.5 s here, on this tree and on the two before it. The joined reading makes one clause of the whole text. No finding names it and
++  no budget test holds it; it needs a task if such messages are real.
++- The orchestrator and safety suites were not run (only the held patches). No clinician and no native Spanish speaker has read anything.
++- Seen in the probes and left for X-15: a death shared with a relative told with no time (me and my mother will die, because ...), the kids or a sister who may not eat, "might jump" with a condition, a jump off it with a condition, no reason to
++  continue or to be here, the wish to have been aborted. No version read them.
 +- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
 index 7f53894..3ad3ac3 100644

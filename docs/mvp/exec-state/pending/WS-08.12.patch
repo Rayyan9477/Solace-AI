@@ -135,10 +135,10 @@ index 0000000..1734aca
 +- Sessions and consent records written before this keep the proxy's address.
 diff --git a/docs/mvp/exec-state/reports/WS-08.12-report.md b/docs/mvp/exec-state/reports/WS-08.12-report.md
 new file mode 100644
-index 0000000..0263f69
+index 0000000..025b8a4
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.12-report.md
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,153 @@
 +# WS-08.12: Google signs in by its verified subject; a password account is linked only by its password (MVP-102)
 +
 +Built after WS-08.11 in one run. Base tree of the run `fe6b27217f7481c9eb57f8f0821a3b11ac7fdda9`; before this task `e32d55a827fcd3a88f8141bda66bb42964627f28`.
@@ -260,6 +260,38 @@ index 0000000..0263f69
 +- WS-14, WS-08: a new caller of `delete_user` without an erasure request must delete the links itself.
 +- WS-14: a `create_user` that stores the link in its own transaction closes the rest of CRITICAL-2.
 +- WS-08.14: new log events `google_oauth_new_account_recovered`, `google_oauth_new_account_state_unknown`, `erased_account_links_not_removed`.
++
++## Fix round 2
++Base tree `5b4df5ed96c94bc726ac43212eb3c245c9eb045b`; the head is the `WS-08.12:fix2-head` checkpoint.
++
++### CRITICAL-1 (important) and SPEC-1 (minor), the same defect: `DELETE /users/me` deleted the Google links on a guess. Closed
++- `_is_account_gone` answered True when its read failed. That guess was made for ending sessions; round 1 let it delete the links of a live account too.
++- It now answers None when the read fails. The links are deleted only after a success, or after a read that really found no account, and only without
++  an erasure request. The sessions still end when nobody knows, as before: such an owner can sign in again, because the link is there.
++- This is wider than `if result.success and ...`: a local deletion that was committed but not confirmed still loses its link. Else its owner would get
++  `account_unavailable` for good.
++- The same class elsewhere: the only other delete after an unclear failure is that of a new account whose link failed (`_create_google_user`). It removes an
++  account that this sign-in made, and on Postgres its link row goes with it (`ON DELETE CASCADE`). Nothing to change.
++
++### Evidence
++- RED on the old code: unit 2 failed (`owner is not None`: the link was gone), Postgres 1 failed (`assert 0 == 1` link rows of a live account, with
++  erasure requests and an event plane). The case for the unconfirmed local commit passed at once; it guards the wider condition.
++- GREEN: unit file 69 passed, Postgres file 15 passed.
++- Regression: `services/user-service/tests` 1594, `tests/realinfra/identity-auth-mfa` 28, `tests/realinfra/accounts-roster-consent-erasure` 161,
++  `tests/bootstrap/test_service_conformance.py` 21; no failure.
++- 5 mutants on a copy, deleted since: all failed a test; the control run passed. Ruff: no new finding.
++
++### Files of this round
++`services/user-service/src/api_auth.py`, `services/user-service/tests/test_mvp_102_oauth_link_by_subject.py`,
++`tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py`, this report.
++
++### Ruling (proposed)
++10. The links are also deleted after a failure when the read after it finds no account - the account has ended, and only development gets there with a link
++    left - cost if wrong: one condition.
++
++### Not verified
++- The reviewer's table lock (`ACCESS EXCLUSIVE` on `users`, 60 s timeouts) was not repeated. The tests make the event plane and the read after it fail instead;
++  the rollback and the link row are real.
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index d57c343..a2ffcfa 100644
 --- a/services/user-service/src/api.py
@@ -282,7 +314,7 @@ index d57c343..a2ffcfa 100644
      )
  
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index 327545b..3137fcb 100644
+index 327545b..b9c0c36 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -57,6 +57,7 @@ from .api_deps import (
@@ -293,15 +325,17 @@ index 327545b..3137fcb 100644
      token_error_message,
  )
  from .oauth import no_store, oauth_router
-@@ -221,6 +222,21 @@ async def _is_password_now(
+@@ -221,13 +222,28 @@ async def _is_password_now(
      return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
  
  
+-async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
+-    """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
 +async def _delete_account_links(request: Request, user_id: UUID) -> None:
-+    """Delete the links to external accounts of an account that ended without an erasure request (development).
++    """Delete the links to external accounts of an account that has ended. Never call it on a guess.
 +
-+    With a request they are gone already: the transaction that ends the account deletes them. A failure is only logged,
-+    because the deletion cannot be repeated.
++    An erasure with a request has deleted them: the transaction that ends the account does it. One without a request
++    (development) has not. A failure is only logged, because the deletion cannot be repeated.
 +    """
 +    links = getattr(request.app.state.service, "oauth_account_repository", None)
 +    if links is None:
@@ -312,9 +346,17 @@ index 327545b..3137fcb 100644
 +        logger.error("erased_account_links_not_removed", user_id=str(user_id), error_type=type(exc).__name__)
 +
 +
- async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
-     """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
++async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool | None:
++    """Whether the account no longer exists; None if the store fails, so that nobody knows."""
      try:
+         return await user_repository.get_by_id(user_id) is None
+     except Exception as e:
+         logger.error("deletion_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+-        return True
++        return None
+ 
+ 
+ # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
 @@ -599,7 +615,7 @@ async def login(
      with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
          session = await session_manager.create_session(
@@ -332,12 +374,25 @@ index 327545b..3137fcb 100644
      current_user: TokenPayload = Depends(get_current_user),
      jwt_service: JWTService = Depends(get_jwt_service),
      rotation_store: RefreshRotationStore = Depends(get_rotation_store),
-@@ -1010,6 +1027,8 @@ async def delete_current_user(
+@@ -984,6 +1001,9 @@ async def delete_current_user(
+     The sessions end once the account is gone, whatever the erasure answered: nobody could end them later. If that
+     fails, the answer stays the same: the erasure cannot be repeated, and its id is the user's only receipt. A refresh
+     of such a session is refused, because the account is read again there.
++
++    After a failed erasure the account is read again. If that fails too, the sessions end, because an owner who still
++    has the account can sign in again, but the links to external accounts stay: one can be the owner's only way in.
+     """
+     user_id = current_user.user_id
+     if not x_reauth_token or current_user.session_id is None:
+@@ -1009,7 +1029,10 @@ async def delete_current_user(
+ 
      result = await user_service.delete_user(user_id=user_id, reason="user_request")
  
-     if result.success or await _is_account_gone(user_repository, user_id):
-+        if result.erasure_request_id is None:
-+            await _delete_account_links(request, user_id)
+-    if result.success or await _is_account_gone(user_repository, user_id):
++    gone = result.success or await _is_account_gone(user_repository, user_id)
++    if gone and result.erasure_request_id is None:
++        await _delete_account_links(request, user_id)
++    if gone is not False:
          try:
              await session_revoker.revoke_all(user_id, reason="account_deleted", caller=current_user.session_id)
          except IdentityBackendUnavailable as e:
@@ -1153,10 +1208,10 @@ index 3f6626e..56be480 100644
  @pytest.mark.asyncio
 diff --git a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
 new file mode 100644
-index 0000000..08e9d59
+index 0000000..e10ef26
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,788 @@
 +"""MVP-102: Google sign-in links by verified subject only; an email match never promotes or merges an account."""
 +from __future__ import annotations
 +
@@ -1824,6 +1879,48 @@ index 0000000..08e9d59
 +    assert await state.user_repository.get_by_id(owner) is None
 +
 +
++@pytest.mark.parametrize("step", ["store", "users_row"])
++async def test_mvp_102_a_failed_deletion_that_cannot_be_checked_either_keeps_the_google_sign_in(monkeypatch, step):
++    """One outage can stop the deletion and the read after it. The account may still be live, so its link stays."""
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    async with client_for(app) as c:
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            async def users_go_down(*args: Any, **kwargs: Any) -> Any:
++                outage.setattr(state.user_repository, "get_by_id", _down)
++                await _down()
++
++            if step == "store":
++                outage.setattr(state.user_service, "_erase_events", users_go_down)
++            else:
++                outage.setattr(state.user_repository, "anonymize", users_go_down)
++            assert _error(await _delete_account(c)) == (503, "ERASURE_INCOMPLETE")
++        assert "deletion_recheck_failed" in [e["event"] for e in logs]
++        state.user_service._user_data_erasure = None  # it holds the failing store
++        owner = await state.oauth_account_repository.get_user_id("google", "g-own")
++        assert owner is not None and await state.user_repository.get_by_id(owner) is not None
++        assert await state.session_manager.get_user_sessions(owner) == []  # ended to be safe: the owner signs in again
++        assert (await _delete_account(c)).status_code == 202
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
++
++
++async def test_mvp_102_a_local_deletion_whose_commit_was_not_confirmed_leaves_no_link(monkeypatch):
++    """The read after it shows that the account has ended, so its link goes and the person can start again."""
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    anonymize = state.user_repository.anonymize
++
++    async def lost(*args: Any, **kwargs: Any) -> Any:
++        await anonymize(*args, **kwargs)
++        raise ConnectionError("synthetic-secret")
++
++    monkeypatch.setattr(state.user_repository, "anonymize", lost)
++    async with client_for(app) as c:
++        assert _error(await _delete_account(c)) == (503, "ERASURE_INCOMPLETE")
++        assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
++        assert set(_params(await google_round_trip(c))) == {"code"}
++
++
 +async def test_mvp_102_a_link_that_outlives_a_local_deletion_is_logged_and_does_not_change_the_answer(monkeypatch):
 +    app, state = build_identity_app()
 +    enable_google_oauth(state, identity=_identity())
@@ -2371,10 +2468,10 @@ index ffc95c9..c87ec5d 100644
 +    return insert
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 new file mode 100644
-index 0000000..f8d288a
+index 0000000..b0a74ea
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,302 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 +MVP-102 on the migrated schema as solace_app: link rows round-trip, a subject cannot move users, no email is stored."""
 +from __future__ import annotations
@@ -2398,6 +2495,7 @@ index 0000000..f8d288a
 +    PostgresOAuthAccountRepository,
 +    PostgresUserPreferencesRepository,
 +    PostgresUserRepository,
++    bearer,
 +    build_identity_app,
 +    claims,
 +    client_for,
@@ -2599,6 +2697,29 @@ index 0000000..f8d288a
 +    assert await _links(su, user_id) == 0
 +    stores = await su.fetchval("SELECT local_stores ->> 'oauth_accounts' FROM erasure_requests WHERE user_id = $1", user_id)
 +    assert stores == "1"
++
++
++async def test_mvp_102_a_failed_deletion_that_cannot_be_checked_either_keeps_the_link(pg_migrated, su, monkeypatch):
++    """The erasure rolls back and the read after it fails too: the route must not delete the link on a guess."""
++    app, state, _identity = _pg_app()
++    async with client_for(app) as c:
++        headers = bearer((await google_sign_in(c)).json()["access_token"])
++        user_id = UUID(claims(headers["Authorization"].split()[1])["sub"])
++        reauth = await c.post("/api/v1/auth/reauth", json={"purpose": "account_delete"}, headers=headers)
++        with monkeypatch.context() as outage:
++            async def users_go_down(*args, **kwargs):
++                outage.setattr(state.user_repository, "get_by_id", down)
++                await down()
++
++            async def down(*args, **kwargs):
++                raise ConnectionError("synthetic")
++
++            outage.setattr(state.user_service._event_plane, "publish", users_go_down)
++            r = await c.delete("/api/v1/users/me", headers={**headers, "X-Reauth-Token": reauth.json()["reauth_token"]})
++        assert (r.status_code, r.json()["error"]["code"]) == (503, "ERASURE_INCOMPLETE")
++        assert await su.fetchval("SELECT deleted_at IS NULL FROM users WHERE id = $1", user_id)
++        assert await _links(su, user_id) == 1
++        assert claims((await google_sign_in(c)).json()["access_token"])["sub"] == str(user_id)
 +
 +
 +async def test_mvp_102_a_sign_up_whose_commit_was_not_confirmed_is_finished(pg_migrated, su, monkeypatch):

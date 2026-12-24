@@ -1,0 +1,794 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.12-report.md b/docs/mvp/exec-state/reports/WS-17.12-report.md
+new file mode 100644
+index 0000000..3c83557
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.12-report.md
+@@ -0,0 +1,79 @@
++# WS-17.12 report: session ownership, server-owned roles and clinician scoping in memory
++
++Status: DONE_WITH_CONCERNS (the first concern needs a decision). Base tree `9972673e2713fb82cdd2155278f4e2108aab5f52`; the head tree is in the agent's return. Early W3 lane, held until W1 and W2 close.
++
++## Files
++- `services/memory_service/src/api.py`
++  - `_authorize` is async: `await can_access_subject(...)`, then `set_subject_context(...)`. It is the first statement of the eight read and write routes. `_STAFF_ROLES` is gone.
++  - `_authorize_deletion`: only the user or an `admin`, then the subject context. It never asks for an assignment.
++  - `/session/message` with the role `assistant` needs a service acting for the user; any user token gets 403.
++  - `SessionOwnershipError` is a 404 "Session not found". The private `_active_sessions` access is gone.
++  - `session_limit` of `/profile` is 1 to 50, as in `UserProfileRequest`.
++- `services/memory_service/src/domain/service.py`: `_require_session_owner`, first in `end_session`, `add_message` and `consolidate`; `_RESERVED_METADATA_KEYS` and `_strip_reserved` for messages and `/store`.
++- `services/memory_service/src/domain/models.py`: `SessionOwnershipError(LookupError)` with a fixed text.
++- `services/memory_service/src/schemas.py`: the role is `user` or `assistant`; `system` is a 422 for everybody.
++- New tests: `services/memory_service/tests/test_mvp_143_session_ownership.py` (35 cases), `tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py` (4 cases).
++- `services/memory_service/tests/test_mvp_059_api_ownership.py`: the staff-bypass test is replaced, as the readiness file asks (admin 403 on every route but DELETE; unassigned clinician 403 everywhere; assigned clinician served everywhere but on DELETE). In one other test the clinician is now assigned (set-up only).
++
++## RED (before any source change)
++- New unit file: **20 failed, 15 passed**. `DID NOT RAISE LookupError` for the three calls; the forged metadata kept; `system` and a user's `assistant` accepted; 200 instead of 403 for a clinician; the RLS user was the caller; 200 for a `session_limit` of -1, 0 and 51. The 15 that passed guard behaviour that was right.
++- `test_mvp_059_api_ownership.py`: **16 failed, 83 passed** (admin and unassigned clinician served on eight routes each).
++- Real Postgres: **3 failed, 1 passed**. The first is the known gap: a clinician's write was a 503 (`InsufficientPrivilegeError`). The one that passed is the DELETE rule, which was right.
++- My first unit run had errors of my own fixtures (a JWT manager without a blacklist, too few messages for a summary); I corrected them before the counts above.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_143_session_ownership.py`; `test_mvp_059_api_ownership.py` | 35; 99 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 56 passed (4 new) |
++| `services/memory_service/tests` (includes the unit files) | 2230 passed |
++| `test_session_lifecycle.py`; `tests/contracts`; `test_service_conformance.py` | 9; 9; 21 passed |
++| `test_mvp_038_lint_gate.py` and `test_import_roots.py` | 17 passed, 1 xfailed |
++| `services/orchestrator_service/tests -k memory` | 6 passed, 1 xpassed (a flake quarantined long ago, `strict=False`) |
++
++- Mutations on a copy (deleted), with the two unit files: 35 of 36 killed, among them the missing `await`, the context set before the check, a role as the fallback for a failed lookup, and each route without `_authorize`. The survivor (`role: user` in `/store` dropped) is pinned by an existing test in `test_mvp_146_durable_context.py`, which was not part of that run.
++- Ruff: the three test files are clean; the sources have the same findings as before.
++
++## Proposed rulings
++1. `/store` keeps a metadata `role` of exactly `user` and drops every other one. The readiness file says to drop all; the later ruling 8 of WS-17.9 keeps `user`, and an existing test pins it - it says what a missing role says - cost if wrong: one line.
++2. The role check of `/session/message` asks for a service acting for the user, not for the orchestrator by name - only the orchestrator may act for a user, and the shared grant table decides that - cost if wrong: another service that gets the grant could write assistant messages.
++3. The refusal of an `assistant` message is a 403 and not a 422 - the body is valid, the caller is not allowed - cost if wrong: one status code.
++4. A `session_limit` outside 1 to 50 is a 422 - the limits are those already in `UserProfileRequest`; I found no caller that sends one - cost if wrong: two numbers.
++5. The two rulings of the readiness file are applied: a failed access check raises (500), and a foreign session is a 404.
++
++## Concerns
++1. An assigned clinician can write into the patient's memory, also as the role `user`. The record then reads as the patient's own words in the context and in the crisis history. The readiness file wants these routes open to an assigned clinician; nothing in the record says who wrote it until the audit of WS-17.14.
++2. The ownership check knows only the sessions of this process. After a restart a foreign id is an unknown id and is served. The caller then still reaches only their own records, and Postgres refuses to replace another user's summary.
++
++## Hand-offs
++- Can be ticked, all to WS-17.12: from WS-17.4 (ownership check moved), both lines from WS-17.6 (`session_limit`; the upper bound of `time_range_hours` is not needed), from WS-07.8 (the check is awaited and never guards a deletion), from WS-17.9 (roles). The W2 gap "staff get empty reads and 503 on writes" is closed.
++- WS-11.12 (chat path): send assistant turns with an on-behalf-of token, and never a `system` turn.
++- WS-17.14: `_authorize` is async, and DELETE has its own `_authorize_deletion`; both need the requested subject set as their first line. A foreign session is now refused inside the service, after the route's log line.
++
++## Not verified
++- The live stack, `mypy`, and the 500 body of a failed access check: only that the error is raised and the service is not reached.
++- Access through an acknowledged crisis on the memory routes; it is tested in the shared package (WS-07.8).
++- One real-infra run was cut off by my own time limit. It left one Postgres container, which I removed; I matched it to my run by inference (created 13 s into that run, a migrated schema without rows, no connections), not by a label that names the run.
++
++## Fix round 1 (WS-17.12-R0-SPEC-1)
++The finding is right: nothing pinned the ruling for a token other than a plain `user` one. The code already refused these cases, so this round adds tests only (7 cases in `test_mvp_143_session_ownership.py`, now 42) and changes no source.
++- `test_mvp_285_no_user_token_may_send_an_assistant_message` (6 cases): an assigned clinician, and one who is also an admin, for the patient; a clinician, admin, superadmin and therapist for themselves. Each gets the 403 of the role check (the text is compared, so the 403 of the access check does not count) and nothing is stored. The same caller may then write there as `user`, so it is the role that was refused. An admin for a patient is not a case here: the access check refuses that, and the 059 file covers it.
++- `test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_metadata`: the other way to the same label, on `/session/message` and `/store`.
++
++**RED.** The new tests pass on the current code, so there was no RED without a mutation. I broke the ruling in seven ways on a copy (deleted). The 35 older cases of this file passed under all seven; the new cases failed under each:
++
++| Mutation | Older cases | New cases |
++|---|---|---|
++| check only tokens with the `user` role | 35 passed | 6 failed |
++| clinicians exempt | 35 passed | 3 failed |
++| admins exempt | 35 passed | 2 failed |
++| check only self-writes | 35 passed | 2 failed |
++| check only writes for somebody else, or by a `user` token | 35 passed | 4 failed |
++| `/store` keeps a metadata role `assistant` | 35 passed | 1 failed |
++| `/session/message` takes `assistant` from the metadata | 35 passed | 1 failed |
++
++The 059 file was not run against the mutations (nine minutes a run on the busy machine), nor was the rest of the memory suite.
++
++**GREEN and regression.** 42 passed. `services/memory_service/tests` 2237 passed; `tests/realinfra/memory-service` 56 passed (REQUIRE_REALINFRA=1); `test_session_lifecycle.py` 9; `tests/contracts` 9; `test_service_conformance.py` 21 passed. Ruff is clean on the changed file.
++
++Concern 1 above stays open: an assigned clinician can still write into the patient's memory as `user`.
+diff --git a/docs/mvp/exec-state/reports/WS-18.F1-report.md b/docs/mvp/exec-state/reports/WS-18.F1-report.md
+new file mode 100644
+index 0000000..d2450b9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.F1-report.md
+@@ -0,0 +1,65 @@
++# WS-18.F1 report: access audit in personality-service
++
++Status: DONE_WITH_CONCERNS. Base tree `2bafee960584e9dcdb677a03085f4e16bc144d8c`; the head tree is in `snapshots.log` under the last `WS-18.F1:head`.
++Held patch until W1 and W2 close.
++
++## Files
++- `services/personality_service/src/api.py`: an audit dependency, first in `dependencies=[...]`, on six routes
++  (`/detect`, `/style`, `/adapt`, `/profile/{user_id}`, `/profile/update`, `DELETE /user/{user_id}`; the brief said five).
++  `/status`, `/traits`, `/styles` write no row. No change to who may call a route.
++- New `services/personality_service/tests/test_ws18_f1_access_audit.py` (57 cases).
++- `services/personality_service/tests/test_api.py`: set-up only (`test_service_unavailable` now has an authenticated service;
++  it still asserts 503).
++
++## RED (before the source change)
++`48 failed, 7 passed`: no row (`ValueError: not enough values to unpack (expected 1, got 0)`), `assert [] == [True]`,
++`assert [] == [['http.response.start', 'http.response.body']]`. The 7 that passed guard behaviour that was right
++(401 without a token, no row).
++The two cut-off cases were added after GREEN and have had no RED.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| the new file | 57 passed |
++| `services/personality_service/tests` | 625 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build/test_mvp_038_lint_gate.py`, `test_import_roots.py` | 18 passed |
++
++Mutations on a copy (removed): 19 of 20 killed. The survivor (`except BaseException` to `except Exception` in the service
++dependency) is equivalent: the status is 500 from the start and the row is written in `finally`.
++Ruff: `api.py` has the same 8 findings as before; the new file is clean.
++
++## Proposed rulings
++1. The three service-token routes do not use `audit_phi_access`: it depends on `get_current_user`, which refuses a plain
++   service token, so it would change who may call. `_audit_service_access` in `api.py` writes the same row with `audit()` -
++   cost if wrong: about 30 lines move into the shared module.
++2. It takes status and outcome from the private helpers of `audit_runtime`, not from a copy - the two row kinds cannot drift
++   apart - cost if wrong: a rename there breaks this file (the tests show it).
++3. A POST that only reads (`/style`, `/adapt`) is `PHI_WRITE`, as the shared dependency maps every POST - cost if wrong:
++   one mapping.
++4. The service name is the actor on every service route; `via_service` and `on_behalf_of` are set only for an on-behalf-of
++   token, the second only when the subject column does not name that user (IF-14) - cost if wrong: two detail keys.
++5. A body that is not valid gives a row without a subject, never the caller - cost if wrong: an attempt whose body named a
++   person cannot be traced to them.
++6. An unauthenticated call to a service that is not initialised now gets 401, not 503, because the audit is first - cost if
++   wrong: one status code during start-up.
++
++## Concerns
++- `/detect`, `/style` and `/adapt` accept any service, and an on-behalf-of token for another user (WS-18.8). The rows now
++  show it (`on_behalf_of`), they do not stop it.
++
++## Hand-offs
++- Can be ticked: the WS-09.12 line "Adopters ..." for WS-18.F1.
++- **WS-18.8 and any new route:** the new test fails until the route is in `AUDITED` or `NO_PERSONAL_DATA`. A body route sets
++  `_requested_subject` as its first line. A refusal must be an `HTTPException`, not a returned `JSONResponse`. A service
++  route that is not a POST must give `_audit_service_access` its event type (it writes `PHI_WRITE`).
++- **WS-09.x:** `audit_phi_access` could accept a service principal; then `_audit_service_access` goes away. Other adopters
++  with service-token routes need the same.
++
++## Not verified
++- No full stack and no Docker: no row was written to a real `audit_events` table from this service. That `main.py`
++  configures the writer is WS-04.10's work and was not re-tested here.
++- Malformed JSON is refused by FastAPI before any dependency runs, so it gives no row (no data is touched).
++- When the orchestrator is not initialised (503) the row of a body route has no subject.
++- `mypy` was not run.
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index c730fa8..135501b 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -3,9 +3,12 @@ Solace-AI Personality Service - REST API Endpoints.
+ Personality detection, profile management, and style adaptation endpoints.
+ """
+ from __future__ import annotations
++from collections.abc import AsyncIterator
++from contextvars import ContextVar
+ from typing import Annotated
+ from uuid import UUID
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
++from pydantic import TypeAdapter, ValidationError
+ import structlog
+ 
+ from .schemas import (
+@@ -26,7 +29,7 @@ from solace_security.middleware import (
+     get_current_user,
+     get_current_service,
+ )
+-from solace_security import Role
++from solace_security import Role, audit_runtime
+ from solace_common.request_context import reset_current_user_id, set_current_user_id
+ 
+ logger = structlog.get_logger(__name__)
+@@ -46,6 +49,74 @@ def get_orchestrator(request: Request) -> PersonalityOrchestrator:
+ OrchestratorDep = Annotated[PersonalityOrchestrator, Depends(get_orchestrator)]
+ 
+ 
++# WS-18.F1: every route that reads, writes or deletes a person's personality data writes one access audit row.
++# A route that takes the person from its body names them here, as the first line of its handler.
++_requested_subject: ContextVar[str | None] = ContextVar("personality_requested_subject", default=None)
++_PATH_USER_ID = TypeAdapter(UUID)
++
++
++def _body_subject(_request: Request) -> str | None:
++    """The person the body asked for, or None when the handler did not run. Read once, so no request inherits it."""
++    subject = _requested_subject.get()
++    _requested_subject.set(None)
++    return subject
++
++
++def _path_subject(request: Request) -> str | None:
++    """The person in the path, as the handler reads it: FastAPI also takes ``urn:uuid:<id>`` and ``{<id>}``.
++
++    A text that is no id goes on as it is: the audit writer does not store it, only that it was no id.
++    """
++    raw = request.path_params.get("user_id")
++    try:
++        return str(_PATH_USER_ID.validate_python(raw))
++    except ValidationError:
++        return raw
++
++
++async def _audit_service_access(
++    request: Request, response: Response, service: AuthenticatedService = Depends(get_current_service),
++) -> AsyncIterator[None]:
++    """``audit_phi_access`` for a route behind a service token, which has no user principal to depend on.
++
++    Status and outcome follow the shared dependency. The actor is the calling service; ``on_behalf_of`` names the
++    user of an on-behalf-of token when the subject column does not.
++    """
++    route = request.scope.get("route")
++    status_code = 500
++    try:
++        yield
++        status_code = response.status_code or getattr(route, "status_code", None) or 200
++    except BaseException as exc:  # a cancelled request too: the data may have been read
++        status_code = audit_runtime._status_of(exc)
++        raise
++    finally:
++        template = getattr(route, "path", None) or audit_runtime._UNMATCHED_ROUTE
++        details: dict[str, str | int | bool] = {
++            "method": request.method, "route": template, "status_code": status_code,
++        }
++        subject = _body_subject(request)
++        if service.on_behalf_of:
++            details["via_service"] = service.service_name
++            if audit_runtime._uuid_or_none(subject) != service.on_behalf_of:  # else the subject column names them
++                details["on_behalf_of"] = service.on_behalf_of
++        await audit_runtime.bounded(audit_runtime.audit(
++            audit_runtime.AuditEventType.PHI_WRITE,  # every service route is a POST
++            actor_id=service.service_name,
++            actor_type="service",
++            action=f"{request.method} {template}",
++            outcome=audit_runtime._outcome_of(status_code),
++            resource_type="personality",
++            subject_user_id=subject,
++            details=details,
++        ))
++
++
++_AUDIT_SERVICE = Depends(_audit_service_access)
++_AUDIT_USER_PATH = Depends(audit_runtime.audit_phi_access("personality", subject=_path_subject))
++_AUDIT_USER_BODY = Depends(audit_runtime.audit_phi_access("personality", subject=_body_subject))
++
++
+ def _store_unavailable() -> HTTPException:
+     """The answer to a ProfilePersistenceError, which the domain service has already logged."""
+     return HTTPException(
+@@ -61,6 +132,7 @@ def _user_erased() -> HTTPException:
+ 
+ @router.post(
+     "/detect",
++    dependencies=[_AUDIT_SERVICE],
+     response_model=DetectPersonalityResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+@@ -78,6 +150,7 @@ async def detect_personality(
+     service: AuthenticatedService = Depends(get_current_service),
+ ) -> DetectPersonalityResponse:
+     """Detect personality traits from user text."""
++    _requested_subject.set(str(request.user_id))
+     logger.info("personality_detection_request", user_id=str(request.user_id), text_length=len(request.text))
+     # C.2 RLS: this is a service-to-service call (get_current_service sets no user
+     # GUC), but it reads/writes personality_* rows scoped to request.user_id. Publish
+@@ -105,6 +178,7 @@ async def detect_personality(
+ 
+ @router.post(
+     "/style",
++    dependencies=[_AUDIT_SERVICE],
+     response_model=GetStyleResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+@@ -120,6 +194,7 @@ async def get_style(
+     service: AuthenticatedService = Depends(get_current_service),
+ ) -> GetStyleResponse:
+     """Get style parameters for user."""
++    _requested_subject.set(str(request.user_id))
+     logger.info("style_request", user_id=str(request.user_id))
+     # C.2 RLS: set the per-user GUC so RLS admits this user's personality rows
+     # (SELECT is filtered by the same policy as writes).
+@@ -139,6 +214,7 @@ async def get_style(
+ 
+ @router.post(
+     "/adapt",
++    dependencies=[_AUDIT_SERVICE],
+     response_model=AdaptResponseResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+@@ -154,6 +230,7 @@ async def adapt_response(
+     service: AuthenticatedService = Depends(get_current_service),
+ ) -> AdaptResponseResponse:
+     """Adapt response content to user personality."""
++    _requested_subject.set(str(request.user_id))
+     logger.info("adapt_request", user_id=str(request.user_id), base_length=len(request.base_response))
+     # C.2 RLS: set the per-user GUC so RLS admits this user's personality rows.
+     # P2-7: reset the request-scoped GUC in finally (see /detect).
+@@ -175,6 +252,7 @@ async def adapt_response(
+ 
+ @router.get(
+     "/profile/{user_id}",
++    dependencies=[_AUDIT_USER_PATH],
+     response_model=GetProfileResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+@@ -211,6 +289,7 @@ async def get_profile(
+ 
+ @router.post(
+     "/profile/update",
++    dependencies=[_AUDIT_USER_BODY],
+     response_model=UpdateProfileResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+@@ -227,6 +306,7 @@ async def update_profile(
+     current_user: AuthenticatedUser = Depends(get_current_user),
+ ) -> UpdateProfileResponse:
+     """Update user personality profile."""
++    _requested_subject.set(str(request.user_id))
+     logger.info("profile_update_request", user_id=str(request.user_id), source=request.source.value)
+     # Enforce ownership: user can only update their own profile
+     if str(request.user_id) != str(current_user.user_id):
+@@ -267,6 +347,7 @@ async def update_profile(
+ 
+ @router.delete(
+     "/user/{user_id}",
++    dependencies=[_AUDIT_USER_PATH],
+     status_code=status.HTTP_204_NO_CONTENT,
+     response_class=Response,
+     responses={
+diff --git a/services/personality_service/tests/test_api.py b/services/personality_service/tests/test_api.py
+index 3ae67a1..cd11b4d 100644
+--- a/services/personality_service/tests/test_api.py
++++ b/services/personality_service/tests/test_api.py
+@@ -240,8 +240,12 @@ class TestErrorHandling:
+     def test_service_unavailable(self) -> None:
+         """Test error when service not initialized."""
+         from fastapi import FastAPI
++        from solace_security.middleware import AuthenticatedService, get_current_service
++
+         test_app = FastAPI()
+         test_app.include_router(router, prefix="/api/v1/personality")
++        # A caller is authenticated before anything else is looked at (the access audit is first).
++        test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(service_name="test-service")
+         client = TestClient(test_app, raise_server_exceptions=False)
+         response = client.post(
+             "/api/v1/personality/detect",
+diff --git a/services/personality_service/tests/test_ws18_f1_access_audit.py b/services/personality_service/tests/test_ws18_f1_access_audit.py
+new file mode 100644
+index 0000000..b912051
+--- /dev/null
++++ b/services/personality_service/tests/test_ws18_f1_access_audit.py
+@@ -0,0 +1,434 @@
++"""WS-18.F1: every route that touches a person's personality data writes exactly one access audit row."""
++from __future__ import annotations
++
++import asyncio
++import json
++from datetime import UTC, datetime
++from unittest.mock import AsyncMock, MagicMock
++
++import httpx
++import pytest
++from fastapi import FastAPI, Request
++from fastapi.testclient import TestClient
++
++import solace_security.audit_runtime as ar
++from services.personality_service.src.api import router
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError,
++    ProfilePersistenceError,
++)
++from services.personality_service.src.domain.service import PersonalityOrchestrator
++from services.personality_service.src.schemas import (
++    AdaptResponseResponse,
++    DetectPersonalityResponse,
++    GetStyleResponse,
++    OceanScoresDTO,
++    ProfileSummaryDTO,
++    StyleParametersDTO,
++)
++from solace_infrastructure.gdpr import ErasureIncomplete, ErasureReport
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++PREFIX = "/api/v1/personality"
++CALLER = "99999999-2222-4333-8444-555555555555"
++PATIENT = "11111111-2222-4333-8444-555555555555"
++OTHER = "22222222-2222-4333-8444-555555555555"
++LETTERS = "abcdefab-2222-4333-8444-5555555abcde"
++SERVICE = "orchestrator-service"
++MARKER = "zzsyntheticmarker"
++TEXT = f"I keep a careful plan for every week and I like to talk about new ideas {MARKER}"
++TRAIT_VALUE = 0.8125
++SCORES = {name: TRAIT_VALUE for name in
++          ("openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism")}
++
++
++def _body(path: str, user_id: str) -> dict | None:
++    return {
++        "/detect": {"user_id": user_id, "text": TEXT},
++        "/style": {"user_id": user_id},
++        "/adapt": {"user_id": user_id, "base_response": TEXT},
++        "/profile/update": {"user_id": user_id, "ocean_scores": SCORES},
++    }.get(path)
++
++
++# (method, route template below the prefix): kind of caller, event type, orchestrator method, success status.
++AUDITED = {
++    ("POST", "/detect"): ("service", AuditEventType.PHI_WRITE, "detect_personality", 200),
++    ("POST", "/style"): ("service", AuditEventType.PHI_WRITE, "get_style", 200),
++    ("POST", "/adapt"): ("service", AuditEventType.PHI_WRITE, "adapt_response", 200),
++    ("GET", "/profile/{user_id}"): ("user", AuditEventType.PHI_READ, "get_profile", 200),
++    ("POST", "/profile/update"): ("user", AuditEventType.PHI_WRITE, "get_profile", 200),
++    ("DELETE", "/user/{user_id}"): ("user", AuditEventType.PHI_DELETE, "delete_user_data", 204),
++}
++NO_PERSONAL_DATA = {
++    ("GET", "/status"): "operational counts of the service, no user",
++    ("GET", "/traits"): "the fixed list of trait names",
++    ("GET", "/styles"): "the fixed list of style names",
++}
++SERVICE_ROUTES = [route for route, spec in AUDITED.items() if spec[0] == "service"]
++BODY_ROUTES = [*SERVICE_ROUTES, ("POST", "/profile/update")]
++PATH_ROUTES = [route for route in AUDITED if "{user_id}" in route[1]]
++# Every text that FastAPI takes for the same id.
++SPELLINGS = [LETTERS, LETTERS.upper(), LETTERS.replace("-", ""), f"urn:uuid:{LETTERS}", f"{{{LETTERS}}}"]
++
++
++@pytest.fixture
++def recorded(monkeypatch: pytest.MonkeyPatch) -> list:
++    calls: list = []
++
++    async def fake_audit(event_type, **kwargs):
++        calls.append((event_type, kwargs))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    return calls
++
++
++def _orchestrator() -> MagicMock:
++    orchestrator = MagicMock(spec=PersonalityOrchestrator)
++    scores = OceanScoresDTO(**SCORES)
++    style = StyleParametersDTO()
++    orchestrator.detect_personality = AsyncMock(return_value=DetectPersonalityResponse(
++        user_id=PATIENT, ocean_scores=scores, assessment_source="ensemble", confidence=0.7,
++        evidence=[MARKER], processing_time_ms=1.0))
++    orchestrator.get_style = AsyncMock(return_value=GetStyleResponse(
++        user_id=PATIENT, style_parameters=style, recommendations=[MARKER], profile_confidence=0.5))
++    orchestrator.adapt_response = AsyncMock(return_value=AdaptResponseResponse(
++        user_id=PATIENT, adapted_content=TEXT, applied_style=style, adaptation_confidence=0.5))
++    orchestrator.get_profile = AsyncMock(return_value=ProfileSummaryDTO(
++        user_id=PATIENT, ocean_scores=scores, style_parameters=style, dominant_traits=[], assessment_count=1,
++        stability_score=0.5, last_updated=datetime.now(UTC), version=1))
++    orchestrator.update_profile_from_scores = AsyncMock(return_value=orchestrator.get_profile.return_value)
++    orchestrator.delete_user_data = AsyncMock(return_value=None)
++    orchestrator.get_status = AsyncMock(return_value={"status": "ok"})
++    return orchestrator
++
++
++def _user(user_id: str = PATIENT, **fields) -> AuthenticatedUser:
++    fields.setdefault("token_type", TokenType.ACCESS)
++    fields.setdefault("roles", ["user"])
++    return AuthenticatedUser(user_id=user_id, **fields)
++
++
++def _service(on_behalf_of: str | None = None) -> AuthenticatedService:
++    return AuthenticatedService(service_name=SERVICE, on_behalf_of=on_behalf_of)
++
++
++def _app(orchestrator=None, *, user: AuthenticatedUser | None = None,
++         service: AuthenticatedService | None = None) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router, prefix=PREFIX)
++    app.state.personality_orchestrator = orchestrator or _orchestrator()
++    app.dependency_overrides[get_current_user] = lambda: user or _user()
++    app.dependency_overrides[get_current_service] = lambda: service or _service()
++    return app
++
++
++def _call(app: FastAPI, route: tuple[str, str], subject: str = PATIENT, **kwargs):
++    method, path = route
++    kwargs.setdefault("json", _body(path, subject))
++    if kwargs["json"] is None:
++        del kwargs["json"]
++    client = TestClient(app, raise_server_exceptions=False)
++    return client.request(method, PREFIX + path.replace("{user_id}", subject), **kwargs)
++
++
++def _assert_row(recorded: list, route: tuple[str, str], *, actor: tuple[str, str], subject: str | None,
++                outcome: AuditOutcome, status_code: int) -> dict:
++    method, path = route
++    [(event_type, row)] = recorded
++    template = PREFIX + path
++    assert event_type == AUDITED[route][1]
++    assert (row["actor_type"], row["actor_id"]) == actor
++    assert row["subject_user_id"] == subject
++    assert (row["outcome"], row["resource_type"]) == (outcome, "personality")
++    assert row["action"] == f"{method} {template}"
++    assert (row["details"]["method"], row["details"]["route"], row["details"]["status_code"]) == (
++        method, template, status_code)
++    assert set(row["details"]) <= {"method", "route", "status_code", "via_service", "on_behalf_of"}
++    assert ar.sanitize_details(row["details"]) == row["details"]
++    assert MARKER not in repr(row) and str(TRAIT_VALUE) not in repr(row)
++    return row
++
++
++def _actor(route: tuple[str, str]) -> tuple[str, str]:
++    return ("service", SERVICE) if AUDITED[route][0] == "service" else ("user", PATIENT)
++
++
++def _stored_subject(recorded: list) -> tuple[str | None, str | None]:
++    """The subject column and the reason code that the real writer stores for the one recorded row."""
++    [(event_type, row)] = recorded
++    writer = ar.AuditWriter("personality-service", MagicMock(), ar.AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
++    stored = writer._prepare(event_type, **row)
++    return stored["subject_user_id"], json.loads(stored["details"]).get("reason_code")
++
++
++def test_every_route_is_audited_or_listed_as_holding_no_personal_data(recorded: list) -> None:
++    """A new route fails here until it is put in one of the two lists."""
++    routes = {(method, route.path) for route in router.routes for method in route.methods}
++    assert routes == set(AUDITED) | set(NO_PERSONAL_DATA)
++    for route in NO_PERSONAL_DATA:
++        assert _call(_app(), route).status_code == 200
++    assert recorded == []
++
++
++@pytest.mark.parametrize("route", AUDITED)
++def test_an_allowed_request_writes_one_row(recorded: list, route) -> None:
++    response = _call(_app(), route)
++    assert response.status_code == AUDITED[route][3]
++    row = _assert_row(recorded, route, actor=_actor(route), subject=PATIENT,
++                      outcome=AuditOutcome.SUCCESS, status_code=AUDITED[route][3])
++    assert "via_service" not in row["details"] and "on_behalf_of" not in row["details"]
++
++
++@pytest.mark.parametrize("route", [("GET", "/profile/{user_id}"), ("POST", "/profile/update"),
++                                   ("DELETE", "/user/{user_id}")])
++def test_a_refusal_names_the_person_asked_for_not_the_caller(recorded: list, route) -> None:
++    orchestrator = _orchestrator()
++    assert _call(_app(orchestrator, user=_user(CALLER)), route).status_code == 403
++    _assert_row(recorded, route, actor=("user", CALLER), subject=PATIENT,
++                outcome=AuditOutcome.DENIED, status_code=403)
++    assert not getattr(orchestrator, AUDITED[route][2]).called
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS)
++@pytest.mark.parametrize("route", [*PATH_ROUTES, *BODY_ROUTES])
++def test_the_spelling_of_an_id_does_not_take_the_person_out_of_the_row(recorded: list, route, spelling) -> None:
++    status_code = AUDITED[route][3]
++    assert _call(_app(user=_user(LETTERS)), route, spelling).status_code == status_code
++    _assert_row(recorded, route, actor=("service", SERVICE) if route in SERVICE_ROUTES else ("user", LETTERS),
++                subject=LETTERS, outcome=AuditOutcome.SUCCESS, status_code=status_code)
++    assert _stored_subject(recorded) == (LETTERS, None)
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS)
++@pytest.mark.parametrize("route", [*PATH_ROUTES, ("POST", "/profile/update")])
++def test_the_spelling_of_an_id_does_not_take_the_person_out_of_a_refusal(recorded: list, route, spelling) -> None:
++    assert _call(_app(user=_user(CALLER)), route, spelling).status_code == 403
++    _assert_row(recorded, route, actor=("user", CALLER), subject=LETTERS,
++                outcome=AuditOutcome.DENIED, status_code=403)
++    assert _stored_subject(recorded) == (LETTERS, None)
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS)
++def test_an_admin_deletion_names_the_target_in_every_spelling(recorded: list, spelling) -> None:
++    route, orchestrator = ("DELETE", "/user/{user_id}"), _orchestrator()
++    assert _call(_app(orchestrator, user=_user(CALLER, roles=["admin"])), route, spelling).status_code == 204
++    [target] = orchestrator.delete_user_data.await_args.args
++    _assert_row(recorded, route, actor=("user", CALLER), subject=str(target),
++                outcome=AuditOutcome.SUCCESS, status_code=204)
++    assert _stored_subject(recorded) == (LETTERS, None)
++
++
++@pytest.mark.parametrize("not_an_id", [MARKER, f"{{{LETTERS}", f"uuid:{LETTERS}", LETTERS[:-2] + "_1"])
++@pytest.mark.parametrize("route", PATH_ROUTES)
++def test_a_path_that_is_not_an_id_names_nobody(recorded: list, route, not_an_id) -> None:
++    """``UUID()`` reads a person into the last three, whom the route refuses to read."""
++    assert _call(_app(), route, not_an_id).status_code == 422
++    assert recorded[0][1]["details"]["status_code"] == 422
++    assert _stored_subject(recorded) == (None, "subject_not_a_uuid")
++
++
++@pytest.mark.parametrize("route", BODY_ROUTES)
++def test_an_invalid_body_is_one_row_without_a_subject(recorded: list, route) -> None:
++    response = _call(_app(), route, json={"user_id": MARKER, "text": TEXT})
++    assert response.status_code == 422
++    _assert_row(recorded, route, actor=_actor(route), subject=None,
++                outcome=AuditOutcome.FAILURE, status_code=422)
++
++
++@pytest.mark.parametrize("route", AUDITED)
++def test_a_store_that_is_down_is_a_failure_row(recorded: list, route) -> None:
++    orchestrator = _orchestrator()
++    error, status_code = ProfilePersistenceError("synthetic"), 503
++    if route[0] == "DELETE":  # a partial erasure: one store failed
++        report = ErasureReport(user_id=PATIENT, deleted={"cache": 1}, failed={"profiles": MARKER})
++        error, status_code = ErasureIncomplete(report), 500
++    getattr(orchestrator, AUDITED[route][2]).side_effect = error
++    assert _call(_app(orchestrator), route).status_code == status_code
++    _assert_row(recorded, route, actor=_actor(route), subject=PATIENT,
++                outcome=AuditOutcome.FAILURE, status_code=status_code)
++
++
++@pytest.mark.parametrize("route", [("POST", "/detect"), ("POST", "/profile/update")])
++def test_a_write_for_an_erased_user_is_a_failure_row(recorded: list, route) -> None:
++    orchestrator = _orchestrator()
++    getattr(orchestrator, AUDITED[route][2]).side_effect = ProfileErasedError("synthetic")
++    assert _call(_app(orchestrator), route).status_code == 410
++    _assert_row(recorded, route, actor=_actor(route), subject=PATIENT,
++                outcome=AuditOutcome.FAILURE, status_code=410)
++
++
++@pytest.mark.parametrize("route", SERVICE_ROUTES)
++@pytest.mark.parametrize(("acted_for", "named"), [(PATIENT, None), (CALLER, CALLER)])
++def test_a_service_acting_for_a_user_is_the_actor(recorded: list, route, acted_for, named) -> None:
++    """WS-18.8 decides who may call; until then the row must say who the service acted for."""
++    assert _call(_app(service=_service(on_behalf_of=acted_for)), route).status_code == 200
++    row = _assert_row(recorded, route, actor=("service", SERVICE), subject=PATIENT,
++                      outcome=AuditOutcome.SUCCESS, status_code=200)
++    assert row["details"]["via_service"] == SERVICE
++    assert row["details"].get("on_behalf_of") == named
++
++
++@pytest.mark.parametrize("route", [("GET", "/profile/{user_id}"), ("POST", "/profile/update"),
++                                   ("DELETE", "/user/{user_id}")])
++def test_a_service_acting_for_a_user_on_a_user_route_is_the_actor(recorded: list, route) -> None:
++    principal = _user(token_type=TokenType.SERVICE, via_service=SERVICE)
++    assert _call(_app(user=principal), route).status_code == AUDITED[route][3]
++    row = _assert_row(recorded, route, actor=("service", SERVICE), subject=PATIENT,
++                      outcome=AuditOutcome.SUCCESS, status_code=AUDITED[route][3])
++    assert row["details"]["via_service"] == SERVICE
++
++
++def test_an_admin_deletion_names_the_target(recorded: list) -> None:
++    route = ("DELETE", "/user/{user_id}")
++    assert _call(_app(user=_user(CALLER, roles=["admin"])), route).status_code == 204
++    _assert_row(recorded, route, actor=("user", CALLER), subject=PATIENT,
++                outcome=AuditOutcome.SUCCESS, status_code=204)
++
++
++@pytest.mark.parametrize("route", AUDITED)
++def test_without_a_token_there_is_no_row(recorded: list, route) -> None:
++    app = _app()
++    app.dependency_overrides.clear()
++    assert _call(app, route).status_code == 401
++    assert recorded == []
++
++
++@pytest.mark.parametrize("route", AUDITED)
++async def test_requests_at_the_same_time_keep_their_own_subject(recorded: list, route) -> None:
++    """Each user asks for their own data, and neither request goes on before both are in the orchestrator."""
++    orchestrator = _orchestrator()
++    method = getattr(orchestrator, AUDITED[route][2])
++    answer, both, running = method.return_value, asyncio.Event(), []
++
++    async def wait_for_both(*_args):
++        running.append(True)
++        if len(running) == 2:
++            both.set()
++        await asyncio.wait_for(both.wait(), 5)
++        return answer
++
++    def user_of_request(request: Request) -> AuthenticatedUser:
++        return _user(request.headers["x-synthetic-user"])
++
++    method.side_effect = wait_for_both
++    app = _app(orchestrator)
++    app.dependency_overrides[get_current_user] = user_of_request
++    verb, path = route
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        answers = await asyncio.gather(*(
++            client.request(verb, PREFIX + path.replace("{user_id}", subject), json=_body(path, subject),
++                           headers={"x-synthetic-user": subject})
++            for subject in (PATIENT, OTHER)))
++    assert [response.status_code for response in answers] == [AUDITED[route][3]] * 2
++    assert len(running) == 2
++    actors = (SERVICE, SERVICE) if route in SERVICE_ROUTES else (PATIENT, OTHER)
++    assert sorted(((row["actor_id"], row["subject_user_id"]) for _, row in recorded), key=str) == [
++        (actors[0], PATIENT), (actors[1], OTHER)]
++
++
++@pytest.mark.parametrize("route", BODY_ROUTES)
++async def test_the_next_request_does_not_inherit_a_subject(recorded: list, route) -> None:
++    """Over ASGITransport both requests run in one task, so a value that is not cleared would leak."""
++    app = _app()
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        await client.post(PREFIX + route[1], json=_body(route[1], PATIENT))
++        await client.post(PREFIX + route[1], json={})
++    assert [row["subject_user_id"] for _, row in recorded] == [PATIENT, None]
++
++
++async def _asgi(app: FastAPI, route: tuple[str, str], sent: list) -> None:
++    method, path = route
++    body = _body(path, PATIENT)
++    payload = b"" if body is None else json.dumps(body).encode()
++    path = PREFIX + path.replace("{user_id}", PATIENT)
++    messages = [{"type": "http.request", "body": payload, "more_body": False}]
++
++    async def receive():
++        if messages:
++            return messages.pop()
++        await asyncio.Event().wait()
++
++    async def send(message):
++        sent.append(message["type"])
++
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "path": path,
++             "raw_path": path.encode(), "root_path": "", "scheme": "http", "query_string": b"",
++             "headers": [(b"content-type", b"application/json")], "client": ("test", 1), "server": ("test", 80)}
++    await app(scope, receive, send)
++
++
++@pytest.mark.parametrize("route", AUDITED)
++async def test_a_slow_audit_writer_does_not_delay_an_answer(monkeypatch: pytest.MonkeyPatch, route) -> None:
++    """A normal reply is complete before the row is written (WS-09.12)."""
++    sent, at_audit = [], []
++
++    async def fake_audit(_event_type, **_kwargs):
++        at_audit.append(list(sent))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    await asyncio.wait_for(_asgi(_app(), route, sent), 10)
++    assert at_audit == [["http.response.start", "http.response.body"]]
++
++
++async def test_a_hung_audit_writer_holds_a_refusal_for_a_second_at_most(monkeypatch: pytest.MonkeyPatch) -> None:
++    finished, release = [], asyncio.Event()
++
++    async def slow_audit(_event_type, **_kwargs):
++        await release.wait()
++        finished.append(True)
++
++    monkeypatch.setattr(ar, "audit", slow_audit)
++    orchestrator = _orchestrator()
++    orchestrator.detect_personality.side_effect = ProfilePersistenceError("synthetic")
++    sent: list = []
++    await asyncio.wait_for(_asgi(_app(orchestrator), ("POST", "/detect"), sent), 4)
++    assert sent == ["http.response.start", "http.response.body"]
++    release.set()
++    await asyncio.sleep(0.05)
++    assert finished == [True]
++
++
++@pytest.mark.parametrize("route", [("POST", "/detect"), ("GET", "/profile/{user_id}")])
++async def test_an_audit_store_that_is_down_does_not_fail_the_answer(monkeypatch: pytest.MonkeyPatch, route) -> None:
++    """The real ``audit()`` with a pool that cannot connect."""
++    pool = MagicMock()
++    pool.acquire.side_effect = ConnectionError("synthetic")
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "synthetic-audit-key-" + "a" * 32)
++    monkeypatch.delenv("AUDIT_HMAC_RETIRED_KEYS_JSON", raising=False)
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("personality-service", pool)
++    try:
++        sent: list = []
++        await asyncio.wait_for(_asgi(_app(), route, sent), 10)
++        await asyncio.sleep(0.05)
++    finally:
++        ar.reset_audit_runtime()
++    assert sent == ["http.response.start", "http.response.body"]
++    assert pool.acquire.called
++
++
++@pytest.mark.parametrize("route", [("POST", "/detect"), ("GET", "/profile/{user_id}")])
++async def test_a_request_that_is_cut_off_is_still_audited(recorded: list, route) -> None:
++    orchestrator = _orchestrator()
++    running = asyncio.Event()
++
++    async def hang(*_args):
++        running.set()
++        await asyncio.Event().wait()
++
++    getattr(orchestrator, AUDITED[route][2]).side_effect = hang
++    request = asyncio.create_task(_asgi(_app(orchestrator), route, []))
++    await asyncio.wait_for(running.wait(), 5)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    _assert_row(recorded, route, actor=_actor(route), subject=PATIENT,
++                outcome=AuditOutcome.FAILURE, status_code=500)

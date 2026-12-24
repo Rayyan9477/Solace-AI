@@ -1,0 +1,909 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.10-report.md b/docs/mvp/exec-state/reports/WS-08.10-report.md
+new file mode 100644
+index 0000000..b7a48aa
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.10-report.md
+@@ -0,0 +1,75 @@
++# WS-08.10: Google sign-in returns by an allow-listed 302 with a one-time code, bound to the browser (MVP-104, MVP-223)
++
++Base tree `67349236a6ef57ace1970b31ba8ca497592b72bc`; the head tree is the `WS-08.10:head` checkpoint. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/oauth.py`: allow-list, `PendingAuthorization`, both state stores, both one-time code stores,
++  `OAuthConfigError`, the cookie, the redirecting callback, `POST /auth/oauth/google/exchange`, `no_store`.
++- `services/user-service/src/identity_wiring.py`, `src/main.py`: the code store and the allow-list, wrong settings stop the start.
++- `services/user-service/src/api_auth.py`: `Cache-Control: no-store` on login, refresh and reauth (hand-off of WS-08.8).
++- `docs/api/auth.md` (Google section), `docs/API-HANDOFF.md` section 2.2 (it still promised tokens in the URL).
++- New `services/user-service/tests/test_mvp_104_oauth_code_handoff.py` (155 cases).
++- Existing tests that follow the new contract:
++  - set-up only: `identity_testkit.py` (new helper `google_sign_in`), `test_mvp_210_*`, `test_mvp_214_*`, `test_mvp_229_*`;
++  - `test_oauth_endpoints.py`, `test_mvp_215_*`: suspended and locked are a redirect to `error=account_unavailable`, not a 403;
++  - `test_mvp_212_*`: an account that ends during the sign-in is 401 `ACCOUNT_UNAVAILABLE` at the exchange, not a 403;
++  - `test_mvp_222_*`: a 401 or 502 of the callback is `error=oauth_failed`; its stub IdP now repeats the nonce;
++  - `test_mvp_217_auth_contract_doc.py`: the "start again, do not retry" line moved from the `BAD_REQUEST` row to `oauth_failed`.
++
++## RED
++New file on the base source: 150 failed, 2 passed (the two say that strict asks for nothing while Google is off, which was
++already so). Reasons: `/start` accepted every address and set no cookie (`KeyError: 'set-cookie'`), another browser's callback was
++let in, the callback answered with JSON (200, 401, 502, 422), `/exchange` was 404, the stores and `OAuthConfigError` did not exist.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new file | 155 passed |
++| `services/user-service/tests` | 1511 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/solace_security` (id_token verifier, rate limits) | 103 passed |
++| `tests/deploy/test_mvp_042_notification_env.py` | 93 passed, 4 skipped (their own conditions; not touched here) |
++
++45 mutants on a copy (deleted since). 41 failed a test at once. Four survived: GET then DELETE in place of GETDEL in both Redis
++stores (fakeredis never let the parallel calls overlap), a backslash and a DEL character in `redirect_uri`. The tests were
++corrected and all four now fail.
++
++One throwaway run against the WS-05.12 stub from its held patch, in process, with the overlay's http URLs and a strict spec on
++fakeredis: two sign-ins, each start 302, authorize 302, callback 302 with `attempt` and `code`, exchange 200 with `amr: google`.
++
++## Rulings (proposed; the six of W3-readiness.md are followed)
++1. The app has to check that it started the sign-in, by a random value in the query of `redirect_uri`; `docs/api/auth.md` says so -
++   the cookie ends at the callback, so a link with somebody else's one-time code would still sign a user in to a foreign account,
++   and `/exchange {code}` is a fixed contract - cost if wrong: one more field in `/exchange`.
++2. `OAUTH_STATE_MISMATCH` does not clear the cookie - it can belong to a sign-in that this browser started (second tab, or an
++   attacker's link in between) - cost if wrong: one line.
++3. A missing state or code store is 503 before the state is used; the store that the route used to make for itself is gone - it
++   would not be shared between instances - cost if wrong: one helper.
++4. After state and cookie match, every fault goes back to the app as `error=oauth_failed`, also an unexpected one (one ERROR line
++   with the error type) - a JSON 500 would strand the browser - cost if wrong: one except clause.
++5. An entry of `OAUTH_ALLOWED_REDIRECT_ORIGINS` that is no plain origin stops the start in every environment while Google is on,
++   also one with a path - a path would look like a limit and not be checked - cost if wrong: one condition.
++6. `no-store` also on `/start`, login and refresh, by the rule for all WS-08 tasks - cost if wrong: one header.
++7. Strict names a plain http callback or origin in the existing warning `google_oauth_endpoint_not_https` - one warning for one
++   kind of fault - cost if wrong: one event name.
++8. An entry in Redis that cannot be read (from the release before) counts as an unknown state, 400 - cost if wrong: none.
++
++## Hand-offs
++- Closes (from WS-08.8) `/auth/reauth` no-store and (from WS-08.9) WS-08.10.
++- WS-08.11: the session's `ip_address` is now set in `google_oauth_exchange`.
++- WS-08.12: use `svc.oauth_code_store.put(code, {..., "flow": "link"}, ttl_seconds=300)` and refuse any other flow in `/link`; `/exchange`
++  already refuses `link`. `_answer_url(uri, error=..., link_code=...)` and the dropped names cover `link_code`. `EmailNotVerified` is caught
++  in `_finish_callback` with every other verifier error (`oauth_failed`). `_link_or_create_user` and `_mark_email_verified` are unchanged. Add
++  `Depends(no_store)` to `/link`.
++- WS-05.16: values `code`, `error=account_unavailable`, `error=oauth_failed`; the cookie is not Secure with the overlay's http callback;
++  `/start` needs `redirect_uri=http://app.e2e.invalid/...`; start and callback need one cookie jar.
++- WS-08.14: log events for audit rows: `google_oauth_login_succeeded`, `google_oauth_login_blocked`, `google_oauth_state_mismatch`,
++  `google_oauth_code_refused`, `google_oauth_redirect_refused`.
++- WS-11.15: `docs/API-HANDOFF.md` 2.2 is corrected here and links to `docs/api/auth.md`; 2.1 still says that register answers 201.
++- Mobile and web team: only http(s) addresses work (an https app link), and ruling 1.
++
++## Not verified
++- No real browser, no request to Google, no full stack; GETDEL ran on fakeredis only (compose has Redis 7, GETDEL needs 6.2).
++- The real-infra twin `test_ws14_f2_column_updates_pg.py` was not run; the two functions it calls are unchanged.
++- A sign-in is now three requests against the shared limit of 30 a minute per address, so 10 sign-ins a minute behind one NAT.
++- Until WS-08.12 the account is still found by its email address (MVP-102). mypy is not installed.
+diff --git a/docs/mvp/exec-state/reports/WS-08.11-report.md b/docs/mvp/exec-state/reports/WS-08.11-report.md
+new file mode 100644
+index 0000000..1734aca
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.11-report.md
+@@ -0,0 +1,32 @@
++# WS-08.11: sessions and consent records hold the user's address, not Caddy's (MVP-326)
++
++Built in one run with WS-08.12, on top of WS-08.10. Base tree `a1757c5ed878dcfde385e25eb4cc39e6790d59b6`, head tree
++`e32d55a827fcd3a88f8141bda66bb42964627f28`. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/api_deps.py`: new `request_ip(request) -> str | None` on `solace_security.rate_limit.client_ip`.
++- `services/user-service/src/api_auth.py` (login), `src/oauth.py` (`/exchange`; since WS-08.12 the shared `_sign_in`, so `/link` too).
++- `services/user-service/src/api.py`: the one line in `record_consent` that sets the address, and one import (R-9).
++- New tests: `services/user-service/tests/test_mvp_326_client_ip_behind_proxy.py` (10 cases) and `test_mvp_326_consent_client_ip.py` (4).
++
++## RED
++12 failed, 2 passed. The two are the "no trusted hops" cases, which hold today.
++- login, `/exchange`, two hops: `assert '127.0.0.1' == '198.51.100.7'`
++- consent: `(201, '127.0.0.1', '127.0.0.1') == (201, '198.51.100.7', '198.51.100.7')`, and `== (201, None, None)` for `unknown` and 46 characters
++- six cases of the helper: `module 'src.api_deps' has no attribute 'request_ip'`
++
++## GREEN and regression
++Both files 14 passed. With `test_api.py`, `test_ws14_f2_column_updates.py` and `test_consent.py`: 107 passed. Full suites: see
++`WS-08.12-report.md`; they ran once, at the end of both tasks.
++
++## Rulings
++As accepted in W3-readiness: `unknown` and anything longer than 45 characters are stored as None. No new one.
++
++## Hand-offs
++- R-9 is done, so MVP-326 can close when this lands.
++- WS-14.17: keep `ip_address=request_ip(request)` in `record_consent`, and `request_ip` in the import list of `api.py`.
++
++## Not verified
++- No run behind a real Caddy. The hop counts come from `TRUSTED_PROXY_HOPS` (0 in dev, 1 in strict).
++- The value is not checked to be an IP address: with trusted hops it is what Caddy appended.
++- Sessions and consent records written before this keep the proxy's address.
+diff --git a/docs/mvp/exec-state/reports/WS-08.12-report.md b/docs/mvp/exec-state/reports/WS-08.12-report.md
+new file mode 100644
+index 0000000..025b8a4
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.12-report.md
+@@ -0,0 +1,153 @@
++# WS-08.12: Google signs in by its verified subject; a password account is linked only by its password (MVP-102)
++
++Built after WS-08.11 in one run. Base tree of the run `fe6b27217f7481c9eb57f8f0821a3b11ac7fdda9`; before this task `e32d55a827fcd3a88f8141bda66bb42964627f28`.
++The head tree is the `WS-08.12:head` checkpoint. Held patch until W1 and W2 close.
++
++## Files
++- New `services/user-service/src/infrastructure/oauth_account_repository.py`: the protocol, both repositories, `OAuthSubjectAlreadyLinked`.
++- `services/user-service/src/oauth.py`: `resolve_google_user` replaces `_link_or_create_user`; the callback's `account_link_required` (with
++  `link_code`) and `email_not_verified`; `POST /auth/oauth/google/link`; `/exchange` and `/link` share `_take_code` and `_sign_in`.
++- `services/user-service/src/identity_wiring.py`, `src/main.py`: the store is wired also with Google off; strict without a pool does not start.
++- `services/user-service/src/infrastructure/postgres_repository.py`: `oauth_accounts` in `LATE_ROWS_SQL` (hand-off of WS-14.16).
++- `docs/api/auth.md`: the link flow, the new values and codes.
++- New tests: `services/user-service/tests/test_mvp_102_oauth_link_by_subject.py` (57 cases) and
++  `tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py` (12); `insert_minimal_user` in that directory's `conftest.py`.
++- `services/user-service/tests/identity_testkit.py`: the in-memory store, also given to `UserService`; names for the real-infra tests.
++- Existing tests, set-up only, every assertion kept:
++  - a stand-in `pg_pool` for strict starts: `test_mvp_035_*`, `test_mvp_104_*`, `test_mvp_107_runtime_adoption.py`, `test_mvp_212_*`, `test_mvp_222_*`;
++  - the account is linked to the Google subject first: `test_mvp_104_*`, `test_mvp_212_*`, `test_mvp_214_*`, `test_mvp_215_*`, `test_oauth_endpoints.py`;
++  - `test_ws14_f2_column_updates.py` and its `_pg` twin call `_mark_email_verified`.
++- One changed expectation, named by the brief: `test_callback_links_existing_user_without_duplicate` expects `account_link_required`.
++
++## RED
++- Unit file on the old code: 55 failed, 2 passed (`an_account_left_unverified...` and `with_google_off...` held already). Mostly
++  `KeyError: 'error'` (the callback answered with a login `code` for the squatter's account) and the missing store.
++- Postgres file: first `No module named 'src.infrastructure.oauth_account_repository'`. With only the repository written: 5 failed, 7 passed. A link stored
++  during an erasure stayed (`assert (True and 1 == 0)`), a first sign-in wrote no link row, and a failing link still gave a `code`.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 57 passed / 12 passed |
++| `services/user-service/tests` | 1582 passed |
++| `tests/realinfra/identity-auth-mfa` | 25 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 161 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build -k "lint or src_root"` | 19 passed |
++
++41 mutants on a copy, deleted since: 33 on the unit files, 8 on Postgres. 40 failed a test. The one that survived was a control that changes nothing.
++Ruff: no new finding, except N818 for `OAuthSubjectAlreadyLinked` (the brief's name).
++
++## Rulings (proposed; the six of W3-readiness.md are followed)
++1. `link` takes an optional `password_hash`, and Postgres links only while it is still the account's hash - a password change that commits between the check
++   and the insert would otherwise leave a lasting link that the old password proved - cost if wrong: one argument.
++2. An account that only has the same address gives `account_link_required` whatever its state; `/link` then refuses a blocked one with the login's 401 -
++   the brief says so, and the state is not told before the password proves the account - cost if wrong: one condition; the owner of a locked account types a
++   password for nothing.
++3. An unverified Google email is refused before the subject is looked up, also for a linked account - the real verifier does the same - cost if wrong: one line.
++4. The address is looked up and stored in the spelling of registration (`normalize_email`) - else an international domain never finds its account - so such a
++   Google account can now sign up; it needs no email - cost if wrong: one helper.
++5. After any refused `create_user`, not only `EMAIL_EXISTS`, the subject and the address are read again - the result depends on what is stored, not on the
++   error code - cost if wrong: two reads.
++6. A store that fails after the right password is 503, not 401 - the user has to know that a repeat helps, and Google was already proved - cost if wrong: one
++   status code.
++7. A first sign-in that loses its subject to another account at the same moment removes the new account and ends in `oauth_failed`; the next one works -
++   accepted ruling 3, applied to `OAuthSubjectAlreadyLinked` too - cost if wrong: one more try.
++
++## Hand-offs
++- Closes for WS-08.12: (WS-08.3) async password calls, (WS-08.9) `EmailNotVerified`, (WS-08.10) link codes and `no_store`, (WS-14.16) `FOR SHARE` and `LATE_ROWS_SQL`; and R-14-10.
++- WS-08.13, WS-08.21: `/exchange` and `/link` mint in one place, `_sign_in` in `oauth.py`.
++- WS-08.14: new log events `google_oauth_account_linked`, `google_oauth_link_required`, `google_oauth_link_refused`, `google_oauth_email_not_verified`,
++  `google_oauth_new_account_not_linked`, `google_oauth_new_account_not_removed`.
++- WS-05.16: new callback answers `account_link_required` with `link_code`, and `email_not_verified`. A stub user whose address is registered gets the first.
++- WS-14.17 and other lanes: a strict start in a test needs a `pg_pool` in `fake_runtime`.
++- WS-11.15: the diagram in `docs/API-HANDOFF.md` 2.2 does not show `/link`; it refers to `docs/api/auth.md` for the values.
++- Exit note: whoever registers a stranger's address first blocks that person's Google sign-in until password reset (WS-08.18, W4).
++
++## Not verified
++- No request to Google, no full stack, no real browser. The flows ran in process, with in-memory sessions and codes, on real Postgres as `solace_app`.
++- If the process stops between creating the account and linking it, the account stays unlinked: that address then gets `account_link_required` with a password
++  that nobody knows, until WS-08.18 or an operator removes it. The two writes are not one transaction.
++- Accounts that Google created before this change have no link row; they end the same way. I did not check whether any environment has such accounts.
++- mypy is not installed.
++
++## Fix round 1
++Base tree `2993052c1debfda22d49e89b26d07a1dbe11de96`; the head is the `WS-08.12:fix1-head` checkpoint.
++
++### CRITICAL-1 (important): a failed deletion no longer removes the Google sign-in. Closed for every start that `main` can make
++- `domain/erasure.py` and `domain/service.py` are not files of this task, and nobody has ruled that they may be added. Two assertions also ask for the store
++  name `oauth_accounts` (`test_mvp_107_runtime_adoption.py`, `test_mvp_029_erasure_fanout.py`). So the store stays registered, but `main` gives
++  `UserService` a `LinksErasedWithAccount`, which deletes nothing while the account is live. This is not the fix that the finding proposed.
++- The transaction that ends the account deletes and counts the links (`LATE_ROWS_SQL`, there already). If it rolls back, they stay.
++- Without an erasure request (development only; strict refuses such a deletion) `DELETE /users/me` deletes them once the account has ended. If that
++  fails, it logs `erased_account_links_not_removed` and still answers 202.
++
++### CRITICAL-2 (minor): a sign-up whose commit was not confirmed is finished. Closed, with one rest
++- After a refused `create_user` the account with the address is compared with the salted hash of the random password that this sign-in made. Equal means that
++  it is its own account: it is linked and signed in (`google_oauth_new_account_recovered`, WARNING). If the link fails, it is removed as before.
++- If that read fails too, the answer is `oauth_failed`, and `google_oauth_new_account_state_unknown` (ERROR) says that an account may be left behind.
++- Rest: that case, and a process that stops between the two writes, can still leave an unlinked account. One transaction for user, preferences and link
++  needs a parameter on `create_user` in `domain/service.py`.
++
++### SPEC-1 (minor): the untested half of the condition. Closed
++- `/link` has a case for `PENDING_VERIFICATION` with `email_verified=True`. It passed at once: the code was right and only the test was missing.
++- The same row was wrong in the callback: an account that was linked already signed in and stayed pending. Both places now use `_is_unverified`.
++
++### Evidence
++- RED, unit file on the old code: 8 failed, 58 passed. Failing deletion (2 cases), local clean-up, wiring of `main`, unconfirmed commit (3), pending account at
++  the callback. RED on Postgres: 2 failed, 12 passed (`KeyError: 'code'`, in both the sign-in got no `code`).
++- GREEN: new unit file 66 passed, new Postgres file 14; `services/user-service/tests` 1591, `tests/realinfra/identity-auth-mfa` 27,
++  `tests/realinfra/accounts-roster-consent-erasure` 161, `tests/bootstrap/test_service_conformance.py` 21, `tests/build -k "lint or src_root"` 19; no failure.
++- 8 mutants on a copy, deleted since: all failed a test. The Postgres one (no `oauth_accounts` in `LATE_ROWS_SQL`) failed 4; its control run passed.
++- Existing test changed in its set-up only: `a_deleted_account_leaves_no_link...` deletes through the route instead of the service. `identity_testkit.py` and the
++  Postgres app of the tests are wired like `main`; the latter now has erasure requests and an event plane.
++
++### Files of this round
++`src/oauth.py`, `src/api_auth.py`, `src/main.py`, `src/identity_wiring.py` (a comment), `src/infrastructure/oauth_account_repository.py`,
++`tests/identity_testkit.py`, `tests/test_mvp_102_oauth_link_by_subject.py`, `tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py`, this report.
++
++### Rulings (proposed)
++8. The erasure store `oauth_accounts` reports 0 and the links go with the account - the alternative edits two files of WS-14 and their assertions - cost if
++   wrong: one class and one route helper.
++9. An unconfirmed sign-up is finished, not removed - it needs no second try - cost if wrong: one branch. `create_user` counts no `users_created` for it and
++   publishes no `UserCreatedEvent`; `main` wires no publisher there today.
++
++### Hand-offs
++- WS-14 (owner of `erasure.py`, `service.py`): stop registering `oauth_accounts`, delete the links after `anonymize` in the local-only branch, then drop
++  `LinksErasedWithAccount` and `_delete_account_links`. Until then the docstring of `erasure.py` calls this store a hard delete, and the log line
++  `gdpr_erasure_audit` shows 0 for it; `erasure_requests.local_stores` has the right count.
++- WS-14, WS-08: a new caller of `delete_user` without an erasure request must delete the links itself.
++- WS-14: a `create_user` that stores the link in its own transaction closes the rest of CRITICAL-2.
++- WS-08.14: new log events `google_oauth_new_account_recovered`, `google_oauth_new_account_state_unknown`, `erased_account_links_not_removed`.
++
++## Fix round 2
++Base tree `5b4df5ed96c94bc726ac43212eb3c245c9eb045b`; the head is the `WS-08.12:fix2-head` checkpoint.
++
++### CRITICAL-1 (important) and SPEC-1 (minor), the same defect: `DELETE /users/me` deleted the Google links on a guess. Closed
++- `_is_account_gone` answered True when its read failed. That guess was made for ending sessions; round 1 let it delete the links of a live account too.
++- It now answers None when the read fails. The links are deleted only after a success, or after a read that really found no account, and only without
++  an erasure request. The sessions still end when nobody knows, as before: such an owner can sign in again, because the link is there.
++- This is wider than `if result.success and ...`: a local deletion that was committed but not confirmed still loses its link. Else its owner would get
++  `account_unavailable` for good.
++- The same class elsewhere: the only other delete after an unclear failure is that of a new account whose link failed (`_create_google_user`). It removes an
++  account that this sign-in made, and on Postgres its link row goes with it (`ON DELETE CASCADE`). Nothing to change.
++
++### Evidence
++- RED on the old code: unit 2 failed (`owner is not None`: the link was gone), Postgres 1 failed (`assert 0 == 1` link rows of a live account, with
++  erasure requests and an event plane). The case for the unconfirmed local commit passed at once; it guards the wider condition.
++- GREEN: unit file 69 passed, Postgres file 15 passed.
++- Regression: `services/user-service/tests` 1594, `tests/realinfra/identity-auth-mfa` 28, `tests/realinfra/accounts-roster-consent-erasure` 161,
++  `tests/bootstrap/test_service_conformance.py` 21; no failure.
++- 5 mutants on a copy, deleted since: all failed a test; the control run passed. Ruff: no new finding.
++
++### Files of this round
++`services/user-service/src/api_auth.py`, `services/user-service/tests/test_mvp_102_oauth_link_by_subject.py`,
++`tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py`, this report.
++
++### Ruling (proposed)
++10. The links are also deleted after a failure when the read after it finds no account - the account has ended, and only development gets there with a link
++    left - cost if wrong: one condition.
++
++### Not verified
++- The reviewer's table lock (`ACCESS EXCLUSIVE` on `users`, 60 s timeouts) was not repeated. The tests make the event plane and the read after it fail instead;
++  the rollback and the link row are real.
+diff --git a/docs/mvp/exec-state/reports/WS-14.22-report.md b/docs/mvp/exec-state/reports/WS-14.22-report.md
+new file mode 100644
+index 0000000..3a35771
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.22-report.md
+@@ -0,0 +1,49 @@
++# WS-14.22 report: canonical profile locale on the route (D-29)
++
++Status: done, for review (safety-critical). Base tree `c29993fc9b376718255c46fac3618250298f0c6f`, head tree
++`526f3780b73ab22860959bd90cbc94cdbe509984`.
++
++## Files
++- `services/user-service/src/api.py`: `field_validator("locale")` returns `normalize_locale(value)`; `None` stays `None`.
++- `services/user-service/tests/test_mvp_221_profile_locale.py` (new; also one route-level 422 case).
++- `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`: one case, `fr_fr` is stored as `fr-FR` in the column.
++- `domain/service.py`: no change needed for this task. WS-08.7 already persists the entity's normalized value (the readiness fix).
++
++## RED
++`14 failed, 3 passed` on the new file (raw values passed through; malformed tags accepted; the route called the service with them).
++The Postgres case is a lock and passed at base. Proof that it bites: on a copy, without the re-read line in `update_user`, it fails
++(`1 failed`; unchanged copy `1 passed`).
++
++## GREEN and regression (both tasks)
++- `services/user-service/tests`: 1412 passed (the first full run had 1 failure, the WS-14.19 test adaptation).
++- `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`): 162 passed.
++- `tests/deploy/test_env_contract.py` + `tests/build/test_mvp_038_lint_gate.py`: 19 passed.
++- Mutants on a copy (11: each URL and bio rule, the locale validator, the persist line): all killed. The copy was removed.
++
++## Proposed rulings
++None beyond the readiness rulings (fixed message; no allowed-country list).
++
++## Not verified / hand-offs
++- The full stack was not run; the `loc` claim is WS-08.21.
++- `test_d29_profile_update_persists_the_canonical_locale` uses the in-memory store; the column is covered by the Postgres case.
++- Hand-offs: none new. `docs/api/auth.md` already says `PUT /users/me` takes the register locale forms (now true for the 422 as well).
++
++## Fix round 1
++Base `526f3780b73ab22860959bd90cbc94cdbe509984`; head is the checkpoint `WS-14.22:fix1-head`. Both findings are in the WS-14.19 half and are closed.
++
++- **SPEC-1 (backslash rule had no test).** The "all killed" claim above was wrong for it. Every refused character now has a case that only its
++  own rule refuses: backslash after the host and in the path, a lone `<`, `>`, `"`, a U+2028 (whitespace, not `Cc`), and `a < b` for the bio.
++  This rule was already in the code, so its RED is the mutant run.
++- **MINOR-1 (the picture could no longer be removed).** `avatar_url: ""` is accepted again and clears the field, as `bio: ""` does; `null` still means
++  "leave unchanged". `" "` stays refused. The test goes through the real route and service, for a stored https, old http and empty address,
++  and sends a display name in the same request.
++
++RED: `3 failed, 46 passed` (the clearing cases got 422). GREEN: `66 passed` (both new files).
++Mutants on a copy, now removed: 15 (each URL character and rule, each bio rule, the empty-string rule), all killed.
++Added to the Postgres file: `avatar_url=""` clears the column (a lock; the store did not change).
++
++Regression: user-service 1422 passed; `accounts-roster-consent-erasure` with real infra 163 passed; env contract and lint gate 19 passed.
++
++Proposed ruling: `avatar_url: ""` means "remove the picture" - it was the only way to do so and carries no address - cost if wrong: one line.
++
++Left as it is: a client that sends an old non-https address back unchanged still gets 422 (the brief's rule); it can now send `""` instead.
+diff --git a/services/user-service/tests/test_mvp_100_cns_claim.py b/services/user-service/tests/test_mvp_100_cns_claim.py
+new file mode 100644
+index 0000000..be6cc1a
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_100_cns_claim.py
+@@ -0,0 +1,454 @@
++"""Supports MVP-100: access tokens carry the required-consent claim, re-read on login, refresh and Google sign-in."""
++from __future__ import annotations
++
++import asyncio
++import time
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from urllib.parse import parse_qs, urlsplit
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    RotationClock,
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    google_sign_in,
++    login,
++    seed_user,
++)
++from structlog.testing import capture_logs
++
++from solace_security import auth as shared_auth
++from src import auth
++from src.api import router as api_router
++from src.auth import RedisSessionManager, SessionConfig, SessionManager, SessionRevoker
++from src.domain.value_objects import REQUIRED_CONSENTS
++from src.infrastructure.jwt_service import IdentityBackendUnavailable
++from src.infrastructure.oauth_google import GoogleIdentity
++
++REFRESH = "/api/v1/auth/refresh"
++LINK = "/api/v1/auth/oauth/google/link"
++CONSENT = "/api/v1/users/me/consent"
++QUARTER = timedelta(minutes=15)
++OK, NOT_OK = {"ok": True, "version": "2026-10"}, {"ok": False, "version": "2026-10"}
++UNKNOWN = {"ok": False, "version": "unknown"}
++STORES = pytest.mark.parametrize("make_manager", [
++    SessionManager,
++    lambda config: RedisSessionManager(fakeredis.aioredis.FakeRedis(decode_responses=True), config),
++], ids=["memory", "redis"])
++
++
++def _consents(state, value):
++    box = {"value": value}
++
++    async def get_consent_claim(user_id):  # spy with WS-14.17's name and shape
++        if isinstance(box["value"], Exception):
++            raise box["value"]
++        return box["value"]
++
++    state.user_service.get_consent_claim = get_consent_claim
++    return box
++
++
++def _google(state, *, subject: str = "g-c", email: str = "c@example.com") -> None:
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id=subject, email=email, email_verified=True))
++
++
++async def _link(client) -> dict:
++    """The Google sign-in of an account that so far has only a password."""
++    query = parse_qs(urlsplit((await google_round_trip(client)).headers["location"]).query)
++    response = await client.post(LINK, json={"link_code": query["link_code"][0], "password": PASSWORD})
++    assert response.status_code == 200, response.text
++    return response.json()
++
++
++async def _refresh(client, tokens) -> dict:
++    response = await client.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++    assert response.status_code == 200, response.text
++    return response.json()
++
++
++# --- The claim ---
++
++
++async def test_cns_claim_reflects_required_consents_at_login_and_refresh():
++    app, state = build_identity_app()
++    await seed_user(state)
++    box = _consents(state, {"ok": False, "version": "2026-10"})
++    async with client_for(app) as c:
++        tokens = await login(c)
++        assert claims(tokens["access_token"])["cns"] == {"ok": False, "version": "2026-10"}
++        box["value"] = {"ok": True, "version": "2026-10"}
++        refreshed = (await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})).json()
++    assert claims(refreshed["access_token"])["cns"] == {"ok": True, "version": "2026-10"}
++    assert "cns" not in claims(refreshed["refresh_token"])
++
++
++async def test_cns_claim_is_read_again_when_a_refresh_is_repeated():
++    """The retry of a lost answer mints a second access token; it must not repeat an old consent state."""
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=auth.InMemoryRefreshRotationStore(clock=clock))
++    await seed_user(state)
++    box = _consents(state, OK)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        first = await _refresh(c, tokens)
++        box["value"] = NOT_OK
++        clock.now += 5  # within the grace
++        retry = await _refresh(c, tokens)
++    assert [claims(t["access_token"])["cns"] for t in (first, retry)] == [OK, NOT_OK]
++    assert claims(first["refresh_token"])["jti"] == claims(retry["refresh_token"])["jti"]
++
++
++async def test_cns_claim_is_minted_on_google_sign_in():
++    app, state = build_identity_app()
++    _consents(state, {"ok": True, "version": "2026-10"})
++    _google(state)
++    async with client_for(app) as c:
++        code = parse_qs(urlsplit((await google_round_trip(c)).headers["location"]).query)["code"][0]
++        tokens = (await c.post("/api/v1/auth/oauth/google/exchange", json={"code": code})).json()
++    assert claims(tokens["access_token"])["cns"]["ok"] is True
++    assert "cns" not in claims(tokens["refresh_token"])
++
++
++async def test_cns_claim_is_minted_when_a_google_account_is_linked():
++    app, state = build_identity_app()
++    await seed_user(state)
++    _consents(state, OK)
++    _google(state, email="alice@example.com")
++    async with client_for(app) as c:
++        tokens = await _link(c)
++    assert claims(tokens["access_token"])["cns"] == OK and "cns" not in claims(tokens["refresh_token"])
++
++
++async def test_cns_claim_comes_from_the_stored_consents_without_a_spy():
++    """A new account gave no consent. Its refresh after the four grants opens the chat."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        assert claims(tokens["access_token"])["cns"] == {"ok": False, "version": "1.0"}
++        for consent in REQUIRED_CONSENTS:
++            assert (await state.user_service.record_consent(user.user_id, consent, True, "1.0")).success
++        assert claims((await _refresh(c, tokens))["access_token"])["cns"] == {"ok": True, "version": "1.0"}
++
++
++async def test_cns_claim_is_on_no_reauth_token():
++    app, state = build_identity_app()
++    await seed_user(state)
++    _consents(state, OK)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        reauth = await c.post("/api/v1/auth/reauth", json={"password": PASSWORD}, headers=bearer(tokens["access_token"]))
++    assert "cns" not in claims(reauth.json()["reauth_token"])
++
++
++async def test_cns_claim_is_read_by_the_validator_of_the_other_services():
++    app, state = build_identity_app()
++    await seed_user(state)
++    _consents(state, OK)
++    async with client_for(app) as c:
++        tokens = await login(c)
++    seen = shared_auth.JWTManager(shared_auth.AuthSettings(secret_key=SECRET)).decode_token(
++        tokens["access_token"], shared_auth.TokenType.ACCESS)
++    assert seen.success and seen.payload.cns == OK
++
++
++# --- A read that fails ---
++
++
++async def test_cns_lookup_failure_mints_ok_false_and_login_still_works():
++    app, state = build_identity_app()
++    await seed_user(state)
++    _consents(state, ConnectionError("db down"))
++    async with client_for(app) as c:
++        tokens = await login(c)
++    assert claims(tokens["access_token"])["cns"] == {"ok": False, "version": "unknown"}
++
++
++async def test_cns_lookup_failure_logs_ids_only():
++    state = build_identity_state()
++    _consents(state, ConnectionError("synthetic-secret"))
++    user_id = uuid4()
++    with capture_logs() as logs:
++        assert await auth.consent_claim_for(state.user_service, user_id) == UNKNOWN
++    assert logs == [{"event": "consent_claim_unavailable", "log_level": "warning", "user_id": str(user_id),
++                     "error_type": "ConnectionError"}]
++
++
++@pytest.mark.parametrize("answer", [
++    None, {}, {"ok": True}, {"version": "1.0"}, {"ok": "yes", "version": "1.0"}, {"ok": 1, "version": "1.0"},
++], ids=repr)
++async def test_cns_claim_is_never_ok_unless_the_answer_says_exactly_that(answer):
++    state = build_identity_state()
++    _consents(state, answer)
++    claim = await auth.consent_claim_for(state.user_service, uuid4())
++    assert claim["ok"] is False and isinstance(claim["version"], str)
++
++
++async def test_cns_lookup_that_hangs_does_not_hold_the_login(monkeypatch):
++    """A driver may need long to give up a cancelled query, so the login does not wait for that either."""
++    monkeypatch.setattr(auth, "CONSENT_READ_TIMEOUT_SECONDS", 0.05)
++    app, state = build_identity_app()
++    await seed_user(state)
++    released, finished = asyncio.Event(), asyncio.Event()
++
++    async def hangs(user_id):
++        try:
++            await released.wait()
++        except asyncio.CancelledError:
++            await released.wait()
++            finished.set()
++            raise ConnectionError("synthetic-secret") from None
++        return OK
++
++    state.user_service.get_consent_claim = hangs
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            tokens = await asyncio.wait_for(login(c), 5)
++        assert claims(tokens["access_token"])["cns"] == UNKNOWN
++        released.set()
++        await asyncio.wait_for(finished.wait(), 5)
++    [line] = [e for e in logs if e["event"] == "consent_claim_unavailable"]
++    assert line["error_type"] == "TimeoutError" and "synthetic-secret" not in repr(logs)
++
++
++async def test_cns_lookup_is_limited_to_one_second():
++    state = build_identity_state()
++
++    async def hangs(user_id):
++        await asyncio.sleep(30)
++
++    state.user_service.get_consent_claim = hangs
++    started = time.monotonic()
++    assert await auth.consent_claim_for(state.user_service, uuid4()) == UNKNOWN
++    assert 0.9 < time.monotonic() - started < 10
++
++
++async def test_cns_lookup_ends_with_a_cancelled_request():
++    state, cancelled, started = build_identity_state(), asyncio.Event(), asyncio.Event()
++
++    async def hangs(user_id):
++        started.set()
++        try:
++            await asyncio.sleep(30)
++        except asyncio.CancelledError:
++            cancelled.set()
++            raise
++
++    state.user_service.get_consent_claim = hangs
++    request = asyncio.create_task(auth.consent_claim_for(state.user_service, uuid4()))
++    await asyncio.wait_for(started.wait(), 5)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    await asyncio.wait_for(cancelled.wait(), 5)
++
++
++# --- A revocation of consent just before the tokens are minted ---
++
++
++@pytest.mark.parametrize("way", ["login", "refresh", "exchange", "link"])
++async def test_a_consent_revoked_right_after_the_read_leaves_no_token_that_works(way):
++    """The consents are read once the session exists, so the revocation that follows the read finds that session."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    _google(state, email="alice@example.com")
++    if way == "exchange":
++        await state.oauth_account_repository.link(user.user_id, "google", "g-c")
++    box = _consents(state, OK)
++    async with client_for(app) as c:
++        earlier = await login(c)
++
++        async def read_then_revoked(user_id):
++            await state.session_revoker.revoke_all(user_id, reason="consent_revoked")
++            return box["value"]
++
++        state.user_service.get_consent_claim = read_then_revoked
++        if way == "login":
++            tokens = await login(c)
++        elif way == "refresh":
++            tokens = await _refresh(c, earlier)
++        elif way == "exchange":
++            tokens = (await google_sign_in(c)).json()
++        else:
++            tokens = await _link(c)
++        assert claims(tokens["access_token"])["cns"] == OK  # it was read before the revocation
++        assert await state.token_blacklist.is_session_revoked(claims(tokens["access_token"])["sid"]) is True
++        assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 401
++
++
++# --- The session manager ends the access tokens too (R-14-9) ---
++
++
++async def test_revoke_all_user_sessions_revokes_each_sid_in_the_shared_blacklist():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    _consents(state, {"ok": True, "version": "2026-10"})
++    async with client_for(app) as c:
++        first, second = await login(c), await login(c)
++    assert await state.session_manager.revoke_all_user_sessions(user.user_id) == 2  # WS-14.17's consent-revocation call
++    for tokens in (first, second):
++        assert await state.token_blacklist.is_session_revoked(claims(tokens["access_token"])["sid"]) is True
++
++
++class _Store(shared_auth.InMemoryTokenBlacklist):
++    """Records each session revocation; fails once ``left`` more were written."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.until: dict[str, datetime] = {}
++        self.left: int | None = None
++
++    async def revoke_session(self, session_id, until):
++        if self.left == 0:
++            raise ConnectionError("redis down")
++        if self.left is not None:
++            self.left -= 1
++        self.until[session_id] = until
++        await super().revoke_session(session_id, until)
++
++
++async def _attached(make_manager, *, ttl: timedelta = QUARTER, sessions: int = 3):
++    """A manager with an attached store, a user with sessions, and another user with one."""
++    state = build_identity_state()
++    user, other = await seed_user(state), await seed_user(state, email="bob@example.com")
++    manager, store = make_manager(SessionConfig(secret_key=SECRET)), _Store()
++    manager.attach_revocation_blacklist(store, access_token_ttl=ttl)
++    ids = [(await manager.create_session(user)).session_id for _ in range(sessions)]
++    return manager, store, user, ids, await manager.create_session(other)
++
++
++@STORES
++@pytest.mark.parametrize("minutes", [15, 1440])
++async def test_ending_all_sessions_reaches_every_access_token_for_its_whole_life(make_manager, minutes):
++    """The lifetime is a setting. A session that ended before counts too: its last access token may still be alive."""
++    manager, store, user, ids, foreign = await _attached(make_manager, ttl=timedelta(minutes=minutes))
++    manager.attach_revocation_blacklist(shared_auth.InMemoryTokenBlacklist(), access_token_ttl=QUARTER)
++    await manager.revoke_session(ids[0])  # its key did not reach the store of this test
++    manager.attach_revocation_blacklist(store, access_token_ttl=timedelta(minutes=minutes))
++    before = datetime.now(UTC)
++    assert await manager.revoke_all_user_sessions(user.user_id) == 2
++    assert set(store.until) == {str(sid) for sid in ids}
++    for until in store.until.values():
++        assert timedelta(minutes=minutes, seconds=59) < until - before < timedelta(minutes=minutes, seconds=90)
++    assert await manager.validate_session(foreign.session_id)
++
++
++@STORES
++async def test_ending_one_session_stops_its_access_tokens_only(make_manager):
++    manager, store, _, ids, _ = await _attached(make_manager)
++    assert await manager.revoke_session(ids[1]) is True
++    assert set(store.until) == {str(ids[1])}
++    assert await manager.validate_session(ids[0])
++
++
++@STORES
++async def test_ending_a_session_whose_record_is_gone_still_stops_its_access_tokens(make_manager):
++    """That is what the repeat of a half-done revocation meets."""
++    manager, store, _, ids, _ = await _attached(make_manager)
++    store.left = 0
++    with pytest.raises(IdentityBackendUnavailable):
++        await manager.revoke_session(ids[0])
++    store.left = None
++    assert await manager.revoke_session(ids[0]) is False
++    assert set(store.until) == {str(ids[0])}
++
++
++@STORES
++@pytest.mark.parametrize("written", [0, 1, 2])
++async def test_a_failed_revocation_of_all_sessions_is_an_error_and_can_be_repeated(make_manager, written):
++    manager, store, user, ids, _ = await _attached(make_manager)
++    store.left = written
++    with pytest.raises(IdentityBackendUnavailable) as caught:
++        await manager.revoke_all_user_sessions(user.user_id)
++    assert caught.value.error_type == "ConnectionError" and "redis down" not in str(caught.value)
++    assert await manager.get_user_sessions(user.user_id) == []  # no refresh goes on meanwhile
++    store.left = None
++    await manager.revoke_all_user_sessions(user.user_id)
++    assert set(store.until) == {str(sid) for sid in ids}
++
++
++@STORES
++async def test_the_revoker_and_the_manager_take_one_path(make_manager):
++    """The caller's own token is stopped last, so that the same request can be sent again after a failure."""
++    manager, store, user, ids, _ = await _attached(make_manager)
++    revoker = SessionRevoker(manager, store, access_token_ttl=QUARTER)
++    assert await revoker.revoke_all(user.user_id, reason="test", caller=ids[0]) == 3
++    assert list(store.until)[-1] == str(ids[0]) and set(store.until) == {str(sid) for sid in ids}
++
++
++@STORES
++async def test_a_manager_without_a_store_still_ends_its_sessions(make_manager):
++    state = build_identity_state()
++    user, manager = await seed_user(state), make_manager(SessionConfig(secret_key=SECRET))
++    first, _ = await manager.create_session(user), await manager.create_session(user)
++    assert await manager.revoke_session(first.session_id) is True
++    assert await manager.revoke_all_user_sessions(user.user_id) == 1
++
++
++# --- POST /users/me/consent, with the real revoker behind it ---
++
++
++def _consent_app():
++    store = _Store()
++    app, state = build_identity_app(token_blacklist=store)
++    app.include_router(api_router, prefix="/api/v1")
++    return app, state, store
++
++
++async def test_revoking_a_required_consent_ends_every_device_and_the_next_login_is_not_ok():
++    app, state, _ = _consent_app()
++    user = await seed_user(state)
++    for consent in REQUIRED_CONSENTS:
++        await state.user_service.record_consent(user.user_id, consent, True, "1.0")
++    async with client_for(app) as c:
++        devices = [await login(c), await login(c)]
++        assert [claims(d["access_token"])["cns"]["ok"] for d in devices] == [True, True]
++        body = {"consent_type": "privacy_policy", "granted": False, "version": "1.0"}
++        r = await c.post(CONSENT, json=body, headers=bearer(devices[0]["access_token"]))
++        assert r.status_code == 201, r.text
++        for device in devices:
++            assert await state.token_blacklist.is_session_revoked(claims(device["access_token"])["sid"])
++            assert (await c.post(REFRESH, json={"refresh_token": device["refresh_token"]})).status_code == 401
++        assert claims((await login(c))["access_token"])["cns"] == {"ok": False, "version": "1.0"}
++
++
++async def test_a_consent_revocation_whose_sessions_cannot_be_ended_keeps_its_own_answer():
++    app, state, store = _consent_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        caller, other = await login(c), await login(c)
++        body = {"consent_type": "privacy_policy", "granted": False, "version": "1.0"}
++        store.left = 1
++        with capture_logs() as logs:
++            r = await c.post(CONSENT, json=body, headers=bearer(caller["access_token"]))
++        assert (r.status_code, r.json()["error"]["code"]) == (503, "SESSION_REVOCATION_FAILED")
++        [line] = [e for e in logs if e["event"] == "consent_session_revocation_failed"]
++        assert line["error_type"] == "IdentityBackendUnavailable"
++        store.left = None
++        assert (await c.post(CONSENT, json=body, headers=bearer(caller["access_token"]))).status_code == 201
++        for device in (caller, other):
++            assert await store.is_session_revoked(claims(device["access_token"])["sid"])
++
++
++# --- The contract page ---
++
++
++def test_the_contract_page_documents_the_claim_and_the_consent_revocation():
++    text = (Path(__file__).resolve().parents[3] / "docs" / "api" / "auth.md").read_text(encoding="utf-8")
++    [row] = [line for line in text.splitlines() if line.startswith("| `cns` |")]
++    assert "`ok`" in row and "`version`" in row and "access token" in row
++    section = text[text.index("### `POST /api/v1/users/me/consent`"):]
++    section = section[: section.index("\n#", 5)]
++    assert "every device" in section and "`SESSION_REVOCATION_FAILED`" in section and "same request" in section
++    assert '`"unknown"`' in text and "refresh once" in text.lower()
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py
+new file mode 100644
+index 0000000..5f7fb9f
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py
+@@ -0,0 +1,110 @@
++"""MVP-100: tokens carry the right consent claim on real Postgres, where nobody is signed in yet when it is read."""
++from __future__ import annotations
++
++import time
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from datetime import timedelta
++from types import SimpleNamespace
++from uuid import uuid4
++
++import asyncpg
++import httpx
++import jwt
++import pytest
++from fastapi import FastAPI
++
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++LIVE = {"role": "user", "status": "active", "locale": "en-US", "email_verified": True}
++PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
++SECRET = "synthetic-signing-key-for-tests-only-32-chars"  # noqa: S105 - synthetic
++
++
++def _service(us, **kwargs):
++    repo = us.mod("infrastructure.postgres_repository")
++    return us.mod("domain.service").UserService(
++        user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
++        consent_repository=repo.PostgresConsentRepository(), **kwargs)
++
++
++async def _record(us, svc, uid, *, granted: bool = True, only: str | None = None) -> None:
++    with acting_as_user(uid):  # as the authenticated route does
++        for consent in us.mod("domain.value_objects").REQUIRED_CONSENTS:
++            if only in (None, consent.value):
++                assert (await svc.record_consent(uid, consent, granted, "1.0")).success is True
++
++
++async def test_mvp_100_the_claim_is_right_without_a_user_in_the_context(us, cpm_default, seed_user):
++    svc, claim_for = _service(us), us.mod("auth").consent_claim_for
++    owner, other = await seed_user(**LIVE), await seed_user(**LIVE)
++    await _record(us, svc, owner)
++    assert get_current_user_id() is None  # as at login, refresh and Google sign-in
++    assert await claim_for(svc, owner) == {"ok": True, "version": "1.0"}
++    assert await claim_for(svc, other) == {"ok": False, "version": "1.0"}  # the owner's rows never count for others
++    assert get_current_user_id() is None
++    await _record(us, svc, owner, granted=False, only="terms_of_service")
++    assert await claim_for(svc, owner) == {"ok": False, "version": "1.0"}
++
++
++async def test_mvp_100_a_read_that_waits_for_a_lock_does_not_hold_the_login(us, cpm_default, seed_user, pg_migrated):
++    svc, claim_for = _service(us), us.mod("auth").consent_claim_for
++    owner = await seed_user(**LIVE)
++    await _record(us, svc, owner)
++    locker = await asyncpg.connect(pg_migrated.dsn_superuser, timeout=30)
++    try:
++        async with locker.transaction():
++            await locker.execute("LOCK TABLE consent_records IN ACCESS EXCLUSIVE MODE")
++            started = time.monotonic()
++            assert await claim_for(svc, owner) == {"ok": False, "version": "unknown"}
++            assert time.monotonic() - started < 10
++    finally:
++        await locker.close()
++    for _ in range(20):  # the pool is as good as before
++        assert await claim_for(svc, owner) == {"ok": True, "version": "1.0"}
++
++
++def _app(us) -> tuple[FastAPI, SimpleNamespace]:
++    """The identity routes on Postgres; sessions and revocations in memory."""
++    auth, tokens = us.mod("auth"), us.mod("infrastructure.jwt_service")
++    passwords = us.mod("infrastructure.password_service")
++    password_service = passwords.PasswordService(passwords.PasswordConfig(argon2_time_cost=1, argon2_memory_cost=8192))
++    svc, blacklist = _service(us, password_service=password_service), tokens.InMemoryTokenBlacklist()
++    sessions = auth.SessionManager(auth.SessionConfig(secret_key=SECRET))
++    state = SimpleNamespace(
++        user_service=svc, password_service=password_service, session_manager=sessions, token_blacklist=blacklist,
++        user_repository=us.mod("infrastructure.postgres_repository").PostgresUserRepository(),
++        jwt_service=tokens.JWTService(tokens.JWTConfig(secret_key=SECRET), blacklist=blacklist),
++        session_revoker=auth.SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
++        rotation_store=auth.InMemoryRefreshRotationStore(), increment_stat=lambda name: None)
++
++    @asynccontextmanager
++    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
++        yield
++
++    app = create_service_app(ServiceRuntimeSpec(service_name="user-service", environment="test", edge=True),
++                             lifespan=lifespan, routers=[(us.mod("api_auth").auth_router, "")], title="cns-test")
++    app.state.service = state
++    return app, state
++
++
++async def test_mvp_100_login_and_refresh_carry_the_stored_consents(us, cpm_default, seed_user):
++    app, state = _app(us)
++    email = f"cns-{uuid4().hex[:12]}@example.com"
++    uid = await seed_user(**LIVE, email=email, password_hash=state.password_service.hash_password(PASSWORD))
++    await _record(us, state.user_service, uid)
++
++    async def tokens(client, path, body) -> tuple[dict, dict]:
++        response = await client.post(f"/api/v1/auth/{path}", json=body)
++        assert response.status_code == 200, response.text
++        return response.json(), jwt.decode(response.json()["access_token"], options={"verify_signature": False})
++
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://auth.example") as c:
++        pair, seen = await tokens(c, "login", {"email": email, "password": PASSWORD})
++        assert seen["cns"] == {"ok": True, "version": "1.0"}
++        await _record(us, state.user_service, uid, granted=False, only="data_processing")
++        _, seen = await tokens(c, "refresh", {"refresh_token": pair["refresh_token"]})
++        assert seen["cns"] == {"ok": False, "version": "1.0"}

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-17.14-report.md b/docs/mvp/exec-state/reports/WS-17.14-report.md
 new file mode 100644
-index 0000000..258f2dc
+index 0000000..5220dc8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-17.14-report.md
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,97 @@
 +# WS-17.14 report: PHI audit on every memory route, and only the patient speaks as the patient
 +
 +Status: DONE_WITH_CONCERNS. Base tree `d02ba47ef082280d2044a6aeba7adbfb718d0161`; the head tree is in the agent's return. Early W3 lane, held until W1 and W2 close.
@@ -56,8 +56,53 @@ index 0000000..258f2dc
 +- A memory request that writes a real row into `audit_events`: the tests capture the call to `audit()`. The writer itself is tested in WS-09.
 +- The live stack and `mypy`.
 +- A body that is not JSON at all is refused before any dependency runs, so it leaves no row; I read this in the FastAPI flow and did not test it.
++
++# Fix round 1
++
++Both findings are closed in the declared files. The second is closed in another way than the finding proposes, because `domain/service.py` and `domain/context_assembler.py` were not added to the declared files. This section replaces concern 2 above and its hand-off.
++
++## R0-CRITICAL-1: the caller chose whether the row names the patient
++- `_audited_subject` now returns the id that the access check used, always canonical. Only when the handler never ran does it read the path, through `UUID()`; a path that is no id gives no subject.
++- Tests: all nine routes with five spellings (canonical, capitals, hex, urn, braces), each served (or 403 for the message route) and refused; the 422 on `/profile` with the same five; a path that is no id.
++
++## R0-CRITICAL-2: `/store` passed by the refusal on `/session/message`
++What somebody other than the subject stores is now never a turn of the conversation (`_as_staff_note` in `api.py`):
++- **Working memory:** 403. There the write-through gave the note the role "user".
++- **Session memory with a session:** stored (201), but without the session. The context and the consolidation therefore never read it as a turn.
++- **Marks:** the metadata gets `author: "staff"` and, for such a note, `about_session: <id>`. Both keys are dropped from everybody's own metadata on `/store` and `/session/message`.
++- Crisis screening and retention are unchanged.
++
++## RED
++- The 091 and 143 files: **30 failed, 145 passed**. 13 for the subject; 17 for the notes, among them the note in the patient's context and the 201 for the working memory. For tiers 1, 4 and 5 the RED is only the missing mark.
++- Real Postgres: 1 failed, 4 passed. It failed on the missing mark, before it reached the new context lines, so those have no RED of their own there; the unit cases and a mutant cover them.
++
++## Mutations (on a copy, deleted)
++8 of 8 killed: the checked id ignored, the raw path, no refusal in the working memory, the session kept, no author, marks forgeable on either route, the role kept.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| 091, 143 and 059 files | 274 passed |
++| `services/memory_service/tests` | 2426 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 57 passed |
++
++Ruff: `api.py` has the same 6 findings as before; the tests are clean.
++
++## Changed assertions of this task's own tests
++Two cases that this task wrote expected the metadata of a clinician's note to be exactly `{"seen": 1}`. They now expect `{"seen": 1, "author": "staff"}`. No assertion from before the task changed in this round.
++
++## Proposed rulings
++5. A note of staff is kept out of the conversation instead of shown there with a label - the label needs two undeclared files, and this closes the bypass now - cost if wrong: the chat model does not see such notes, and `/retrieve` with a `session_id` does not return them (without one it does).
++6. Staff may not write to the working memory (403) - it holds the turns of the chat, and nothing in the repository does it - cost if wrong: one condition.
++
++## Concerns
++- If the owner wants the chat model to see staff notes, the assembler has to render the `author` mark first. Until then nothing reads the mark but the clients of `/retrieve`.
++- The domain layer still takes a record without a role for the user's. The API is the only guard, so another caller of `MemoryService.store_memory` must decide this itself. There is none in the service today.
++- A note stored in tier 5 with `content_type` "fact" still appears under "Known Facts" in the context, without a speaker and without its author. A staff note with crisis content still counts in the patient's crisis history, as the finding asks.
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
-index 4ffa024..1b8cf65 100644
+index 4ffa024..26f9e37 100644
 --- a/services/memory_service/src/api.py
 +++ b/services/memory_service/src/api.py
 @@ -5,6 +5,7 @@ Provides endpoints for 5-tier memory operations, context assembly, and consolida
@@ -76,23 +121,33 @@ index 4ffa024..1b8cf65 100644
  from solace_security.middleware import (
      AuthenticatedUser,
      AuthenticatedService,
-@@ -42,6 +44,23 @@ from solace_security.service_auth import ServicePermission
+@@ -42,6 +44,33 @@ from solace_security.service_auth import ServicePermission
  logger = structlog.get_logger(__name__)
  router = APIRouter(tags=["memory"])
  
-+# Whose memory the running request asked for: a request with the id in its body names nobody else to the audit.
++# Whose memory the running request asked for, as the access check saw it: that is the id the audit names.
 +_requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subject", default=None)
 +
 +
 +def _audited_subject(request: Request) -> str | None:
-+    """The patient of the request, also when it was refused; None when the body never named one.
++    """The patient of the request, also when it was refused; None when it never named one.
 +
-+    The value is taken, not read: another request in the same task must not find it.
++    Always the canonical id: the audit writer does not take every form that a route does, and the caller
++    must not be able to choose one that leaves the patient out of the row. The path decides only when the
++    handler never ran. The value is taken, not read: another request in the same task must not find it.
 +    """
-+    from_body = _requested_subject.get()
++    checked = _requested_subject.get()
 +    _requested_subject.set(None)
-+    return request.path_params.get("user_id") or from_body
++    if checked is not None:
++        return checked
++    try:
++        return str(UUID(request.path_params["user_id"]))
++    except (KeyError, ValueError):
++        return None
 +
++
++# Metadata that only this API writes, on what staff store about a patient
++_STAFF_MARKS = frozenset({"author", "about_session"})
 +
 +# On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
 +_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
@@ -100,7 +155,7 @@ index 4ffa024..1b8cf65 100644
  
  def get_memory_service(request: Request) -> MemoryService:
      """Dependency to get memory service from app state."""
-@@ -59,6 +78,7 @@ async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) ->
+@@ -59,6 +88,7 @@ async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) ->
      it never lets anybody in. Never use it for a deletion, see ``_authorize_deletion``.
      """
      subject = str(subject_user_id)
@@ -108,7 +163,7 @@ index 4ffa024..1b8cf65 100644
      if not await can_access_subject(current_user, subject):
          raise _forbidden()
      set_subject_context(subject)
-@@ -70,6 +90,7 @@ def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID)
+@@ -70,6 +100,7 @@ def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID)
      An assigned clinician passes ``can_access_subject`` for every verb, so it does not decide here.
      """
      subject = str(subject_user_id)
@@ -116,7 +171,7 @@ index 4ffa024..1b8cf65 100644
      if subject != str(current_user.user_id) and not current_user.has_role(Role.ADMIN.value):
          raise _forbidden()
      set_subject_context(subject)
-@@ -79,6 +100,24 @@ def _forbidden() -> HTTPException:
+@@ -79,6 +110,45 @@ def _forbidden() -> HTTPException:
      return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's memory")
  
  
@@ -138,10 +193,31 @@ index 4ffa024..1b8cf65 100644
 +                            detail="Only the user, or a service acting for them, may add a message")
 +
 +
++def _without_staff_marks(metadata: dict[str, Any]) -> dict[str, Any]:
++    return {key: value for key, value in metadata.items() if key not in _STAFF_MARKS}
++
++
++def _as_staff_note(request: StoreMemoryRequest) -> tuple[UUID | None, dict[str, Any]]:
++    """The session and the metadata of what somebody other than the subject stores.
++
++    Every turn of a session without the role "assistant" reads as the subject's own words, in the chat
++    context too. So such a note claims no speaker, is refused in the working memory, and in the session
++    memory it is no turn: the session it is about is a mark only.
++    """
++    if request.tier is MemoryTier.WORKING_MEMORY:
++        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
++                            detail="Only the user, or a service acting for them, may write to the working memory")
++    metadata = {key: value for key, value in _without_staff_marks(request.metadata).items() if key != "role"}
++    metadata["author"] = "staff"
++    if request.tier is not MemoryTier.SESSION_MEMORY or request.session_id is None:
++        return request.session_id, metadata
++    return None, {**metadata, "about_session": str(request.session_id)}
++
++
  def _require_service_for_assistant_role(current_user: AuthenticatedUser, role: str) -> None:
      """403 when somebody other than a service, acting for the user, sends a message as the assistant.
  
-@@ -109,7 +148,7 @@ def _store_unavailable_as_503() -> Iterator[None]:
+@@ -109,7 +179,7 @@ def _store_unavailable_as_503() -> Iterator[None]:
                              detail="Memory store unavailable") from None
  
  
@@ -150,16 +226,20 @@ index 4ffa024..1b8cf65 100644
  async def store_memory(
      request: StoreMemoryRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -119,12 +158,15 @@ async def store_memory(
+@@ -117,14 +187,18 @@ async def store_memory(
+ ) -> StoreMemoryResponse:
+     """Store a memory record to the specified tier."""
      await _authorize(current_user, request.user_id)
++    if _is_subject(current_user, request.user_id):
++        session_id, metadata = request.session_id, _without_staff_marks(request.metadata)
++    else:
++        session_id, metadata = _as_staff_note(request)
      logger.info("store_memory_requested", user_id=str(request.user_id), tier=request.tier.value,
                  authenticated_user=str(current_user.user_id))
-+    metadata = request.metadata
-+    if not _is_subject(current_user, request.user_id):  # nobody else says that the user spoke
-+        metadata = {key: value for key, value in metadata.items() if key != "role"}
      with _store_unavailable_as_503():
          result = await memory_service.store_memory(
-             user_id=request.user_id, session_id=request.session_id, content=request.content,
+-            user_id=request.user_id, session_id=request.session_id, content=request.content,
++            user_id=request.user_id, session_id=session_id, content=request.content,
              content_type=request.content_type, tier=request.tier.value,
              retention_category=request.retention_category.value,
 -            importance_score=request.importance_score, metadata=request.metadata,
@@ -167,7 +247,7 @@ index 4ffa024..1b8cf65 100644
          )
      return StoreMemoryResponse(
          record_id=result.record_id, user_id=request.user_id,
-@@ -133,7 +175,7 @@ async def store_memory(
+@@ -133,7 +207,7 @@ async def store_memory(
      )
  
  
@@ -176,7 +256,7 @@ index 4ffa024..1b8cf65 100644
  async def retrieve_memories(
      request: RetrieveMemoryRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -164,7 +206,7 @@ async def retrieve_memories(
+@@ -164,7 +238,7 @@ async def retrieve_memories(
      )
  
  
@@ -185,7 +265,7 @@ index 4ffa024..1b8cf65 100644
  async def assemble_context(
      request: ContextAssemblyRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -190,7 +232,8 @@ async def assemble_context(
+@@ -190,7 +264,8 @@ async def assemble_context(
      )
  
  
@@ -195,7 +275,7 @@ index 4ffa024..1b8cf65 100644
  async def start_session(
      request: SessionStartRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -213,7 +256,7 @@ async def start_session(
+@@ -213,7 +288,7 @@ async def start_session(
      )
  
  
@@ -204,7 +284,7 @@ index 4ffa024..1b8cf65 100644
  async def end_session(
      request: SessionEndRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -237,7 +280,8 @@ async def end_session(
+@@ -237,7 +312,8 @@ async def end_session(
      )
  
  
@@ -214,7 +294,7 @@ index 4ffa024..1b8cf65 100644
  async def add_message(
      request: AddMessageRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -246,6 +290,7 @@ async def add_message(
+@@ -246,6 +322,7 @@ async def add_message(
      """Add a message to the current session."""
      await _authorize(current_user, request.user_id)
      _require_service_for_assistant_role(current_user, request.role)
@@ -222,7 +302,16 @@ index 4ffa024..1b8cf65 100644
      logger.info("add_message_requested", user_id=str(request.user_id),
                  session_id=str(request.session_id), role=request.role,
                  authenticated_user=str(current_user.user_id))
-@@ -264,7 +309,8 @@ async def add_message(
+@@ -254,7 +331,7 @@ async def add_message(
+             user_id=request.user_id, session_id=request.session_id,
+             role=request.role, content=request.content,
+             emotion_detected=request.emotion_detected,
+-            importance_override=request.importance_override, metadata=request.metadata,
++            importance_override=request.importance_override, metadata=_without_staff_marks(request.metadata),
+         )
+     return AddMessageResponse(
+         message_id=result.message_id, session_id=request.session_id,
+@@ -264,7 +341,8 @@ async def add_message(
      )
  
  
@@ -232,7 +321,7 @@ index 4ffa024..1b8cf65 100644
  async def trigger_consolidation(
      request: ConsolidationRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
-@@ -289,7 +335,8 @@ async def trigger_consolidation(
+@@ -289,7 +367,8 @@ async def trigger_consolidation(
      )
  
  
@@ -242,7 +331,7 @@ index 4ffa024..1b8cf65 100644
  async def get_user_profile(
      user_id: UUID,
      include_knowledge_graph: bool = False,
-@@ -330,7 +377,8 @@ async def get_service_status(
+@@ -330,7 +409,8 @@ async def get_service_status(
          return await memory_service.get_status()
  
  
@@ -301,10 +390,10 @@ index 5361517..5e86b34 100644
  @pytest.mark.parametrize("path,extra", [
 diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
 new file mode 100644
-index 0000000..63fde19
+index 0000000..53da805
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,295 @@
 +"""Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
 +from __future__ import annotations
 +
@@ -538,6 +627,42 @@ index 0000000..63fde19
 +    assert _who_whose_how(rows) == ("user", caller, patient, AuditOutcome.FAILURE)
 +
 +
++# Every spelling of an id that a route takes; the audit writer stores the row without a subject for the last two
++SPELLINGS = {"canonical": str, "upper": lambda u: str(u).upper(), "hex": lambda u: u.hex,
++             "urn": lambda u: u.urn, "braces": lambda u: f"{{{u}}}"}
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS.values(), ids=SPELLINGS)
++@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
++def test_supports_mvp_091_the_caller_cannot_spell_the_patient_out_of_the_row(
++    memory_api, roster, rows, route, spelling
++) -> None:
++    """A clinician reads or an admin erases a patient; a refusal names the patient as well."""
++    caller, patient = str(uuid4()), uuid4()
++    roster.assigned.add((caller, str(patient)))
++    role = "admin" if route[0] == "DELETE" else "clinician"
++    served = _call(memory_api(caller, [role]), route, spelling(patient)).status_code
++    message = route[1]("x").endswith("/session/message")
++    assert served == 403 if message else served in (200, 201, 204)
++    assert _call(memory_api(str(uuid4())), route, spelling(patient)).status_code == 403
++    assert [kwargs["subject_user_id"] for _event, kwargs in rows] == [str(patient)] * 2
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS.values(), ids=SPELLINGS)
++def test_supports_mvp_091_a_path_is_canonical_before_the_handler_runs(memory_api, rows, spelling) -> None:
++    caller, patient = str(uuid4()), uuid4()
++    response = memory_api(caller).get(f"{BASE}/profile/{spelling(patient)}", params={"session_limit": 0})
++    assert response.status_code == 422
++    assert _who_whose_how(rows) == ("user", caller, str(patient), AuditOutcome.FAILURE)
++
++
++def test_supports_mvp_091_a_path_that_is_no_id_names_nobody(memory_api, rows) -> None:
++    caller = str(uuid4())
++    assert memory_api(caller).get(f"{BASE}/profile/{FREE_TEXT}").status_code == 422
++    assert _who_whose_how(rows) == ("user", caller, None, AuditOutcome.FAILURE)
++    assert FREE_TEXT not in repr(rows)
++
++
 +async def test_supports_mvp_091_no_row_takes_the_subject_of_an_earlier_request(token_client, rows) -> None:
 +    """All requests of this client run in one task, so what one leaves behind the next one would see."""
 +    first, second, third = str(uuid4()), str(uuid4()), str(uuid4())
@@ -565,10 +690,21 @@ index 0000000..63fde19
 +    if "session_id" in extra:
 +        assert extra["session_id"] not in repr(rows)
 diff --git a/services/memory_service/tests/test_mvp_143_session_ownership.py b/services/memory_service/tests/test_mvp_143_session_ownership.py
-index 83063e4..6388d15 100644
+index 83063e4..80f54ba 100644
 --- a/services/memory_service/tests/test_mvp_143_session_ownership.py
 +++ b/services/memory_service/tests/test_mvp_143_session_ownership.py
-@@ -224,9 +224,65 @@ def test_mvp_285_no_user_token_may_send_an_assistant_message(
+@@ -13,8 +13,9 @@ from pydantic import ValidationError
+ from services.memory_service.src import api as memory_api_module
+ from services.memory_service.src.domain import service as service_module
+ from services.memory_service.src.domain.consolidation import ConsolidationPipeline
++from services.memory_service.src.domain.context_assembler import ContextAssembler
+ from services.memory_service.src.domain.service import MemoryService
+-from services.memory_service.src.schemas import AddMessageRequest
++from services.memory_service.src.schemas import AddMessageRequest, MemoryTier
+ from solace_clinical import LEXICON_VERSION, ScreenResult
+ from solace_common.enums import CrisisLevel
+ from solace_common.request_context import get_current_user_id
+@@ -224,9 +225,155 @@ def test_mvp_285_no_user_token_may_send_an_assistant_message(
      assert refused.status_code == 403, refused.text
      assert refused.json() == {"detail": "Only a service may add an assistant message"}
      assert memory_service_inmem._tier_3_session == {} and memory_service_inmem._tier_2_working == {}
@@ -622,7 +758,97 @@ index 83063e4..6388d15 100644
 +        headers=_user_headers(clinician, "clinician"))
 +    assert response.status_code == 201, response.text
 +    [record] = memory_service_inmem._tier_3_session[UUID(patient)]
-+    assert record.metadata == {"seen": 1}
++    assert record.metadata == {"seen": 1, "author": "staff"}
++
++
++class _FakeRedis:
++    """The working memory as the write-through leaves it."""
++
++    def __init__(self) -> None:
++        self.held = {}
++
++    async def set_working_memory(self, working_memory) -> None:
++        self.held[working_memory.session_id] = working_memory
++
++    async def get_working_memory(self, _user_id, session_id):
++        return self.held.get(session_id)
++
++    async def set_session_state(self, _state) -> None:
++        pass
++
++
++@pytest.mark.parametrize("assembler", [None, ContextAssembler], ids=["basic", "assembler"])
++@pytest.mark.parametrize("tier", list(MemoryTier), ids=lambda tier: tier.value)
++def test_mvp_285_no_note_of_a_clinician_is_a_turn_of_the_patient(
++    token_client, memory_service_inmem, roster, tier, assembler
++) -> None:
++    """The refusal on /session/message cannot be passed by through /store (WS-17.14)."""
++    memory_service_inmem._context_assembler = assembler and assembler()
++    memory_service_inmem._redis = _FakeRedis()
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    by_patient = _user_headers(patient)
++    session = {"user_id": patient, "session_id": token_client.post(
++        f"{BASE}/session/start", json={"user_id": patient}, headers=by_patient).json()["session_id"]}
++    for where in (session, {"user_id": patient}):  # the working memory in Redis takes notes without a session too
++        token_client.post(f"{BASE}/store", headers=_user_headers(clinician, "clinician"), json={
++            **where, "tier": tier.value, "content": "synthetic staff note", "metadata": {"role": "user"}})
++    said = token_client.post(f"{BASE}/session/message", headers=by_patient,
++                             json={**session, "role": "user", "content": "synthetic turn"})
++    assert said.status_code == 201, said.text
++    context = token_client.post(f"{BASE}/context", json=session, headers=by_patient).json()["assembled_context"]
++    assert "synthetic turn" in context
++    assert "synthetic staff note" not in context
++    for scope in (session, {"user_id": patient}):
++        read = token_client.post(f"{BASE}/retrieve", headers=by_patient,
++                                 json={**scope, "tiers": [each.value for each in MemoryTier]})
++        for record in read.json()["records"]:
++            is_note = record["content"] == "synthetic staff note"
++            assert record["metadata"].get("role") == (None if is_note else "user")
++            assert record["metadata"].get("author") == ("staff" if is_note else None)
++
++
++def test_mvp_285_a_clinician_cannot_write_to_the_working_memory(token_client, memory_service_inmem, roster) -> None:
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    body = {"user_id": patient, "tier": "tier_2_working", "content": "synthetic"}
++    refused = token_client.post(f"{BASE}/store", json=body, headers=_user_headers(clinician, "clinician"))
++    assert refused.status_code == 403, refused.text
++    assert refused.json() == {
++        "detail": "Only the user, or a service acting for them, may write to the working memory"}
++    assert memory_service_inmem._tier_2_working == {}
++    assert memory_service_inmem._stats["total_stores"] == 0
++    for headers in (_user_headers(patient), _obo_headers(patient)):
++        assert token_client.post(f"{BASE}/store", json=body, headers=headers).status_code == 201
++
++
++def test_mvp_285_a_note_about_a_session_keeps_the_session_in_its_marks(
++    token_client, memory_service_inmem, roster
++) -> None:
++    """It is no turn of the session, and the clinician still sees which one it is about."""
++    clinician, patient, session_id = str(uuid4()), str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    forged = {"author": "patient", "about_session": "synthetic", "seen": 1}
++    response = token_client.post(f"{BASE}/store", headers=_user_headers(clinician, "clinician"), json={
++        "user_id": patient, "session_id": session_id, "content": "synthetic", "metadata": forged})
++    assert response.status_code == 201, response.text
++    [record] = memory_service_inmem._tier_3_session[UUID(patient)]
++    assert record.session_id is None
++    assert record.metadata == {"seen": 1, "author": "staff", "about_session": session_id}
++
++
++@pytest.mark.parametrize("path", ["/session/message", "/store"])
++def test_mvp_285_nobody_else_can_claim_the_marks_of_staff(token_client, memory_service_inmem, path) -> None:
++    user_id = str(uuid4())
++    claimed = {"author": "staff", "about_session": str(uuid4()), "seen": 1}
++    for headers in (_user_headers(user_id), _obo_headers(user_id)):
++        response = token_client.post(BASE + path, headers=headers,
++                                     json={**_message(user_id, "user"), "metadata": claimed})
++        assert response.status_code == 201, response.text
++    for record in memory_service_inmem._tier_3_session[UUID(user_id)]:
++        assert record.session_id is not None
++        assert record.metadata["seen"] == 1
++        assert "author" not in record.metadata and "about_session" not in record.metadata
 +
 +
 +def test_mvp_285_the_user_and_a_service_acting_for_them_keep_the_role_user(token_client, memory_service_inmem) -> None:
@@ -637,7 +863,7 @@ index 83063e4..6388d15 100644
  
  
  def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_metadata(
-@@ -235,11 +291,12 @@ def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_me
+@@ -235,11 +382,12 @@ def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_me
      clinician, patient = str(uuid4()), str(uuid4())
      roster.assigned.add((clinician, patient))
      claimed = {"metadata": {"role": "assistant"}}
@@ -656,10 +882,10 @@ index 83063e4..6388d15 100644
      assert [record.metadata.get("role") for record in records] == ["user", None]
  
 diff --git a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
-index 8bda525..2c4890c 100644
+index 8bda525..a3d4c2f 100644
 --- a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
 +++ b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
-@@ -102,6 +102,25 @@ async def test_mvp_120_an_assigned_clinician_stores_and_reads_the_patients_memor
+@@ -102,6 +102,32 @@ async def test_mvp_120_an_assigned_clinician_stores_and_reads_the_patients_memor
      assert (own.status_code, own.json()["records"]) == (200, [])
  
  
@@ -677,9 +903,16 @@ index 8bda525..2c4890c 100644
 +        assert stored.status_code == 201, stored.text
 +    service._forget_user(patient)  # what follows has to come from Postgres
 +    read = await call(patient, "user", "POST", "/retrieve", {"user_id": str(patient), "tiers": ["tier_3_session"]})
-+    kept = sorted((record["metadata"] for record in read.json()["records"]), key=len)
-+    assert kept == [{"seen": 1}, {"seen": 1, "role": "user"}]
++    kept = sorted((record["metadata"] for record in read.json()["records"]), key=lambda kept: "role" in kept)
++    assert kept == [{"seen": 1, "author": "staff"}, {"seen": 1, "role": "user"}]
 +    assert (await call(patient, "user", "POST", "/session/message", message)).status_code == 201
++    session = {"user_id": str(patient), "session_id": message["session_id"]}
++    about = await call(clinician, "clinician", "POST", "/store", {**session, "content": "synthetic staff remark"})
++    assert about.status_code == 201, about.text
++    service._forget_user(patient)
++    context = (await call(patient, "user", "POST", "/context", session)).json()["assembled_context"]
++    assert "synthetic message" in context
++    assert "synthetic staff remark" not in context
 +
 +
  async def test_mvp_120_an_unassigned_clinician_and_an_admin_are_refused(

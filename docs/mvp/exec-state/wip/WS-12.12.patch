@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.12-report.md b/docs/mvp/exec-state/reports/WS-12.12-report.md
 new file mode 100644
-index 0000000..e769e69
+index 0000000..3ed9961
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.12-report.md
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,88 @@
 +# WS-12.12 report: escalation reasons encrypted, erasure by pseudonym (2026-12-24)
 +
 +Covers MVP-089. Held patch, no git writes. Base tree `8eab7fbc96d5f848cadfdc2c4d22612b74b29869`.
@@ -56,7 +56,7 @@ index 0000000..e769e69
 +- WS-14.F3: the repeated erasure should cover safety, for the first limit below.
 +
 +## Known limits
-+- A check that runs while the user is erased, or comes after it, can still store a crisis record with the real id and put the messages back into memory. A second `user.deleted` cleans both.
++- A check that stores its crisis record after the last step of the erasure still leaves the real id, and puts the messages back into memory. A second `user.deleted` cleans both. (Until fix round 1 this held for the whole time of the erasure.)
 +- Only the process that gets the event purges its memory. With more than one safety process the others keep the history until they restart.
 +- Rows from before this task hold a clear `reason`; strict refuses to read them. There are no real rows.
 +- Two docstrings in `infrastructure/repository.py` (not a declared file) still name `erase_user_data`.
@@ -64,8 +64,36 @@ index 0000000..e769e69
 +
 +## Not verified
 +- No full stack, no real Kafka (mock broker) and no strict boot on real parts.
++
++## Fix round 1
++Base: `WS-12.12:head` (`7666b32b`). All three findings are closed.
++
++| Finding | Change | RED | GREEN |
++|---|---|---|---|
++| R0-SPEC-1 | Test only: `test_mvp_089_an_attempt_that_runs_already_blocks_the_erasure_too`. The attempt is started by `start_due_records()` and held; both `purge_user_count` and `purge_user` refuse, and do not double the attempt. Afterwards it completes, pages once, and the erasure succeeds. | The code was right, so RED is by mutation: "in-flight not counted" and "in-flight tried twice" each fail this test only | passed |
++| R0-CRITICAL-1 | `SafetyService.purge_user`, the caches step, runs the pseudonymization again after the purge. When that finds a record, it raises, so the event is tried again and nothing is reported. New pass-through `EscalationManager.pseudonymize_user`. | `DID NOT RAISE RetryableEventError`: wiring `[queued]` and `[committed]`, and one case on real Postgres | passed |
++| R0-CRITICAL-2 | `_crisis_events` takes the session from the stored record. | the real session was in the events (wiring), and in the outbox payloads (real Postgres) | passed |
++
++Notes:
++- R0-CRITICAL-1 is closed wider than proposed. "Was a record open?" misses a check that commits by itself, or through the retry loop, between the escalations step and the caches step. Looking for rows with the real id finds all three.
++- Proposed ruling 8: the late record gets the pseudonym at once and the attempt still fails, instead of only a second pseudonymization - its events were written after the event rows were erased and carry the real id; only another attempt deletes them - cost if wrong: one more delivery of the event.
++- `test_mvp_089_in_memory_state_is_purged`: setup only, the escalations of V are pseudonymized before `purge_user(V)`, as in the real order.
++- Extra guard: the events of a turn that is not erased keep their session.
++- Mutations on a copy: 5, all caught (control green).
++
++Regression:
++
++| Suite | Result |
++|---|---|
++| `services/safety_service/tests` | 2040 passed, 1 skipped, 1 xfailed (neither is new) |
++| `tests/realinfra/safety-detection-lexicon` (`SOLACE_REQUIRE_REALINFRA=1`) | 61 passed |
++| `test_phi_encryption_activation.py`, `test_safety_service_e2e.py` | 8 and 5 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Not verified: as above (no full stack, no real Kafka).
 diff --git a/services/safety_service/src/domain/escalation.py b/services/safety_service/src/domain/escalation.py
-index 43e94de..092573f 100644
+index 43e94de..2fb0996 100644
 --- a/services/safety_service/src/domain/escalation.py
 +++ b/services/safety_service/src/domain/escalation.py
 @@ -24,9 +24,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -346,6 +374,17 @@ index 43e94de..092573f 100644
              assigned_clinician_id=row["assigned_clinician_id"],
              notifications_sent=[NotificationType(n) for n in notifications_raw],
              actions_taken=list(actions_raw),
+@@ -597,6 +720,10 @@ class EscalationManager:
+         """Get active escalations, optionally filtered by user."""
+         return await self._repository.get_active_escalations(user_id)
+ 
++    async def pseudonymize_user(self, user_id: UUID | str) -> int:
++        """See ``EscalationRepository.pseudonymize_user``."""
++        return await self._repository.pseudonymize_user(user_id)
++
+     def get_statistics(self) -> dict[str, Any]:
+         """The decisions that this process has recorded since it started. notification-service has their state now."""
+         total = self._recorded.total()
 diff --git a/services/safety_service/src/domain/factory.py b/services/safety_service/src/domain/factory.py
 index 4062941..a1dd90c 100644
 --- a/services/safety_service/src/domain/factory.py
@@ -377,18 +416,44 @@ index 4062941..a1dd90c 100644
              ESCALATION_STORE_DEPENDENCY,
              "escalation records require Postgres in strict environments",
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index 53ee0fc..1a9e1ea 100644
+index 53ee0fc..2a933cf 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
-@@ -716,6 +716,44 @@ class SafetyService(ServiceBase):
+@@ -356,8 +356,12 @@ def _ids(decision: _CrisisDecision) -> dict[str, str]:
+ 
+ 
+ def _crisis_events(decision: _CrisisDecision, record: EscalationRecord) -> tuple[SafetyEvent, ...]:
+-    """The events of a recorded decision, the page first. They carry the correlation id and the codes of the record."""
+-    ids: dict[str, Any] = {"user_id": record.user_id, "session_id": decision.session_id,
++    """The events of a recorded decision, the page first. They carry the ids and the codes of the record.
++
++    Never an id of the decision: the record of an erased user has the pseudonym and no session, and one event with the
++    pseudonym and the real session would undo that.
++    """
++    ids: dict[str, Any] = {"user_id": record.user_id, "session_id": record.session_id,
+                            "correlation_id": record.correlation_id}
+     return (
+         CrisisDetectedEvent(
+@@ -716,6 +720,55 @@ class SafetyService(ServiceBase):
              del self._pending_records[key]
          return recorded
  
 +    # ------------------------------------------------------------------ the erasure of a user (WS-12.12)
 +
 +    async def purge_user(self, user_id: UUID) -> None:
-+        """``purge_user_count`` for the erasure consumer, which purges the caches last."""
++        """``purge_user_count`` as the last step of the erasure, after the escalations and the event rows.
++
++        A check that still ran, or an open record that is stored only now, can have left a crisis record with the real
++        id since. It gets the pseudonym here, but its events are still there, so the erasure must be tried again.
++
++        Raises:
++            EscalationNotRecordedError: see ``purge_user_count``.
++            RuntimeError: there was such a record. The next attempt does not find it again.
++        """
 +        await self.purge_user_count(user_id)
++        if late := await self._escalation_manager.pseudonymize_user(user_id):
++            logger.warning("safety_erasure_found_late_records", records=late)
++            raise RuntimeError("a crisis record of the user was stored during the erasure")
 +
 +    async def purge_user_count(self, user_id: UUID | str) -> int:
 +        """Drop what this process holds about ``user_id``: the messages, the risk history, the turns, the cache.
@@ -426,10 +491,10 @@ index 53ee0fc..1a9e1ea 100644
          """The last attempts, whatever the backoff says and without slots. Names every decision that is still open.
  
 diff --git a/services/safety_service/src/infrastructure/gdpr.py b/services/safety_service/src/infrastructure/gdpr.py
-index 6321ad3..f35d3e1 100644
+index 6321ad3..3546ec7 100644
 --- a/services/safety_service/src/infrastructure/gdpr.py
 +++ b/services/safety_service/src/infrastructure/gdpr.py
-@@ -1,105 +1,83 @@
+@@ -1,105 +1,84 @@
 -"""REV-17 / GDPR right-to-erasure wiring for the safety service.
 -
 -The shared orchestrator (``src/solace_infrastructure/gdpr/erasure.py``) is store
@@ -545,7 +610,8 @@ index 6321ad3..f35d3e1 100644
 -    ``user_id`` — omitting it would leave crisis records behind while falsely
 -    attesting a complete Art. 17 erasure, so it must be provided at wiring time.
 +    ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
-+    a record that is stored after the pseudonymization would keep the real id.
++    a record that is stored after the pseudonymization would keep the real id. ``SafetyService.purge_user``, the last step
++    of the consumer, looks for one that came later all the same.
      """
      erasure = UserDataErasure()
 -    erasure.register(STORE_SAFETY_ASSESSMENTS, assessment_repo.delete_user_data)

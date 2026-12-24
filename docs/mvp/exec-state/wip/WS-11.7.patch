@@ -1375,10 +1375,10 @@ index 0000000..471da34
 +`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
 diff --git a/docs/mvp/exec-state/reports/WS-11.7-report.md b/docs/mvp/exec-state/reports/WS-11.7-report.md
 new file mode 100644
-index 0000000..faf216e
+index 0000000..5700597
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.7-report.md
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,142 @@
 +# WS-11.7: thread ownership on chat, history, batch and WebSocket
 +
 +Covers MVP-070 and OPEN-ITEMS R-17. Trees `WS-11.7:base` (`014d6a2f`) and `WS-11.7:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -1502,9 +1502,17 @@ index 0000000..faf216e
 +version, which waited for the close before it read on. The tests for SPEC-1 (a), SPEC-3 and the limit for a client that never stops passed at once; mutants stand in for their RED.
 +**Mutants** (on a `cp -r` copy, with a keyword screen): 16, all killed, among them `no_refuse_after_late` and `alert_after_screen` of the review. `no_limit` survived at first; its test was made stronger.
 +**Real uvicorn and a real client** (probe, not in the suite; page takes 2 s): the alert for the waiting message came after 2.1 s (3.06 s in the review), the message sent at 1.45 s was screened, paged for and got its own
-+alert, then close 4403. The same for a 170-character session.
++alert. The probe's client then wrote about 2,000 more messages without a pause and was closed with 4403 after 20 s. The same for a 170-character session.
 +
-+@@RESULTS@@
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` (148 cases of `test_mvp_070_thread_ownership.py` in it, all passed) | 7596 passed, 1 xfailed, 8 failed (below) |
++| `tests/integration` | 405 passed |
++| `tests/realinfra/orchestrator-edge-contracts` without `test_mvp_160_ready_and_refused_chat.py`, real infrastructure required | 21 passed (1 new: the stand-in for a lookup behind a row lock; it fails without the binding) |
++| `test_service_conformance.py`, `tests/contracts` | 30 passed |
++
++The 8 failures (machine load 14 to 26): `test_mvp_073_..._bad_timeout[10]` is the known one of the merged stack (fake runtime without `event_plane`). The other 7 are wall-clock cases, in the files of MVP-018 (1), MVP-072 (1),
++`test_mvp_160_refused_chat_message.py` (2) and `test_mvp_297_rest_chat_contract.py` (3). In a second run 6 of them passed; the one of MVP-018 failed there by 0.01 s and passed 3 of 3 times alone.
 +
 +**Rulings (proposed):**
 +

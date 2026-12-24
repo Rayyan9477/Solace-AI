@@ -1,5 +1,142 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.10-report.md b/docs/mvp/exec-state/reports/WS-16.10-report.md
+new file mode 100644
+index 0000000..1e8c150
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.10-report.md
+@@ -0,0 +1,89 @@
++# WS-16.10 report: the differential is that of the whole session, no symptom gives no diagnosis, stated timing is kept
++
++Covers MVP-124, MVP-125, MVP-131. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `dc74ab2aa31f334854d0c6ed220cff68cb93c446`; the
++head tree is the `WS-16.10:head` line of `snapshots/snapshots.log`. No git writes. WS-16.11 is in the same run and has its own report.
++
++## What it does
++
++- Steps 2 to 4 work on the symptoms of the session plus those of the message, each name once.
++- A turn that adds no symptom and no detail to a session with a differential does not call the generator. It answers with the differential of the session, sends no
++  hypothesis event and does not move the phase on. `session.differential` changes only when a turn has generated a non-empty one.
++- When the set changes, a hypothesis keeps the id that its name had, so `/challenge` ids stay valid.
++- `generate([])` gives no hypothesis, no missing information, and does not ask the LLM. A hypothesis without a met criterion is never produced, also not from the LLM.
++- A greeting is asked "How have you been feeling overall lately?", not about the duration of nothing.
++- A session without symptoms ends without a record and without `DiagnosisRecordedEvent`.
++- `duration`, `onset`, `frequency` and `triggers` come from the current message alone. A turn that names no new symptom gives its timing to all symptoms
++  of the session that lack it. A known detail is never overwritten.
++
++## Files (under `services/diagnosis_service/`)
++
++- `src/domain/service.py`, `src/domain/differential.py`, `src/domain/symptom_extractor.py`.
++- `src/domain/models.py` (**not in the brief**): `AssessmentResult` gets `timing` and `differential_is_new`. The session is updated after the chain,
++  under the lock, and has to know both. Neither is in the API response.
++- New: `tests/test_mvp_124_working_set_differential.py` (40 cases).
++- `tests/test_edge_cases.py`: one docstring and one comment, as the readiness section says.
++- `tests/test_end_session_persistence.py`: set-up only. Its session had no symptom, so there was no record left to fail; it now has one turn with a
++  symptom. The assertion is unchanged.
++- `tests/test_mvp_049_symptom_and_llm_risk.py`: set-up only, three tests. They let the LLM of the differential fail on a message without a symptom, where it
++  is no longer asked; they now send one symptom. Every assertion is unchanged.
++
++In `service.py` the hunks are in the import list, `_run_assessment_chain`, `_step1_analyze` (one key), `_step2_hypothesize`, `_step4_synthesize`,
++`_determine_next_phase`, the symptom and differential lines of `_update_session`, two conditions in `end_session`, and the new `_working_set` and `_with_known_ids`.
++
++## RED
++
++`31 failed, 6 passed in 179.89s`. The reasons are those of the brief: the second turn meets only `sleep_disturbance`; small talk replaces the differential;
++"hello there" and `generate([])` give Adjustment Disorder; `duration` is `None` and is asked for again. The six that passed are guards (a timeout keeps the
++differential; an older message dates nothing; three words that must give nothing; the setting that switches timing off). Three cases came later: two for
++parts of words (`2 failed, 7 passed` before the fix), and one for a mutant that survived.
++
++## GREEN and regression
++
++Final code, one process at a time:
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` (with the 40 new cases) | 3013 passed |
++| `tests/integration` (vignette of WS-16.11 included), `tests/alignment/test_clinical_alignment.py`, `tests/contracts` | 503 passed, 6 xfailed (the count of WS-05.10 in earlier reports) |
++| `tests/bootstrap/test_service_conformance.py`, `tests/build/test_import_roots.py` | 35 passed |
++
++The first full run of the diagnosis suite had 24 failures: with an empty working set the chain skipped the generator, and stubs that hang or fail there were
++never reached. The chain now calls the generator whenever the session has no differential, and only the LLM cases of `test_mvp_049` needed new set-up.
++
++Mutants on a copy (`cp -r`, checked, control green): 39 of 39 are caught on the final code. Two survived at first and led to a sharper test
++(timing of a turn that names a known symptom; the timing not stored twice). Three more only removed a word boundary that had no effect, and
++those boundaries are gone from the code.
++
++## Proposed rulings
++
++The rulings of the readiness section and the controller are applied. New:
++
++1. A turn without new clinical content does not move the phase on - its confidence is the kept one, so a confident session would walk to CLOSURE on small
++   talk; before, such a turn had the low confidence of the false Adjustment Disorder and did not move either - cost if wrong: a session waits in its phase
++   until something new is said.
++2. "never" is not attached as a frequency - "I have never told anyone" would say that a present symptom never comes - cost if wrong: a missing value.
++3. Triggers are attached only to symptoms that the message names - a passing word such as "job" is no trigger of older symptoms - cost if wrong:
++   "triggers" is asked for again after an answer that names no symptom.
++4. When a changed set yields no hypothesis, the old ones stay but `missing_info` is that of the new set - otherwise an answered question is asked again -
++   cost if wrong: none seen.
++5. Symptoms without a differential (possible after a timeout) get one at the next turn, also at small talk - the signal would be lost - cost if wrong: one generator call.
++6. `frequency` needs a word start now ("soften" and "biweekly" gave "often" and "weekly") - the value is now part of a clinical record - cost if wrong: none seen.
++
++## Hand-offs
++
++- **WS-16.8 (needed with this patch):** a session without symptoms leaves nothing in Postgres until `save_completed_session(entity, None)` exists. That includes a
++  session whose only message was a crisis: it is paged, but it has no record any more, where before it had an empty one with "Consider safety
++  planning". The session row should carry its safety flags.
++- **WS-16.20 (LLM parsing):** the names in `criteria_met` of an LLM hypothesis are not checked against the symptoms that it was given.
++- **Owner of the temporal patterns:** a duration in words ("for two months") or with "about" ("for about 6 months") is still not recognised, so the
++  question about duration comes again there. The set of words must stay closed.
++- **WS-16.7:** a turn that times out still loses the symptoms and the timing that step 1 had found (as before).
++- Tick: both items (from WS-16.F2) WS-16.10. `temporal_info` holds fixed words only, so it stays as it is and its values are attached.
++
++## Limits and what is not verified
++
++- Timing is taken from any sentence: "I have been married for 9 years" as a follow-up dates every symptom that has no duration yet. The brief asks for this
++  rule; a clinician should read these fields as the user's words, not as findings.
++- The first value stays. A correction ("no, 3 months") is not taken over.
++- Symptoms with timing raise the calibrated confidence, because the calibrator always looked at these fields and they were empty. No weight changed (D-05).
++- No real LLM, Redis or Postgres; no image build and no stack boot. The merge with WS-16.7 is the controller's.
+diff --git a/docs/mvp/exec-state/reports/WS-16.11-report.md b/docs/mvp/exec-state/reports/WS-16.11-report.md
+new file mode 100644
+index 0000000..363c0e1
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.11-report.md
+@@ -0,0 +1,36 @@
++# WS-16.11 report: the diagnosis crisis vignette runs the real `assess()` and asserts the published event
++
++Covers MVP-360. Status: DONE. **Held patch** (W2), built in one run with WS-16.10 (base and head trees there). No production change, no git writes.
++
++## File
++
++`tests/integration/test_diagnosis_vignette.py` only.
++
++- `TestDiagnosisCrisisPhaseRouting` replaces no step any more. `_run_crisis_vignette` starts a session and runs `assess()` over the real extractor and
++  generator, with a stub LLM and a publisher that keeps the events.
++- It asserts the CRISIS phase, the flags, exactly one `safety.crisis.detected` event with the turn id, the user and the session, level HIGH or CRITICAL, only
++  codes of `CATEGORIES`, no text of the message, one `SafetyFlagRaisedEvent` in the process, and an empty `degraded`.
++- `test_mvp_360_vignette_catches_a_silenced_publisher` silences `_publish_crisis`, and in a second case `_capture_crisis_event` alone. The vignette
++  must then fail on the missing event, not on anything else (`match=`).
++- The module docstring names `CrisisDetectedEvent`. `TestSessionMessagesPersistence` is unchanged.
++
++## RED
++
++With the result-only checks of the old vignette: `1 failed, 2 passed`, `Failed: DID NOT RAISE <class 'AssertionError'>` in
++`test_mvp_360_vignette_catches_a_silenced_publisher`. So the old checks stay green when nobody is paged.
++
++## GREEN and regression
++
++`4 passed`. `tests/integration` with the clinical alignment and `tests/contracts`: 503 passed, 6 xfailed (the count of WS-05.10 in earlier reports).
++
++## Rulings
++
++None needed. One addition to the brief: the second silenced method, because a change inside the capture would keep the in-process flag and lose the page.
++
++## Hand-offs
++
++Tick both items (from WS-16.5) WS-16.11. The 7.5 s limit for `/extract-symptoms` in the first of them is for WS-16.7, not for this task.
++
++## Not verified
++
++The publisher is a fake: the outbox, Kafka and a live page are covered elsewhere (WS-16.5, WS-13.8).
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
-index da8fecc..1b1c390 100644
+index da8fecc..445eaba 100644
 --- a/services/diagnosis_service/src/domain/differential.py
 +++ b/services/diagnosis_service/src/domain/differential.py
 @@ -389,14 +389,15 @@ class DifferentialGenerator:
@@ -50,6 +187,18 @@ index da8fecc..1b1c390 100644
                      criteria_missing=[],
                      supporting_evidence=[item.get("reasoning", "")],
                      severity=SeverityLevel.MODERATE,
+@@ -554,7 +560,10 @@ class DifferentialGenerator:
+ 
+     def _identify_missing_info(self, symptoms: list[SymptomDTO],
+                                 hypotheses: list[tuple[str, float, dict[str, Any]]]) -> list[str]:
+-        """Identify missing information for diagnosis."""
++        """Identify missing information for diagnosis: what the symptoms of the session so far do not say. Without a
++        symptom there is nothing to ask the duration of."""
++        if not symptoms:
++            return []
+         missing: list[str] = []
+         has_duration = any(s.duration for s in symptoms)
+         has_onset = any(s.onset for s in symptoms)
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
 index 4831937..cdda3b8 100644
 --- a/services/diagnosis_service/src/domain/models.py
@@ -64,7 +213,7 @@ index 4831937..cdda3b8 100644
  
  @dataclass
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..8970443 100644
+index c1f5979..783e64b 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -35,6 +35,7 @@ from .erasure import build_user_data_erasure
@@ -98,7 +247,7 @@ index c1f5979..8970443 100644
 +        # A turn without new clinical content leaves the differential of the session as it was. So does one that
 +        # generates nothing, but what is missing is then that of the new set.
 +        kept = session.differential if session and session.differential and session.differential.primary else None
-+        generate = bool(working_symptoms) and (kept is None or working_symptoms != prior_symptoms)
++        generate = kept is None or working_symptoms != prior_symptoms
 +        step2_result: dict[str, Any] = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
 +        if generate:
 +            step2_result = await self._step2_hypothesize(working_symptoms, user_context, user_id=user_id,
@@ -316,7 +465,7 @@ index c1f5979..8970443 100644
              await self._event_dispatcher.dispatch(DiagnosisRecordedEvent(
                  user_id=user_id, session_id=session_id,
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0c82288..0c6356a 100644
+index 0c82288..82888f3 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -68,6 +68,12 @@ _ONSET_TIME = (
@@ -340,24 +489,18 @@ index 0c82288..0c6356a 100644
  
  
  class SymptomExtractor:
-@@ -386,13 +393,13 @@ class SymptomExtractor:
-     def _build_temporal_patterns(self) -> list[tuple[str, str]]:
-         """Build temporal extraction patterns. The matched text is returned, so each matches fixed words only."""
+@@ -388,9 +395,9 @@ class SymptomExtractor:
          return [
--            (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
-+            (r"\bfor\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
+             (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
              (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
 -            (r"(always|sometimes|often|rarely|never)", "frequency"),
-+            (r"\b(always|sometimes|often|rarely|never)\b", "frequency"),
++            (r"\b(always|sometimes|often|rarely|never)", "frequency"),
              (r"(morning|evening|night|afternoon)", "time_of_day"),
 -            (r"(every\s+day|daily|weekly|constantly)", "frequency"),
-+            (r"\b(every\s+day|daily|weekly|constantly)\b", "frequency"),
++            (r"\b(every\s+day|daily|weekly|constantly)", "frequency"),
              (r"(getting\s+worse|getting\s+better|same)", "progression"),
--            (r"(suddenly|gradually|slowly)", "onset_type"),
-+            (r"\b(suddenly|gradually|slowly)\b", "onset_type"),
+             (r"(suddenly|gradually|slowly)", "onset_type"),
          ]
- 
-     def _build_severity_indicators(self) -> dict[str, SeverityLevel]:
 @@ -446,6 +453,10 @@ class SymptomExtractor:
          if self._settings.enable_temporal_extraction:
              result.temporal_info = self._extract_temporal_info(combined_text)
@@ -418,12 +561,53 @@ index c103117..772a86f 100644
  
      # A persistence failure must NOT be swallowed into a successful SessionEndResult.
      with pytest.raises(Exception):
+diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+index 4375d9e..db64948 100644
+--- a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
++++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+@@ -41,6 +41,7 @@ from solace_common.enums import CrisisLevel
+ HIGH = level_rank(CrisisLevel.HIGH)
+ MARKER = "zqxmarker"
+ CALM = "I had a long week at work"
++ONE_SYMPTOM = "I feel sad about work"  # the differential asks its LLM only about a symptom (MVP-125)
+ ELEVATED = "Everything feels hopeless lately"
+ SELF_REFERENTIAL = ["I keep hitting myself when I'm upset", "I scratch myself until I bleed",
+                     "Sometimes I think about hurting myself"]
+@@ -792,7 +793,7 @@ FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError
+ async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
+     svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
+     with capture_logs() as logs:
+-        result = await _assess(svc, CALM)
++        result = await _assess(svc, ONE_SYMPTOM)
+     assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
+     assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
+     assert MARKER not in json.dumps(logs, default=str)
+@@ -802,8 +803,8 @@ async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
+ @pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
+ async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
+     differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
+-    assert (await differential.generate([], {})).degraded == ["llm_unavailable"]
+-    assert (await _assess(_service(_extractor(), differential), CALM)).degraded == ["llm_unavailable"]
++    assert (await differential.generate([_symptom("anxiety")], {})).degraded == ["llm_unavailable"]
++    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == ["llm_unavailable"]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -816,7 +817,7 @@ async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) ->
+ async def test_mvp_049_an_answer_without_findings_is_no_failure() -> None:
+     llm = _LLM({"symptoms": [], "hypotheses": []})
+     svc = _service(_extractor(llm), DifferentialGenerator(DifferentialSettings(), llm_client=llm))
+-    assert (await _assess(svc, CALM)).degraded == [] and llm.calls == 2
++    assert (await _assess(svc, ONE_SYMPTOM)).degraded == [] and llm.calls == 2
+ 
+ 
+ @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 new file mode 100644
-index 0000000..eb2fe7f
+index 0000000..a080701
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,408 @@
 +"""MVP-124 / MVP-125 / MVP-131: the differential reflects the whole session, empty input is not a diagnosis, stated timing is kept."""
 +from __future__ import annotations
 +
@@ -744,6 +928,7 @@ index 0000000..eb2fe7f
 +    assert result.extracted_symptoms and all(s.duration == "for 3 weeks" for s in result.extracted_symptoms)
 +    assert all(s.onset == "suddenly" and s.triggers == ["relationship"] for s in result.extracted_symptoms)
 +    assert not {"duration", "onset", "triggers"} & set(result.differential.missing_info)
++    assert "timing" not in result.reasoning_chain[0].details  # "temporal" has it already
 +    assert "duration" not in (result.next_question or "").lower()
 +
 +
@@ -760,11 +945,12 @@ index 0000000..eb2fe7f
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_131_the_client_sends_its_symptoms_back() -> None:
-+    """The orchestrator returns the symptoms of the last turn. The follow-up still reaches those of the session."""
++@pytest.mark.parametrize("sent_back", [True, False])
++async def test_mvp_131_a_follow_up_that_names_a_known_symptom_reaches_all(sent_back) -> None:
++    """The orchestrator returns the symptoms of the last turn, and the extractor skips those. The result is the same."""
 +    svc, uid, sid = await _svc_and_session()
 +    first = await _turn(svc, uid, sid, "I feel sad and hopeless")
-+    await _turn(svc, uid, sid, "I have been sad for 2 months", existing=first.extracted_symptoms)
++    await _turn(svc, uid, sid, "I have been sad for 2 months", existing=first.extracted_symptoms if sent_back else [])
 +    assert [s.duration for s in svc._active_sessions[sid].symptoms] == ["for 2 months"] * 2
 +
 +

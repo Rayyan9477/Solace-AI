@@ -641,9 +641,362 @@ index 0000000..471da34
 +
 +The two failures are wall-clock cases under load (load average 18): `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
 +`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index a9f7397..beec67e 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -18,6 +18,7 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from langgraph.graph import StateGraph, START, END
+ from langgraph.checkpoint.memory import MemorySaver as InMemorySaver
++from langgraph.types import Overwrite
+ from solace_clinical import CATEGORIES, crisis_resource_set, crisis_resources, resolve_locale
+ from solace_common.enums import CrisisLevel
+ from solace_common.request_context import acting_as_user, get_current_user_id
+@@ -77,6 +78,7 @@ from .state_schema import (
+     DETECTION_LABEL_KEYS,
+     DIAGNOSIS_DIALOGUE_KEYS,
+     add_degraded,
++    add_messages,
+     build_turn_input,
+     create_initial_state,
+     update_safety_flags,
+@@ -171,14 +173,6 @@ def crisis_handler_node(state: OrchestratorState) -> dict[str, Any]:
+     resources = crisis_resources(state.get("locale"))
+     crisis_response = crisis_reply_text(risk_level, resources)
+ 
+-    response_msg = MessageEntry.assistant_message(
+-        content=crisis_response,
+-        metadata={
+-            "is_crisis_response": True,
+-            "risk_level": risk_level,
+-            "resources_provided": len(resources),
+-        },
+-    )
+     agent_result = AgentResult(
+         agent_type=AgentType.SAFETY,
+         success=True,
+@@ -191,7 +185,6 @@ def crisis_handler_node(state: OrchestratorState) -> dict[str, Any]:
+     )
+     return {
+         "final_response": crisis_response,
+-        "messages": [response_msg.to_dict()],
+         "safety_flags": {**safety_flags, "safety_resources_shown": True},
+         "processing_phase": ProcessingPhase.CRISIS_HANDLING.value,
+         "agent_results": [agent_result.to_dict()],
+@@ -210,11 +203,12 @@ def aggregator_node(state: OrchestratorState) -> dict[str, Any]:
+ 
+ 
+ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+-    """Safety post-check node - screens the final reply, and writes it to the history as it is shown.
++    """Safety post-check node - screens the final reply, and writes it to the history once, as it is shown.
+ 
+     A reply that reads like instructions for self-harm is replaced as a whole; any other reply keeps its
+     wording. The crisis handler's own reply is not screened: it is fixed copy. When it ran beside another
+-    agent its reply is the turn's reply, without the style that the other branch gave it.
++    agent its reply is the turn's reply, without the style that the other branch gave it. At HIGH or above without
++    the crisis handler, the reply is the crisis reply too: any other one would hide the resources.
+ 
+     During a crisis watch, and at ELEVATED or above, the safety footer follows every
+     reply but the crisis handler's own, which already has the resources.
+@@ -235,10 +229,19 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+     if screen.harmful:
+         logger.warning("safety_postcheck_reply_replaced", rule_ids=metadata["rule_ids"], response_length=len(reply))
+         reply = harmful_reply_replacement(crisis_resources(state.get("locale")))
++    risk_level = safety_flags.get("risk_level") or "NONE"
++    unanswered_crisis = (
++        not from_crisis_handler
++        and not safety_flags.get("safety_resources_shown")
++        and risk_rank(risk_level) >= risk_rank(CrisisLevel.HIGH)
++    )
++    if unanswered_crisis:
++        logger.warning("safety_postcheck_crisis_reply", risk_level=str(risk_level))
++        reply = crisis_reply_text(risk_level, crisis_resources(state.get("locale")))
+ 
+     needs_footer = not from_crisis_handler and (
+         safety_flags.get("watch_active", False)
+-        or risk_rank(safety_flags.get("risk_level") or "NONE") >= risk_rank(CrisisLevel.ELEVATED)
++        or risk_rank(risk_level) >= risk_rank(CrisisLevel.ELEVATED)
+     )
+     # An empty reply stays empty, and out of the history: run_turn replaces it.
+     if reply and needs_footer:
+@@ -256,23 +259,51 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+             ).to_dict()
+         ],
+     }
+-    # The crisis handler writes its own message.
+-    if reply and not from_crisis_handler:
+-        about = {"filtered": True} if screen.harmful else _aggregation_summary(state)
++    if unanswered_crisis:
++        update["safety_flags"] = {**safety_flags, "safety_resources_shown": True}
++    # Beside a crisis the node runs once for each branch.
++    if reply and _stored_reply(state) is None:
++        is_crisis = from_crisis_handler or unanswered_crisis
++        about: dict[str, Any] = {"turn_id": state.get("turn_id"), "is_crisis_response": is_crisis}
++        if not is_crisis:
++            about |= {"filtered": True} if screen.harmful else _aggregation_summary(state)
+         update["messages"] = [MessageEntry.assistant_message(content=reply, metadata=about).to_dict()]
+     return update
+ 
+ 
+ def _crisis_reply_of_the_turn(state: OrchestratorState) -> str | None:
+-    """The reply that the crisis handler wrote to the history after the turn's user message, or None."""
+-    for message in reversed(state.get("messages") or []):
+-        if message.get("role") == "user":
+-            return None
+-        if (message.get("metadata") or {}).get("is_crisis_response"):
+-            return message.get("content")
++    """The reply of the crisis handler in this turn, or None."""
++    for result in state.get("agent_results") or []:
++        if (result.get("metadata") or {}).get("is_crisis_response"):
++            return result.get("response_content")
+     return None
+ 
+ 
++def _stored_reply(state: OrchestratorState) -> str | None:
++    """The reply that the postcheck has written to the history in this turn, or None."""
++    last = (state.get("messages") or [{}])[-1]
++    if last.get("role") != "assistant" or (last.get("metadata") or {}).get("turn_id") != state.get("turn_id"):
++        return None
++    return last.get("content")
++
++
++def _with_shown_reply(
++    messages: list[dict[str, Any]], asked: dict[str, Any], reply: dict[str, Any]
++) -> list[dict[str, Any]]:
++    """
++    ``messages`` with ``reply`` directly after the user's message ``asked``.
++
++    It takes the place of the reply that the graph wrote there. A message that is not in the history is added with it.
++    """
++    at = next((i for i, message in enumerate(messages) if message.get("message_id") == asked["message_id"]), None)
++    if at is None:
++        return add_messages(messages, [asked, reply])
++    later = messages[at + 1:]
++    if later and later[0].get("role") == "assistant":
++        later = later[1:]
++    return add_messages(messages[:at + 1], [reply, *later])
++
++
+ def _aggregation_summary(state: OrchestratorState) -> dict[str, Any]:
+     """The metadata of an aggregated reply in the history: which agents it comes from."""
+     aggregation = state.get("metadata", {}).get("aggregation")
+@@ -471,9 +502,9 @@ _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATO
+ _LAST_PUBLISH_SECONDS = 0.5
+ # How long a reply may wait for a watch that the graph did not store.
+ _WATCH_SAVE_SECONDS = 0.5
+-# How long the write of such a watch may hold the thread; less than a crisis turn waits for it.
++# How long the write of such a watch, or of a shown reply, may hold the thread; less than a crisis turn waits for it.
+ _WATCH_WRITE_SECONDS = 2.0
+-# At shutdown, how long the closer (5 s) waits for the watches that are not stored yet.
++# At shutdown, how long the closer (5 s) waits for the watches and the shown replies that are not stored yet.
+ _LAST_WATCH_SAVE_SECONDS = 4.0
+ 
+ 
+@@ -492,6 +523,8 @@ class _TurnWatch:
+     unreadable: bool = False
+     # The watch that another turn of the thread has started since this turn came in, or since it started its own.
+     newer: dict[str, Any] | None = None
++    # The thread was deleted after this turn came in, and this turn has not run on it since.
++    thread_deleted: bool = False
+ 
+ 
+ @dataclass
+@@ -677,6 +710,8 @@ class OrchestratorGraphBuilder:
+         # By thread: the task that stores its unsaved watch, and the watches of the turns that are not answered yet.
+         self._watch_saves: dict[str, asyncio.Task[bool]] = {}
+         self._open_turns: dict[str, set[_TurnWatch]] = {}
++        # The tasks that store a shown reply that the graph did not write, each with the watch of its turn.
++        self._reply_saves: dict[asyncio.Task[None], _TurnWatch] = {}
+         # A running task needs a strong reference: a page may outlive its turn, and so may a step that was given up.
+         self._publishes: set[asyncio.Task[CrisisPublishOutcome]] = set()
+         self._steps: set[asyncio.Task[Any]] = set()
+@@ -689,8 +724,8 @@ class OrchestratorGraphBuilder:
+         Build and compile the graph on the service runtime (IF-01).
+ 
+         At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
+-        before the event plane stops, and the crisis watches that are being stored get a moment. The checkpoint pool
+-        closes after them.
++        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment. The
++        checkpoint pool closes after them.
+ 
+         Raises:
+             StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
+@@ -880,6 +915,9 @@ class OrchestratorGraphBuilder:
+                 # It would bring the thread back. A crisis during the deletion has started a newer watch, which stays.
+                 if unsaved is not None and self._unsaved_watches.get(thread_id) is unsaved:
+                     del self._unsaved_watches[thread_id]
++                for turn in (*self._open_turns.get(thread_id, ()), *self._reply_saves.values()):
++                    if turn.thread_id == thread_id:
++                        turn.thread_deleted = True  # its reply would bring the thread back too
+             deleted += found
+         logger.info("orchestrator_threads_deleted", count=deleted)
+         return deleted
+@@ -1036,11 +1074,16 @@ class OrchestratorGraphBuilder:
+             crisis = _crisis_info(level, _known_categories(flags), locale)
+         reply = result.get("final_response")
+         # A crisis reply of the graph is kept; any other reply of a crisis turn would hide the resources.
+-        if not reply or (page.level is not None and not flags.get("safety_resources_shown")):
++        replaced = not reply or (page.level is not None and not flags.get("safety_resources_shown"))
++        if replaced:
+             reply = SAFE_FALLBACK_TEXT if crisis is None else crisis_reply_text(level, crisis.resources)
+         if watch.active:
+             # Also a reply that the graph ended before the watch began; one that lists the resources stays as it is.
+             reply = with_safety_footer(reply, crisis_resources(locale))
++        if reply != _stored_reply(result):
++            is_crisis = crisis is not None if replaced else bool(flags.get("safety_resources_shown"))
++            about = {"turn_id": str(page.turn_id), "is_crisis_response": is_crisis}
++            self._save_reply(state, watch, reply, {**about, "fallback": True} if replaced else about)
+         return TurnResult(
+             response_text=reply,
+             crisis=crisis,
+@@ -1275,6 +1318,40 @@ class OrchestratorGraphBuilder:
+             failed = failed or (saving.done() and (saving.cancelled() or not saving.result()))
+         return [CHECKPOINT_UNAVAILABLE] if failed else []
+ 
++    def _save_reply(
++        self, state: OrchestratorState, watch: _TurnWatch, reply: str, metadata: dict[str, Any]
++    ) -> None:
++        """Start to store the reply that the user is shown, which the graph did not write. The reply does not wait."""
++        if self._checkpointer is None:
++            return
++        message = MessageEntry.assistant_message(content=reply, metadata=metadata).to_dict()
++        task = asyncio.create_task(self._store_reply(state, watch, message))
++        self._reply_saves[task] = watch
++        task.add_done_callback(self._reply_saves.pop)
++
++    async def _store_reply(self, state: OrchestratorState, watch: _TurnWatch, reply: dict[str, Any]) -> None:
++        """Store ``reply`` once the thread is free. Tried once: a failure costs the history this reply, nothing else."""
++        try:
++            async with self._thread_lock(watch.thread_id):
++                if not watch.thread_deleted:
++                    await self._step(
++                        self._put_reply(state, watch.thread_id, reply),
++                        asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS,
++                    )
++        except Exception as e:
++            error_type = "TimeoutError" if isinstance(e, _StepTimeoutError) else type(e).__name__
++            logger.error("orchestrator_shown_reply_not_stored", error_type=error_type)
++
++    async def _put_reply(self, state: OrchestratorState, thread_id: str, reply: dict[str, Any]) -> None:
++        graph, config = self.get_compiled_graph(), {"configurable": {"thread_id": thread_id}}
++        stored = (await graph.aget_state(config)).values
++        history = _with_shown_reply(stored.get("messages") or [], state["messages"][-1], reply)
++        # A thread without a checkpoint gets its owner too, without whom nobody may read it.
++        owner = {} if stored.get("user_id") else {key: state[key] for key in ("user_id", "session_id", "thread_id")}
++        # Overwrite, because the reducer only appends, and a later turn may have run in the meantime. As the last node,
++        # so that the thread is left with nothing to run.
++        await graph.aupdate_state(config, {**owner, "messages": Overwrite(history)}, as_node="safety_postcheck")
++
+     async def _watched_graph(
+         self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, found: list[Any]
+     ) -> dict[str, Any]:
+@@ -1282,6 +1359,7 @@ class OrchestratorGraphBuilder:
+         graph = self.get_compiled_graph()
+         config = {"configurable": {"thread_id": watch.thread_id}}
+         async with self._thread_lock(watch.thread_id):
++            watch.thread_deleted = False
+             await self._enter_watch(graph, config, watch, state)
+             result: dict[str, Any] = {}
+             try:
+@@ -1431,10 +1509,17 @@ class OrchestratorGraphBuilder:
+             await self._publish_retrier.flush()
+ 
+     async def _finish_watches(self) -> None:
+-        """At shutdown: give the watches that are being stored a moment. One whose write failed is not tried again."""
+-        if self._watch_saves:
+-            _, late = await asyncio.wait(set(self._watch_saves.values()), timeout=_LAST_WATCH_SAVE_SECONDS)
++        """
++        At shutdown: give the watches and the shown replies that are being stored a moment. One whose write failed is
++        not tried again.
++        """
++        saves = {*self._watch_saves.values(), *self._reply_saves}
++        if saves:
++            _, late = await asyncio.wait(saves, timeout=_LAST_WATCH_SAVE_SECONDS)
++            replies = sum(task in self._reply_saves for task in late)
+             for task in late:
+                 task.cancel()
++            if replies:
++                logger.error("orchestrator_shown_replies_lost", count=replies)
+         if self._checkpointer is not None and self._unsaved_watches:
+             logger.error("orchestrator_crisis_watches_lost", count=len(self._unsaved_watches))
+diff --git a/services/orchestrator_service/tests/test_graph_builder.py b/services/orchestrator_service/tests/test_graph_builder.py
+index c05a40c..00131bc 100644
+--- a/services/orchestrator_service/tests/test_graph_builder.py
++++ b/services/orchestrator_service/tests/test_graph_builder.py
+@@ -135,11 +135,13 @@ class TestCrisisHandlerNode:
+         assert ("988" in reply) is (locale is None)
+ 
+     def test_crisis_adds_message(self) -> None:
+-        """Test crisis handler adds response message."""
++        """Test the crisis handler's reply gets its response message, from the postcheck."""
+         state = create_initial_state("user-1", "session-1", "suicide")
+         state["safety_flags"] = {"risk_level": "HIGH"}
+-        updates = crisis_handler_node(state)
++        reply = crisis_handler_node(state)
++        updates = safety_postcheck_node({**state, **reply})
+         assert len(updates["messages"]) == 1
++        assert updates["messages"][0]["content"] == reply["final_response"]
+         assert updates["messages"][0]["role"] == "assistant"
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+index bf77322..37c7e52 100644
+--- a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
++++ b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+@@ -955,7 +955,7 @@ def _checked(reply="Tell me more.", phase=ProcessingPhase.RESPONSE_GENERATION, *
+ 
+ @pytest.mark.parametrize("flags", [{"watch_active": True}, {"risk_level": "ELEVATED"},
+                                    {"watch_active": True, "safety_resources_shown": True},
+-                                   {"risk_level": "HIGH", "crisis_detected": True}])
++                                   {"risk_level": "HIGH", "crisis_detected": True, "safety_resources_shown": True}])
+ def test_mvp_019_the_postcheck_adds_the_footer_to_every_reply_but_the_crisis_handlers(flags):
+     assert _checked(**flags) == f"Tell me more.\n\n{FOOTER}"
+     assert _checked(phase=ProcessingPhase.CRISIS_HANDLING, **flags) == "Tell me more."
+diff --git a/services/orchestrator_service/tests/test_mvp_068_postcheck.py b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+index ff7e0d9..da1d821 100644
+--- a/services/orchestrator_service/tests/test_mvp_068_postcheck.py
++++ b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+@@ -1,6 +1,7 @@
+ """MVP-068: postcheck leaves protective text alone and blocks method instructions as a whole."""
+ from __future__ import annotations
+ 
++from unittest.mock import ANY
+ from uuid import uuid4
+ 
+ import pytest
+@@ -868,7 +869,8 @@ def test_mvp_068_the_services_own_copy_passes_the_screen(locale):
+ # --- the node ------------------------------------------------------------------------------------------------------
+ 
+ 
+-@pytest.mark.parametrize("flags", [{"safety_resources_shown": True}, {"crisis_detected": True, "risk_level": "HIGH"},
++@pytest.mark.parametrize("flags", [{"safety_resources_shown": True},
++                                   {"crisis_detected": True, "risk_level": "HIGH", "safety_resources_shown": True},
+                                    {"watch_active": True}, {"risk_level": "ELEVATED"}])
+ def test_mvp_068_only_the_crisis_handler_is_not_screened(flags):
+     out = _post(HARMFUL, **flags)
+@@ -943,7 +945,7 @@ async def test_mvp_068_a_replaced_reply_is_in_no_history_and_no_later_context(mo
+     assert shown == HARMFUL_REPLY_REPLACEMENT
+     stored = await chat.history()
+     assert [(m["role"], m["content"]) for m in stored] == [("user", CALM_TEXT), ("assistant", shown)]
+-    assert stored[-1]["metadata"] == {"filtered": True}
++    assert stored[-1]["metadata"] == {"turn_id": ANY, "is_crisis_response": False, "filtered": True}
+     await chat.turn(reply="Tell me more.")
+     assert chat.histories[-1] == [CALM_TEXT, HARMFUL_REPLY_REPLACEMENT, CALM_TEXT]
+ 
+@@ -962,7 +964,8 @@ async def test_mvp_068_the_history_holds_the_reply_as_it_was_shown(monkeypatch):
+     replies = [m for m in await chat.history() if m["role"] == "assistant"]
+     # One message for each turn, the crisis handler's own among them.
+     assert [m["content"] for m in replies] == [calm, crisis, watched]
+-    assert replies[0]["metadata"] == {"aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
++    assert replies[0]["metadata"] == {"turn_id": ANY, "is_crisis_response": False,
++                                      "aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
+     assert replies[1]["metadata"]["is_crisis_response"] is True
+ 
+ 
 diff --git a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
 new file mode 100644
-index 0000000..ecd871d
+index 0000000..98c8f2f
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
 @@ -0,0 +1,449 @@
@@ -821,12 +1174,12 @@ index 0000000..ecd871d
 +    async def raises_high(state):
 +        return {**_answer(reply), "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
 +    chat.agent = raises_high
++    monkeypatch.setattr(chat.b, "_save_reply", None)                                # the postcheck itself writes it
 +    result = await chat.turn()
 +    assert result.response_text == CRISIS_REPLY and result.safety_flags["safety_resources_shown"] is True
 +    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
 +    assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
 +    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == CRISIS_REPLY
-+    assert await chat.checkpoints() == 1                                                   # the postcheck wrote it
 +
 +
 +# --- what run_turn changes after the graph -------------------------------------------------------------------------
@@ -1096,3 +1449,72 @@ index 0000000..ecd871d
 +        await chat.settle()
 +    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_replies_lost"]
 +    assert (entry["log_level"], entry["count"]) == ("error", 1) and THREAD not in str(logs)
+diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+index 636dc7a..31c8c96 100644
+--- a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
++++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+@@ -106,7 +106,7 @@ async def _age(pg, tid, age):
+ 
+ 
+ async def _settled(b):
+-    while b._steps:
++    while b._steps or b._reply_saves:
+         await asyncio.sleep(0.02)
+ 
+ 
+@@ -159,7 +159,11 @@ async def test_mvp_066_one_checkpoint_per_turn_prune_and_delete(monkeypatch, pg_
+ 
+ @pytest.mark.parametrize("failure", ["raises", "times out"])
+ async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_migrated, codec_env, failure):
++    chat_works = []
++
+     async def chat(state):
++        if chat_works:
++            return {}
+         if failure == "times out":
+             await asyncio.sleep(30)
+         raise RuntimeError(f"failed on {MARK}")
+@@ -173,7 +177,15 @@ async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_
+     assert "enc:v1:test-k1:" in raw and MARK not in raw and user not in raw
+     assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
+     with acting_as_user(user):
+-        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}"]
++        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}", result.response_text]
++    # The run writes one checkpoint and the reply that was shown another one, which the janitor prunes (MVP-298).
++    assert await _count(pg_migrated, "checkpoints", tid) == 2
++    await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
++    assert await _count(pg_migrated, "checkpoints", tid) == 1
++    chat_works.append(True)
++    assert (await _turn(b, user, tid)).degraded == []
++    with acting_as_user(user):
++        assert [m["role"] for m in await b.get_thread_messages(tid)] == ["user", "assistant"] * 2
+     await h.aclose()
+ 
+ 
+@@ -555,7 +567,9 @@ async def test_mvp_066_a_connection_that_goes_silent_in_a_statement_is_given_up(
+         assert not h.saver.lock.locked()
+         assert ran.count(user) == (0 if given_up else 1)
+         with acting_as_user(user):
+-            assert [m["role"] for m in await b.get_thread_messages(tid)] == ([] if given_up else ["user", "assistant"])
++            messages = [(m["role"], m["content"]) for m in await b.get_thread_messages(tid)]
++        # Also for the turn that is over: its message, with the reply that the user was shown (MVP-298).
++        assert messages == [("user", "hello there friend"), ("assistant", result.response_text)]
+         await h.aclose()
+ 
+ 
+@@ -572,11 +586,13 @@ async def test_mvp_066_a_turn_that_is_given_up_while_its_connection_is_checked_i
+         await _settled(short)
+         proxy.silence()
+         proxy.refuses = not another
+-        assert "turn_timeout" in (await _turn(short, user, tid)).degraded
++        result = await _turn(short, user, tid)
++        assert "turn_timeout" in result.degraded
+         [step] = short._steps
+         await _within(10, _settled(short))
+         assert step.cancelled() and user not in ran and not h.saver.lock.locked()
+-        assert await _count(pg_migrated, "checkpoints", tid) == 0
++        # The turn itself wrote nothing. With another connection the reply that the user was shown is stored (MVP-298).
++        assert await _count(pg_migrated, "checkpoints", tid) == (1 if another else 0)
+         if another:  # it is back, so the pool still has all of its connections
+             together = asyncio.Barrier(h.pool.max_size)
+             await _within(10, asyncio.gather(*(_borrow(h.pool, together) for _ in range(h.pool.max_size))))

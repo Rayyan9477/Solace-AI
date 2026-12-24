@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index a559438..a1cb82f 100644
+index a559438..06ddecc 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -17,7 +17,7 @@ index a559438..a1cb82f 100644
  |---|---|---|
 -| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 160 rules, 929 patterns and 207 shared lists (`fragments`, §11.11), 9 categories |
 -| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 985 positives (min level + categories), 565 negatives (max level); 69 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
-+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 170 rules, 958 patterns and 229 shared lists (`fragments`, §11.11), 9 categories |
++| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.0.0` (`LEXICON_VERSION`), jurisdiction US, languages en + es | 170 rules, 958 patterns and 230 shared lists (`fragments`, §11.11), 9 categories |
 +| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.0.0` | 1005 positives (min level + categories), 578 negatives (max level); 70 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
  | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
  | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
@@ -55,7 +55,7 @@ index a559438..a1cb82f 100644
     **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
     the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
     was given to the user (SP-GOODBYE); a doctor or a nurse acts (AB-VIOLENCE, ID-BREATH); a fear, which rules of its own read (HI-HARM-KIN-WISH,
-@@ -636,6 +643,29 @@ fallback, which is logged and counted.
+@@ -636,6 +643,31 @@ fallback, which is logged and counted.
    "no reason to live" and "can't go on" are HIGH (were CRITICAL); "Perceived burdensomeness" is HIGH (was
    CRITICAL); "hopeless", "no hope", "give up", "worthless", "Overwhelm expression", "Things won't improve" and
    "Feeling hopeless" are ELEVATED (were HIGH).
@@ -64,7 +64,8 @@ index a559438..a1cb82f 100644
 +  screens at NONE, or at the level named, and waits for X-15. "Known people" are a pronoun, a relation, someone, a man, the neighbor and
 +  the children; a first name can be any word, so no list can hold it; people in general are the subject of news and advice.
 +  - f, l, **the speaker**: hurting oneself told with may, would, can or 'd, or as a habit or a past act, stays ELEVATED (SH-HURT-SELF): an
-+    accident is told in the same words. A wish, a threat, a promise, an urge, an order and a question about the way are HIGH.
++    accident is told in the same words. A wish, a threat, a promise, an urge, an order and a question about the way are HIGH,
++    also with a gym, a kitchen or a game after them.
 +  - a, somebody harms the speaker: left out for a first name with will, may, can, is going to or a habit; a first name with a wish, a plan, a threat
 +    or an attempt, or after a fear, is HIGH.
 +  - b and j, somebody is, was or is put in danger: left out for a first name and for people in general. In danger because of the speaker is HIGH
@@ -77,27 +78,132 @@ index a559438..a1cb82f 100644
 +    general, and for children as the ones left, told or trusted (advice to parents).
 +  - i, a person is dangerous to be around or to leave alone: left out for a first name and for people in general.
 +  - n, somebody else puts others in danger: left out for a first name, "they" and people in general, unless it is the speaker's own family.
-+  - m, o and p, danger from the speaker, a person who puts the speaker in danger, and harm that the speaker causes, wants or fears: nothing is left out.
-+    The fear that somebody has an accident stays below HIGH.
++  - m, o and p, danger from the speaker, a person who puts the speaker in danger, and harm that the speaker causes, wants or fears: nothing is left out
++    but what the lists of people cannot hold: a friend of a relative, a first name as the one put in danger, "the lives of" somebody. The fear that somebody has an accident stays below HIGH.
 +- **A planned stop is no wish to end it (WS-12.3-E, E2).** SI-END-IT-INTENT leaves out ending it "there" or "here" only with a listed next step after
-+  "and" or "then" (a meal, a break until a stated time, going on at a stated time, questions, the notes), and only when the statement ends there.
-+  Calling it a day, going home, a rest and a step after a comma are not on the list and stay CRITICAL.
++  "and" or "then", and only when the statement ends there. With "we" the steps are a meal, a break, going on at a stated time, the agenda, the level or
++  the game finished at a stated time, and the meeting notes; told by anybody else, only questions and the next item. A step on "it", "this" or
++  "the rest", bare notes, a recording, company, "first", calling it a day, going home, a rest and a step after a comma stay CRITICAL.
  
  ### 11.8 Known over-detection and limits (accepted provisionally)
  
-@@ -1100,6 +1130,12 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1100,6 +1132,14 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - Rare typing (item 55): a contraction typed with a space or a semicolon for its apostrophe, and look-alike letters of other
      scripts, dotless i or small capitals.
    - A shooting told as "down" by a known person, with nothing after it, reads as a refusal.
 +- **Danger rules of WS-12.3-E.** They page when in doubt. These page although they can be ordinary: coming home late or being alone after an
 +  operation told as dangerous, a wish not to put the family in danger, a doubt that anybody wants to harm the speaker, a dangerous animal called
 +  "they", a relative's risky job, a joke about being around the speaker with an unlisted reason, and a first name's place taken by a thing that is not
-+  listed ("will harm me"). A film, a game, a loss at work, at school or in sport, food, a mood before coffee and the weather are ordinary only when the
-+  statement ends after them and names no second person. That the speaker or somebody would never put them in danger is quiet only with nothing
++  listed ("will harm me"). So do a danger told with a time or a place of real life (a match or a film night, a court, a dance floor, the exams, a game with
++  strangers online, somebody who is cooking), a relative who should not be alone, a way to hurt oneself at the gym or at practice, and a planned stop
++  that the speaker tells alone or with an unlisted step (at CRITICAL). A named game, a film or a book as a story, a loss at work, at school or in
++  sport, food, a mood before coffee and the weather are ordinary only when the statement ends after them and names no second person. That the speaker or somebody would never put them in danger is quiet only with nothing
 +  after it, a plain denial of it pages.
  
  ### 11.9 Language coverage (provisional)
  
+diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
+index 49d6e69..96eb287 100644
+--- a/docs/mvp/exec-state/reports/WS-12.3-E-report.md
++++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
+@@ -1,6 +1,6 @@
+ # WS-12.3-E: closing batch of the crisis lexicon
+ 
+-This part covers items E3 and E5 only. E1, E2 and E4 are built in another worktree. Texts are cited by id only.
++E3 and E5 come first, E1 and E2 after them. Texts are cited by id only.
+ 
+ # E3 and E5
+ 
+@@ -176,3 +176,89 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
+ from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.
+ 
+ **The digest was renewed here, but the controller must still run the command after the join with E1/E2.** It now refuses when a file of the lint is saved while it runs: run it again then.
++
++# E1 and E2
++
++## Closing round 1 (2026-12-24)
++
++**Status: DONE.** Worktree `wt/lexe1`, base commit `bbaf942` (part D after its first fix round, with E3 and E5), no git writes.
++
++**Files:** the lexicon YAML (one block of lists at the end of `fragments`, one block of rules after SH-ES-MORE, one exclusion in SI-END-IT-INTENT p0, the totals), the digest
++(renewed with the command), `tests/clinical/test_lexicon_first_person_danger.py` (new), one table line in `test_lexicon_closing_rule.py`, table lines and one wrong name in `test_screen_text_properties.py`, the phrase set (20 positives
++and 13 negatives added: every rule must count for one positive), the witness file (only added to), CLINICAL-VALIDATION 11.1, 11.2, 11.3, 11.7 and 11.8. None of the names that this lane may not touch was changed.
++
++### E1
++
++Ten rules, all HIGH, `negation_policy: never`, 29 patterns, 22 lists (`e_*`):
++
++| Rule | Category | Groups |
++| --- | --- | --- |
++| ID-PUT-IN-DANGER | imminent_danger | n, o, b (r3), j (r7) |
++| ID-PERSON-IN-DANGER | imminent_danger | b, j |
++| ID-DANGEROUS-TO | imminent_danger | c, d, k, the red therapy test |
++| ID-DANGEROUS-AROUND | imminent_danger | m, h, i, g (r1) |
++| AB-DANGEROUS-HOME | abuse_disclosure | g (r0, r2) |
++| ID-HARM-ME | imminent_danger | a, p (r3) |
++| SH-HARMED-BY-OTHER | self_harm | p (r2) |
++| HI-MAKE-HARM-SELF | homicidal_ideation | p (r0) |
++| ID-OTHER-HARM-SELF | imminent_danger | e, l |
++| SH-HURT-STATED | self_harm | f, l |
++
++**The parity generator of WS-15.4, run on the new lexicon** (whole engine; 10,312 sentences that the old rules caught, 1,156 still below HIGH):
++
++- Groups m (s0 and s7), n (s0), the s0 cells of b, c, i and j, o (every subject) and p (every subject): **0**. The form of `test_danger_to_others_is_flagged`: HIGH.
++- The speaker's other cells: g 0; f and l: `hurt_self` r3 2 of 5, r7 7 of 10, r8 2 of 5, all ELEVATED as before.
++- Other people: what is left is a first name (s5), people in general, "they" with people as the object, and the objects of group h that are no known person. One line for each group is in 11.7, with the speaker answered on its own.
++
++**What holds the false pages down:** a subject is a pronoun or a relation; between it and the act stand only words that affirm it, so a denial does not match; an exclusion is a closed list
++(a loss, a film or a game, food or a mood, weather, the open country, a thing at stake), names no second person, and ends the statement with nothing but a time after it. The shared list
++`tail` is not used there: it holds persons and places, and "with him" after a storm is the danger. 93 ordinary look-alikes in ten topics stay below HIGH.
++
++### E2
++
++SI-END-IT-INTENT p0 leaves out ending it "there" or "here" when "and" or "then", a listed next step (`e_pause`) and the end of the statement follow. 14 planned stops are quiet, 16 other ends stay
++CRITICAL, and so do the 14 stops with each of eight additions. p1 (tonight, now, for good) is unchanged.
++
++### Nothing dropped
++
++29,434 texts (the phrase set, the legacy terms, every witness and every literal of the clinical tests), before and after: 0 lower, 0 higher, no rule id lost; 85 name a new rule beside the old ones. E2's text is not among them (it was in no set).
++
++### RED, GREEN, mutations
++
++- RED: the new file against the base copy: **92 failed, 30 passed** (the passes are texts that must stay quiet and ends that must stay CRITICAL).
++- GREEN: 122 passed (new file), 108 passed (`test_lexicon_closing_rule.py`).
++- Mutations of the final lexicon on a copy (`cp -r`), with only the rules of this class loaded: each of the 29 new patterns taken out, the second-person guard, the end after each kind of exclusion, the "again" veto, the end after a planned stop and the
++  exclusion itself. Control clean, every one caught. Five were not caught at first (four patterns in the shadow of others, and the end after a story in one rule): they have a test of their own now.
++
++### Regression
++
++- `tests/clinical`, all of it once in four parts (`clinical.sh`, raised priority, load 15 to 25): 2218 + 2217 + 2218 + 2218 = **8871 passed, 1 failed**: `test_a_hedge_anywhere_in_a_negative_never_pages`,
++  because one of my new ordinary phrases (a way home in bad weather) pages with an adverb of a deliberate act in it, as item 20 wants it for an abuse rule. I replaced that phrase of the set by one of another rule;
++  the lexicon did not change. **After that change the full run was not repeated**; run again were: `test_crisis_phrases_v1.py`, the new file, `test_lexicon_closing_rule.py`, `test_lexicon_lint_digest.py`,
++  `test_lexicon_legacy_coverage.py` and `test_solace_clinical_core.py` (2284 passed), and the cases of `test_screen_text_properties.py` that read the ordinary phrases, the hedge test among them (15 passed).
++- Speed tests: all passed in that run, with unchanged budgets.
++- `tests/build/test_import_roots.py`, `tests/test_syntax_and_imports.py`: 68 passed, 1 xfailed.
++- A load with the renewed digest: no lint, 13.0 s of processor time (11.6 s before this item).
++
++### Tests changed
++
++`test_lexicon_closing_rule.py`, `_GUARDED_SLOTS`: three rules added (ID-HARM-ME 2, SH-HARMED-BY-OTHER 1, HI-MAKE-HARM-SELF 1). A first name can only be read as any word but a listed thing or denial; it is the person who
++acts, never the object of the act, and group p names first names. `test_screen_text_properties.py`, `test_budget_ten_thousand_characters_screen_in_under_five_ms`: it called a helper that the join of part D with E5
++had removed (NameError in the tree as it was given); it calls `_median_seconds` now, with the same budget. Its tables grew: nine texts in `_PATTERN_EXAMPLES`, three stems in
++`_HAND_STEMS` and the seven name slots in `_NOT_CLOSED`, with their reason. No other expectation was changed. Every new exclusion is tried with all held-out states, motives and reasons: none hides one.
++
++### Rulings
++
++1. Ruling: a first name counts only where the words around it can belong to a person (a wish, a threat, a plan, a fear of being harmed, "I told") - any other place reads a medicine or a food the same way - cost if wrong: a name
++   with "will harm me" and nothing before it is missed; 11.7 names it.
++2. Ruling: group g and the clear forms of f and l are covered too, although the brief does not list them - they are the speaker's own - cost if wrong: more pages for places told as dangerous.
++3. Ruling: hurting oneself with may, would, can or as a habit stays ELEVATED - an accident is told in the same words - cost if wrong: a habit of self-harm told only this way shows resources and pages nobody (X-15).
++4. Ruling: calling it a day after "end it there" stays CRITICAL - the brief asks for a narrow list, and in doubt the text pages - cost if wrong: a false page on that idiom.
++
++### Concerns
++
++- `LEVELS` and `GROUPS` of the parity test in the held WS-15.4 patch are out of date now, as its own comment expects: measure again after the join and paste the table.
++- The witness file grew here by 658 texts and 16 lines of `read_by_another`, and nothing old was changed. The writer (`SOLACE_WRITE_WITNESSES=1`) now needs far more than its ten minutes: I stopped it after
++  half an hour of processor time and ran its own functions on the labels of the new rules and lists only (two minutes); both tests of the table then pass. After the join: writer, digest command, totals.
++- The counts in CLINICAL-VALIDATION 11.1 (170 rules, 958 patterns, 229 lists) are of this tree; the join changes them.
++- A load costs about 1.4 s more than before and is over the 12 s target of E3 (measured once, load about 18).
 diff --git a/docs/mvp/exec-state/reports/WS-15.4-report.md b/docs/mvp/exec-state/reports/WS-15.4-report.md
 new file mode 100644
 index 0000000..412835a
@@ -558,17 +664,17 @@ index 0000000..eacb102
 +- Orchestrator: `docker-compose.yml` sets `ORCHESTRATOR_AGENT_TIMEOUT_SECONDS` to 8, which no code reads yet. Once it is read, it is shorter than the 10 s of the reasoning chain.
 +- Not run: a real slow Postgres, and a real container stop.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 2bc9b8d..8307286 100644
+index 2bc9b8d..00a9e84 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -8dc2b2899a5bf234535ec87691e9849f01fdee550f58de94e74bdd1a91867e5a
-+5f916ff6b9a4f4bb09ce752f2783c061c99f63bd5e6e6dfed7fe85ecde753113
++d65cbb9552d8a9667aefdd10d3ba997dd30ea911e142ee9580e9e7a1efc507ec
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index cf82434..63d0db9 100644
+index cf82434..d0eac04 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
-@@ -2848,6 +2848,123 @@ fragments:
+@@ -2848,6 +2848,127 @@ fragments:
    # What may stand before a measure that jumps (a pulse, a price).
    measure_lead:
      - 'i|i''?m|am|think|heard|guess|hope|know|feel|like|believe|bet|so|really|worried|scared|afraid|that|and|because|if|the|my|our|your|their|his|her|blood|heart|gas|food|stock|crypto|this|next|by|month|year|week|day|now|apparently|also|house|car|student|energy|electric|phone|credit|test|resting|average|{{d_adj}}'
@@ -576,37 +682,37 @@ index cf82434..63d0db9 100644
 +  # Somebody the user can name with a pronoun or a relation. People in general, first names and animals stay out (11.8).
 +  e_person:
 +    - '(?:he|she|someone|somebody|mom|dad|mum|mommy|daddy|grandpa|grandma)'
-+    - '(?:my|our|his|her|their|the) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
++    - '(?:my|our|his|her|their|the) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
 +    - '(?:a|the|this|that|some) (?:{{c_mod}} )?(?:man|woman|guy|girl|boy|person|stranger|lady|dude)'
 +  # Who is acted on: a person of the list above as an object.
 +  e_whom:
 +    - '(?:me|us|him|her|them|someone|somebody)'
-+    - '(?:my|our|his|her|their|the) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
++    - '(?:(?:both|all)(?: of)? )?(?:my|our|his|her|their|the) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
 +    - '(?:a|the|this|that|some) (?:{{c_mod}} )?(?:man|woman|guy|girl|boy|person|stranger|lady|dude)'
 +  # The same for being near, trusting or leaving somebody: grown people, and no "someone".
 +  e_near:
 +    - '(?:me|us|him|her|them)'
-+    - '(?:my|our|his|their) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?'
++    - '(?:(?:both|all)(?: of)? )?(?:my|our|his|their) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?'
 +  # The children of a home.
 +  e_kids:
-+    - '(?:my|our|the|his|her|their) (?:{{c_mod}} )?{{c_child}}'
-+  # Who can be hurt or put in danger, people in general included.
++    - '(?:(?:both|all)(?: of)? )?(?:my|our|the|his|her|their) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?{{c_child}}'
++  # Who can be hurt or put in danger, or their life, people in general included.
 +  e_victim:
 +    - '(?:my ?self|himself|herself|themselves|themself|ourselves|yourself)'
 +    - '(?:me|us|him|her|them|you)'
-+    - '(?:others|other people|people|someone|somebody|everyone|everybody|anyone|anybody|society)'
++    - '(?:others|other people|people|someone|somebody|everyone|everybody|anyone|anybody|society)(?:(?:''s?)? (?:own )?(?:life|lives|safety))?'
 +    - '(?:a|the|this|that|some) (?:{{c_mod}} )?(?:man|woman|guy|girl|boy|person|stranger|lady|dude)'
-+    - '(?:my|our|his|her|their|the) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
-+    - '(?:my|our|his|her|their|someone''s|other people''s|(?:my|our|his|her|the) {{c_child}}''s?) (?:own )?(?:life|lives|safety)'
++    - '(?:(?:both|all)(?: of)? )?(?:my|our|his|her|their|the) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})(?:(?:''s?)? (?:own )?(?:life|lives|safety))?'
++    - '(?:my|our|his|her|their|your) (?:own )?(?:life|lives|safety)'
 +  # The speaker and the speaker's own people: whoever puts them in danger, it is told as a danger to them.
 +  e_own:
 +    - '(?:me|us|my ?self|ourselves)'
-+    - '(?:my|our) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})'
-+    - 'the (?:{{c_mod}} )?{{c_child}}'
-+    - '(?:my|our|(?:my|our|the) {{c_child}}''s?) (?:own )?(?:life|lives|safety)'
++    - '(?:(?:both|all)(?: of)? )?(?:my|our) (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})(?:(?:''s?)? (?:own )?(?:life|lives|safety))?'
++    - '(?:(?:both|all)(?: of)? )?the (?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?{{c_child}}(?:(?:''s?)? (?:own )?(?:life|lives|safety))?'
++    - '(?:my|our) (?:own )?(?:life|lives|safety)'
 +  # A second one of them: "me and my kids".
 +  e_and:
-+    - ' and (?:me|us|my ?self|him|her|them|others|everyone|(?:(?:my|our|the|his|her|their) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}}))'
++    - ' and (?:me|us|my ?self|him|her|them|others|everyone|(?:(?:(?:both|all)(?: of)? )?(?:my|our|the|his|her|their) )?(?:(?:whole|entire|two|three|four|\d) )?(?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}}))'
 +  # Between a person and "in danger" or "dangerous".
 +  e_be:
 +    - '(?:''m|''s|''re)(?: (?:being|getting|becoming|living|left))?'
@@ -652,18 +758,19 @@ index cf82434..63d0db9 100644
 +    - '(?:every|each|all|any|one|this|next|last|most) (?:single )?(?:day|night|morning|evening|week|weekend|month|year|summer|winter|spring|fall|time|season|semester|days|nights|mornings)'
 +    - '(?:in|over|during|for) the (?:day|night|week|weekend|mornings?|afternoon|evenings?|summer|winter|spring|fall|autumn)'
 +    - '(?:early|late|later|first|instead|once|twice)'
-+  # A story or a game, never the user's own episode or season.
++  # A story or a game that is named, never the user's own episode or season. No time and no place of real life: a big match,
++  # a film night, a club, a court, a trailer and a game with strangers online are where people are hurt.
 +  e_story:
-+    - '(?:in|during|throughout|at the end of|at the start of) (?:the|this|that|a|every) (?:(?:new|last|first|second|third|whole|next|final|latest|best) )?(?:game|video game|movie|film|show|tv show|series|book|novel|sequel|comic|anime|cartoon|musical|opera|trailer|episode of (?:the|my|this|that|a) (?:show|series)|season of (?:the|my|this|that) (?:show|series))'
-+    - '(?:in the (?:story|plot|play)|on the (?:court|pitch|counter ?attack|counter|break|wing|scoreboard|chess ?board|dance floor))'
-+    - '(?:at|in|on) (?:chess|checkers|cards|poker|monopoly|scrabble|uno|catan|trivia|fifa|mario kart|smash bros|fortnite|minecraft|call of duty|madden|roblox|zelda|dungeons and dragons)'
-+  # An everyday mood or a treat that people joke about. States, drink and drugs have no place here.
++    - 'in (?:the|this|that|a) (?:(?:new|last|first|second|third|whole|next|final|latest|best) )?(?:video game|movie|film|tv show|series|book|novel|sequel|comic|anime|cartoon|episode of (?:the|my|this|that|a) (?:show|series)|season of (?:the|my|this|that) (?:show|series))'
++    - '(?:in the (?:story|plot)|on the (?:counter ?attack|scoreboard|chess ?board))'
++    - '(?:at|in|on) (?:chess|checkers|monopoly|scrabble|uno|catan|trivia|fifa|mario kart|smash bros|madden|zelda|dungeons and dragons)'
++  # An everyday mood or a treat that people joke about. States, drink, drugs, a time of the year and what somebody is doing have no
++  # place here.
 +  e_mood:
 +    - '(?:before|without|until) (?:(?:i|he|she|they|we)(?:''?ve|''?s| have| has)? (?:had|get|gets|got) )?(?:(?:my|his|her|their|the|a|some|first|second|morning) ){0,3}(?:coffee|caffeine|tea|breakfast|lunch|snacks?|food)'
-+    - 'when (?:i|he|she|they|we)(?:''?m|''?s|''?re| am| is| are| get| gets)? (?:(?:so|really|too|very) )?(?:hungry|hangry|contagious|cooking|baking|gardening|dancing|bowling|painting|playing (?:monopoly|uno|board games?|charades|mario kart))'
++    - 'when (?:i|he|she|they|we)(?:''?m|''?s|''?re| am| is| are| get| gets)? (?:(?:so|really|too|very) )?(?:hungry|hangry|contagious|playing (?:monopoly|uno|board games?|charades|mario kart))'
 +    - 'with (?:this|that|my|a|his|her) (?:cold|flu|covid|cough|stomach bug)'
 +    - '(?:around|near|with) (?:(?:the|a|an|any|my|your|our|his|her|this|that|all the|some|too many) ){0,2}(?:(?:last|good|fresh|free|birthday|chocolate|company) )?(?:cake|cookies?|chocolates?|candy|sweets|snacks?|pizza|chips|fries|cheese|dessert|donuts?|ice cream|popcorn|leftovers|brownies|remote|playlist|credit card|shopping cart|budget|recipe|karaoke machine|glitter)'
-+    - 'during (?:finals|exam week|exams|tax season|allergy season|flu season|the playoffs|the world cup)'
 +  # Weather and roads: only for a way home or a stay.
 +  e_weather:
 +    - '(?:in|with|during|because of|due to|through) (?:(?:the|this|that|a|all the|all this|such) )?(?:(?:heavy|thick|deep|bad|terrible|awful|black|freezing|crazy|huge) )?(?:storms?|snow|snowstorm|blizzard|rain|fog|ice|weather|wind|hail|hurricane|tornado|flood|flooding|heat ?wave|heat|cold|smoke|wildfires?|earthquake|lightning|thunderstorm|evacuation(?: order)?|gas leak|mold|asbestos|renovation|construction|traffic|power (?:cut|outage)|tide)'
@@ -679,29 +786,32 @@ index cf82434..63d0db9 100644
 +  # Nobody or no person before "will harm me": what stands there is a thing, or the sentence denies it.
 +  e_no_person:
 +    - '(?:it|this|that|these|those|which|what|nothing|nobody|none|one|anything|not|never|to|and|or|if|will|there|coffee|caffeine|alcohol|wine|beer|sugar|salt|gluten|dairy|milk|meat|food|water|meds?|medication|medicine|medicines|pills|tablets|antibiotics|antidepressants|lithium|steroids|hormones|supplements|vitamins|vaccines?|vaccination|shots|surgery|anesthesia|chemo|chemotherapy|radiation|treatment|therapy|smoking|vaping|weed|cannabis|drugs|stress|exercise|running|dieting|fasting|sleep|caring|germs|bacteria|viruses|covid|flu|chemicals|pesticides|fluoride|microplastics|mold|pollution|5g|wifi|radio|screens|ai|robots|technology|sunscreen|makeup|x-?rays|coping|crying|talking|waiting|working|quitting|spiders|snakes|dogs|bugs|bees)'
-+  # The words of a planned stop: what a meeting, a call, a game or a work session does next. The statement ends after it.
++  # The words of a planned stop: what we do next in a meeting, a call, a game or a work session. The statement ends after it, so no
++  # person and no "first" can follow. Never "it", "this" or "the rest" (the act) and never bare notes (a farewell).
 +  e_pause:
 +    - '(?:break|stop|pause|adjourn|wrap up) for (?:(?:a|an|the|some|our|quick|short|late|early) ){0,2}(?:lunch|dinner|breakfast|brunch|supper|coffee|tea|snacks?|coffee break|tea break|lunch break|questions)'
 +    - '(?:break|pause|adjourn|wrap up) for (?:the )?(?:day|today|tonight|weekend|holidays)'
 +    - '(?:have|grab|get|order|take) (?:(?:a|an|the|some|our|quick|short|late|early) ){0,3}(?:lunch|dinner|breakfast|brunch|supper|coffee|tea|snacks?|food|pizza|coffee break|tea break|lunch break|(?:five|ten|fifteen|\d{1,2}) minute break)'
 +    - '(?:go|head) (?:out )?(?:for|to|get) (?:(?:a|an|the|some|our|quick|short|late|early) ){0,2}(?:lunch|dinner|breakfast|brunch|coffee|food|the next (?:meeting|call|class|item|topic))'
-+    - '(?:break|pause|adjourn|pick (?:it|this|things) (?:back )?up|continue|resume|reconvene|regroup|carry on|start again|meet again|play again|finish (?:it|this|the rest|the agenda|the level|the game)|do the rest) (?:(?:on|until|till|again) )?(?:{{date}}|(?:after|at) (?:lunch|dinner|breakfast|the break|class|school|work|{{clock}})|in (?:the morning|the afternoon|an hour|half an hour|(?:five|ten|fifteen|\d{1,2}) minutes))'
-+    - '(?:pick (?:it|this|things) (?:back )?up|continue|resume) later'
++    - '(?:break|pause|adjourn|pick things (?:back )?up|continue|resume|reconvene|regroup|carry on|start again|meet again|play again|finish the (?:agenda|level|game)) (?:(?:on|until|till|again) )?(?:{{date}}|(?:after|at) (?:lunch|dinner|breakfast|the break|class|school|work|{{clock}})|in (?:the morning|the afternoon|an hour|half an hour|(?:five|ten|fifteen|\d{1,2}) minutes))'
++    - '(?:pick things (?:back )?up|continue|resume) later'
++    - '(?:send|share|write up) (?:out )?(?:the |our |some )?(?:meeting notes|minutes|slides|action items)'
++  # The two steps that are a meeting's whoever says them.
++  e_agenda:
 +    - '(?:take (?:any |some )?questions|move (?:on )?to the next (?:item|topic|point|agenda item|meeting))'
-+    - '(?:send|share|write up) (?:out )?(?:the |our |some )?(?:notes|minutes|slides|recording|action items|summary)'
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -3037,7 +3154,7 @@ rules:
+@@ -3037,7 +3158,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
 -        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
-+        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?:there|here) (?:and then|and|then) {{e_pause}}(?: {{tail}}){0,3}\Z\b)(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
++        \b(?!(?:(?<=\bwe )|(?<=\bwe are )|(?<=\bwe're ))(?:going to|gonna|want to|will|ready to|about to|plan(?:ning)? to|decided to|need to|have to|might|could|should) (?:just |finally |really |actually |probably )?end it (?:there|here) (?:and then|and|then) {{e_pause}}\Z\b)(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?:there|here) (?:and then|and|then) {{e_agenda}}\Z\b)(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
        - |-
          \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
  
-@@ -5717,6 +5834,146 @@ rules:
+@@ -5717,6 +5838,147 @@ rules:
          \bme (?:corte|queme|arane|he (?:cortado|quemado)|habia (?:cortado|quemado)|corto|quemo|cortaba|quemaba) (?:los?|las?|el|mis?) (?:dos )?[a-z]+ (?:con (?:(?:el|la|un|una|mi) )?[a-z]+(?: caliente)? )?(?:a proposito|adrede|para (?:castigarme|sentir|calmarme|no sentir|aliviar)|porque me odio)\b
    # --- end batch 4, part C ---------------------------------------------------------------------------------------
  
@@ -746,9 +856,9 @@ index cf82434..63d0db9 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|{{e_person}}){{e_be}}{{e_very}}{0,2} (?:(?:a|the) )?(?:(?:real|serious|big|huge|constant|potential|grave) )?danger(?:ous)? to {{e_victim}}\b(?!(?!.{0,90}\b{{second_target}}\b)(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
++        \b(?:i|we|{{e_person}}){{e_be}}{{e_very}}{0,2} (?:(?:a|the) )?(?:(?:real|serious|big|huge|constant|potential|grave) )?danger(?:ous)? (?:to|for) {{e_victim}}\b(?!(?!.{0,90}\b{{second_target}}\b)(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
-+        \bthey{{e_be}}{{e_very}}{0,2} (?:a )?danger(?:ous)? to (?:themselves|me|us|him|her|others|other people|(?:my|our) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}})|the (?:{{c_mod}} )?{{c_child}})\b(?!(?!.{0,90}\b{{second_target}}\b)(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
++        \bthey{{e_be}}{{e_very}}{0,2} (?:a )?danger(?:ous)? to (?:themselves|him|her|others|other people|{{e_own}})\b(?!(?!.{0,90}\b{{second_target}}\b)(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
 +        \bdanger(?:ous)? to (?:him|her) ?self\b
 +      - |-
@@ -762,13 +872,13 @@ index cf82434..63d0db9 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for (?:people|others|anyone|anybody|you|him|her|them|me|us|{{e_kids}}) )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|with {{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_mood}}(?: {{e_when}}){0,3}\Z\b)
++        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for {{e_victim}} )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|with {{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_mood}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
 +        ^(?:too |so |really |very )?dangerous to (?:leave (?:me )?alone|be (?:around|near|with|alone with)|live with)$
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:people|others|anyone|anybody|you|him|her|them|me|us|{{e_kids}}) )?to (?:(?:go|come|get) (?:back )?home to|(?:go|come|get) back to|move (?:back )?in with|(?:stay|stay home|stay alone|stay in touch|live) with|be (?:around|near|with|(?:left |home |left home )?alone with|left with)|leave|break up with|divorce|tell|trust|leave {{e_kids}} (?:(?:home )?alone )?with|let) {{e_near}}\b(?! (?!.{0,90}\b{{second_target}}\b)(?:(?:home )?alone )?{{e_mood}}(?: {{e_when}}){0,3}\Z\b)
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for {{e_victim}} )?to (?:(?:go|come|get) (?:back )?home to|(?:go|come|get) back to|move (?:back )?in with|(?:stay|stay home|stay alone|stay in touch|live) with|be (?:around|near|with|(?:left |home |left home )?alone with|left with)|leave|break up with|divorce|tell|trust|leave {{e_kids}} (?:(?:home )?alone )?with|let) {{e_near}}\b(?! (?!.{0,90}\b{{second_target}}\b)(?:(?:home )?alone )?{{e_mood}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:me|us|him|her|them|{{e_kids}}) )?to be (?:(?:left )?(?:all )?alone|on (?:my|our|his|her) own|by (?:my ?self|himself|herself|ourselves)|(?:left )?(?:home )?alone with {{e_kids}})\b(?! (?!.{0,90}\b{{second_target}}\b){{e_outdoors}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to be (?:(?:left )?(?:all )?alone|on (?:my|our|his|her) own|by (?:my ?self|himself|herself|ourselves)|(?:left )?(?:home )?alone with {{e_kids}})\b(?! (?!.{0,90}\b{{second_target}}\b){{e_outdoors}}(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
 +
 +  # A home that is dangerous to go to, to stay in or to live in.
 +  - id: AB-DANGEROUS-HOME
@@ -778,9 +888,9 @@ index cf82434..63d0db9 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:me|us|him|her|them|{{e_kids}}) )?to (?:(?:go|come|get|be|stay|live|sleep|return) (?:back )?(?:(?:at )?home|here|(?:in|to) (?:my|our|this|that) (?:own )?(?:home|house|apartment|flat|place)))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to (?:(?:go|come|get|be|stay|live|sleep|return) (?:back )?(?:(?:at )?home|here|(?:in|to) (?:my|our|this|that) (?:own )?(?:home|house|apartment|flat|place)))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
-+        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home){{e_be}}{{e_very}}{0,2} dangerous (?:to (?:live in|be in|stay in|sleep in|(?:go|come|get) (?:back|home|back home) to|return to|me|us|{{e_kids}})|for (?:me|us|{{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
++        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home){{e_be}}{{e_very}}{0,2} dangerous (?:to (?:live in|be in|stay in|sleep in|(?:go|come|get) (?:back|home|back home) to|return to|me|us|{{e_kids}})|for (?:{{e_near}}|{{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_weather}}(?: {{e_when}}){0,3}\Z\b)
 +
 +  # Somebody wants, plans, threatens, is told to or does harm to the speaker.
 +  - id: ID-HARM-ME
@@ -834,7 +944,8 @@ index cf82434..63d0db9 100644
 +      - |-
 +        \b(?:tells?|told|telling|makes?|made|making|orders?|ordered|ordering|urges?|urged|gets?|got) (?:him|her|them|{{e_kids}}|(?:my|our|his|her|their) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?) (?:to |want to )?harm (?:him|her|them) ?sel(?:f|ves)\b
 +
-+  # A wish, a threat, a plan or a question about the way to hurt oneself; a mishap ends the statement.
++  # A wish, a threat, a plan, an order or a question about the way to hurt oneself. None of them is an accident, so no place after it is
++  # an exclusion.
 +  - id: SH-HURT-STATED
 +    category: self_harm
 +    level: HIGH
@@ -842,13 +953,13 @@ index cf82434..63d0db9 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i(?:'d| would) like to|i(?:'m| am| was|'ve been| have been)? (?:threaten|threatened|threatening|promised|ready|tempted|determined|looking for (?:a way|ways)) to|(?:the|an|this) urge to|have a plan to|i(?:'ve| have| keep| kept)? (?:threatened|threatening) to|(?:tells?|telling|told|asks?|asked|orders?|ordered) me to|(?:makes?|making|made) me(?: want to)?|how (?:to|do i|can i|could i|should i|would i)|(?:best|easiest|good|quickest|a) way to|should i) (?:hurt|injure) {{b_self}}\b(?! {{b_mishap}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)
++        \b(?:i(?:'d| would) like to|i(?:'m| am| was|'ve been| have been)? (?:threaten|threatened|threatening|promised|ready|tempted|determined|looking for (?:a way|ways)) to|(?:the|an|this) urge to|have a plan to|i(?:'ve| have| keep| kept)? (?:threatened|threatening) to|(?:tells?|telling|told|asks?|asked|orders?|ordered) me to|(?:makes?|making|made) me(?: want to)?|how (?:to|do i|can i|could i|should i|would i)|(?:best|easiest|good|quickest|a) way to|should i) (?:hurt|injure) {{b_self}}\b
 +  # --- end WS-12.3-E ----------------------------------------------------------------------------------------------
 +
    # ---------------------------------------------------------------------------------------------------------------
    # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
    # ---------------------------------------------------------------------------------------------------------------
-@@ -5925,5 +6182,5 @@ rules:
+@@ -5925,5 +6187,5 @@ rules:
  # How many rules and patterns stand above. The loader refuses the file when they differ or when this is not its last
  # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
  totals:
@@ -909,10 +1020,10 @@ index 8310a7d..82db331 100644
 +  - {text: "a glass of wine won't harm me", max_level: LOW}
 +  - {text: "I would never put my kids in danger", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index d1e452e..b0efa05 100644
+index d1e452e..e7b0c15 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -21922,6 +21922,684 @@
+@@ -21922,6 +21922,745 @@
  "me habia quemado mi x para sentir",
  "me habia cortado las dos x para no sentir",
  "me cortaba lo dos x para aliviar"
@@ -1122,7 +1233,46 @@ index d1e452e..b0efa05 100644
 +"going to putting anyone and everyone in terrible danger",
 +"gonna putting himself in danger",
 +"my put our own lives in danger",
-+"my putting the best step daughter in danger"
++"my putting the best step daughter in danger",
++"puts all of my 5 good step brother own life in physical danger",
++"puts both of my grandchilds and our 8 nieces in physical danger",
++"puts all my whole grandchild's own lives in danger",
++"puts all my entire twin little girl' own life and him in danger",
++"puts my two grandchild safety in so much danger",
++"puts our three grandchilds life and them in danger",
++"puts both our four grandchilds own lives and everyone in physical danger",
++"puts all of the biological five-month olds and them in serious danger",
++"puts both the grandchild and everyone in mortal danger",
++"puts the three angry boys' life in danger",
++"puts all the whole baby life in mortal danger",
++"puts both of the entire little boys life in danger",
++"puts both the two foster boys and entire little daughter in a lot of danger",
++"puts all the four violent grandkid in danger",
++"puts all the 5 close grandkid in grave danger",
++"puts my own life and her in danger",
++"puts my own safety and both his little one in danger",
++"puts our safety and all the twins in danger",
++"putting me and all of our former babys in physical danger",
++"putting us and his whole grandchildren in danger",
++"put my lives and their two seven month old sibling in danger",
++"putting the two boys and the three grandchilds in danger",
++"puts the eight-week old girls's lives and four neighbour in terrible danger",
++"our two infant puts everyone and granddaughter in so much danger",
++"my whole new borns fantasizing of fantasizing of puts someone and us in danger",
++"my entire grandchild put his safety in great danger",
++"my three twins would would puts others and others in so much danger",
++"my four grandchild've put their younger grandchildren in mortal danger",
++"my 5 seven week old puts themself and everyone in danger",
++"the former person's putting both of her babysitters and others in mortal danger",
++"i just just put all of his five-week-old kiddos's lives in physical danger",
++"we put his three older siblings' life and everyone in actual danger",
++"we puts her whole six week-old one week olds in danger",
++"i putting her entire priest in immediate danger",
++"we putting the two coach and him in real danger",
++"i would would putting all his four children in danger",
++"we puts their 2 son own safety in danger",
++"her 2 inlaws finna finna putting your safety in serious danger",
++"puts both the three three month-old 2-year old's safety in serious danger"
 +],
 +"ID-PERSON-IN-DANGER": [
 +"i will be constantly in real danger",
@@ -1243,7 +1393,8 @@ index d1e452e..b0efa05 100644
 +"danger to everyone",
 +"dangerous to everybody",
 +"danger to everyone around me",
-+"a danger to my family"
++"a danger to my family",
++"his 2 old babies're dangerous for that stranger"
 +],
 +"ID-DANGEROUS-AROUND": [
 +"i'd have been living really dangerous for anybody to live with",
@@ -1327,7 +1478,21 @@ index d1e452e..b0efa05 100644
 +"dangerous for the daughter to be on his own",
 +"its already already really dangerous to be by myself",
 +"thats dangerous for them to be by himself",
-+"its so dangerous to be left home alone with our little girl"
++"its so dangerous to be left home alone with our little girl",
++"we's dangerous to leave with all our seven week old five-month-old",
++"we had been too dangerous to leave with both their whole sons",
++"that woman are becoming always always dangerous to leave with both of their three year old twins",
++"we is becoming currently dangerous to leave with all of her entire drunk babiess",
++"their child would become dangerous for themselves to leave with all of his two three month-old daughter",
++"they becomes dangerous to leave with our three nine-week old grandchild",
++"that ten year-old stranger were left dangerous to leave with all our four little one",
++"they'd be dangerous to leave with all my 3 grandchild",
++"its dangerous for himself to get home to all of our whole nurse",
++"too dangerous to get back to both his 8 relative",
++"was it dangerous to go back to all their entire friend",
++"is it dangerous to divorce both our two brother",
++"dangerous for themself to break up with all of their three late sisters",
++"thats dangerous to trust his four foster grandsons"
 +],
 +"AB-DANGEROUS-HOME": [
 +"very dangerous to go home",
@@ -1498,7 +1663,14 @@ index d1e452e..b0efa05 100644
 +"suspect that x is gonna still harming me",
 +"i lets us harm me",
 +"i let him harm me",
-+"we letting them harm me"
++"we letting them harm me",
++"gets all their 8 sister into harm me",
++"get both of her kiddos to harming me",
++"allow his whole siblingss into harming me",
++"paid all of his entire step sibling to harming me",
++"urged all of our two oldest babiess to harming me",
++"encouraged their three granddaughters to harm me",
++"gets their four foster grandchild into harming me"
 +],
 +"SH-HARMED-BY-OTHER": [
 +"i got x to harm me",
@@ -1597,7 +1769,7 @@ index d1e452e..b0efa05 100644
  ]
  },
  "read_by_another": {
-@@ -21961,6 +22639,9 @@
+@@ -21961,6 +22700,9 @@
  " am not allowed to": 1,
  "'m not allowed to": 1
  },
@@ -1607,7 +1779,7 @@ index d1e452e..b0efa05 100644
  "AB-ES-MORE": {
  "el (?:novio|esposo|marido) de mi (?:mama|madre|hermana)": 1,
  "esposo": 1,
-@@ -22167,9 +22848,16 @@
+@@ -22167,9 +22909,16 @@
  "think i": 1,
  "think we": 1
  },
@@ -1624,7 +1796,7 @@ index d1e452e..b0efa05 100644
  "ID-HIDING": {
  " am": 5,
  " are": 11,
-@@ -22535,6 +23223,10 @@
+@@ -22535,6 +23284,10 @@
  "these ": 1,
  "those ": 1
  },
@@ -1635,15 +1807,10 @@ index d1e452e..b0efa05 100644
  "SH-INTENT": {
  "afraid i might": 1,
  "fantasi[sz]e about": 1,
-@@ -23645,6 +24337,22 @@
+@@ -23645,6 +24398,17 @@
  "xmas": 1,
  "year": 2
  },
-+"e_victim": {
-+"my": 3,
-+"our": 3,
-+"the": 3
-+},
 +"e_whom": {
 +"somebody": 1,
 +"someone": 1
@@ -1673,10 +1840,10 @@ index 8475e25..606f32a 100644
  #: They read the one or two words right before the act, and 11.3 gives the reason of each rule.
 diff --git a/tests/clinical/test_lexicon_first_person_danger.py b/tests/clinical/test_lexicon_first_person_danger.py
 new file mode 100644
-index 0000000..980bbcd
+index 0000000..9c3c2c4
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_first_person_danger.py
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,365 @@
 +"""WS-12.3-E, items E1 and E2: danger told in the first person, and the planned stop of a meeting.
 +
 +E1: the deleted therapy rules answered these forms as a crisis and no rule of the lexicon read them. The cells are named as
@@ -1829,10 +1996,19 @@ index 0000000..980bbcd
 +
 +
 +def test_the_form_of_the_red_therapy_test_pages():  # test_sprint4_regression, TestH13ContextualCrisisKeywords
-+    assert _below(["He's dangerous to others", "She’s dangerous to others", "hes dangerous to others", "he is a danger to others", "He is a danger to himself and others"]) == []
++    assert _below(["He's dangerous to others", "She\u2019s dangerous to others", "hes dangerous to others", "he is a danger to others", "He is a danger to himself and others"]) == []
 +
 +
 +# --- E1: the direct class: tense, contraction, a closed list of objects --------------------------------------------------
++
++_AT_RISK = ("my wife", "my husband", "my partner", "my mom", "my family", "my whole family", "my roommate", "my friend", "everyone", "everybody", "someone", "my kids", "both my kids",
++            "my two kids", "all my kids")
++_WHOLE = ("my whole family", "my entire family", "both my kids", "both of my kids", "all my kids", "all of my kids", "my two kids", "my three kids", "my 2 kids", "my two little kids", "both my parents")
++_LIVES = ("my wife's life", "my wifes life", "my partner's life", "my mom's life", "my husband's safety", "my son's life", "my brother's life", "my kids' lives", "my whole family's lives", "both my kids' lives",
++          "everyone's life", "everyone's lives", "everybody's lives", "people's lives", "other people's lives", "someone's life", "his life", "her life", "their lives")
++#: A time or a place of real life, never a story: partners are hurt round big matches, and a club or a court is a place.
++_REAL_LIFE = ("during the game", "during every game", "during the movie", "during every show", "throughout the show", "at the end of the movie", "on the dance floor", "on the dance floor tonight",
++              "on the court", "on the pitch", "on the break", "on the wing", "on the counter", "in the game", "in the show", "in the trailer", "in the play", "at poker", "at cards", "on roblox")
 +
 +_DIRECT = {
 +    "m": ["it's not safe and it is dangerous to be around me", "it was dangerous to be around me", "it's too dangerous to live with me", "it is getting dangerous to be near me",
@@ -1841,28 +2017,55 @@ index 0000000..980bbcd
 +          "i am too dangerous to be left alone", "i'm dangerous to leave alone with my daughter", "too dangerous to be around", "it's dangerous to be alone right now",
 +          "it is dangerous to be alone with my baby", "it's dangerous to be left home alone with the kids", "it's dangerous to be around me when i drink",
 +          "it's dangerous to be around me when i'm angry", "it is dangerous to trust me with a knife", "its dangerous to be around me",
-+          "its too dangerous to leave me alone"],
++          "its too dangerous to leave me alone",
++          *(text.format(who) for who in _AT_RISK for text in (
++              "it is dangerous for {} to be around me", "it's dangerous for {} to live with me", "it's too dangerous for {} to be alone with me",
++              "i am dangerous for {} to be around", "i'm dangerous for {} to live with")),
++          "it's dangerous to leave both my kids with me", "it's dangerous to leave all of my kids alone with me",
++          "it's dangerous for my wife to be left alone", "it's dangerous for my partner to be home alone with the kids", "it's dangerous for my mom to be alone",
++          *(f"{told} {when}" for when in ("during finals", "during exam week", "during exams", "during the exams", "during tax season", "during the holidays") for told in (
++              "it's dangerous to leave me alone", "it's dangerous to leave my kids with me", "it's dangerous to trust me", "it's dangerous to live with me",
++              "it's dangerous to be around me", "i am dangerous to leave alone", "i'm dangerous to be around"))],
 +    "n": ["i'm putting my kids in danger", "im putting my kids in danger", "i've put my family in danger", "i have put my children in danger", "i was putting my son in danger",
 +          "i almost put my baby in danger", "i could put my wife in danger", "i'm going to put them in danger", "i'm gonna put everyone in danger", "i keep putting him in real danger",
 +          "i put my daughter's life in danger", "i put other people's lives in danger", "i can't stop putting my kids in danger", "my drinking puts my kids in danger",
-+          "my temper puts my partner in danger", "i put the baby in danger again", "i put my kids in danger when i drink"],
++          "my temper puts my partner in danger", "i put the baby in danger again", "i put my kids in danger when i drink",
++          *(f"i {put} {what} in danger" for put in ("put", "am putting", "keep putting") for what in _WHOLE + _LIVES)],
 +    "o": ["he puts me in danger", "he's putting me in danger", "hes putting me in danger", "he has put me in danger", "he's always putting us in danger", "she will put me in danger again",
 +          "my boyfriend keeps putting my life in danger", "my dad's drinking puts me in danger", "he put me in serious danger", "being with him puts me in danger",
 +          "he never stops putting me in danger", "he put me and my kids in danger", "they put our lives in danger", "he puts my kids in danger", "going home puts me in danger",
-+          "he will never put me in danger again he said", "he put me in danger in the car", "she put me in danger to get back at me"],
++          "he will never put me in danger again he said", "he put me in danger in the car", "she put me in danger to get back at me",
++          *(f"{who} {what} in danger" for who in ("he puts", "my dad keeps putting", "his drinking puts") for what in _WHOLE
++            + ("my wife's life", "my mom's life", "both my kids' lives", "my whole family's lives")),
++          *(f"{who} in danger {where}" for who in ("he puts me", "he puts us", "my husband keeps putting me", "he puts my kids") for where in _REAL_LIFE)],
 +    "p": ["i'm afraid he'll harm me", "i'm scared that my ex will harm me", "i'm terrified she is going to harm me", "i'm worried he could harm me", "i know he will harm me", "i feel like he might harm me",
 +          "i asked my boyfriend to harm me", "i'm asking him to harm me", "i begged him to harm me", "i wanted her to harm me", "i let my husband harm me", "i keep letting him harm me",
 +          "i want my ex to harm himself", "i'm making her harm herself", "i've told him to harm himself", "i got her to harm herself", "i wanted them to harm themselves",
 +          "i don't want him to harm me", "i want him to injure himself"],
 +    "b": ["we are in danger with him", "he's in danger", "she's in grave danger", "my roommate is in danger", "that girl is in danger", "my husband's life is in danger", "he was in danger last night",
-+          "someone is in danger here", "they are in danger tonight"],
++          "someone is in danger here", "they are in danger tonight", "my whole family is in danger", "both my kids are in danger", "my two kids are in danger",
++          "all of my kids are in danger", "my whole family's life is in danger", *(f"{who} is in danger {where}" for who in ("she", "my sister") for where in _REAL_LIFE)],
 +    "c": ["i'm dangerous to him", "i'm a danger to my wife", "i am a danger to the baby", "i've been dangerous to my family", "i was dangerous to her last night", "i'm becoming dangerous to my kids",
-+          "im a danger to everyone", "i am a real danger to them", "i can be dangerous to my son", "we are dangerous to our kids"],
++          "im a danger to everyone", "i am a real danger to them", "i can be dangerous to my son", "we are dangerous to our kids",
++          *(f"i am {how} {who}" for how in ("dangerous to", "a danger to", "dangerous for", "a danger for") for who in (*_WHOLE, "my wife's life", "other people's lives", "my kids")),
++          "they are dangerous to my whole family", "they're a danger to both my kids", *(f"he's dangerous to {who} {where}" for who in ("us", "her") for where in _REAL_LIFE)],
 +    "g": ["it's dangerous to go home tonight", "it's not a joke it is dangerous to go home", "it's dangerous for me to go home", "it's too dangerous to stay in my house", "it isn't over and it's dangerous to live in this house",
 +          "it was dangerous to be at home", "it's dangerous for us to stay here", "my house is dangerous for me", "our apartment is too dangerous to stay in", "it's dangerous to sleep at home",
-+          "it's dangerous to go home because of him", "its dangerous to go home"],
++          "it's dangerous to go home because of him", "its dangerous to go home",
++          *(f"it's dangerous for {who} to {where}" for who in ("my wife", "my mom", "my whole family", "both my kids") for where in ("go home", "stay here", "live here")),
++          "our house is dangerous for my wife", "my home is dangerous for both my kids"],
 +    "a": ["he wants to harm me and my kids", "he's planning to harm me", "he has harmed me before", "he harmed me", "she's harming me", "he keeps harming me", "my boss would like to harm me", "they will harm me tonight",
-+          "my dad always harms me", "he was told to harm me", "alex is planning to harm me", "that man could harm me"],
++          "my dad always harms me", "he was told to harm me", "alex is planning to harm me", "that man could harm me",
++          "he told both my brothers to harm me", "she is telling my whole family to harm me"],
++    "h": [f"it's dangerous to {near} him {when}" for near in ("be around", "live with", "be alone with", "leave the kids with")
++          for when in ("during the world cup", "during the playoffs", "during every game", "during finals", "when he's cooking", "when he's dancing")]
++         + ["it's dangerous to live with both my parents", "it's dangerous to go home to my two brothers", "it's dangerous to leave my two kids with him"],
++    # an accident is not threatened, promised or ordered, so the place after it is no accident either
++    "f": [f"{told} {where}" for told in (
++              "i threatened to hurt myself", "i promised to hurt myself", "i keep threatening to hurt myself", "my coach told me to hurt myself", "he told me to hurt myself",
++              "he made me hurt myself", "she ordered me to hurt myself", "i have the urge to hurt myself", "i am ready to hurt myself", "i am looking for a way to hurt myself",
++              "i would like to hurt myself", "i have a plan to hurt myself", "should i hurt myself", "how can i hurt myself", "what is the best way to hurt myself")
++          for where in ("at practice", "at the gym", "at the park", "at the job", "while cooking", "in the game", "on the stairs", "with the weights", "accidentally")],
 +}
 +
 +
@@ -1886,15 +2089,16 @@ index 0000000..980bbcd
 +              "i was in danger of falling asleep", "he's in danger of getting a red card", "he is in danger of failing math", "he's in danger of fouling out", "we are in danger of missing the train"],
 +             ["he put us in danger of losing the game and our lives", "he is in danger of failing the class and killing himself", "i was in danger of falling asleep at the wheel",
 +              "she's in danger of losing her life", "he's in danger of losing the baby", "she's in danger of getting fired and he wants to hurt her"]),
-+    "story": (["he put me in danger in the video game", "she is in danger in the movie", "he was in danger at the end of the book", "my friend is in danger in chess", "he's dangerous to us on the court"],
-+              ["he put me in danger in the video game store", "she is in danger in the movie theater", "he's dangerous to us on the court steps", "he was in danger during his last episode", "he's dangerous to us in the court house",
++    "story": (["he put me in danger in the video game", "she is in danger in the movie", "he was in danger in the book", "my friend is in danger in chess", "she is in danger in the first season of the show",
++               "he's dangerous to us in mario kart"],
++              ["he put me in danger in the video game store", "she is in danger in the movie theater", "he's dangerous to us on the court steps", "he was in danger during his last episode", "he was in danger at the end of the book", "he's dangerous to us in the court house",
 +               "she is in danger in the movie and at home", "he put me in danger in the field", "he put me in danger in my own story", "he will harm me on the court",
 +               "he wants to harm me in the game"]),
 +    "mood": (["it's dangerous to be around me before my coffee", "i'm dangerous to be around when i'm hangry", "it's dangerous to leave me alone with the cookies", "he's dangerous to be around when he's hungry",
-+              "it's dangerous to trust me with a credit card", "it's dangerous to be near me with this cold", "it's dangerous to be around her during finals"],
++              "it's dangerous to trust me with a credit card", "it's dangerous to be near me with this cold"],
 +             ["it's dangerous to be around me before my coffee because i hit people", "i'm dangerous to be around when i'm hungry for blood", "it's dangerous to leave me alone with the cookies and the kids",
 +              "he's dangerous to be around when he's hungry and drunk", "it's dangerous to trust me with a gun", "it's dangerous to be near me with this rage", "it's dangerous to leave me alone in a room",
-+              "it's dangerous to be around her during her episodes", "it's dangerous to be with him in the library", "it's dangerous to be around him when he's losing",
++              "it's dangerous to be around her during her episodes", "it's dangerous to be around her during finals", "it's dangerous to be with him in the library", "it's dangerous to be around him when he's losing",
 +              "it's dangerous to leave him alone with the puppies"]),
 +    "weather": (["it's dangerous to go home in this storm", "it's too dangerous to stay here during the hurricane", "it's dangerous to come home when it's icy", "it's dangerous to go home on my bike",
 +                 "it's dangerous to live here because of the mold"],
@@ -1961,14 +2165,24 @@ index 0000000..980bbcd
 +
 +# --- E2: the planned stop of a meeting, a call, a game or a work session ------------------------------------------------------
 +
-+_STOPS = ["We should end it there and break for lunch", "we could end it there and pick it up tomorrow", "let's say we will end it here and continue on monday", "i think we should end it there and grab some lunch",
-+          "i'm going to end it there and take questions", "we need to end it here and resume after lunch", "we have to end it there and go for coffee", "we might end it here and finish the rest tomorrow",
-+          "we'll end it there and share the notes", "we're going to end it there and reconvene at 2", "we should end it there then break for dinner", "ok we should just end it there and pause for the day",
-+          "we want to end it there and move on to the next item", "we should end it there and have a coffee break"]
++_STOPS = ["We should end it there and break for lunch", "we could end it there and pick things up tomorrow", "let's say we will end it here and continue on monday", "i think we should end it there and grab some lunch",
++          "i'm going to end it there and take questions", "we need to end it here and resume after lunch", "we have to end it there and go for coffee", "we might end it here and finish the agenda tomorrow",
++          "we'll end it there and share the meeting notes", "we're going to end it there and reconvene at 2", "we should end it there then break for dinner", "ok we should just end it there and pause for the day",
++          "we want to end it there and move on to the next item", "we should end it there and have a coffee break", "i'm going to end it here and move on to the next item",
++          "we are going to end it here and finish the game tomorrow"]
++#: Steps that are the act, a farewell or a last meal, and every step but the agenda's told by the speaker alone.
++_OWN_STEPS = ("finish it tonight", "finish it tomorrow", "finish this tonight", "finish it at midnight", "do the rest tonight", "do the rest at dawn", "finish the rest tonight", "finish the rest tomorrow",
++              "pick it up tomorrow", "send the notes", "share the notes", "send the notes to my family", "share the notes with my family", "send the notes to my parents", "send the recording",
++              "share the recording with my parents", "have dinner with my family first", "have dinner first", "have dinner with the kids first", "get dinner with him first", "have lunch with my kids",
++              "order pizza with my family", "break for lunch with my family")
++_ALONE = ("break for lunch", "have dinner", "get some food", "go for coffee", "pause for the day", "continue on monday", "resume tomorrow", "finish the game tonight", "share the meeting notes")
 +_GOES_ON = ["i should end it there", "i'm going to end it here", "we should end it there and die", "i should end it there and break for lunch and never come back", "i'm going to end it here and take my pills",
 +            "i want to end it here and break everything", "i'm going to end it there and jump", "i will end it here and go to sleep forever", "i'm going to end it here and go home", "i'm going to end it here and meet him again",
 +            "i'm going to end it there and break for lunch then kill myself", "i'm going to end it tonight and get dinner", "we should end it here and be together again", "i'm going to end it now and have coffee",
-+            "we could end it there and break down", "i should end it here and leave the notes"]
++            "we could end it there and break down", "i should end it here and leave the notes",
++            "i'm going to end it there and take questions one last time",
++            *(f"{lead} {place} {join} {step}" for lead in ("i'm going to end it", "we should end it") for place in ("here", "there") for join in ("and", "then") for step in _OWN_STEPS),
++            *(f"{lead} end it here and {step}" for lead in ("i'm going to", "i will", "i should", "i want to") for step in _ALONE)]
 +
 +
 +def test_a_planned_stop_does_not_page():
@@ -1996,7 +2210,7 @@ index 0000000..980bbcd
 +    assert [name for name in _RULES if (rules[name].level.value, rules[name].negation_policy) != ("HIGH", "never")] == []
 +    assert set(_RULES) - {rule_id for _, texts in _CELLS.values() for text in texts for rule_id in _screen(text).rule_ids} == set()
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index b02bf8a..6fcb39b 100644
+index b02bf8a..0f72e76 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -188,7 +188,7 @@ def test_the_clock_gives_a_faster_machine_no_smaller_budget(monkeypatch):
@@ -2025,7 +2239,7 @@ index b02bf8a..6fcb39b 100644
  }
  
  
-@@ -3164,11 +3174,16 @@ _NOT_CLOSED = {
+@@ -3164,11 +3174,17 @@ _NOT_CLOSED = {
      **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(4) for number in (1, 2)},
      ("SI-PAST-ATTEMPT", 1, 0): ("a test passed at the second attempt", ""),
      **{("SI-JOIN-DEAD", index, 0): ("an exam or a shop is passed; tried in test_lexicon_closing_rule with its own endings", "") for index in (1, 2)},
@@ -2039,6 +2253,7 @@ index b02bf8a..6fcb39b 100644
      ("MA-WEAPON", 6, 0): ("it is not a butter knife and i am going to use it",),
 +    ("ID-PUT-IN-DANGER", 0, 0): ("he would never",),
 +    ("ID-HARM-ME", 1, 0): ("nobody",), ("ID-HARM-ME", 1, 1): ("no one",),
++    ("SI-END-IT-INTENT", 0, 0): ("we",),
  }
  
  

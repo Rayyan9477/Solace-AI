@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (14:08 UTC): WS-05.14, WS-14.19 with WS-14.22 and WS-14.18 with WS-14.20 held; WS-14.F3 and WS-18.F1 held
+- At 14:08 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 111 held in `exec-state/pending/`; 14 in progress; 92 not started.
+- Held after the controller's final check (all W3): WS-05.14, WS-14.19 with WS-14.22, WS-14.18 with WS-14.20. Held: WS-14.F3 (repeated erasure) and WS-18.F1 (access audit for personality); briefs in `briefs/`. Reviewed clean, check running: WS-08.11 with WS-08.12 and WS-17.14 (W3).
+- Started: WS-08.13 with WS-08.21 (one run, on all finished user-service work; joined without a conflict).
+- WS-12.3: part D's second fix round is in review (tree `2879d52`). E1 and E2 have their first round (tree `570f3cd`); review found 5 important points; a fix round runs. A trial join conflicts in four files (lexicon YAML, phrase set, `test_screen_text_properties.py`, `CLINICAL-VALIDATION.md`); the controller resolves them.
+- Owner (13:41 UTC): clinician names and AWS details come at the end of W5. Full speed without compromise on quality.
+- New small follow-ups in `ledger/handoffs.md` (W3): WS-14.F4 (account links and erasure) and WS-09.F4 (event type option for `audit_phi_access`).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (13:15 UTC): WS-14.17 and WS-16.6 held; WS-05.14, WS-14.19 with WS-14.22 reviewed
 - At 13:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 106 held in `exec-state/pending/`; 17 in progress; 94 not started.
 - Held after the controller's final check: WS-14.17 (W3) and WS-16.6 (W2). Reviewed clean, check running: WS-05.14 and WS-14.19 with WS-14.22 (one patch, `WS-14.22.patch`), all W3.

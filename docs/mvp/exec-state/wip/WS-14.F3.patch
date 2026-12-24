@@ -1,0 +1,1073 @@
+diff --git a/services/user-service/src/config.py b/services/user-service/src/config.py
+index 7797dd8..bfdbcf3 100644
+--- a/services/user-service/src/config.py
++++ b/services/user-service/src/config.py
+@@ -9,6 +9,7 @@ Principles: Configuration Externalization, Type Safety, Validation
+ """
+ from __future__ import annotations
+ 
++from datetime import timedelta
+ from typing import Literal
+ 
+ import email_validator
+@@ -250,6 +251,31 @@ class KafkaConfig(BaseSettings):
+     model_config = SettingsConfigDict(env_prefix="USER_KAFKA_", env_file=".env", extra="ignore")
+ 
+ 
++class ErasureRepeatConfig(BaseSettings):
++    """
++    When the erasure of an account is repeated, for data that was stored after it (WS-14.F3).
++
++    The defaults are the same in every environment. The bounds keep the first repeat later than the access tokens that
++    still work after a deletion (15 minutes by default), and the second within the 24 hours of D-24.
++
++    Environment Variables:
++        USER_ERASURE_REPEAT_FIRST_MINUTES: Minutes from the deletion to the first repeat (default: 60)
++        USER_ERASURE_REPEAT_SECOND_MINUTES: Minutes from the deletion to the second repeat (default: 1380)
++        USER_ERASURE_REPEAT_CHECK_SECONDS: Seconds between two looks for due repeats (default: 300)
++    """
++
++    first_minutes: int = Field(default=60, ge=30, le=360, description="Deletion to first repeat, in minutes")
++    second_minutes: int = Field(default=1380, ge=720, le=1380, description="Deletion to second repeat, in minutes")
++    check_seconds: int = Field(default=300, ge=10, le=900, description="Seconds between two looks for due repeats")
++
++    model_config = SettingsConfigDict(env_prefix="USER_ERASURE_REPEAT_", env_file=".env", extra="ignore")
++
++    @property
++    def delays(self) -> tuple[timedelta, timedelta]:
++        """The two delays, both counted from the deletion."""
++        return timedelta(minutes=self.first_minutes), timedelta(minutes=self.second_minutes)
++
++
+ class UserServiceSettings(BaseSettings):
+     """
+     Complete user service settings aggregating all configuration sections.
+@@ -286,6 +312,7 @@ class UserServiceSettings(BaseSettings):
+     service: ServiceConfig = Field(default_factory=ServiceConfig)
+     kafka: KafkaConfig = Field(default_factory=KafkaConfig)
+     email_validation: EmailValidationConfig = Field(default_factory=EmailValidationConfig)
++    erasure_repeat: ErasureRepeatConfig = Field(default_factory=ErasureRepeatConfig)
+ 
+     model_config = SettingsConfigDict(
+         env_prefix="USER_SERVICE_",
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index c7e5692..323c55f 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -36,6 +36,9 @@ This service's own erasure is the first half. The seven services in
+ ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
+ ``user.erasure.completed``; an erasure is complete when all of them have (MVP-029, D-24).
+ 
++A chat turn that was running, a queued page or a late event can still store the user's data after that, and no service
++refuses it. So the whole erasure is repeated 1 hour and 23 hours later (:func:`repeat_due_erasures`, WS-14.F3).
++
+ Designated PHI stores intentionally NOT registered here, with rationale (so the
+ omission is explicit, never silent):
+   - ``consent_records``: immutable audit trail retained under GDPR Art. 17(3)(b)
+@@ -48,19 +51,25 @@ omission is explicit, never silent):
+ """
+ from __future__ import annotations
+ 
+-from collections.abc import Awaitable, Callable
++import asyncio
++from collections.abc import Awaitable, Callable, Sequence
+ from dataclasses import dataclass
+-from datetime import datetime
++from datetime import UTC, datetime, timedelta
+ from typing import TYPE_CHECKING, Any, Literal
+ from uuid import UUID
+ 
+ import structlog
+ 
+-from solace_infrastructure.gdpr.erasure import UserDataErasure
++from solace_common.request_context import acting_as_user
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_infrastructure.gdpr.erasure import ErasureBudget, UserDataErasure, run_within
+ 
+ if TYPE_CHECKING:
++    from solace_events.service_plane import ServiceEventPlane
++
+     from ..infrastructure.repository import (
+         AccountTokenRepository,
++        ErasureRequestRepository,
+         UserPreferencesRepository,
+         UserRepository,
+     )
+@@ -79,6 +88,14 @@ EXPECTED_ERASURE_SERVICES = (
+ )
+ ERASURE_TRACKER_GROUP = "solace-group-erasure-user-service"
+ 
++ERASURE_REPEAT_TASK = "erasure_repeats"
++# A request that finished before this has no repeat: nothing repeated erasures then (WS-14.F3).
++REPEATS_EXIST_SINCE = datetime(2026, 12, 24, tzinfo=UTC)
++FIRST_PASS_SECONDS = 30.0  # after the start of the service
++# For one repeat, of which this service's own stores get the second: a server that hangs must not hold up the others.
++REPEAT_LIMIT_SECONDS = 30.0
++REPEAT_ERASE_SECONDS = 20.0
++
+ 
+ @dataclass(frozen=True)
+ class ServiceCompletion:
+@@ -101,6 +118,16 @@ class ErasureStatus:
+     services: dict[str, ServiceCompletion | None]
+ 
+ 
++@dataclass(frozen=True)
++class ErasureRepeat:
++    """An erasure that is due to be repeated. ``repeat_count`` is the number of repeats already published."""
++
++    request_id: UUID
++    user_id: UUID
++    reason: str
++    repeat_count: int
++
++
+ def _by_uuid(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
+     """The deleter as the orchestrator calls it: with the user id as text. It logs a failure by its type only."""
+ 
+@@ -145,3 +172,66 @@ def build_user_data_erasure(
+     if erase_events is not None:
+         erasure.register("event_tables", _by_uuid(erase_events))
+     return erasure
++
++
++async def repeat_due_erasures(
++    requests: ErasureRequestRepository, plane: ServiceEventPlane, erasure: UserDataErasure, delays: Sequence[timedelta],
++) -> int:
++    """
++    Repeat every erasure that is due: erase again here, and publish ``user.deleted`` again for the other services.
++
++    ``delays`` count from the request; one call publishes at most one repeat of a request, also when several are
++    overdue. A repeat that fails or hangs is logged and stays due. Two processes can call this at the same time: both
++    erase, one publishes. The reports of the other services do not change a request that is complete.
++
++    Returns:
++        Number of repeats published
++
++    Raises:
++        Exception: the due requests could not be read
++    """
++    due = await run_within(requests.due_repeats(delays, finished_since=REPEATS_EXIST_SINCE), REPEAT_LIMIT_SECONDS)
++    published = 0
++    for repeat in due:
++        try:
++            published += await run_within(_repeat_erasure(repeat, requests, plane, erasure), REPEAT_LIMIT_SECONDS)
++        except Exception as exc:
++            # Type only: a database error can quote a row.
++            logger.warning("erasure_repeat_failed", request_id=str(repeat.request_id), error_type=type(exc).__name__)
++    return published
++
++
++async def _repeat_erasure(
++    repeat: ErasureRepeat, requests: ErasureRequestRepository, plane: ServiceEventPlane, erasure: UserDataErasure,
++) -> bool:
++    """Repeat one erasure; False if another process has published this repeat."""
++    budget = ErasureBudget(REPEAT_ERASE_SECONDS, parts=len(erasure.store_names))
++    with acting_as_user(repeat.user_id):
++        report = await erasure.erase(str(repeat.user_id), budget=budget)
++    # The metadata brings a new event id: a consumer skips one that it has handled.
++    event = UserDeletedKafkaEvent(
++        user_id=repeat.user_id,
++        reason=repeat.reason,
++        metadata=EventMetadata(correlation_id=repeat.request_id, source_service="user-service"),
++    )
++
++    async def _publish(conn: Any) -> None:
++        await plane.publish(event, conn=conn)
++
++    if not await requests.record_repeat(repeat, publish=_publish):
++        return False
++    logger.info("erasure_repeated", request_id=str(repeat.request_id), repeat=repeat.repeat_count + 1,
++                total_deleted=report.total_deleted)
++    return True
++
++
++async def repeat_erasures_forever(repeat_due: Callable[[], Awaitable[int]], *, interval_seconds: float) -> None:
++    """Call ``repeat_due`` every ``interval_seconds`` until cancelled, which is safe at any point: a repeat commits
++    whole or not at all. An error ends the pass, not the task."""
++    await asyncio.sleep(FIRST_PASS_SECONDS)
++    while True:
++        try:
++            await repeat_due()
++        except Exception as exc:
++            logger.warning("erasure_repeat_pass_failed", error_type=type(exc).__name__)
++        await asyncio.sleep(interval_seconds)
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index abd5464..e9703fd 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -12,7 +12,7 @@ from __future__ import annotations
+ import asyncio
+ import ipaddress
+ import secrets
+-from collections.abc import Awaitable, Callable
++from collections.abc import Awaitable, Callable, Sequence
+ from dataclasses import dataclass, field
+ from datetime import datetime, timedelta
+ from typing import TYPE_CHECKING, Any
+@@ -31,7 +31,7 @@ from solace_infrastructure.runtime import is_strict_environment
+ from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+ 
+ from .entities import User, UserPreferences
+-from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure
++from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure, repeat_due_erasures
+ from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
+ 
+ try:
+@@ -841,6 +841,13 @@ class UserService:
+         """The status of an erasure request, or None if it is unknown. The caller must be an admin."""
+         return await self._erasure_requests.get_status(request_id) if self._erasure_requests is not None else None
+ 
++    async def repeat_due_erasures(self, delays: Sequence[timedelta]) -> int:
++        """Repeat the erasures that are due, for data stored after them; returns the number of repeats published."""
++        if self._erasure_requests is None or self._event_plane is None:
++            return 0  # ``delete_user`` made no request either
++        return await repeat_due_erasures(
++            self._erasure_requests, self._event_plane, self._get_user_data_erasure(), delays)
++
+     # --- Password Management ---
+ 
+     async def change_password(
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index 9a41a42..3723999 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -44,7 +44,7 @@ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_security.phi_codec import PHICodec, PHIDecryptError, get_phi_codec
+ 
+ from ..domain.entities import User, UserPreferences
+-from ..domain.erasure import ErasureStatus, ServiceCompletion
++from ..domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
+ from ..domain.value_objects import (
+     AccountStatus,
+     ClinicianContact,
+@@ -1147,6 +1147,32 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
+         async with self._transaction() as conn:
+             return await self._read(conn, request_id)
+ 
++    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
++        """The requests whose next repeat is due by the clock of the database, which set ``requested_at`` as well."""
++        query = """
++            SELECT id, user_id, reason, repeat_count FROM public.erasure_requests
++            WHERE requested_at <= now() - ($1::interval[])[repeat_count + 1]  -- NULL, so false, after the last delay
++              AND (status = 'fanout' OR completed_at >= $2)
++            ORDER BY requested_at
++        """
++        async with self._transaction() as conn:
++            rows = await conn.fetch(query, list(delays), finished_since)
++        return [ErasureRepeat(row["id"], row["user_id"], row["reason"], row["repeat_count"]) for row in rows]
++
++    async def record_repeat(self, repeat: ErasureRepeat, *, publish: Callable[[Any], Awaitable[None]]) -> bool:
++        """Count the repeat and publish it on one connection, in one transaction."""
++        # The update locks the row; a second worker then waits here and finds the new count, or the old one after a
++        # rollback.
++        count_sql = """
++            UPDATE public.erasure_requests SET repeat_count = repeat_count + 1
++            WHERE id = $1 AND repeat_count = $2 RETURNING id
++        """
++        async with self._transaction() as conn:
++            if await conn.fetchval(count_sql, repeat.request_id, repeat.repeat_count) is None:
++                return False
++            await publish(conn)
++        return True
++
+     @staticmethod
+     async def _read(conn: asyncpg.Connection, request_id: UUID) -> ErasureStatus | None:
+         rows = await conn.fetch("""
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index a0e3c6a..867dc19 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -20,7 +20,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from ..domain.entities import User, UserPreferences
+-from ..domain.erasure import ErasureStatus
++from ..domain.erasure import ErasureRepeat, ErasureStatus
+ from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType, UserRole
+ 
+ if TYPE_CHECKING:
+@@ -733,6 +733,39 @@ class ErasureRequestRepository(ABC):
+         """The status of a request, or None if it is unknown. The caller checks who may see it."""
+         pass
+ 
++    @abstractmethod
++    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
++        """
++        The requests whose next repeat is due, oldest first (WS-14.F3).
++
++        Args:
++            delays: When the first, second, ... repeat is due, counted from the request; no further one follows
++            finished_since: Leaves out the requests that were complete before this time
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
++    @abstractmethod
++    async def record_repeat(self, repeat: ErasureRepeat, *, publish: Callable[[Any], Awaitable[None]]) -> bool:
++        """
++        Count the repeat and publish it, both or neither.
++
++        Of two callers with the same repeat the second waits, and publishes only if the first failed.
++
++        Args:
++            repeat: One of ``due_repeats``
++            publish: Captures the event on the connection it gets; its error undoes the count
++
++        Returns:
++            False if this repeat was counted before; nothing is published then
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
+ 
+ class RepositoryFactory:
+     """
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index ef5ea8f..524df08 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -18,10 +18,12 @@ Architecture: Clean Architecture with DDD
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import os
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from datetime import datetime, timezone
++from functools import partial
+ from typing import Any
+ 
+ from fastapi import APIRouter, FastAPI
+@@ -52,7 +54,7 @@ from .infrastructure.repository import (
+     ConsentRepository,
+     reset_repositories,
+ )
+-from .domain.erasure import ERASURE_TRACKER_GROUP
++from .domain.erasure import ERASURE_REPEAT_TASK, ERASURE_TRACKER_GROUP, repeat_erasures_forever
+ from .domain.service import ServiceIntegrationSettings, UserService
+ from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
+ 
+@@ -321,6 +323,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             runtime.event_plane.subscribe(
+                 "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
+                 group_id=ERASURE_TRACKER_GROUP)
++            # Erases what was stored after an erasure (WS-14.F3). It needs no graceful stop: a repeat cut off is made later.
++            repeats = state.settings.erasure_repeat
++            runtime.register_background_task(ERASURE_REPEAT_TASK, asyncio.create_task(repeat_erasures_forever(
++                partial(state.user_service.repeat_due_erasures, repeats.delays),
++                interval_seconds=repeats.check_seconds), name=ERASURE_REPEAT_TASK))
+         elif _is_strict(SPEC.environment):
+             raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
+         yield
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 88d527f..29db1aa 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -18,7 +18,7 @@ from uuid import UUID
+ import structlog
+ 
+ from src.domain.entities import User, UserPreferences
+-from src.domain.erasure import ErasureStatus, ServiceCompletion
++from src.domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
+ from src.domain.value_objects import (
+     UserRole,
+     AccountStatus,
+@@ -640,7 +640,10 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
+         self.last_conn: object | None = None  # what the last ``publish`` got as its connection
+         self.reasons: dict[UUID, str] = {}
+         self.local_stores: dict[UUID, dict[str, int]] = {}
++        self.now: Callable[[], datetime] = _now
+         self._requests: dict[UUID, ErasureStatus] = {}
++        self._repeats: dict[UUID, int] = {}
++        self._repeat_lock = asyncio.Lock()
+ 
+     async def finalize(
+         self,
+@@ -659,7 +662,7 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
+         self.last_conn = object()
+         await publish(self.last_conn)
+         await user_repository.anonymize(user_id, conn=self.last_conn)
+-        now = _now()
++        now = self.now()
+         self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
+         self._requests[request_id] = ErasureStatus(
+             request_id=request_id, user_id=user_id, status="fanout" if expected_services else "complete",
+@@ -677,9 +680,29 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
+         services = request.services | {service_name: ServiceCompletion(service_name, completed_at, dict(stores))}
+         done = all(services.values())
+         self._requests[request_id] = replace(
+-            request, services=services, status="complete" if done else "fanout", completed_at=_now() if done else None)
++            request, services=services, status="complete" if done else "fanout", completed_at=self.now() if done else None)
+         return self._requests[request_id]
+ 
+     async def get_status(self, request_id: UUID) -> ErasureStatus | None:
+         """The status of a request."""
+         return self._requests.get(request_id)
++
++    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
++        """The requests whose next repeat is due."""
++        due = []
++        for request_id, request in self._requests.items():
++            count = self._repeats.get(request_id, 0)
++            finished_early = request.completed_at is not None and request.completed_at < finished_since
++            if count < len(delays) and self.now() - request.requested_at >= delays[count] and not finished_early:
++                due.append(ErasureRepeat(request_id, request.user_id, self.reasons[request_id], count))
++        return due
++
++    async def record_repeat(self, repeat: ErasureRepeat, *, publish: Callable[[Any], Awaitable[None]]) -> bool:
++        """Count the repeat, but only once ``publish`` has succeeded."""
++        async with self._repeat_lock:
++            if self._repeats.get(repeat.request_id, 0) != repeat.repeat_count:
++                return False
++            self.last_conn = object()
++            await publish(self.last_conn)
++            self._repeats[repeat.request_id] = repeat.repeat_count + 1
++            return True
+diff --git a/services/user-service/tests/test_ws14_f3_repeated_erasure.py b/services/user-service/tests/test_ws14_f3_repeated_erasure.py
+new file mode 100644
+index 0000000..02b9af1
+--- /dev/null
++++ b/services/user-service/tests/test_ws14_f3_repeated_erasure.py
+@@ -0,0 +1,365 @@
++"""WS-14.F3: user.deleted is published again 1 hour and 23 hours after the first, for data stored after an erasure."""
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from uuid import UUID, uuid4
++
++import pytest
++import structlog
++from fastapi import FastAPI
++from fixtures import (
++    InMemoryErasureRequestRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++from pydantic import ValidationError
++from runtime_fakes import fake_runtime
++
++import src.config as config
++import src.main as main
++from solace_common.request_context import get_current_user_id
++from solace_events.errors import EventPublishError
++from solace_events.schemas import UserErasureCompletedKafkaEvent
++from src.domain import erasure as erasure_module
++from src.domain.entities import User
++from src.domain.erasure import EXPECTED_ERASURE_SERVICES
++from src.domain.service import UserService
++from src.infrastructure.repository import RepositoryError
++
++DELAYS = (timedelta(hours=1), timedelta(hours=23))
++START = datetime(2027, 3, 1, 12, 0, tzinfo=UTC)
++
++
++class _Plane:
++    def __init__(self) -> None:
++        self.published: list[tuple] = []
++        self.fail_for: set[UUID] = set()
++
++    async def publish(self, event, *, conn=None):
++        if event.user_id in self.fail_for:
++            raise EventPublishError("broker down for gone@example.com")
++        self.published.append((event, conn))
++        return event.metadata.event_id
++
++
++class _World:
++    """One user-service on a clock that only the test moves."""
++
++    def __init__(self) -> None:
++        self.now, self.plane, self.requests = START, _Plane(), InMemoryErasureRequestRepository()
++        self.requests.now = lambda: self.now
++        self.users = InMemoryUserRepository()
++        self.erased: list[tuple[UUID, UUID | str | None]] = []  # whose event rows, and as whom
++        self.erase_error: Exception | None = None
++        self.svc = self.worker()
++
++    def worker(self) -> UserService:
++        return UserService(user_repository=self.users, preferences_repository=InMemoryUserPreferencesRepository(),
++                           erasure_request_repository=self.requests, event_plane=self.plane,
++                           erase_events=self._erase_events)
++
++    async def _erase_events(self, user_id: UUID) -> int:
++        self.erased.append((user_id, get_current_user_id()))
++        if self.erase_error is not None:
++            raise self.erase_error
++        return 0
++
++    async def deleted_user(self, reason: str = "user_request") -> tuple[UUID, UUID]:
++        """The ids of a new user whose account is deleted now, and of the erasure request."""
++        user = await self.users.save(User(email=f"{uuid4().hex}@example.com", password_hash="h", display_name="G"))
++        result = await self.svc.delete_user(user.user_id, reason=reason)
++        assert result.success is True
++        return user.user_id, result.erasure_request_id
++
++    async def repeat_at(self, **after_the_first: float) -> int:
++        self.now = START + timedelta(**after_the_first)
++        return await self.svc.repeat_due_erasures(DELAYS)
++
++    def events(self) -> list:
++        return [event for event, _ in self.plane.published]
++
++
++@pytest.fixture
++def world() -> _World:
++    return _World()
++
++
++@pytest.fixture
++def logs(monkeypatch: pytest.MonkeyPatch):
++    with structlog.testing.capture_logs() as captured:
++        monkeypatch.setattr(erasure_module, "logger", structlog.get_logger("test"))
++        yield captured
++
++
++def _completed(user_id: UUID, request_id: UUID, service: str, rows: int = 1) -> UserErasureCompletedKafkaEvent:
++    return UserErasureCompletedKafkaEvent(user_id=user_id, service_name=service, erasure_request_id=request_id,
++                                          stores={"rows": rows}, completed_at=datetime.now(UTC))
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_one_repeat_after_1_hour_one_after_23_hours_and_none_later(world) -> None:
++    user_id, request_id = await world.deleted_user("admin_request")
++    seen = []
++    for hours in (0, 0.99, 1, 1.1, 12, 22.99, 23, 23.1, 24, 24 * 30):
++        await world.repeat_at(hours=hours)
++        seen.append(len(world.plane.published))
++    assert seen == [1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
++    for event in world.events():
++        assert (event.event_type, event.user_id, event.reason) == ("user.deleted", user_id, "admin_request")
++        assert (event.metadata.correlation_id, event.metadata.source_service) == (request_id, "user-service")
++    # A consumer skips an event id that it has handled.
++    assert len({event.metadata.event_id for event in world.events()}) == 3
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_the_repeat_is_published_on_the_connection_that_counts_it(world) -> None:
++    await world.deleted_user()
++    first = world.requests.last_conn
++    assert await world.repeat_at(hours=1) == 1
++    assert world.requests.last_conn is not first and world.plane.published[-1][1] is world.requests.last_conn
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_after_a_long_outage_each_pass_publishes_one_repeat(world) -> None:
++    await world.deleted_user()
++    assert [await world.repeat_at(days=3) for _ in range(4)] == [1, 1, 0, 0]
++    assert len(world.plane.published) == 3
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_two_workers_publish_a_repeat_once(world) -> None:
++    await world.deleted_user()
++    other, world.now = world.worker(), START + timedelta(hours=1)
++    counts = await asyncio.gather(world.svc.repeat_due_erasures(DELAYS), other.repeat_due_erasures(DELAYS))
++    assert sorted(counts) == [0, 1] and len(world.plane.published) == 2
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_this_service_erases_again_as_the_user_before_it_publishes(world) -> None:
++    user_id, _ = await world.deleted_user()
++    world.erased.clear()
++    publish, order = world.plane.publish, []
++
++    async def _publish(event, *, conn=None):
++        order.append(list(world.erased))
++        return await publish(event, conn=conn)
++
++    world.plane.publish = _publish
++    assert await world.repeat_at(hours=1) == 1
++    [[(erased, acting)]] = order
++    assert (erased, UUID(str(acting))) == (user_id, user_id)
++    assert get_current_user_id() is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("part", ["own erasure", "publish"])
++async def test_ws14_f3_an_error_is_tried_again_at_the_next_pass(world, logs, part) -> None:
++    user_id, request_id = await world.deleted_user()
++    other_id, _ = await world.deleted_user()
++    if part == "publish":
++        world.plane.fail_for = {user_id}
++        assert await world.repeat_at(hours=1) == 1  # the other user's
++        assert world.events()[-1].user_id == other_id
++    else:
++        world.erase_error = RuntimeError("row of gone@example.com")
++        assert await world.repeat_at(hours=1) == 0
++    failed = [entry for entry in logs if entry["event"] == "erasure_repeat_failed"]
++    assert failed[0] == {"event": "erasure_repeat_failed", "log_level": "warning", "request_id": str(request_id),
++                         "error_type": "EventPublishError" if part == "publish" else "ErasureIncomplete"}
++    assert "gone@example.com" not in repr(logs)
++    world.plane.fail_for, world.erase_error = set(), None
++    await world.repeat_at(hours=1.1)
++    assert sorted(str(event.user_id) for event in world.events()) == sorted([str(user_id), str(other_id)] * 2)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("part", "limit", "error_type"), [
++    ("own erasure", "REPEAT_ERASE_SECONDS", "ErasureIncomplete"), ("publish", "REPEAT_LIMIT_SECONDS", "TimeoutError")])
++async def test_ws14_f3_a_part_that_hangs_does_not_keep_other_users_waiting(
++        world, logs, monkeypatch, part, limit, error_type) -> None:
++    user_id, request_id = await world.deleted_user()
++    other_id, _ = await world.deleted_user()
++    monkeypatch.setattr(erasure_module, limit, 2.0)
++    publish, erase = world.plane.publish, world._erase_events
++
++    async def _publish(event, *, conn=None):
++        if part == "publish" and event.user_id == user_id:
++            await asyncio.Event().wait()
++        return await publish(event, conn=conn)
++
++    async def _erase(erased_id: UUID) -> int:
++        if part == "own erasure" and erased_id == user_id:
++            await asyncio.Event().wait()
++        return await erase(erased_id)
++
++    world.plane.publish, world._erase_events = _publish, _erase
++    world.svc = world.worker()
++    async with asyncio.timeout(30):
++        assert await world.repeat_at(hours=1) == 1
++    assert world.events()[-1].user_id == other_id
++    assert [(e["request_id"], e["error_type"]) for e in logs if e["event"] == "erasure_repeat_failed"] == [
++        (str(request_id), error_type)]
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_a_finished_request_is_repeated_and_keeps_its_first_completion(world) -> None:
++    user_id, request_id = await world.deleted_user()
++    for service in EXPECTED_ERASURE_SERVICES:
++        await world.svc.handle_erasure_completed(_completed(user_id, request_id, service))
++    closed = await world.svc.get_erasure_status(request_id)
++    assert closed.status == "complete"
++    assert (await world.repeat_at(hours=1), await world.repeat_at(hours=23)) == (1, 1)
++    for service in EXPECTED_ERASURE_SERVICES:
++        await world.svc.handle_erasure_completed(_completed(user_id, request_id, service, rows=9))
++    assert await world.svc.get_erasure_status(request_id) == closed
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_a_request_that_finished_before_the_repeats_existed_gets_none(world) -> None:
++    """One that is still waiting for a service is repeated, however old it is."""
++    world.now = erasure_module.REPEATS_EXIST_SINCE - timedelta(days=2)
++    done_user, done = await world.deleted_user()
++    open_user, _ = await world.deleted_user()
++    for service in EXPECTED_ERASURE_SERVICES:
++        await world.svc.handle_erasure_completed(_completed(done_user, done, service))
++    world.plane.published.clear()
++    assert await world.repeat_at(hours=0) == 1
++    assert [event.user_id for event in world.events()] == [open_user]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("missing", ["erasure_request_repository", "event_plane"])
++async def test_ws14_f3_without_the_fanout_there_is_nothing_to_repeat(world, missing) -> None:
++    parts = {"erasure_request_repository": world.requests, "event_plane": world.plane, missing: None}
++    await world.deleted_user()
++    world.now = START + timedelta(hours=1)
++    svc = UserService(user_repository=world.users, preferences_repository=InMemoryUserPreferencesRepository(), **parts)
++    assert await svc.repeat_due_erasures(DELAYS) == 0
++
++
++# --- The background task ---
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_a_pass_that_fails_is_logged_and_followed_by_the_next(logs, monkeypatch) -> None:
++    monkeypatch.setattr(erasure_module, "FIRST_PASS_SECONDS", 0)
++    passes, third = 0, asyncio.Event()
++
++    async def _repeat_due() -> int:
++        nonlocal passes
++        passes += 1
++        if passes == 3:
++            third.set()
++        raise RepositoryError("password=hunter2")
++
++    task = asyncio.create_task(erasure_module.repeat_erasures_forever(_repeat_due, interval_seconds=0.01))
++    try:
++        await asyncio.wait_for(third.wait(), 10)
++        assert not task.done()
++    finally:
++        task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert logs[0] == {"event": "erasure_repeat_pass_failed", "log_level": "warning", "error_type": "RepositoryError"}
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_the_task_waits_between_two_passes(monkeypatch: pytest.MonkeyPatch) -> None:
++    steps: list = []
++
++    async def _sleep(seconds: float) -> None:
++        steps.append(seconds)
++        if len(steps) >= 5:
++            raise asyncio.CancelledError
++
++    async def _repeat_due() -> int:
++        steps.append("pass")
++        return 0
++
++    monkeypatch.setattr(erasure_module.asyncio, "sleep", _sleep)
++    with pytest.raises(asyncio.CancelledError):
++        await erasure_module.repeat_erasures_forever(_repeat_due, interval_seconds=300)
++    assert steps == [erasure_module.FIRST_PASS_SECONDS, "pass", 300, "pass", 300]
++
++
++def _lifespan_on(monkeypatch: pytest.MonkeyPatch, runtime) -> None:
++    from contextlib import asynccontextmanager
++
++    import src.infrastructure.event_bridge as event_bridge
++
++    @asynccontextmanager
++    async def _service_runtime(app, spec):
++        yield runtime
++
++    class _Bridge:
++        async def stop(self) -> None:
++            return None
++
++    async def _initialize(**_kwargs):
++        return _Bridge()
++
++    monkeypatch.setattr(main, "service_runtime", _service_runtime)
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _initialize)
++
++
++class _SubscribingPlane(_Plane):
++    def subscribe(self, *args, **kwargs) -> None:
++        return None
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_the_service_runs_the_repeats_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(erasure_module, "FIRST_PASS_SECONDS", 0)
++    runtime = fake_runtime(redis=None, event_plane=_SubscribingPlane(), environment="development")
++    called, delays = asyncio.Event(), []
++
++    async def _repeat(self, given) -> int:
++        delays.append(tuple(given))
++        called.set()
++        return 0
++
++    monkeypatch.setattr(UserService, "repeat_due_erasures", _repeat)
++    _lifespan_on(monkeypatch, runtime)
++    async with main.lifespan(FastAPI()):
++        task = runtime.background_tasks["erasure_repeats"]
++        try:
++            await asyncio.wait_for(called.wait(), 10)
++        finally:
++            task.cancel()
++    assert delays == [DELAYS]
++
++
++@pytest.mark.asyncio
++async def test_ws14_f3_without_an_event_plane_no_task_starts(monkeypatch: pytest.MonkeyPatch) -> None:
++    runtime = fake_runtime(redis=None, environment="development")
++    _lifespan_on(monkeypatch, runtime)
++    async with main.lifespan(FastAPI()):
++        assert "erasure_repeats" not in runtime.background_tasks
++
++
++# --- Settings ---
++
++
++@pytest.mark.parametrize("environment", ["development", "test", "staging", "production"])
++def test_ws14_f3_every_environment_has_the_same_delays(monkeypatch: pytest.MonkeyPatch, environment: str) -> None:
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    monkeypatch.setenv("USER_SERVICE_ENV", environment)
++    settings = config.UserServiceSettings().erasure_repeat
++    assert (settings.delays, settings.check_seconds) == (DELAYS, 300)
++
++
++@pytest.mark.parametrize(("name", "refused", "accepted"), [
++    ("FIRST_MINUTES", ("29", "361"), ("30", "360")),
++    ("SECOND_MINUTES", ("719", "1381"), ("720", "1380")),
++    ("CHECK_SECONDS", ("9", "901"), ("10", "900")),
++])
++def test_ws14_f3_the_delays_have_bounds(monkeypatch: pytest.MonkeyPatch, name, refused, accepted) -> None:
++    variable = f"USER_ERASURE_REPEAT_{name}"
++    for value in refused:
++        monkeypatch.setenv(variable, value)
++        with pytest.raises(ValidationError):
++            config.ErasureRepeatConfig()
++    for value in accepted:
++        monkeypatch.setenv(variable, value)
++        assert getattr(config.ErasureRepeatConfig(), name.lower()) == int(value)
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
+new file mode 100644
+index 0000000..2f318e4
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
+@@ -0,0 +1,265 @@
++"""WS-14.F3 on Postgres: a repeat and its count commit together, and what was stored after an erasure goes with it."""
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++import redis.asyncio as aioredis
++
++from solace_common.request_context import acting_as_user
++from solace_events.schemas import (
++    ConsentChangedKafkaEvent,
++    EventMetadata,
++    UserDeletedKafkaEvent,
++    UserErasureCompletedKafkaEvent,
++)
++from solace_events.service_plane import (
++    erase_user_events,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++DELAYS = (timedelta(hours=1), timedelta(hours=23))
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(cpm_default):
++    yield await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    await shutdown_service_event_plane("user-service")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def svc(us, plane, superuser_conn):
++    # A pass handles every due request of the database, so those of earlier tests are taken out of its way.
++    await superuser_conn.execute("UPDATE erasure_requests SET repeat_count = 2")
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    return svc_mod.UserService(
++        user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
++        account_token_repository=repo.PostgresAccountTokenRepository(),
++        erasure_request_repository=repo.PostgresErasureRequestRepository(), event_plane=plane,
++        erase_events=erase_user_events,
++        integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"))
++
++
++async def _erased(svc) -> tuple[UUID, UUID]:
++    """The ids of a new account that was deleted just now, and of its erasure request."""
++    created = await svc.create_user(email=f"r-{uuid4().hex[:8]}@test.invalid", password_hash="x", display_name="R")
++    uid = created.user.user_id
++    result = await svc.delete_user(uid, reason="admin_request")
++    assert result.success is True
++    return uid, result.erasure_request_id
++
++
++async def _requested(conn, request_id, **ago: float) -> None:
++    await conn.execute("UPDATE erasure_requests SET requested_at = now() - $2::interval WHERE id = $1",
++                       request_id, timedelta(**ago))
++
++
++async def _request(conn, request_id) -> dict:
++    return dict(await conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", request_id))
++
++
++async def _published(conn, uid) -> list[UserDeletedKafkaEvent]:
++    rows = await conn.fetch("SELECT event_payload FROM event_outbox WHERE event_type = 'user.deleted' "
++                            "AND aggregate_id = $1 AND source_service = 'user-service' ORDER BY created_at", uid)
++    return [UserDeletedKafkaEvent.model_validate(row["event_payload"]) for row in rows]
++
++
++async def test_ws14_f3_a_repeat_after_1_hour_and_after_23_hours_of_the_database_clock(svc, superuser_conn) -> None:
++    uid, request_id = await _erased(svc)
++    seen = []
++    for minutes in (59, 61, 61, 23 * 60 - 1, 23 * 60 + 1, 23 * 60 + 1, 60 * 24 * 30):
++        await _requested(superuser_conn, request_id, minutes=minutes)
++        await svc.repeat_due_erasures(DELAYS)
++        seen.append((len(await _published(superuser_conn, uid)),
++                     (await _request(superuser_conn, request_id))["repeat_count"]))
++    assert seen == [(1, 0), (2, 1), (2, 1), (2, 1), (3, 2), (3, 2), (3, 2)]
++    events = await _published(superuser_conn, uid)
++    assert {(e.user_id, e.reason, e.metadata.correlation_id) for e in events} == {(uid, "admin_request", request_id)}
++    assert len({e.metadata.event_id for e in events}) == 3
++
++
++async def test_ws14_f3_after_an_outage_each_pass_publishes_one_repeat(svc, superuser_conn) -> None:
++    uid, request_id = await _erased(svc)
++    await _requested(superuser_conn, request_id, days=3)
++    assert [await svc.repeat_due_erasures(DELAYS) for _ in range(3)] == [1, 1, 0]
++    assert len(await _published(superuser_conn, uid)) == 3
++
++
++async def test_ws14_f3_a_crash_between_the_publish_and_the_commit_neither_loses_nor_doubles(
++        svc, plane, superuser_conn, monkeypatch) -> None:
++    uid, request_id = await _erased(svc)
++    await _requested(superuser_conn, request_id, minutes=61)
++    publish, stored = plane.publish, []
++
++    async def _then_crash(event, *, conn=None):
++        await publish(event, conn=conn)
++        stored.append(await conn.fetchval("SELECT count(*) FROM event_outbox WHERE event_type = 'user.deleted' "
++                                          "AND aggregate_id = $1", uid))
++        raise RuntimeError("crash before the commit")
++
++    with monkeypatch.context() as crash:
++        crash.setattr(plane, "publish", _then_crash)
++        assert await svc.repeat_due_erasures(DELAYS) == 0
++    assert stored == [2] and len(await _published(superuser_conn, uid)) == 1
++    assert (await _request(superuser_conn, request_id))["repeat_count"] == 0
++    assert [await svc.repeat_due_erasures(DELAYS) for _ in range(2)] == [1, 0]
++    assert len(await _published(superuser_conn, uid)) == 2
++
++
++@pytest.mark.parametrize("first_worker", ["commits", "fails"])
++async def test_ws14_f3_of_two_workers_one_publishes_the_repeat(
++        svc, plane, superuser_conn, monkeypatch, first_worker) -> None:
++    """The second one waits for the first, and takes over only when that failed."""
++    uid, request_id = await _erased(svc)
++    await _requested(superuser_conn, request_id, minutes=61)
++    publish, second = plane.publish, []
++
++    async def _publish(event, *, conn=None):
++        if second:
++            return await publish(event, conn=conn)
++        second.append(asyncio.create_task(svc.repeat_due_erasures(DELAYS)))
++        done, _ = await asyncio.wait(second, timeout=1.5)
++        assert not done
++        if first_worker == "fails":
++            raise RuntimeError("the first worker stops here")
++        return await publish(event, conn=conn)
++
++    monkeypatch.setattr(plane, "publish", _publish)
++    first = await svc.repeat_due_erasures(DELAYS)
++    counts = (first, await asyncio.wait_for(second[0], 10))
++    assert counts == ((1, 0) if first_worker == "commits" else (0, 1))
++    assert len(await _published(superuser_conn, uid)) == 2
++    assert (await _request(superuser_conn, request_id))["repeat_count"] == 1
++
++
++async def test_ws14_f3_late_rows_of_this_service_go_with_the_repeat(
++        svc, plane, cpm_default, superuser_conn, seed_user) -> None:
++    (uid, request_id), other = await _erased(svc), await seed_user()
++    await _requested(superuser_conn, request_id, minutes=61)
++    for user_id in (uid, other):
++        await superuser_conn.execute(
++            "INSERT INTO user_preferences (id, user_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
++            uuid4(), user_id)
++        await superuser_conn.execute(
++            "INSERT INTO account_tokens (token_hash, user_id, purpose, created_at, expires_at) "
++            "VALUES ($1, $2, 'email_verification', now(), now() + interval '1 hour')", uuid4().hex * 2, user_id)
++        await plane.publish(ConsentChangedKafkaEvent(user_id=user_id, consent_type="research", action="granted",
++                                                     metadata=EventMetadata(source_service="user-service")))
++    # The delete runs as a role that row level security binds: as nobody, or as another user, it would remove 0 rows.
++    assert await superuser_conn.fetchval("SELECT relforcerowsecurity FROM pg_class WHERE relname = 'user_preferences'")
++    async with cpm_default.acquire() as conn:
++        assert await conn.fetchval("SELECT count(*) FROM user_preferences WHERE user_id = $1", uid) == 0
++
++    async def _rows(user_id) -> list[int]:
++        return [await superuser_conn.fetchval(query, user_id) for query in (
++            "SELECT count(*) FROM user_preferences WHERE user_id = $1",
++            "SELECT count(*) FROM account_tokens WHERE user_id = $1",
++            "SELECT count(*) FROM event_outbox WHERE aggregate_id = $1 AND event_type = 'user.consent_changed'")]
++
++    assert await _rows(uid) == await _rows(other) == [1, 1, 1]
++    assert await svc.repeat_due_erasures(DELAYS) == 1
++    assert (await _rows(uid), await _rows(other)) == ([0, 0, 0], [1, 1, 1])
++
++
++async def test_ws14_f3_a_repeat_and_its_reports_leave_the_tracker_as_it_was(us, svc, superuser_conn) -> None:
++    uid, request_id = await _erased(svc)
++    services = us.mod("domain.erasure").EXPECTED_ERASURE_SERVICES
++
++    async def _report(rows: int) -> None:
++        for name in services:
++            await svc.handle_erasure_completed(UserErasureCompletedKafkaEvent(
++                user_id=uid, service_name=name, erasure_request_id=request_id, stores={"rows": rows},
++                completed_at=datetime.now(UTC)))
++
++    await _report(1)
++    await _requested(superuser_conn, request_id, minutes=61)
++    closed, row = await svc.get_erasure_status(request_id), await _request(superuser_conn, request_id)
++    assert closed.status == "complete"
++    assert await svc.repeat_due_erasures(DELAYS) == 1
++    await _report(9)
++    assert await svc.get_erasure_status(request_id) == closed
++    assert await _request(superuser_conn, request_id) == row | {"repeat_count": 1}
++
++
++async def test_ws14_f3_only_a_request_that_finished_before_the_repeats_existed_is_left_alone(
++        us, svc, superuser_conn) -> None:
++    since = us.mod("domain.erasure").REPEATS_EXIST_SINCE
++    waiting, old, at_the_limit = [await _erased(svc) for _ in range(3)]
++    for (_, request_id), completed_at in ((waiting, None), (old, since - timedelta(seconds=1)), (at_the_limit, since)):
++        await superuser_conn.execute(
++            "UPDATE erasure_requests SET requested_at = $2, completed_at = $3, status = $4 WHERE id = $1", request_id,
++            since - timedelta(days=9), completed_at, "complete" if completed_at else "fanout")
++    assert await svc.repeat_due_erasures(DELAYS) == 2
++    assert [len(await _published(superuser_conn, uid)) for uid, _ in (waiting, old, at_the_limit)] == [2, 1, 2]
++
++
++# --- One other service, with its own handler ---
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def memory(cpm_default, phi_codec, redis_url, monkeypatch):
++    """The memory-service on the same Postgres and a real Redis."""
++    from services.memory_service.src import main as memory_main
++
++    monkeypatch.delenv("WEAVIATE_ENABLED", raising=False)
++    client = aioredis.from_url(redis_url, decode_responses=True)
++    try:
++        service = memory_main.build_memory_service(
++            SimpleNamespace(pg_pool=object(), redis=client, phi_codec=phi_codec, event_plane=None), memory_main.SETTINGS)
++        await service._redis.initialize()  # as its lifespan does
++        await service.initialize()
++        yield service
++    finally:
++        await client.aclose()
++
++
++async def _deliver_to_memory(memory, pool, monkeypatch, *events) -> None:
++    """Hand the events to the handler that memory-service registers, on an event plane of its own."""
++    from services.memory_service.src import main as memory_main
++
++    handlers = []
++    plane = await start_service_event_plane("memory-service", pool=pool, strict=False, use_mock=True)
++    try:
++        with monkeypatch.context() as patch:
++            patch.setattr(plane, "subscribe", lambda topic, types, handler, **_: handlers.append(handler))
++            memory_main.register_memory_erasure(plane, memory)
++        for event in events:
++            await handlers[0](event)
++    finally:
++        await shutdown_service_event_plane("memory-service")
++
++
++async def test_ws14_f3_a_turn_that_memory_stored_after_the_erasure_is_gone_after_the_repeat(
++        svc, cpm_default, memory, superuser_conn, monkeypatch) -> None:
++    uid, request_id = await _erased(svc)
++    await _requested(superuser_conn, request_id, minutes=61)
++
++    async def _stored() -> int:
++        return await superuser_conn.fetchval("SELECT count(*) FROM memory_records WHERE user_id = $1", uid)
++
++    async def _keys() -> list[str]:
++        return [key async for key in memory._redis._client.scan_iter(match=f"*{uid}*")]
++
++    # The repeat is made first, because a process has one event plane; it is delivered last.
++    assert await svc.repeat_due_erasures(DELAYS) == 1
++    first, repeat = await _published(superuser_conn, uid)
++    await shutdown_service_event_plane("user-service")
++
++    await _deliver_to_memory(memory, cpm_default, monkeypatch, first)
++    with acting_as_user(uid):  # the chat turn that was still running
++        session = await memory.start_session(uid, "therapy", {})
++        await memory.add_message(user_id=uid, session_id=session.session_id, role="user",
++                                 content="synthetic late turn", emotion_detected=None, importance_override=None,
++                                 metadata={})
++    assert await _stored() > 0 and await _keys() != []
++    await _deliver_to_memory(memory, cpm_default, monkeypatch, repeat)
++    assert await _stored() == 0 and await _keys() == []
++    reports = await superuser_conn.fetch(
++        "SELECT event_payload FROM event_outbox WHERE event_type = 'user.erasure.completed' AND aggregate_id = $1", uid)
++    assert {row["event_payload"]["erasure_request_id"] for row in reports} == {str(request_id)} and len(reports) == 2
