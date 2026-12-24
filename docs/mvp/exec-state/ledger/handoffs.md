@@ -122,10 +122,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-10.1) WS-11.10: its planned tests never check the phase sent on a second turn. Update the stub in test_mvp_018_the_diagnosis_dialogue_continues_on_the_next_turn to the new client and DTOs, and keep its second-turn assertion.
 - [ ] (from WS-10.1) WS-11.10: only the diagnosis_agent node is wrapped. If assessment_agent must share the dialogue, wrap it too and add a reducer, because both nodes can run in one step.
 - [ ] (from WS-14.5) Close both WS-14.5 lines in ledger/handoffs.md: SPE-1 (update_preferences under acting_as_user) and SPE-2 (user_saved_postgres email log and raw asyncpg text).
-- [ ] (from WS-14.5) WS-12 / WS-14 erasure: src/solace_infrastructure/gdpr/erasure.py logs str(exc) and stores it in the report; use the error type only.
+- [x] (from WS-14.5) WS-12 / WS-14 erasure: src/solace_infrastructure/gdpr/erasure.py logs str(exc) and stores it in the report; use the error type only. (closed by WS-14.13, held)
 - [ ] (from WS-14.5) WS-08 (identity) and WS-14 (consent): api_auth.py, api_deps.py line 148, auth.py, jwt_service.py, event_bridge.py and domain/consent.py still put str(e) in results or logs.
 - [ ] (from WS-14.5) WS-14.6, WS-14.8, WS-14.9: any new UserRepository implementation must provide save_with_preferences, and the api.py error detail is now {code, message}.
-- [ ] (from WS-14.5) WS-14.16: publish user.created through the outbox, inside the signup transaction.
+- [x] (from WS-14.5) WS-14.16: publish user.created through the outbox, inside the signup transaction.
 - [ ] (from WS-12.4) WS-12.9 (patient safety): ON CONFLICT DO NOTHING plus publishing only when a row was created would drop a second /check for the same turn at a HIGHER level, although IF-09 says a rise always escalates. WS-12.9 must raise the stored row and publish on a rise.
 - [ ] (from WS-12.4) WS-12.9: use exactly ON CONFLICT (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL, and write source='manual' explicitly for manual escalations.
 - [ ] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
@@ -547,9 +547,9 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.11) WS-14.10: test_mvp_105_provision_cli_pg.py reads WHERE email = $1 in three places and breaks once email is ciphertext; declare it.
 - [ ] (from WS-14.11) WS-14.10: the ORM model src/solace_infrastructure/database/entities/user_entities.py still has the old widths, unique email, no email_hash, and no consent document_version or expires_at.
 - [ ] (from WS-14.11) WS-14.12: has_active_consent reads only granted; an expired consent (expires_at) must count as not given.
-- [ ] (from WS-14.11) WS-14.16: set status 'complete' and completed_at in one statement, also when a request is complete at insert.
-- [ ] (from WS-14.11) WS-14.16: reason is VARCHAR(32), so store a code and never free text. The JSONB columns must hold store names and counts only; the database does not enforce this.
-- [ ] (from WS-14.11) WS-14.16: the erasure tables have no RLS, so the status route must check the admin role itself.
+- [x] (from WS-14.11) WS-14.16: set status 'complete' and completed_at in one statement, also when a request is complete at insert.
+- [x] (from WS-14.11) WS-14.16: reason is VARCHAR(32), so store a code and never free text. The JSONB columns must hold store names and counts only; the database does not enforce this.
+- [x] (from WS-14.11) WS-14.16: the erasure tables have no RLS, so the status route must check the admin role itself.
 - [ ] (from WS-14.11) WS-14.F3: repeat_count exists (SMALLINT, default 0) and has no writer yet.
 - [ ] (from WS-14.11) WS-14.10: if it drops or changes uq_users_email_plaintext, it must also change the exact index definition asserted in tests/realinfra/accounts-roster-consent-erasure/test_mvp_218_slot012_pii_columns.py.
 - [ ] (from WS-03.20) WS-03.11: add ec2:AuthorizeSecurityGroupIngress and ec2:RevokeSecurityGroupIngress, with the Project resource-tag condition, to its host policy; W3 leaves them out because it opens no port.
@@ -625,10 +625,10 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.15) Closes (from WS-14.10): erasure runs for an account whose PII cannot be decrypted.
 - [ ] (from WS-14.15) Closes (from WS-14.F2): delete_user answers USER_NOT_FOUND once the users row is erased.
 - [ ] (from WS-14.15) Closes (from WS-14.6) and the accounts half of (from WS-14.4): account_tokens rows are deleted explicitly.
-- [ ] (from WS-14.15) WS-14.16: remove publish_user_deleted from delete_user together with finalize.
-- [ ] (from WS-14.15) WS-14.16: close the window between the store erase and anonymize, by erasing the local stores again inside the finalize transaction or by locking the users row first.
+- [x] (from WS-14.15) WS-14.16: remove publish_user_deleted from delete_user together with finalize.
+- [x] (from WS-14.15) WS-14.16: close the window between the store erase and anonymize, by erasing the local stores again inside the finalize transaction or by locking the users row first.
 - [ ] (from WS-14.15) Owner of src/solace_infrastructure/gdpr/erasure.py: erasure_store_failed logs str(error) for every service, and in the user service the erasure_complete line now comes before the last step (anonymize).
-- [ ] (from WS-14.15) WS-14.16 (replaces the earlier race item): erasing the stores again inside finalize is not enough. (1) finalize locks the users row first (FOR NO KEY UPDATE), erases user_preferences (with the RLS user set) and account_tokens again, then anonymises, all in one transaction. (2) The preferences and account token inserts read the live row in the same statement (INSERT ... SELECT ... FROM users WHERE id = $n AND deleted_at IS NULL FOR SHARE), because the foreign key's own lock does not wait for anonymize. assign_patient_to_clinician and the consent insert have the same short window.
+- [x] (from WS-14.15) WS-14.16 (replaces the earlier race item): erasing the stores again inside finalize is not enough. (1) finalize locks the users row first (FOR NO KEY UPDATE), erases user_preferences (with the RLS user set) and account_tokens again, then anonymises, all in one transaction. (2) The preferences and account token inserts read the live row in the same statement (INSERT ... SELECT ... FROM users WHERE id = $n AND deleted_at IS NULL FOR SHARE), because the foreign key's own lock does not wait for anonymize. assign_patient_to_clinician and the consent insert have the same short window.
 - [ ] (from WS-14.15) WS-14.17: keep the live-account check in record_consent when that method is rewritten.
 - [ ] (from WS-16.F2) WS-12.3 (lexicon): SI-END-IT-INTENT gives a false CRITICAL on an ordinary sentence (see concerns).
 - [ ] (from WS-16.F2) WS-16.5: /extract-symptoms returns the indicators but still raises no event, and returns none when no extractor is configured (main.py always configures one). The event quote and the step 1 summary that it planned to clean are already done here.
@@ -803,3 +803,26 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.9) The WS-12.9 rows in handoffs.md can be ticked: B-3 drain, raise on a higher level, conflict target and source='manual', record_publish_failure, hanging notification test, /send call deleted. acting_as_user is not needed, because escalations and event_outbox have no RLS.
 - [ ] (from WS-12.9) WS-12.10: pass turn_id to check_safety. Only then does the highest reading of a turn protect a repeated /check. A post_check has a memory of its own. Two different texts under one turn id keep the higher level.
 - [ ] (from WS-12.9) Owner of WS-12.7: many test ids of services/safety_service/tests/test_mvp_176_protective_factors.py hold the tested sentence, because their parametrize calls have no ids. Only the publisher stub of that file belongs to this task.
+- [ ] (from WS-14.13) WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12: call watch_late_consumer(runtime, erasure_group_id(<service>)) after the registration. Pass the plane's own service_name, or the Postgres outbox refuses every report. Register the stores before the subscription: a service without a store dead-letters the event for good.
+- [ ] (from WS-14.13) Same seven tasks: every deleter and purge_caches must be safe to repeat, and all of them together must end in 30 s. Store names use letters, digits and _ only; event_tables and caches are taken.
+- [ ] (from WS-14.13) WS-14.16: a service can report the same request twice, with lower counts the second time; the tracker must accept that. It also calls watch_late_consumer after its own subscription.
+- [ ] (from WS-14.13) WS-14.F3: a repeated erasure needs a user.deleted with a new event id, because the consumer skips an id it has processed.
+- [ ] (from WS-14.13) WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12: all stores, the event rows and the caches together now have 20 s per attempt, not 30 s. A deleter must await its I/O, and must be safe beside a second run of itself, because a deleter that was cut off can still run for a moment when the next part or attempt starts.
+- [ ] (from WS-14.13) WS-15.13 (memory): RedisCache.delete_user_cache must end within 3 s, or delete as it scans. Today a cut-off run erases nothing.
+- [ ] (from WS-14.13) WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12: all parts together have 20 s, but design each deleter to end within 3 s, because that is all it gets once an earlier part hangs. With 7 parts or more it is the equal share, under 3 s. Register a store that can be slow first, because the first part gets the most time.
+- [ ] (from WS-14.13) For the seven service tasks (WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12), when they test a deleter that hangs: asyncio.timeout cancels only once, so also assert that it did not expire, and put it outside pytest.raises(TimeoutError).
+- [x] (from WS-14.16) Closes (from WS-14.5) WS-14.16: user.created is deliberately not published; no service consumes it (accepted readiness ruling).
+- [x] (from WS-14.16) Closes (from WS-14.11) WS-14.16, three items: status and completed_at in one statement, also at insert; reason codes only; the status route checks the admin role itself.
+- [x] (from WS-14.16) Closes (from WS-14.15) WS-14.16, all items: publish_user_deleted removed; finalize locks the users row first and erases the late rows; the inserts of preferences, tokens, consent and assignments read the live account FOR SHARE.
+- [ ] (from WS-14.16) WS-05.14: add services/user-service/tests/test_mvp_357_user_event_contracts.py (text in the WS-14.16 brief) and remove the seven user__* producer entries from tests/contracts/expected_failures.yaml.
+- [ ] (from WS-14.16) WS-14.13 (landing): after the subscribe call in services/user-service/src/main.py, call watch_late_consumer(runtime, ERASURE_TRACKER_GROUP).
+- [ ] (from WS-14.16) WS-06.11 (landing): import Callable in src/solace_events/publisher.py (F821 at line 577 turns the lint gate red).
+- [ ] (from WS-14.16) WS-08.12: the oauth_accounts insert must read the live account FOR SHARE in the same statement, and oauth_accounts belongs in LATE_ROWS_SQL in postgres_repository.py. The erasure.py docstring it was to correct is already corrected.
+- [ ] (from WS-14.16) WS-14.17: keep 'except EntityNotFoundError' in record_consent and the SELECT ... FOR SHARE in the consent insert.
+- [ ] (from WS-14.16) WS-14.F3: publish again with the same correlation_id and a new event id; the tracker keeps the first completion. finalize cannot be used for the repeat, because it refuses a deleted account.
+- [ ] (from WS-14.16) WS-08.8: map USER_NOT_FOUND to 404 and DELETE_FAILED to 503, and return erasure_request_id on success; DELETE /users/me still answers 400 for every failure until then.
+- [ ] (from WS-14.16) WS-14.21: MFA on GET /api/v1/admin/erasure-requests/{request_id}.
+- [ ] (from WS-14.16) Landing: a boot of user-service from the built image, and a strict boot, have not been run.
+- [ ] (from WS-12.10) WS-12.11: get_escalation_manager in services/safety_service/src/api.py has no caller now; the brief does not name it, so I left it for the next owner of the file to remove.
+- [ ] (from WS-12.10) WS-10.4 owner: the client's fallback from level to crisis_level can be removed once this has landed.
+- [ ] (from WS-12.10) WS-10 owner of infrastructure/clients.py: get_crisis_resources sends the query parameter severity, but the endpoint reads level. It does no harm today, because the list is the same at every level.

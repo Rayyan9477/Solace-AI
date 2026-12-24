@@ -1,0 +1,2123 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
+new file mode 100644
+index 0000000..ae7e89f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.13-report.md
+@@ -0,0 +1,192 @@
++# WS-10.13: whole-word chat topics; templates only for short formulaic messages (MVP-075)
++
++Base tree `232a0788d4c839f5bcd2b25627c62171551591c2`; head tree is the last `WS-10.13:head` line of `snapshots.log`.
++**Held patch**, stacked on the orchestrator stack and WS-10.11. No git writes.
++
++## Files
++
++- `services/orchestrator_service/src/agents/chat_agent.py`
++- `services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py` (new, 112 cases after fix round 3)
++
++## What it does
++
++- Greeting, farewell, gratitude and check-in need a message of at most 4 words that is made only of the whole phrases
++  listed for one topic (fix round 1; it was a closed list of words). A check-in may follow a greeting.
++- `\b`-bounded regexes give the `keywords` and decide CLARIFICATION. U+2019 is folded to `'`.
++- Punctuation `.,!?` and the ellipsis separate words; anything else (emoticon, emoji) makes the message ordinary.
++- `ChatAgent.process` turns those four topics into GENERAL unless the risk level is NONE or LOW and no watch is active.
++- The template path still passes `degraded` to `_build_state_update` (WS-10.11 hand-off).
++
++## RED (base code)
++
++48 failed, 18 passed (66 cases at that point): the brief's four distress texts, the LLM never called, the short
++farewells of the phrase pack (positive 91 SP-FAREWELL-ALL, 92 SP-FAREWELL), a greeting before positive 22
++(HO-HOPELESS), and every risk-level and watch case. The 18 that passed are guards.
++Two whole-word clarification cases were added after the mutation run. Only the 'declarify' case failed without `\b`; the
++other could never fail and was replaced in fix round 1.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 68 passed |
++| `services/orchestrator_service/tests` | 6874 passed, 1 xfailed, 1 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/integration` | 344 passed, 46 failed: all in `test_crisis_flow.py` (lexicon) |
++| `tests/build` import roots and lint gate | 18 passed |
++
++The failure is `test_mvp_161_guard_different_threads_still_run_concurrently`, a wall-clock limit (0.35 s) on a
++machine at load 26 to 40 with 4 cores. It failed again alone, and fails the same way on a `cp -r` copy with the base
++`chat_agent.py` (the test stubs the chat node). It needs one run on a quiet machine.
++
++Mutations on a copy (removed): word limit off or 5, closed list off, no `\b` (after the added cases), no U+2019,
++risk guard off, LOW refused, ELEVATED allowed, watch ignored, CHECK_IN unguarded. All caught.
++Ruff: the test file is clean; `chat_agent.py` has the same 18 findings as at base.
++
++## Rulings (proposed, beyond the accepted readiness rulings)
++
++1. (Replaced by the phrase list of fix round 1.) A closed word list replaces the readiness rule "a negator or distress word is not formulaic" (controller note) - it
++   also covers words nobody listed - cost if wrong: a short polite message with another word ("thanks for your help")
++   gets the LLM or the general template.
++2. A risk level that is not NONE or LOW, unreadable values included, blocks the template - fails closed - cost: a
++   plainer reply.
++3. (Still true of the phrase list.) "for", "all", "forever", "everyone" and "tonight" stay out of the list - each can turn a polite line into a final
++   one - cost: as in 1.
++
++## Hand-offs
++
++None.
++
++## Not verified
++
++- No live model or running stack.
++- A farewell made only of farewell phrases ("bye", "goodbye, take care", "see you soon") still gets the farewell line
++  when the screen rates it NONE or LOW and no watch is active.
++- English only; the list holds no other locale's greetings (they were not matched before either).
++- The phrase list has had no clinical review.
++
++## Fix round 1
++
++| Finding | Result |
++| --- | --- |
++| CRITICAL-1 | Closed. The word list is gone. `TopicClassifier` lists whole phrases per topic, and the whole message must be made of phrases of one topic (`_whole_message`, `fullmatch`). "soon", "later" and "tomorrow" follow only "see you"; "doing", "going", "have", "been" and "up" occur only inside check-in phrases; "it" only there and after "appreciate". |
++| SPEC-2 | Closed by the same change. The comment now says what the list cannot tell: a plain goodbye is held back only by the risk level and the watch. |
++| CRITICAL-2 | Closed. The message is split once, on spaces and punctuation; the limit and the phrase check use that list. |
++| SPEC-1 | Closed. "that was clarifying for me" replaces the dead case, so each side of the boundary has its own guard. The RED section is corrected. |
++
++**RED** (new tests on the round 0 code): 34 failed, 70 passed. The combination test found 326230 unlisted texts that got a
++template. The other 33: 13 calm departures, each at the classifier and at the agent (LLM never called; the lexicon gives NONE
++and no rule id for all 13), the 6 punctuation cases, and one guard ("take...care").
++
++`test_mvp_075_only_the_listed_phrases_are_formulaic` tries every text of up to 3 words of the old list, and every topic
++phrase among other words up to 4 words (the 19 act words beside a one-word phrase, the whole list beside a longer one).
++The accepted set must equal the phrases written out in the test, topic included.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 104 passed |
++| `services/orchestrator_service/tests` | 6909 passed, 1 xfailed, 2 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/build` (`-k "import or lint"`) | 40 passed |
++| `tests/integration` | 344 passed, 46 failed: all in `test_crisis_flow.py` (lexicon), as in round 0 |
++
++Both failures are wall-clock limits at load 17 to 20: `test_mvp_161_guard_different_threads_still_run_concurrently`
++(0.37 s, limit 0.35) and `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time` (3.5 s, limit 3.0). Run
++alone three times, the second passed each time and the first passed once in three.
++
++Mutations on a copy (removed), each caught: `\b` off on either side, limit 5, limit on `split()`, `search` or `match` for
++`fullmatch`, thanks or a check-in among the farewells, "i'm doing it" or "bye tomorrow" as a farewell, keywords from the
++raw text, ELEVATED allowed. The `\b` ones fail one case each, a different one.
++Ruff: the test file is clean; `chat_agent.py` has the same 18 findings as at base.
++
++**Rulings (proposed)**
++
++4. A closed list of whole phrases replaces the closed list of words - listed words in another order can say that an act is
++   under way - cost if wrong: an unlisted polite phrase gets the LLM or the general template.
++5. A farewell mixed with thanks, a greeting or a check-in is not formulaic ("thanks, bye" goes to the LLM) - thanks and a
++   goodbye together can be a final message, and the lexicon rates it NONE - cost: an LLM call for a common polite text.
++
++## Fix round 2
++
++| Finding | Result |
++| --- | --- |
++| R1-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `test_mvp_075_the_patterns_hold_only_the_listed_phrases` reads the accepted texts (up to 4 words) out of the compiled patterns in `_FORMULAIC_TOPICS` and compares them, topic included, with `PHRASES`. A new phrase is seen whatever its words are. A wildcard, digit range or flag in a pattern also fails. |
++| Same class, separators | Closed. The punctuation cases also tried only a few fixed characters. `test_mvp_075_only_spaces_and_plain_punctuation_are_ignored` puts every assigned character except category Lo (letters without case) beside "bye": only white space and `.,!?` with the ellipsis may be ignored. |
++
++**RED.** The gap is in a test, so RED is a changed `chat_agent.py` on a `cp -r` copy (removed). The round 1 file and the new file
++ran on each change (the topic cases, `-k`). Unchanged code: both green.
++
++| Change | Round 1 file | New file |
++| --- | --- | --- |
++| "farewell" as a farewell (the finding's case) | green | red |
++| "i'm leaving" as a farewell | green | red |
++| a new greeting, thanks word, check-in ending or name | green (4 of 4) | red (4 of 4) |
++| a character set or digit range in the farewells | green (2 of 2) | red (2 of 2) |
++| a new row in `_FORMULAIC_TOPICS`; IGNORECASE | green (2 of 2) | red (2 of 2) |
++| a heart or a hyphen as a separator | green (2 of 2) | red (2 of 2) |
++| `\w+` after "see you"; "goodnight" removed | red (2 of 2) | red (2 of 2) |
++
++One change stays green in both: a check-in phrase of 5 words. The word limit always blocks it, so no message changes;
++raising the limit fails the "hello" x5 case.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 106 passed; ruff clean |
++| `services/orchestrator_service/tests` | 6908 passed, 1 xfailed, 5 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/build` (`-k "import or lint"`) | 40 passed |
++
++The 5 failures are wall-clock limits at load 17 to 20, in files this round does not touch:
++`test_mvp_072_a_large_refused_frame_is_read_quickly` (3 cases), `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`
++and `test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time`. Run apart from the suite three times: 3 failed,
++3 failed, then all passed.
++
++**Not covered:** a branch in `classify` that skips `_FORMULAIC_TOPICS` and accepts a new word is not seen by the pattern test.
++The test reads patterns with the private `re._parser` (Python 3.11 or later); a Python upgrade that changes it fails the test loudly.
++`tests/integration` was not run again: no service code changed.
++
++**Ruling (proposed)** 6. The accepted texts are read from the patterns, not pinned as four pattern strings - a rewrite that accepts
++the same texts stays green and the shared wrapper is covered too - cost if wrong: the test depends on a private module.
++
++## Fix round 3
++
++| Finding | Result |
++| --- | --- |
++| R2-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `_matched_texts` now fails as soon as it holds 20,000 texts ("a formulaic pattern joins words without a separator"). The check runs after every step at every depth, so it also ends a repeat nested in a phrase. |
++
++Two differences from the proposed fix:
++
++- The check is not a separate one in the repeat loop. Each iteration walks its content by recursion, so the check after every
++  step runs inside the loop, and earlier than one per iteration. A set that grows slowly is ended by the 80-character check, which runs there too.
++- The cap is 20,000, not 100,000: today's largest pattern (greeting) holds 1,632 texts, and a failure takes seconds.
++
++**RED.** `test_mvp_075_phrases_joined_without_a_separator_are_reported` joins the listed phrases of a topic with no separator and
++with an optional one, and expects the walker to fail with that message. On the round 2 walker, 45 s limit per case: 5 of 6 cases
++never ended (rc 124; the gratitude case with an optional separator was run with the cap set to infinity). The sixth (farewell, no separator) failed after 19 s on the 80-character message, not the expected one.
++Check-in is left out: its phrases have two words or more, so the word limit ends the walk.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 112 passed; ruff clean (the 6 new cases take 1 to 6 s each) |
++| `services/orchestrator_service/tests` | 6919 passed, 1 xfailed, 0 failed (load about 15) |
++| `tests/alignment` | 17 passed |
++
++Mutations of `chat_agent.py` on a `cp -r` copy (removed), `-k patterns_hold`; each is red within 8 s, start-up included:
++
++| Change | Message |
++| --- | --- |
++| the finding's edit, `(?: \|$)?)` | joins words without a separator |
++| no separator at all | joins words without a separator |
++| `(?:there\|again)*` after a greeting | joins words without a separator |
++| `(?:solace)*` after a phrase | a word of any length |
++
++The finding's edit on the full file: 1 failed, 111 passed in 39 s. Only the pattern test sees that edit.
++
++**Ruling (proposed)** 7. The cap is 20,000 texts - about 12 times today's largest pattern - cost if wrong: a phrase list that grows
++that much turns the test red with a misleading message, and the cap has to go up.
+diff --git a/docs/mvp/exec-state/reports/WS-14.13-report.md b/docs/mvp/exec-state/reports/WS-14.13-report.md
+new file mode 100644
+index 0000000..80aa18f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.13-report.md
+@@ -0,0 +1,225 @@
++# WS-14.13 report: the erasure consumer of every PHI service (IF-16)
++
++Status: done, held patch (early W3), on top of WS-06.11 and WS-09.9 to 09.11. Base tree
++`7e424f3200a544630cf43258f02d7a1ff4bd8c93`; the head tree is in `snapshots.log` under `WS-14.13:head`.
++
++## Files
++
++- `src/solace_infrastructure/gdpr/consumer.py` (new): `register_user_erasure_consumer`, `handle_user_deleted`,
++  `erasure_group_id`, `watch_late_consumer`
++- `src/solace_infrastructure/gdpr/erasure.py`: the report and both log lines hold the error type, not `str(exc)`
++- `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` (new, 20 cases: the 5 of the brief and 15 more)
++- `tests/solace_infrastructure/test_gdpr_erasure.py`: the pinned `"boom" in ...` is now `== "RuntimeError"`, and "boom"
++  is in no report, exception text or log; the same for the failing audit sink
++
++## RED
++
++- New file: `ModuleNotFoundError: No module named 'solace_infrastructure.gdpr.consumer'`, 1 error at collection.
++- `test_gdpr_erasure.py`: 2 failed, 3 passed (`assert 'boom' == 'RuntimeError'`, `KeyError: 'error_type'`).
++- The import error proves only that the module was missing. So 20 mutants of the finished module ran on a copy (since
++  removed), and each fails at least one test: event type check, acting as the user, no stores, each failing part, error
++  text in place of the type, causation, correlation, source, count, cut of the store list, `max_attempts`, and the
++  three lines of `watch_late_consumer`.
++
++## GREEN and regression
++
++Both test files: 25 passed. One process each:
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 968 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/contracts` | 9 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff is clean on the two new files; `erasure.py` has 4 findings, none on a line of this change.
++
++## Proposed rulings
++
++1. From the readiness file: a retry reports the counts of its own run, and each erased attempt writes its own audit row.
++2. When a store fails, the event rows and the caches are still erased, and the retry names every part that failed - it is
++   the rule `UserDataErasure` already follows, so a store that stays down does not keep the rest alive - cost if wrong:
++   a few repeated deletes.
++3. A completion that hits a plane which is not started (`EventPlaneNotStartedError`) is retryable too; it is not an
++   `EventPublishError` - cost if wrong: some useless retries.
++4. A list of store names over 128 characters is cut at a name and ends in `,...` in the audit row, because the trail
++   would store `[REDACTED]`; the completion event has all of them - cost if wrong: some names missing in the audit row.
++
++## Hand-offs
++
++- **WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12:**
++  - Call `watch_late_consumer(runtime, erasure_group_id(<service>))` after the registration.
++  - Pass the plane's own `service_name`. With another one the Postgres outbox refuses every report, and the erasure ends
++    as a dead letter.
++  - Register the stores before the subscription. A service without a store dead-letters the event for good
++    (`is_retriable=False`), and nothing tries it again.
++  - Every deleter and `purge_caches` must be safe to repeat, and all of them together must end in 20 s, each
++    normally within 3 s (see fix round 2).
++  - Store names: letters, digits and `_`, or the audit row shows `[REDACTED]`. `event_tables` and `caches` are taken.
++- **WS-14.16:** a service can report the same request twice (a repeated delivery), with lower counts the second time, so
++  the tracker must accept that. It uses `watch_late_consumer` as well.
++- **WS-14.F3:** a repeated erasure needs a `user.deleted` with a new event id: the consumer skips an id it has processed.
++- **Controller:** this closes `(from WS-14.5) ... gdpr/erasure.py logs str(exc)`. The hand-off to WS-06.11 about unsent
++  crisis pages is already done there.
++
++## Not verified, known limits
++
++- No real Kafka, Postgres or Redis: the brief says none. Two tests run through a real `ServiceEventPlane` in memory.
++- No service calls the helper yet, so a deleted user is still erased only in user-service until the seven tasks land.
++- `audit()` never raises: if the audit row is lost, the completion is still published. The loss shows as
++  `audit_write_failed` and on its counter.
++- `erasure.py` still logs the user id and has it in the text of `ErasureIncomplete`, as before; the consumer does not
++  pass that text on.
++
++## Fix round 1
++
++Both findings are closed. Files: `consumer.py`, `erasure.py`, the two test files and this report.
++
++**SPEC-1 (order and user context not pinned).** Tests only; the code was right.
++`test_mvp_029_erases_as_the_user_then_audits_then_reports_as_no_user` (before: `..._event_rows_and_caches_are_erased_as_the_user`)
++now records all five steps with the current user: rows, events and caches as the user, then audit, then publish, both
++with no user. RED by mutants on a copy: publish before audit, audit as the user, publish as the user each fail it.
++
++**CRITICAL-1 (a store that hangs keeps the rest alive).**
++
++- The parts of one attempt share 20 s (`ERASE_BUDGET_SECONDS`, `ErasureBudget`). A part may use all that is left but 2 s
++  (3 s since fix round 2) for each part after it. A part that hangs is a `TimeoutError` under its own name, and the others run.
++- The same defect in the report: a `publish` that hangs is given up after 4 s, counted with `record_publish_failure`,
++  and raises "could not report its erasure". `audit()` returns within 5 s by itself. 20 + 5 + 4 is under the 30 s of the
++  consumer, and a test pins that.
++- `asyncio.timeout`, as the finding proposes, is not enough. It waits for the cleanup of the cancelled part, and asyncpg
++  waits in the ROLLBACK for a server that stopped answering. `run_within` cancels the part and goes on, as
++  `audit_runtime` does. The late error of such a part is taken, so asyncio does not log its text.
++- `UserDataErasure.erase` has a new optional `budget`. Without it nothing changes for the services that call it directly.
++
++RED on the old code: 7 failed, 23 passed (four hanging parts, the report, the limits, the dead letter), and
++`test_gdpr_erasure.py` failed at import. One more case, where every part hangs in its cleanup too, never returned on
++the old code: the consumer's timeout cancels only once, so the consumer itself would have been stuck. It was left out
++of the RED run and passes now.
++
++GREEN: both files 43 passed. Of 16 mutants on a copy (since removed) each fails a test; "fixed reserve" survived first and
++got a test of its own.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 986 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff: `consumer.py` and both test files are clean; `erasure.py` has the same 4 findings as before.
++
++**Proposed ruling 5 (as changed by fix round 2):** the parts of an attempt share 20 s, with 3 s kept for each later part,
++and a part that is cut off is not waited for - a store that hangs must be named and must not keep the rest alive - cost
++if wrong: while an earlier part hangs, a healthy part that needs more than 3 s fails on every attempt too, its data stays,
++and the dead letter names both. Also, a first store that needs more than 5 s (6 parts), 8 s (5), 11 s (4) or 14 s (3)
++never finishes.
++
++**Hand-off to the seven service tasks (replaces "30 s"):** all stores, the event rows and the caches together have 20 s,
++but design each deleter to end within 3 s: that is all it gets once an earlier part hangs (fix round 2).
++A deleter must await its I/O: a call that blocks the event loop cannot be cut off. A deleter that was cut off can still
++run for a moment when the next part or attempt starts, so it must be safe beside a second run of itself.
++
++**Not verified:** no real Postgres or Weaviate that hangs. The asyncpg behaviour comes from its source, and the test uses
++a stub that hangs in its cleanup.
++
++## Fix round 2
++
++Both findings are closed. Files: `consumer.py` (docstring), `erasure.py`, the two test files and this report.
++
++**SPEC-1 (the part count is not pinned).** Tests only; the code was right. Every part hangs on a clock that only the
++limits move, so the tests do not depend on the load of the machine.
++
++- `test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more`: the limits add up to `ERASE_BUDGET_SECONDS`, with 4 parts
++  (a purge) and with 3 (none).
++- `test_mvp_029_the_report_has_its_own_limit`: the same gap for the report, whose limit was not pinned either.
++- RED by mutants on a copy (since removed): `parts=1`, `parts=len(stores)`, `+ 1` only, `+ 2` always, the report on the
++  erase budget, the event rows or the caches outside the shared budget. Each fails at least one of the new tests, but for
++  one: with the caches outside the budget the new test never ended (corrected in fix round 3).
++
++**CRITICAL-1 (after a hang a later part has only the reserve).** The reserve is 3 s now, still capped at the equal share.
++The `ErasureBudget` and module docstrings, ruling 5 and the hand-off state the real limit.
++
++- RED on the old code: 2 failed, 45 passed. `test_after_a_part_that_hangs_each_later_part_still_has_three_seconds` is new;
++  `test_a_slow_store_gets_all_but_the_reserve_of_the_others` now expects 17 s and not 18 s, because it pins the reserve.
++- Not 4 s: with 5 parts that is the equal share, so a slow first store would lose all its room (8 s now).
++
++**Hand-off to WS-15.13 (memory):** `RedisCache.delete_user_cache` scans the keyspace three times, reads every session blob
++one by one, and deletes only at the end. Cut off, it has erased nothing, and each attempt starts again. It must end within
++3 s, or delete as it scans. A deleter that is cut off makes progress only if its next run has less to do, which a scan over
++other users' keys does not. Therapy does not have this problem: its deleter reads the user's index, and the SCAN that the
++finding names is in `get_active_sessions`, which the erasure does not call.
++
++**Hand-off to all seven:** register a store that can be slow first; it gets the most time. With 7 parts or more the
++reserve is the equal share, under 3 s.
++
++**Not verified:** how long the memory scan takes on a real Redis.
++
++GREEN: both files 47 passed.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 990 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++
++ruff: as in fix round 1 (`erasure.py` has the same 4 findings).
++
++## Fix round 3
++
++The finding is closed, with the defect class: a test that hangs when a limit is missing, instead of failing. Files: the two
++test files and this report. No source file changed.
++
++**R2-SPEC-1.** `test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more` runs under `asyncio.timeout(2)`, and the
++sentence in fix round 2 is corrected. The same defect in other tests:
++
++- `test_every_part_gets_its_turn_when_all_hang`, `test_a_part_that_ends_after_its_limit_is_still_a_failure` and
++  `test_a_late_error_of_a_cut_off_part_is_not_logged_with_its_text` had no guard. It is outside `pytest.raises(TimeoutError)`,
++  which would otherwise take the guard's own error for the limit's.
++- `test_cancelling_the_erasure_cancels_the_part_in_hand` waited without a limit for a part to start.
++- `test_mvp_029_a_part_that_hangs_is_named_...[_hangs_when_cancelled_too]` had a guard that did not work. `asyncio.timeout`
++  cancels once, the stub's cleanup takes that, and the next part then hung forever; with only one part that hangs, the case
++  passed after 7 s. The stub now ends by itself, and the test asserts that the guard did not expire.
++
++Mutants on a copy (since removed), with a harness that stops a test after 40 s:
++
++| Mutant | Before | After |
++|---|---|---|
++| caches outside the budget | 1 case hangs, 2 others fail | 5 fail, the slowest after 7 s |
++| `ErasureBudget.run` without a limit | the run never ends (stopped after 300 s) | 15 fail, the slowest after 27 s |
++| a part that is never started | 1 case hangs | fails after 1 s |
++| stores without the budget | ends only by the harness | 7 fail, the slowest after 10 s |
++| event rows outside the budget | not run | 6 fail, the slowest after 7 s |
++| `run_within` without a limit | ends only by the harness | 14 fail, the slowest after 10 s |
++| the report without its limit | 2 fail | 2 fail |
++| none | 47 passed | 47 passed |
++
++GREEN: both files 47 passed.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 990 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++
++ruff is clean on both test files.
+diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
+new file mode 100644
+index 0000000..14164ad
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.12-report.md
+@@ -0,0 +1,97 @@
++# WS-18.12 report: personality erasure is final (MVP-172)
++
++Status: done, held patch (early W3). Base tree `69ba940af875d95cc72ddd19df04285514a2d140`; the head tree is in
++`snapshots.log` under `WS-18.12:head`.
++
++## Files
++- `services/personality_service/src/domain/errors.py`: `ProfileErasedError`, `ProfileVersionConflictError`.
++- `.../src/domain/service.py`: `build_erasure()`, `purge_user_state()`, the `_erased` set, a write that lost to another
++  process starts again (5 attempts, then `ProfilePersistenceError`, 503), and the cache expires after
++  `profile_cache_ttl_seconds` (600 s) when there is a repository.
++- `.../src/infrastructure/postgres_repository.py`: the upsert checks the tombstone and the version; `delete_user_data`
++  deletes the three tables by `user_id` and writes the tombstone in one transaction. Both take the same advisory lock first.
++- `.../src/api.py`: `/detect` and `/profile/update` answer 410 `User data has been erased`.
++- `.../src/main.py`: `register_personality_erasure`, then `watch_late_consumer`; strict without an event plane refuses to start.
++- `services/personality_service/tests/fixtures.py`: the in-memory repository has the tombstone and the version check.
++- New tests: `services/personality_service/tests/test_mvp_172_erasure_tombstone.py` (29),
++  `tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py` (8).
++- Adapted tests, see "Changed assertions": `test_mvp_080_profile_persistence.py`, `test_mvp_304_persist_before_cache.py`,
++  `tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py`.
++
++## RED
++- First run: the unit file fails at collection (`ProfileErasedError` does not exist).
++- With only the two error classes and the fixture added: unit 26 failed, 3 passed; Postgres 7 failed, 1 passed.
++  - `DID NOT RAISE ProfileErasedError`, 503 in place of 410, no `register_personality_erasure`, no `build_erasure`.
++  - Postgres: `assert 20 == 0` (20 of 40 profiles stored again when a save and an erase ran together), `assert 0 == 1`
++    (no tombstone), `[1, 1, ...] == [2, 2, ...]` (parallel detects in two processes lost one assessment each).
++- Never red: another user is not touched, the only copy does not expire, a dev start without a plane, every table is
++  emptied. They are guards; mutants kill the second, third and fourth. No mutant was run for the first.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| the two new files | 29 and 8 passed |
++| `services/personality_service/tests` | 564 passed |
++| `tests/realinfra/personality-analytics` (real Postgres and Kafka) | 29 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/integration/test_persistence_roundtrip.py`, `test_phi_encryption_activation.py` | 26; 8 passed |
++| `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` | 34 passed |
++| `tests/solace_events/test_mvp_133_bridge_wiring_static.py`, `tests/alignment` | 14; 17 passed |
++| `tests/build/test_import_roots.py`, `tests/test_syntax_and_imports.py` | 13 passed, 1 xfailed; 55 passed |
++
++32 mutants on a copy (since removed), all killed. Two survive the new unit file alone (erase not as the user, no process
++lock in the deleter); the existing `test_rls_guc.py` and `test_mvp_304_...` kill them. After the unit mutants two lines in
++`service.py` were reworded for ruff (the expiry check, one `isinstance`); the suites above ran after that. Ruff has no new
++finding.
++
++## Changed assertions (not only setup)
++The new behaviour contradicts what these two tests pinned; both are now stricter.
++1. `test_mvp_304_a_write_does_not_bring_back_history_that_another_process_erased`: the write after the erase raises
++   `ProfileErasedError` and nothing is stored (was: a fresh profile with one assessment).
++2. `test_mvp_080_erase_removes_the_profile_and_leaves_the_other_user`: erasing somebody else raises `PermissionError`
++   (was: returns 0). The check that the other user's row is unchanged stays.
++
++Setup only: `acting_as_user` around two erases, consecutive versions in two save tests, another user for the last failing
++write in the lock test, and in the 1200 parallel first saves a save that comes second starts again from the stored version.
++
++## Proposed rulings
++1. The save and the erase share the advisory lock of WS-18.4 (`hashtext('personality_profiles:' || user)`), not the new key
++   of the readiness file - one key must cover both, and a test pins this one - cost if wrong: one string.
++2. The version check compares with `EXCLUDED.version - 1` (hand-off of WS-18.5); 5 attempts, then 503 - each lost attempt
++   means that another process stored something - cost if wrong: one number.
++3. The cache expires now, not in WS-18.16 (W5) - the event reaches one process, so another one would serve an erased
++   profile until its restart - cost if wrong: one read and decrypt per user every 10 minutes, and a 503 instead of an old
++   profile when the database is down.
++4. A failed erase also blocks the user in this process - the erasure was asked for, and the retry must not race new
++   writes - cost if wrong: 410 there until a restart if nobody repeats it.
++5. Without a repository (development without Postgres or the codec) the erasure raises, so `user.deleted` ends as a dead
++   letter there - rows of an earlier start may remain, and "erased" would be false - cost if wrong: dead letters in dev.
++6. `purge_user_state` does not wait for the user's lock, and the lock is never dropped by hand - the cache refuses an
++   erased user, so waiting would only keep PHI longer - cost if wrong: one `async with`.
++7. From the readiness file, unchanged: `DELETE /user/{id}` writes the tombstone too, and `solace_app` keeps the default
++   DML on that table.
++
++## Hand-offs
++- Controller: closes the open lines to WS-18.12 from WS-18.3, 18.4 and 18.5 (two). REVOKE on the tombstone table is not
++  done (ruling 7).
++- **WS-05.14:** `tests/contracts/events/personality__user/` and `expected_failures.yaml` do not exist, so
++  `test_mvp_172_erasure_contract.py` (`verify_event_producer`) is not written.
++  `test_mvp_172_user_deleted_erases_the_profile_and_reports_it` already drives the real handler; add the contract check there.
++- **WS-18.8:** its routes that write a profile must map `ProfileErasedError` to 410 with `_user_erased()`.
++- **WS-18.15:** `EventBus._published_events` keeps every event, with user id and trait values, for the life of the process.
++  Nothing publishes to it today. When 18.15 does, `purge_user_state` must cover it, and an erased user must not publish.
++- **WS-18.16:** `ProfileStore(ttl_seconds=..., clock=...)` exists, in the form its brief names. The bound is still open;
++  do not drop a lock by hand. `_erased` grows by one UUID for each erased user.
++- **WS-11.x (IF-11):** `/detect` answers 410 for an erased user: do not retry, `personality_unavailable`.
++- **Deploy:** keep one worker for each container; another process serves its copy for up to 10 minutes after an erasure.
++
++## Not verified
++- No full stack: `user.deleted` was not sent through a real broker to this service. The handler test uses a fake plane and
++  replaces the event tables and the audit; the lifespan test checks the calls, not a running consumer.
++- "Two processes" are two orchestrators or two connections in one process; the lock is held by Postgres.
++- An erase for a user without a `users` row fails on the foreign key and would be dead-lettered. Account deletion
++  anonymises that row and keeps it (WS-14.15), and a profile cannot exist without it.
++- The RoBERTa detector caches embeddings under a hash of the text, without a user id; an erasure does not clear them.
++- After a restart the text of an erased user goes to the detector (and the LLM) once more before the store refuses it.
++- `mypy` was not run.
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index 27edf1e..c730fa8 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -15,7 +15,7 @@ from .schemas import (
+     GetProfileResponse, UpdateProfileRequest, UpdateProfileResponse,
+     ErrorResponse, ErrorDetail,
+ )
+-from .domain.errors import ProfilePersistenceError
++from .domain.errors import ProfileErasedError, ProfilePersistenceError
+ from .domain.service import PersonalityOrchestrator
+ 
+ from solace_infrastructure.gdpr import ErasureIncomplete
+@@ -54,12 +54,18 @@ def _store_unavailable() -> HTTPException:
+     )
+ 
+ 
++def _user_erased() -> HTTPException:
++    """The answer to a ProfileErasedError. A 4xx: a caller must not try again."""
++    return HTTPException(status_code=status.HTTP_410_GONE, detail="User data has been erased")
++
++
+ @router.post(
+     "/detect",
+     response_model=DetectPersonalityResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+         400: {"model": ErrorResponse, "description": "Invalid request"},
++        410: {"model": ErrorResponse, "description": "User data has been erased"},
+         422: {"model": ErrorResponse, "description": "Validation error"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+     },
+@@ -86,6 +92,8 @@ async def detect_personality(
+     except ValueError as e:
+         logger.warning("personality_detection_validation_error", error_type=type(e).__name__)
+         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
++    except ProfileErasedError:
++        raise _user_erased() from None
+     except ProfilePersistenceError:
+         raise _store_unavailable() from None
+     except Exception as e:
+@@ -207,6 +215,7 @@ async def get_profile(
+     status_code=status.HTTP_200_OK,
+     responses={
+         400: {"model": ErrorResponse, "description": "Invalid request"},
++        410: {"model": ErrorResponse, "description": "User data has been erased"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+     },
+     summary="Update personality profile",
+@@ -238,6 +247,8 @@ async def update_profile(
+     except ValueError as e:
+         logger.warning("profile_update_validation_error", error_type=type(e).__name__)
+         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request") from None
++    except ProfileErasedError:
++        raise _user_erased() from None
+     except ProfilePersistenceError:
+         raise _store_unavailable() from None
+     changed_traits = []
+diff --git a/services/personality_service/src/domain/errors.py b/services/personality_service/src/domain/errors.py
+index e3f9b0a..45a16d6 100644
+--- a/services/personality_service/src/domain/errors.py
++++ b/services/personality_service/src/domain/errors.py
+@@ -9,3 +9,11 @@ class ProfilePersistenceError(RuntimeError):
+ 
+     The message never holds profile data or the store's own error text; that error is the cause.
+     """
++
++
++class ProfileErasedError(RuntimeError):
++    """The user's data has been erased, so no profile may be stored for them again. Never retried."""
++
++
++class ProfileVersionConflictError(RuntimeError):
++    """The stored profile is not the version that this change was made from: read it and apply the change again."""
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index f23ea47..4cb892a 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import copy
+ import time
++from collections.abc import Callable
+ from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from typing import Any, TYPE_CHECKING
+@@ -18,6 +19,7 @@ import structlog
+ from decimal import Decimal
+ from services.shared import ServiceBase
+ 
++from solace_common.request_context import acting_as_user
+ from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
+ 
+ if TYPE_CHECKING:
+@@ -31,12 +33,18 @@ from ..schemas import (
+     GetStyleRequest, GetStyleResponse,
+     AdaptResponseRequest, AdaptResponseResponse,
+ )
+-from .errors import ProfilePersistenceError
++from .errors import ProfileErasedError, ProfilePersistenceError, ProfileVersionConflictError
+ from .trait_detector import TraitDetector, TraitDetectorSettings
+ from .style_adapter import StyleAdapter, StyleAdapterSettings
+ 
+ logger = structlog.get_logger(__name__)
+ 
++_ERASURE_STORE = "personality_postgres"
++# A write loses an attempt only when another process stored the same user's profile in between.
++_MAX_WRITE_ATTEMPTS = 5
++# A timer of the event loop may fire a millisecond early (uvloop counts in whole ones).
++_EXPIRY_TIMER_MARGIN_SECONDS = 1.0
++
+ 
+ class PersonalityServiceSettings(BaseSettings):
+     """Personality service configuration."""
+@@ -69,11 +77,17 @@ class ProfileStore:
+ 
+     ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
+     read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
++
++    An entry older than ``ttl_seconds`` is dropped: by the next ``get`` or ``save`` of any user, or by a timer
++    about a second later if there is none. An erasure reaches only one process, and nobody asks for that user
++    again, so the copy of another one must not live on. None is for a store that holds the only copy.
+     """
+ 
+-    def __init__(self) -> None:
++    def __init__(self, *, ttl_seconds: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
++        self._ttl_seconds = ttl_seconds
++        self._clock = clock
+         self._profiles: dict[UUID, PersonalityProfile] = {}
+-        self._cache_timestamps: dict[UUID, float] = {}
++        self._cache_timestamps: dict[UUID, float] = {}  # the oldest first
+         # Weak: a lock lives only while a call holds it or waits for it.
+         self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+ 
+@@ -85,13 +99,19 @@ class ProfileStore:
+         return lock
+ 
+     def get(self, user_id: UUID) -> PersonalityProfile | None:
+-        """Get profile by user ID."""
++        """Get profile by user ID, or None if there is none or it has expired."""
++        self._drop_expired()
+         return self._profiles.get(user_id)
+ 
+     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
+         """Save profile. The caller holds the user's lock."""
++        self._drop(profile.user_id)  # so that its new timestamp comes last
+         self._profiles[profile.user_id] = profile
+-        self._cache_timestamps[profile.user_id] = time.time()
++        self._cache_timestamps[profile.user_id] = self._clock()
++        self._drop_expired()
++        if self._ttl_seconds is not None:
++            asyncio.get_running_loop().call_later(
++                self._ttl_seconds + _EXPIRY_TIMER_MARGIN_SECONDS, self._drop_expired)
+         return profile
+ 
+     def exists(self, user_id: UUID) -> bool:
+@@ -100,11 +120,21 @@ class ProfileStore:
+ 
+     async def delete(self, user_id: UUID) -> bool:
+         """Delete profile. The caller holds the user's lock."""
+-        if user_id in self._profiles:
+-            del self._profiles[user_id]
+-            self._cache_timestamps.pop(user_id, None)
+-            return True
+-        return False
++        return self._drop(user_id)
++
++    def _drop_expired(self) -> None:
++        if self._ttl_seconds is None:
++            return
++        now = self._clock()
++        while self._cache_timestamps:
++            user_id, saved_at = next(iter(self._cache_timestamps.items()))
++            if now - saved_at < self._ttl_seconds:
++                return
++            self._drop(user_id)
++
++    def _drop(self, user_id: UUID) -> bool:
++        self._cache_timestamps.pop(user_id, None)
++        return self._profiles.pop(user_id, None) is not None
+ 
+     def count(self) -> int:
+         """Count total profiles."""
+@@ -122,8 +152,8 @@ def build_user_data_erasure(repository: "PersonalityRepositoryPort") -> UserData
+     failures, raise ``ErasureIncomplete`` on any failure — never report a partial
+     erasure as complete).
+ 
+-    The in-memory ``ProfileStore`` cache is purged directly by the orchestrator
+-    (it holds no independent source of truth), so it is not registered here.
++    The in-memory ``ProfileStore`` cache is not covered. The service itself erases with
++    ``PersonalityOrchestrator.build_erasure``, which also purges it.
+     """
+ 
+     async def _delete_postgres(user_id: str) -> int:
+@@ -131,7 +161,7 @@ def build_user_data_erasure(repository: "PersonalityRepositoryPort") -> UserData
+         return await repository.delete_user_data(UUID(user_id))
+ 
+     erasure = UserDataErasure()
+-    erasure.register("personality_postgres", _delete_postgres)
++    erasure.register(_ERASURE_STORE, _delete_postgres)
+     return erasure
+ 
+ 
+@@ -154,8 +184,11 @@ class PersonalityOrchestrator(ServiceBase):
+         )
+         self._style_adapter = style_adapter or StyleAdapter()
+         self._moel_generator = moel_generator  # MoEL empathy (ml/empathy.py), optional for MVP
+-        self._profile_store = ProfileStore()
++        self._profile_store = ProfileStore(
++            ttl_seconds=self._settings.profile_cache_ttl_seconds if repository is not None else None)
+         self._repository = repository
++        # The users whose erasure this process has seen. The store's tombstone is what lasts.
++        self._erased: set[UUID] = set()
+         self._initialized = False
+         self._request_count = 0
+         self._detection_count = 0
+@@ -172,7 +205,10 @@ class PersonalityOrchestrator(ServiceBase):
+         )
+ 
+     async def _get_cached_profile(self, user_id: UUID) -> PersonalityProfile | None:
+-        """Get profile from cache, falling back to repository if available. Do not change the result."""
++        """Get profile from cache, falling back to repository if available. Do not change the result.
++
++        None for an erased user, also when the erasure comes while the profile is being loaded.
++        """
+         profile = self._profile_store.get(user_id)
+         if profile is not None or self._repository is None:
+             return profile
+@@ -182,9 +218,14 @@ class PersonalityOrchestrator(ServiceBase):
+             if profile is None:
+                 profile = await self._read_stored_profile(user_id)
+                 if profile is not None:
+-                    await self._profile_store.save(profile)
++                    await self._cache_profile(profile)
+                     logger.info("profile_loaded_from_repo", user_id=str(user_id))
+-            return profile
++            return None if user_id in self._erased else profile
++
++    async def _cache_profile(self, profile: PersonalityProfile) -> None:
++        """Cache the profile, unless its user was erased meanwhile. The caller holds the user's lock."""
++        if profile.user_id not in self._erased:
++            await self._profile_store.save(profile)
+ 
+     async def _read_stored_profile(self, user_id: UUID) -> PersonalityProfile | None:
+         """The profile as the repository holds it now, or None if there is none.
+@@ -201,7 +242,8 @@ class PersonalityOrchestrator(ServiceBase):
+     async def _persist_profile(self, profile: PersonalityProfile) -> None:
+         """Persist profile to repository if available. A failure raises in every environment.
+ 
+-        Scores that the domain objects refuse raise their ValueError: the store did not fail.
++        Scores that the domain objects refuse raise their ValueError: the store did not fail. Nor did it when
++        it refuses an erased user (``ProfileErasedError``) or an outdated profile (``ProfileVersionConflictError``).
+         The caller holds the user's lock.
+         """
+         if self._repository is None:
+@@ -213,7 +255,9 @@ class PersonalityOrchestrator(ServiceBase):
+             # A write that failed or was cancelled may still be stored, so the cached profile can be
+             # behind the database. The next read loads what is really there.
+             await self._profile_store.delete(profile.user_id)
+-            if not isinstance(e, Exception):
++            if isinstance(e, ProfileErasedError):  # another process erased the user
++                self._erased.add(profile.user_id)
++            if not isinstance(e, Exception) or isinstance(e, ProfileErasedError | ProfileVersionConflictError):
+                 raise
+             logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
+             raise ProfilePersistenceError("the personality profile could not be stored") from e
+@@ -288,7 +332,12 @@ class PersonalityOrchestrator(ServiceBase):
+         )
+ 
+     async def detect_personality(self, request: DetectPersonalityRequest) -> DetectPersonalityResponse:
+-        """Detect personality traits from text."""
++        """Detect personality traits from text.
++
++        Raises:
++            ProfileErasedError: the user's data has been erased, before or during the detection.
++        """
++        self._refuse_erased(request.user_id)
+         start_time = time.perf_counter()
+         self._request_count += 1
+         self._detection_count += 1
+@@ -325,6 +374,9 @@ class PersonalityOrchestrator(ServiceBase):
+         detection on a sub-min-length placeholder text, dragging every trait toward
+         neutral 0.5. This aggregates the provided assessment into the profile exactly
+         like a real detection result (same EMA path + history append).
++
++        Raises:
++            ProfileErasedError: the user's data has been erased.
+         """
+         self._request_count += 1
+         await self._apply_assessment(user_id, scores)
+@@ -347,7 +399,7 @@ class PersonalityOrchestrator(ServiceBase):
+         if profile.style_parameters is None:
+             async with self._profile_store.user_lock(request.user_id):
+                 if self._profile_store.get(request.user_id) is profile:
+-                    await self._profile_store.save(replace(profile, style_parameters=style))
++                    await self._cache_profile(replace(profile, style_parameters=style))
+         logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
+         return GetStyleResponse(
+             user_id=request.user_id,
+@@ -405,52 +457,58 @@ class PersonalityOrchestrator(ServiceBase):
+         *,
+         audit_emit: Any | None = None,
+     ) -> ErasureReport | None:
+-        """REV-17 GDPR right-to-erasure: purge ALL of a user's personality data.
+-
+-        Two stores hold the user's PHI:
+-          - the in-memory ``ProfileStore`` cache (purged directly here), and
+-          - the persistent Postgres tables (driven through the shared
+-            ``UserDataErasure`` orchestrator via :func:`build_user_data_erasure`).
+-
+-        The cache is cleared first and unconditionally (it holds PHI and has no
+-        independent source of truth). If a repository is configured, the Postgres
+-        store is then erased under the fail-loud contract: a failing deleter raises
+-        :class:`ErasureIncomplete` (propagated to the caller) so a partial erasure
+-        is never reported as complete. Returns the :class:`ErasureReport` when a
+-        persistent store was erased, or ``None`` for the in-memory-only fallback.
++        """REV-17 GDPR right-to-erasure: purge ALL of a user's personality data, for good (MVP-172).
++
++        The cache of this process goes first and unconditionally: it holds PHI. If a repository is
++        configured, its rows are then erased as the TARGET user (C.2 RLS: an admin's own id would hide
++        them) under the fail-loud contract: a failing deleter raises :class:`ErasureIncomplete`, so a
++        partial erasure is never reported as complete. Returns the :class:`ErasureReport`, or ``None``
++        for the in-memory-only fallback.
++
++        No profile can be stored for the user again: every later write raises ``ProfileErasedError``,
++        here at once, also if the erase failed, and everywhere once the store holds the tombstone.
+         """
+-        # A running write or load for this user finishes first; otherwise it would store or cache
+-        # the profile again after the erase.
+-        async with self._profile_store.user_lock(user_id):
+-            # Clear the in-memory cache first, regardless of the persistent-store
+-            # outcome — leaving cached PHI behind after an erasure request is unsafe.
+-            await self._profile_store.delete(user_id)
++        if self._repository is None:
++            await self.purge_user_state(user_id)
++            logger.info("user_data_erased_memory_only", user_id=str(user_id))
++            return None
++        with acting_as_user(user_id):
++            report = await self.build_erasure().erase(str(user_id), audit_emit=audit_emit)
++        logger.info(
++            "user_data_erased",
++            user_id=str(user_id),
++            total_deleted=report.total_deleted,
++        )
++        return report
+ 
++    def build_erasure(self) -> UserDataErasure:
++        """The erasure of everything this service stores about a user; ``erase`` must run as that user.
++
++        It is safe to repeat, and beside a second run of itself.
++        """
++
++        async def _erase_profile(user_id: str) -> int:
++            target = UUID(user_id)
++            await self.purge_user_state(target)
+             if self._repository is None:
+-                logger.info("user_data_erased_memory_only", user_id=str(user_id))
+-                return None
+-
+-            erasure = build_user_data_erasure(self._repository)
+-            # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
+-            # endpoint authenticates via get_current_user, so the request GUC is the
+-            # CALLER's id — for an admin erasing another user that would RLS-filter the
+-            # DELETE to the admin's own rows and silently erase nothing. Set it to the
+-            # target for the duration of the erase, then restore the caller's context.
+-            from solace_common.request_context import (
+-                reset_current_user_id,
+-                set_current_user_id,
+-            )
+-            token = set_current_user_id(str(user_id))
+-            try:
+-                report = await erasure.erase(str(user_id), audit_emit=audit_emit)
+-            finally:
+-                reset_current_user_id(token)
+-            logger.info(
+-                "user_data_erased",
+-                user_id=str(user_id),
+-                total_deleted=report.total_deleted,
+-            )
+-            return report
++                # Rows of an earlier start can still be there, so this must not pass for an erasure.
++                raise RuntimeError("no profile database is configured")
++            # A write that already runs for this user finishes first, and is then deleted too.
++            async with self._profile_store.user_lock(target):
++                return await self._repository.delete_user_data(target)
++
++        erasure = UserDataErasure()
++        erasure.register(_ERASURE_STORE, _erase_profile)
++        return erasure
++
++    async def purge_user_state(self, user_id: UUID) -> None:
++        """Forget the user in this process, and refuse them from now on. Safe to repeat.
++
++        It does not wait for the user's lock: a running call cannot cache the profile again
++        (see ``_cache_profile``).
++        """
++        self._erased.add(user_id)
++        await self._profile_store.delete(user_id)
+ 
+     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
+         """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
+@@ -472,12 +530,27 @@ class PersonalityOrchestrator(ServiceBase):
+ 
+         The cache never holds an assessment that is not stored. After a failed write it holds no profile
+         for the user (see ``_persist_profile``), and a retry starts from the stored one.
++
++        If another process stored the user's profile after this one read it, the assessment is applied again
++        to the newer profile.
+         """
+         async with self._profile_store.user_lock(user_id):
+-            profile = await self._get_or_create_profile(user_id)
+-            profile = self._update_profile_with_assessment(profile, scores)
+-            await self._persist_profile(profile)
+-            await self._profile_store.save(profile)
++            for _ in range(_MAX_WRITE_ATTEMPTS):
++                self._refuse_erased(user_id)
++                profile = await self._get_or_create_profile(user_id)
++                profile = self._update_profile_with_assessment(profile, scores)
++                try:
++                    await self._persist_profile(profile)
++                except ProfileVersionConflictError:
++                    continue
++                await self._cache_profile(profile)
++                return
++        logger.error("profile_write_conflicts", user_id=str(user_id), attempts=_MAX_WRITE_ATTEMPTS)
++        raise ProfilePersistenceError("the stored personality profile kept changing")
++
++    def _refuse_erased(self, user_id: UUID) -> None:
++        if user_id in self._erased:
++            raise ProfileErasedError("the user's personality data has been erased")
+ 
+     def _update_profile_with_assessment(self, profile: PersonalityProfile, scores: OceanScoresDTO) -> PersonalityProfile:
+         """Update profile with new assessment."""
+diff --git a/services/personality_service/src/infrastructure/postgres_repository.py b/services/personality_service/src/infrastructure/postgres_repository.py
+index 8843ae6..d077aa1 100644
+--- a/services/personality_service/src/infrastructure/postgres_repository.py
++++ b/services/personality_service/src/infrastructure/postgres_repository.py
+@@ -22,10 +22,12 @@ from uuid import UUID
+ 
+ import structlog
+ 
++from solace_common.request_context import get_current_user_id
+ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_security.phi_codec import PHICodec
+ 
+ from ..domain.entities import PersonalityProfile, ProfileSnapshot, TraitAssessment
++from ..domain.errors import ProfileErasedError, ProfileVersionConflictError
+ from ..domain.value_objects import AssessmentMetadata, CommunicationStyle, OceanScores
+ from ..schemas import AssessmentSource
+ from .repository import PersonalityRepositoryPort
+@@ -52,6 +54,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+     _profiles_table = "public.personality_profiles"
+     _assessments_table = "public.trait_assessments"
+     _snapshots_table = "public.profile_snapshots"
++    _tombstones_table = "public.personality_erasure_tombstones"
+ 
+     def __init__(self, *, codec: PHICodec, pool_name: str = "default") -> None:
+         self._codec = codec
+@@ -72,6 +75,15 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+             self._codec.decrypt(value, field=f"personality_profiles.{column}", owner_id=row["user_id"])
+         )
+ 
++    @staticmethod
++    async def _lock_user(conn: Any, user_id: UUID) -> None:
++        """Wait until no other transaction, in any process, saves or erases this user's profile.
++
++        A statement of its own: the next one then sees what the earlier transaction committed.
++        """
++        await conn.fetchval(
++            "SELECT pg_advisory_xact_lock(hashtext('personality_profiles:' || $1::text))", str(user_id))
++
+     async def save_profile(self, profile: PersonalityProfile) -> None:
+         """Save the user's one personality profile, with its clinical columns encrypted.
+ 
+@@ -81,6 +93,11 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+         Saves for one user run one at a time, in every process. Two overlapping first saves share the
+         profile id, and the one that loses would fail on the primary key, which ``ON CONFLICT (user_id)``
+         does not cover.
++
++        Raises:
++            ProfileErasedError: the user has a tombstone (see ``delete_user_data``). Nothing was stored.
++            ProfileVersionConflictError: ``profile.version`` does not follow the stored version, so the profile
++                was made from an older one. Nothing was stored.
+         """
+         profile.touch()
+         owner_id = profile.user_id
+@@ -94,9 +111,10 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+                 id, user_id, ocean_scores, communication_style,
+                 assessment_count, stability_score, assessment_history,
+                 created_at, updated_at, version, encryption_key_id
+-            ) VALUES (
+-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+             )
++            SELECT $1::uuid, $2::uuid, $3::jsonb, $4::jsonb, $5::integer, $6::double precision, $7::jsonb,
++                   $8::timestamptz, $9::timestamptz, $10::integer, $11::text
++            WHERE NOT EXISTS (SELECT 1 FROM {self._tombstones_table} WHERE user_id = $2::uuid)
+             ON CONFLICT (user_id) DO UPDATE SET
+                 ocean_scores = EXCLUDED.ocean_scores,
+                 communication_style = EXCLUDED.communication_style,
+@@ -106,11 +124,11 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+                 updated_at = EXCLUDED.updated_at,
+                 version = EXCLUDED.version,
+                 encryption_key_id = EXCLUDED.encryption_key_id
++            WHERE personality_profiles.version = EXCLUDED.version - 1
+         """
+         async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+-            await conn.fetchval(
+-                "SELECT pg_advisory_xact_lock(hashtext('personality_profiles:' || $1::text))", str(owner_id))
+-            await conn.execute(
++            await self._lock_user(conn, owner_id)
++            result = await conn.execute(
+                 query,
+                 profile.profile_id,
+                 owner_id,
+@@ -124,9 +142,20 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+                 profile.version,
+                 self._codec.active_key_id,
+             )
++            if result.split()[-1] == "0":
++                await self._raise_not_saved(conn, owner_id)
+         self._stats["profiles_saved"] += 1
+         logger.debug("profile_saved_postgres", profile_id=str(profile.profile_id))
+ 
++    async def _raise_not_saved(self, conn: Any, user_id: UUID) -> NoReturn:
++        """Say why the upsert changed no row. Without a tombstone only the version check can stop it."""
++        version = await conn.fetchval(
++            f"SELECT version FROM {self._profiles_table} WHERE user_id = $1 "
++            f"AND NOT EXISTS (SELECT 1 FROM {self._tombstones_table} WHERE user_id = $1)", user_id)
++        if version is None:
++            raise ProfileErasedError("the user's personality data has been erased")
++        raise ProfileVersionConflictError("the stored personality profile has another version")
++
+     async def get_profile(self, profile_id: UUID) -> PersonalityProfile | None:
+         """Get a profile by ID from PostgreSQL."""
+         self._stats["queries"] += 1
+@@ -225,30 +254,25 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
+             return [self._row_to_snapshot(dict(row)) for row in rows]
+ 
+     async def delete_user_data(self, user_id: UUID) -> int:
+-        """Delete all data for a user (GDPR) from PostgreSQL."""
+-        deleted_count = 0
++        """Delete all of the user's personality data (GDPR) and leave a tombstone, in one transaction.
+ 
+-        async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+-            # Get profile ID first
+-            query = f"SELECT id FROM {self._profiles_table} WHERE user_id = $1"
+-            row = await conn.fetchrow(query, user_id)
+-            profile_id = row["id"] if row else None
++        From then on ``save_profile`` refuses the user. Returns the rows deleted: 0 when a repeated erase finds
++        nothing, and the tombstone keeps its first time.
+ 
+-            # Delete snapshots
+-            if profile_id:
+-                snapshots_query = f"DELETE FROM {self._snapshots_table} WHERE profile_id = $1"
+-                result = await conn.execute(snapshots_query, profile_id)
++        Raises:
++            PermissionError: the caller does not act as this user. RLS would hide the rows, and "0 deleted" would
++                look like a finished erasure.
++        """
++        if get_current_user_id() != str(user_id):
++            raise PermissionError("personality data can be erased only while acting as its owner")
++        deleted_count = 0
++        async with ConnectionPoolManager.transaction(self._pool_name) as conn:
++            await self._lock_user(conn, user_id)
++            for table in (self._snapshots_table, self._assessments_table, self._profiles_table):
++                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", user_id)
+                 deleted_count += int(result.split()[-1])
+-
+-            # Delete assessments
+-            assessments_query = f"DELETE FROM {self._assessments_table} WHERE user_id = $1"
+-            result = await conn.execute(assessments_query, user_id)
+-            deleted_count += int(result.split()[-1])
+-
+-            # Delete profile
+-            profiles_query = f"DELETE FROM {self._profiles_table} WHERE user_id = $1"
+-            result = await conn.execute(profiles_query, user_id)
+-            deleted_count += int(result.split()[-1])
++            await conn.execute(
++                f"INSERT INTO {self._tombstones_table} (user_id) VALUES ($1) ON CONFLICT DO NOTHING", user_id)
+ 
+         self._stats["deletes"] += deleted_count
+         logger.info("user_data_deleted_postgres", user_id=str(user_id), deleted_count=deleted_count)
+diff --git a/services/personality_service/src/main.py b/services/personality_service/src/main.py
+index 37f9bcf..44b865c 100644
+--- a/services/personality_service/src/main.py
++++ b/services/personality_service/src/main.py
+@@ -9,12 +9,14 @@ from ``solace_infrastructure.runtime``. This module composes the personality ser
+ from __future__ import annotations
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
++from typing import TYPE_CHECKING
+ 
+ import structlog
+ from fastapi import FastAPI
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_infrastructure.gdpr import consumer as erasure_consumer
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
+@@ -29,6 +31,9 @@ from .api import router
+ from .domain.service import PersonalityOrchestrator, PersonalityServiceSettings
+ from .events import EventBus
+ 
++if TYPE_CHECKING:
++    from solace_events.service_plane import ServiceEventPlane
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -127,6 +132,16 @@ def build_personality_orchestrator(
+     )
+ 
+ 
++def register_personality_erasure(plane: ServiceEventPlane, orchestrator: PersonalityOrchestrator) -> None:
++    """Erase the personality data of every user whose account is deleted (``user.deleted``, MVP-172)."""
++    erasure_consumer.register_user_erasure_consumer(
++        plane,
++        service_name=SPEC.service_name,
++        erasure=orchestrator.build_erasure(),
++        purge_caches=orchestrator.purge_user_state,
++    )
++
++
+ @asynccontextmanager
+ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     """Application lifespan: the IF-01 runtime brackets the personality composition."""
+@@ -151,6 +166,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         await orchestrator.initialize()
+         runtime.register_shutdown("personality_llm_client", llm_client.shutdown)
+         runtime.register_shutdown("personality_orchestrator", orchestrator.shutdown)
++        if runtime.event_plane is not None:
++            register_personality_erasure(runtime.event_plane, orchestrator)
++            erasure_consumer.watch_late_consumer(runtime, erasure_consumer.erasure_group_id(SPEC.service_name))
++        elif is_strict_environment(settings.environment) or is_strict_environment():
++            raise StartupDependencyError(
++                "event_plane", "personality-service could not erase the users whose accounts are deleted"
++            )
+ 
+         async def _orchestrator_ready() -> tuple[bool, str]:
+             ok = orchestrator.is_initialized
+diff --git a/services/personality_service/tests/fixtures.py b/services/personality_service/tests/fixtures.py
+index b333fe0..34ee6ca 100644
+--- a/services/personality_service/tests/fixtures.py
++++ b/services/personality_service/tests/fixtures.py
+@@ -13,6 +13,9 @@ import structlog
+ from services.personality_service.src.domain.entities import (
+     PersonalityProfile, TraitAssessment, ProfileSnapshot,
+ )
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError, ProfileVersionConflictError,
++)
+ from services.personality_service.src.infrastructure.repository import PersonalityRepositoryPort
+ from services.personality_service.src.schemas import (
+     PersonalityTrait, AssessmentSource, CommunicationStyleType,
+@@ -28,6 +31,7 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
+             raise RuntimeError("In-memory repositories are not allowed in production.")
+         self._profiles: dict[UUID, PersonalityProfile] = {}
+         self._user_profiles: dict[UUID, UUID] = {}
++        self._tombstones: set[UUID] = set()
+         self._assessments: dict[UUID, TraitAssessment] = {}
+         self._user_assessments: dict[UUID, list[UUID]] = {}
+         self._snapshots: dict[UUID, ProfileSnapshot] = {}
+@@ -35,6 +39,11 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
+         self._stats = {"profiles_saved": 0, "assessments_saved": 0, "snapshots_saved": 0, "queries": 0, "deletes": 0}
+ 
+     async def save_profile(self, profile: PersonalityProfile) -> None:
++        if profile.user_id in self._tombstones:
++            raise ProfileErasedError("the user's data has been erased")
++        stored_id = self._user_profiles.get(profile.user_id)
++        if stored_id is not None and self._profiles[stored_id].version != profile.version - 1:
++            raise ProfileVersionConflictError("the stored profile has another version")
+         profile.touch()
+         self._profiles[profile.profile_id] = profile
+         self._user_profiles[profile.user_id] = profile.profile_id
+@@ -115,6 +124,7 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
+             if aid in self._assessments:
+                 del self._assessments[aid]
+                 deleted_count += 1
++        self._tombstones.add(user_id)
+         self._stats["deletes"] += deleted_count
+         logger.info("user_data_deleted", user_id=str(user_id), deleted_count=deleted_count)
+         return deleted_count
+diff --git a/services/personality_service/tests/test_mvp_080_profile_persistence.py b/services/personality_service/tests/test_mvp_080_profile_persistence.py
+index 8f25d44..680c23d 100644
+--- a/services/personality_service/tests/test_mvp_080_profile_persistence.py
++++ b/services/personality_service/tests/test_mvp_080_profile_persistence.py
+@@ -19,6 +19,7 @@ from services.personality_service.src.infrastructure.postgres_repository import
+     PostgresPersonalityRepository,
+ )
+ from services.personality_service.src.infrastructure.repository import RepositoryFactory
++from solace_common.request_context import acting_as_user
+ from solace_infrastructure.runtime import StartupDependencyError
+ 
+ PHI_COLUMNS = ("ocean_scores", "communication_style", "assessment_history")
+@@ -149,7 +150,8 @@ async def test_mvp_080_writes_use_one_transaction_and_reads_do_not(recording_cpm
+     recording_cpm.connection.status = "DELETE 1"
+     assert await _modes(repo.save_profile(_profile())) == ["transaction"]
+     assert await _modes(repo.delete_profile(uuid4())) == ["transaction"]
+-    assert await _modes(repo.delete_user_data(user_id)) == ["transaction"]
++    with acting_as_user(user_id):
++        assert await _modes(repo.delete_user_data(user_id)) == ["transaction"]
+     for read in (repo.get_profile(uuid4()), repo.get_profile_by_user(user_id), repo.list_profiles(),
+                  repo.get_assessment(uuid4()), repo.list_user_assessments(user_id), repo.get_snapshot(uuid4()),
+                  repo.list_snapshots(uuid4()), repo.get_statistics()):
+@@ -164,7 +166,8 @@ async def test_mvp_080_nothing_clinical_is_logged(recording_cpm, fake_codec) ->
+         recording_cpm.connection.rows = [await _saved_row(recording_cpm, repo, profile)]
+         await repo.get_profile_by_user(profile.user_id)
+         recording_cpm.connection.status = "DELETE 1"
+-        await repo.delete_user_data(profile.user_id)
++        with acting_as_user(profile.user_id):
++            await repo.delete_user_data(profile.user_id)
+     assert logs
+     allowed = {"event", "log_level", "profile_id", "user_id", "deleted_count"}
+     assert set().union(*logs) <= allowed
+diff --git a/services/personality_service/tests/test_mvp_172_erasure_tombstone.py b/services/personality_service/tests/test_mvp_172_erasure_tombstone.py
+new file mode 100644
+index 0000000..00bc96f
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_172_erasure_tombstone.py
+@@ -0,0 +1,566 @@
++"""MVP-172: an erased personality profile cannot come back (WS-18.12)."""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++import structlog
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.personality_service.src import main as personality_main
++from services.personality_service.src.api import router
++from services.personality_service.src.domain.entities import PersonalityProfile as EntityProfile
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError,
++    ProfilePersistenceError,
++    ProfileVersionConflictError,
++)
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityProfile,
++    PersonalityServiceSettings,
++    ProfileStore,
++)
++from services.personality_service.src.domain.trait_detector import (
++    TraitDetector,
++    TraitDetectorSettings,
++)
++from services.personality_service.src.domain.value_objects import OceanScores
++from services.personality_service.src.infrastructure.postgres_repository import (
++    PostgresPersonalityRepository,
++)
++from services.personality_service.src.schemas import (
++    AdaptResponseRequest,
++    AssessmentSource,
++    DetectPersonalityRequest,
++    GetStyleRequest,
++    OceanScoresDTO,
++    StyleParametersDTO,
++)
++from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.errors import RetryableEventError
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_infrastructure.gdpr import ErasureIncomplete
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++SCORES = OceanScoresDTO(openness=0.9, conscientiousness=0.6, extraversion=0.5, agreeableness=0.8, neuroticism=0.4)
++ERASED = (410, {"detail": "User data has been erased"})
++
++
++class _SlowDetector(TraitDetector):
++    async def assess(self, text, sources=None):
++        await asyncio.sleep(0.2)
++        return await super().assess(text, sources)
++
++
++class _SlowRepo(InMemoryPersonalityRepository):
++    """Every call gives the other tasks time to run, as a real database does."""
++
++    async def save_profile(self, profile) -> None:
++        await _let_others_run()
++        await super().save_profile(profile)
++
++    async def get_profile_by_user(self, user_id):
++        profile = await super().get_profile_by_user(user_id)
++        await _let_others_run()
++        return profile
++
++
++class _EraseFailsOnceRepo(InMemoryPersonalityRepository):
++    failures = 1
++
++    async def delete_user_data(self, user_id) -> int:
++        if self.failures:
++            self.failures -= 1
++            raise RuntimeError("synthetic store failure")
++        return await super().delete_user_data(user_id)
++
++
++async def _let_others_run() -> None:
++    for _ in range(20):
++        await asyncio.sleep(0)
++
++
++def _orch(repo, detector=None, **settings) -> PersonalityOrchestrator:
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(enable_llm_detection=False, **settings),
++                                   trait_detector=detector, llm_client=None, repository=repo)
++
++
++async def _detect(orch: PersonalityOrchestrator, user_id: UUID):
++    return await orch.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++
++
++async def _update(orch: PersonalityOrchestrator, user_id: UUID):
++    return await orch.update_profile_from_scores(user_id, SCORES, AssessmentSource.SELF_REPORT)
++
++
++# ------------------------------------------------------------------ an erased user's profile stays away
++
++
++async def test_mvp_172_in_flight_and_later_detects_cannot_recreate_the_profile() -> None:
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo, _SlowDetector(TraitDetectorSettings(enable_llm_detection=False)))
++    user_id = uuid4()
++    await _detect(orch, user_id)
++    in_flight = asyncio.create_task(_detect(orch, user_id))
++    await asyncio.sleep(0.05)
++    await orch.delete_user_data(user_id)
++    with pytest.raises(ProfileErasedError):
++        await in_flight
++    with pytest.raises(ProfileErasedError):
++        await _detect(orch, user_id)
++    assert orch._profile_store.get(user_id) is None
++    assert await repo.get_profile_by_user(user_id) is None
++
++
++@pytest.mark.parametrize("write", [_detect, _update])
++async def test_mvp_172_tombstone_survives_a_restart(write) -> None:
++    repo = InMemoryPersonalityRepository()
++    user_id = uuid4()
++    await _update(_orch(repo), user_id)
++    await _orch(repo).delete_user_data(user_id)
++    restarted = _orch(repo)
++    with pytest.raises(ProfileErasedError):
++        await write(restarted, user_id)
++    assert await repo.get_profile_by_user(user_id) is None
++    assert restarted._profile_store.get(user_id) is None
++
++
++async def test_mvp_172_an_erased_users_text_does_not_reach_the_detector_again() -> None:
++    texts: list[str] = []
++
++    class _Recording(TraitDetector):
++        async def assess(self, text, sources=None):
++            texts.append(text)
++            return await super().assess(text, sources)
++
++    orch = _orch(InMemoryPersonalityRepository(), _Recording(TraitDetectorSettings(enable_llm_detection=False)))
++    user_id = uuid4()
++    for _ in range(3):  # the first is after a restart, when only the store knows
++        await orch._repository.delete_user_data(user_id)
++        with pytest.raises(ProfileErasedError):
++            await _detect(orch, user_id)
++    assert texts == [LONG_TEXT]
++
++
++async def test_mvp_172_without_a_store_the_erased_user_stays_erased_too() -> None:
++    orch = _orch(None)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    assert await orch.delete_user_data(user_id) is None
++    with pytest.raises(ProfileErasedError):
++        await _update(orch, user_id)
++    assert orch._profile_store.count() == 0
++
++
++async def test_mvp_172_another_user_is_not_touched() -> None:
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo)
++    erased, other = uuid4(), uuid4()
++    for user_id in (erased, other):
++        await _update(orch, user_id)
++    await orch.delete_user_data(erased)
++    assert (await _update(orch, other)).assessment_count == 2
++
++
++async def test_mvp_172_an_erase_by_another_process_wins_over_a_running_write() -> None:
++    """The write read the profile before the erase and stores after it."""
++    repo = _SlowRepo()
++    one, two = _orch(repo), _orch(repo)
++    user_id = uuid4()
++    await _update(one, user_id)
++    writing = asyncio.create_task(_update(one, user_id))
++    await asyncio.sleep(0)
++    await two.delete_user_data(user_id)
++    with pytest.raises(ProfileErasedError):
++        await writing
++    assert await repo.get_profile_by_user(user_id) is None
++    assert one._profile_store.get(user_id) is None
++    assert await one.get_profile(user_id) is None
++
++
++async def test_mvp_172_a_load_that_runs_during_the_erase_does_not_cache_the_profile() -> None:
++    repo = _SlowRepo()
++    user_id = uuid4()
++    await _update(_orch(repo), user_id)
++    orch = _orch(repo)
++    calls = [asyncio.create_task(call) for call in (
++        orch.get_style(GetStyleRequest(user_id=user_id)),
++        orch.adapt_response(AdaptResponseRequest(user_id=user_id, base_response="Take one small step today.")),
++        orch.get_profile(user_id))]
++    await asyncio.sleep(0)
++    await orch.purge_user_state(user_id)
++    style, adapted, profile = await asyncio.gather(*calls)
++    assert orch._profile_store.count() == 0
++    assert (style.style_parameters, adapted.applied_style, profile) == (StyleParametersDTO(), StyleParametersDTO(), None)
++
++
++async def test_mvp_172_purge_does_not_wait_for_a_running_write_and_keeps_its_result_out_of_the_cache() -> None:
++    orch = _orch(_SlowRepo())
++    user_id = uuid4()
++    await _update(orch, user_id)
++    writing = asyncio.create_task(_update(orch, user_id))
++    await asyncio.sleep(0)
++    lock = orch._profile_store.user_lock(user_id)
++    assert lock.locked()
++    for _ in range(2):  # safe to repeat
++        await orch.purge_user_state(user_id)
++    assert lock.locked()
++    assert orch._profile_store.count() == 0
++    await writing
++    assert orch._profile_store.count() == 0
++
++
++# ------------------------------------------------------------------ the erasure
++
++
++async def test_mvp_172_an_erasure_deletes_as_the_user_and_can_be_repeated() -> None:
++    class _Repo(_SlowRepo):
++        async def delete_user_data(self, user_id) -> int:
++            assert get_current_user_id() == str(user_id)
++            return await super().delete_user_data(user_id)
++
++    orch = _orch(_Repo())
++    user_id = uuid4()
++    await _update(orch, user_id)
++    erasure = orch.build_erasure()
++    assert erasure.store_names == ("personality_postgres",)
++    with acting_as_user(user_id):
++        reports = await asyncio.gather(*(erasure.erase(str(user_id)) for _ in range(2)))
++    assert sorted(report.total_deleted for report in reports) == [0, 1]
++    assert orch._profile_store.get(user_id) is None
++
++
++async def test_mvp_172_after_a_failed_erase_nothing_new_is_written_and_a_retry_completes() -> None:
++    repo = _EraseFailsOnceRepo()
++    orch = _orch(repo)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    with pytest.raises(ErasureIncomplete):
++        await orch.delete_user_data(user_id)
++    assert orch._profile_store.get(user_id) is None
++    with pytest.raises(ProfileErasedError):
++        await _update(orch, user_id)
++    assert (await repo.get_profile_by_user(user_id)).assessment_count == 1
++    assert (await orch.delete_user_data(user_id)).total_deleted == 1
++
++
++async def test_mvp_172_without_a_store_an_erasure_is_never_reported_complete() -> None:
++    """Development without the PHI codec: rows of an earlier start can still be in the database."""
++    orch = _orch(None)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    with pytest.raises(ErasureIncomplete):
++        await orch.build_erasure().erase(str(user_id))
++    assert orch._profile_store.count() == 0
++
++
++# ------------------------------------------------------------------ several processes
++
++
++async def test_mvp_172_parallel_assessments_in_two_processes_all_count() -> None:
++    repo = _SlowRepo()
++    orchestrators = [_orch(repo) for _ in range(3)]
++    user_id = uuid4()
++    await asyncio.gather(*(_update(orch, user_id) for orch in orchestrators))
++    stored = await repo.get_profile_by_user(user_id)
++    assert (stored.assessment_count, len(stored.assessment_history), stored.version) == (3, 3, 4)
++
++
++async def test_mvp_172_a_write_that_always_loses_ends_as_a_store_failure() -> None:
++    class _AlwaysNewer(InMemoryPersonalityRepository):
++        saves = 0
++
++        async def save_profile(self, profile) -> None:
++            self.saves += 1
++            raise ProfileVersionConflictError("synthetic")
++
++    repo = _AlwaysNewer()
++    orch = _orch(repo)
++    with pytest.raises(ProfilePersistenceError):
++        await asyncio.wait_for(_update(orch, uuid4()), timeout=5)
++    assert 1 < repo.saves <= 10
++    assert orch._profile_store.count() == 0
++
++
++async def test_mvp_172_a_process_that_missed_the_erase_drops_its_copy_after_the_ttl() -> None:
++    now = [1000.0]
++    repo = InMemoryPersonalityRepository()
++    one, two = _orch(repo, profile_cache_ttl_seconds=60), _orch(repo)
++    one._profile_store._clock = lambda: now[0]
++    user_id = uuid4()
++    await _update(one, user_id)
++    await two.delete_user_data(user_id)
++    now[0] += 59
++    assert await one.get_profile(user_id) is not None
++    now[0] += 1
++    assert await one.get_profile(user_id) is None
++    assert one._profile_store.count() == 0
++
++
++@pytest.mark.parametrize("call", [PersonalityOrchestrator.get_profile, _detect])
++async def test_mvp_172_a_call_for_another_user_drops_every_expired_copy(call) -> None:
++    """After an account deletion nobody asks for that user again."""
++    now = [1000.0]
++    repo = InMemoryPersonalityRepository()
++    one, two = _orch(repo, profile_cache_ttl_seconds=60), _orch(repo)
++    one._profile_store._clock = lambda: now[0]
++    erased = [uuid4(), uuid4()]
++    for user_id in erased:
++        await _update(one, user_id)
++        await two.delete_user_data(user_id)
++    now[0] += 60
++    await call(one, uuid4())
++    assert [one._profile_store.exists(user_id) for user_id in erased] == [False, False]
++
++
++async def test_mvp_172_an_expired_copy_goes_without_any_call() -> None:
++    store = ProfileStore(ttl_seconds=0.05)
++    await store.save(PersonalityProfile(user_id=uuid4()))
++    assert store.count() == 1
++    for _ in range(50):
++        await asyncio.sleep(0.1)
++        if store.count() == 0:
++            break
++    assert (store.count(), store._cache_timestamps) == (0, {})
++
++
++async def test_mvp_172_a_profile_saved_again_does_not_hide_an_older_one() -> None:
++    now = [1000.0]
++    store = ProfileStore(ttl_seconds=60, clock=lambda: now[0])
++    again, older = uuid4(), uuid4()
++    for user_id in (again, older, again):
++        await store.save(PersonalityProfile(user_id=user_id))
++        now[0] += 10
++    now[0] += 45  # 65 seconds after the save of the older one, 55 after the last
++    assert store.get(again) is not None
++    assert not store.exists(older)
++
++
++async def test_mvp_172_the_only_copy_of_a_profile_does_not_expire() -> None:
++    now = [1000.0]
++    orch = _orch(None, profile_cache_ttl_seconds=60)
++    orch._profile_store._clock = lambda: now[0]
++    user_id = uuid4()
++    await _update(orch, user_id)
++    now[0] += 10_000
++    assert (await _update(orch, user_id)).assessment_count == 2
++
++
++# ------------------------------------------------------------------ the SQL
++
++
++def _entity() -> EntityProfile:
++    return EntityProfile(user_id=uuid4(), ocean_scores=OceanScores.neutral(), version=5)
++
++
++async def test_mvp_172_guarded_upsert_reports_a_tombstoned_user(recording_cpm, fake_codec) -> None:
++    recording_cpm.connection.status = "INSERT 0 0"
++    repo = PostgresPersonalityRepository(codec=fake_codec)
++    with pytest.raises(ProfileErasedError):
++        await repo.save_profile(_entity())
++    assert "personality_erasure_tombstones" in recording_cpm.connection.executed[0][0]
++    assert repo._stats["profiles_saved"] == 0
++
++
++async def test_mvp_172_guarded_upsert_reports_a_newer_stored_version(recording_cpm, fake_codec, monkeypatch) -> None:
++    async def _stored_version(sql, *args):
++        return 5 if "personality_profiles" in sql and "version" in sql else None
++
++    recording_cpm.connection.status = "INSERT 0 0"
++    monkeypatch.setattr(recording_cpm.connection, "fetchval", _stored_version)
++    with pytest.raises(ProfileVersionConflictError):
++        await PostgresPersonalityRepository(codec=fake_codec).save_profile(_entity())
++
++
++async def test_mvp_172_the_erase_locks_first_and_writes_the_tombstone_in_the_same_transaction(
++        recording_cpm, fake_codec) -> None:
++    repo = PostgresPersonalityRepository(codec=fake_codec)
++    profile = _entity()
++    await repo.save_profile(profile)
++    save_lock = recording_cpm.connection.statements[0]
++    recording_cpm.connection.statements.clear()
++    recording_cpm.modes.clear()
++    recording_cpm.connection.status = "DELETE 1"
++    with acting_as_user(profile.user_id):
++        assert await repo.delete_user_data(profile.user_id) == 3  # the tombstone is not a deleted row
++    lock, *deletes, tombstone = recording_cpm.connection.statements
++    assert lock == save_lock and "pg_advisory_xact_lock(" in lock[0]
++    assert [sql.split()[:3] for sql, _ in deletes] == [
++        ["DELETE", "FROM", f"public.{table}"] for table in ("profile_snapshots", "trait_assessments", "personality_profiles")]
++    assert "INSERT INTO public.personality_erasure_tombstones" in tombstone[0]
++    assert "ON CONFLICT DO NOTHING" in tombstone[0]
++    assert {args for _, args in [*deletes, tombstone]} == {(profile.user_id,)}
++    assert recording_cpm.modes == ["transaction"]
++
++
++@pytest.mark.parametrize("acting", [None, uuid4()])
++async def test_mvp_172_an_erase_as_somebody_else_is_refused(recording_cpm, fake_codec, acting) -> None:
++    """RLS would hide the rows: nothing is deleted, and that must not look like success."""
++    with acting_as_user(acting), pytest.raises(PermissionError):
++        await PostgresPersonalityRepository(codec=fake_codec).delete_user_data(uuid4())
++    assert recording_cpm.connection.statements == []
++
++
++# ------------------------------------------------------------------ the API
++
++
++def _client(orch: PersonalityOrchestrator, user_id: UUID) -> TestClient:
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/personality")
++    app.state.personality_orchestrator = orch
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="orchestrator-service", permissions=["service:write:personality", "service:read:personality"])
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user_id), token_type=TokenType.ACCESS, roles=["user"])
++    return TestClient(app, raise_server_exceptions=False)
++
++
++@pytest.mark.parametrize("restarted", [False, True])
++def test_mvp_172_api_answers_410_to_writes_and_the_default_style_to_reads(restarted) -> None:
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo)
++    user_id = uuid4()
++    client = _client(orch, user_id)
++    root = "/api/v1/personality"
++    user = {"user_id": str(user_id)}
++    update = user | {"ocean_scores": SCORES.model_dump(mode="json"), "source": "self_report"}
++    assert client.post(f"{root}/profile/update", json=update).status_code == 200
++    assert client.delete(f"{root}/user/{user_id}").status_code == 204
++    if restarted:
++        client = _client(_orch(repo), user_id)
++    style = client.post(f"{root}/style", json=user)
++    assert (style.status_code, style.json()["profile_confidence"]) == (200, 0.0)
++    for path, body in (("/detect", user | {"text": LONG_TEXT}), ("/profile/update", update)):
++        response = client.post(f"{root}{path}", json=body)
++        assert (response.status_code, response.json()) == ERASED, path
++    adapted = client.post(f"{root}/adapt", json=user | {"base_response": "Take one small step today."})
++    assert adapted.status_code == 200
++    assert adapted.json()["applied_style"] == StyleParametersDTO().model_dump(mode="json")
++    assert client.get(f"{root}/profile/{user_id}").status_code == 404
++
++
++# ------------------------------------------------------------------ the user.deleted consumer
++
++
++def test_mvp_172_lifespan_wiring_registers_the_erasure_consumer(monkeypatch) -> None:
++    captured = {}
++
++    def _capture(plane, *, service_name, erasure, purge_caches=None):
++        captured.update(plane=plane, service_name=service_name, stores=erasure.store_names, purge=purge_caches)
++
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.register_user_erasure_consumer", _capture)
++    orch = _orch(InMemoryPersonalityRepository())
++    plane = object()
++    personality_main.register_personality_erasure(plane, orch)
++    assert captured == {"plane": plane, "service_name": "personality-service",
++                        "stores": ("personality_postgres",), "purge": orch.purge_user_state}
++
++
++class _Plane:
++    def __init__(self) -> None:
++        self.handlers: dict = {}
++        self.published: list = []
++
++    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
++        self.handlers[(topic, tuple(event_types), group_id)] = handler
++
++    async def publish(self, event, *, conn=None):
++        self.published.append(event)
++        return event.metadata.event_id
++
++
++async def test_mvp_172_user_deleted_erases_the_profile_and_reports_it(monkeypatch) -> None:
++    async def _no_event_rows(user_id) -> int:
++        return 0
++
++    async def _audit(event_type, **kwargs) -> None:
++        return None
++
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _no_event_rows)
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    repo, plane = _EraseFailsOnceRepo(), _Plane()
++    orch = _orch(repo)
++    user_id = uuid4()
++    await _update(orch, user_id)
++    personality_main.register_personality_erasure(plane, orch)
++    [(subscription, handler)] = plane.handlers.items()
++    assert subscription == ("solace.users", ("user.deleted",), "solace-group-erasure-personality-service")
++    event = UserDeletedKafkaEvent(user_id=user_id, reason="user_request",
++                                  metadata=EventMetadata(source_service="user-service"))
++    with structlog.testing.capture_logs() as logs:
++        with pytest.raises(RetryableEventError, match="personality_postgres"):
++            await handler(event)
++        assert plane.published == []
++        for _ in range(2):  # the retry, and a repeated delivery
++            await handler(event)
++    assert "synthetic store failure" not in str(logs)
++    assert await repo.get_profile_by_user(user_id) is None
++    assert orch._profile_store.count() == 0
++    with pytest.raises(ProfileErasedError):
++        await _update(orch, user_id)
++    assert [(done.service_name, done.user_id, done.stores["personality_postgres"]) for done in plane.published] == [
++        ("personality-service", user_id, 1), ("personality-service", user_id, 0)]
++
++
++def test_mvp_172_lifespan_subscribes_and_watches_the_consumer(monkeypatch, tmp_path) -> None:
++    calls: list = []
++    monkeypatch.chdir(tmp_path)  # no .env file
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.register_user_erasure_consumer",
++                        lambda plane, **kwargs: calls.append(("register", plane, kwargs["service_name"])))
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.watch_late_consumer",
++                        lambda runtime, group_id: calls.append(("watch", runtime, group_id)))
++    monkeypatch.setattr(personality_main, "SETTINGS",
++                        personality_main.SETTINGS.model_copy(update={"events_enabled": False}))
++    monkeypatch.setenv("EVENTS_ENABLED", "false")
++    with TestClient(personality_main.app):
++        runtime = personality_main.app.state.runtime
++        plane = runtime.event_plane
++    assert plane is not None
++    assert calls == [("register", plane, "personality-service"),
++                     ("watch", runtime, "solace-group-erasure-personality-service")]
++
++
++@pytest.mark.parametrize(("service_env", "bare_env", "refused"), [
++    ("staging", "test", True), ("development", "production", True), ("development", "test", False)])
++async def test_mvp_172_strict_refuses_to_start_without_the_event_plane(
++        monkeypatch, fake_codec, service_env, bare_env, refused) -> None:
++    """Without it no deleted user would ever be erased here."""
++    async def _nothing(*args) -> None:
++        return None
++
++    @asynccontextmanager
++    async def _runtime(app, spec):
++        yield SimpleNamespace(pg_pool=object(), phi_codec=fake_codec, redis=None, event_plane=None,
++                              register_shutdown=lambda *a: None, register_readiness_check=lambda *a, **k: None)
++
++    monkeypatch.setattr(personality_main, "service_runtime", _runtime)
++    monkeypatch.setattr(personality_main, "LLMClientSettings", lambda **kwargs: None)
++    monkeypatch.setattr(personality_main, "UnifiedLLMClient", lambda settings: SimpleNamespace(
++        initialize=_nothing, shutdown=_nothing, readiness=_nothing))
++    monkeypatch.setattr("services.personality_service.src.infrastructure.event_bridge.initialize_event_bridge",
++                        lambda **kwargs: _nothing())
++    monkeypatch.setattr(personality_main, "SETTINGS",
++                        personality_main.SETTINGS.model_copy(update={"environment": service_env}))
++    monkeypatch.setenv("ENVIRONMENT", bare_env)
++    if not refused:
++        async with personality_main.lifespan(FastAPI()):
++            return
++    with pytest.raises(StartupDependencyError) as excinfo:
++        async with personality_main.lifespan(FastAPI()):
++            pass
++    assert excinfo.value.component == "event_plane"
+diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+index 2f70603..d879fa0 100644
+--- a/services/personality_service/tests/test_mvp_304_persist_before_cache.py
++++ b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+@@ -10,7 +10,10 @@ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ 
+ from services.personality_service.src.api import router
+-from services.personality_service.src.domain.errors import ProfilePersistenceError
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError,
++    ProfilePersistenceError,
++)
+ from services.personality_service.src.domain.service import (
+     PersonalityOrchestrator,
+     PersonalityServiceSettings,
+@@ -303,7 +306,7 @@ async def test_mvp_304_no_lock_stays_behind_when_no_call_uses_it() -> None:
+     await orch.delete_user_data(user_id)
+     repo.failures = 1
+     with pytest.raises(ProfilePersistenceError):
+-        await _update(orch, user_id)
++        await _update(orch, uuid4())
+     assert len(orch._profile_store._locks) == 0
+ 
+ 
+@@ -352,8 +355,9 @@ async def test_mvp_304_a_write_does_not_bring_back_history_that_another_process_
+     await _update(one, user_id)
+     await _update(one, user_id)
+     await two.delete_user_data(user_id)
+-    await _update(one, user_id)
+-    assert await _stored_count(repo, user_id) == 1
++    with pytest.raises(ProfileErasedError):  # not even a fresh profile (MVP-172)
++        await _update(one, user_id)
++    assert await _stored_count(repo, user_id) is None
+ 
+ 
+ async def test_mvp_304_style_completes_a_copy_of_the_cached_profile() -> None:
+diff --git a/tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py b/tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py
+index 7fe1231..97a53c0 100644
+--- a/tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py
++++ b/tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++from dataclasses import replace
+ from decimal import Decimal
+ from types import SimpleNamespace
+ from uuid import UUID, uuid4
+@@ -12,6 +13,7 @@ import pytest
+ from services.personality_service.src import main as personality_main
+ from services.personality_service.src.domain.entities import PersonalityProfile as EntityProfile
+ from services.personality_service.src.domain.entities import TraitAssessment
++from services.personality_service.src.domain.errors import ProfileVersionConflictError
+ from services.personality_service.src.domain.value_objects import CommunicationStyle, OceanScores
+ from services.personality_service.src.infrastructure.postgres_repository import (
+     PostgresPersonalityRepository,
+@@ -50,7 +52,8 @@ async def test_mvp_080_profile_round_trips_as_ciphertext(cpm_default, seed_users
+     repo = PostgresPersonalityRepository(codec=phi_codec)
+     with acting_as_user(str(user_id)):
+         await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=1))
+-        await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=2))
++        await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=2,
++                                              version=2))
+         loaded = await repo.get_profile_by_user(user_id)
+     assert loaded is not None and loaded.assessment_count == 2
+     assert loaded.ocean_scores.openness == OceanScores.neutral().openness
+@@ -66,7 +69,8 @@ async def test_mvp_080_every_field_survives_the_database_and_the_first_id_stays(
+         cpm_default, seed_users, phi_codec) -> None:
+     (user_id,) = await seed_users(1)
+     repo = PostgresPersonalityRepository(codec=phi_codec)
+-    first, second = _full_profile(user_id), _full_profile(user_id)
++    first = _full_profile(user_id)
++    second = replace(_full_profile(user_id), version=first.version + 1)
+     with acting_as_user(user_id):
+         await repo.save_profile(first)
+         assert await repo.get_profile_by_user(user_id) == first
+@@ -85,10 +89,20 @@ async def test_mvp_080_parallel_first_saves_of_one_profile_all_succeed(
+     user_ids = await seed_users(300)
+     repo = PostgresPersonalityRepository(codec=phi_codec)
+ 
++    async def _save(profile: EntityProfile) -> None:
++        """As the service does: a save that comes second starts again from the stored version (MVP-172)."""
++        for _ in range(4):
++            try:
++                return await repo.save_profile(profile)
++            except ProfileVersionConflictError:
++                stored = await repo.get_profile_by_user(profile.user_id)
++                profile = replace(profile, version=stored.version + 1)
++        return await repo.save_profile(profile)  # the fifth and last attempt: its refusal is the outcome
++
+     async def _save_in_parallel(user_id: UUID) -> list[BaseException | None]:
+         profile = EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=1)
+         with acting_as_user(user_id):
+-            return await asyncio.gather(*(repo.save_profile(profile) for _ in range(4)), return_exceptions=True)
++            return await asyncio.gather(*(_save(profile) for _ in range(4)), return_exceptions=True)
+ 
+     outcomes = [outcome for user_id in user_ids for outcome in await _save_in_parallel(user_id)]
+     assert len(outcomes) == 1200
+@@ -145,7 +159,8 @@ async def test_mvp_080_erase_removes_the_profile_and_leaves_the_other_user(
+     with acting_as_user(erased):
+         assert await repo.delete_user_data(erased) == 1
+         assert await repo.get_profile_by_user(erased) is None
+-        assert await repo.delete_user_data(other) == 0
++        with pytest.raises(PermissionError):  # "0 deleted" would look like a finished erasure (MVP-172)
++            await repo.delete_user_data(other)
+     assert await superuser_conn.fetchval(COUNT, erased) == 0
+     assert await superuser_conn.fetchrow("SELECT * FROM personality_profiles WHERE user_id = $1", other) == kept
+ 
+diff --git a/tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py b/tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py
+new file mode 100644
+index 0000000..ee64a9e
+--- /dev/null
++++ b/tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py
+@@ -0,0 +1,188 @@
++"""MVP-172 on the migrated schema: erasure deletes, tombstones and blocks re-creation (WS-18.12)."""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++
++from services.personality_service.src import main as personality_main
++from services.personality_service.src.domain.entities import PersonalityProfile as EntityProfile
++from services.personality_service.src.domain.errors import (
++    ProfileErasedError,
++    ProfileVersionConflictError,
++)
++from services.personality_service.src.domain.value_objects import OceanScores
++from services.personality_service.src.infrastructure.postgres_repository import (
++    PostgresPersonalityRepository,
++)
++from services.personality_service.src.schemas import DetectPersonalityRequest
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.database import ConnectionPoolManager
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++COUNT = "SELECT count(*) FROM {table} WHERE user_id = $1"
++ERASED_AT = "SELECT erased_at FROM personality_erasure_tombstones WHERE user_id = $1"
++
++
++def _orchestrator(phi_codec):
++    runtime = SimpleNamespace(pg_pool=object(), phi_codec=phi_codec, redis=None, event_plane=None)
++    return personality_main.build_personality_orchestrator(runtime, personality_main.SETTINGS, llm_client=None)
++
++
++def _entity(user_id: UUID, version: int) -> EntityProfile:
++    return EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=version, version=version)
++
++
++async def test_mvp_172_erasure_is_final_across_a_restart(cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    target, other = await seed_users(2)
++    orchestrator = _orchestrator(phi_codec)
++    await orchestrator.initialize()
++    for user_id in (target, other):
++        with acting_as_user(str(user_id)):
++            await orchestrator.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++    with acting_as_user(str(target)):
++        report = await orchestrator.build_erasure().erase(str(target))
++    assert report.complete is True and report.total_deleted == 1
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_profiles"), target) == 0
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_erasure_tombstones"), target) == 1
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_profiles"), other) == 1
++    restarted = _orchestrator(phi_codec)
++    await restarted.initialize()
++    with acting_as_user(str(target)):
++        with pytest.raises(ProfileErasedError):
++            await restarted.detect_personality(DetectPersonalityRequest(user_id=target, text=LONG_TEXT))
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_profiles"), target) == 0
++
++
++async def test_mvp_172_a_save_and_an_erase_at_the_same_time_never_leave_a_profile(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    """Two connections, as two processes would have. Every other round erases a user who already has a profile."""
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    user_ids = await seed_users(40)
++    outcomes = []
++    for number, user_id in enumerate(user_ids):
++        with acting_as_user(user_id):
++            if number % 2:
++                await repo.save_profile(_entity(user_id, 1))
++            calls = [repo.save_profile(_entity(user_id, 1 + number % 2)), repo.delete_user_data(user_id)]
++            if number % 4 > 1:
++                calls.reverse()
++            outcomes += await asyncio.gather(*calls, return_exceptions=True)
++    unexpected = [o for o in outcomes if isinstance(o, BaseException) and not isinstance(o, ProfileErasedError)]
++    assert unexpected == []
++    assert await superuser_conn.fetchval(
++        "SELECT count(*) FROM personality_profiles WHERE user_id = ANY($1::uuid[])", user_ids) == 0
++    assert await superuser_conn.fetchval(
++        "SELECT count(*) FROM personality_erasure_tombstones WHERE user_id = ANY($1::uuid[])", user_ids) == 40
++
++
++async def test_mvp_172_an_erase_waits_for_a_save_that_is_not_committed(
++        cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch) -> None:
++    """The erase cannot see that row yet; without a common lock both commit and the profile is back."""
++    (user_id,) = await seed_users(1)
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    stored, commit = asyncio.Event(), asyncio.Event()
++    transaction = ConnectionPoolManager.transaction
++
++    @asynccontextmanager
++    async def _commits_later(*args, **kwargs):
++        async with transaction(*args, **kwargs) as conn:
++            yield conn
++            stored.set()
++            await commit.wait()
++
++    with acting_as_user(user_id):
++        with monkeypatch.context() as held:
++            held.setattr(ConnectionPoolManager, "transaction", _commits_later)
++            saving = asyncio.create_task(repo.save_profile(_entity(user_id, 1)))
++            await asyncio.wait_for(stored.wait(), timeout=10)
++        erasing = asyncio.create_task(repo.delete_user_data(user_id))
++        await asyncio.wait({erasing}, timeout=0.5)
++        waited = not erasing.done()
++        commit.set()
++        await saving
++        assert await erasing == 1
++    assert waited
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_profiles"), user_id) == 0
++
++
++async def test_mvp_172_a_user_without_a_profile_is_tombstoned_and_a_repeat_keeps_the_first_time(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    with acting_as_user(user_id):
++        assert await repo.delete_user_data(user_id) == 0
++        first = await superuser_conn.fetchval(ERASED_AT, user_id)
++        assert await repo.delete_user_data(user_id) == 0
++        with pytest.raises(ProfileErasedError):
++            await repo.save_profile(_entity(user_id, 1))
++    assert first is not None and await superuser_conn.fetchval(ERASED_AT, user_id) == first
++
++
++async def test_mvp_172_a_failed_erase_leaves_no_tombstone(cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    """The tombstone commits with the deletes or not at all."""
++    (user_id,) = await seed_users(1)
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    repo._tombstones_table = "public.no_such_table"
++    with acting_as_user(user_id):
++        await PostgresPersonalityRepository(codec=phi_codec).save_profile(_entity(user_id, 1))
++        with pytest.raises(Exception, match="no_such_table"):
++            await repo.delete_user_data(user_id)
++    assert await superuser_conn.fetchval(COUNT.format(table="personality_profiles"), user_id) == 1
++    assert await superuser_conn.fetchval(ERASED_AT, user_id) is None
++
++
++async def test_mvp_172_every_table_of_the_user_is_emptied(cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    profile = _entity(user_id, 1)
++    with acting_as_user(user_id):
++        await repo.save_profile(profile)
++    await superuser_conn.execute(
++        "INSERT INTO profile_snapshots (id, user_id, created_at, updated_at, encryption_key_id, profile_id, "
++        "captured_at, reason) VALUES ($1, $2, now(), now(), 'test-k1', $3, now(), 'synthetic')",
++        uuid4(), user_id, profile.profile_id)
++    await superuser_conn.execute(
++        "INSERT INTO trait_assessments (id, user_id, created_at, updated_at, encryption_key_id, profile_id, source) "
++        "VALUES ($1, $2, now(), now(), 'test-k1', $3, 'text_analysis')", uuid4(), user_id, profile.profile_id)
++    with acting_as_user(user_id):
++        assert await repo.delete_user_data(user_id) == 3
++    for table in ("profile_snapshots", "trait_assessments", "personality_profiles"):
++        assert await superuser_conn.fetchval(COUNT.format(table=table), user_id) == 0, table
++
++
++async def test_mvp_172_a_save_that_is_behind_the_stored_version_changes_nothing(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    (user_id,) = await seed_users(1)
++    repo = PostgresPersonalityRepository(codec=phi_codec)
++    with acting_as_user(user_id):
++        for version in (2, 3):
++            await repo.save_profile(_entity(user_id, version))
++        for stale in (2, 3, 5):
++            with pytest.raises(ProfileVersionConflictError):
++                await repo.save_profile(_entity(user_id, stale))
++    assert await superuser_conn.fetchval(
++        "SELECT assessment_count FROM personality_profiles WHERE user_id = $1", user_id) == 3
++
++
++async def test_mvp_172_parallel_detects_in_two_processes_all_count(
++        cpm_default, seed_users, phi_codec, superuser_conn) -> None:
++    user_ids = await seed_users(20)
++    processes = [_orchestrator(phi_codec) for _ in range(2)]
++    for process in processes:
++        await process.initialize()
++
++    async def _detect(process, user_id: UUID) -> None:
++        with acting_as_user(user_id):
++            await process.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++
++    for user_id in user_ids:
++        await asyncio.gather(*(_detect(process, user_id) for process in processes))
++    rows = await superuser_conn.fetch(
++        "SELECT assessment_count FROM personality_profiles WHERE user_id = ANY($1::uuid[])", user_ids)
++    assert [row["assessment_count"] for row in rows] == [2] * 20

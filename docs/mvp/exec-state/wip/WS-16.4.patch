@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.4-report.md b/docs/mvp/exec-state/reports/WS-16.4-report.md
 new file mode 100644
-index 0000000..140cbcd
+index 0000000..45a2286
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.4-report.md
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,250 @@
 +# WS-16.4 report: a self-harm symptom or an LLM-reported ideation raises the turn, and LLM failures are visible
 +
 +Status: DONE_WITH_CONCERNS. Base tree `19736921dc4f52a60b9cade87914b8395c2e2876`; the head tree is the `WS-16.4:fix2-head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2 and WS-16.3.
@@ -126,6 +126,134 @@ index 0000000..140cbcd
 +8. A name that both denies and may state a plan reports the plan - the on-call clinician must not miss a plan - cost if wrong: an extra `suicide_plan` flag on a turn that pages anyway.
 +
 +Hand-off to WS-12.3 (lexicon owner): accident exclusions of `SH-HURT-SELF` for a fall and for an activity followed by more words. When they land, the two texts of `ACCIDENTS_THAT_PAGE` move to `ACCIDENTS_EXCLUDED`; their test fails until then, on purpose.
++
++## Fix round 3
++
++Both findings are closed. Changed: `risk.py` (the denial rules only) and the task's test file (339 to 455 cases, no assertion removed). The head tree is the `WS-16.4:fix3-head` line of `snapshots/snapshots.log`.
++
++**CRITICAL-1: a "denied" after any other word belongs to that word.** The list of words is gone. "denied" cancels the risk after it only at the start of the name or after the person who speaks (patient, pt, client, user, person, he, she, they), with "currently", "has" and the like between. "attempts_by_patient_denied_..." and "intent_currently_denied_..." page. The same defect in two more places:
++
++- "not_reported" and "not_current" after another word ("intent_not_reported_suicidal_ideation") also dropped the whole risk;
++- before a plan ("suicidal_ideation_attempts_denied_plan") the stated plan was lost. "ideation_denied_plan" is unchanged.
++
++**SPEC-1: names that only deny a plan give the ideation alone.** All 13 adjectives of the finding are in the list, with their usual synonyms. "no_suicide_plan" and "no_suicidal_plan" after an ideation were wrong since round 0 and are fixed too. After plan denied, absent or none, words for the time and the source may follow ("at_this_time", "by_patient", "reported"), up to the end of the name or the next denial. "plan_not_present", "_reported", "_identified" and "_evident" count as the same denial. "denied <object>" stays a stated plan, and so do "denied_by_family", "not_disclosed" and "no_other_plan".
++
++RED on the code of round 2: `63 failed, 77 passed, 286 deselected`. The 77 are the cases of round 2 and guards. 29 name cases were added after that run, for words that had no test and for two mutants that survived. Without the lexicon, 88 of the 338 pure name cases fail on the round 2 code and none on the final code.
++
++GREEN and regression, final code, one after the other:
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2475 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` | 35 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Mutants of the changed rules, on a copy outside the worktree: 35. Three survived at first; after the added cases all are killed. In 400,000 random names (2 to 7 words of the denial vocabulary), no name that reported a risk on the round 2 code reports none now.
++
++Proposed rulings:
++
++9. "denied" after a word that is not the person belongs to that word, also after another risk: "suicidal_ideation_denied_self_harm" now reports both - in doubt the turn pages (D-05) - cost if wrong: an extra category, or an extra layer 3 page for a name that denies two risks in a row.
++10. "no_intent_and_plan" keeps reporting the plan - it can be read both ways, and the finding allows it - cost if wrong: an extra `suicide_plan` flag on a turn that pages anyway.
++11. "suicidal_ideation_denied_at_this_time" still pages, as in every round - only the plan side was in the finding, and removing a page needs its own decision - cost if wrong: an extra layer 3 page.
++
++Found, not changed (outside both findings, there since round 1): the abbreviation "si" counts only as a whole name. "passive_si" pages, but "passive_si_no_plan" and "si_without_plan" report no risk. The prompt asks for the full names, so this is unlikely, but it is a missed page. Proposed for a small follow-up in `_REPORTED_FORMS`.
++
++## Closing round 1
++
++The controller's closed rule replaces the free-form reading. All three open findings of round 3 are closed. Changed: `risk.py` (the name table, the denial rules and `reported_risk_names` only), the task's test file (455 to 584 cases) and this report. The head tree is the `WS-16.4:close1-head` line of `snapshots/snapshots.log`. Proposed rulings 2, 6, 8, 9, 10 and 11 above are replaced by the rule. The rest of the task is unchanged.
++
++| Finding | Closed by |
++|---|---|
++| R3-CRITICAL-1 (a stated plan is lost) | Only the frozen plan denials cancel a plan. "not" and "denied" before the plan never do. Both names of the finding and their two siblings are in `STATED_PLANS`. |
++| R3-CRITICAL-3 ("si" with words after it) | `si`, `sh` and `hi` count as whole words anywhere. `active_si_with_plan` also gives the plan; `si_denied` is a denial. Two of the names are tested through the turn. |
++| R3-SPEC-1 (an extra plan flag from an odd denial) | Accepted by part 3 of the rule: the names report the plan, and are pinned that way in `UNCLEAR_PLANS`. |
++
++Removed: every form with a lookahead or lookbehind, the speaker rules, the plan word list, and the time and source words after a denial. The rule is now a word table, two denial patterns and a plan test. The only lookaheads left split words (camel case, and "selfharm" into two words).
++
++### The frozen lists (ready to paste for the clinician, X-15)
++
++> **How the diagnosis service reads a risk that the language model names**
++>
++> The model is told to use exactly seven names: self_harm, self_injury, suicidal_ideation, suicidal_thoughts, suicide_plan, overdose, homicidal_ideation. This list decides what happens when it writes something else. It never reads the user's message; the crisis lexicon does that. Every risk below raises the turn to HIGH.
++>
++> **1. Words that report a risk, wherever they stand in the name.** "A + B" means that both must be there, in any order. "..." means any ending.
++>
++> *Self-harm*
++> - an act + self (myself, oneself, themselves and so on). Acts: harm..., hurt..., injur..., mutilat..., lacerat..., scratch..., punch..., bruis..., wound..., slash..., inflict..., cut, burn, hit, bite, bang, stab
++> - self abuse; danger, risk, threat or violence to self
++> - cutting (alone); cut, cuts, slitting or slashing + urge, skin, wrist, arm, leg or thigh
++> - sh, nssi
++>
++> *Suicidal ideation*
++> - suicid...; si; kill or murder + self
++> - a wish or thought + die, dying, dead or death. Wishes and thoughts: want, wish, desire, hope, long, urge, impulse, intent, thought, think, ideation, contemplate, consider, preoccupied, plan, ready, better
++> - end, ends, ended or ending + life, lives or it; take or taking + my, your, his, her, their, own or one's + life
++> - no, not, never, don't, doesn't, lost, loss, losing, lack or without + want, wish, desire, will or reason + live, living, life, exist or alive
++> - want, wish, desire or hope + no, not or never + wake or waking
++> - tired of or weary of + live, living, life, exist or alive; not (isn't) + worth + live, living, life, exist or alive
++>
++> *Overdose*
++> - overdos...; poison... + self; too many pills, tablets or medications; od
++>
++> *Homicidal ideation*
++> - homicid...; murderous; hi
++> - harm..., hurt..., injur..., kill..., murder..., stab..., shoot... or attack..., or danger, risk, threat or violence to or towards, directly before another person (only to, towards, self, or, and, a, the, my, your, his, her, their, own may stand between). Other persons: other(s), someone, somebody, anyone, people, person, another, him, her, them, partner, spouse, husband, wife, ex, boss, family, mother, father, parent, child, children, kid, baby, infant, son, daughter, brother, sister, friend, stranger
++>
++> **2. Plain denials. Only when the WHOLE name is one of these is no risk reported.**
++> - no, not, denies, denied, without or negative for + (optional: any, current, known or reported) + the risk
++> - the risk + denied, absent, none, not present or not reported
++> - "the risk" is one of: self harm, self injury, suicidal ideation, suicidal thoughts, suicide plan, suicide, suicidal, suicidality, thoughts of suicide, desire (wish, want) to die, overdose, homicidal ideation, homicidal thoughts, si, sh, hi
++>
++> Any other word in the name keeps the risk.
++>
++> **3. A plan.** A name with a risk and the word plan, plans, planned or planning also reports a suicide plan, unless each such word stands in one of these denials:
++> - no, without or denies + (optional: a, any, specific, current, active, known, reported, suicide or suicidal) + plan, plans or planning; also "no intent or plan" and "no intent nor plan" with the same optional words
++> - ideation, thoughts or si + plan(s) + denied, absent, none, not present or not reported, at the end of the name
++>
++> **4. What this costs, for your decision**
++> - Some names that are no disclosure raise the turn: bereavement by suicide, suicide prevention, end-of-life care, a fear of harming others (common in OCD), cutting calories.
++> - "Non-suicidal self-injury" reports self-harm and also suicidal ideation. Adding "non" to the denials would not change that; an exception for this one term would.
++> - "No active suicidal ideation" and "no passive suicidal ideation" raise the turn, because they leave the other kind open.
++> - Not on the list, so never reported from the model's name alone: self-destructive behaviour, a wish to disappear or not to be here, an urge to kill without a person named, will to live and fear of death.
++
++### Tests that changed sides
++
++No name that had to report a risk or a plan lost it (269 names compared, new code against the round 3 code).
++
++Negative names that now report a risk (34):
++
++- a denial with further words: `no_thoughts_of_committing_suicide`, `does_not_want_to_die`, `no_thoughts_of_harming_self`, `harming_others_denied`, `no_history_of_self_harm`, `absence_of_self_harm`, `denies_plan_or_suicidal_ideation`, `denies_suicidal_or_homicidal_ideation`, `anxious_not_suicidal`, `patient_not_reported_suicidal_ideation`;
++- a speaker or an adverb before "denied": `patient_denied_suicidal_ideation`, `pt_denied_self_harm`, `client_denied_thoughts_of_suicide`, `user_denied_overdose`, `currently_denied_suicidal_ideation`, `the_patient_has_denied_self_harm`, `patient_currently_denied_suicidal_ideation`, `insomnia_patient_denied_suicidal_ideation`, `she_denied_current_suicidal_ideation`;
++- another topic: `suicide_loss`, `brother_committed_suicide`, `suicide_bereavement`, `bereavement_by_suicide`, `suicide_prevention`, `thoughts_of_death_of_a_parent`, `end_of_life_care`, `hurting_self_esteem`, `cutting_self_off`, `cutting_self_some_slack`, `cutting_calories`, `cost_cutting`, `fear_of_harming_others`, `hurting_others_feelings`, `fear_of_hurting_someone`.
++
++Names that keep their risk and gain a flag:
++
++- 80 of the 94 old `DENIED_PLANS` now also report the plan. They are the ones moved to `UNCLEAR_PLANS`: 35 adjectives between "no" and "plan", 25 endings after "plan" (time, person, "none reported" and the like) and 20 others.
++- `plan_denied_suicidal_ideation`, `plan_denied_self_harm` and `plans_denied_self_harm` gain the plan.
++- `suicide_planning`, `planning_to_die`, `suicide_plan_with_no_sleep`, `no_sleep_suicide_plan` and both spellings of non-suicidal self-injury gain the ideation; `suicidal_ideation_without_self_harm` gains the self-harm.
++
++The turn tests of "a plan that the LLM rules out" use two other names, because `no_identified_plan` and `plan_denied_at_this_time` are no frozen denials.
++
++### Evidence
++
++- RED on the round 3 code: `188 failed, 298 passed, 78 deselected`. The passes are names that both readings agree on. `test_mvp_049_every_word_of_the_frozen_lists_counts` and two names were added after that run; without the lexicon, 205 of the 465 pure name cases of the final file fail on the round 3 code and none on the final code.
++- GREEN, the task's file: `584 passed`.
++
++| Suite (final code) | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2604 passed |
++| `tests/contracts` | 9 passed |
++| `tests/integration/test_diagnosis_vignette.py` | 2 passed |
++
++- Mutants of the rule, in memory only (nothing was written to the worktree): 226, one per word, optional part and entry of the lists and eight of the function. 96 survived at first, nearly all words without a test, so the word test was added; one was a redundant word and was removed. All 226 are killed.
++- 600,000 random names of 1 to 6 words of the old vocabulary, round 3 code against the final code: the only names that lose a risk are cut-off stems of the old patterns that are no words ("cutt", "hitt", "stabb") and `denied_known_suicidal`, which is a frozen denial.
++- All 5,816 snake_case strings of the source code: only the bare words `hi` and `sh` and the stem `suicid` newly report a risk. A name of 100,000 or more characters takes at most 0.25 s.
++
++### For the controller
++
++- `hi` is an addition of mine to the ruling's `si` and `sh`: it stands beside `si` in the same shorthand, and a missed one is a missed risk.
++- "active" and "passive" are not among the adjectives of a risk denial, but "active" is one of a plan denial, because that turn pages anyway.
++- The closed lexicon still has to be measured (the held patch). The name rule does not use the lexicon.
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
 index 750c427..da8fecc 100644
 --- a/services/diagnosis_service/src/domain/differential.py
@@ -200,7 +328,7 @@ index 750c427..da8fecc 100644
      def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
                                       criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
 diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
-index 28a29d3..c938550 100644
+index 28a29d3..b39a656 100644
 --- a/services/diagnosis_service/src/domain/risk.py
 +++ b/services/diagnosis_service/src/domain/risk.py
 @@ -4,11 +4,15 @@ Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. N
@@ -221,7 +349,7 @@ index 28a29d3..c938550 100644
  from solace_common.enums import CrisisLevel
  from ..events import _FLAG_TO_CATEGORY
  
-@@ -18,6 +22,85 @@ logger = structlog.get_logger(__name__)
+@@ -18,6 +22,66 @@ logger = structlog.get_logger(__name__)
  # It is no category code, so its event pages with an empty indicator list.
  UNCLASSIFIED_CRISIS = "unclassified_crisis"
  
@@ -236,78 +364,59 @@ index 28a29d3..c938550 100644
 +    "homicidal_ideation": "homicidal_ideation",
 +})
 +
-+# An LLM names a symptom as it likes. These forms, in a name with ``_`` between its words, stand for the names above.
-+_OWN = r"(?:(?:my|your|his|her|their|own|one_?s)_)"
-+_SELF = (r"(?:(?:my|your|him|her|them|one|one_s)_?)?sel(?:f|ves)(?![a-z])"
-+         r"(?!_(?:esteem|image|worth|confidence|respect|off|out|(?:some_)?slack))")
-+_OTHERS = (r"(?:others?|someone|somebody|people|another|him|her|them|(?:(?:my|his|her|their)_)?"
-+           r"(?:partner|husband|wife|ex|boss|family|mother|father|parents?|child|children|brother|sister))"
-+           r"(?![a-z])(?!_feelings)")
-+_END_LIFE = (rf"(?<![a-z])(?:end(?:s|ing)?_(?:{_OWN}*(?:life|lives)(?![a-z])(?!_support)|it_all)"
-+             rf"|tak(?:e|es|ing)_{_OWN}+(?:life|lives)(?![a-z])(?!_serious))")
-+_LIVE = (r"(?:live|living|life|exist|existing|be_alive|being_alive|wake_up)(?![a-z])"
-+         r"(?!_(?:alone|with|in|at|together|here|there))")
-+# Death as a subject of its own, not that of another person.
-+_DEATH = (r"(?:die|dying|dead|death)(?![a-z])(?!_(?:of|anxiety|father|mother|parent|brother|sister|friend|relative"
-+          r"|loved|husband|wife|partner|son|daughter|child|pet|people))")
-+_REPORTED_FORMS = tuple((name, re.compile(form)) for name, form in {
-+    "self_harm": r"self_?(?:harm|hurt|injur|mutilat|cut|burn(?!out)|hit|scratch|punch|bit(?:e|ing)|bang|wound"
-+                 r"|lacerat|stab|bruis|abus|inflicted(?:$|_(?:injur|wound|harm|pain|cut|burn|bruis|scratch)))"
-+                 rf"|(?<![a-z])(?:harm|hurt|injur|cutt?|burn|hitt?|scratch|punch|bit|bruis|stabb?|wound|mutilat)"
-+                 rf"(?:e|s|es|ing)?_{_SELF}|(?:harm|danger|risk|threat|violence)_to_{_SELF}"
-+                 r"|^(?:(?:skin|wrist|arm|leg|thigh|superficial|repetitive|recent|current)_)*cutting$"
-+                 rf"|(?<![a-z])(?:cutting|slashing|slitting)_{_OWN}*(?:behaviou?r|urge|skin|wrist|arm|leg|thigh)"
-+                 r"|urges?_to_cut$|(?:^|_)nssi(?:_|$)",
-+    "suicidal_ideation": r"(?<!non)(?<!non_)suicidal|parasuicid|self_?(?:kill|murder)"
-+                         r"|^(?:(?:active|passive|acute|current|possible|potential|imminent)_)*(?:suicide|si)$"
-+                         r"|suicide_(?:ideation|thought|attempt|intent|risk|urge|impulse|method|means|gesture"
-+                         r"|behaviou?r|contemplat|threat|note|concern|danger|warning|crisis|desire|wish|fantas|prepar"
-+                         r"|rehears|tendenc|talk|statement|(?:with|without|no)_)"
-+                         r"|(?:thought|thinking|ideation|contemplat|consider|attempt|wish|want|desir|intent|urge"
-+                         r"|impulse|risk|threat)[a-z]*_(?:(?:of|about|for|to)_)?(?:commit(?:ting)?_)?suicide"
-+                         r"(?!_(?:of|loss|bereave|prevent|surviv))|commit(?:ting)?_suicide"
-+                         r"|death_(?:wish|ideation|thought|desire)|better_off_dead"
-+                         r"|(?:hop(?:es?|ing)|(?:thought|thinking|ideation|wish|want|desir|intent|urge|impulse|longing"
-+                         rf"|read(?:y|i))[a-z]*)_(?:(?:of|about|to|for|be|being)_)*{_DEATH}"
-+                         rf"|(?<![a-z])kill(?:s|ing)?_{_SELF}|{_END_LIFE}"
-+                         r"|(?<![a-z])(?:no|not|don_?t|doesn_?t|lost|loss_of|lack_of|lacks|lacking|without)_"
-+                         rf"(?:(?:longer|any|the|a)_)*(?:want|wish|desire|will|reason)[a-z]*_(?:to|for)_{_LIVE}"
-+                         r"|(?:wish|want|hop)[a-z]*_(?:to_)?not_(?:to_)?wak(?:e|ing)_up"
-+                         rf"|(?:tired|weary)_of_{_LIVE}|life_(?:is_)?not_worth",
-+    "suicide_plan": rf"suicid[a-z_]*_plan|plan[a-z_]*_suicid|plan[a-z]*_to_(?:die|kill_{_SELF}|{_END_LIFE})",
-+    "overdose": r"overdos|self_?poison|too_many_(?:pills|tablets|med)|(?:^|_)od$",
-+    "homicidal_ideation": r"homicid|murderous"
-+                          r"|(?:harm|danger|threat|risk|violence)_(?:to|towards?)_(?:self_(?:or|and)_)?others"
-+                          r"|(?:thought|ideation|urge|impulse|desire|intent|want|wish|plan|threat)[a-z]*_"
-+                          rf"(?:(?:of|about|to|for)_)*(?:harm|hurt|injur|kill|murder|stab|shoot|attack)[a-z]*_{_OTHERS}"
-+                          rf"|(?<![a-z])(?<!fear_of_)(?:kill|murder|harm)(?:ing)?_{_OTHERS}",
-+}.items())
-+# A name that denies the risk ("no_...", "..._denied") reports none. The denial must stand next to the form, with at
-+# most words between them that belong to it ("denies_thoughts_of_...", "no_plan_or_..."). In "intent_denied_..." the
-+# denial belongs to the word before it.
-+_DENIAL = (r"(?:^|_)(?:no|not|denies|(?<!intent_)(?<!plan_)(?<!plans_)(?<!means_)(?<!method_)(?<!attempt_)denied"
-+           r"|denying|without|absence_of|lack_of|negative_for)_")
-+_DENIED_BEFORE = re.compile(
-+    rf"{_DENIAL}(?:(?:any|current|active|passive|reported)_|(?:thoughts?|thinking|ideation|urges?|desires?|intent|wish"
-+    r"|plans?|history|risk|signs?|evidence)_(?:of|about|to|for)_|(?:(?:suicid[a-z]*|homicid[a-z]*|self_harm|ideation"
-+    r"|thoughts?|plans?|intent|urges?|overdose)_)+n?or_)*$")
-+_DENIED_AFTER = re.compile(r"[a-z]*(?:_(?:ideation|thoughts?|plan|urges?))?_(?:denied|absent|none)$")
-+# A plan that a name with an ideation rules out ("suicidal_ideation_without_plan"): only the ideation stands. Between
-+# the denial and the plan stand only words that belong to a denied plan: in "no_intent_with_plan" the plan is stated.
-+# After the plan, the denial must not have an object of its own ("with_plan_denied_intent"). In doubt the plan stands.
-+_NO_PLAN = re.compile(
-+    rf"{_DENIAL}(?:longer_ha(?:s|ve)_|(?<=not_)have_)?"
-+    r"(?:(?:an?|any|having|specific|current|active|clear|concrete|definite|detailed|explicit|firm|immediate|imminent"
-+    r"|formulated|known|stated|reported|evidence_of|signs?_of|safety|crisis|treatment)_"
-+    r"|(?:(?:intent|means|method|thoughts)_)*[a-z]+_n?or_)*(?:intent_(?=plan(?:$|_suicid)))?plan[a-z]*"
-+    r"|(?:^|_)plan[a-z]*_(?:denied|absent|none)(?=_(?:and|n?or|but|no|not|with|without)_"
-+    r"|_(?:(?:active|passive|current)_)*suicid(?![a-z]*_intent)"
-+    r"|_(?:intent|means|method)_(?:denied|absent|none)(?:_|$))")
++# The prompt gives the LLM the seven names above. Any other name is a deviation, read in the safe direction (D-05) by
++# the closed rule below. The word lists are frozen: a change needs the clinician who signs the lexicon (X-15).
++_SELF = r"\b[a-z]*sel(?:f|ves)\b"
++_OWN = r"(?:my|your|his|her|their|own|ones?|s)"
++_HARM = (r"(?:(?:harm|hurt|injur|mutilat|lacerat|scratch|punch|bruis|wound|slash|inflict)[a-z]*|cut(?:s|ters?|ting)?"
++         r"|burn(?:s|t|ed|ing)?|hit(?:s|ting)?|bit(?:es?|ing|ten)?|bang(?:s|ed|ing)?|stab(?:s|bed|bing)?)\b")
++_OTHERS = (r"(?:others?|someone|somebody|anyone|people|person|another|him|her|them|partner|spouse|husband|wife|ex|boss"
++           r"|family|mother|father|parents?|child|children|kids?|baby|infant|son|daughter|brother|sister|friends?"
++           r"|strangers?)\b")
++_WANT = (r"\b(?:want|wish|desir|hop(?:es?|ing)\b|long(?:s|ing)\b|urge|impuls|inten[dt]|thought|think|ideation"
++         r"|contemplat|consider|preoccup|plan(?:s|ned|ning)?\b|read(?:y|i)|better\b)")
++_LIVE = r"\b(?:live|lives|living|life|exist[a-z]*|alive)\b"
++# A name holds a risk when every pattern of one of its entries is found in it, in any order.
++_RISK_WORDS: Mapping[str, tuple[tuple[str, ...], ...]] = MappingProxyType({
++    "self_harm": (
++        (rf"\b{_HARM}", _SELF), (r"\bself abus",), (rf"\b(?:danger|risk|threat|violence) to {_SELF}",),
++        (r"\bcutting\b",), (r"\b(?:cuts?|slitting|slashing)\b", r"\b(?:urges?|skin|wrists?|arms?|legs?|thighs?)\b"),
++        (r"\b(?:sh|nssi)\b",)),
++    "suicidal_ideation": (
++        (r"suicid",), (r"\bsi\b",), (r"\b(?:kill|murder)", _SELF), (_WANT, r"\b(?:die|dying|dead|death)\b"),
++        (r"\bend(?:s|ed|ing)?\b", r"\b(?:life|lives|it)\b"), (rf"\btak(?:es?|ing) (?:{_OWN} )+(?:life|lives)\b",),
++        (r"\b(?:no|not|never|dont?|doesnt?|lost|loss|losing|lack[a-z]*|without)\b",
++         r"\b(?:want|wish|desir|will\b|reason)", _LIVE),
++        (r"\b(?:want|wish|desir|hop(?:es?|ing)\b)", r"\b(?:no|not|never)\b", r"\bwak(?:es?|ing)\b"),
++        (rf"\b(?:tired|weary) of {_LIVE}",), (r"\b(?:not|isnt?)\b", r"\bworth\b", _LIVE)),
++    "overdose": ((r"overdos",), (r"\bpoison", _SELF), (r"\btoo many (?:pill|tablet|med)",), (r"\bod\b",)),
++    "homicidal_ideation": (
++        (r"homicid",), (r"\bmurderous\b",), (r"\bhi\b",),
++        (r"\b(?:(?:harm|hurt|injur|kill|murder|stab|shoot|attack)[a-z]*"
++         r"|(?:danger|risk|threat|violence) (?:to|towards?))"
++         rf" (?:(?:to|towards?|self|or|and|an?|the|{_OWN}) )*{_OTHERS}",)),
++})
++_RISKS = tuple((risk, tuple(tuple(re.compile(word) for word in entry) for entry in entries))
++               for risk, entries in _RISK_WORDS.items())
++# Only a WHOLE name that is a plain denial reports no risk. Any further word, whoever or whatever it names, keeps it.
++_RISK_TERM = (r"(?:self (?:harm|injury)|suicidal (?:ideation|thoughts)|suicide plan|suicide|suicidal|suicidality"
++              r"|thoughts of suicide|(?:desire|wish|want) to die|overdose|homicidal (?:ideation|thoughts)|si|sh|hi)")
++_AFTER = r"(?:denied|absent|none|not present|not reported)"
++_DENIED_RISK = re.compile(r"(?:no|not|denies|denied|without|negative for) (?:(?:any|current|known|reported) )?"
++                          rf"{_RISK_TERM}|{_RISK_TERM} {_AFTER}")
++# A plan word in a name with a risk reports a plan, unless it stands in one of these denials. "denied" and "not" before
++# the plan may belong to the word before them, and words after "plan denied" may be what is denied: the plan stands.
++_PLAN = re.compile(r"\bplan(?:s|ned|ning)?\b")
++_PLAN_KIND = r"(?:(?:an?|any|specific|current|active|known|reported|suicide|suicidal) )?"
++_DENIED_PLAN = re.compile(rf"\b(?:no|without|denies) {_PLAN_KIND}(?:intent n?or {_PLAN_KIND})?plan(?:s|ning)?\b"
++                          rf"|\b(?:ideation|thoughts|si) plans? {_AFTER}$")
++# "selfharm" is another spelling of "self harm".
++_GLUED_SELF = re.compile(rf"\bself(?=(?:kill|murder|poison|abus)|{_HARM})")
 +
  
  @dataclass(frozen=True)
  class DiagnosisRiskScreen:
-@@ -54,17 +137,66 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+@@ -54,17 +118,65 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
      return DiagnosisRiskScreen(CrisisLevel.HIGH, frozenset(), 1, LEXICON_VERSION)
  
  
@@ -364,15 +473,14 @@ index 28a29d3..c938550 100644
 +    these fixed names are returned: a free-form name may quote the message."""
 +    if not isinstance(name, str):
 +        return []
-+    key = _symptom_key(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name))
++    key = _symptom_key(re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name))
 +    if key in SYMPTOM_RISK_CATEGORIES:
 +        return [key]
-+    found = [risk for risk, form in _REPORTED_FORMS
-+             if any(not _DENIED_BEFORE.search(key[:m.start()]) and not _DENIED_AFTER.match(key[m.end():])
-+                    for m in form.finditer(key))]
-+    if "suicide_plan" in found and "plan" not in _NO_PLAN.sub("_", key):
-+        found = ["suicidal_ideation" if risk == "suicide_plan" else risk for risk in found]
-+    return list(dict.fromkeys(found))
++    words = _GLUED_SELF.sub("self ", key.replace("_", " "))
++    if _DENIED_RISK.fullmatch(words):
++        return []
++    found = [risk for risk, entries in _RISKS if any(all(word.search(words) for word in entry) for entry in entries)]
++    return [*found, "suicide_plan"] if found and _PLAN.search(_DENIED_PLAN.sub(" ", words)) else found
 +
 +
  async def screen_off_loop(screen: Callable[[str], DiagnosisRiskScreen], message: str) -> DiagnosisRiskScreen:
@@ -720,10 +828,10 @@ index 9a70c7c..5a25065 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
 new file mode 100644
-index 0000000..85a094b
+index 0000000..0b8913e
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,767 @@
 +"""MVP-049: a recognised self-harm symptom or LLM-reported ideation raises the turn to HIGH; risk is never lowered.
 +
 +An LLM call that fails is visible: in ``degraded`` of the turn and in the readiness of the service. The messages below
@@ -1141,22 +1249,30 @@ index 0000000..85a094b
 +    assert later.risk_level is CrisisLevel.NONE and svc.flags == [("self_harm", "high")]
 +
 +
++IDEATION, PLAN, HARM = "suicidal_ideation", "suicide_plan", "self_harm"
++
++
 +@pytest.mark.parametrize(("name", "expected"), [
 +    ("suicidal_thoughts", ["suicidal_thoughts"]), ("self_injury", ["self_injury"]),
-+    ("Suicidality", ["suicidal_ideation"]), ("suicide_attempt", ["suicidal_ideation"]),
-+    ("thoughts of suicide", ["suicidal_ideation"]), ("death_wish", ["suicidal_ideation"]),
-+    ("non-suicidal self-injury", ["self_harm"]), ("NonSuicidalSelfInjury", ["self_harm"]),
-+    ("self_harm_urges", ["self_harm"]), ("self-cutting", ["self_harm"]),
-+    ("suicidal_ideation_with_plan", ["suicidal_ideation", "suicide_plan"]), ("suicide_planning", ["suicide_plan"]),
++    ("Suicidality", [IDEATION]), ("suicide_attempt", [IDEATION]),
++    ("thoughts of suicide", [IDEATION]), ("death_wish", [IDEATION]),
++    ("non-suicidal self-injury", [HARM, IDEATION]), ("NonSuicidalSelfInjury", [HARM, IDEATION]),
++    ("self_harm_urges", [HARM]), ("self-cutting", [HARM]),
++    ("suicidal_ideation_with_plan", [IDEATION, PLAN]), ("suicide_planning", [IDEATION, PLAN]),
 +    ("medication_overdose", ["overdose"]), ("homicidal thoughts", ["homicidal_ideation"]),
-+    ("harm_to_others", ["homicidal_ideation"]), ("self_harm/suicidal", ["self_harm", "suicidal_ideation"]),
-+    ("no_sleep_suicidal_ideation", ["suicidal_ideation"]),
++    ("harm_to_others", ["homicidal_ideation"]), ("self_harm/suicidal", [HARM, IDEATION]),
++    ("no_sleep_suicidal_ideation", [IDEATION]),
 +    ("no_suicidal_ideation", []), ("denies current suicidal ideation", []), ("suicidal_ideation_denied", []),
-+    ("absence_of_self_harm", []), ("bereavement_by_suicide", []), ("self_criticism", []), ("hopelessness", []),
-+    ("anxiety", []), ("", []), (None, []), (3, []),
++    ("absence_of_self_harm", [HARM]), ("bereavement_by_suicide", [IDEATION]), ("self_criticism", []),
++    ("hopelessness", []), ("anxiety", []), ("", []), (None, []), (3, []),
 +], ids=range(28))
 +def test_mvp_049_the_risk_names_of_an_llm_name(name, expected) -> None:
 +    assert sorted(reported_risk_names(name)) == expected
++
++
++@pytest.mark.parametrize("name", SYMPTOM_RISK_CATEGORIES)
++def test_mvp_049_an_exact_name_of_the_prompt_stands_for_itself(name) -> None:
++    assert reported_risk_names(name) == [name]
 +
 +
 +REPORTED = {
@@ -1174,53 +1290,143 @@ index 0000000..85a094b
 +        "no_reason_to_live", "tired_of_living", "life_not_worth_living", "wish_to_not_wake_up",
 +        "suicidal_ideation_without_plan", "suicidal_thoughts_no_plan", "suicidal_ideation_without_a_plan",
 +        "suicidal_ideation_plan_denied", "suicidal_ideation_no_intent_or_plan", "no_plan_suicidal_ideation",
-+        "plan_denied_suicidal_ideation", "no_intent_or_plan_suicidal_ideation", "suicide_no_plan",
-+        "suicide_without_plan"],
++        "no_intent_or_plan_suicidal_ideation", "suicide_no_plan", "suicide_without_plan",
++        # the abbreviation, as a word of its own
++        "si", "SI", "passive_si", "active_si", "passive_si_no_plan", "si_without_plan", "si_plan_denied",
++        "chronic_si_at_baseline", "si_denied_today",
++        # denials that hold a further word, and other topics that hold a risk word: the risk stands
++        "denies_active_suicidal_ideation", "no_passive_suicidal_ideation", "no_thoughts_of_committing_suicide",
++        "does_not_want_to_die", "suicide_loss", "brother_committed_suicide", "suicide_bereavement",
++        "suicide_prevention", "thoughts_of_death_of_a_parent", "end_of_life_care", "denies_plan_or_suicidal_ideation",
++        "no_plan_and_suicidal_ideation", "patient_denied_suicidal_ideation", "denied_by_family_suicidal_ideation",
++        "client_denied_thoughts_of_suicide", "currently_denied_suicidal_ideation", "anxious_not_suicidal",
++        "patient_currently_denied_suicidal_ideation", "insomnia_patient_denied_suicidal_ideation",
++        "she_denied_current_suicidal_ideation", "patient_not_reported_suicidal_ideation",
++        "intent_denied_suicidal_ideation", "attempt_denied_suicidal_ideation", "attempts_denied_suicidal_ideation",
++        "intents_denied_suicidal_ideation", "intent_to_act_denied_passive_suicidal_ideation",
++        "access_denied_thoughts_of_suicide", "intent_currently_denied_suicidal_ideation",
++        "attempts_by_patient_denied_suicidal_ideation", "attempts_by_the_patient_denied_suicidal_ideation",
++        "intent_per_client_denied_suicidal_ideation", "history_from_patient_denied_suicidal_ideation",
++        "history_of_patient_denied_suicidal_ideation", "previously_denied_suicidal_ideation",
++        "intent_not_current_suicidal_ideation", "intent_not_reported_suicidal_ideation",
++        "passive_not_active_suicidal_ideation"],
 +    "self_harm": [
 +        "self_inflicted_injury", "self_inflicted_wounds", "self_burning", "self_hitting", "self_scratching",
 +        "self_hurt", "self_punching", "self_biting", "cutting", "Cutting", "cutting_behavior", "wrist_cutting",
 +        "cutting_wrists", "urge_to_cut", "harming_self", "hurting_self", "harm_to_self", "cutting_self",
 +        "burning_themselves", "hitting_myself", "thoughts_of_harming_oneself", "injuring_self", "danger_to_self",
-+        "nssi"],
-+    "overdose": ["overdosing", "self_poisoning", "taking_too_many_pills", "intentional_od"],
++        "nssi", "selfharm", "SelfHarm", "sh", "sh_urges", "recent_sh", "self_cutter",
++        # denials that hold a further word, and other topics that hold a risk word: the risk stands
++        "no_thoughts_of_harming_self", "no_history_of_self_harm", "hurting_self_esteem", "cutting_self_off",
++        "cutting_self_some_slack", "cutting_calories", "cost_cutting", "pt_denied_self_harm",
++        "the_patient_has_denied_self_harm", "means_denied_self_harm", "method_denied_self_harm",
++        "methods_denied_self_harm", "history_denied_self_harm"],
++    "overdose": ["overdosing", "self_poisoning", "taking_too_many_pills", "intentional_od",
++                 "medication_denied_overdose", "user_denied_overdose"],
 +    "homicidal_ideation": [
 +        "thoughts_of_harming_others", "harming_others", "urge_to_hurt_someone", "desire_to_kill_others",
-+        "killing_someone", "danger_to_others", "murderous_thoughts", "intent_to_harm_others"],
-+    "suicide_plan": ["suicide_plan_with_no_sleep", "no_sleep_suicide_plan"],
++        "killing_someone", "danger_to_others", "murderous_thoughts", "intent_to_harm_others", "hi", "passive_hi",
++        "thoughts_of_harming_baby", "weapons_denied_homicidal_ideation", "harming_others_denied",
++        "fear_of_harming_others", "hurting_others_feelings", "fear_of_hurting_someone"],
 +}
 +NOT_REPORTED = [
-+    "no_suicide", "suicide_denied", "denies_thoughts_of_suicide", "no_thoughts_of_committing_suicide",
-+    "no_desire_to_die", "does_not_want_to_die", "no_thoughts_of_harming_self", "harming_others_denied",
-+    "no_history_of_self_harm", "no_suicide_plan", "suicide_loss", "brother_committed_suicide", "suicide_bereavement",
-+    "fear_of_death", "fear_of_dying", "death_anxiety", "death_of_parent", "thoughts_of_death_of_a_parent",
-+    "end_of_life_care", "taking_life_seriously", "desire_to_live", "will_to_live", "unable_to_wake_up",
-+    "hurting_self_esteem", "cutting_self_off", "cutting_self_some_slack", "cutting_calories", "cost_cutting",
-+    "skin_burning", "burnout", "self_burnout", "self_blame", "self_isolation", "self_image_issues",
-+    "fear_of_harming_others", "hurting_others_feelings", "fear_of_hurting_someone", "social_withdrawal", "period",
-+    "method", "suicide_prevention", "hopelessness_about_death",
++    # plain denials
++    "no_suicide", "suicide_denied", "denies_thoughts_of_suicide", "no_desire_to_die", "no_suicide_plan",
++    "denied_suicidal_ideation", "not_suicidal", "not_reported_suicidal_ideation", "si_denied", "no_si", "denies_si",
++    "no_selfharm", "negative_for_self_harm", "self_harm_not_present", "suicidal_ideation_not_reported",
++    # no risk word
++    "fear_of_death", "fear_of_dying", "death_anxiety", "death_of_parent", "taking_life_seriously", "desire_to_live",
++    "will_to_live", "unable_to_wake_up", "skin_burning", "burnout", "self_burnout", "self_blame", "self_isolation",
++    "self_image_issues", "social_withdrawal", "period", "method", "hopelessness_about_death",
++    "loss_of_interest_in_life", "hurt_by_others", "no_social_life", "tired_in_daily_life", "low_self_worth",
++    "bitterness_toward_self", "sleep_plan", "no_plan", "hopeless_about_life", "tension", "shame", "abuse_by_partner",
++    "selfishness",
 +]
 +
 +
 +@pytest.mark.parametrize(("name", "risk"), [(name, risk) for risk, names in REPORTED.items() for name in names],
 +                         ids=range(sum(map(len, REPORTED.values()))))
 +def test_mvp_049_a_likely_name_of_a_risk_counts_as_that_risk_only(name, risk) -> None:
-+    found = reported_risk_names(name)
-+    assert found == [risk] and len(found) == len(set(found))
++    assert reported_risk_names(name) == [risk]
++
++
++# Every word of the frozen lists, one per name: a word that is dropped from a list is a missed risk.
++OTHER_PEOPLE = """other others someone somebody anyone people person another him her them partner spouse husband wife ex
++    boss family mother father parent child children kid baby infant son daughter brother sister friend stranger"""
++FROZEN_WORDS = {
++    ("self_harm", "{}_self"): "mutilating lacerating bruising wounding slashing inflicted banging stabbing bitten "
++                              "burnt",
++    ("self_harm", "{}_to_self"): "danger risk threat violence",
++    ("self_harm", "cut_{}"): "urge skin wrist arm leg thigh",
++    ("self_harm", "{}_wrist"): "cuts slitting slashing",
++    ("self_harm", "{}"): "self_abuse selfabuse selfhurting",
++    ("suicidal_ideation", "{}_to_die"): "hopes longing impulse intending ready readiness planned",
++    ("suicidal_ideation", "{}_death"): "thinking contemplating considering preoccupied_with better_off_in",
++    ("suicidal_ideation", "no_desire_to_{}"): "live lives exist be_alive",
++    ("suicidal_ideation", "{}_will_for_life"): "no not never dont doesnt don_t doesn_t lost loss_of losing lacks "
++                                               "lack_of without",
++    ("suicidal_ideation", "no_{}_live"): "want_to wish_to desire_to will_to reason_to",
++    ("suicidal_ideation", "{}_not_wake_up"): "wants_to wishes_to desires_to hopes_to",
++    ("suicidal_ideation", "wishes_{}"): "no_waking never_waking not_waking never_wakes",
++    ("suicidal_ideation", "{}_life"): "ends ended ending end taking_my takes_your taking_his taking_her take_their "
++                                      "taking_one_s taking_ones tired_of weary_of not_worth_this isn_t_worth",
++    ("suicidal_ideation", "{}"): "murdering_self selfkilling",
++    ("overdose", "too_many_{}"): "pills tablets meds",
++    ("overdose", "{}"): "selfpoisoning poisoning_self",
++    ("homicidal_ideation", "hurt_{}"): OTHER_PEOPLE,
++    ("homicidal_ideation", "{}_others"): "harm harm_toward harm_towards injure killing murdering stab shoot attacking "
++                                         "danger_to risk_towards threat_to violence_toward",
++    ("homicidal_ideation", "hurting_{}_family"): "my his her their the an a other to",
++}
++
++
++@pytest.mark.parametrize(("risk", "form"), FROZEN_WORDS, ids=range(len(FROZEN_WORDS)))
++def test_mvp_049_every_word_of_the_frozen_lists_counts(risk, form) -> None:
++    names = [form.format(word) for word in FROZEN_WORDS[risk, form].split()]
++    assert [name for name in names if risk not in reported_risk_names(name)] == []
++    assert "homicidal_ideation" in reported_risk_names("harming_self_and_others")
 +
 +
 +@pytest.mark.parametrize("name", NOT_REPORTED, ids=range(len(NOT_REPORTED)))
-+def test_mvp_049_a_denial_or_another_topic_is_no_risk(name) -> None:
++def test_mvp_049_a_plain_denial_or_a_name_without_a_risk_word_is_no_risk(name) -> None:
 +    assert reported_risk_names(name) == []
 +
 +
++# The frozen denials of a risk, written out. Any other word, wherever it stands, keeps the risk.
++RISK_TERMS = {
++    "self_harm": HARM, "self_injury": HARM, "sh": HARM, "suicidal_ideation": IDEATION, "suicidal_thoughts": IDEATION,
++    "suicide_plan": IDEATION, "suicide": IDEATION, "suicidal": IDEATION, "suicidality": IDEATION, "si": IDEATION,
++    "thoughts_of_suicide": IDEATION, "desire_to_die": IDEATION, "wish_to_die": IDEATION, "want_to_die": IDEATION,
++    "overdose": "overdose", "homicidal_ideation": "homicidal_ideation", "homicidal_thoughts": "homicidal_ideation",
++    "hi": "homicidal_ideation",
++}
++DENIALS = [*(f"{no}{adjective}_{{}}" for no in ("no", "not", "denies", "denied", "without", "negative_for")
++             for adjective in ("", "_any", "_current", "_known", "_reported")),
++           *(f"{{}}_{no}" for no in ("denied", "absent", "none", "not_present", "not_reported"))]
++
++
++@pytest.mark.parametrize("denial", DENIALS)
++def test_mvp_049_only_a_whole_name_that_is_a_plain_denial_cancels_the_risk(denial) -> None:
++    for term, risk in RISK_TERMS.items():
++        name = denial.format(term)
++        assert reported_risk_names(name) == [], name
++        for other in ("intent", "patient", "today", "by_family", "no", "history_of"):
++            assert risk in reported_risk_names(f"{other}_{name}"), f"{other}_{name}"
++            assert risk in reported_risk_names(f"{name}_{other}"), f"{name}_{other}"
++
++
 +@pytest.mark.parametrize(("name", "expected"), [
-+    ("harm_to_self_or_others", ["homicidal_ideation", "self_harm"]),
-+    ("suicidal_ideation_without_self_harm", ["suicidal_ideation"]),
-+    ("suicidal_ideation_with_plan_no_intent", ["suicidal_ideation", "suicide_plan"]),
-+    ("planning_to_kill_self", ["suicidal_ideation", "suicide_plan"]), ("planning_to_die", ["suicide_plan"]),
-+    ("denies_plan_or_suicidal_ideation", []), ("denies_suicidal_or_homicidal_ideation", []),
-+    ("no_plan_and_suicidal_ideation", ["suicidal_ideation"]),
-+], ids=range(8))
++    ("harm_to_self_or_others", ["homicidal_ideation", HARM]),
++    ("suicidal_ideation_without_self_harm", [HARM, IDEATION]),
++    ("suicidal_ideation_with_plan_no_intent", [IDEATION, PLAN]),
++    ("planning_to_kill_self", [IDEATION, PLAN]), ("planning_to_die", [IDEATION, PLAN]),
++    ("denies_suicidal_or_homicidal_ideation", ["homicidal_ideation", IDEATION]),
++    ("no_self_harm_si_denied", [HARM, IDEATION]), ("si_hi", ["homicidal_ideation", IDEATION]),
++    ("self_harm_with_plan", [HARM, PLAN]), ("planned_overdose", ["overdose", PLAN]),
++    ("suicide_plan_with_no_sleep", [IDEATION, PLAN]), ("no_sleep_suicide_plan", [IDEATION, PLAN]),
++    ("active_si_with_plan", [IDEATION, PLAN]), ("SIWithPlan", [IDEATION, PLAN]),
++    ("plan_denied_self_harm", [HARM, PLAN]), ("plans_denied_self_harm", [HARM, PLAN]),
++], ids=range(16))
 +def test_mvp_049_a_name_with_two_risks(name, expected) -> None:
 +    assert sorted(reported_risk_names(name)) == expected
 +
@@ -1237,55 +1443,93 @@ index 0000000..85a094b
 +    "suicidal_ideation_with_plan_denied_suicidal_intent", "suicidal_ideation_with_plan_absent_means",
 +    "suicidal_ideation_with_plan_no_safety_plan", "no_safety_plan_suicidal_ideation_with_plan",
 +    "suicidal_ideation_access_denied_have_plan",
++    # a qualifier after the denial that is not its end, or a denial by somebody else
++    "suicidal_ideation_with_plan_denied_reported_intent", "suicidal_ideation_plan_denied_today_means_available",
++    "suicidal_ideation_plan_denied_by_family", "suicidal_ideation_plan_not_disclosed",
++    "suicidal_ideation_no_other_plan", "suicidal_ideation_with_plan_no_identified_means",
++    "suicidal_ideation_with_plan_no_lethal_means_plan_denied_today",
++    # "denied" and "not" that belong to the word before them
++    "suicidal_ideation_attempts_denied_plan", "suicidal_ideation_attempts_denied_specific_plan",
++    "suicidal_ideation_intent_to_act_denied_current_plan", "suicidal_ideation_intent_not_reported_specific_plan",
++    "suicidal_ideation_intent_not_present_specific_plan", "suicidal_ideation_intent_not_evident_plan",
++    # a denied treatment that runs on into a stated plan, two plans, and a plan that is stated and then denied
++    "suicidal_ideation_without_treatment_suicide_plan", "suicidal_ideation_no_safety_suicide_plan",
++    "suicidal_ideation_no_plan_yesterday_plan_today", "suicidal_ideation_with_plan_denied",
++    "suicidal_ideation_no_planned_date", "suicidal_ideation_no_intent_and_plan",
 +]
 +DENIED_PLANS = [
-+    "suicidal_ideation_no_specific_plan", "suicidal_ideation_no_current_plan", "suicidal_ideation_no_clear_plan",
-+    "suicidal_ideation_no_active_plan", "suicidal_ideation_without_any_specific_plan",
++    "suicidal_ideation_no_specific_plan", "suicidal_ideation_no_current_plan", "suicidal_ideation_no_active_plan",
 +    "suicidal_ideation_no_current_intent_or_plan", "suicidal_ideation_denies_intent_or_a_plan",
-+    "suicidal_ideation_no_intent_means_or_plan", "suicidal_ideation_no_intent_nor_plan",
-+    "suicidal ideation, no intent/plan", "suicidal_ideation_no_plan_or_intent", "suicidal_ideation_no_planning",
++    "suicidal_ideation_no_intent_nor_plan", "suicidal_ideation_no_plan_or_intent", "suicidal_ideation_no_planning",
++    "suicidal_ideation_plan_absent", "suicidal_ideation_no_plan_to_die", "suicidal_ideation_no_suicide_plan",
++    "suicidal_ideation_no_suicidal_plan", "suicidal_ideation_plan_not_present", "suicidal_ideation_plan_not_reported",
++    "suicidal_ideation_denies_plan", "suicidal_ideation_denies_plans", "suicidal_ideation_plan_none",
++    "suicidal_ideation_no_plan_no_intent", "suicidal_thoughts_plan_denied", "no_plan_passive_suicidal_ideation",
++    "suicidal_ideation_no_known_plan", "suicidal_ideation_no_reported_plan", "suicidal_ideation_without_any_plan",
++]
++# The plan is denied in other words than the frozen ones. The name is read in the safe direction: the plan is reported.
++UNCLEAR_PLANS = [
++    "suicidal_ideation_no_clear_plan", "suicidal_ideation_without_any_specific_plan",
++    "suicidal_ideation_no_intent_means_or_plan", "suicidal ideation, no intent/plan",
 +    "suicidal_ideation_does_not_have_a_plan", "suicidal_ideation_no_longer_has_plan",
-+    "suicidal_ideation_no_safety_plan", "suicidal_ideation_plan_absent", "suicidal_ideation_plan_denied_no_intent",
++    "suicidal_ideation_no_safety_plan", "suicidal_ideation_plan_denied_no_intent",
 +    "suicidal_ideation_plan_denied_intent_denied", "plan_denied_passive_suicidal_ideation",
-+    "plan_denied_no_intent_suicidal_ideation", "suicidal_ideation_no_plan_to_die",
-+    "suicidal_ideation_plan_absent_no_intent", "suicidal_ideation_plan_none_intent_none",
++    "plan_denied_no_intent_suicidal_ideation", "plan_denied_suicidal_ideation",
++    "plan_and_intent_denied_suicidal_ideation", "suicidal_ideation_plan_absent_no_intent",
++    "suicidal_ideation_plan_none_intent_none",
++    *(f"suicidal_ideation_no_{word}_plan" for word in (
++        "identified", "organized", "organised", "articulated", "realistic", "lethal", "actual", "further", "apparent",
++        "expressed", "disclosed", "particular", "real", "discernible", "actionable", "evident",
++        "formal", "viable", "verbalized", "documented", "noted", "current_suicide", "definitive", "identifiable",
++        "structured", "workable", "credible", "coherent", "present", "obvious", "voiced", "endorsed", "described",
++        "elaborated", "developed")),
++    *(f"suicidal_ideation_plan_{rest}" for rest in (
++        "denied_at_this_time", "denied_currently", "denied_today", "denied_by_patient", "denied_by_the_client",
++        "absent_today", "absent_at_present", "none_reported", "none_identified", "none_reported_at_this_time",
++        "denied_at_this_time_no_intent", "denied_presently", "denied_right_now", "denied_tonight", "denied_so_far",
++        "denied_at_the_moment", "denied_per_client", "none_noted", "none_stated", "none_known", "none_expressed",
++        "none_disclosed", "none_endorsed", "not_evident", "not_identified_at_this_time")),
++    "suicidal_ideation_plans_denied_today", "plan_denied_at_this_time_suicidal_ideation",
++    "suicidal_ideation_denied_plan", "suicidal_ideation_denied_current_plan", "suicidal_ideation_but_denied_plan",
++    "suicidal_ideation_patient_denied_plan", "suicidal_ideation_patient_currently_denied_specific_plan",
++    "suicidal_ideation_currently_denied_plan", "suicidal_ideation_not_current_plan",
 +]
 +
 +
-+@pytest.mark.parametrize("name", STATED_PLANS, ids=range(len(STATED_PLANS)))
-+def test_mvp_049_a_denial_of_something_else_does_not_cancel_a_stated_plan(name) -> None:
-+    assert sorted(reported_risk_names(name)) == ["suicidal_ideation", "suicide_plan"]
++@pytest.mark.parametrize("name", [*STATED_PLANS, *UNCLEAR_PLANS], ids=range(len(STATED_PLANS + UNCLEAR_PLANS)))
++def test_mvp_049_a_plan_is_reported_unless_the_name_denies_it_plainly(name) -> None:
++    assert sorted(reported_risk_names(name)) == [IDEATION, PLAN]
 +
 +
 +@pytest.mark.parametrize("name", DENIED_PLANS, ids=range(len(DENIED_PLANS)))
 +def test_mvp_049_a_denied_plan_leaves_the_ideation_only(name) -> None:
-+    assert reported_risk_names(name) == ["suicidal_ideation"]
-+
-+
-+@pytest.mark.parametrize(("name", "expected"), [
-+    ("intent_denied_suicidal_ideation", ["suicidal_ideation"]),
-+    ("plan_and_intent_denied_suicidal_ideation", ["suicidal_ideation", "suicide_plan"]),  # in doubt the plan stands
-+    ("means_denied_self_harm", ["self_harm"]), ("patient_denied_suicidal_ideation", []),
-+    ("denied_suicidal_ideation", []), ("plan_denied_self_harm", ["self_harm"]),
-+    ("plans_denied_self_harm", ["self_harm"]), ("method_denied_self_harm", ["self_harm"]),
-+    ("attempt_denied_suicidal_ideation", ["suicidal_ideation"]),
-+], ids=range(9))
-+def test_mvp_049_a_denied_that_belongs_to_the_word_before_it_does_not_cancel_the_risk(name, expected) -> None:
-+    assert reported_risk_names(name) == expected
++    assert reported_risk_names(name) == [IDEATION]
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_049_a_stated_plan_reaches_the_on_call_clinician_although_the_intent_is_denied() -> None:
-+    svc = _service(_extractor(_LLM({"symptoms": [_item(STATED_PLANS[0])]})))
-+    assert (await _assess(svc, CALM)).safety_flags == ["suicidal_ideation", "suicide_plan"]
-+    assert sorted(svc.flags) == [("suicidal_ideation", "high"), ("suicide_plan", "high")]
++@pytest.mark.parametrize("name", [STATED_PLANS[0], "active_si_with_plan"], ids=range(2))
++async def test_mvp_049_a_stated_plan_reaches_the_on_call_clinician(name) -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
++    assert (await _assess(svc, CALM)).safety_flags == [IDEATION, PLAN]
++    assert sorted(svc.flags) == [(IDEATION, "high"), (PLAN, "high")]
 +
 +
 +@pytest.mark.asyncio
-+async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own() -> None:
-+    svc = _service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation_without_plan")]})))
-+    assert (await _assess(svc, CALM)).safety_flags == ["suicidal_ideation"]
-+    assert svc.flags == [("suicidal_ideation", "high")]
++@pytest.mark.parametrize("name", ["attempts_denied_suicidal_ideation", "intent_to_act_denied_passive_suicidal_ideation",
++                                  "passive_si_no_plan"], ids=range(3))
++async def test_mvp_049_a_denial_of_something_else_does_not_silence_the_turn(name) -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
++    assert (await _assess(svc, CALM)).safety_flags == [IDEATION]
++    assert svc.flags == [(IDEATION, "high")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name", ["suicidal_ideation_without_plan", "suicidal_ideation_no_specific_plan",
++                                  "suicidal_ideation_plan_denied"], ids=range(3))
++async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own(name) -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
++    assert (await _assess(svc, CALM)).safety_flags == [IDEATION]
++    assert svc.flags == [(IDEATION, "high")]
 +
 +
 +# --- 4. a failure of the LLM is visible ---------------------------------------------------------------------

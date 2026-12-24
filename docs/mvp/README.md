@@ -6,24 +6,24 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-24 03:26 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-24 04:23 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `04504e8`, the latest commit). `main` is `1a720d3` and is untouched.
-- **Counts (03:26 UTC, from the task rows in TRACKER.md):** 117 of 334 done (W1 50 of 69 without the F tasks); 78 built and reviewed and held in `exec-state/pending/`; 13 in progress; 126 not started.
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `0cc2ae8`, the latest commit). `main` is `1a720d3` and is untouched.
+- **Counts (04:23 UTC, from the task rows in TRACKER.md):** 117 of 334 done (W1 50 of 69 without the F tasks); 82 built and reviewed and held in `exec-state/pending/`; 10 in progress; 125 not started.
 - **Decided today (owner, 2026-12-23):**
   - The provisional crisis values are accepted for building (gate R-33 open).
   - Clinician sign-off (X-15, X-04) comes after a controlled launch.
   - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
   - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **Held since 03:07:** WS-12.9 (with the safety chain) and WS-10.16 (with the W1 orchestrator stack). **Finished clean, awaiting the check:** WS-10.13 and WS-14.13. **Running:** WS-12.3 (part D, third full run over 90 percent), WS-12.10, WS-10.10, WS-10.14, WS-15.6, WS-16.4, WS-08.7, WS-17.11, WS-13.14, WS-14.16 and WS-03.8. Held earlier: WS-08.5, WS-08.6, WS-03.7 with WS-05.13, WS-15.5, WS-02.9, WS-17.9 and WS-06.11. Unfinished work is saved as patches in `exec-state/wip/`.
-- **Next:** finish WS-12.3 (part D, review, batch E) and land it; WS-12.10, then WS-12.11; land WS-12.6 and WS-16.F2; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3, WS-11.3 last; WS-10.16 with them); then WS-05.22 and the barrier tasks WS-05.F2, WS-12.F2 and WS-12.F3; then the W1 barrier, run here. Rehearse the held stack with `controller/stack.sh`. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
+- **Held since 03:26:** WS-10.13, WS-10.14, WS-14.13 and WS-14.16. **Held since 03:07:** WS-12.9 (with the safety chain) and WS-10.16 (with the W1 orchestrator stack). **Finished clean, check running:** WS-12.10. **Running:** WS-12.3 (part D, closing run; 4 speed-test failures under review), WS-12.11, WS-10.10, WS-15.6, WS-16.4 (closing round), WS-08.7, WS-03.8, WS-17.11, WS-13.14 and WS-18.12. Unfinished work is saved as patches in `exec-state/wip/`.
+- **Next:** finish WS-12.3 (part D's speed tests, review, batch E) and land it; WS-12.11 closes the safety chain; land WS-12.6 and WS-16.F2; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3, WS-11.3 last; WS-10.16 with them); then WS-05.22 and the barrier tasks WS-05.F2, WS-12.F2 and WS-12.F3; then the W1 barrier, run here. A landing rehearsal of the W1 stack has passed on the joined tree. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
 - **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **117 / 334** (active 91, blocked 0, deferred 0).
+- Tasks done: **117 / 334** (active 93, blocked 0, deferred 0).
 - Register entries fixed: **110 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

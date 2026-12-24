@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.6-report.md b/docs/mvp/exec-state/reports/WS-15.6-report.md
 new file mode 100644
-index 0000000..6212341
+index 0000000..418a9df
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.6-report.md
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,163 @@
 +# WS-15.6 report: the crisis reply reports the stored phase and survives a session-store failure (MVP-201, MVP-095)
 +
 +Base tree `87cca97b30940c81a9d29614dc71f63aef7e5bd1`; the head tree is `WS-15.6:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS:
@@ -83,6 +83,90 @@ index 0000000..6212341
 +## Not verified
 +- No real Redis with two workers, no stack boot, no image build (the brief asks for none).
 +- `und` and fr-FR resources are the provisional fallback copy.
++
++## Fix round 1
++Base of the round: `WS-15.6:head` `b489ad58546a5e37ed028ed1393e2ccf2a4a4859`; head: `WS-15.6:fix1-head` in `snapshots.log`. Changed:
++`domain/service.py`, `tests/test_mvp_201_crisis_reply_integrity.py` (36 to 44 cases) and this report.
++
++| Finding | State |
++|---|---|
++| SPEC-2, CRITICAL-1 (cached version above the stored one) | closed |
++| SPEC-3 (the 1 s bound is for crisis turns only) | closed |
++| SPEC-4 (ruff I001) | closed, `ruff check` is clean on the file |
++| SPEC-1 (`test_mvp_094_crisis_event.py`) | **open, for the controller** (below) |
++
++**The fix.** `_persist_session` takes the cached version back on every way a write can end without a confirmation: an error, the 1 s limit, and a
++caller that goes away (`CancelledError`, which `except Exception` misses). It sets the lower of the present and the remembered version, because
++a write that starts while another one is at `EXEC` remembers a version that is already raised. The 1 s bound moved from `_handle_crisis` into
++`_persist_session(crisis=True)`: the version is taken back at once, not after the clean-up of the given-up call. `start_session` and
++`assign_homework` use the same helper, so they are covered.
++
++**RED** (old `service.py`): 6 failed, 2 passed. Five are the two-worker case (normal: raises, caller gone; HIGH: raises, given up, caller gone):
++the stored risk was `NONE` or `HIGH` where the other worker had stored `CRITICAL`. The sixth is two writes that break together (version 2, stored 1). The two
++that passed are guards: a write that was applied but not confirmed is adopted, and the SPEC-3 case, for which the code was already right;
++its RED is the mutation below.
++
++**GREEN:** new file 44 passed. 9 of 9 mutations on a copy were caught, control green: no restore, restore without the lower-of-two rule, `except Exception`, restore on
++crisis only, restore on normal only, a swallowed cancellation, every read bounded (the SPEC-3 mutation), every write bounded, no write bounded.
++The first mutation run showed that the test of two writes did not catch the second mutation, and that two regressions made a test hang and not fail. All three are corrected.
++
++**Regression:** `services/therapy_service/tests`: 688 passed, 1 xfailed (old), 2 failed: `test_danger_to_others_is_flagged` (known, WS-12.3) and the SPEC-1
++test. `tests/contracts` and `tests/integration/test_therapy_flow.py`: 18 passed.
++
++**SPEC-1 stays open.** I agree with the finding. The file is not declared, this round allows an undeclared test file only when its setup alone changes, and here
++an assertion has to change; the finding also gives the step to the controller. The replacement is tested on a copy: 49 passed. In
++`test_mvp_094_session_store_that_raises_does_not_lose_the_page`, replace the two `pytest.raises` lines and keep the last assertion:
++```python
++    result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert "988" in result.response_text and result.degraded == ["session_store_unavailable"]
++    assert len(publisher.events) == 1
++```
++
++**Hand-off 2 (WS-15.9) is now smaller.** The drift after a broken write is closed here. What remains in the store: while a write is at `EXEC`, the cached session shows
++the raised version. A second turn of the same session on the same worker that loads and saves in that window can still overwrite another
++worker's write of that version. The same window lasts through the client's clean-up when the caller of a normal turn goes away. Raise `session.version` in
++`try_save_session` only after `EXEC` has succeeded.
++
++**Ruling (proposed)** 7. After a broken write the cached version may be lower than the stored one, also when the write was applied - it leads to an adoption or a
++conflict, and both merge the risk and the flags - cost if wrong: other fields of the cached session (messages, phase) give way to the stored copy.
++
++**Not verified:** two workers against a real Redis; the tests use fakeredis with a fault at `EXEC`.
++
++## Fix round 2
++Base of the round: `WS-15.6:fix1-head` `c1131e9d0794314f6c4c95c3bd3bd052eaa008c7`; head: `WS-15.6:fix2-head` in `snapshots.log`. Changed: this report only.
++
++| Finding | State |
++|---|---|
++| R0-SPEC-1 (`test_mvp_094_crisis_event.py`) | **open: the controller must declare the file or apply the patch** |
++
++I agree with the finding, but its fix is outside what this round allows. The file is not in the declared list, the readiness section adds none, and the
++exception for undeclared test files covers set-up only, with every assertion kept. This fix replaces the assertion `pytest.raises(ConnectionError)`.
++No change to the production code can turn the test green without undoing readiness ruling 2.
++
++**RED (this tree):** `test_mvp_094_crisis_event.py`: 1 failed, 48 passed (`test_mvp_094_session_store_that_raises_does_not_lose_the_page`).
++
++**GREEN (on a copy only, with the patch):** the same file 49 passed; all of `services/therapy_service/tests` 689 passed, 1 xfailed, 1 failed, which is the known
++`test_danger_to_others_is_flagged` (WS-12.3). So no other test still expects the old behaviour.
++
++**Regression (this tree, without the patch):** `services/therapy_service/tests` 688 passed, 1 xfailed, 2 failed (the known one and SPEC-1);
++`tests/contracts` and `tests/integration/test_therapy_flow.py` 18 passed.
++
++**The patch** (`git apply --check` passes on this tree):
++```diff
++--- a/services/therapy_service/tests/test_mvp_094_crisis_event.py
+++++ b/services/therapy_service/tests/test_mvp_094_crisis_event.py
++@@ -187,8 +187,8 @@
++ 
++     publisher = CapturingPublisher()
++     orch, uid, start = await _started(publisher, session_store=_DownStore())
++-    with pytest.raises(ConnectionError):
++-        await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
+++    result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
+++    assert "988" in result.response_text and result.degraded == ["session_store_unavailable"]
++     assert len(publisher.events) == 1
++ 
++ 
++```
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index b5dd839..dd72428 100644
 --- a/services/therapy_service/src/domain/response_generator.py
@@ -425,10 +509,10 @@ index 3756d59..98c8f5f 100644
              phase_order = [
 diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
 new file mode 100644
-index 0000000..8bcaa32
+index 0000000..39ddda4
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,522 @@
 +"""MVP-201 / MVP-095: the crisis reply reports the stored phase and is never lost to a session-store failure."""
 +from __future__ import annotations
 +
@@ -844,7 +928,8 @@ index 0000000..8bcaa32
 +    if cancel:
 +        await _cancelled_turn(orch, client, sid, uid, message, [])
 +    else:
-+        assert "session_persist_failed" in (await orch.process_message(sid, uid, message, [])).degraded
++        broken = await asyncio.wait_for(orch.process_message(sid, uid, message, []), timeout=5)
++        assert "session_persist_failed" in broken.degraded
 +    client.fault = None
 +    assert (await orch._session_store.get_session(sid)).version == stored  # nothing was written
 +    cached = manager.get_session(sid).version

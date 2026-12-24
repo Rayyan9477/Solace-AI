@@ -886,6 +886,877 @@ index 0000000..10a2f0f
 +    "checksum_source": "no published checksum file; computed on 2026-12-24 from the download, whose sigsum proof (the .proof asset of the same release) verified with sigsum-verify against the two keys in SIGSUM.md of age v1.4.0"
 +  }
 +}
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 6a86acd..4317e9c 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -1,7 +1,7 @@
+ # Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
+ #
+ # Add it after the base files, for example:
+-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
++#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
+ # Without this file Prometheus still evaluates the rules, but nobody is mailed.
+ #
+ # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index bc609d5..4fb1515 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -3,7 +3,7 @@
+ # Applied on top of the base ``docker-compose.yml``. ${...} interpolation reads the file named by
+ # --env-file instead of a dev .env, but a variable already set in the shell that runs compose
+ # OVERRIDES that file, so run it from a clean environment:
+-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
++#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d
+ #
+ # The env contract lives in deploy/env/env-contract.yaml (IF-02); .env.example is rendered from
+ # it and tests/deploy/test_env_contract.py renders this overlay to enforce it.
+@@ -36,7 +36,8 @@
+ #     replacing it, so only caddy publishes host ports.
+ #
+ # Secrets (IF-22, MVP-348, MVP-349): SOLACE_SECRETS_DIR is a host directory holding one file per secret, named as in
+-# deploy/env/env-contract.yaml. The base file already gives each container only its own secrets, as files under
++# deploy/env/env-contract.yaml; python -m deploy.render_secrets writes it from the environment's SOPS file into the
++# tmpfs /run/secrets/<env> (docs/runbooks/secrets.md). The base file already gives each container only its own secrets, as files under
+ # /run/secrets named by <NAME>_FILE; the top-level configs below replace the content of every one with that host
+ # file, so no dev default and no value of an env file ever reaches a strict container. Compose does not start a
+ # container whose file is missing, and no container starts on an empty file of a required secret: the app services
+@@ -47,7 +48,7 @@
+ #
+ # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
+ # and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
+-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
++#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
+ # (with every other -f file of the stack). The Postgres roles keep their passwords: change those in the database too.
+ #
+ # Required settings (see .env.example for format and notes):
+@@ -70,7 +71,7 @@
+ #
+ # Postgres TLS (D-15): SOLACE_SECRETS_DIR also holds the three TLS files. Generate them into it once per
+ # environment (rotate: regenerate with --force and restart the stack):
+-#   python -m scripts.db.gen_certs --out "$SOLACE_SECRETS_DIR" --san postgres
++#   python -m scripts.db.gen_certs --out "$SOLACE_SECRETS_DIR" --san postgres      (a later render keeps them)
+ # (add --san localhost --ip 127.0.0.1 only for a host-side verify-full client that reaches Postgres
+ # through a published port). postgres-ca.crt goes to every database client, server.crt and
+ # server.key to postgres only. Postgres starts through scripts/db/pg_tls_entrypoint.sh with
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 02c763c..4dec82b 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -44,6 +44,19 @@ Hofstede-dimensional adaptation (individualism, power distance,
+ uncertainty avoidance, masculinity-femininity) was specified in the
+ design but not implemented. Style adaptation is currently OCEAN-only.
+ 
++### 1.6 Crisis resources exist for one locale (D-29)
++
++Crisis resources are a versioned registry with one entry per locale
++(`src/solace_clinical/resources.py`). Only en-US is populated. A user
++with any other or an unknown locale sees a generic fallback: call the
++local emergency number, and the Find A Helpline directory. Each time,
++`solace_crisis_resources_fallback_total` goes up and a warning is
++logged, without user data; no alert rule reads the counter yet. A user
++without a locale gets the en-US resources. A country is added with
++clinician-verified resources before its users join. Whether to admit a
++user from another country is a decision of the operator for the pilot
++cohort (D-31). The texts still need the clinician's sign-off.
++
+ ---
+ 
+ ## 2. Modality and feature scope
+@@ -74,15 +87,31 @@ Program enrollment ($99/yr) the team chose to defer.
+ ### 3.1 Single-VPS docker-compose deployment
+ 
+ Production on Hetzner CX32 (cheapest tier per user direction). No
+-Kubernetes. No multi-AZ failover. RTO is "redeploy from git+ env.prod"
+-which is on the order of minutes, not seconds. Acceptable for the
++Kubernetes. No multi-AZ failover. RTO is "redeploy the archive and render
++the secrets again" which is on the order of minutes, not seconds. Acceptable for the
+ demo phase; not a production posture for many concurrent users.
+ 
+-### 3.2 No HashiCorp Vault
+-
+-Secrets live in `.env.prod` on the VPS, owned by the deployer's
+-unix account. Rotation is a manual operation. Vault integration is
+-planned post-MVP.
++### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
++
++Each strict environment has one encrypted file, `deploy/secrets/<env>.sops.yaml`,
++and its own age key pair. The operator keeps the private key off the host and
++supplies it for each render. `deploy/render_secrets.py` writes one root-only 0400
++file per secret into the tmpfs `/run/secrets/<env>` and fails closed. Rotation and
++re-key are manual, documented steps ([secrets runbook](runbooks/secrets.md)).
++What remains:
++
++- **A reboot needs a person.** After a reboot or a recovery of the host the tmpfs is
++  empty, and no container starts until an operator supplies the key and renders
++  again. The crisis path is down until then.
++- **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
++  because the LLM services call Bedrock with that role. The role may only invoke the
++  chosen Bedrock models, use Session Manager and reach its artifact paths.
++- **Plaintext on the operator's workstation.** `sops edit` keeps the decrypted file in
++  a temporary file while the editor is open. The commands of the runbook avoid it.
++- **No access log.** Nobody records who decrypted a file. Whoever has the key can read
++  every secret of that environment, and every earlier version of the file.
++- **Four values cannot be rotated** without losing search or stored user data: the
++  search-hash salt and the three user-service keys. The runbook lists them.
+ 
+ ### 3.3 No mTLS between services
+ 
+diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
+index 3c604bb..6edd0cd 100644
+--- a/docs/STAGING-BRINGUP.md
++++ b/docs/STAGING-BRINGUP.md
+@@ -5,7 +5,7 @@ Purpose: stand up the full Solace-AI stack on a staging host so the infra-gated
+ RLS + GDPR erasure on real Postgres, the LangGraph checkpointer fix, OAuth/WS, perf smoke.
+ 
+ Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.yml` +
+-`docker-compose.prod.yml`, the required-secret guards, and `scripts/generate_jwt_keys.py`.
++`docker-compose.prod.yml`, the required-secret guards, the SOPS render (D-07) and `scripts/generate_jwt_keys.py`.
+ 
+ ---
+ 
+@@ -14,109 +14,93 @@ Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.y
+ - The repo checked out. ~8 GB RAM free (personality/diagnosis/orchestrator are the heavy ones).
+ - Outbound network for base images + Python wheels on first build.
+ 
+-## 1. Create the staging secrets file (`.env.prod` at repo root)
+-These are the values the prod override REQUIRES (it fails fast if any are missing). Generate
+-strong random values — do NOT reuse the dev defaults.
++## 1. Secrets and settings
+ 
+-```bash
+-# 32-byte secrets
+-python -c "import secrets; print('JWT_SECRET_KEY='+secrets.token_urlsafe(48))"
+-python -c "import secrets; print('FIELD_ENCRYPTION_KEY='+secrets.token_urlsafe(32))"
+-python -c "import secrets,base64; print('ENCRYPTION_MASTER_KEY='+secrets.token_bytes(32).hex())"
+-python -c "import secrets; print('ENCRYPTION_SEARCH_HASH_SALT='+secrets.token_urlsafe(32))"
+-python -c "import secrets; print('POSTGRES_PASSWORD='+secrets.token_urlsafe(24))"
+-python -c "import secrets; print('AUDIT_HMAC_KEY='+secrets.token_urlsafe(48))"
+-python -c "import secrets; print('WEAVIATE_API_KEY='+secrets.token_urlsafe(32))"
+-# Fernet keys (urlsafe base64, 32 bytes)
+-python -c "from cryptography.fernet import Fernet; print('FERNET_TOKEN_KEY='+Fernet.generate_key().decode())"
+-python -c "from cryptography.fernet import Fernet; print('FERNET_FIELD_KEY='+Fernet.generate_key().decode())"
+-```
++On the AWS staging host follow `infrastructure/aws-staging/DEPLOY.md`, sections 5 and 6: it has every command. This
++section says what the stack needs on any strict host. The two kinds of values are kept apart:
++
++- **Secrets** come from the environment's encrypted file `deploy/secrets/staging.sops.yaml`.
++  `python -m deploy.render_secrets` writes them into the root-only tmpfs `/run/secrets/staging`, one 0400 file per secret,
++  and `python -m scripts.db.gen_certs` adds the Postgres TLS files. Creating, rotating and re-keying the file:
++  `docs/runbooks/secrets.md`. Never write a secret into an env file: strict ignores it there.
++- **Settings** that are no secret go into `/etc/solace/staging.env` (root, mode 0600). Every other setting has a safe
++  strict default; `.env.example` explains them all. Do not copy that file: it shows the development defaults.
+ 
+-`.env.prod` must contain (append the outputs above):
+ ```
+-ENVIRONMENT=staging          # REQUIRED — global gate for SSL/audit-HMAC/encryption. The prod
+-                             # override guards it with :? (fails fast if unset) AND derives the
+-                             # memory/notification/analytics per-service gates from it (P1-8/P1-9),
+-                             # so you do NOT set MEMORY_ENVIRONMENT / NOTIFICATION_SERVICE_ENV /
+-                             # ANALYTICS_SERVICE_ENV by hand. Use `production` on a real prod deploy.
+-AUDIT_HMAC_KEY=...           # REQUIRED (P1-8) — without it audit hashes fall back to non-HMAC.
+-# REQUIRED (Phase C gate P0-2/REV-32): the base compose defaults every service's
+-# environment to `development`; the services below read their OWN `<SVC>_ENVIRONMENT`
+-# (which the prod override does NOT auto-derive), so you MUST set them or the production
+-# fail-loud guards (SSL, audit-HMAC, encryption, crisis event-delivery) silently no-op.
+-# Use `production` on a real prod deploy.
+-SAFETY_ENVIRONMENT=staging
+-DIAGNOSIS_ENVIRONMENT=staging
+-THERAPY_ENVIRONMENT=staging
+-PERSONALITY_ENVIRONMENT=staging
+-ORCHESTRATOR_ENVIRONMENT=staging
+-CONFIG_ENVIRONMENT=staging
+-# P1-9 FIXED: memory/notification/analytics no longer need a hand-set gate var — the base
+-# compose now binds the correct names (MEMORY_ENVIRONMENT / NOTIFICATION_SERVICE_ENV /
+-# ANALYTICS_SERVICE_ENV, all overridable) and the prod override pins them to ${ENVIRONMENT}.
+-JWT_SECRET_KEY=...
+-FIELD_ENCRYPTION_KEY=...
+-FERNET_TOKEN_KEY=...
+-FERNET_FIELD_KEY=...
+-ENCRYPTION_MASTER_KEY=...
+-ENCRYPTION_SEARCH_HASH_SALT=...
+-POSTGRES_PASSWORD=...
+-WEAVIATE_API_KEY=<random>    # REQUIRED (P2-16) — prod override guards it with :?; a missing key
+-                             # would otherwise boot Weaviate on the public dev default key.
+-# TRUSTED_PROXY_HOPS / ORCHESTRATOR_TRUSTED_PROXY_HOPS: the prod override pins both to 1 (Caddy
+-# appends exactly one XFF hop, P2-12, D-26); there is nothing to set here.
+-CORS_ALLOWED_ORIGINS=https://app.solace-staging.local   # REQUIRED (MVP-225): comma-separated browser
+-                             # origins; the strict render fails without it, and orchestrator and
+-                             # user-service refuse to start with none, '*' or 'null'.
+-PORTKEY_API_KEY=<from portkey.ai, for LLM calls>   # or leave LLM disabled for infra smoke
+-DOMAIN=solace-staging.local
+-CADDY_ADMIN_EMAIL=ops@example.com
+-# REQUIRED (MVP-117): the `caddy hash-password` output for Grafana/Jaeger, in SINGLE quotes.
+-# A bcrypt hash contains $ (e.g. $2a$14$...); unquoted or double-quoted, compose treats each $ as
+-# an interpolation and the hash reaches Caddy mangled, so basic auth never matches.
+-BASIC_AUTH_HASH='<caddy hash-password output>'
+-# GOOGLE_OAUTH_CLIENT_ID / _SECRET — only needed once OAuth endpoints land (REV-22)
++ENVIRONMENT=staging
++SOLACE_SECRETS_DIR=/run/secrets/staging
++DOMAIN=REPLACE_AT_DEPLOY
++CADDY_ADMIN_EMAIL=REPLACE_AT_DEPLOY
++# browser origins, separated by commas; never * or null (MVP-225)
++CORS_ALLOWED_ORIGINS=https://REPLACE_AT_DEPLOY
++USER_SERVICE_FRONTEND_URL=https://REPLACE_AT_DEPLOY
++# crisis pages: the relay, the sender and the mailbox that a clinician watches when nobody else is on call
++EMAIL_SMTP_HOST=REPLACE_AT_DEPLOY
++EMAIL_SMTP_PORT=587
++EMAIL_SMTP_TLS_MODE=starttls
++EMAIL_FROM_EMAIL=REPLACE_AT_DEPLOY
++NOTIFICATION_FALLBACK_ONCALL_EMAIL=REPLACE_AT_DEPLOY
++# alert mails, through another provider than EMAIL_SMTP_HOST (docs/runbooks/alerting.md)
++ALERTMANAGER_EMAIL_TO=REPLACE_AT_DEPLOY
++ALERTMANAGER_EMAIL_FROM=REPLACE_AT_DEPLOY
++ALERTMANAGER_SMTP_SMARTHOST=REPLACE_AT_DEPLOY:587
++ALERTMANAGER_SMTP_USERNAME=
++# DEPLOY.md, section 0.4; an empty value keeps the LLM off
++BEDROCK_MODEL_ID=REPLACE_AT_DEPLOY_FROM_LIST_FOUNDATION_MODELS
++LLM_PHI_EGRESS_APPROVED=false
++# the id of the master key in the SOPS file; it changes with a rotation (docs/runbooks/secrets.md)
++ENCRYPTION_KEY_ID=k1
+ ```
+-Keep `.env.prod` OUT of git (already gitignored; never commit it).
++
++Check the file with `python -m deploy.env.scan_env_file /etc/solace/staging.env`. It exits 1 while a secret has a value,
++a line cannot be read or a `REPLACE_AT_DEPLOY` is left. A login for the alert relay needs both
++`ALERTMANAGER_SMTP_USERNAME` here and the secret `ALERTMANAGER_SMTP_PASSWORD`. Google sign-in needs `GOOGLE_OAUTH_CLIENT_ID`,
++`GOOGLE_OAUTH_REDIRECT_URI` and `OAUTH_ALLOWED_REDIRECT_ORIGINS` here and the secret `GOOGLE_OAUTH_CLIENT_SECRET`.
+ 
+ ## 2. (Optional now / required for prod) RS256 JWT keys
+-Default is HS256 (works out of the box). To exercise the C.3 asymmetric path on staging:
+-```bash
+-python scripts/generate_jwt_keys.py --kid staging-2026-07   # prints AUTH_* vars
+-# add its output to .env.prod, and set AUTH_ALGORITHM=RS256 (AUTH_PUBLIC_KEYS_JSON on all
+-# services; AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID only on user-service).
+-```
++The default is HS256 and works out of the box. For RS256, run `python scripts/generate_jwt_keys.py --kid staging-2026-07`
++on the operator's workstation. It prints the private key, so clear the terminal afterwards. `AUTH_PRIVATE_KEY_PEM` is a
++secret and goes into the SOPS file; `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH_PUBLIC_KEYS_JSON` go into the
++settings file.
+ 
+ ## 3. Build + start the stack
++In a root shell, in the repository root:
+ ```bash
+-# Build all 10 service images from the repo root (validates B.1/REV-10):
+-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml build
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++docker compose build
++docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
++```
+ 
+-# Bring up infra + services (prod override: no mailhog/kafka-ui, secrets required, Caddy TLS):
+-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
++For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
++exports). Its Caddy serves http://api.localhost:8088 and http://auth.localhost:8088 on 127.0.0.1 only. Its secrets are
++public dev-only defaults or lines of a dev `.env`. There, and only there, the hash for Grafana and Jaeger is an env line
++and needs single quotes (MVP-117), because compose reads each `$` of an unquoted hash as a variable:
+ 
+-# For a plain internal staging without TLS/host-port-closing, the dev compose also works; its
+-# Caddy serves http://api.localhost:8088 and http://auth.localhost:8088 on 127.0.0.1 only:
+-#   docker compose up -d --build           # (dev defaults; add --profile dev for mailhog/kafka-ui)
++```
++BASIC_AUTH_HASH='<caddy hash-password output>'
+ ```
+ 
+-## 4. Run migrations (applies Alembic chain slots 001→021)
++## 4. Migrations
++The `migrate` job applies them at every start, before the services, as `solace_migrator`. By hand:
+ ```bash
+-# Point migrator at the staging DB (connects as solace_migrator with BYPASSRLS per D-01/D-02):
+-python -m scripts.db.migrate upgrade head
+-# or: make migrate
++docker compose run --rm migrate
++docker compose logs migrate
+ ```
+ 
+-## 5. Health checks (each active service exposes /health)
++## 5. Health checks
++In strict only Caddy publishes ports, so look at the containers: every service must be `healthy` and `migrate` must show
++`Exited (0)`.
++```bash
++docker compose ps -a
++```
++In dev the services also answer on 127.0.0.1:
+ ```bash
+-# Active ports: 8000 (orchestrator), 8001 (user), 8002 (safety), 8003 (notification),
+-# 8004 (diagnosis), 8005 (memory), 8006 (therapy), 8007 (personality), 8009 (analytics).
+-# Note: config_service (8008) is frozen and removed from compose under D-19.
++# 8000 orchestrator, 8001 user, 8002 safety, 8003 notification, 8004 diagnosis, 8005 memory, 8006 therapy,
++# 8007 personality, 8009 analytics; config_service (8008) is frozen and not in compose (D-19)
+ for p in 8000 8001 8002 8003 8004 8005 8006 8007 8009; do
+-  printf "port %s: " "$p"; curl -fsS "http://localhost:$p/health" || echo "DOWN"; echo
++  printf "port %s: " "$p"; curl -fsS "http://localhost:$p/ready" || echo "DOWN"; echo
+ done
+-# Infra: postgres (pg_isready), redis (redis-cli ping), weaviate (:8080/v1/.well-known/ready),
+-#        kafka (broker-api-versions). JWKS: curl :8001/.well-known/jwks.json
+ ```
+ 
+ ## 6. Hand back to me — what I then drive (Stage 3)
+@@ -130,7 +114,7 @@ Once the stack is green, tell me and I will:
+ 
+ ## Known gotchas
+ - **Daemon must be up** — earlier work hit `npipe ... dockerDesktopLinuxEngine` when Docker Desktop wasn't running.
+-- **`ENVIRONMENT` must be set** in the container env or SSL/audit-HMAC/encryption fail-loud gates behave inconsistently (REV-32). The prod override sets it via `.env.prod`.
++- **`ENVIRONMENT` must be set** in the container env or SSL/audit-HMAC/encryption fail-loud gates behave inconsistently (REV-32). The prod override takes it from `/etc/solace/staging.env` and refuses any value but `staging` and `production`.
+ - First build is slow (Python wheels incl. langgraph/weaviate); subsequent builds cache via Docker / GHCR.
+-- PostgreSQL TLS in strict environments uses `verify-full` with root CA certificates generated via `python -m scripts.db.gen_certs --out "$SOLACE_SECRETS_DIR" --san postgres` (D-15).
++- PostgreSQL TLS in strict environments uses `verify-full` with root CA certificates generated via `python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres` (D-15). A render keeps them; a reboot does not.
+ - CI/CD container images can be built/pulled via GitHub Container Registry (`ghcr.io/${OWNER}/solace-<service>`) using `.github/workflows/cd.yml`.
+diff --git a/docs/mvp/exec-state/reports/WS-03.8-report.md b/docs/mvp/exec-state/reports/WS-03.8-report.md
+new file mode 100644
+index 0000000..12caca4
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.8-report.md
+@@ -0,0 +1,130 @@
++# WS-03.8 report: strict secrets from SOPS + age, rendered into tmpfs files, and a token-free deploy (MVP-348, MVP-352)
++
++Base tree `4d6ff060f2a3622bdc6e00cd0319a5edd1017720`. Head: the `WS-03.8:head` checkpoint. No AWS account, no real key, no
++real `.env` file was touched; every key and value was synthetic and is gone.
++
++## What it does
++
++- `python -m deploy.render_secrets --env E --sops-file F --out DIR` decrypts with the pinned sops, checks everything, writes a
++  new directory next to the old one (0700, one 0400 file per secret, owned by the uid that reads it) and swaps the two.
++  Any error leaves the last render as it is. As root on Linux the target must be a tmpfs. It prints names only.
++- `--check` finds missing, unknown, repeated, empty, plaintext and non-text entries without a key.
++- `solace/sops-tools` holds the pinned tools. The runbooks' commands create, rotate and re-key a file without showing a value.
++- DEPLOY.md: archive of the checkpoint tree through the bucket with a checksum, settings file, key, render, start.
++
++## Files
++
++- New: `deploy/render_secrets.py`, `deploy/sops/` (`tools.json`, `install_tools.sh`, `requirements.txt`, `Dockerfile`),
++  `tests/deploy/test_mvp_348_secrets_store.py`, `tests/deploy/test_mvp_352_deploy_runbook.py`
++- `deploy/env/registry.py` (reader uids, `secret_file_owner`), `deploy/env/scan_env_file.py` (readiness ruling 5),
++  `deploy/env/env-contract.yaml` (example and note of `SOLACE_SECRETS_DIR` only: `EMAIL_SMTP_USERNAME` was a secret already),
++  `.env.example` (rendered)
++- `infrastructure/aws-staging/DEPLOY.md` (5, 6), `docs/STAGING-BRINGUP.md` (1 to 5), `docs/KNOWN-LIMITATIONS.md` (1.6 new, 3.1, 3.2),
++  `docs/runbooks/secrets.md`, `docs/runbooks/alerting.md`, headers of `docker-compose.prod.yml` and `docker-compose.observability.yml`
++- `tests/deploy/conftest.py` (`sops_tools`), `tests/bootstrap/test_mvp_036_alert_rules.py` (two pins: `.env.prod` is now
++  `/etc/solace/production.env`)
++
++`test_mvp_117` needed no change: STAGING-BRINGUP keeps the single-quoted line for a dev `.env`, the only place where it is true.
++`test_config_secrets_hardening.py` was done by WS-03.7.
++
++## Pins (both read again on 2026-12-24)
++
++| Tool | SHA-256 | Proof |
++|---|---|---|
++| sops 3.13.3 | `e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b` | the release's `checksums.txt`, equal to the download |
++| age 1.4.0 | `63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd` | no checksum file exists. Computed from the download, and its **sigsum proof verified** (`sigsum-verify`, policy `sigsum-generic-2025-1`, the two keys of `SIGSUM.md` at tag v1.4.0; a cut file was refused) |
++
++## RED
++
++- `test_mvp_348`: does not collect, `ImportError: cannot import name 'SECRET_READER_UIDS' from 'deploy.env.registry'`.
++- `test_mvp_352`: 25 failed, 5 passed (guards that must stay green). `test_mvp_036`: 2 failed (the two pins).
++- With the renderer in place and the scan unchanged: the 4 placeholder cases failed (`no secret holds a value`, exit 0).
++
++## GREEN and regression
++
++| Run (final code) | Result |
++|---|---|
++| `tests/deploy` with Docker, none skipped | 595 passed |
++| `tests/security` | 65 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 60 passed |
++| `tests/build` with the build shim | 291 passed, 1 skipped, 1 xfailed, 1 failed: `test_mvp_008_git_visibility...[.venv/x]`, the `.venv` link of a lane worktree (WS-03.7 and WS-04.8 have it too) |
++| `tests/scripts`; `tests/solace_testing` | 290 passed, 27 skipped; 420 passed |
++
++The four real-tool tests: the round trip with a wrong key and a target on a disk; the runbook's create, rotate and re-key
++blocks as they stand in the document; the command of DEPLOY.md 6.3; the database password block on a real Postgres.
++
++- 37 mutations on a copy: 35 killed at once. One survivor (sops exits with an error after complete output) was a gap in the
++  fake; the test is stronger now and kills it. The other drops `O_EXCL` inside a directory that the renderer has just made:
++  no difference in behaviour. The control runs before and after were green.
++- `scripts/ci/secret_scan.py`: 0 findings. `ruff`: clean on the new files.
++
++Also run by hand:
++- The command of DEPLOY.md 6.3 on a real tmpfs, twice: 25 files, then the TLS files; the second run kept all three.
++- Each reader opens its own 0400 file in its real image as its real user: grafana (472), alertmanager (65534), redis,
++  postgres, weaviate, caddy (root) and uid 1000; uid 1000 cannot open the file of caddy.
++- `postgres:16-alpine` with the repo's TLS entry script and `SOLACE_PG_TLS=required` on rendered files: all three roles log in
++  with `verify-full`.
++
++## Rulings (proposed)
++
++The readiness rulings 1 to 5 are applied. New:
++1. **The registry's strict profile decides, not "every source".** - The two development-only provider keys are no strict secret;
++   `--check` refuses them, derived names and unknown names. - Cost if wrong: one argument.
++2. **The file name must fit `--env`** (`<env>.sops.yaml` or `history/<env>/...`). - Otherwise production could start on the
++   keys of staging. - Cost if wrong: one condition.
++3. **A password inside a URL must be URL-safe, or the render stops.** - `/` or `@` would name another host. - Cost if wrong: one condition.
++4. **The scan refuses `REPLACE_AT_DEPLOY` in any setting, not only the model id.** - The settings block of the runbook marks
++   each open choice with it, so a forgotten on-call mailbox cannot ship. - Cost if wrong: one word.
++5. **The code always lives in `/opt/solace`.** - Compose names the project and the database volume after the directory; one
++   directory per release would start an empty database. - Cost if wrong: one path.
++6. **The archive is a zip with a checksum that the operator carries over by hand.** - DEPLOY.md 0.5 and the host tools already use
++   zip, and the deployer's keys can write to the bucket. - Cost if wrong: one option of `git archive`.
++7. **`AUDIT_HMAC_KEY` is not rotated before WS-09.11; the search salt and the three user-service keys are not rotated at all.** -
++   Nothing reads a retired value of them today, so data would be lost. - Cost if wrong: a table row.
++
++## Hand-offs
++
++- **Controller, at the barrier: strict boot smoke on rendered files.** The script below was run on generated files (same content
++  before and after); the stack itself was not started. In the checkout, with `images/activate.sh` sourced and `PYTHONPATH` set:
++
++```bash
++docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
++export R=/run/solace-ws038 SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=staging SOLACE_E2E_KEEP=1 SOLACE_E2E_RUN_DIR=/run/solace-ws038/run
++mkdir -p "$R" && mount -t tmpfs -o size=16m,mode=0700 tmpfs "$R"
++.venv/bin/python -m solace_testing.e2e up
++docker run --rm --network none --user 0 -v "$PWD:/src:ro" -v "$R:/h" solace/sops-tools sh -euc '
++  age-keygen -o /h/key 2>/dev/null; chmod 0400 /h/key; export SOPS_AGE_KEY_FILE=/h/key; mkdir /h/keep
++  cp -p /h/run/secrets/e2e-ca.crt /h/run/secrets/mailpit.* /h/keep/
++  python -c "
++import pathlib, yaml
++from deploy.env.registry import file_secret_sources, load_registry
++d = pathlib.Path(\"/h/run/secrets\"); v = {n: (d / n).read_text() for n in file_secret_sources(load_registry(), \"strict\")}
++print(yaml.safe_dump({n: x for n, x in v.items() if x}))" | sops encrypt --age "$(age-keygen -y /h/key)" \
++    --filename-override staging.sops.yaml --input-type yaml --output-type yaml /dev/stdin > /h/staging.sops.yaml
++  python -m deploy.render_secrets --check --env staging --sops-file /h/staging.sops.yaml
++  python -m deploy.render_secrets --env staging --sops-file /h/staging.sops.yaml --out /h/run/secrets
++  cp -p /h/keep/* /h/run/secrets/; rm -r /h/key /h/keep'
++.venv/bin/python -c 'from solace_testing.e2e import StackConfig, _compose; _compose(StackConfig.from_env(), ["up", "-d", "--force-recreate"])'
++SOLACE_E2E_REUSE=1 SOLACE_REQUIRE_REALINFRA=1 .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py tests/e2e/test_w3_secrets_injection.py -o addopts= -p no:logging -q
++.venv/bin/python -m solace_testing.e2e down; umount "$R"; docker rmi solace/sops-tools
++```
++
++- **Owner (X-07):** make one age key pair per environment, keep a second copy offline, and create the two encrypted files with
++  `docs/runbooks/secrets.md`. **Owner (X-01):** run DEPLOY.md 5 and 6 on the host.
++- **Owner, before real users:** old `PENDING` crisis events and an external watcher (DEPLOY.md 6.4; ledger hand-offs of WS-06.9 and WS-04.7).
++- **WS-03.13:** keep `DAC_OVERRIDE` for postgres, redis, weaviate and the backup containers (`ROOT_READERS_WITH_DAC_OVERRIDE`).
++  Without it redis, weaviate and postgres cannot read the 0400 files that belong to uid 1000.
++- **WS-03.10 / 03.9:** a new container that reads a secret as a non-root user needs a row in `SECRET_READER_UIDS`; root is the default.
++- **WS-09.11:** when `AUDIT_HMAC_RETIRED_KEYS_JSON` is read, change the `AUDIT_HMAC_KEY` row of the table "Rotate a secret".
++- **WS-04.11:** `SECRET_READER_UIDS["alertmanager"] == 65534`.
++- **Owner of `scripts/generate_jwt_keys.py` and `.dockerignore`:** their comments still say `.env.prod`. The script prints the private
++  key; before the RS256 cut-over it should write it into the SOPS file.
++- **WS-04 or WS-12:** no alert rule reads `solace_crisis_resources_fallback_total` (KNOWN-LIMITATIONS 1.6 says so).
++- Done here: `handoffs.md` lines 225, 233, 296, 344 (as pre-start checks), 558, 779, 786 and 787.
++
++## Not verified
++
++- Nothing ran against AWS: the upload, the instance role's download, the reply of `ssm get-document` and pasting a key in Session Manager.
++- The strict stack as a whole on rendered files (first hand-off).
++- `sops edit` in an editor, and the tools on macOS, Windows or arm64. The image is for Linux on amd64.
++- In this VM the image was built on the stand-in base of the build shim, not on the pinned base itself.
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index 67da2fc..a8d7ec5 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -12,10 +12,10 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
+ 
+ ## Set up
+ 
+-Every `docker compose` command in this runbook needs the production env file, which holds the settings but no secret, and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
++Every `docker compose` command in this runbook needs the environment's settings file, which holds no secret (`/etc/solace/staging.env` on staging), and the same three compose files. Only root can read that file: open a root shell (`sudo -i`), go to the repository root (`/opt/solace` on the AWS host) and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
+ 
+ ```bash
+-export COMPOSE_ENV_FILES=.env.prod
++export COMPOSE_ENV_FILES=/etc/solace/production.env
+ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
+ ```
+ 
+@@ -37,7 +37,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+ | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
+ | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
+ 
+-**The relay password is a file, not a line of the env file.** Write it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
++**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
+ 
+ **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
+ 
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index 3de7236..c030caf 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -1,7 +1,7 @@
+ # Runbook: secrets
+ 
+-How each container gets its secrets, and what a developer does with them (D-07, IF-22, MVP-348, MVP-349). The strict
+-half (SOPS + age, rendering on the host, rotation in staging and production) comes with WS-03.8.
++How each container gets its secrets, what a developer does with them, and how an operator creates, renders, rotates and
++re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
+ 
+ ## The one contract
+ 
+@@ -43,8 +43,8 @@ docker compose up -d --force-recreate      # strict: with the same --env-file an
+ - `docker compose restart` is not enough: a value from `.env` never arrives that way.
+ - Do not recreate one service alone. The others keep the old value, and a new Redis password then locks one side out.
+ - The Postgres roles keep the passwords of the first start. Dev: `docker compose down -v` first, which deletes the
+-  database. Never do that in strict: change the password in the database as well (WS-03.8).
+-- Stored data keeps its encryption key. In dev, `down -v` before a change of one; in strict, use the key rotation.
++  database. Never do that in strict: change the password in the database as well ([Database passwords](#database-passwords)).
++- Stored data keeps its encryption key. In dev, `down -v` before a change of one; in strict, see [Rotate a secret](#rotate-a-secret).
+ 
+ ## Dev: your own generated secrets (optional)
+ 
+@@ -77,6 +77,213 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
+ replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
+ locked out: the Postgres roles keep the passwords of the first start, and stored data keeps its old key.
+ 
++## Strict: staging and production
++
++| What | Where |
++|---|---|
++| The secrets of an environment | `deploy/secrets/staging.sops.yaml` or `production.sops.yaml`: names in clear, every value encrypted with SOPS. Safe to keep in the tree. |
++| The age private key of that environment | With the operator, off the host, never in the repository, an image, a ticket or a chat. One key pair per environment. |
++| The public recipients | `deploy/secrets/.sops.yaml`. Public keys only. |
++| Earlier versions | `deploy/secrets/history/staging/<UTC timestamp>.sops.yaml` |
++| The plaintext | On the host only, in `/run/secrets/staging` (a root-only tmpfs), one 0400 file per secret, owned by the uid that reads it |
++| Settings that are no secret | `/etc/solace/staging.env` on the host ([STAGING-BRINGUP](../STAGING-BRINGUP.md), section 1) |
++
++`deploy/secrets/` holds nothing else; `scripts/ci/secret_scan.py` checks it. The examples say `staging`. For production
++use `production` everywhere, with its own key and its own values. No command here prints a private key or a password.
++
++What the renderer (`python -m deploy.render_secrets`) does:
++
++- It uses the pinned `sops` only and stops on any decrypt error, a missing or blank required secret, or a target that is
++  not on a tmpfs. The files of the last render then stay as they are.
++- **Leave an optional secret out of the file; never write an empty value.** SOPS does not encrypt an empty text, and the
++  check refuses it. The renderer writes an empty file for it, and the feature stays off. Optional are
++  `ENCRYPTION_RETIRED_KEYS_JSON`, `AUDIT_HMAC_RETIRED_KEYS_JSON`, `AUTH_PRIVATE_KEY_PEM`, `GOOGLE_OAUTH_CLIENT_SECRET`,
++  `SMS_AUTH_TOKEN` and `ALERTMANAGER_SMTP_PASSWORD`.
++- It builds `REDIS_URL`, `DATABASE_URL` and `SAFETY_REPO_POSTGRES_DSN` itself. Do not put them into the file.
++- It keeps the three Postgres TLS files that it finds in the directory. They come from `gen_certs`, not from SOPS.
++
++### Create the file of an environment
++
++On the operator's workstation, in the repository root. The commands run in the tools image, which has the pinned `sops`
++and `age` and no network. `$HOME/solace-keys` is the private directory for the keys; keep a second copy of each key
++offline, because without it the file cannot be read any more.
++
++```bash
++docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
++install -d -m 0700 "$HOME/solace-keys"
++docker run --rm -it --network none --user "$(id -u):$(id -g)" \
++  -v "$PWD:/src" -v "$HOME/solace-keys:/keys" solace/sops-tools bash
++```
++
++In that shell, make the key pair and the creation rule. A rule for a second environment goes under the first one, by hand.
++
++```bash
++export SOPS_AGE_KEY_FILE=/keys/staging.agekey
++age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
++mkdir -p deploy/secrets/
++set -C   # from here on, > refuses to overwrite a file
++cat > deploy/secrets/.sops.yaml <<EOF
++creation_rules:
++  - path_regex: staging\.sops\.yaml$
++    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE")
++EOF
++```
++
++Generate every value that we choose ourselves. They go from memory into the encrypted file; nobody sees them.
++
++```bash
++python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
++    --input-type yaml --output-type yaml /dev/stdin > deploy/secrets/staging.sops.yaml
++import yaml
++from deploy.env.registry import file_secret_sources, load_registry, secret_values_for_render
++rows = load_registry()
++values = secret_values_for_render(rows, "strict")
++issued = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "BASIC_AUTH_HASH"}
++print(yaml.safe_dump({n: values[n] for n in file_secret_sources(rows, "strict") if values[n] and n not in issued}))
++PY
++```
++
++Type the values that somebody else issued. **Run the last three lines one at a time**: each waits for its value and shows
++nothing. The SMTP login is the SES SMTP user name and password (D-12). `BASIC_AUTH_HASH` is the output of
++`docker run --rm -it caddy:2.8-alpine caddy hash-password` (another terminal; it prints the hash, not the password).
++An optional secret is entered the same way.
++
++```bash
++FILE=deploy/secrets/staging.sops.yaml
++type_secret() {
++  python -c 'import getpass, json, sys; print(json.dumps(getpass.getpass(sys.argv[1] + ": ")))' "$1" \
++    | sops set --value-stdin "$FILE" "[\"$1\"]"
++}
++type_secret EMAIL_SMTP_USERNAME
++type_secret EMAIL_SMTP_PASSWORD
++type_secret BASIC_AUTH_HASH
++```
++
++Check the file before every shipment. It needs no key and names each problem.
++
++```bash
++python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml
++```
++
++To look at the file or change it by hand, use an editor on the workstation with the same `sops` version
++(`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
++editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
++
++### Render on the host
++
++[DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md), section 6, has the commands: check that the session is not
++logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE_KEY_FILE`, destroy the key file with
++`shred -u`, start the stack.
++
++- **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
++  purpose. Repeat the key, the render and the start.
++- The Postgres certificate is valid for 365 days. To renew it, run the render command of DEPLOY.md once with
++  `python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres --force` in place of the render, then
++  `up -d --force-recreate`. A reboot makes new ones anyway.
++
++### Rotate a secret
++
++In the shell of the tools image, with `SOPS_AGE_KEY_FILE` exported as above. First keep the current file:
++
++```bash
++FILE=deploy/secrets/staging.sops.yaml
++mkdir -p deploy/secrets/history/staging/
++cp "$FILE" "deploy/secrets/history/staging/$(date -u +%Y%m%dT%H%M%SZ).sops.yaml"
++```
++
++Then change the value. A value that a provider issues: get the new one there, use `type_secret` from above, and revoke the
++old one only when the stack runs on the new one. A value that we generate:
++
++```bash
++new_value() {
++  python -c 'import json, sys
++from deploy.env.registry import generate_value, load_registry
++print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sys.argv[1]])))' "$1" \
++    | sops set --value-stdin "$FILE" "[\"$1\"]"
++}
++new_value REDIS_PASSWORD
++```
++
++| Secret | How | What happens |
++|---|---|---|
++| `REDIS_PASSWORD`, `WEAVIATE_API_KEY`, `GRAFANA_ADMIN_PASSWORD` | `new_value` | Nothing else to do. |
++| `AUTH_SECRET_KEY` | `new_value` | Every user has to log in again. |
++| `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `BASIC_AUTH_HASH`, `ALERTMANAGER_SMTP_PASSWORD`, `SMS_AUTH_TOKEN`, `GOOGLE_OAUTH_CLIENT_SECRET` | `type_secret` | Never `new_value`: a wrong SMTP login stops every crisis page. Send a test mail afterwards. |
++| `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
++| `ENCRYPTION_MASTER_KEY` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
++| `AUDIT_HMAC_KEY` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
++| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
++
++The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
++
++```bash
++OLD_ID=k1
++sops decrypt --output-type json "$FILE" | python -c 'import json, sys
++values = json.load(sys.stdin)
++retired = json.loads(values.get("ENCRYPTION_RETIRED_KEYS_JSON") or "{}")
++if sys.argv[1] in retired:
++    sys.exit("this id is retired already: OLD_ID must be the current one")
++retired[sys.argv[1]] = values["ENCRYPTION_MASTER_KEY"]
++print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FILE" '["ENCRYPTION_RETIRED_KEYS_JSON"]' \
++  && new_value ENCRYPTION_MASTER_KEY
++```
++
++Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
++
++Finish every rotation with `--check`, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
++stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
++
++### Database passwords
++
++The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
++the two `COMPOSE_` variables of DEPLOY.md, section 6. Services cannot reach the database between the first and the last line.
++
++```bash
++docker compose up -d --force-recreate --wait postgres
++docker compose exec -T postgres sh -c '
++  APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
++  SUPERUSER_PASSWORD=$(cat /run/secrets/POSTGRES_SUPERUSER_PASSWORD) \
++  psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U postgres -d solace' <<'SQL'
++\getenv app APP_PASSWORD
++\getenv migrator MIGRATOR_PASSWORD
++\getenv superuser SUPERUSER_PASSWORD
++SET log_statement = 'none';
++SET log_min_duration_statement = -1;
++SET log_min_error_statement = panic;
++ALTER ROLE solace_app PASSWORD :'app';
++ALTER ROLE solace_migrator PASSWORD :'migrator';
++ALTER ROLE postgres PASSWORD :'superuser';
++SQL
++docker compose up -d --force-recreate
++```
++
++### Re-key after a compromise
++
++When a private key may have leaked, whoever has it can read every value of that file and of its history. So replace the
++key pair, then every value. In the shell of the tools image, with the old key still in `SOPS_AGE_KEY_FILE`:
++
++```bash
++age-keygen -o /keys/staging-2.agekey 2>/dev/null && chmod 0400 /keys/staging-2.agekey
++sed -i "s/$(age-keygen -y /keys/staging.agekey)/$(age-keygen -y /keys/staging-2.agekey)/" deploy/secrets/.sops.yaml
++```
++
++```bash
++FILE=deploy/secrets/staging.sops.yaml
++sops --config deploy/secrets/.sops.yaml updatekeys --yes "$FILE"
++export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
++sops rotate -i "$FILE"
++```
++
++1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
++2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
++   issued ones at their providers.
++3. Ship, render with the new key and start the stack.
++4. The owner decides about the values that cannot change, and whether the leak must be reported.
++5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
++   files that others already have stay readable with the leaked key; that is why step 2 is not optional.
++
++Do the same when an operator who had the key leaves.
++
+ ## Clean the keys out of a working-tree `.env` (owner, once)
+ 
+ Old `.env` files hold live provider keys. The scan prints names, never a value.
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index 7b6e7d8..9eb4e2d 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -385,27 +385,133 @@ missing, a step failed (for example a tool whose checksum did not match): read
+ `/var/log/cloud-init-output.log` and do not use the host. `/run/secrets` is a root-only tmpfs, so it is
+ empty after every boot.
+ 
+-## 5. Get the repo onto the host
++## 5. Ship the code
+ 
+-The repo is private, so the host cannot auto-clone. On the host (inside the SSM session):
++The host gets the exact tree of a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
++or git data.
++
++On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
++`deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)).
++
++```bash
++TREE=<TREE_ID>
++python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml \
++  && git cat-file -e "$TREE:deploy/secrets/staging.sops.yaml" \
++  && git archive --format=zip -o "/tmp/$TREE.zip" "$TREE" \
++  && sha256sum "/tmp/$TREE.zip"     # note the checksum; the host compares it
++BUCKET=$(aws cloudformation describe-stacks --stack-name solace-staging --profile "$PROFILE" --region us-east-1 \
++  --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucketName'].OutputValue" --output text)
++aws s3 cp "/tmp/$TREE.zip" "s3://$BUCKET/artifacts/$TREE.zip" --profile "$PROFILE" --region us-east-1
++```
++
++On the host, in the session of section 4, as root (`sudo -i`; everything from here on needs it). The instance role may
++read `artifacts/`. Whoever holds the deployer's keys can write to the bucket, so compare the checksum with the one that
++you noted, before anything is unpacked.
+ 
+ ```bash
+-sudo dnf install -y git   # already installed by UserData; safe to repeat
+-git clone https://<TOKEN>@github.com/<org>/Contextual-Chatbot.git solace   # or use S3 / scp
+-cd solace
++TREE=<TREE_ID>
++BUCKET=<ARTIFACT_BUCKET_NAME>
++SHA256=<CHECKSUM_FROM_THE_WORKSTATION>
++aws s3 cp "s3://$BUCKET/artifacts/$TREE.zip" "/tmp/$TREE.zip" --region us-east-1 \
++  && echo "$SHA256  /tmp/$TREE.zip" | sha256sum -c - \
++  && rm -rf /opt/solace.new && unzip -q "/tmp/$TREE.zip" -d /opt/solace.new \
++  && { [ ! -e /opt/solace ] || { rm -rf /opt/solace.old && mv /opt/solace /opt/solace.old; }; } \
++  && mv /opt/solace.new /opt/solace
+ ```
+-Prefer a short-lived, read-only deploy token. Alternatively push a tarball to S3 and
+-`aws s3 cp` it down using the instance role (grant S3 read if you take this path).
++Keep the directory name `/opt/solace` for every release: compose names the project and its volumes after it, so
++another name would start an empty database. `/opt/solace.old` is the release before.
+ 
+ ## 6. Bring up the stack
+ 
+-Follow `docs/STAGING-BRINGUP.md` sections 1-5 on the host:
+-1. Create `.env.prod` with `ENVIRONMENT=staging` and the required secrets (the startup guards
+-   now fail loud without `POSTGRES_PASSWORD` / `JWT_SECRET_KEY` / encryption keys and with
+-   `POSTGRES_SSL_MODE` below `require`).
+-2. `docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --build`
+-3. `alembic upgrade head`
+-4. Health-check ports 8000-8009.
++### 6.1 Settings
++
++`/etc/solace/staging.env` holds the settings that are no secret (`/etc/solace/production.env` on a production host).
++Write it once, from the block in `docs/STAGING-BRINGUP.md`, section 1, and check it after every change:
++
++```bash
++install -d -m 0700 /etc/solace
++[ -e /etc/solace/staging.env ] || install -m 0600 /dev/null /etc/solace/staging.env
++vi /etc/solace/staging.env
++cd /opt/solace && docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
++docker run --rm --network none -v /opt/solace:/src:ro -v /etc/solace:/etc/solace:ro solace/sops-tools \
++  python -m deploy.env.scan_env_file /etc/solace/staging.env
++```
++It must print `no secret holds a value` and exit 0. It names every secret that has a value, every line that it cannot
++read and every value that you still have to choose, such as `BEDROCK_MODEL_ID` (section 0.4). Do not go on before.
++
++### 6.2 The age key
++
++First make sure that nothing records the session, on the workstation:
++
++```bash
++aws ssm get-document --name SSM-SessionManagerRunShell --profile "$PROFILE" --region us-east-1 \
++  --query Content --output text
++```
++Expected: the error `InvalidDocument` (nobody has set preferences, so nothing is recorded), or a document in which
++`s3BucketName` and `cloudWatchLogGroupName` are empty. **Otherwise stop**: the key would end up in that log.
++
++Then, in the session on the host, run these three lines **one at a time**. The second one waits: paste the content of the
++environment's private key file, press Enter and then Ctrl-D. Nothing is shown.
++
++```bash
++install -d -m 0700 /run/solace-age
++( umask 077; stty -echo; cat > /run/solace-age/key.txt; stty echo )
++chmod 0400 /run/solace-age/key.txt
++```
++`/run` is in memory. Never send the key through `ssm send-command`, whose parameters are kept in the command history,
++through S3, or as a file on a disk.
++
++### 6.3 Render the secrets
++
++```bash
++cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
++  -v /opt/solace:/src:ro --mount type=bind,src=/run/secrets,dst=/run/secrets \
++  -v /run/solace-age/key.txt:/run/age/key.txt:ro -e SOPS_AGE_KEY_FILE=/run/age/key.txt \
++  solace/sops-tools sh -euc '
++    python -m deploy.render_secrets --env staging --sops-file deploy/secrets/staging.sops.yaml --out /run/secrets/staging
++    [ -e /run/secrets/staging/server.key ] || python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres
++    chmod 0400 /run/secrets/staging/server.key
++  '
++```
++It prints names only. If it fails, the files of the last render are unchanged; the message names the problem. When it
++has worked, or when you give up, destroy the key file:
++
++```bash
++shred -u /run/solace-age/key.txt
++```
++
++### 6.4 Before the first start
++
++- **Old crisis events.** On a database that already holds data, look for events that wait to be sent. This version sends
++  them at its first start, and they can page clinicians for crises of the past.
++
++  ```bash
++  cd /opt/solace
++  export COMPOSE_ENV_FILES=/etc/solace/staging.env
++  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++  docker compose up -d --wait postgres
++  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
++  ```
++  When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody checks whether
++  the people behind them were helped. On an empty database there is no such table.
++- **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
++  Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
++
++### 6.5 Start
++
++```bash
++cd /opt/solace
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++docker compose build
++docker compose up -d --force-recreate
++docker compose ps -a
++```
++Every service must become `healthy`, and `migrate` must show `Exited (0)`: it applies the migrations on every start.
++Always use `--force-recreate` after a render. A plain `up -d` does not see that a file changed and keeps the old secrets.
++
++**After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
++their files, which is on purpose. Repeat 6.2, 6.3 and 6.5.
+ 
+ ## 7. Hand back -- what Claude then drives (Stage 3)
+ 
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
 index 95a9abd..dd7ccc2 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
@@ -953,7 +1824,7 @@ index 0252129..76c813d 100644
      directory next to it (one file per secret; no TLS files, which only database clients and postgres mount).
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
 new file mode 100644
-index 0000000..38e672a
+index 0000000..d5a4bbf
 --- /dev/null
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
 @@ -0,0 +1,790 @@
@@ -996,7 +1867,7 @@ index 0000000..38e672a
 +    main,
 +    render,
 +)
-+from tests.deploy.conftest import REPO
++from tests.deploy.conftest import REPO, _scrubbed_env
 +
 +TOOLS = json.loads((REPO / "deploy/sops/tools.json").read_text(encoding="utf-8"))
 +ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
@@ -1033,10 +1904,10 @@ index 0000000..38e672a
 +        if sys.argv[1:] == ["--version"]:
 +            print("sops {version or TOOLS['sops']['version']}{banner}")
 +            sys.exit(0)
-+        if {fail!r}:
++        sys.stdout.write(open({str(tmp_path / 'fake-plain.json')!r}, encoding="utf-8").read())
++        if {fail!r}:   # complete output, but the exit code says that it must not be trusted
 +            sys.stderr.write("Failed to get the data key required to decrypt the SOPS file.\\n")
 +            sys.exit(128)
-+        sys.stdout.write(open({str(tmp_path / 'fake-plain.json')!r}, encoding="utf-8").read())
 +    """), encoding="utf-8")
 +    key = tmp_path / "age.key"
 +    key.write_text("throwaway-test-identity", encoding="utf-8")  # a placeholder, never a real age identity
@@ -1733,11 +2604,11 @@ index 0000000..38e672a
 +        path.write_text(old[source][::-1] + "New", encoding="utf-8")
 +        path.chmod(0o640)
 +    block, = (b for b in _blocks(RUNBOOK, "Database passwords") if "ALTER ROLE" in b)
-+    prelude = "compose() { " + " ".join(f"'{part}'" for part in project._cmd([])) + ' "$@"; }\n'
-+    assert block.count("compose up") == 2
-+    first_steps = block.split("compose up", 2)
-+    from tests.deploy.conftest import _scrubbed_env
-+    res = subprocess.run(["bash", "-euc", prelude + "compose up".join(first_steps[:2])], cwd=REPO, env=_scrubbed_env(),  # noqa: S603, S607
++    # `docker compose` as the runbook writes it, on this project; its last line would start the whole stack
++    prelude = "docker() { shift; command " + " ".join(f"'{part}'" for part in project._cmd([])) + ' "$@"; }\n'
++    *lines, last = block.splitlines()
++    assert last == "docker compose up -d --force-recreate"
++    res = subprocess.run(["bash", "-euc", prelude + "\n".join(lines)], cwd=REPO, env=_scrubbed_env(),  # noqa: S603, S607
 +                         capture_output=True, text=True, timeout=600, check=False)
 +    assert res.returncode == 0, res.stderr[-2000:]
 +    login = ('PGPASSWORD="$(cat /run/secrets/{})" psql -X -h "$(hostname -i)" -U {} -d solace -tAc "select current_user"')
@@ -1749,7 +2620,7 @@ index 0000000..38e672a
 +    assert all(project.secret(s) not in logs + res.stdout + res.stderr for s in sources_)
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 new file mode 100644
-index 0000000..960e585
+index 0000000..a7b3588
 --- /dev/null
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -0,0 +1,194 @@
@@ -1861,7 +2732,7 @@ index 0000000..960e585
 +    text = (REPO / name).read_text(encoding="utf-8")
 +    for block in re.findall(r"^```bash\n(.*?)^```$", text, re.M | re.S):
 +        block = re.sub(r"<[A-Z][A-Z0-9_]*>", "PLACEHOLDER", block)
-+        res = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, timeout=30, check=False)  # noqa: S607
++        res = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
 +        assert res.returncode == 0, f"{res.stderr}\n{block}"
 +
 +

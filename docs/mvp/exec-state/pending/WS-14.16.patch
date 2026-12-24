@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-14.16-report.md b/docs/mvp/exec-state/reports/WS-14.16-report.md
 new file mode 100644
-index 0000000..d23c6d2
+index 0000000..2fb4813
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.16-report.md
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,96 @@
 +# WS-14.16 report: user.deleted in the same transaction as the erasure request, completion tracking, admin status
 +
 +Status: DONE_WITH_CONCERNS (the concerns are gaps outside this task). Base tree `aac3cc1aeae3de846a0fd8990c23a7d3da844e95` (`WS-14.16:base`). Head tree: the `WS-14.16:head` checkpoint in `snapshots/snapshots.log`.
@@ -75,6 +75,31 @@ index 0000000..d23c6d2
 +## Not verified
 +- No full stack and no real Kafka: the tracker was subscribed on a mock broker and its handler was called directly. The seven services' own erasures and the end-to-end run are WS-05.15.
 +- `mypy` was not run.
++
++## Fix round 1
++All three findings are closed. No production file changed: the code was right, and the tests and the smoke were missing. So each RED is a new test failing on a mutant of the code, on a copy that is now deleted.
++
++- **SPEC-1** (nothing covered `AND status = 'fanout'`): new `test_mvp_029_a_report_after_the_close_changes_nothing`. All seven services report, then all seven and an unexpected one report again through the event handler; the whole `erasure_requests` row and the status stay equal. RED: without the guard, 1 failed, 20 passed.
++- **SPEC-2** (the lock test depended on timing): new `test_mvp_029_the_last_completion_waits_for_one_in_flight_and_then_closes_the_request`. Another transaction holds the request row and six uncommitted reports; the seventh must wait, then close the request. It holds `FOR SHARE`, not the suggested `FOR NO KEY UPDATE`, so a weaker lock in the code fails as well. The seven-parallel test stays, but it is not proof of the lock; the mutant line under GREEN should be read that way.
++
++| Mutant of the lock in `record_completion` | New test | Seven-parallel test |
++|---|---|---|
++| no `FOR UPDATE` | failed 5 of 5 | failed 3 of 5 |
++| `FOR SHARE` | failed 2 of 2 | failed 1 of 2 |
++| `FOR KEY SHARE` | failed 2 of 2 | failed 0 of 2 |
++
++- Same class, checked in `finalize`: without its lock, `finalize_waits_for_a_write_in_flight...` failed 4 of 4 (the parallel-deletion test 3 of 4). Without `deleted_at IS NULL`, `finalize_refuses_an_unknown_or_deleted_account` failed 3 of 3. Both already had a test that does not depend on timing.
++- **SPEC-3** (no dev boot smoke): run, passed. `uvicorn src.main:app` from this worktree and `.venv` (not the image), with the environment that `docker compose config` gives user-service in development; only the addresses and logins of Postgres, Redis and Kafka pointed at test containers. The script was throwaway.
++  - `/ready` 200 (postgres, redis, phi_codec, service_tokens, event_plane all ok) and `/live` 200. The tracker joined `solace-group-erasure-user-service`.
++  - Over HTTP: register 201, login 200, `DELETE /users/me` 204. One `user.deleted` on the real broker, with the request id as its correlation id. Admin status 200, `fanout`, 7 services.
++  - Seven reports on `solace.users`: the status became `complete`. No dead letters; `/ready` still 200. SIGTERM stopped it in under a second.
++  - Shortcut: the account was activated in SQL, because no notification service ran (hence one `verification_email_send_error`).
++  - Two earlier runs stopped on a mistake in the script (it sorted a list of objects), after the same good boot.
++
++This replaces "no real Kafka" under Not verified: user-service has now run on a real broker, with the seven reports made by the script. Still open: the seven services' own erasures (WS-05.15), a boot from the built image, and a strict boot.
++
++GREEN: the Postgres file, 21 passed.
++Regression: `services/user-service/tests` 785 passed; `tests/realinfra/accounts-roster-consent-erasure` 155 passed; `tests/solace_events` 970 passed; `tests/contracts` 9 passed.
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index f98db91..9f25c50 100644
 --- a/services/user-service/src/api.py

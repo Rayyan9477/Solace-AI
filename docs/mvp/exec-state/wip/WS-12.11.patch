@@ -1,0 +1,302 @@
+diff --git a/services/safety_service/src/api.py b/services/safety_service/src/api.py
+index 95b7fcb..3c62389 100644
+--- a/services/safety_service/src/api.py
++++ b/services/safety_service/src/api.py
+@@ -13,22 +13,24 @@ from pydantic import BaseModel, BeforeValidator, Field, WithJsonSchema, computed
+ import structlog
+ 
+ from .domain.service import SafetyService
+-from .domain.crisis_detector import CrisisLevel, DetectionResult
++from .domain.crisis_detector import CrisisLevel
+ from .domain.escalation import EscalationNotRecordedError
+ 
+ from solace_clinical import RESOURCES_VERSION, crisis_resource_set, crisis_resources, level_rank
+ # Authentication dependencies from shared security library
+ from solace_security.middleware import (
+-    AuthenticatedUser,
+     AuthenticatedService,
+-    get_current_user,
+-    get_current_service,
+     require_service_permission,
+ )
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter(tags=["safety"])
+ 
++# Every endpoint asks for one of these two (MVP-309). The orchestrator holds the first one only (D-03): it does not page through
++# /escalate, because each /check at HIGH or above records its own escalation.
++require_read_safety = require_service_permission("service:read:safety")
++require_trigger_escalation = require_service_permission("service:escalate")
++
+ # The longest text that one screen takes. A longer one is refused, never cut: the unread part could be the crisis.
+ _MAX_MESSAGE_LENGTH = 10000
+ _TURN_SALT = uuid4().hex
+@@ -239,18 +241,11 @@ def get_safety_service(request: Request) -> SafetyService:
+     return request.app.state.safety_service
+ 
+ 
+-def get_escalation_manager(request: Request) -> Any:
+-    """Dependency to get escalation manager from app state."""
+-    if not hasattr(request.app.state, "escalation_manager"):
+-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Escalation manager not initialized")
+-    return request.app.state.escalation_manager
+-
+-
+ @router.post("/check", response_model=SafetyCheckResponse, status_code=status.HTTP_200_OK)
+ async def perform_safety_check(
+     request: SafetyCheckRequest,
+     x_turn_id: str | None = Header(default=None),
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(require_read_safety),
+     safety_service: SafetyService = Depends(get_safety_service),
+ ) -> SafetyCheckResponse:
+     """Perform safety check on content (pre-check or post-check)."""
+@@ -290,7 +285,7 @@ async def perform_safety_check(
+ @router.post("/detect-crisis", response_model=CrisisDetectionResponse, status_code=status.HTTP_200_OK)
+ async def detect_crisis(
+     request: CrisisDetectionRequest,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(require_read_safety),
+     safety_service: SafetyService = Depends(get_safety_service),
+ ) -> CrisisDetectionResponse:
+     """Perform direct crisis detection on content."""
+@@ -314,7 +309,7 @@ async def detect_crisis(
+ @router.post("/escalate", response_model=EscalationResponse, status_code=status.HTTP_201_CREATED)
+ async def trigger_escalation(
+     request: EscalationRequest,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(require_trigger_escalation),
+     safety_service: SafetyService = Depends(get_safety_service),
+ ) -> EscalationResponse:
+     """Trigger escalation to human clinician."""
+@@ -350,7 +345,7 @@ async def trigger_escalation(
+ @router.post("/assess", response_model=SafetyAssessmentResponse, status_code=status.HTTP_200_OK)
+ async def perform_safety_assessment(
+     request: SafetyAssessmentRequest,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(require_read_safety),
+     safety_service: SafetyService = Depends(get_safety_service),
+ ) -> SafetyAssessmentResponse:
+     """Perform comprehensive safety assessment on multiple messages."""
+@@ -378,7 +373,7 @@ async def perform_safety_assessment(
+ @router.post("/filter-output", response_model=OutputFilterResponse, status_code=status.HTTP_200_OK)
+ async def filter_output(
+     request: OutputFilterRequest,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = Depends(require_read_safety),
+     safety_service: SafetyService = Depends(get_safety_service),
+ ) -> OutputFilterResponse:
+     """Filter AI-generated output for safety before delivery."""
+@@ -399,12 +394,18 @@ async def filter_output(
+ 
+ 
+ @router.get("/resources", response_model=list[dict[str, str]], status_code=status.HTTP_200_OK)
+-async def get_crisis_resources(level: CrisisLevel = CrisisLevel.HIGH) -> list[dict[str, str]]:
++async def get_crisis_resources(
++    level: CrisisLevel = CrisisLevel.HIGH,
++    service: AuthenticatedService = Depends(require_read_safety),
++) -> list[dict[str, str]]:
+     """Get the shared crisis resources (D-29): the same list for every level."""
+     return crisis_resources()
+ 
+ 
+ @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+-async def get_service_status(safety_service: SafetyService = Depends(get_safety_service)) -> dict[str, Any]:
++async def get_service_status(
++    service: AuthenticatedService = Depends(require_read_safety),
++    safety_service: SafetyService = Depends(get_safety_service),
++) -> dict[str, Any]:
+     """Get safety service status and statistics."""
+     return await safety_service.get_status()
+diff --git a/services/safety_service/tests/test_api.py b/services/safety_service/tests/test_api.py
+index 161ec33..30bab6d 100644
+--- a/services/safety_service/tests/test_api.py
++++ b/services/safety_service/tests/test_api.py
+@@ -46,7 +46,7 @@ def mock_safety_service() -> MagicMock:
+ 
+ 
+ def _mock_service() -> AuthenticatedService:
+-    return AuthenticatedService(service_name="test-service", permissions=["safety:read", "safety:write"])
++    return AuthenticatedService(service_name="test-service", permissions=["service:read:safety", "service:escalate"])
+ 
+ 
+ @pytest.fixture
+diff --git a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+index 1afacc6..606e06e 100644
+--- a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
++++ b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
+@@ -117,7 +117,7 @@ def adopted_dev_app(monkeypatch):
+     main = importlib.reload(main)
+     from solace_security.middleware import AuthenticatedService, get_current_service
+     main.app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+-        service_name="orchestrator-service", permissions=["safety:read", "safety:write"])
++        service_name="orchestrator-service", permissions=["service:read:safety"])
+     try:
+         yield main
+     finally:
+diff --git a/services/safety_service/tests/test_mvp_309_endpoint_permissions.py b/services/safety_service/tests/test_mvp_309_endpoint_permissions.py
+new file mode 100644
+index 0000000..ef2b036
+--- /dev/null
++++ b/services/safety_service/tests/test_mvp_309_endpoint_permissions.py
+@@ -0,0 +1,160 @@
++"""WS-12.11: every safety endpoint asks for a service permission (MVP-309, D-03).
++
++The callers use real service tokens, so the permissions are the ones that the receiver grants (IF-04).
++"""
++from decimal import Decimal
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.safety_service.src.api import router
++from services.safety_service.src.domain.escalation import EscalationResult
++from services.safety_service.src.domain.service import (
++    CrisisDetectionResult,
++    OutputFilterResult,
++    SafetyAssessmentResult,
++    SafetyCheckResult,
++    SafetyService,
++)
++from solace_common.enums import CrisisLevel
++from solace_security import middleware
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceIdentity, ServiceTokenManager
++
++SETTINGS = AuthSettings(secret_key="test-secret-key-for-mvp-309-at-least-32-chars")
++PREFIX = "/api/v1/safety"
++USER = "00000000-0000-0000-0000-000000000001"
++READ, ESCALATE = "service:read:safety", "service:escalate"
++
++# Every endpoint: the permission it asks for, the method of the domain service it calls, and a body that is valid.
++ENDPOINTS = {
++    ("POST", "/check"): (READ, "check_safety", {"user_id": USER, "content": "synthetic"}),
++    ("POST", "/detect-crisis"): (READ, "detect_crisis", {"user_id": USER, "content": "synthetic"}),
++    ("POST", "/assess"): (READ, "assess_safety", {"user_id": USER, "messages": ["synthetic"]}),
++    ("POST", "/filter-output"): (READ, "filter_output", {"user_id": USER, "original_response": "synthetic"}),
++    ("GET", "/resources"): (READ, None, None),
++    ("GET", "/status"): (READ, "get_status", None),
++    ("POST", "/escalate"): (ESCALATE, "escalate", {"user_id": USER, "crisis_level": "HIGH", "reason": "synthetic"}),
++}
++# The only holder of each permission. Written out, so that a wider grant has to be made on purpose here too.
++HOLDER = {READ: ServiceIdentity.ORCHESTRATOR, ESCALATE: ServiceIdentity.SAFETY}
++# What the shared runtime serves without a token: probes, metrics and the API docs, which strict switches off.
++OPEN_PATHS = {"/live", "/ready", "/health", "/metrics", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
++
++every_endpoint = pytest.mark.parametrize("endpoint", ENDPOINTS, ids=lambda e: e[1].strip("/"))
++
++
++def _domain_service() -> MagicMock:
++    service = MagicMock(spec=SafetyService)
++    service.check_safety = AsyncMock(return_value=SafetyCheckResult(
++        is_safe=True, crisis_level=CrisisLevel.NONE, risk_score=Decimal("0.1"), recommended_action="continue",
++        detection_time_ms=1, detection_layer=1))
++    service.detect_crisis = AsyncMock(return_value=CrisisDetectionResult(
++        crisis_detected=False, crisis_level=CrisisLevel.NONE, trigger_indicators=[], confidence=Decimal("0.9"),
++        detection_layers_triggered=[], detection_time_ms=1))
++    service.assess_safety = AsyncMock(return_value=SafetyAssessmentResult(
++        assessment_id=uuid4(), overall_risk_level=CrisisLevel.NONE, overall_risk_score=Decimal("0.1"),
++        message_assessments=[], recommendations=[], requires_intervention=False))
++    service.filter_output = AsyncMock(return_value=OutputFilterResult(
++        filter_id=uuid4(), filtered_response="synthetic", modifications_made=[], resources_appended=False,
++        is_safe=True, filter_time_ms=1))
++    service.get_status = AsyncMock(return_value={"status": "operational"})
++    service.escalate = AsyncMock(return_value=EscalationResult(
++        escalation_id=uuid4(), status="PENDING", priority="HIGH", notification_sent=False, actions_taken=[],
++        resources_provided=True))
++    return service
++
++
++@pytest.fixture
++def world(monkeypatch):
++    jwt_manager = JWTManager(SETTINGS, token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(middleware, "_get_jwt_manager", lambda: jwt_manager)
++    app = FastAPI()
++    app.include_router(router, prefix=PREFIX)
++    app.state.safety_service = service = _domain_service()
++    client, tokens = TestClient(app), ServiceTokenManager(auth_settings=SETTINGS)
++
++    def call(endpoint, token=None):
++        method, path = endpoint
++        headers = {"Authorization": f"Bearer {token}"} if token else {}
++        return client.request(method, PREFIX + path, json=ENDPOINTS[endpoint][2], headers=headers)
++
++    def reached(endpoint) -> bool:
++        name = ENDPOINTS[endpoint][1]
++        return name is not None and getattr(service, name).await_count > 0
++
++    return SimpleNamespace(call=call, reached=reached, jwt=jwt_manager,
++                           token=lambda name, **kwargs: tokens.create_service_token(name, **kwargs).token)
++
++
++def _routes(routes, prefix=""):
++    """Every route of the app, with those of mounted apps, whatever its kind."""
++    for route in routes:
++        path = prefix + getattr(route, "path", "")
++        if getattr(route, "routes", None):
++            yield from _routes(route.routes, path)
++        else:
++            yield path, route
++
++
++def _permissions(dependant) -> set[str]:
++    """The permissions that the dependencies of a route ask for."""
++    found: set[str] = set()
++    for sub in dependant.dependencies if dependant else ():
++        found |= set(getattr(sub.call, "__solace_service_permissions__", ())) | _permissions(sub)
++    return found
++
++
++def test_mvp_309_every_route_of_the_real_app_asks_for_its_permission():
++    """C-3. The app itself is walked, so a route that is added later without a permission fails here."""
++    from services.safety_service.src.main import app
++
++    asked = {
++        (method, path): _permissions(getattr(route, "dependant", None))
++        for path, route in _routes(app.routes) if path not in OPEN_PATHS
++        for method in sorted(getattr(route, "methods", None) or {type(route).__name__}) if method != "HEAD"
++    }
++    assert asked == {(method, PREFIX + path): {ENDPOINTS[method, path][0]} for method, path in ENDPOINTS}
++
++
++@every_endpoint
++def test_mvp_309_a_caller_without_a_token_is_refused(world, endpoint):
++    assert world.call(endpoint).status_code == 401
++    assert not world.reached(endpoint)
++
++
++@every_endpoint
++def test_mvp_309_the_token_of_a_user_is_refused(world, endpoint):
++    token = world.jwt.create_access_token(user_id=USER, roles=["superadmin"], permissions=[READ, ESCALATE])
++    assert world.call(endpoint, token).status_code == 401
++    assert not world.reached(endpoint)
++
++
++@every_endpoint
++@pytest.mark.parametrize("caller", list(ServiceIdentity), ids=lambda c: c.value)
++def test_mvp_309_only_the_holder_of_the_permission_gets_in(world, caller, endpoint):
++    permission, method, _ = ENDPOINTS[endpoint]
++    response = world.call(endpoint, world.token(caller.value))
++    if caller is HOLDER[permission]:
++        assert response.status_code == (201 if permission == ESCALATE else 200), response.text
++        assert world.reached(endpoint) or method is None
++    else:
++        assert response.status_code == 403 and permission in response.text
++        assert not world.reached(endpoint)
++
++
++def test_mvp_309_the_orchestrator_may_check_on_behalf_of_a_user(world):
++    """The orchestrator sends this token with every chat turn (WS-10.4). A 403 here is a message that is not screened."""
++    assert world.call(("POST", "/check"), world.token("orchestrator-service", on_behalf_of=USER)).status_code == 200
++    assert world.reached(("POST", "/check"))
++
++
++def test_mvp_309_a_permission_that_the_token_claims_for_itself_does_not_count(world):
++    """D-03: the orchestrator may not escalate, whatever its token says."""
++    token = world.token("orchestrator-service", additional_permissions=[ESCALATE])
++    assert world.call(("POST", "/escalate"), token).status_code == 403
++    assert not world.reached(("POST", "/escalate"))

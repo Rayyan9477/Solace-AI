@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (04:23 UTC): WS-10.13, WS-10.14, WS-14.13 and WS-14.16 held; W1 landing rehearsal passed
+- At 04:23 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 82 held in `exec-state/pending/`; 10 in progress; 125 not started.
+- Held: WS-10.13 and WS-10.14 (W2; merge 10.14 with or after WS-11.8), WS-14.13 and WS-14.16 (W3). Finished clean, check running: WS-12.10 (W1).
+- Started: WS-12.11 (W1, the last of the safety chain) and WS-18.12 (W3). WS-16.4 is in a closing round under a closed rule.
+- Landing rehearsal of W1 (controller; the scribe has not checked it): today's branch plus the merged lexicon and WS-12.6, 12.7, 12.8, 12.9, 16.F2, 10.2 to 10.8, 11.2 to 11.5, 11.3 and 10.16 apply without a conflict. Tests on the joined tree pass, except one timing case under load in the orchestrator suite.
+- WS-12.3 part D, third full run: 8386 passed, 4 failed, all speed tests of the screen; being compared with the version before part D.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (03:26 UTC): WS-12.9 and WS-10.16 held; WS-10.13 and WS-14.13 finished
 - At 03:26 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 78 held in `exec-state/pending/`; 13 in progress; 126 not started.
 - Held (verified by the controller): WS-12.9 (W1, safety chain; joined with the final WS-12.7) and WS-10.16 (W2; lands with the W1 orchestrator stack). Finished clean, waiting for the check: WS-10.13 (W2) and WS-14.13 (W3).

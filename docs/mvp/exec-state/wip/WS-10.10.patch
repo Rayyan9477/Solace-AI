@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
 new file mode 100644
-index 0000000..0ffedc3
+index 0000000..b704d3d
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,144 @@
 +# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
 +
 +Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
@@ -19,8 +19,8 @@ index 0000000..0ffedc3
 +
 +## Files
 +
-+- New: `services/orchestrator_service/src/langgraph/checkpointer.py`, `services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py` (59 cases),
-+  `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py` (18 cases)
++- New: `services/orchestrator_service/src/langgraph/checkpointer.py`, `services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py` (59 cases, 64 after fix round 1),
++  `tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py` (18 cases, 34 after fix round 1)
 +- Changed: `services/orchestrator_service/src/langgraph/graph_builder.py`, `state_schema.py`
 +- Set-up only, every assertion kept: `tests/test_mvp_016_runtime_adoption.py` (`_FakeRuntime.phi_codec`), `tests/test_mvp_019_crisis_watch.py` (one `ainvoke`
 +  stub accepts keyword options)
@@ -98,12 +98,62 @@ index 0000000..0ffedc3
 +
 +- No full stack, no strict boot, no TLS connection of the new pool to a real server (only its connection string is tested), no E2E tier. No large tables.
 +- Two orchestrator processes on one thread: turns are serialized for each process only, as before.
++
++## Fix round 1
++
++All 8 findings are closed; none is disputed. Concerns 2 and 4 and the WS-11.7 hand-off above are corrected in place.
++
++| Finding | Change | Test that was red, or mutant that is now killed |
++|---|---|---|
++| CRITICAL-1, DB-1 | Every connection of the pool is a `_BoundedConnection`: each wait for the server ends after 12 s (the pool's check: 1 s; a janitor statement: 302 s) by shutting the socket down, which also ends psycopg's second wait after a cancellation. `tcp_user_timeout` is 10 s | silent idle connection (20.0 s, `turn_timeout`), connection that goes silent in a statement, with and without a cancelled turn (the next thread got `turn_timeout`), paused container (20.0 s) |
++| CRITICAL-2 (a) | A checkpoint row names the values that were stored with it (`sealed_channels`). A missing one, or a row without the list, is a `CheckpointAccessError`; the turn then counts as watched | `DID NOT RAISE`, 3 cases |
++| CRITICAL-2 (b), DB-2 | The janitor deletes idle threads one by one, under the builder's thread lock, and checks the age again there. A thread in use is left for the next run | janitor of `from_runtime` during a turn: `personality_style` was `{}` |
++| CRITICAL-3 | Report, hand-off and the docstring of `get_thread_messages` | text only; `api.py` is not a file of this task |
++| SPEC-1 | `from_runtime` in strict asks for `verify-full` | mutant without `environment=`: killed |
++| SPEC-2 | The database "opens" in the strict cases, each case asserts its reason, and a control with nothing missing starts | mutants `if True:` and without `uses_postgres`: killed |
++| SPEC-3 | Behaviour tests: wait for a connection, a backend that the server terminated, the limit of the check | each removal alone: killed |
++
++**Also found, same class:** the pool waited twice as long after each failed attempt to connect, for up to 300 s, so turns went on failing after an outage. It now stops
++after 10 s (`open_timeout_seconds`) and the next turn connects at once. The outage test was red before. A start still waits 10 s for a late database.
++
++The fix differs from the proposed one in two points. The socket is shut down, not closed (`pgconn.finish()`): the event loop still watches its number, which another
++connection could get. The limit sits on the connection and not in `_cursor`, so the check, the saver, the janitor and the start are all covered.
++
++**RED:** 13 of the first 15 new or changed real-infra cases failed on the old code. Four of these failed only on a name that did not exist (`thread_lock`, `_free_thread_lock`, two
++constants), and the two guards of SPEC-3 were green, as expected; mutants cover them. The outage case was red on its own, the late start is a control.
++**Mutants:** 17 on a scratch copy; 16 killed. One (the idle step leaves the blobs) was equivalent, because a later step deletes them, so that code was removed.
++
++**GREEN and regression, final code**
++
++| Suite | Result |
++|---|---|
++| unit file | 64 passed |
++| real-infra file (34 cases) and `tests/realinfra/orchestrator-graph-crisis` | 42 passed, and 42 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6881 passed, 1 xfailed, 1 failed: the wall-clock case `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`; its file alone: 157 passed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (see above). With them, in a scratch copy with this code: the 3 pass |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Measured:** Postgres paused: an ordinary turn takes 6.0 s. Silent idle connection: the first turn takes 1.1 s and is not degraded. Connection lost in a statement: every
++thread waits up to 12 s once, then goes on.
++
++**Rulings (proposed)**
++
++7. A row without the list of its values is refused, outside strict too - nothing else writes these tables - cost if wrong: a dev database from before this round must be emptied.
++8. The janitor skips a thread in use instead of waiting for it - it is not idle any more - cost if wrong: such a thread is deleted an hour later.
++
++**Concerns**
++
++- The thread lock is per process. With two orchestrators at once (a rolling start), the janitor of one can still delete an idle thread in the seconds in which the other
++  resumes it. The thread is then refused as damaged, instead of losing values without a sign. The accepted ruling is one replica.
++- With Postgres down, turns queue on the saver's one lock, 3 s for each read, so many turns at once reach `turn_timeout`. Crisis replies do not wait for it.
++- Not verified: `tcp_user_timeout` itself (only that it is set), and the limit on a TLS connection.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 new file mode 100644
-index 0000000..68bbeb1
+index 0000000..d0d8a98
 --- /dev/null
 +++ b/services/orchestrator_service/src/langgraph/checkpointer.py
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,528 @@
 +"""
 +Solace-AI Orchestrator Service - Durable LangGraph checkpoints (MVP-066).
 +
@@ -272,6 +322,12 @@ index 0000000..68bbeb1
 +        self.value = value
 +
 +
++def _cancellations() -> int:
++    """How often the running task was cancelled. A block that ends its own, such as ``wait_for``, takes it back."""
++    task = asyncio.current_task()
++    return task.cancelling() if task is not None else 0
++
++
 +class _BoundedConnection(AsyncConnection[DictRow]):
 +    """
 +    A connection that is given up when the server says nothing.
@@ -279,6 +335,9 @@ index 0000000..68bbeb1
 +    ``statement_timeout`` does not help when the server or the way to it is silent, and cancelling the task does not
 +    either: psycopg then waits for the same answer again, without a limit. So the socket is shut down, which ends both
 +    waits with an ``OperationalError``. It is not closed here, because the event loop may still watch its number.
++
++    In a cancelled task that error stays a cancellation: a turn that was given up would otherwise take it for a failed
++    read, and go on.
 +    """
 +
 +    _answer_seconds: float | None = None
@@ -298,6 +357,10 @@ index 0000000..68bbeb1
 +        timer = asyncio.get_running_loop().call_later(limit, self._give_up, limit)
 +        try:
 +            return await super().wait(*args, **kwargs)
++        except PsycopgError:
++            if _cancellations():
++                raise asyncio.CancelledError from None
++            raise
 +        finally:
 +            timer.cancel()
 +
@@ -313,6 +376,26 @@ index 0000000..68bbeb1
 +async def _check_connection(conn: _BoundedConnection) -> None:
 +    with conn.answers_within(CHECK_SECONDS):
 +        await AsyncConnectionPool.check_connection(conn)
++
++
++class _CheckpointPool(AsyncConnectionPool[_BoundedConnection]):
++    """
++    A pool that keeps a cancellation. The library takes a check that is cancelled for one that failed, and goes on with
++    another connection.
++    """
++
++    async def getconn(self, timeout: float | None = None) -> _BoundedConnection:
++        before = _cancellations()
++        try:
++            conn = await super().getconn(timeout)
++        except PsycopgError:
++            if _cancellations() > before:
++                raise asyncio.CancelledError from None
++            raise
++        if _cancellations() > before:
++            await self.putconn(conn)
++            raise asyncio.CancelledError
++        return conn
 +
 +
 +class OwnerBoundPostgresSaver(AsyncPostgresSaver):
@@ -424,7 +507,7 @@ index 0000000..68bbeb1
 +async def _open(
 +    conninfo: str, codec: PHICodec, *, strict: bool, max_pool_size: int, open_timeout_seconds: float
 +) -> CheckpointerHandle:
-+    pool = AsyncConnectionPool(
++    pool = _CheckpointPool(
 +        make_conninfo("", **{**_CONNECTION_DEFAULTS, **conninfo_to_dict(conninfo)}),
 +        connection_class=_BoundedConnection,
 +        min_size=1,
@@ -925,7 +1008,7 @@ index d30e52d..bf77322 100644
          except asyncio.CancelledError:
 diff --git a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
 new file mode 100644
-index 0000000..3210c6c
+index 0000000..eafcf66
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
 @@ -0,0 +1,586 @@
@@ -1041,7 +1124,7 @@ index 0000000..3210c6c
 +async def test_mvp_066_without_a_codec_development_never_opens_postgres(monkeypatch):
 +    def refuse(*args, **kwargs):
 +        raise AssertionError("the pool must not be opened: it would hold plaintext")
-+    monkeypatch.setattr(cp, "AsyncConnectionPool", refuse)
++    monkeypatch.setattr(cp, "_CheckpointPool", refuse)
 +    with capture_logs() as logs:
 +        h = await create_checkpointer(environment="development", conninfo=UNREACHABLE, codec=None)
 +    assert isinstance(h.saver, InMemorySaver)
@@ -1517,10 +1600,10 @@ index 0000000..3210c6c
 +    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 new file mode 100644
-index 0000000..41e5300
+index 0000000..1d260ac
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,753 @@
 +"""MVP-066: checkpoints are durable in Postgres, ciphertext at rest, owner-bound, erasable and pruned."""
 +from __future__ import annotations
 +
@@ -2048,15 +2131,25 @@ index 0000000..41e5300
 +        await h.aclose()
 +
 +
++def _noting_chat(ran):
++    async def chat(state):
++        ran.append(state["user_id"])
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="a reply",
++                                              confidence=0.7).to_dict()]}
++
++    return chat
++
++
 +@pytest.mark.parametrize("given_up", [False, True])
 +async def test_mvp_066_a_connection_that_goes_silent_in_a_statement_is_given_up(monkeypatch, pg_migrated, codec_env, given_up):
-+    """Also when the turn was cancelled: psycopg then waits for the same answer once more."""
++    """Also when the turn was cancelled: psycopg then waits for the same answer once more. Such a turn is over."""
++    user, tid, ran = str(uuid4()), f"t-{uuid4()}", []
 +    async with _Proxy(pg_migrated.dsn_app) as proxy:
-+        b, h = await _builder(monkeypatch, pg_migrated, codec_env, conninfo=proxy.conninfo,
++        b, h = await _builder(monkeypatch, pg_migrated, codec_env, _noting_chat(ran), conninfo=proxy.conninfo,
 +                              turn_timeout_seconds=2.0 if given_up else 20.0)
 +        other = OrchestratorGraphBuilder(GraphBuilderSettings(), checkpointer=h.saver, turn_settings=TurnSettings())
 +        async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
-+            stuck = asyncio.create_task(_timed(_turn(b, str(uuid4()), f"t-{uuid4()}")))
++            stuck = asyncio.create_task(_timed(_turn(b, user, tid)))
 +            await waiting()
 +            proxy.silence()
 +        after, took = await _timed(_turn(other, str(uuid4()), f"t-{uuid4()}"))
@@ -2065,7 +2158,38 @@ index 0000000..41e5300
 +        assert took < 17 and ("turn_timeout" if given_up else "checkpoint_unavailable") in result.degraded
 +        await _within(10, _settled(b))
 +        assert not h.saver.lock.locked()
++        assert ran.count(user) == (0 if given_up else 1)
++        with acting_as_user(user):
++            assert [m["role"] for m in await b.get_thread_messages(tid)] == ([] if given_up else ["user", "assistant"])
 +        await h.aclose()
++
++
++@pytest.mark.parametrize("another", [True, False])
++async def test_mvp_066_a_turn_that_is_given_up_while_its_connection_is_checked_is_over(monkeypatch, pg_migrated, codec_env, another):
++    """The pool takes a cancelled check for a failed one, and tries to get another connection."""
++    user, tid, ran = str(uuid4()), f"t-{uuid4()}", []
++    async with _Proxy(pg_migrated.dsn_app) as proxy:
++        b, h = await _builder(monkeypatch, pg_migrated, codec_env, _noting_chat(ran), conninfo=proxy.conninfo)
++        short = OrchestratorGraphBuilder(GraphBuilderSettings(), checkpointer=h.saver,
++                                         turn_settings=TurnSettings(turn_timeout_seconds=0.5))
++        for warm in (b, short):
++            await _turn(warm, str(uuid4()), f"t-{uuid4()}")
++        await _settled(short)
++        proxy.silence()
++        proxy.refuses = not another
++        assert "turn_timeout" in (await _turn(short, user, tid)).degraded
++        await _within(10, _settled(short))
++        assert user not in ran and not h.saver.lock.locked()
++        assert await _count(pg_migrated, "checkpoints", tid) == 0
++        if another:  # it is back, so the pool still has all of its connections
++            together = asyncio.Barrier(h.pool.max_size)
++            await _within(10, asyncio.gather(*(_borrow(h.pool, together) for _ in range(h.pool.max_size))))
++        await h.aclose()
++
++
++async def _borrow(pool, together):
++    async with pool.connection():
++        await together.wait()
 +
 +
 +async def test_mvp_066_with_postgres_paused_nothing_hangs(monkeypatch, pg_migrated, codec_env):
@@ -2129,6 +2253,21 @@ index 0000000..41e5300
 +                await _within(8, stuck)
 +        assert not isinstance(cut.value, QueryCanceled)
 +        await _within(8, janitor.run_once())
++        await h.aclose()
++
++
++async def test_mvp_066_a_janitor_that_is_stopped_while_its_connection_is_silent_ends(monkeypatch, pg_migrated, codec_env):
++    """It goes on after a failed run, so a lost cancellation would keep it running."""
++    monkeypatch.setattr(cp, "_JANITOR_STATEMENT_SECONDS", 1)
++    async with _Proxy(pg_migrated.dsn_app) as proxy:
++        h = await create_checkpointer(environment="production", conninfo=proxy.conninfo, codec=codec_env)
++        async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
++            running = asyncio.create_task(CheckpointJanitor(h.pool, ttl_days=30).run(interval_seconds=3600))
++            await waiting()
++            proxy.silence()
++            running.cancel()
++            await asyncio.wait({running}, timeout=8)
++        assert running.cancelled()
 +        await h.aclose()
 +
 +

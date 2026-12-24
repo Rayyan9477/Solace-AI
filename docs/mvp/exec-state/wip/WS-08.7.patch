@@ -1,9 +1,9 @@
 diff --git a/docs/api/auth.md b/docs/api/auth.md
 new file mode 100644
-index 0000000..766db86
+index 0000000..d42b5ee
 --- /dev/null
 +++ b/docs/api/auth.md
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,242 @@
 +# Auth API contract (user-service)
 +
 +The sign-in contract for the web and mobile clients. The code is the contract (D-11) and this page describes it:
@@ -15,7 +15,8 @@ index 0000000..766db86
 +## Rules for a client
 +
 +1. **Decide on `error.code`**, never on `error.message`. Messages can change.
-+2. **Register never tells whether an address is known.** Show "check your inbox" after every 202.
++2. **In staging and production neither register nor login tells whether an address is known.** Show "check your inbox" after
++   every 202, and do not log in at once: the address has to be verified first.
 +3. **Send one refresh at a time**, and store the new refresh token before you use the new access token.
 +4. **If a refresh got no answer, send the same refresh token again within 30 seconds.** Later it counts as stolen.
 +5. **A 503 means: keep the tokens and try again later.** A 401 from refresh means: log in again.
@@ -87,7 +88,7 @@ index 0000000..766db86
 +Body: `email`, `password` (8 to 128 characters with an upper-case letter, a lower-case letter and a digit), `display_name`
 +(1 to 100), optional `timezone` (IANA name, default `UTC`) and `locale` (`en`, `en-US` or `en_us`, default `en-US`).
 +
-+Answer: `202`, for a new address and for a known one, equally fast:
++Answer: `202`, for a new address and for a known one. It does not wait for any email:
 +
 +```json
 +{"status": "accepted"}
@@ -95,9 +96,11 @@ index 0000000..766db86
 +
 +- A new address gets an email with a verification link. The owner of a known address gets a notice that they already have an
 +  account, at most 3 an hour. Nothing changes in that account.
-+- There is no user ID in the answer. Log in and read `sub`.
++- There is no user ID in the answer. Log in after the verification and read `sub`.
 +- The address is stored in lower case, an international domain in its ASCII form. Reserved domains such as `.test`, and letters
 +  outside ASCII before the `@`, are a 422.
++- Email to an address at an international domain is not delivered yet, so such an account gets no link and cannot be verified. Ask
++  for another address when the domain has letters outside ASCII or a part that starts with `xn--`.
 +
 +| Status | Code | Meaning |
 +|---|---|---|
@@ -172,9 +175,11 @@ index 0000000..766db86
 +
 +| Status | Code | Meaning |
 +|---|---|---|
-+| 401 | `INVALID_CREDENTIALS` | Unknown address, wrong password, or an account that is locked or suspended. The answer does not tell which |
-+| 403 | `EMAIL_NOT_VERIFIED` | The password is right, but the address is not verified yet. Offer resend-verification. Staging and production only |
++| 401 | `INVALID_CREDENTIALS` | Unknown address, wrong password, or an account that is locked, suspended or, in staging and production, not verified. The answer does not tell which. Offer to check the inbox for a verification link, and resend-verification |
 +| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started. Try again later |
++
++The right password of an account that is not verified yet sends it a new verification link. It counts towards the 3 an hour of
++resend-verification, and older links stop working. In development such an account can log in.
 +
 +Five wrong passwords lock an account for 30 minutes. Limit: 20 a minute.
 +
@@ -228,7 +233,7 @@ index 0000000..766db86
 +
 +| Status | Code | Meaning |
 +|---|---|---|
-+| 400 | `BAD_REQUEST` | `state` is unknown, used or older than 10 minutes. Start again |
++| 400 | `BAD_REQUEST` | `state` is unknown, used or older than 10 minutes, or no account could be created from the Google identity (an international domain, for example). Start again once; if it ends the same way, do not retry, and offer registration with another address or support |
 +| 401 | `UNAUTHORIZED` | Google's identity token could not be verified |
 +| 403 | `FORBIDDEN` | The account is suspended, locked or deleted |
 +| 502 | `HTTP_502` | Google did not answer as expected. Start again |
@@ -241,6 +246,114 @@ index 0000000..766db86
 +### `GET /.well-known/jwks.json`
 +
 +Answer: `200` with the public keys that sign the tokens. `{"keys": []}` means that this environment signs with a shared secret.
+diff --git a/docs/mvp/exec-state/reports/WS-08.7-report.md b/docs/mvp/exec-state/reports/WS-08.7-report.md
+new file mode 100644
+index 0000000..4985a54
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.7-report.md
+@@ -0,0 +1,102 @@
++# WS-08.7 report: one 202 for every registration, one input rule, the auth contract (MVP-217, MVP-221)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree
++`66e7e083d500d29e09f4fbe87c20fd816235501c`; the head tree is in the agent's return (checkpoint `WS-08.7:head`).
++
++## What changed
++
++**`services/user-service/src`**
++
++- `api_auth.py`, `register`: 202 `{"status": "accepted"}` for a new and for a known address. Any other failure is 503
++  `REGISTRATION_UNAVAILABLE`; the log has the code only. The verification mail and the notice to the owner are sent after the response.
++- `api_auth.py`, request models: register and resend use `normalize_email`; register also uses `normalize_locale` and refuses a blank name and a
++  time zone that cannot be stored. Login looks an address up under the same spelling.
++- `domain/entities.py`: `normalize_email`, `normalize_locale`. `EMAIL_REGEX` stays (the provisioning CLI imports it), widened and used with `fullmatch`.
++- `domain/service.py`: `create_user(send_verification_email=True)`, `send_verification_email(user)`, `send_account_exists_email(user)`; the values are
++  checked before the address is looked up; `update_user` stores the normalized locale.
++
++**Elsewhere**
++
++- `docs/api/auth.md`: the contract, with every hand-off of WS-08.4, 08.5 and 08.6.
++- `services/notification-service/src/domain/templates.py`: template `account_exists` (`display_name`, `login_link`). None with that purpose existed.
++- `src/solace_testing/e2e.py`, `make_user`: expects 202 and takes the user id from the access token's `sub`. The `verify_email_via_sql` shortcut and its
++  manifest line stay; the shortcut now finds the row by `email_hash`, because the answer has no id and the row has no plain address (WS-14.10).
++
++**Tests**
++
++- New: `test_mvp_217_registration_contract.py`, `test_mvp_217_auth_contract_doc.py`. The doc test compares the page with the routes, success codes, error
++  codes, rate limits and token claims of the code.
++- Extended: `test_mvp_290_292_alert_content.py` (template), `tests/solace_testing/test_mvp_039_crisis_helpers.py` (harness).
++- Follow the new contract: `test_api.py` (the stored account is now checked in the store), `test_oauth_endpoints.py` (3 status codes),
++  `test_mvp_107_single_rate_limiter.py`, `test_mvp_210_argon2_off_loop.py` (201 to 202).
++- **One expected value changed that no brief names:** `test_email_special_use_tlds.py` expected `User-A@test.invalid`; the brief lower-cases the whole address.
++
++## RED
++
++- Contract and doc tests: `129 failed, 12 passed`. Some failed on a mistake in my mail fixture; with it repaired: `(201, 409) == (202, 202)`,
++  `400 == 202` for `o'brien@`, `first&last@`, `en`, `en_US`; `FileNotFoundError` for the page; the response waited for the mail; a time zone that cannot be
++  stored answered 409 for a known address and 400 for a new one.
++- Harness: `16 failed, 55 passed`. Template: `2 failed` (`'account_exists' is not a valid TemplateType`).
++- Two more, `2 failed, 130 passed`: notices used up the owner's verification links; a notice that was not accepted left no line of its own.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1138 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (`test_api.py:59`, an old skip) |
++| `tests/solace_testing` | 427 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `accounts-roster-consent-erasure` / `identity-auth-mfa` | 133 / 13 passed |
++
++The first full user-service run had 4 failures in `test_oauth_endpoints.py`: a new test of mine used `asyncio.run`, which removes the event loop those
++tests read. That test is async now; the table shows the second full run.
++
++31 mutants on a copy. 29 failed a test at once. One survived because the test token held no base64url character; the token was changed and now catches it.
++One is equivalent (`allow_smtputf8`: the entity's pattern refuses the same addresses).
++
++Throw-away checks, not in the tree:
++
++- Real Postgres: `make_user`'s SQL verifies exactly the new row; `en_us` is stored as `en-US`.
++- Real uvicorn with a `BaseHTTPMiddleware`, as the rate limiter is: the answer came after 0.1 s while a mail took 1.5 s, and the mail was sent although
++  the client had closed the connection.
++
++Ruff: no new finding.
++
++## Proposed rulings
++
++1. The notice has its own budget of 3 an hour in the resend throttle, not a shared one - who registers three times in a hurry and then asks for a new link
++   would silently get none for an hour, and cannot log in in strict - cost if wrong: one constant; an address can get 6 mails an hour instead of 3.
++2. Register refuses with 422 whatever could not be stored, and the service checks the values before the lookup - otherwise 202 or an error tells whether the
++   address is known - cost if wrong: a few validators.
++3. `normalize_email` also refuses what `User` refuses (a one-letter or digit-first top-level domain) - `email_validator` lets them through, and they
++   would be a 503 - cost if wrong: one condition.
++4. Login uses `normalize_email`, with the typed text as fallback - an owner of `x@bücher.example` is stored in ASCII form and could not log in - cost if
++   wrong: one helper.
++5. The SQL shortcut computes `email_hash` from the run's own salt - without a user id in the answer no other column names the row - cost: none; it goes with the
++   shortcut in WS-05.F2.
++6. A notice that notification-service does not accept is logged as `account_exists_notice_failed` with `NotAccepted` - a missing template would
++   otherwise look like any other mail failure - cost: none.
++
++## Hand-offs
++
++1. **W1 barrier, stack run:** rebuild the user-service and notification-service images and run `tests/e2e/test_w0_boot_smoke.py` once. The harness change
++   waits for it.
++2. **WS-05.F2:** remove the shortcut, its manifest line, and then `_email_hash` in `src/solace_testing/e2e.py`. The emailed-link path is tested here with a fake.
++3. **WS-13 (owner of `services/notification-service/src/domain/channels.py`):** `_EMAIL_PATTERN` allows letters only in the top-level domain, so mail to an
++   address such as `x@...xn--p1ai` is refused, though user-service now accepts it. Such a user never gets the verification link. Allow
++   `[A-Za-z][A-Za-z0-9-]+`, as in `EMAIL_REGEX`.
++4. **WS-11.15:** `docs/API-HANDOFF.md` still says register is `201 { user_id, email }`, and that the Google callback redirects with the token in the URL; the
++   code answers 200 with JSON. Link `docs/api/auth.md`.
++5. **Web client:** no `user_id` from register; read `sub` after the login. It needs a `/login` page, which the notice links to.
++6. **WS-08.8 and later:** a new auth route needs its section in `docs/api/auth.md`, or the doc test fails.
++7. **Owner of `oauth.py`:** Google sign-in does not use `normalize_email`; an address with an international domain is refused there with 400, as before.
++
++## Not verified
++
++- No full stack, E2E, browser or load run.
++- **Timing:** both answers wait for the password hash and one read. A new address also writes two rows and an event, some milliseconds that were not measured;
++  only the mail (up to 10 s) is gone from the answer.
++- While Postgres answers reads but refuses writes, a new address is a 503 and a known one a 202.
++- The throttle counts per process, like the resend one.
++- mypy is not installed.
 diff --git a/services/notification-service/src/domain/templates.py b/services/notification-service/src/domain/templates.py
 index 5650934..faf4753 100644
 --- a/services/notification-service/src/domain/templates.py
@@ -301,10 +414,10 @@ index b09803a..0583a6e 100644
      sent: list = []
      kwargs: dict = {}
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index 58f1b20..a08dfa5 100644
+index 58f1b20..dda8aba 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
-@@ -15,7 +15,7 @@ from __future__ import annotations
+@@ -15,14 +15,17 @@ from __future__ import annotations
  
  import time
  from datetime import timedelta
@@ -313,15 +426,17 @@ index 58f1b20..a08dfa5 100644
  from uuid import UUID, uuid4
  
  from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
-@@ -23,6 +23,7 @@ from fastapi.exceptions import RequestValidationError
+ from fastapi.exceptions import RequestValidationError
  from pydantic import BaseModel, Field, field_validator
++from starlette.exceptions import HTTPException as StarletteHTTPException
++from starlette.responses import Response
  import structlog
  
 +from .domain.entities import User, normalize_email, normalize_locale
  from .domain.service import UserService
  from .infrastructure.jwt_service import (
      IdentityBackendUnavailable,
-@@ -41,7 +42,6 @@ from .infrastructure.repository import UserRepository
+@@ -41,7 +44,6 @@ from .infrastructure.repository import UserRepository
  from .auth import REFRESH_GRACE_SECONDS, RefreshRotationStore, SessionManager, SessionRevoker
  from .api_deps import (
      TokenResponse,
@@ -329,7 +444,7 @@ index 58f1b20..a08dfa5 100644
      get_current_user,
      get_jwt_service,
      get_password_service,
-@@ -53,7 +53,6 @@ from .api_deps import (
+@@ -53,7 +55,6 @@ from .api_deps import (
      identity_backend_or_503,
      in_strict_environment,
      token_error_message,
@@ -337,7 +452,7 @@ index 58f1b20..a08dfa5 100644
  )
  from .oauth import oauth_router
  
-@@ -94,6 +93,17 @@ async def _constant_time_dummy_verify(password_service: PasswordService, passwor
+@@ -94,6 +95,17 @@ async def _constant_time_dummy_verify(password_service: PasswordService, passwor
          pass
  
  
@@ -355,7 +470,7 @@ index 58f1b20..a08dfa5 100644
  # The reason ``User.can_login`` and ``User.can_refresh`` give for an account that only lacks a verified address.
  _VERIFICATION_REQUIRED = "Email verification required"
  
-@@ -207,9 +217,12 @@ async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bo
+@@ -207,9 +219,12 @@ async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bo
  # trigger within a rolling window, regardless of source IP. It is deliberately in-process
  # (per-worker) and additive: the endpoint stays enumeration-safe (always 204) — over-limit
  # requests simply skip the send instead of leaking a distinguishing response.
@@ -368,7 +483,7 @@ index 58f1b20..a08dfa5 100644
  
  
  def _reset_resend_throttle() -> None:
-@@ -233,27 +246,73 @@ def _resend_email_allowed(email: str, *, now: float | None = None) -> bool:
+@@ -233,27 +248,88 @@ def _resend_email_allowed(email: str, *, now: float | None = None) -> bool:
      return True
  
  
@@ -394,6 +509,21 @@ index 58f1b20..a08dfa5 100644
 +            logger.warning("account_exists_notice_failed", error_type="NotAccepted")
 +    except Exception as e:
 +        logger.warning("account_exists_notice_failed", error_type=type(e).__name__)
++
++
++async def _send_new_verification_email(user_service: UserService, user: User) -> None:
++    """Background work of a strict login with the right password of an unverified account: the answer does not say
++    what is missing, so its owner gets a new link (MVP-217). It shares the budget of resend-verification.
++
++    The answer is out, so nothing here may raise.
++    """
++    try:
++        if not _resend_email_allowed(user.email):
++            logger.info("login_verification_email_throttled", user_id=str(user.user_id))
++            return
++        await user_service.resend_verification_email(user.user_id)
++    except Exception as e:
++        logger.warning("login_verification_email_failed", user_id=str(user.user_id), error_type=type(e).__name__)
 +
 +
  # --- Request/Response Models ---
@@ -450,7 +580,7 @@ index 58f1b20..a08dfa5 100644
  
      @field_validator("password")
      @classmethod
-@@ -270,6 +329,11 @@ class RegisterRequest(BaseModel):
+@@ -270,6 +346,11 @@ class RegisterRequest(BaseModel):
          return v
  
  
@@ -462,7 +592,7 @@ index 58f1b20..a08dfa5 100644
  class LoginRequest(BaseModel):
      """User login request.
  
-@@ -294,12 +358,7 @@ class ResendVerificationRequest(BaseModel):
+@@ -294,12 +375,7 @@ class ResendVerificationRequest(BaseModel):
      @classmethod
      def validate_email(cls, v: str) -> str:
          """Validate and normalize email."""
@@ -476,7 +606,7 @@ index 58f1b20..a08dfa5 100644
  
  
  class RefreshRequest(BaseModel):
-@@ -332,21 +391,23 @@ class PasswordChangeRequest(BaseModel):
+@@ -332,21 +408,24 @@ class PasswordChangeRequest(BaseModel):
  
  @router.post(
      "/auth/register",
@@ -501,11 +631,12 @@ index 58f1b20..a08dfa5 100644
 -    Email verification is required before login.
 +    The answer is 202 ``{"status": "accepted"}`` for a new address and for a known one (MVP-217): only the mailbox
 +    tells which. A new account gets its verification link, the owner of a known address a notice. Both mails are sent
-+    after the response, so its time does not tell either.
++    after the response, so it does not wait for either. The caller's password is stored for a new address only, so
++    ``login`` must not tell the two cases apart either.
      """
      # Hash password
      password_hash = await password_service.hash_password_async(request_data.password)
-@@ -358,20 +419,28 @@ async def register(
+@@ -358,20 +437,28 @@ async def register(
          display_name=request_data.display_name,
          timezone=request_data.timezone,
          locale=request_data.locale,
@@ -537,7 +668,27 @@ index 58f1b20..a08dfa5 100644
  
  
  @router.post(
-@@ -402,7 +471,7 @@ async def login(
+@@ -387,22 +474,23 @@ async def login(
+     user_repository: UserRepository = Depends(get_user_repository),
+     user_service: UserService = Depends(get_user_service),
+     session_manager: SessionManager = Depends(get_session_manager),
+-) -> TokenResponse:
++    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
++) -> TokenResponse | Response:
+     """
+     Authenticate user and return JWT tokens.
+ 
+     Verifies credentials and returns access/refresh token pair.
+ 
+     Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
+-    password: all 401 INVALID_CREDENTIALS. An unverified address is then a 403 EMAIL_NOT_VERIFIED in staging and
+-    production. It comes after the password, so that only the account's owner learns it, and only if the account is
+-    still not blocked and still has that password.
++    password, then, in staging and production, an unverified address: all 401 INVALID_CREDENTIALS. An answer of its own
++    for the last case would tell whether an address was known (MVP-217): register the address, then log in with the
++    same password. The owner of that account gets a new verification link by email instead.
+ 
+     The password is verified in a worker thread, so the account can change under it. A login whose password was changed
      meanwhile is refused, and its session, if it already has one, is revoked.
      """
      # Find user by email
@@ -546,6 +697,27 @@ index 58f1b20..a08dfa5 100644
      if not user:
          # P2-11: equalize timing with the wrong-password path (see helper) so a missing
          # account is indistinguishable from a wrong password by response latency.
+@@ -429,15 +517,12 @@ async def login(
+     # Before anything is written: a refused login leaves no new hash, no reset counter and no session.
+     if not can_login or not user.email_verified:
+         if in_strict_environment():
+-            # The 403 confirms the password, so parallel guesses must not get it past the lock they caused.
+-            if await _changed_since_verified(user_repository, user.user_id, user.password_hash):
+-                logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+-                raise _invalid_credentials()
+             logger.warning("login_blocked", user_id=str(user.user_id), reason=_VERIFICATION_REQUIRED)
+-            raise HTTPException(
+-                status_code=status.HTTP_403_FORBIDDEN,
+-                detail={"code": "EMAIL_NOT_VERIFIED", "message": "Verify your email address before you log in"},
+-            )
++            background_tasks.add_task(_send_new_verification_email, user_service, user)
++            # FastAPI drops the background work of a raised error, so the app's own answer to it is returned instead.
++            answer: Response = await request.app.exception_handlers[StarletteHTTPException](
++                request, _invalid_credentials())
++            return answer
+         logger.warning("login_without_verification", user_id=str(user.user_id),
+                        hint="Allowed outside staging and production only")
+ 
 diff --git a/services/user-service/src/domain/entities.py b/services/user-service/src/domain/entities.py
 index 125b7f1..20e8bdc 100644
 --- a/services/user-service/src/domain/entities.py
@@ -640,10 +812,10 @@ index 125b7f1..20e8bdc 100644
      def activate(self) -> None:
          """
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index 1568f75..3eea17b 100644
+index 1568f75..e968668 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
-@@ -356,6 +356,8 @@ class UserService:
+@@ -356,24 +356,29 @@ class UserService:
          timezone: str = "UTC",
          locale: str = "en-US",
          role: UserRole = UserRole.USER,
@@ -652,7 +824,12 @@ index 1568f75..3eea17b 100644
      ) -> CreateUserResult:
          """
          Create a new user account.
-@@ -366,14 +368,16 @@ class UserService:
+ 
+         Business Rules:
+-        - Email must be unique (checked at repository)
++        - Email must be unique; the insert alone decides it, so that a store which only reads, or cannot decrypt the
++          stored row, gives a known address the same result as a new one (MVP-217)
+         - The user and the default preferences are saved together or not at all (MVP-106)
          - Password must already be hashed by caller
          - Initial status is PENDING_VERIFICATION
          - A one-time verification token is issued and emailed once the account is saved
@@ -670,7 +847,7 @@ index 1568f75..3eea17b 100644
  
          Returns:
              CreateUserResult with user or error
-@@ -382,15 +386,7 @@ class UserService:
+@@ -382,15 +387,7 @@ class UserService:
          from ..infrastructure.repository import DuplicateEntityError
  
          try:
@@ -683,26 +860,11 @@ index 1568f75..3eea17b 100644
 -                )
 -
 -            # Create user entity
-+            # Create user entity. Before the lookup: an invalid value must fail alike for a known address.
++            # Create user entity. Before the insert: an invalid value must fail alike for a known address.
              user = User(
                  email=email.lower().strip(),
                  password_hash=password_hash,
-@@ -401,6 +397,14 @@ class UserService:
-                 status=AccountStatus.PENDING_VERIFICATION,
-             )
- 
-+            # Check for existing user
-+            existing = await self._user_repo.get_by_email(user.email)
-+            if existing:
-+                return CreateUserResult(
-+                    error="Email already registered",
-+                    error_code="EMAIL_EXISTS",
-+                )
-+
-             # Persist the user with default preferences, in one transaction. Registration has no
-             # authenticated request, and user_preferences is under per-user RLS, so both rows are
-             # written as the new user (MVP-034, MVP-106).
-@@ -428,23 +432,8 @@ class UserService:
+@@ -428,28 +425,13 @@ class UserService:
  
              logger.info("user_created", user_id=str(saved_user.user_id))
  
@@ -728,7 +890,13 @@ index 1568f75..3eea17b 100644
  
              return CreateUserResult(success=True, user=saved_user)
  
-@@ -628,8 +617,9 @@ class UserService:
+         except DuplicateEntityError:
+-            # Lost a race with another signup for the same address; the unique index decided it.
++            # The unique index refused the address: it is known, or a signup at the same moment took it.
+             return CreateUserResult(
+                 error="Email already registered",
+                 error_code="EMAIL_EXISTS",
+@@ -628,8 +610,9 @@ class UserService:
              if not filtered_updates:
                  return UpdateUserResult(success=True, user=user)
  
@@ -739,7 +907,7 @@ index 1568f75..3eea17b 100644
  
              # Persist only these fields
              updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
-@@ -919,6 +909,28 @@ class UserService:
+@@ -919,6 +902,28 @@ class UserService:
                  error_code="VERIFICATION_FAILED",
              )
  
@@ -768,7 +936,7 @@ index 1568f75..3eea17b 100644
      async def resend_verification_email(
          self,
          user_id: UUID,
-@@ -1022,17 +1034,43 @@ class UserService:
+@@ -1022,17 +1027,43 @@ class UserService:
          query = urlencode({"user_id": str(user_id), "token": token})
          verification_link = f"{self._integration_settings.frontend_url.rstrip('/')}/verify-email?{query}"
  
@@ -818,7 +986,7 @@ index 1568f75..3eea17b 100644
              "priority": "high",
          }
  
-@@ -1043,7 +1081,7 @@ class UserService:
+@@ -1043,7 +1074,7 @@ class UserService:
                  response = await client.post(url, json=payload, headers=headers)
                  response.raise_for_status()
  
@@ -827,7 +995,7 @@ index 1568f75..3eea17b 100644
                  return True
  
          except httpx.TimeoutException:
-@@ -1056,7 +1094,7 @@ class UserService:
+@@ -1056,7 +1087,7 @@ class UserService:
              )
              return False
          except Exception as e:
@@ -912,12 +1080,63 @@ index 8a321b5..0a78084 100644
       ["hash"]),
      ("/api/v1/users/me/password", {"current_password": PASSWORD, "new_password": NEW_PASSWORD}, 204,
       ["hash", "verify"]),
+diff --git a/services/user-service/tests/test_mvp_213_login_verification_gate.py b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+index e2f0480..8d12844 100644
+--- a/services/user-service/tests/test_mvp_213_login_verification_gate.py
++++ b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+@@ -65,8 +65,8 @@ async def test_mvp_213_unverified_account_cannot_log_in_in_strict_envs(environme
+     await seed_user(state, **PENDING)
+     async with client_for(app) as c:
+         r = await c.post(LOGIN, json=RIGHT)
+-    assert r.status_code == 403
+-    assert r.json()["error"]["code"] == "EMAIL_NOT_VERIFIED"
++    assert r.status_code == 401
++    assert r.json()["error"]["code"] == "INVALID_CREDENTIALS"  # it does not confirm the password (MVP-217)
+     assert "access_token" not in r.text
+ 
+ 
+@@ -81,7 +81,7 @@ async def test_mvp_213_the_gate_writes_nothing(environment):
+     before = await state.user_repository.get_by_id(user.user_id)
+     async with client_for(app) as c:
+         r = await c.post(LOGIN, json=RIGHT)
+-    assert r.status_code == 403
++    assert r.status_code == 401
+     assert await state.user_repository.get_by_id(user.user_id) == before
+     assert await state.session_manager.get_user_sessions(user.user_id) == [] and state.stats == {}
+ 
+@@ -94,7 +94,7 @@ async def test_mvp_213_either_sign_of_a_missing_verification_is_enough_to_refuse
+     await seed_user(state, email="pending@example.com", status=status, verified=verified)
+     async with client_for(app) as c:
+         r = await c.post(LOGIN, json=RIGHT)
+-    assert r.status_code == 403 and r.json()["error"]["code"] == "EMAIL_NOT_VERIFIED"
++    assert r.status_code == 401 and r.json()["error"]["code"] == "INVALID_CREDENTIALS"
+ 
+ 
+ @pytest.mark.parametrize("env", ["staging", "production"])
+@@ -140,7 +140,7 @@ def _suspend(user) -> None:
+                          ids=["locked", "suspended", "deleted"])
+ async def test_mvp_213_the_gate_does_not_confirm_the_password_of_an_account_blocked_meanwhile(
+         environment, monkeypatch, change):
+-    """Parallel guesses read the account before the lock; the 403 would still tell which one was right."""
++    """Parallel guesses read the account before the lock; no answer may tell which one was right."""
+     environment("staging")
+     app, state = build_identity_app()
+     user = await seed_user(state, **PENDING)
+@@ -332,7 +332,7 @@ async def test_mvp_213_the_emailed_token_opens_the_strict_gate(environment):
+     user = await seed_user(state, **PENDING)
+     token = await state.account_token_repository.issue(user.user_id, "email_verification", timedelta(hours=1))
+     async with client_for(app) as c:
+-        assert (await c.post(LOGIN, json=RIGHT)).status_code == 403
++        assert (await c.post(LOGIN, json=RIGHT)).status_code == 401
+         assert (await c.post(VERIFY, json={"token": token})).status_code == 204
+         assert (await login(c, email="pending@example.com"))["access_token"]
+         again = await c.post(VERIFY, json={"token": token})
 diff --git a/services/user-service/tests/test_mvp_217_auth_contract_doc.py b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
 new file mode 100644
-index 0000000..e9e4504
+index 0000000..81d0b26
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,107 @@
 +"""IF-17 contract document: every auth route the app serves is documented (starting with the 202 registration contract)."""
 +from __future__ import annotations
 +
@@ -975,7 +1194,7 @@ index 0000000..e9e4504
 +
 +@pytest.mark.parametrize("path, codes", [
 +    ("/api/v1/auth/register", ["VALIDATION_ERROR", "REGISTRATION_UNAVAILABLE"]),
-+    ("/api/v1/auth/login", ["INVALID_CREDENTIALS", "EMAIL_NOT_VERIFIED", "IDENTITY_BACKEND_UNAVAILABLE"]),
++    ("/api/v1/auth/login", ["INVALID_CREDENTIALS", "IDENTITY_BACKEND_UNAVAILABLE", "resend-verification"]),
 +    ("/api/v1/auth/refresh", ["SESSION_EXPIRED", "INVALID_TOKEN", "INVALID_TOKEN_TYPE", "ACCOUNT_UNAVAILABLE",
 +                              "REFRESH_REUSED", "IDENTITY_BACKEND_UNAVAILABLE", "30 seconds", "30 days"]),
 +    ("/api/v1/auth/verify-email", ["INVALID_VERIFICATION_TOKEN", "VERIFICATION_UNAVAILABLE"]),
@@ -999,6 +1218,24 @@ index 0000000..e9e4504
 +    assert '"status": "accepted"' in section and "409" not in section and "201" not in section
 +
 +
++def test_every_documented_error_code_of_register_and_login_can_occur():
++    """A code that the service no longer sends must leave the page too."""
++    sources = [SRC / "api_auth.py", SRC / "api_deps.py", ROOT / "src" / "solace_infrastructure" / "runtime" / "http.py"]
++    text = "".join(path.read_text(encoding="utf-8") for path in sources)
++    for path in ("/api/v1/auth/register", "/api/v1/auth/login"):
++        documented = re.findall(r"^\| \d{3} \| `([A-Z_]+)` \|", _section("POST", path), re.M)
++        assert documented and [code for code in documented if f'"{code}"' not in text] == [], path
++
++
++def test_the_page_promises_no_more_than_the_service_does():
++    register = _section("POST", "/api/v1/auth/register")
++    assert "does not wait for any email" in register and "equally fast" not in register
++    assert "not delivered yet" in register  # international domains, until notification-service keeps the ASCII form
++    callback = _section("GET", "/api/v1/auth/oauth/google/callback")
++    [bad_request] = [line for line in callback.splitlines() if "`BAD_REQUEST`" in line]
++    assert "Start again" in bad_request and "do not retry" in bad_request
++
++
 +def test_the_claims_table_is_that_of_a_real_access_token():
 +    pair = JWTService(JWTConfig(secret_key="synthetic-" * 4)).generate_token_pair(
 +        user_id=uuid4(), email="a@example.com", role="user", session_id=uuid4())
@@ -1009,10 +1246,10 @@ index 0000000..e9e4504
 +    assert documented == set(claims)
 diff --git a/services/user-service/tests/test_mvp_217_registration_contract.py b/services/user-service/tests/test_mvp_217_registration_contract.py
 new file mode 100644
-index 0000000..b11fd93
+index 0000000..0e768a7
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_217_registration_contract.py
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,637 @@
 +"""MVP-217 / MVP-221: no email-exists oracle; the request model and the entity accept and reject the same input."""
 +from __future__ import annotations
 +
@@ -1039,7 +1276,7 @@ index 0000000..b11fd93
 +from src.domain.value_objects import AccountStatus
 +from src.infrastructure.postgres_repository import email_search_hash
 +
-+REGISTER = "/api/v1/auth/register"
++REGISTER, LOGIN = "/api/v1/auth/register", "/api/v1/auth/login"
 +ACCEPTED = {"status": "accepted"}
 +
 +
@@ -1170,16 +1407,141 @@ index 0000000..b11fd93
 +    assert outbox.sent == [] and state.stats == {}
 +
 +
++@pytest.mark.parametrize("known", [False, True], ids=["new", "existing"])
++async def test_mvp_217_a_store_that_cannot_write_answers_alike_for_every_address(outbox, known):
++    """A read-only replica or a full disk: the reads still work, and must not decide the answer."""
++    app, state = build_identity_app()
++    if known:
++        await seed_user(state, email="alice@example.com")
++
++    async def read_only(*_args, **_kwargs):
++        raise RuntimeError("cannot execute INSERT in a read-only transaction")
++
++    state.user_repository.save_with_preferences = read_only
++    async with client_for(app) as c:
++        r = await c.post(REGISTER, json=_body("alice@example.com"))
++    assert (r.status_code, r.json()["error"]["code"]) == (503, "REGISTRATION_UNAVAILABLE")
++    assert outbox.sent == [] and state.stats == {}
++
++
++@pytest.mark.parametrize("known", [False, True], ids=["new", "existing"])
++async def test_mvp_217_an_account_that_cannot_be_read_answers_alike_for_every_address(outbox, known):
++    """The row of a known address can fail to decrypt; the row of a new one cannot."""
++    app, state = build_identity_app()
++    if known:
++        await seed_user(state, email="alice@example.com")
++
++    async def unreadable(_email):
++        raise RuntimeError("no key for alice@example.com")
++
++    state.user_repository.get_by_email = unreadable
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            r = await c.post(REGISTER, json=_body("alice@example.com"))
++    assert (r.status_code, r.json()) == (202, ACCEPTED)
++    assert "alice@example.com" not in repr(logs)
++
++
++# ---------------------------------------------------------------------- a login after it does not tell either
++
++
++@pytest.fixture(params=[("staging", None), ("production", None), ("development", "production")],
++                ids=["staging", "production", "own-production"])
++def strict(request, monkeypatch):
++    bare, own = request.param
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
++    if own is None:
++        monkeypatch.delenv("USER_SERVICE_ENV", raising=False)
++    else:
++        monkeypatch.setenv("USER_SERVICE_ENV", own)
++
++
++def _seen(response: httpx.Response) -> tuple:
++    """All of an answer that a caller can compare, without the ids that every request gets anew."""
++    body = response.json()
++    if "error" in body:
++        body["error"].pop("request_id")
++    headers = {name: value if name not in ("x-request-id", "x-correlation-id", "x-turn-id") else "an id"
++               for name, value in response.headers.items()}
++    return response.status_code, body, headers
++
++
++async def test_mvp_217_register_and_then_login_with_the_same_password_does_not_tell_the_addresses_apart(strict, outbox):
++    """Register stores the caller's password for a new address only, so a login would tell which case it was."""
++    app, state = build_identity_app()
++    theirs = "Someone-Elses-7"
++    await seed_user(state, email="known@example.com", password=theirs)
++    await seed_user(state, email="pending@example.com", password=theirs, status=AccountStatus.PENDING_VERIFICATION,
++                    verified=False)
++    answers = []
++    async with client_for(app) as c:
++        for email in ("new@example.com", "known@example.com", "pending@example.com"):
++            registered = await c.post(REGISTER, json=_body(email))
++            answers.append((_seen(registered), _seen(await c.post(LOGIN, json={"email": email, "password": PASSWORD}))))
++        nobody = _seen(await c.post(LOGIN, json={"email": "nobody@example.com", "password": PASSWORD}))
++    assert answers == [answers[0]] * 3
++    (registered, _, _), refused = answers[0][0], answers[0][1]
++    assert registered == 202 and refused == nobody
++    assert (refused[0], refused[1]["error"]["code"]) == (401, "INVALID_CREDENTIALS")
++
++
++async def test_mvp_217_only_the_right_password_of_an_unverified_account_sends_a_new_link(strict, outbox):
++    """The answer no longer says what to do, so the mailbox does."""
++    app, state = build_identity_app()
++    pending = await seed_user(state, email="pending@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    await seed_user(state, email="done@example.com")
++    async with client_for(app) as c:
++        for email, password in (("pending@example.com", "Wrong-Horse-1"), ("done@example.com", "Wrong-Horse-1"),
++                                ("nobody@example.com", PASSWORD)):
++            assert (await c.post(LOGIN, json={"email": email, "password": password})).status_code == 401
++        assert outbox.sent == []
++        assert (await c.post(LOGIN, json={"email": "Pending@example.com", "password": PASSWORD})).status_code == 401
++        assert _mails(outbox) == [("email_verification", "pending@example.com")]
++        link = parse_qs(urlsplit(json.loads(outbox.sent[0].content)["variables"]["verification_link"]).query)
++        assert link["user_id"] == [str(pending.user_id)]
++        assert (await c.post("/api/v1/auth/verify-email", json={"token": link["token"][0]})).status_code == 204
++        assert (await login(c, email="pending@example.com"))["access_token"]
++
++
++async def test_mvp_217_repeated_logins_and_resends_share_one_budget_of_links(strict, outbox):
++    app, state = build_identity_app()
++    await seed_user(state, email="pending@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    right = {"email": "pending@example.com", "password": PASSWORD}
++    async with client_for(app) as c:
++        assert (await c.post("/api/v1/auth/resend-verification", json={"email": "pending@example.com"})).status_code == 204
++        answers = [_seen(await c.post(LOGIN, json=right)) for _ in range(api_auth._RESEND_THROTTLE_MAX + 1)]
++    assert answers == [answers[0]] * len(answers) and answers[0][0] == 401
++    assert _mails(outbox) == [("email_verification", "pending@example.com")] * api_auth._RESEND_THROTTLE_MAX
++
++
++async def test_mvp_217_a_new_link_that_cannot_be_sent_does_not_change_the_refused_login(strict, outbox):
++    app, state = build_identity_app()
++    await seed_user(state, email="pending@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++
++    async def _broken(_user_id):
++        raise RuntimeError("no mail for pending@example.com")
++
++    state.user_service.resend_verification_email = _broken
++    with capture_logs() as logs:
++        async with client_for(app) as c:
++            answers = [_seen(await c.post(LOGIN, json={"email": "pending@example.com", "password": password}))
++                       for password in (PASSWORD, "Wrong-Horse-1")]
++    assert answers[0] == answers[1] and answers[0][0] == 401
++    [line] = [entry for entry in logs if entry["event"] == "login_verification_email_failed"]
++    assert line["error_type"] == "RuntimeError" and "pending@example.com" not in repr(logs)
++
++
 +# --------------------------------------------------------------------------------- the emails follow the response
 +
 +
-+async def _response_then_rest(app, body: dict, release: asyncio.Event) -> list[dict]:
++async def _response_then_rest(app, body: dict, release: asyncio.Event, path: str = REGISTER) -> list[dict]:
 +    """POST ``body``, and check that the whole response is out while the mail still waits for ``release``."""
 +    sent: list[dict] = []
 +    complete = asyncio.Event()
 +    payload = json.dumps(body).encode()
-+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": REGISTER,
-+             "raw_path": REGISTER.encode(), "root_path": "", "scheme": "https", "query_string": b"",
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": path,
++             "raw_path": path.encode(), "root_path": "", "scheme": "https", "query_string": b"",
 +             "headers": [(b"host", b"auth.example"), (b"content-type", b"application/json"),
 +                         (b"content-length", str(len(payload)).encode())],
 +             "client": ("127.0.0.1", 1), "server": ("auth.example", 443), "state": {}}
@@ -1226,6 +1588,23 @@ index 0000000..b11fd93
 +    sent = await _response_then_rest(app, _body("alice@example.com"), release)
 +    assert sent[0]["status"] == 202 and json.loads(sent[1]["body"]) == ACCEPTED
 +    assert held == (["exists"] if known else ["verification"])
++
++
++async def test_mvp_217_a_refused_login_does_not_wait_for_the_new_link(strict):
++    """Only the right password of an unverified account sends one, so waiting for it would tell by the clock."""
++    app, state = build_identity_app()
++    await seed_user(state, email="alice@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    release, held = asyncio.Event(), []
++
++    async def resend(user_id):
++        await release.wait()
++        held.append(user_id)
++        return "synthetic-token", None
++
++    state.user_service.resend_verification_email = resend
++    sent = await _response_then_rest(app, {"email": "alice@example.com", "password": PASSWORD}, release, LOGIN)
++    assert sent[0]["status"] == 401 and json.loads(sent[1]["body"])["error"]["code"] == "INVALID_CREDENTIALS"
++    assert len(held) == 1
 +
 +
 +async def test_mvp_217_a_new_account_gets_one_working_verification_link(outbox):
@@ -1496,11 +1875,11 @@ index 0000000..b11fd93
 +        return await asyncio.to_thread(self._edge_sync, method, path, **kwargs)
 +
 +
-+def test_mvp_217_the_harness_finds_the_user_id_without_a_user_id_in_the_answer(outbox, monkeypatch):
++async def test_mvp_217_the_harness_finds_the_user_id_without_a_user_id_in_the_answer(outbox, monkeypatch):
 +    app, state = build_identity_app()
 +    monkeypatch.setattr(e2e, "EMAIL_DOMAIN", "example.com")
-+    user = asyncio.run(e2e.make_user(_HarnessStack(TestClient(app)), verified=False))
-+    stored = asyncio.run(state.user_repository.get_by_email(user.email))
++    user = await e2e.make_user(_HarnessStack(TestClient(app)), verified=False)
++    stored = await state.user_repository.get_by_email(user.email)
 +    assert user.id == stored.user_id
 +
 +
@@ -1612,6 +1991,97 @@ index 7d5220d..4969789 100644
      return TestUser(id=user_id, email=email, password=password, access_token=token)
  
  
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_217_register_known_address_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_217_register_known_address_pg.py
+new file mode 100644
+index 0000000..bc957c7
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_217_register_known_address_pg.py
+@@ -0,0 +1,40 @@
++"""MVP-217: on Postgres the insert alone decides whether an address is known, so a fault of the store tells nothing."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++def _service(us):
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    return svc_mod.UserService(user_repository=repo.PostgresUserRepository(),
++                               preferences_repository=repo.PostgresUserPreferencesRepository())
++
++
++async def _register(svc, email: str) -> str:
++    result = await svc.create_user(email=email, password_hash="argon2-synthetic", display_name="Pat",
++                                   send_verification_email=False)
++    return result.error_code or "ok"
++
++
++async def test_mvp_217_a_database_that_refuses_writes_answers_alike_for_every_address(
++        us, cpm_default, superuser_conn, seed_user) -> None:
++    svc, known, new = _service(us), f"known-{uuid4().hex[:8]}@test.invalid", f"new-{uuid4().hex[:8]}@test.invalid"
++    await seed_user(email=known, role="user", status="active", locale="en-US")
++    await superuser_conn.execute("REVOKE INSERT ON users FROM solace_app")
++    try:
++        assert [await _register(svc, email) for email in (known, new)] == ["CREATE_FAILED"] * 2
++    finally:
++        await superuser_conn.execute("GRANT INSERT ON users TO solace_app")
++    assert [await _register(svc, email) for email in (known, new)] == ["EMAIL_EXISTS", "ok"]
++
++
++async def test_mvp_217_a_known_row_that_cannot_be_decrypted_is_still_a_known_address(
++        us, cpm_default, superuser_conn, seed_user) -> None:
++    svc, email = _service(us), f"unreadable-{uuid4().hex[:8]}@test.invalid"
++    uid = await seed_user(email=email, role="user", status="active", locale="en-US")
++    await superuser_conn.execute("UPDATE users SET email = 'enc:v1:gone-key:AAAA' WHERE id = $1", uid)
++    assert await _register(svc, email) == "EMAIL_EXISTS"
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 3e63847..fea5b1c 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -15,7 +15,8 @@ import asyncpg
+ import pytest
+ import pytest_asyncio
+ import structlog
+-from fastapi import HTTPException
++from fastapi import BackgroundTasks, HTTPException
++from starlette.exceptions import HTTPException as StarletteHTTPException
+ 
+ from solace_security.phi_codec import get_phi_codec
+ 
+@@ -143,15 +144,20 @@ async def _google(env) -> str:
+ 
+ 
+ async def _login(env) -> str:
++    async def raised(_request, error):
++        raise error
++
+     api_auth = env.us.mod("api_auth")
+     request = SimpleNamespace(client=None, headers={}, app=SimpleNamespace(
++        exception_handlers={StarletteHTTPException: raised},
+         state=SimpleNamespace(service=SimpleNamespace(increment_stat=lambda name: None))))
+     pair = SimpleNamespace(access_token="a", refresh_token="r", token_type="bearer", expires_in=60)
+     try:
+         await api_auth.login(
+             api_auth.LoginRequest(email=env.email, password=PASSWORD), request, password_service=env.passwords,
+             jwt_service=SimpleNamespace(generate_token_pair=lambda **claims: pair),
+-            user_repository=env.users, user_service=env.svc, session_manager=env.seen)
++            user_repository=env.users, user_service=env.svc, session_manager=env.seen,
++            background_tasks=BackgroundTasks())
+     except HTTPException as error:
+         assert env.seen.sessions == []
+         return f"{error.status_code}:{error.detail['code']}"
+@@ -263,7 +269,7 @@ async def test_ws14_f2_a_good_login_that_cannot_be_recorded_is_refused(env, monk
+ 
+ 
+ @pytest.mark.parametrize(("columns", "expected"), [
+-    ("timezone = 'UTC'", "403:EMAIL_NOT_VERIFIED"),
++    ("timezone = 'UTC'", NO_LOGIN),  # MVP-217: a 403 would tell that register created this account
+     ("login_attempts = 5, locked_until = now() + interval '30 minutes'", NO_LOGIN),
+     (CHANGES["suspended"], NO_LOGIN),
+     (CHANGES["erased"], NO_LOGIN),
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 index 907cd72..9c18576 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
