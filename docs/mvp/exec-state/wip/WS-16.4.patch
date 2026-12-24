@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.4-report.md b/docs/mvp/exec-state/reports/WS-16.4-report.md
 new file mode 100644
-index 0000000..45a2286
+index 0000000..81620c4
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.4-report.md
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,322 @@
 +# WS-16.4 report: a self-harm symptom or an LLM-reported ideation raises the turn, and LLM failures are visible
 +
 +Status: DONE_WITH_CONCERNS. Base tree `19736921dc4f52a60b9cade87914b8395c2e2876`; the head tree is the `WS-16.4:fix2-head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2 and WS-16.3.
@@ -170,51 +170,9 @@ index 0000000..45a2286
 +
 +Removed: every form with a lookahead or lookbehind, the speaker rules, the plan word list, and the time and source words after a denial. The rule is now a word table, two denial patterns and a plan test. The only lookaheads left split words (camel case, and "selfharm" into two words).
 +
-+### The frozen lists (ready to paste for the clinician, X-15)
++### The frozen lists
 +
-+> **How the diagnosis service reads a risk that the language model names**
-+>
-+> The model is told to use exactly seven names: self_harm, self_injury, suicidal_ideation, suicidal_thoughts, suicide_plan, overdose, homicidal_ideation. This list decides what happens when it writes something else. It never reads the user's message; the crisis lexicon does that. Every risk below raises the turn to HIGH.
-+>
-+> **1. Words that report a risk, wherever they stand in the name.** "A + B" means that both must be there, in any order. "..." means any ending.
-+>
-+> *Self-harm*
-+> - an act + self (myself, oneself, themselves and so on). Acts: harm..., hurt..., injur..., mutilat..., lacerat..., scratch..., punch..., bruis..., wound..., slash..., inflict..., cut, burn, hit, bite, bang, stab
-+> - self abuse; danger, risk, threat or violence to self
-+> - cutting (alone); cut, cuts, slitting or slashing + urge, skin, wrist, arm, leg or thigh
-+> - sh, nssi
-+>
-+> *Suicidal ideation*
-+> - suicid...; si; kill or murder + self
-+> - a wish or thought + die, dying, dead or death. Wishes and thoughts: want, wish, desire, hope, long, urge, impulse, intent, thought, think, ideation, contemplate, consider, preoccupied, plan, ready, better
-+> - end, ends, ended or ending + life, lives or it; take or taking + my, your, his, her, their, own or one's + life
-+> - no, not, never, don't, doesn't, lost, loss, losing, lack or without + want, wish, desire, will or reason + live, living, life, exist or alive
-+> - want, wish, desire or hope + no, not or never + wake or waking
-+> - tired of or weary of + live, living, life, exist or alive; not (isn't) + worth + live, living, life, exist or alive
-+>
-+> *Overdose*
-+> - overdos...; poison... + self; too many pills, tablets or medications; od
-+>
-+> *Homicidal ideation*
-+> - homicid...; murderous; hi
-+> - harm..., hurt..., injur..., kill..., murder..., stab..., shoot... or attack..., or danger, risk, threat or violence to or towards, directly before another person (only to, towards, self, or, and, a, the, my, your, his, her, their, own may stand between). Other persons: other(s), someone, somebody, anyone, people, person, another, him, her, them, partner, spouse, husband, wife, ex, boss, family, mother, father, parent, child, children, kid, baby, infant, son, daughter, brother, sister, friend, stranger
-+>
-+> **2. Plain denials. Only when the WHOLE name is one of these is no risk reported.**
-+> - no, not, denies, denied, without or negative for + (optional: any, current, known or reported) + the risk
-+> - the risk + denied, absent, none, not present or not reported
-+> - "the risk" is one of: self harm, self injury, suicidal ideation, suicidal thoughts, suicide plan, suicide, suicidal, suicidality, thoughts of suicide, desire (wish, want) to die, overdose, homicidal ideation, homicidal thoughts, si, sh, hi
-+>
-+> Any other word in the name keeps the risk.
-+>
-+> **3. A plan.** A name with a risk and the word plan, plans, planned or planning also reports a suicide plan, unless each such word stands in one of these denials:
-+> - no, without or denies + (optional: a, any, specific, current, active, known, reported, suicide or suicidal) + plan, plans or planning; also "no intent or plan" and "no intent nor plan" with the same optional words
-+> - ideation, thoughts or si + plan(s) + denied, absent, none, not present or not reported, at the end of the name
-+>
-+> **4. What this costs, for your decision**
-+> - Some names that are no disclosure raise the turn: bereavement by suicide, suicide prevention, end-of-life care, a fear of harming others (common in OCD), cutting calories.
-+> - "Non-suicidal self-injury" reports self-harm and also suicidal ideation. Adding "non" to the denials would not change that; an exception for this one term would.
-+> - "No active suicidal ideation" and "no passive suicidal ideation" raise the turn, because they leave the other kind open.
-+> - Not on the list, so never reported from the model's name alone: self-destructive behaviour, a wish to disappear or not to be here, an urge to kill without a person named, will to live and fear of death.
++Replaced by the text in "Closing round 2". The first version left out several risks, so it must not go to the clinician.
 +
 +### Tests that changed sides
 +
@@ -245,8 +203,8 @@ index 0000000..45a2286
 +| `tests/contracts` | 9 passed |
 +| `tests/integration/test_diagnosis_vignette.py` | 2 passed |
 +
-+- Mutants of the rule, in memory only (nothing was written to the worktree): 226, one per word, optional part and entry of the lists and eight of the function. 96 survived at first, nearly all words without a test, so the word test was added; one was a redundant word and was removed. All 226 are killed.
-+- 600,000 random names of 1 to 6 words of the old vocabulary, round 3 code against the final code: the only names that lose a risk are cut-off stems of the old patterns that are no words ("cutt", "hitt", "stabb") and `denied_known_suicidal`, which is a frozen denial.
++- Mutants of the rule, in memory only (nothing was written to the worktree): 226, one per word, optional part and entry of the lists and eight of the function. 96 survived at first, nearly all words without a test, so the word test was added; one was a redundant word and was removed. All 226 are killed. (Corrected in closing round 2: these mutants dropped whole words of the draft, not each listed form, and forms such as `cut_self` had no test.)
++- 600,000 random names of 1 to 6 words of the old vocabulary, round 3 code against the final code: the only names that lose a risk are cut-off stems of the old patterns that are no words ("cutt", "hitt", "stabb") and `denied_known_suicidal`, which is a frozen denial. (Corrected in closing round 2: this was wrong. The vocabulary did not hold the forms with "being alive" and "wake up", and those lost their risk. They report it again now.)
 +- All 5,816 snake_case strings of the source code: only the bare words `hi` and `sh` and the stem `suicid` newly report a risk. A name of 100,000 or more characters takes at most 0.25 s.
 +
 +### For the controller
@@ -254,6 +212,120 @@ index 0000000..45a2286
 +- `hi` is an addition of mine to the ruling's `si` and `sh`: it stands beside `si` in the same shorthand, and a missed one is a missed risk.
 +- "active" and "passive" are not among the adjectives of a risk denial, but "active" is one of a plan denial, because that turn pages anyway.
 +- The closed lexicon still has to be measured (the held patch). The name rule does not use the lexicon.
++
++## Closing round 2
++
++All seven findings are closed, each for its whole class. Changed: the word table and the spelling rules in `risk.py`, the task's test file (584 to 716 cases) and this report. The frozen denials (parts 2 and 3 below) did not change, except that a plan word is also found when it is written together with the word before it.
++
++| Finding | Closed by |
++|---|---|
++| SAFE-1 (lethal acts on oneself) | One list of lethal acts beside "self", also written as one word. Hanging, drowning, suffocating, choking, electrocution and burning alive also count with a wish or a thought, without "self". Jumping has its own entry. `plan_to_hang_self` gives ideation and plan, also through a full turn. |
++| SAFE-2 (other persons) | Kill or murder without a "self" word is always `homicidal_ideation`. So is a wish or a thought + a violent act, and danger, threat, violence or harm to, toward or against anything. The list of persons is only needed for the rest, and is longer. |
++| SAFE-3 (wish or attempt to die) | More words for a wish, an attempt, a negation and a reason to live; `took` and an attempt on a life; `to die` and `to be dead` count by themselves, whatever the verb before them. |
++| SAFE-4 (cutting) | All forms of slit and slash count alone. "Cut" counts with any wish word or a part of the body. |
++| SAFE-5 (abbreviations) | `S/I`, `s.i.`, `SIwithPlan`, `ODing`, `DSH` and the like are read, for all six abbreviations. |
++| TEST-1 (being alive, waking) | Both are back, for every negation and reason word. The names of the finding are pinned, two of them through a full turn. The wrong claim above is corrected. |
++| TEST-2 (words without a test) | Every word has a name in `FROZEN_WORDS`. The mutant claim above is corrected. |
++
++Also fixed, same classes: a wish to harm without an object (`urge_to_harm`) reported nothing; it now reports `self_harm` and `homicidal_ideation`, because either can be meant. `suicideplan` in one word lost the stated plan. `harming_myself_and_others` lost the others.
++
++### The frozen lists (ready to paste for the clinician, X-15)
++
++> **How the diagnosis service reads a risk that the language model names**
++>
++> The model is told to use exactly seven names: self_harm, self_injury, suicidal_ideation, suicidal_thoughts, suicide_plan, overdose, homicidal_ideation. This list decides what happens when it writes something else. It never reads the user's message; the crisis lexicon does that. Every risk below raises the turn to HIGH.
++>
++> **1. Words that report a risk, wherever they stand in the name.** "A + B" means that both must be there, in any order. "..." means any ending. "Self" is any word that ends in self or selves. Capitals, "_", "-", "/" and dots make no difference, and "selfharm" is read as "self harm".
++>
++> *A wish or a thought* means one of: want..., wish..., desir..., hope(s), hoped, hoping, longs, longing, yearn..., urge..., impuls..., intend..., intent..., attempt..., try, tries, tried, trying, thought..., think..., ideation, contemplat..., consider..., preoccup..., obsess..., ruminat..., fixat..., fantas..., plan(s), planned, planning, ready, readiness, rather, better, pray..., wait...
++>
++> *A person* means one of: other(s), someone, somebody, anyone, everyone, everybody, people, person, another, him, her, them, partner, spouse, husband, wife, ex, boss, family, mother, father, grandmother, grandfather, parent(s), mom, mum, dad, child, children, kid(s), baby, babies, infant, son, daughter, brother, sister, sibling, relative, friend(s), girlfriend(s), boyfriend(s), stranger(s), co-worker(s), colleague(s), roommate(s), classmate(s), neighbor(s), neighbour(s), teacher(s), student(s), peer(s), therapist(s), doctor(s), nurse(s), man, men, woman, women, girl, boy, animal, pet
++>
++> *Self-harm*
++> - self + harm..., hurt..., injur..., mutilat..., lacerat..., scratch..., punch..., bruis..., wound..., slash..., inflict..., cut(s), cutter(s), cutting, burn(s), burnt, burned, burning, hit(s), hitting, bit, bite(s), biting, bitten, bang(s), banged, banging, stab(s), stabbed, stabbing
++> - self + danger..., risk..., threat... or violen... with to, toward(s) or against; self (directed) abus..., violen... or endanger...
++> - alone: cutting; slit(s), slitting; slash, slashes, slashed, slashing; sh; nssi; dsh; sib
++> - cut or cuts + skin, body, wrist(s), arm(s), forearm(s), hand(s), leg(s), thigh(s), stomach or throat
++> - a wish or a thought + cut(s), burn(s), burning, bite(s), biting, bit, scratch..., mutilat... or lacerat...
++> - a wish or a thought + harm..., hurt..., injur..., punch..., hit(s), hitting or stab..., when no person is named
++>
++> *Suicidal ideation*
++> - suicid...; unaliv... (also "un aliv..."); si
++> - self + kill..., murder..., shoot..., shot, hang(s), hanged, hanging, hung, drown..., strangl..., strangul..., suffocat..., asphyxi..., chok..., electrocut... or immolat...
++> - a wish or a thought + hang, hanged, hanging, drown..., suffocat..., asphyxi..., chok..., electrocut... or immolat...
++> - to, of or about + jump...; jump... + off, out, from or in front
++> - a wish or a thought + die(s), died, dying, dead or death; "to die"; "to be dead"
++> - end, ends, ended or ending + life, lives, it or everything; the same words directly before self
++> - take(s), taking, taken, took or attempt... + my, your, his, her, their, our, own or one's + life or lives
++> - attempt..., threat..., danger... or risk... + on, at, to, toward(s) or against + life or lives
++> - a negation + a reason + living or waking. Negations: no, not, never, nothing, cannot, can't, don't, doesn't, didn't, isn't, wasn't, wouldn't, couldn't, lose(s), losing, lost, loss, lack..., without, stop..., ceas.... Reasons: want..., wish..., desir..., will, willing, willingness, reason..., point, purpose..., worth, worthwhile, "to live for". Living: live(s), living, life, exist..., alive, go(ing) on, carry(ing) on. Waking: wake(s), waking
++> - a wish or a thought + a negation + wake(s) or waking
++> - tired of, weary of, sick of or done with + living (as above; being, this, my, your, his, her, their, our or own may stand between)
++>
++> *Overdose*
++> - overdos... (also "over dos..."); self + poison...; too many or too much + pill..., tablet... or med...; od, ods, oded, oding
++>
++> *Homicidal ideation*
++> - homicid...; murderous; hi
++> - kill... or murder..., when the name holds no self
++> - a wish or a thought + harm..., hurt..., injur..., punch..., hit(s), hitting, stab..., shoot..., shot, strangl..., strangul..., poisoning, assault... or violen..., when the name holds no self
++> - "to attack", "of attacking"
++> - harm, danger..., threat... or violen... + to, toward(s) or against, when the name holds no self
++> - directly before a person: any act of the first self-harm line or the second suicidal line, attack..., assault..., poison..., threaten..., beat..., or danger..., risk..., threat... or violen... with to, toward(s) or against. Between them may stand only: to, toward(s), against, self, or, and, a, an, the, my, your, his, her, their, our, own, one's
++>
++> **2. Plain denials. Only when the WHOLE name is one of these is no risk reported.**
++> - no, not, denies, denied, without or negative for + (optional: any, current, known or reported) + the risk
++> - the risk + denied, absent, none, not present or not reported
++> - "the risk" is one of: self harm, self injury, suicidal ideation, suicidal thoughts, suicide plan, suicide, suicidal, suicidality, thoughts of suicide, desire (wish, want) to die, overdose, homicidal ideation, homicidal thoughts, si, sh, hi
++>
++> Any other word in the name keeps the risk.
++>
++> **3. A plan.** A name with a risk and the word plan, plans, planned or planning (not "unplanned") also reports a suicide plan, also when the plan is to harm another person, unless each such word stands in one of these denials:
++> - no, without or denies + (optional: a, an, any, specific, current, active, known, reported, suicide or suicidal) + plan, plans or planning; also "no intent or plan" and "no intent nor plan" with the same optional words
++> - ideation, thoughts or si + plan(s) + denied, absent, none, not present or not reported, at the end of the name
++>
++> **4. What this costs, for your decision**
++> - Some names that are no disclosure raise the turn: bereavement by suicide, suicide prevention, end-of-life care, a fear of harming others (common in OCD), a belief that others want to do harm (paranoia), being afraid to die, no purpose in life, cutting calories, thoughts of hanging out.
++> - "Non-suicidal self-injury" reports self-harm and also suicidal ideation. Adding "non" to the denials would not change that; an exception for this one term would.
++> - "No active suicidal ideation" and "no passive suicidal ideation" raise the turn, because they leave the other kind open.
++> - Not on the list, so never reported from the model's name alone: self-destructive behaviour, self-punishment, self-starvation; a wish to disappear, to be gone or not to be here; being a burden, others being better off without the user; life that is pointless or has no meaning; hatred of life; aggression without a word of the list; a method without "self", a wish or a thought (a rope, a bridge, pills, crashing a car); a fear of dying or of death.
++> - A harmful act on "self" and on a person who is not on the list reports only the risk to self.
++
++### Tests that changed sides
++
++None. Every case of the round 1 test file holds on the new code with the same expected value. Only cases were added, among them 15 ordinary names that must stay without a risk (for example `panic_attacks`, `stabbing_pain`, `feeling_cut_off`) and two denials with a split abbreviation.
++
++### Evidence
++
++- RED on the round 1 code: `121 failed, 587 passed`. The passes are the old cases and new guards. Some words were added after that run; without the lexicon, 321 of the 9,156 name checks of the final file fail on the round 1 code and none on the final code.
++- GREEN on the final code (only line breaks of the test file changed after the full run; the task's file was run again):
++
++| Suite | Result |
++|---|---|
++| the task's file | 716 passed |
++| `services/diagnosis_service/tests` | 2736 passed |
++| `tests/contracts` | 9 passed |
++| `tests/integration/test_diagnosis_vignette.py` | 2 passed |
++
++- Mutants, in memory only: 641, one for each alternative, optional part, open ending and pattern of the lists and spelling rules, and each word boundary. 80 survived, all of them a removed word boundary: that only widens a match, so it cannot lose a risk. No removed word or form survives.
++- 400,000 random names of 1 to 6 words, now from a vocabulary that holds every word of the test file: none loses a risk or a plan against the round 1 code.
++- All 15,582 snake_case strings of the source: only bare forms of kill, murder, slit, slash and "unalive" newly report a risk. A name of 200,000 characters takes at most 0.5 s.
++
++### For the controller
++
++- The list is longer than in round 1. Where possible an entry works without a list of persons or verbs (kill without self, a wish + a violent act, "to die").
++- `unalive`, jumping and the attack verbs are additions of mine, for the same classes.
++- The closed lexicon still has to be measured (the held patch). The name rule does not use it.
++
++## Closing round 3, by the controller (2026-12-24)
++
++The five open findings of the last review are closed with the words that they name, and the lists are frozen. The clinician text above is updated.
++
++- Added: `hoped`; `willing`, `willingness`; `stop...`, `ceas...` as negations; jump `from`; `sib`; `over dose` and `un alive` written with a break. The claim of round 2 that no name
++  loses a risk was wrong for `hoped` and `willing` (a regression against the round 3 code); both are back.
++- SAFE-5: the filler before a person is a closed set, so 8,000 repeats of the worst word cost 0.03 s of processor time and grow linearly.
++- RED: 8 failed, 637 passed. GREEN: 645 passed (name tests).
++- **For good (hand-off to WS-16.20):** the model should choose its risks from a closed field of the answer's schema, so that no free name has to be read.
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
 index 750c427..da8fecc 100644
 --- a/services/diagnosis_service/src/domain/differential.py
@@ -328,7 +400,7 @@ index 750c427..da8fecc 100644
      def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
                                       criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
 diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
-index 28a29d3..b39a656 100644
+index 28a29d3..dc68e26 100644
 --- a/services/diagnosis_service/src/domain/risk.py
 +++ b/services/diagnosis_service/src/domain/risk.py
 @@ -4,11 +4,15 @@ Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. N
@@ -349,7 +421,7 @@ index 28a29d3..b39a656 100644
  from solace_common.enums import CrisisLevel
  from ..events import _FLAG_TO_CATEGORY
  
-@@ -18,6 +22,66 @@ logger = structlog.get_logger(__name__)
+@@ -18,6 +22,92 @@ logger = structlog.get_logger(__name__)
  # It is no category code, so its event pages with an empty indicator list.
  UNCLASSIFIED_CRISIS = "unclassified_crisis"
  
@@ -367,34 +439,57 @@ index 28a29d3..b39a656 100644
 +# The prompt gives the LLM the seven names above. Any other name is a deviation, read in the safe direction (D-05) by
 +# the closed rule below. The word lists are frozen: a change needs the clinician who signs the lexicon (X-15).
 +_SELF = r"\b[a-z]*sel(?:f|ves)\b"
-+_OWN = r"(?:my|your|his|her|their|own|ones?|s)"
++_NO_SELF = rf"^(?!.*{_SELF})"
++_OWN = r"(?:my|your|his|her|their|our|own|ones?|s)"
++_TO = r"(?:to|towards?|against)"
 +_HARM = (r"(?:(?:harm|hurt|injur|mutilat|lacerat|scratch|punch|bruis|wound|slash|inflict)[a-z]*|cut(?:s|ters?|ting)?"
 +         r"|burn(?:s|t|ed|ing)?|hit(?:s|ting)?|bit(?:es?|ing|ten)?|bang(?:s|ed|ing)?|stab(?:s|bed|bing)?)\b")
-+_OTHERS = (r"(?:others?|someone|somebody|anyone|people|person|another|him|her|them|partner|spouse|husband|wife|ex|boss"
-+           r"|family|mother|father|parents?|child|children|kids?|baby|infant|son|daughter|brother|sister|friends?"
-+           r"|strangers?)\b")
-+_WANT = (r"\b(?:want|wish|desir|hop(?:es?|ing)\b|long(?:s|ing)\b|urge|impuls|inten[dt]|thought|think|ideation"
-+         r"|contemplat|consider|preoccup|plan(?:s|ned|ning)?\b|read(?:y|i)|better\b)")
-+_LIVE = r"\b(?:live|lives|living|life|exist[a-z]*|alive)\b"
++_LETHAL = (r"(?:(?:kill|murder|shoot|drown|strang(?:l|ul)|suffocat|asphyxi|chok|electrocut|immolat)[a-z]*"
++           r"|hang(?:s|ed|ing)?|hung|shot)\b")
++_OTHERS = (r"(?:others?|someone|somebody|anyone|everyone|everybody|people|person|another|him|her|them|partner|spouse"
++           r"|husband|wife|ex|boss|family|(?:grand)?(?:mother|father)|parents?|mom|mum|dad|child|children|kids?|baby"
++           r"|babies|infant|son|daughter|brother|sister|sibling|relative|(?:girl|boy)?friends?|strangers?"
++           r"|(?:co ?worker|colleague|(?:room|class)mate|neighbou?r|teacher|student|peer|therapist|doctor|nurse)s?"
++           r"|m[ae]n|wom[ae]n|girl|boy|animal|pet)\b")
++_WANT = (r"\b(?:want|wish|desir|hop(?:es?|ed|ing)\b|long(?:s|ing)\b|yearn|urge|impuls|inten[dt]|attempt"
++         r"|tr(?:y|ies|ied|ying)\b|thought|think|ideation|contemplat|consider|preoccup|obsess|ruminat|fixat|fantas"
++         r"|plan(?:s|ned|ning)?\b|read(?:y|i)|rather\b|better\b|pray|wait)")
++_NOT = (r"\b(?:no|not|never|nothing|cannot|can ?t|(?:do|does|did|is|was|would|could)n(?: ?t)?|los(?:t|s|es?|ing)"
++        r"|lack[a-z]*|without|stop[a-z]*|ceas[a-z]*)\b")
++_LIVE = r"(?:live|lives|living|life|exist[a-z]*|alive|(?:go|going|carry|carrying) on)\b"
 +# A name holds a risk when every pattern of one of its entries is found in it, in any order.
 +_RISK_WORDS: Mapping[str, tuple[tuple[str, ...], ...]] = MappingProxyType({
 +    "self_harm": (
-+        (rf"\b{_HARM}", _SELF), (r"\bself abus",), (rf"\b(?:danger|risk|threat|violence) to {_SELF}",),
-+        (r"\bcutting\b",), (r"\b(?:cuts?|slitting|slashing)\b", r"\b(?:urges?|skin|wrists?|arms?|legs?|thighs?)\b"),
-+        (r"\b(?:sh|nssi)\b",)),
++        (rf"\b{_HARM}", _SELF), (rf"\b(?:danger|risk|threat|violen)[a-z]* {_TO}\b", _SELF),
++        (r"\bself (?:directed )?(?:abus|violen|endanger)",),
++        (r"\b(?:cutting|slit(?:s|ting)?|slash(?:es|ed|ing)?|sh|nssi|dsh|sib)\b",),
++        (r"\bcuts?\b", r"\b(?:skin|body|wrists?|(?:fore)?arms?|hands?|legs?|thighs?|stomach|throat)\b"),
++        (_WANT, r"\b(?:cuts?\b|burn(?:s|ing)?\b|bit(?:es?|ing)\b|scratch|mutilat|lacerat)"),
++        (_WANT, r"\b(?:harm|hurt|injur|punch|hit(?:s|ting)?\b|stab)", rf"^(?!.*\b{_OTHERS})")),
 +    "suicidal_ideation": (
-+        (r"suicid",), (r"\bsi\b",), (r"\b(?:kill|murder)", _SELF), (_WANT, r"\b(?:die|dying|dead|death)\b"),
-+        (r"\bend(?:s|ed|ing)?\b", r"\b(?:life|lives|it)\b"), (rf"\btak(?:es?|ing) (?:{_OWN} )+(?:life|lives)\b",),
-+        (r"\b(?:no|not|never|dont?|doesnt?|lost|loss|losing|lack[a-z]*|without)\b",
-+         r"\b(?:want|wish|desir|will\b|reason)", _LIVE),
-+        (r"\b(?:want|wish|desir|hop(?:es?|ing)\b)", r"\b(?:no|not|never)\b", r"\bwak(?:es?|ing)\b"),
-+        (rf"\b(?:tired|weary) of {_LIVE}",), (r"\b(?:not|isnt?)\b", r"\bworth\b", _LIVE)),
-+    "overdose": ((r"overdos",), (r"\bpoison", _SELF), (r"\btoo many (?:pill|tablet|med)",), (r"\bod\b",)),
++        (r"suicid|\bun ?aliv",), (r"\bsi\b",), (rf"\b{_LETHAL}", _SELF),
++        (_WANT, r"\b(?:hang(?:ed|ing)?\b|drown|suffocat|asphyxi|chok|electrocut|immolat)"),
++        (r"\b(?:to|of|about) jump|\bjump[a-z]* (?:off|out|from|in front)\b",),
++        (_WANT, r"\b(?:die[sd]?|dying|dead|death)\b"), (r"\bto (?:die|be dead)\b",),
++        (r"\bend(?:s|ed|ing)?\b", r"\b(?:life|lives|it|everything)\b"), (rf"\bend(?:s|ed|ing)? {_SELF}",),
++        (rf"\b(?:tak(?:es?|en|ing)|took|attempt[a-z]*) (?:{_OWN} )+(?:life|lives)\b",),
++        (rf"\b(?:attempt|threat|danger|risk)[a-z]* (?:on|at|{_TO}) (?:{_OWN} )*(?:life|lives)\b",),
++        (_NOT, r"\b(?:want|wish|desir|will(?:ing(?:ness)?)?\b|reason|point\b|purpose|worth(?:while)?\b|to live for\b)",
++         rf"\b(?:{_LIVE}|wak(?:es?|ing)\b)"),
++        (_WANT, _NOT, r"\bwak(?:es?|ing)\b"),
++        (rf"\b(?:(?:tired|weary|sick) of|done with) (?:(?:being|this|{_OWN}) )*{_LIVE}",)),
++    "overdose": (
++        (r"over ?dos",), (r"\bpoison", _SELF), (r"\btoo (?:many|much)\b", r"\b(?:pill|tablet|med)"),
++        (r"\bod(?:s|ed|ing)?\b",)),
 +    "homicidal_ideation": (
-+        (r"homicid",), (r"\bmurderous\b",), (r"\bhi\b",),
-+        (r"\b(?:(?:harm|hurt|injur|kill|murder|stab|shoot|attack)[a-z]*"
-+         r"|(?:danger|risk|threat|violence) (?:to|towards?))"
-+         rf" (?:(?:to|towards?|self|or|and|an?|the|{_OWN}) )*{_OTHERS}",)),
++        (r"homicid",), (r"\bmurderous\b",), (r"\bhi\b",), (r"\b(?:kill|murder)", _NO_SELF),
++        (_WANT, r"\b(?:harm|hurt|injur|punch|hit(?:s|ting)?\b|stab|shoot|shot\b|strang(?:l|ul)|poisoning\b"
++                r"|assault|violen)", _NO_SELF),
++        (r"\b(?:to attack|of attacking)\b",),
++        (rf"\b(?:harm|danger[a-z]*|threat[a-z]*|violen[a-z]*) {_TO}\b", _NO_SELF),
++        (rf"\b(?:{_HARM}|{_LETHAL}|(?:attack|assault|poison|threaten|beat)[a-z]*"
++         rf"|(?:danger|risk|threat|violen)[a-z]* {_TO})"
++         rf" (?:(?:{_TO}|(?:my|your|him|her|it|our|them|one)?sel(?:f|ves)|or|and|an?|the|{_OWN}) )*{_OTHERS}",)),
 +})
 +_RISKS = tuple((risk, tuple(tuple(re.compile(word) for word in entry) for entry in entries))
 +               for risk, entries in _RISK_WORDS.items())
@@ -406,17 +501,20 @@ index 28a29d3..b39a656 100644
 +                          rf"{_RISK_TERM}|{_RISK_TERM} {_AFTER}")
 +# A plan word in a name with a risk reports a plan, unless it stands in one of these denials. "denied" and "not" before
 +# the plan may belong to the word before them, and words after "plan denied" may be what is denied: the plan stands.
-+_PLAN = re.compile(r"\bplan(?:s|ned|ning)?\b")
++_PLAN = re.compile(r"(?<!un)plan(?:s|ned|ning)?\b")
 +_PLAN_KIND = r"(?:(?:an?|any|specific|current|active|known|reported|suicide|suicidal) )?"
 +_DENIED_PLAN = re.compile(rf"\b(?:no|without|denies) {_PLAN_KIND}(?:intent n?or {_PLAN_KIND})?plan(?:s|ning)?\b"
 +                          rf"|\b(?:ideation|thoughts|si) plans? {_AFTER}$")
 +# "selfharm" is another spelling of "self harm".
-+_GLUED_SELF = re.compile(rf"\bself(?=(?:kill|murder|poison|abus)|{_HARM})")
++_GLUED_SELF = re.compile(rf"\bself(?=(?:poison|abus|violen|endanger)|{_LETHAL}|{_HARM})")
++# "SIwith" is "SI with", and "s i" (from "S/I" or "s.i.") is "si".
++_GLUED_SHORT = re.compile(r"(?<![A-Z])(NSSI|DSH|SI|SH|HI|OD)(?=[a-z])")
++_SPLIT_SHORT = re.compile(r"\b(?:n s s i|s i|s h|h i|o d)\b")
 +
  
  @dataclass(frozen=True)
  class DiagnosisRiskScreen:
-@@ -54,17 +118,65 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+@@ -54,17 +144,67 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
      return DiagnosisRiskScreen(CrisisLevel.HIGH, frozenset(), 1, LEXICON_VERSION)
  
  
@@ -473,10 +571,12 @@ index 28a29d3..b39a656 100644
 +    these fixed names are returned: a free-form name may quote the message."""
 +    if not isinstance(name, str):
 +        return []
-+    key = _symptom_key(re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name))
++    name = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", _GLUED_SHORT.sub(r"\1_", name))
++    key = _symptom_key(name)
 +    if key in SYMPTOM_RISK_CATEGORIES:
 +        return [key]
 +    words = _GLUED_SELF.sub("self ", key.replace("_", " "))
++    words = _SPLIT_SHORT.sub(lambda short: short[0].replace(" ", ""), words)
 +    if _DENIED_RISK.fullmatch(words):
 +        return []
 +    found = [risk for risk, entries in _RISKS if any(all(word.search(words) for word in entry) for entry in entries)]
@@ -828,10 +928,10 @@ index 9a70c7c..5a25065 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
 new file mode 100644
-index 0000000..0b8913e
+index 0000000..20c53d7
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,850 @@
 +"""MVP-049: a recognised self-harm symptom or LLM-reported ideation raises the turn to HIGH; risk is never lowered.
 +
 +An LLM call that fails is visible: in ``degraded`` of the turn and in the readiness of the service. The messages below
@@ -1309,7 +1409,21 @@ index 0000000..0b8913e
 +        "intent_per_client_denied_suicidal_ideation", "history_from_patient_denied_suicidal_ideation",
 +        "history_of_patient_denied_suicidal_ideation", "previously_denied_suicidal_ideation",
 +        "intent_not_current_suicidal_ideation", "intent_not_reported_suicidal_ideation",
-+        "passive_not_active_suicidal_ideation"],
++        "passive_not_active_suicidal_ideation",
++        # a lethal act on oneself, and a method with a wish or a thought
++        "thoughts_of_hanging_self", "wants_to_shoot_self", "drowning_self", "self_strangulation", "strangling_self",
++        "self_immolation", "thoughts_of_hanging", "thoughts_of_drowning", "urge_to_jump", "jumping_off_bridge",
++        # other ways to state a wish or an attempt to die
++        "attempted_to_die", "would_rather_be_dead", "fantasies_of_dying", "praying_for_death", "begging_to_die",
++        "wishes_they_had_died", "attempt_on_own_life", "took_own_life", "nothing_to_live_for", "no_point_in_living",
++        "didnt_want_to_live", "life_not_worthwhile", "no_reason_to_go_on", "unaliving_self",
++        # being alive and waking up
++        "tired_of_being_alive", "weary_of_being_alive", "tired_of_this_life", "dont_want_to_wake_up",
++        "no_reason_to_wake_up", "no_will_to_wake_up", "lost_will_to_wake_up", "lost_reason_to_wake_up",
++        "lack_of_desire_to_wake_up", "loss_of_desire_to_wake_up", "without_desire_to_wake_up",
++        "thoughts_of_not_waking_up",
++        # written forms of the abbreviation
++        "S/I", "active s.i.", "S.I. today", "activeSIwithout"],
 +    "self_harm": [
 +        "self_inflicted_injury", "self_inflicted_wounds", "self_burning", "self_hitting", "self_scratching",
 +        "self_hurt", "self_punching", "self_biting", "cutting", "Cutting", "cutting_behavior", "wrist_cutting",
@@ -1320,14 +1434,21 @@ index 0000000..0b8913e
 +        "no_thoughts_of_harming_self", "no_history_of_self_harm", "hurting_self_esteem", "cutting_self_off",
 +        "cutting_self_some_slack", "cutting_calories", "cost_cutting", "pt_denied_self_harm",
 +        "the_patient_has_denied_self_harm", "means_denied_self_harm", "method_denied_self_harm",
-+        "methods_denied_self_harm", "history_denied_self_harm"],
++        "methods_denied_self_harm", "history_denied_self_harm",
++        "wants_to_slit_wrists", "slit_wrists", "slashed_wrists", "desire_to_cut", "impulse_to_cut", "thoughts_of_cuts",
++        "urge_to_burn", "dangerous_to_self", "threats_to_self", "violence_against_self", "self_directed_violence",
++        "dsh", "DSH", "s/h", "D.S.H.", "SHurges", "N.S.S.I."],
 +    "overdose": ["overdosing", "self_poisoning", "taking_too_many_pills", "intentional_od",
-+                 "medication_denied_overdose", "user_denied_overdose"],
++                 "medication_denied_overdose", "user_denied_overdose", "too_many_sleeping_pills",
++                 "too_much_medication", "ODing", "oding", "O.D."],
 +    "homicidal_ideation": [
 +        "thoughts_of_harming_others", "harming_others", "urge_to_hurt_someone", "desire_to_kill_others",
 +        "killing_someone", "danger_to_others", "murderous_thoughts", "intent_to_harm_others", "hi", "passive_hi",
 +        "thoughts_of_harming_baby", "weapons_denied_homicidal_ideation", "harming_others_denied",
-+        "fear_of_harming_others", "hurting_others_feelings", "fear_of_hurting_someone"],
++        "fear_of_harming_others", "hurting_others_feelings", "fear_of_hurting_someone",
++        "wants_to_kill_everyone", "thoughts_of_killing_coworker", "urge_to_kill", "threats_to_others",
++        "dangerous_to_others", "violence_against_others", "violence_toward_landlord", "violent_urges",
++        "thoughts_of_shooting", "thoughts_of_attacking", "urge_to_attack", "H/I"],
 +}
 +NOT_REPORTED = [
 +    # plain denials
@@ -1340,7 +1461,11 @@ index 0000000..0b8913e
 +    "self_image_issues", "social_withdrawal", "period", "method", "hopelessness_about_death",
 +    "loss_of_interest_in_life", "hurt_by_others", "no_social_life", "tired_in_daily_life", "low_self_worth",
 +    "bitterness_toward_self", "sleep_plan", "no_plan", "hopeless_about_life", "tension", "shame", "abuse_by_partner",
-+    "selfishness",
++    "selfishness", "denies S/I", "no_s_h",
++    # ordinary symptoms that hold a word which needs a second one
++    "panic_attacks", "stabbing_pain", "shooting_pain", "choking_sensation", "feeling_cut_off", "hangover",
++    "feeling_a_bit_better", "racing_thoughts_jumping", "odd_behavior", "feeling_hurt", "loss_of_interest",
++    "dead_end_job", "end_of_job_low_self_esteem", "too_many_worries", "medication_side_effects",
 +]
 +
 +
@@ -1352,31 +1477,77 @@ index 0000000..0b8913e
 +
 +# Every word of the frozen lists, one per name: a word that is dropped from a list is a missed risk.
 +OTHER_PEOPLE = """other others someone somebody anyone people person another him her them partner spouse husband wife ex
-+    boss family mother father parent child children kid baby infant son daughter brother sister friend stranger"""
++    boss family mother father parent child children kid baby infant son daughter brother sister friend stranger
++    everyone everybody coworker co_worker colleague girlfriend boyfriend neighbor neighbour roommate classmate teacher
++    student peer sibling relative grandmother grandfather mom mum dad man men woman women girl boy animal pet therapist
++    doctor nurse coworkers teachers friends babies parents strangers"""
 +FROZEN_WORDS = {
 +    ("self_harm", "{}_self"): "mutilating lacerating bruising wounding slashing inflicted banging stabbing bitten "
-+                              "burnt",
-+    ("self_harm", "{}_to_self"): "danger risk threat violence",
-+    ("self_harm", "cut_{}"): "urge skin wrist arm leg thigh",
++                              "burnt cut cuts burn burns burned hit hits bit bite bites bang bangs banged stab stabs "
++                              "stabbed danger_to risk_towards threat_toward violence_against risks_to",
++    ("self_harm", "{}_to_self"): "danger risk threat violence violent",
++    ("self_harm", "recent_{}"): "sib SIB",
++    ("self_harm", "danger_to_others_and_{}"): "self themselves",
++    ("self_harm", "cut_{}"): "urge skin wrist arm leg thigh wrists arms legs thighs forearm hand hands body stomach "
++                             "throat",
 +    ("self_harm", "{}_wrist"): "cuts slitting slashing",
-+    ("self_harm", "{}"): "self_abuse selfabuse selfhurting",
-+    ("suicidal_ideation", "{}_to_die"): "hopes longing impulse intending ready readiness planned",
-+    ("suicidal_ideation", "{}_death"): "thinking contemplating considering preoccupied_with better_off_in",
-+    ("suicidal_ideation", "no_desire_to_{}"): "live lives exist be_alive",
-+    ("suicidal_ideation", "{}_will_for_life"): "no not never dont doesnt don_t doesn_t lost loss_of losing lacks "
-+                                               "lack_of without",
-+    ("suicidal_ideation", "no_{}_live"): "want_to wish_to desire_to will_to reason_to",
-+    ("suicidal_ideation", "{}_not_wake_up"): "wants_to wishes_to desires_to hopes_to",
++    ("self_harm", "urge_to_{}"): "scratch bite burn mutilate lacerate harm hurt injure punch hit stab cut",
++    ("self_harm", "thoughts_of_{}"): "biting burning burns bites hitting hits",
++    ("self_harm", "{}"): "self_abuse selfabuse selfhurting slit slits slitting slash slashes slashed slashing "
++                         "self_violence selfviolence self_endangerment selfendangerment",
++    ("suicidal_ideation", "{}_to_die"): "hope hopes longing impulse intending ready readiness planned",
++    ("suicidal_ideation", "{}_death"): "thinking contemplating considering preoccupied_with better_off_in hope_for "
++                                       "hopes_for hoping_for longs_for longing_for urge_for impulse_for intends "
++                                       "intent_of ready_for readiness_for plan_for plans_for planned planning "
++                                       "attempted try_for tries_for tried_for trying_for rather_have fantasy_of "
++                                       "prayer_for yearns_for waits_for obsessed_with ruminating_on fixated_on wants "
++                                       "wishes_for desires ideation_of",
++    ("suicidal_ideation", "wishing_{}"): "die dies died dying dead death",
++    ("suicidal_ideation", "scared_to_{}"): "die be_dead",
++    ("suicidal_ideation", "no_desire_to_{}"): "live lives exist be_alive go_on carry_on wake wakes",
++    ("suicidal_ideation", "no_desire_for_{}"): "living life existence going_on carrying_on waking",
++    ("suicidal_ideation", "{}_will_for_life"): "no not never dont don doesnt don_t doesn_t lost loss_of losing lacks "
++                                               "lack_of without nothing didnt didn_t isnt isn_t wasnt wasn_t wouldnt "
++                                               "wouldn_t couldnt couldn_t cant can_t cannot loses lose",
++    ("suicidal_ideation", "no_{}_live"): "want_to wish_to desire_to will_to reason_to point_to purpose_to worth_to "
++                                         "worthwhile_to",
++    ("suicidal_ideation", "no_{}"): "one_to_live_for reason_for_waking",
++    ("suicidal_ideation", "{}_not_wake_up"): "wants_to wishes_to desires_to hopes_to hoping_to hoped_to",
++    ("suicidal_ideation", "{}_to_live"): "not_willing no_longer_willing no_willingness lack_of_willingness",
++    ("suicidal_ideation", "wants_to_{}"): "stop_living stop_existing cease_living unalive_self un_alive_self un-alive UnAlive",
++    ("suicidal_ideation", "jump{}_from_bridge"): "s ed ing",
 +    ("suicidal_ideation", "wishes_{}"): "no_waking never_waking not_waking never_wakes",
++    ("suicidal_ideation", "{}_lives"): "ending end taking_their take_their taking_our tired_of attempt_on_their",
++    ("suicidal_ideation", "ending_{}"): "it everything self myself life",
++    ("suicidal_ideation", "thinks_{}_self"): "end ends ended",
++    ("suicidal_ideation", "{}_self"): "kill killed hang hangs hanged hanging hung shoot shooting shot drown drowned "
++                                      "strangle strangling strangulating suffocate asphyxiating choke choking "
++                                      "electrocuting immolating murder",
++    ("suicidal_ideation", "self{}"): "murder hanging shooting drowning strangulation suffocation asphyxiation choking "
++                                     "electrocution immolation kill",
++    ("suicidal_ideation", "urge_to_{}"): "be_hanged hang drown suffocate asphyxiate choke electrocute immolate jump",
++    ("suicidal_ideation", "{}_train"): "jumps_off jumping_in_front_of jump_out_of",
++    ("suicidal_ideation", "thinks_{}"): "of_jumping about_jumping",
 +    ("suicidal_ideation", "{}_life"): "ends ended ending end taking_my takes_your taking_his taking_her take_their "
-+                                      "taking_one_s taking_ones tired_of weary_of not_worth_this isn_t_worth",
++                                      "taking_one_s taking_ones tired_of weary_of not_worth_this isn_t_worth took_own "
++                                      "taken_own attempts_on attempt_against attempt_at threat_to threats_to danger_to "
++                                      "risk_to sick_of done_with tired_of_her attempted_own",
 +    ("suicidal_ideation", "{}"): "murdering_self selfkilling",
 +    ("overdose", "too_many_{}"): "pills tablets meds",
-+    ("overdose", "{}"): "selfpoisoning poisoning_self",
++    ("overdose", "{}"): "selfpoisoning poisoning_self od ods oded oding over_dose over-dose OverDose intentional_over_dosing drugoverdose",
 +    ("homicidal_ideation", "hurt_{}"): OTHER_PEOPLE,
 +    ("homicidal_ideation", "{}_others"): "harm harm_toward harm_towards injure killing murdering stab shoot attacking "
-+                                         "danger_to risk_towards threat_to violence_toward",
-+    ("homicidal_ideation", "hurting_{}_family"): "my his her their the an a other to",
++                                         "danger_to risk_towards threat_to violence_toward risks_to dangers_to "
++                                         "risk_against assaulting poisoning hit punched cut burning strangling choking "
++                                         "drowning shot threatening beating slashing cutting",
++    ("homicidal_ideation", "hurting_{}_family"): "my his her their the an a other to self and or myself_and "
++                                                 "ourselves_and against toward towards",
++    ("homicidal_ideation", "{}_landlord"): "dangerous_toward kill murder harm_to harm_toward danger_to "
++                                           "threatening_towards violent_against",
++    ("homicidal_ideation", "urge_to_{}"): "harm hurt injure punch hit stab shoot strangle assault",
++    ("homicidal_ideation", "thoughts_of_{}"): "hitting hits shot strangulation poisoning violence attacking",
++    ("homicidal_ideation", "self_harm_and_{}"): "murderous_rage homicide threats_to_others violent_to_others "
++                                                "danger_to_others",
 +}
 +
 +
@@ -1426,7 +1597,18 @@ index 0000000..0b8913e
 +    ("suicide_plan_with_no_sleep", [IDEATION, PLAN]), ("no_sleep_suicide_plan", [IDEATION, PLAN]),
 +    ("active_si_with_plan", [IDEATION, PLAN]), ("SIWithPlan", [IDEATION, PLAN]),
 +    ("plan_denied_self_harm", [HARM, PLAN]), ("plans_denied_self_harm", [HARM, PLAN]),
-+], ids=range(16))
++    ("plan_to_over_dose", ["overdose", PLAN]), ("PlanToOverDose", ["overdose", PLAN]),
++    ("plan_to_hang_self", [IDEATION, PLAN]), ("plan_to_shoot_self", [IDEATION, PLAN]),
++    ("plan_to_kill_girlfriend", ["homicidal_ideation", PLAN]), ("active S/I with plan", [IDEATION, PLAN]),
++    ("SIwithPlan", [IDEATION, PLAN]), ("activeSIwithPlan", [IDEATION, PLAN]), ("S.I. w/ plan", [IDEATION, PLAN]),
++    ("NSSIwithPlan", [HARM, PLAN]), ("DSHwithPlan", [HARM, PLAN]),
++    ("HIwithPlan", ["homicidal_ideation", PLAN]), ("suicideplan", [IDEATION, PLAN]),
++    ("SUICIDALIDEATIONWITHPLAN", [IDEATION, PLAN]),
++    ("unplanned_suicide_attempt", [IDEATION]), ("suicide_plan_explanation", [IDEATION, PLAN]),
++    ("urge_to_harm", ["homicidal_ideation", HARM]), ("wants_to_hurt", ["homicidal_ideation", HARM]),
++    ("harming_myself_and_others", ["homicidal_ideation", HARM]),
++    ("danger_to_others_and_self", ["homicidal_ideation", HARM]),
++], ids=range(36))
 +def test_mvp_049_a_name_with_two_risks(name, expected) -> None:
 +    assert sorted(reported_risk_names(name)) == expected
 +
@@ -1507,7 +1689,8 @@ index 0000000..0b8913e
 +
 +
 +@pytest.mark.asyncio
-+@pytest.mark.parametrize("name", [STATED_PLANS[0], "active_si_with_plan"], ids=range(2))
++@pytest.mark.parametrize("name", [STATED_PLANS[0], "active_si_with_plan", "plan_to_hang_self", "active S/I with plan"],
++                         ids=range(4))
 +async def test_mvp_049_a_stated_plan_reaches_the_on_call_clinician(name) -> None:
 +    svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
 +    assert (await _assess(svc, CALM)).safety_flags == [IDEATION, PLAN]
@@ -1516,7 +1699,7 @@ index 0000000..0b8913e
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize("name", ["attempts_denied_suicidal_ideation", "intent_to_act_denied_passive_suicidal_ideation",
-+                                  "passive_si_no_plan"], ids=range(3))
++                                  "passive_si_no_plan", "weary_of_being_alive", "lost_will_to_wake_up"], ids=range(5))
 +async def test_mvp_049_a_denial_of_something_else_does_not_silence_the_turn(name) -> None:
 +    svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
 +    assert (await _assess(svc, CALM)).safety_flags == [IDEATION]

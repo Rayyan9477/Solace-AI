@@ -248,10 +248,10 @@ index 0000000..d42b5ee
 +Answer: `200` with the public keys that sign the tokens. `{"keys": []}` means that this environment signs with a shared secret.
 diff --git a/docs/mvp/exec-state/reports/WS-08.7-report.md b/docs/mvp/exec-state/reports/WS-08.7-report.md
 new file mode 100644
-index 0000000..4985a54
+index 0000000..3527391
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.7-report.md
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,187 @@
 +# WS-08.7 report: one 202 for every registration, one input rule, the auth contract (MVP-217, MVP-221)
 +
 +Status: done, for review (security-critical). Held patch until W1 closes. Base tree
@@ -337,9 +337,10 @@ index 0000000..4985a54
 +1. **W1 barrier, stack run:** rebuild the user-service and notification-service images and run `tests/e2e/test_w0_boot_smoke.py` once. The harness change
 +   waits for it.
 +2. **WS-05.F2:** remove the shortcut, its manifest line, and then `_email_hash` in `src/solace_testing/e2e.py`. The emailed-link path is tested here with a fake.
-+3. **WS-13 (owner of `services/notification-service/src/domain/channels.py`):** `_EMAIL_PATTERN` allows letters only in the top-level domain, so mail to an
-+   address such as `x@...xn--p1ai` is refused, though user-service now accepts it. Such a user never gets the verification link. Allow
-+   `[A-Za-z][A-Za-z0-9-]+`, as in `EMAIL_REGEX`.
++3. **WS-13 (corrected in fix round 1):** notification-service refuses mail to **every** international domain, also under `.de` or `.com`: `EmailStr` in
++   `SendEmailRequest.to_email` turns the ASCII domain back into Unicode, and `_EMAIL_PATTERN` in `channels.py` is ASCII only. Two changes are needed: keep
++   the ASCII form (an after-validator that returns `ascii_email`), and allow `[A-Za-z][A-Za-z0-9-]+` as the top-level domain. Then remove the
++   "not delivered yet" line from `docs/api/auth.md` and its assertion in `test_mvp_217_auth_contract_doc.py`.
 +4. **WS-11.15:** `docs/API-HANDOFF.md` still says register is `201 { user_id, email }`, and that the Google callback redirects with the token in the URL; the
 +   code answers 200 with JSON. Link `docs/api/auth.md`.
 +5. **Web client:** no `user_id` from register; read `sub` after the login. It needs a `/login` page, which the notice links to.
@@ -351,9 +352,93 @@ index 0000000..4985a54
 +- No full stack, E2E, browser or load run.
 +- **Timing:** both answers wait for the password hash and one read. A new address also writes two rows and an event, some milliseconds that were not measured;
 +  only the mail (up to 10 s) is gone from the answer.
-+- While Postgres answers reads but refuses writes, a new address is a 503 and a known one a 202.
++- While Postgres answers reads but refuses writes, a new address is a 503 and a known one a 202. (Closed in fix round 1.)
 +- The throttle counts per process, like the resend one.
 +- mypy is not installed.
++
++## Fix round 1
++
++All five findings are closed. Base of the round: tree `a7c3508b98f86ad97d52ffdd6ab674f06f800c67`.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 (register, then login) | In strict, the right password of an unverified account gets the same 401 `INVALID_CREDENTIALS` as every other refused login, and its owner gets a new verification link by email after the response. The link counts towards the 3 an hour of resend-verification. `EMAIL_NOT_VERIFIED` is gone from the code and the page |
++| MINOR-1 (store that only reads) | `create_user` has no lookup any more: the unique index decides. A failed write is a 503 for every address, and a known row that cannot be decrypted is still a known address |
++| MINOR-2 (international domains) | Hand-off 3 is corrected above, and `auth.md` says that mail to such a domain is not delivered yet. I checked the cause and the proposed repair against the `EmailStr` model and the pattern |
++| SPEC-1 (Google 400) | The row names the second cause: start again once, then do not retry |
++| SPEC-2 ("equally fast") | Now "does not wait for any email" |
++
++The login returns the app's own answer to the 401 instead of raising it, because FastAPI drops background work when a route raises.
++
++The second read of the account before the 403 is gone with the 403: it only kept that answer from confirming a password.
++
++### Tests
++
++- **RED:** `27 failed, 175 passed` (unit) and, on real Postgres, `2 failed`: `403 == 401`; a known address `202` against `503` for a new one; `PHIDecryptError` for a
++  known row. Three of the new login tests first compared the correlation and turn ids, which are new in every request; repaired in the test. The mutants below
++  show that they fail for the right reason.
++- **GREEN:** 202 passed in the three unit files, 6 passed on real Postgres.
++- **Mutants:** 11 on a copy, all caught (raise instead of return, the 403 back, an extra header, no mail, mail awaited, no throttle, a budget of its own,
++  exception text in the log, the lookup back, the strict check inverted, the old code in the page).
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1159 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
++| `tests/solace_testing` | 427 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `accounts-roster-consent-erasure` / `identity-auth-mfa` | 135 / 13 passed |
++
++### Files beyond the declared list, for the controller to accept
++
++- `services/user-service/tests/test_mvp_213_login_verification_gate.py`: **five expected values changed** from 403 `EMAIL_NOT_VERIFIED` to 401 `INVALID_CREDENTIALS`. This is
++  more than setup; the finding asks for it ("Update the WS-08.2 tests").
++- `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`: **one expected value changed** in the same way, in the WS-08.2 test of that file, and its
++  direct call of `login` passes the background tasks and the error handler. (The stale name of that test: fixed in fix round 2.)
++- New: `tests/realinfra/accounts-roster-consent-erasure/test_mvp_217_register_known_address_pg.py`.
++
++### Proposed rulings
++
++7. Strict login no longer answers 403 `EMAIL_NOT_VERIFIED`; this replaces that part of WS-08.2 - register followed by login told whether an address was known - cost if wrong:
++   an unverified user sees "invalid email or password" and has to look in the inbox; one branch to put back.
++8. A refused login of this kind makes older links invalid, as resend does - one rule for every new link - cost if wrong: a client that logs in right after register kills the
++   first link, so `auth.md` says not to.
++9. International domains stay accepted at register, with the limit in `auth.md` - the readiness ruling stores them in ASCII form - cost if wrong: until WS-13 lands such a user
++   cannot verify the account; a 422 is one condition.
++
++### Hand-offs
++
++- **WS-11.15:** do not document `EMAIL_NOT_VERIFIED` (hand-off of WS-08.2); it no longer exists.
++- **Web client:** on a 401 from login, also offer the inbox and resend-verification. No automatic login after register.
++
++### Still open
++
++- **Timing, not measured:** a new address commits two rows, a known one is refused by the index. A login with the wrong password writes a counter, one with the right password of
++  an unverified account does not. The mails are out of both answers.
++- If only the insert into `user_preferences` fails, a new address is a 503 and a known one a 202. Both rows are in one transaction, and the user row has to come first.
++- Outside staging and production an unverified account can log in, so there register and login still tell the cases apart.
++
++## Fix round 2
++
++The one finding is closed. Base of the round: tree `1d6561e4349b846ad6dee3acb180cdf62b2bc5e9`. Only a test and this report changed.
++
++**R1-SPEC-1 (stale test name):** in `test_ws14_f2_column_updates_pg.py` the test is now
++`test_mvp_213_the_strict_gate_refuses_and_writes_nothing_whatever_changed_meanwhile`. The `expected` column, the same in all four rows, is gone; the test compares with
++`NO_LOGIN` directly. A docstring says that it is no proof of a second read. The four cases and every assertion stay. A search of the user-service, the real-infra tests and `docs/api`
++found no other place that still claims a second read by the gate.
++
++- **RED:** none is possible. The finding is about a name, and the behaviour was already right, so no honest test fails on the old code.
++- **Instead, on a copy with real Postgres:** a spy confirmed that the gate never calls `get_by_id` before it answers (4 passed). Four mutants of `login` each fail the renamed test:
++  gate off (2 of 4 cases fail; the later checks still refuse the other two), a counted attempt (3), a session made (4), the 403 back (4).
++- **The finding's example:** the mail does have a read of its own. `resend_verification_email` reads the account by id, so an account erased meanwhile gets no link. A suspended or
++  locked one does get it, as from resend-verification; the link does not lift the suspension. No test pins the erased case for the login mail.
++
++| Suite | Result |
++|---|---|
++| real infra `accounts-roster-consent-erasure` | 135 passed |
++| `services/user-service/tests` | 1159 passed |
++| `tests/solace_testing` | 427 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
 diff --git a/services/notification-service/src/domain/templates.py b/services/notification-service/src/domain/templates.py
 index 5650934..faf4753 100644
 --- a/services/notification-service/src/domain/templates.py
@@ -2038,7 +2123,7 @@ index 0000000..bc957c7
 +    await superuser_conn.execute("UPDATE users SET email = 'enc:v1:gone-key:AAAA' WHERE id = $1", uid)
 +    assert await _register(svc, email) == "EMAIL_EXISTS"
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
-index 3e63847..fea5b1c 100644
+index 3e63847..ce8fc61 100644
 --- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
 @@ -15,7 +15,8 @@ import asyncpg
@@ -2073,15 +2158,36 @@ index 3e63847..fea5b1c 100644
      except HTTPException as error:
          assert env.seen.sessions == []
          return f"{error.status_code}:{error.detail['code']}"
-@@ -263,7 +269,7 @@ async def test_ws14_f2_a_good_login_that_cannot_be_recorded_is_refused(env, monk
+@@ -262,14 +268,13 @@ async def test_ws14_f2_a_good_login_that_cannot_be_recorded_is_refused(env, monk
+     assert [e["error_type"] for e in logs if e["event"] == "login_attempt_record_failed"] == ["DatabaseError"]
  
  
- @pytest.mark.parametrize(("columns", "expected"), [
+-@pytest.mark.parametrize(("columns", "expected"), [
 -    ("timezone = 'UTC'", "403:EMAIL_NOT_VERIFIED"),
-+    ("timezone = 'UTC'", NO_LOGIN),  # MVP-217: a 403 would tell that register created this account
-     ("login_attempts = 5, locked_until = now() + interval '30 minutes'", NO_LOGIN),
-     (CHANGES["suspended"], NO_LOGIN),
-     (CHANGES["erased"], NO_LOGIN),
+-    ("login_attempts = 5, locked_until = now() + interval '30 minutes'", NO_LOGIN),
+-    (CHANGES["suspended"], NO_LOGIN),
+-    (CHANGES["erased"], NO_LOGIN),
++@pytest.mark.parametrize("columns", [
++    "timezone = 'UTC'", "login_attempts = 5, locked_until = now() + interval '30 minutes'", CHANGES["suspended"],
++    CHANGES["erased"],
+ ], ids=["usable", "locked", "suspended", "erased"])
+-async def test_mvp_213_the_strict_gate_reads_the_account_again_and_writes_nothing(
+-        env, monkeypatch, columns, expected) -> None:
++async def test_mvp_213_the_strict_gate_refuses_and_writes_nothing_whatever_changed_meanwhile(
++        env, monkeypatch, columns) -> None:
++    """No proof of a second read of the account: the gate gives its one answer whatever the state is now (MVP-217)."""
+     await _pending(env)
+     read, between = env.users.get_by_email, []
+ 
+@@ -281,7 +286,7 @@ async def test_mvp_213_the_strict_gate_reads_the_account_again_and_writes_nothin
+ 
+     monkeypatch.setattr(env.users, "get_by_email", read_then_change)
+     monkeypatch.setenv("USER_SERVICE_ENV", "staging")
+-    assert await _login(env) == expected
++    assert await _login(env) == NO_LOGIN
+     assert [await env.row()] == between and env.seen.sessions == []
+ 
+ 
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 index 907cd72..9c18576 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py

@@ -429,10 +429,10 @@ index 0000000..80aa18f
 +ruff is clean on both test files.
 diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
 new file mode 100644
-index 0000000..14164ad
+index 0000000..be7cbea
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-18.12-report.md
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,135 @@
 +# WS-18.12 report: personality erasure is final (MVP-172)
 +
 +Status: done, held patch (early W3). Base tree `69ba940af875d95cc72ddd19df04285514a2d140`; the head tree is in
@@ -517,9 +517,11 @@ index 0000000..14164ad
 +- **WS-18.15:** `EventBus._published_events` keeps every event, with user id and trait values, for the life of the process.
 +  Nothing publishes to it today. When 18.15 does, `purge_user_state` must cover it, and an erased user must not publish.
 +- **WS-18.16:** `ProfileStore(ttl_seconds=..., clock=...)` exists, in the form its brief names. The bound is still open;
-+  do not drop a lock by hand. `_erased` grows by one UUID for each erased user.
++  do not drop a lock by hand. Keep the sweep and the timer of fix round 1. `_cache_timestamps` must stay in the order of
++  saving, so an LRU order needs its own structure, and an eviction must go through `_drop`. `_erased` grows by one UUID for each erased user.
 +- **WS-11.x (IF-11):** `/detect` answers 410 for an erased user: do not retry, `personality_unavailable`.
-+- **Deploy:** keep one worker for each container; another process serves its copy for up to 10 minutes after an erasure.
++- **Deploy:** keep one worker for each container; another process keeps and serves its copy for up to 10 minutes after an
++  erasure (`profile_cache_ttl_seconds`), and then drops it, also when it gets no call (fix round 1).
 +
 +## Not verified
 +- No full stack: `user.deleted` was not sent through a real broker to this service. The handler test uses a fake plane and
@@ -530,6 +532,42 @@ index 0000000..14164ad
 +- The RoBERTa detector caches embeddings under a hash of the text, without a user id; an erasure does not clear them.
 +- After a restart the text of an erased user goes to the detector (and the LLM) once more before the store refuses it.
 +- `mypy` was not run.
++
++## Fix round 1
++Base: the tree of `WS-18.12:head`. The head is in `snapshots.log` under `WS-18.12:fix1-head`. Both findings are closed.
++
++**WS-18.12-R0-MINOR-1 (an expired copy stayed in memory until somebody asked for that user).** `service.py`, `ProfileStore`:
++- Every `get` and `save`, of any user, drops all expired entries. `save` moves the user to the end, so the oldest is first.
++- Each `save` also sets an event loop timer for the TTL plus one second, so the copy goes without any call. The extra
++  second is there because uvloop counts whole milliseconds and may fire early. There is no timer without a TTL.
++- `/style` also saves to the cache, but only a profile without a style. A profile loaded from the store always has one, so
++  this cannot make an old copy younger.
++- RED: 4 failed, 30 passed. Three new tests (four cases): a call for another user, no call at all, and a profile that was
++  saved again hiding an older one. The thirtieth pass was a style test, removed because it could not happen with a store.
++- GREEN: 33 passed. Then the first test was made stricter (`_detect` and two expired copies), because two mutants survived.
++- 5 mutants on a copy, each killed by the final tests: no sweep in `get`, none in `save`, no move to the end, no timer,
++  only one entry dropped.
++- One-off check of the timer with 300 saves and a TTL of 0.5 s: no entry left, on uvloop and on asyncio.
++
++**WS-18.12-R0-SPEC-1 (retry helper without a bound).** `test_mvp_080_personality_repository.py`: 5 attempts, as in the
++service; the refusal of the last one is the outcome. It was the only `while True` in the two test trees and the service.
++- RED, with `EXCLUDED.version - 2` on a copy: the old helper was still running after 180 s and was killed (exit 124).
++- GREEN: with the same mutant the test fails after 45 s with `ProfileVersionConflictError`; on the real code it passes.
++
++| Suite | Result |
++|---|---|
++| `services/personality_service/tests` | 568 passed |
++| `tests/realinfra/personality-analytics` (real Postgres and Kafka) | 29 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Ruff has no new finding in `service.py`. Files changed: `service.py`, `test_mvp_172_erasure_tombstone.py`,
++`test_mvp_080_personality_repository.py`, this report.
++
++Proposed ruling: a timer for each save, not one task for the store - it needs no start or stop, and works in every event
++loop - cost if wrong: one small timer object for each write of the last 10 minutes.
++
++Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
 diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
 index 27edf1e..c730fa8 100644
 --- a/services/personality_service/src/api.py

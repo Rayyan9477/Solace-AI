@@ -941,30 +941,38 @@ index bc609d5..4fb1515 100644
  # through a published port). postgres-ca.crt goes to every database client, server.crt and
  # server.key to postgres only. Postgres starts through scripts/db/pg_tls_entrypoint.sh with
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 02c763c..4dec82b 100644
+index 02c763c..4bc7d7a 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -44,6 +44,19 @@ Hofstede-dimensional adaptation (individualism, power distance,
+@@ -44,6 +44,27 @@ Hofstede-dimensional adaptation (individualism, power distance,
  uncertainty avoidance, masculinity-femininity) was specified in the
  design but not implemented. Style adaptation is currently OCEAN-only.
  
-+### 1.6 Crisis resources exist for one locale (D-29)
++### 1.6 Everybody is shown the US crisis resources (D-29)
 +
-+Crisis resources are a versioned registry with one entry per locale
-+(`src/solace_clinical/resources.py`). Only en-US is populated. A user
-+with any other or an unknown locale sees a generic fallback: call the
-+local emergency number, and the Find A Helpline directory. Each time,
-+`solace_crisis_resources_fallback_total` goes up and a warning is
-+logged, without user data; no alert rule reads the counter yet. A user
-+without a locale gets the en-US resources. A country is added with
-+clinician-verified resources before its users join. Whether to admit a
-+user from another country is a decision of the operator for the pilot
-+cohort (D-31). The texts still need the clinician's sign-off.
++Every user, whatever their country or locale, is shown the US resources
++(988, 741741, 911): by the safety service, by the orchestrator, by the
++therapy service and in the reply to a message that the rate limit refuses.
++These numbers do not work in most other countries.
++
++A registry with one entry per locale exists
++(`src/solace_clinical/resources.py`). Only en-US is populated. For any
++other locale it has a generic fallback: call the local emergency number,
++and the Find A Helpline directory. But no reply passes a user's locale yet,
++so nobody sees that fallback, and its counter
++`solace_crisis_resources_fallback_total` stays at zero. A zero does not
++mean that every user is in the US. The locale arrives with WS-07.12,
++WS-08.21, WS-11.21, WS-14.22 and WS-15.23.
++
++**Do not admit a user from outside the US before those tasks are done**,
++also not into the pilot cohort (D-31). A country is then added with
++clinician-verified resources before its users join. The US texts and the
++fallback still need the clinician's sign-off.
 +
  ---
  
  ## 2. Modality and feature scope
-@@ -74,15 +87,31 @@ Program enrollment ($99/yr) the team chose to defer.
+@@ -74,15 +95,31 @@ Program enrollment ($99/yr) the team chose to defer.
  ### 3.1 Single-VPS docker-compose deployment
  
  Production on Hetzner CX32 (cheapest tier per user direction). No
@@ -1004,7 +1012,7 @@ index 02c763c..4dec82b 100644
  ### 3.3 No mTLS between services
  
 diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
-index 3c604bb..6edd0cd 100644
+index 3c604bb..770efa2 100644
 --- a/docs/STAGING-BRINGUP.md
 +++ b/docs/STAGING-BRINGUP.md
 @@ -5,7 +5,7 @@ Purpose: stand up the full Solace-AI stack on a staging host so the infra-gated
@@ -1012,11 +1020,11 @@ index 3c604bb..6edd0cd 100644
  
  Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.yml` +
 -`docker-compose.prod.yml`, the required-secret guards, and `scripts/generate_jwt_keys.py`.
-+`docker-compose.prod.yml`, the required-secret guards, the SOPS render (D-07) and `scripts/generate_jwt_keys.py`.
++`docker-compose.prod.yml`, the required-secret guards and the SOPS render (D-07).
  
  ---
  
-@@ -14,109 +14,93 @@ Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.y
+@@ -14,109 +14,92 @@ Grounded in the B.1/B.2 work: repo-root Docker build contexts, `docker-compose.y
  - The repo checked out. ~8 GB RAM free (personality/diagnosis/orchestrator are the heavy ones).
  - Outbound network for base images + Python wheels on first build.
  
@@ -1130,10 +1138,9 @@ index 3c604bb..6edd0cd 100644
 -# add its output to .env.prod, and set AUTH_ALGORITHM=RS256 (AUTH_PUBLIC_KEYS_JSON on all
 -# services; AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID only on user-service).
 -```
-+The default is HS256 and works out of the box. For RS256, run `python scripts/generate_jwt_keys.py --kid staging-2026-07`
-+on the operator's workstation. It prints the private key, so clear the terminal afterwards. `AUTH_PRIVATE_KEY_PEM` is a
-+secret and goes into the SOPS file; `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH_PUBLIC_KEYS_JSON` go into the
-+settings file.
++The default is HS256 and works out of the box. For RS256, use `new_jwt_key` of `docs/runbooks/secrets.md` ("Rotate a
++secret") on the operator's workstation. It puts the secret `AUTH_PRIVATE_KEY_PEM` into the SOPS file and shows the three
++lines for the settings file: `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH_PUBLIC_KEYS_JSON`.
  
  ## 3. Build + start the stack
 +In a root shell, in the repository root:
@@ -1194,7 +1201,7 @@ index 3c604bb..6edd0cd 100644
  ```
  
  ## 6. Hand back to me — what I then drive (Stage 3)
-@@ -130,7 +114,7 @@ Once the stack is green, tell me and I will:
+@@ -130,7 +113,7 @@ Once the stack is green, tell me and I will:
  
  ## Known gotchas
  - **Daemon must be up** — earlier work hit `npipe ... dockerDesktopLinuxEngine` when Docker Desktop wasn't running.
@@ -1206,10 +1213,10 @@ index 3c604bb..6edd0cd 100644
  - CI/CD container images can be built/pulled via GitHub Container Registry (`ghcr.io/${OWNER}/solace-<service>`) using `.github/workflows/cd.yml`.
 diff --git a/docs/mvp/exec-state/reports/WS-03.8-report.md b/docs/mvp/exec-state/reports/WS-03.8-report.md
 new file mode 100644
-index 0000000..12caca4
+index 0000000..9fc087e
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.8-report.md
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,168 @@
 +# WS-03.8 report: strict secrets from SOPS + age, rendered into tmpfs files, and a token-free deploy (MVP-348, MVP-352)
 +
 +Base tree `4d6ff060f2a3622bdc6e00cd0319a5edd1017720`. Head: the `WS-03.8:head` checkpoint. No AWS account, no real key, no
@@ -1330,7 +1337,7 @@ index 0000000..12caca4
 +- **WS-09.11:** when `AUDIT_HMAC_RETIRED_KEYS_JSON` is read, change the `AUDIT_HMAC_KEY` row of the table "Rotate a secret".
 +- **WS-04.11:** `SECRET_READER_UIDS["alertmanager"] == 65534`.
 +- **Owner of `scripts/generate_jwt_keys.py` and `.dockerignore`:** their comments still say `.env.prod`. The script prints the private
-+  key; before the RS256 cut-over it should write it into the SOPS file.
++  key, so no runbook uses it any more (fix round 1): `new_jwt_key` in the secrets runbook writes it into the SOPS file.
 +- **WS-04 or WS-12:** no alert rule reads `solace_crisis_resources_fallback_total` (KNOWN-LIMITATIONS 1.6 says so).
 +- Done here: `handoffs.md` lines 225, 233, 296, 344 (as pre-start checks), 558, 779, 786 and 787.
 +
@@ -1340,6 +1347,44 @@ index 0000000..12caca4
 +- The strict stack as a whole on rendered files (first hand-off).
 +- `sops edit` in an editor, and the tools on macOS, Windows or arm64. The image is for Linux on amd64.
 +- In this VM the image was built on the stand-in base of the build shim, not on the pinned base itself.
++
++## Fix round 1
++
++Base tree `012d349be6587ec4667f104dbf586dedf3fbba53`. Head: the `WS-03.8:fix1-head` checkpoint. All five findings are fixed; none is disputed.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1 | KNOWN-LIMITATIONS 1.6 says what users see today: everybody gets the US resources; no reply passes a locale; the fallback is never shown and its counter stays at zero; nobody outside the US before WS-07.12, 08.21, 11.21, 14.22 and 15.23. |
++| SPEC-2 | The rotation table names every secret of the file (the two retired-key lists too). `new_jwt_key` makes a new RS256 key: the private key goes straight into the SOPS file, the public lines are shown. STAGING-BRINGUP 2 uses it, so no document prints a private key. |
++| SPEC-3 | "Renew the Postgres certificate" in secrets.md is its own command, without a key. It stops when nothing was rendered. |
++| SECRETS-1 | 6.3 uses `--mount` for the key file. 6.2 is one block: history off, a line that says when to paste, the key is read before anything is written, echo comes back in every case, and the block says whether the key is in place. The key directory goes away after the render. |
++| SECRETS-2 | The shipment compares the encrypted file inside the tree with the one that was checked, and the upload is part of the same `&&` chain. Before, the upload ran after a failed check too and could send an old zip. |
++
++New tests are in `test_mvp_352`. They run the commands as the documents have them: 6.2 in an interactive bash on a real terminal, 6.3 and
++the renewal with the real image, the shipment in a throwaway git repository with a stub `aws`. In the existing tests the setup follows
++the new commands: two steps and the mount option in the order test, the fourth rotation block in `test_mvp_348`.
++
++- RED on the old documents: 18 failed and 1 error, 31 passed. Among them: `key.txt` left as a directory, and an upload with a stale tree, a plaintext
++  value, no file and a failed check. `test_no_reply_passes_a_users_locale_yet` was green from the start: it guards the statement.
++- 15 mutations on a copy: all killed, control green.
++- By hand on a real tmpfs with a throwaway key: 6.2, 6.3 (28 files), destroy, renew, then 6.3 without the key: refused, no directory left,
++  28 files kept.
++
++@@RESULTS@@
++
++Rulings (proposed):
++1. **The RS256 key is made inside the runbook's shell, not with `scripts/generate_jwt_keys.py`.** - The script prints the private key, and the tools
++   image cannot import it. - Cost if wrong: ten lines of a runbook.
++2. **A tree whose encrypted file differs from the checked one is never shipped, also not for a rollback.** - It would bring revoked values
++   back. - Cost if wrong: a rollback needs a new checkpoint with the old code and the current file.
++
++Hand-offs:
++- **WS-11.21, and WS-15.23 after it:** `test_mvp_352::test_no_reply_passes_a_users_locale_yet` fails as soon as the orchestrator, the safety
++  service, the therapy service or the 429 body reads a user's locale. Rewrite KNOWN-LIMITATIONS 1.6 and both tests in that task. No held patch
++  trips it today.
++- **Strict smoke (first hand-off above):** unchanged.
++
++Not verified: Session Manager itself (the terminal test uses a local terminal), and the shipment block in Git Bash on Windows.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 67da2fc..a8d7ec5 100644
 --- a/docs/runbooks/alerting.md
@@ -1367,7 +1412,7 @@ index 67da2fc..a8d7ec5 100644
  **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
  
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 3de7236..c030caf 100644
+index 3de7236..78cddb7 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -1,7 +1,7 @@
@@ -1391,7 +1436,7 @@ index 3de7236..c030caf 100644
  
  ## Dev: your own generated secrets (optional)
  
-@@ -77,6 +77,213 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
+@@ -77,6 +77,250 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
  replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
  locked out: the Postgres roles keep the passwords of the first start, and stored data keeps its old key.
  
@@ -1495,9 +1540,24 @@ index 3de7236..c030caf 100644
 +
 +- **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
 +  purpose. Repeat the key, the render and the start.
-+- The Postgres certificate is valid for 365 days. To renew it, run the render command of DEPLOY.md once with
-+  `python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres --force` in place of the render, then
-+  `up -d --force-recreate`. A reboot makes new ones anyway.
++- The Postgres certificate is valid for 365 days: [Renew the Postgres certificate](#renew-the-postgres-certificate).
++
++### Renew the Postgres certificate
++
++On the host, as root, with the tools image of DEPLOY.md, section 6.1. This needs no age key, so do not put one on the host.
++A render after a reboot makes a new certificate anyway.
++
++```bash
++cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
++  -v /opt/solace:/src:ro --mount type=bind,src=/run/secrets,dst=/run/secrets \
++  solace/sops-tools sh -euc '
++    test -d /run/secrets/staging
++    python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres --force
++    chmod 0400 /run/secrets/staging/server.key
++  '
++```
++
++It makes a new CA too, so recreate the whole stack afterwards (DEPLOY.md, section 6.5).
 +
 +### Rotate a secret
 +
@@ -1522,14 +1582,36 @@ index 3de7236..c030caf 100644
 +new_value REDIS_PASSWORD
 +```
 +
++The key that signs the user tokens, only when the settings file says `AUTH_ALGORITHM=RS256`. The private key goes straight
++into the file. The three lines that are shown are public; they belong in the settings file, as the table says. The id must
++be a new one each time.
++
++```bash
++new_jwt_key() {
++  python -c 'import json, sys
++from cryptography.hazmat.primitives.asymmetric import rsa
++from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
++key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
++private = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
++print(json.dumps(private.replace("\n", "\\n")))
++settings = {"AUTH_ALGORITHM": "RS256", "AUTH_ACTIVE_KID": sys.argv[1], "AUTH_PUBLIC_KEYS_JSON": json.dumps({sys.argv[1]: public})}
++for name, value in settings.items():
++    print(name, value, sep="=", file=sys.stderr)' "$1" \
++    | sops set --value-stdin "$FILE" '["AUTH_PRIVATE_KEY_PEM"]'
++}
++new_jwt_key staging-2
++```
++
 +| Secret | How | What happens |
 +|---|---|---|
 +| `REDIS_PASSWORD`, `WEAVIATE_API_KEY`, `GRAFANA_ADMIN_PASSWORD` | `new_value` | Nothing else to do. |
 +| `AUTH_SECRET_KEY` | `new_value` | Every user has to log in again. |
 +| `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `BASIC_AUTH_HASH`, `ALERTMANAGER_SMTP_PASSWORD`, `SMS_AUTH_TOKEN`, `GOOGLE_OAUTH_CLIENT_SECRET` | `type_secret` | Never `new_value`: a wrong SMTP login stops every crisis page. Send a test mail afterwards. |
++| `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | With RS256 only. In `/etc/solace/staging.env` set `AUTH_ACTIVE_KID` to the new id and add the new public key to `AUTH_PUBLIC_KEYS_JSON`; take the old id out when the old tokens have expired. **After a compromise take it out at once**: while it is there, whoever has the old key can sign in as any user. Every user then has to log in again. |
 +| `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
-+| `ENCRYPTION_MASTER_KEY` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
-+| `AUDIT_HMAC_KEY` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
++| `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
++| `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
 +| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
 +
 +The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
@@ -1548,7 +1630,7 @@ index 3de7236..c030caf 100644
 +
 +Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
 +
-+Finish every rotation with `--check`, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
++Finish every rotation with `--check`, a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
 +stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
 +
 +### Database passwords
@@ -1595,7 +1677,7 @@ index 3de7236..c030caf 100644
 +1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
 +2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
 +   issued ones at their providers.
-+3. Ship, render with the new key and start the stack.
++3. Make a new checkpoint, ship it, render with the new key and start the stack.
 +4. The owner decides about the values that cannot change, and whether the leak must be reported.
 +5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
 +   files that others already have stay readable with the leaked key; that is why step 2 is not optional.
@@ -1606,10 +1688,10 @@ index 3de7236..c030caf 100644
  
  Old `.env` files hold live provider keys. The scan prints names, never a value.
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 7b6e7d8..9eb4e2d 100644
+index 7b6e7d8..6628ec3 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -385,27 +385,133 @@ missing, a step failed (for example a tool whose checksum did not match): read
+@@ -385,27 +385,146 @@ missing, a step failed (for example a tool whose checksum did not match): read
  `/var/log/cloud-init-output.log` and do not use the host. `/run/secrets` is a root-only tmpfs, so it is
  empty after every boot.
  
@@ -1625,14 +1707,18 @@ index 7b6e7d8..9eb4e2d 100644
 +
 +```bash
 +TREE=<TREE_ID>
-+python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml \
-+  && git cat-file -e "$TREE:deploy/secrets/staging.sops.yaml" \
-+  && git archive --format=zip -o "/tmp/$TREE.zip" "$TREE" \
-+  && sha256sum "/tmp/$TREE.zip"     # note the checksum; the host compares it
++FILE=deploy/secrets/staging.sops.yaml
 +BUCKET=$(aws cloudformation describe-stacks --stack-name solace-staging --profile "$PROFILE" --region us-east-1 \
 +  --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucketName'].OutputValue" --output text)
-+aws s3 cp "/tmp/$TREE.zip" "s3://$BUCKET/artifacts/$TREE.zip" --profile "$PROFILE" --region us-east-1
++python -m deploy.render_secrets --check --env staging --sops-file "$FILE" \
++  && git archive "$TREE" "$FILE" | tar -xOf - | cmp - "$FILE" \
++  && git archive --format=zip -o "/tmp/$TREE.zip" "$TREE" \
++  && sha256sum "/tmp/$TREE.zip" \
++  && aws s3 cp "/tmp/$TREE.zip" "s3://$BUCKET/artifacts/$TREE.zip" --profile "$PROFILE" --region us-east-1
 +```
++Note the checksum; the host compares it. When a step fails, nothing is uploaded. `cmp` compares the encrypted file in the
++tree with the one that was just checked: a difference means that the checkpoint is older than the last change of a secret.
++Make a new checkpoint and ship that one; the old tree would bring back values that you may have revoked.
 +
 +On the host, in the session of section 4, as root (`sudo -i`; everything from here on needs it). The instance role may
 +read `artifacts/`. Whoever holds the deployer's keys can write to the bucket, so compare the checksum with the one that
@@ -1692,13 +1778,21 @@ index 7b6e7d8..9eb4e2d 100644
 +Expected: the error `InvalidDocument` (nobody has set preferences, so nothing is recorded), or a document in which
 +`s3BucketName` and `cloudWatchLogGroupName` are empty. **Otherwise stop**: the key would end up in that log.
 +
-+Then, in the session on the host, run these three lines **one at a time**. The second one waits: paste the content of the
-+environment's private key file, press Enter and then Ctrl-D. Nothing is shown.
++Then, in the session on the host, run this block. **Paste the key only after the line `Paste the key` has appeared**: the
++content of the environment's private key file, then Enter, then Ctrl-D. Nothing is shown.
 +
 +```bash
-+install -d -m 0700 /run/solace-age
-+( umask 077; stty -echo; cat > /run/solace-age/key.txt; stty echo )
-+chmod 0400 /run/solace-age/key.txt
++unset HISTFILE     # from here on this shell saves no history
++(
++  umask 077
++  trap 'stty echo' EXIT
++  stty -echo || exit 1
++  echo 'Paste the key, then press Enter and Ctrl-D:'
++  key=$(cat)       # read it first: when the file cannot be written, the paste does not land at the prompt
++  [ -n "$key" ] && rm -rf /run/solace-age && install -d -m 0700 /run/solace-age \
++    && printf '%s\n' "$key" > /run/solace-age/key.txt && chmod 0400 /run/solace-age/key.txt \
++    && echo 'The key is in place.' || echo 'The key was NOT stored. Find out why before you paste it again.'
++)
 +```
 +`/run` is in memory. Never send the key through `ssm send-command`, whose parameters are kept in the command history,
 +through S3, or as a file on a disk.
@@ -1708,18 +1802,19 @@ index 7b6e7d8..9eb4e2d 100644
 +```bash
 +cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
 +  -v /opt/solace:/src:ro --mount type=bind,src=/run/secrets,dst=/run/secrets \
-+  -v /run/solace-age/key.txt:/run/age/key.txt:ro -e SOPS_AGE_KEY_FILE=/run/age/key.txt \
++  --mount type=bind,src=/run/solace-age/key.txt,dst=/run/age/key.txt,readonly -e SOPS_AGE_KEY_FILE=/run/age/key.txt \
 +  solace/sops-tools sh -euc '
 +    python -m deploy.render_secrets --env staging --sops-file deploy/secrets/staging.sops.yaml --out /run/secrets/staging
 +    [ -e /run/secrets/staging/server.key ] || python -m scripts.db.gen_certs --out /run/secrets/staging --san postgres
 +    chmod 0400 /run/secrets/staging/server.key
 +  '
 +```
-+It prints names only. If it fails, the files of the last render are unchanged; the message names the problem. When it
-+has worked, or when you give up, destroy the key file:
++It prints names only. If it fails, the files of the last render are unchanged; the message names the problem. `bind source
++path does not exist` for `key.txt` means that the key is not on the host: go back to 6.2. (Keep `--mount` for that file:
++with `-v`, docker would create a directory in its place.) When it has worked, or when you give up, destroy the key file:
 +
 +```bash
-+shred -u /run/solace-age/key.txt
++shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
 +```
 +
 +### 6.4 Before the first start
@@ -1824,10 +1919,10 @@ index 0252129..76c813d 100644
      directory next to it (one file per secret; no TLS files, which only database clients and postgres mount).
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
 new file mode 100644
-index 0000000..d5a4bbf
+index 0000000..183f6fc
 --- /dev/null
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,800 @@
 +"""MVP-348 (D-07: SOPS + age): strict secrets come from the environment's SOPS file into one root-only 0400 file per
 +secret on a tmpfs, owned by the uid that reads it; any decrypt problem fails closed; no value is printed or kept."""
 +import dataclasses
@@ -1842,6 +1937,7 @@ index 0000000..d5a4bbf
 +import textwrap
 +from pathlib import Path
 +
++import jwt
 +import pytest
 +import yaml
 +
@@ -1867,6 +1963,7 @@ index 0000000..d5a4bbf
 +    main,
 +    render,
 +)
++from solace_security.keys import KeyManager, _normalize_pem
 +from tests.deploy.conftest import REPO, _scrubbed_env
 +
 +TOOLS = json.loads((REPO / "deploy/sops/tools.json").read_text(encoding="utf-8"))
@@ -2539,12 +2636,12 @@ index 0000000..d5a4bbf
 +                       for line in supplied.splitlines())
 +    assert all(f"| type_secret {name}" in typing for name in typed)
 +    decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
-+    keep, one_value, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
++    keep, one_value, signing_key, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
 +    new_key, switch, *after = inner[len(create) - 1 + len(rotate):]
 +    script = "\n".join([
 +        "set -eu", "trap 'chmod -R a+rwX /work' EXIT", "ln -s /work/keys /keys",
 +        make_key, new_file, typing, check, f"{decrypt} > /work/first.json",
-+        keep, one_value, master, f"{decrypt} > /work/second.json",
++        keep, one_value, f"{{ {signing_key}\n}} 2> /work/public.txt", master, f"{decrypt} > /work/second.json",
 +        new_key, switch, *after, f"{decrypt} > /work/third.json",
 +        f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
 +        "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
@@ -2560,6 +2657,14 @@ index 0000000..d5a4bbf
 +    assert "ENCRYPTION_MASTER_KEY" in changed and len(changed) == 2
 +    assert json.loads(second["ENCRYPTION_RETIRED_KEYS_JSON"]) == {"k1": first["ENCRYPTION_MASTER_KEY"]}
 +    assert third == second
++    settings = dict(line.split("=", 1) for line in (tmp_path / "public.txt").read_text(encoding="utf-8").splitlines())
++    assert set(settings) == {"AUTH_ALGORITHM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON"} and settings["AUTH_ALGORITHM"] == "RS256"
++    pem = second["AUTH_PRIVATE_KEY_PEM"]                 # one line, as the format of the registry wants it
++    assert "\n" not in pem and _normalize_pem(pem).startswith("-----BEGIN PRIVATE KEY-----\n")
++    signer = KeyManager(active_kid=settings["AUTH_ACTIVE_KID"], private_pem=_normalize_pem(pem),
++                        public_keys=json.loads(settings["AUTH_PUBLIC_KEYS_JSON"]))
++    assert jwt.decode(signer.sign({"sub": "synthetic"}), signer.public_pem_for(signer.active_kid), algorithms=["RS256"])
++    assert "PRIVATE KEY" not in (tmp_path / "public.txt").read_text(encoding="utf-8")
 +    shown = res.stdout + res.stderr
 +    assert all(v not in shown for doc in (first, second) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
 +    history = list((tmp_path / "secrets/history/staging").iterdir())
@@ -2620,31 +2725,50 @@ index 0000000..d5a4bbf
 +    assert all(project.secret(s) not in logs + res.stdout + res.stderr for s in sources_)
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 new file mode 100644
-index 0000000..a7b3588
+index 0000000..a639f18
 --- /dev/null
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,460 @@
 +"""MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
 +clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
++import ast
++import os
 +import re
++import select
 +import shutil
 +import subprocess
++import sys
++import time
 +
 +import pytest
++import yaml
 +
-+from deploy.env.registry import load_registry, secret_values_for_render, sources
++from deploy.env.registry import (
++    file_secret_sources,
++    load_registry,
++    secret_values_for_render,
++    sources,
++)
 +from deploy.env.scan_env_file import main as scan
-+from tests.deploy.conftest import REPO
++from scripts.db.gen_certs import main as gen_certs
++from solace_security.rate_limit import _over_limit_body
++from tests.deploy.conftest import REPO, _scrubbed_env
 +
 +DEPLOY = (REPO / "infrastructure/aws-staging/DEPLOY.md").read_text(encoding="utf-8")
 +BRINGUP = (REPO / "docs/STAGING-BRINGUP.md").read_text(encoding="utf-8")
 +LIMITATIONS = (REPO / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
++SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
 +STRICT_FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml"
 +SETTINGS_FILE = re.compile(r"/etc/solace/(?:staging|production)\.env\b")
 +
 +
 +def _section(text, heading):
 +    return re.split(r"\n## ", text.split(f"\n## {heading}", 1)[1], maxsplit=1)[0]
++
++
++def _bash_block(text, needle):
++    found, = (b for b in re.findall(r"^```bash\n(.*?)^```$", text, re.M | re.S) if needle in b)
++    return found
 +
 +
 +def test_no_token_in_any_clone_url():
@@ -2670,15 +2794,230 @@ index 0000000..a7b3588
 +
 +def test_the_key_is_written_only_after_the_log_check_and_destroyed_after_the_render():
 +    code = _section(DEPLOY, "6.")
-+    steps = ["SSM-SessionManagerRunShell", "stty -echo", "cat > /run/solace-age/key.txt", "stty echo", "-m deploy.render_secrets",
++    steps = ["SSM-SessionManagerRunShell", "stty -echo", "$(cat)", "> /run/solace-age/key.txt", "-m deploy.render_secrets",
 +             "shred -u /run/solace-age/key.txt", "docker compose up -d --force-recreate"]
 +    at = [code.index(step) for step in steps]
 +    assert at == sorted(at)
 +    assert "send-command" in code and re.search(r"never[^.]*send-command", code, re.I | re.S)
 +    render = next(b for b in re.findall(r"^```bash\n(.*?)^```$", code, re.M | re.S) if "-m deploy.render_secrets" in b)
-+    for option in ("--rm", "--network none", "--user 0", ":/src:ro", "/run/solace-age/key.txt:/run/age/key.txt:ro",
++    for option in ("--rm", "--network none", "--user 0", ":/src:ro", "type=bind,src=/run/solace-age/key.txt,dst=/run/age/key.txt,readonly",
 +                   "type=bind,src=/run/secrets,dst=/run/secrets"):
 +        assert option in render, option
++
++
++@pytest.mark.parametrize("text", [DEPLOY, SECRETS_RUNBOOK, BRINGUP], ids=["DEPLOY", "secrets", "STAGING-BRINGUP"])
++def test_no_documented_command_can_make_docker_create_a_missing_file_as_a_directory(text):
++    # `-v` creates a missing source as a root-owned directory; `--mount type=bind` refuses it
++    for source in re.findall(r"(?:^|\s)(?:-v|--volume)[ =]\"?([^:\s\"]+):", text):
++        assert not source.startswith("/run/") and "." not in source.rsplit("/", 1)[-1], source
++
++
++# --- the operator's commands, run as they stand in the documents --------------------------------------------------
++
++KEY = "SYNTHETIC-AGE-PRIVATE-KEY-0001"
++
++
++class _Terminal:
++    """An interactive bash on a terminal of its own, as in a Session Manager session."""
++
++    def __init__(self, home):
++        master, slave = os.openpty()
++        self.history = home / "history"
++        env = _scrubbed_env() | {"HOME": str(home), "HISTFILE": str(self.history), "PS1": "READY> ", "TERM": "dumb"}
++        self._proc = subprocess.Popen(["setsid", "--ctty", "bash", "--norc", "--noprofile", "-i"], env=env, cwd=home,  # noqa: S603, S607
++                                      stdin=slave, stdout=slave, stderr=slave)
++        os.close(slave)
++        self._fd, self.shown = master, ""
++
++    def type(self, text):
++        os.write(self._fd, text.encode())
++
++    def read_until(self, pattern, timeout=20.0):
++        """What the terminal shows from here on, up to ``pattern``; False when it does not come."""
++        start, end = len(self.shown), time.monotonic() + timeout
++        while not re.search(pattern, self.shown[start:]):
++            if not select.select([self._fd], [], [], max(0.0, end - time.monotonic()))[0]:
++                return False
++            try:
++                self.shown += os.read(self._fd, 65536).decode(errors="replace").replace("\r", "")
++            except OSError:      # the shell has ended
++                return False
++        return True
++
++    def leave(self):
++        """End the shell the normal way, so that it writes its history."""
++        self.type("exit\n")
++        self.read_until("(?!)", timeout=10)
++        self._proc.wait(timeout=10)
++
++    def close(self):
++        self._proc.kill()
++        self._proc.wait(timeout=10)
++        os.close(self._fd)
++
++
++@pytest.fixture
++def terminal(tmp_path):
++    home = tmp_path / "home"
++    home.mkdir()
++    shell = _Terminal(home)
++    assert shell.read_until("READY> ")
++    yield shell
++    shell.close()
++
++
++def _key_command(run):
++    return _bash_block(_section(DEPLOY, "6."), "stty -echo").replace("/run/solace-age", f"{run}/solace-age")
++
++
++ASKS_FOR_THE_KEY = r"(?m)^Paste the key"
++needs_terminal = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("setsid") is None, reason="needs bash and setsid")
++
++
++@needs_terminal
++@pytest.mark.parametrize("state", ["fresh", "an-old-key", "a-directory-in-its-place", "nothing-can-be-written"])
++def test_a_pasted_key_never_reaches_the_prompt_the_screen_or_the_history(tmp_path, terminal, state):
++    run = tmp_path / "run"
++    target = run / "solace-age/key.txt"
++    if state == "nothing-can-be-written":
++        run.write_text("a file, so that no directory can be made below it", encoding="utf-8")
++    elif state == "a-directory-in-its-place":        # what `docker run -v` leaves when the key is not there
++        target.mkdir(parents=True)
++    elif state == "an-old-key":
++        target.parent.mkdir(parents=True)
++        target.write_text("old", encoding="utf-8")
++        target.chmod(0o400)
++    terminal.type(_key_command(run))
++    asked = terminal.read_until(ASKS_FOR_THE_KEY, timeout=10)
++    terminal.type(f"{KEY}\n")
++    time.sleep(0.5)                                   # Enter first, then Ctrl-D, as a person does
++    terminal.type("\x04")
++    terminal.read_until(r"READY> ", timeout=10)
++    assert KEY not in terminal.shown, "the key was shown"
++    terminal.type("echo visible-$((40 + 2))\n")
++    assert terminal.read_until(r"visible-42")
++    terminal.leave()
++    assert not terminal.history.exists() or KEY not in terminal.history.read_text(encoding="utf-8")
++    assert asked, "nothing told the operator when to paste"
++    assert "echo visible-$((40 + 2))" in terminal.shown, "the terminal stays blind"
++    if state == "nothing-can-be-written":
++        assert re.search(r"(?m)^The key was NOT stored", terminal.shown)
++        return
++    assert re.search(r"(?m)^The key is in place", terminal.shown)
++    assert target.read_text(encoding="utf-8") == f"{KEY}\n"
++    assert (target.stat().st_mode & 0o777, target.parent.stat().st_mode & 0o777) == (0o400, 0o700)
++
++
++@needs_terminal
++def test_a_key_that_is_pasted_too_late_is_not_kept_in_the_history(tmp_path, terminal):
++    terminal.type(_key_command(tmp_path / "run"))
++    terminal.read_until(ASKS_FOR_THE_KEY, timeout=10)
++    terminal.type("\x04")                             # Ctrl-D before the paste
++    assert terminal.read_until(r"READY> ")
++    terminal.type(f"{KEY}\n")
++    assert terminal.read_until("command not found")
++    terminal.leave()
++    assert not terminal.history.exists() or KEY not in terminal.history.read_text(encoding="utf-8")
++    assert re.search(r"(?m)^The key was NOT stored", terminal.shown)
++
++
++@needs_terminal
++def test_an_interrupted_paste_gives_the_terminal_back(tmp_path, terminal):
++    terminal.type(_key_command(tmp_path / "run"))
++    assert terminal.read_until(ASKS_FOR_THE_KEY, timeout=10)
++    terminal.type("\x03")
++    assert terminal.read_until(r"READY> ")
++    terminal.type("echo visible-$((40 + 2))\n")
++    assert terminal.read_until("visible-42")
++    assert "echo visible-$((40 + 2))" in terminal.shown
++    assert not (tmp_path / "run/solace-age/key.txt").exists()
++
++
++def _on_this_machine(command, image, base):
++    """A documented host command with its host paths under ``base`` and the test's image; its container side is unchanged."""
++    for old, new in (("cd /opt/solace ", f"cd {REPO} "), ("-v /opt/solace:", f"-v {REPO}:"), ("src=/run/", f"src={base}/"),
++                     ("/run/solace-age", f"{base}/solace-age"), ("solace/sops-tools ", f"{image} ")):
++        command = command.replace(old, new)
++    # a test directory is no mount point
++    return subprocess.run(["bash", "-c", "mountpoint() { :; }\n" + command], env=_scrubbed_env(), stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                          capture_output=True, text=True, timeout=300, check=False)
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_render_without_the_key_file_leaves_nothing_on_the_host(_sops_tools_image, tmp_path):
++    (tmp_path / "secrets").mkdir()
++    res = _on_this_machine(_bash_block(_section(DEPLOY, "6."), "-m deploy.render_secrets"), _sops_tools_image, tmp_path)
++    left = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
++    assert res.returncode != 0 and left == ["secrets"], (res.returncode, left)
++    assert "key.txt" in res.stderr      # it says what is missing
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_certificate_renewal_needs_no_key_and_leaves_no_trace_of_one(_sops_tools_image, tmp_path, capsys):
++    block = _bash_block(SECRETS_RUNBOOK, "gen_certs --out /run/secrets/staging --san postgres --force")
++    assert "age" not in re.sub(r"--mount|staging", "", block).replace("Usage", "").lower()
++    secrets_dir = tmp_path / "secrets"
++    secrets_dir.mkdir()
++    res = _on_this_machine(block, _sops_tools_image, tmp_path)     # after a reboot there is nothing to renew: render first
++    assert res.returncode != 0 and not list(secrets_dir.iterdir())
++
++    staging = secrets_dir / "staging"
++    assert gen_certs(["--out", str(staging), "--san", "postgres"]) == 0
++    (staging / "REDIS_PASSWORD").write_text("synthetic", encoding="utf-8")
++    old = (staging / "postgres-ca.crt").read_bytes()
++    res = _on_this_machine(block, _sops_tools_image, tmp_path)
++    assert res.returncode == 0, res.stderr[-2000:]
++    assert (staging / "postgres-ca.crt").read_bytes() != old
++    assert (staging / "server.key").stat().st_mode & 0o777 == 0o400
++    assert {p.name for p in staging.iterdir()} == {"postgres-ca.crt", "server.crt", "server.key", "REDIS_PASSWORD"}
++    assert (staging / "REDIS_PASSWORD").read_text(encoding="utf-8") == "synthetic"
++    assert [p.name for p in tmp_path.iterdir()] == ["secrets"]
++
++
++ENC = "ENC[AES256_GCM,data:{},iv:BBBB,tag:CCCC,type:str]"
++
++
++def _sops_file(data="AAAA", **change):
++    rows = sources(load_registry(), "strict")
++    doc = {s: ENC.format(data) for s in file_secret_sources(load_registry(), "strict") if any(r.required_in_strict for r in rows[s])}
++    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}})
++
++
++@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
++@pytest.mark.parametrize(("in_tree", "on_disk", "ships"), [
++    (_sops_file(), _sops_file(), True),
++    (_sops_file(), _sops_file("ROTATED0"), False),            # the checkpoint is older than the rotation
++    (_sops_file(AUTH_SECRET_KEY="plain-value-oops"), _sops_file(), False),
++    (None, _sops_file(), False),
++    (_sops_file(AUTH_SECRET_KEY="plain-value-oops"), _sops_file(AUTH_SECRET_KEY="plain-value-oops"), False),
++], ids=["same", "stale-tree", "plaintext-in-tree", "not-in-tree", "refused-by-the-check"])
++def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships):
++    repo, file = tmp_path / "repo", tmp_path / "repo/deploy/secrets/staging.sops.yaml"
++    file.parent.mkdir(parents=True)
++    (repo / "README").write_text("synthetic", encoding="utf-8")
++    env = {k: v for k, v in _scrubbed_env().items() if not k.startswith("GIT_")} | {"PYTHONPATH": str(REPO), "PROFILE": "none"}
++
++    def git(*args):
++        return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
++    if in_tree is not None:
++        file.write_text(in_tree, encoding="utf-8")
++    git("init", "-q")
++    git("add", "-A")
++    tree = git("write-tree")
++    file.write_text(on_disk, encoding="utf-8")
++
++    log = tmp_path / "aws.log"
++    block = _bash_block(_section(DEPLOY, "5."), "git archive").replace("<TREE_ID>", tree).replace("/tmp/", f"{tmp_path}/")  # noqa: S108
++    (tmp_path / f"{tree}.zip").write_text("left by an earlier attempt", encoding="utf-8")
++    stubs = f"aws() {{ echo \"$*\" >> '{log}'; echo bucket; }}\npython() {{ '{sys.executable}' \"$@\"; }}\n"
++    res = subprocess.run(["bash", "-c", stubs + block], cwd=repo, env=env, stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                         capture_output=True, text=True, timeout=120, check=False)
++    uploads = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("s3 cp")]
++    assert (bool(uploads), res.returncode == 0) == (ships, ships), res.stdout + res.stderr
++    assert not ships or re.search(rf"^[0-9a-f]{{64}}  .*{tree}\.zip$", res.stdout, re.M)
++    assert "plain-value-oops" not in res.stdout + res.stderr
 +
 +
 +def test_a_new_secret_reaches_the_containers():
@@ -2716,10 +3055,24 @@ index 0000000..a7b3588
 +    assert "Do not change" in row
 +
 +
++def test_the_rotation_table_covers_every_secret_of_the_file(registry):
++    # a re-key after a compromise replaces every value "with the table above"
++    section = SECRETS_RUNBOOK.split("\n### Rotate a secret\n", 1)[1].split("\n### ", 1)[0]
++    named = {n for line in section.splitlines() if line.startswith("| `") for n in re.findall(r"`(\w+)`", line.split("|")[1])}
++    assert named == set(file_secret_sources(registry, "strict"))
++
++
++def test_the_signing_key_row_says_what_a_compromise_needs():
++    row = next(line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `AUTH_PRIVATE_KEY_PEM`"))
++    for needle in ("new_jwt_key", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", "/etc/solace/staging.env", "compromise", "at once"):
++        assert needle in row, needle
++
++
 +@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md"])
 +def test_no_documented_command_prints_a_secret(name):
 +    blocks = "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", (REPO / name).read_text(encoding="utf-8"), re.M | re.S))
 +    assert not re.search(r"print\(['\"][A-Z_]+=", blocks)
++    assert "generate_jwt_keys" not in (REPO / name).read_text(encoding="utf-8")     # that script prints the private key
 +    for line in blocks.splitlines():
 +        # a decrypted file only ever goes into a pipe
 +        assert not re.search(r"sops (?:--)?decrypt", line) or "|" in line or line.rstrip().endswith("\\"), line
@@ -2806,13 +3159,31 @@ index 0000000..a7b3588
 +        assert needle in text, needle
 +
 +
-+def test_limitations_say_which_crisis_resources_exist():
-+    # D-29, R-12-12
++def test_limitations_say_which_crisis_resources_every_user_is_shown():
++    # D-29, R-12-12: the text says what a user sees today, not what the registry could serve
 +    from solace_clinical.resources import CRISIS_RESOURCES_FALLBACK, supported_locales
 +    text = _limitation("(D-29)")
 +    assert supported_locales() == {"en-US"} and "en-US" in text
 +    assert "Find A Helpline" in text and "local emergency number" in text and "D-31" in text
 +    assert CRISIS_RESOURCES_FALLBACK._name in text and "clinician" in text
++    assert re.search(r"Every user, whatever their country or locale, is shown the US resources \(988, 741741, 911\)", text)
++    assert "no reply passes a user's locale yet" in text and "stays at zero" in text
++    assert re.search(r"Do not admit a user from outside the US before", text)
++    for task in ("WS-07.12", "WS-08.21", "WS-11.21", "WS-14.22", "WS-15.23"):
++        assert task in text, task
++
++
++def test_no_reply_passes_a_users_locale_yet():
++    """What KNOWN-LIMITATIONS 1.6 says. When this fails, a locale reaches the crisis replies: rewrite 1.6 with it."""
++    shown = str(_over_limit_body("/api/v1/orchestrator/batch"))
++    assert all(number in shown for number in ("988", "741741", "911"))
++    files = [REPO / "src/solace_security/rate_limit.py"]
++    for service in ("orchestrator_service", "safety_service", "therapy_service"):
++        files += (REPO / "services" / service / "src").rglob("*.py")
++    assert len(files) > 50
++    readers = {str(p.relative_to(REPO)) for p in files for node in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
++               if isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)}
++    assert not readers, readers
 +
 +
 +def test_registry_example_points_at_the_tmpfs():

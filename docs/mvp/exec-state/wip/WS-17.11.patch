@@ -641,10 +641,10 @@ index 0000000..93ea780
 +- For WS-12.10: `kind` must be exactly `phone`, `text` or `url`, in lower case. `solace_clinical.crisis_resources()` already meets this.
 diff --git a/docs/mvp/exec-state/reports/WS-17.11-report.md b/docs/mvp/exec-state/reports/WS-17.11-report.md
 new file mode 100644
-index 0000000..5053d0b
+index 0000000..89f9577
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-17.11-report.md
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,82 @@
 +# WS-17.11 report: a memory erasure covers every store, leaves nothing in process and runs from user.deleted
 +
 +Status: DONE_WITH_CONCERNS (the vector store and the producer verification, below). Base tree `c2d666c308ea62387d366ebd8879ecf9e3f02a3b`; the head tree is in `snapshots/snapshots.log` (label `WS-17.11:head`). Early W3 lane, held until W1 and W2 close.
@@ -695,7 +695,7 @@ index 0000000..5053d0b
 +2. **Weaviate as shipped cannot work.** `docker-compose.yml` pins the server 1.26.1; the locked client 4.19.2 refuses anything below 1.27.0. Before, that was only logged. Now a strict memory-service with `WEAVIATE_ENABLED=true` does not start. It is off by default (D-04).
 +3. The Redis erase reads every `session:*` entry of all users, one by one: 0.7 s for 1,000 entries, 3.4 s for 6,000, on this loaded machine. Above roughly 5,000 sessions a day it no longer fits the 3 s that a part has after another one hung; the attempt is then repeated.
 +4. One process only: a second worker or replica keeps its copies until it restarts. Do not add workers.
-+5. In dev without Postgres, Redis and Weaviate the consumer has no store: the event is dead-lettered and the process keeps its copies.
++5. (Changed in fix round 1.) Outside strict, a Postgres or Redis that did not start fails every erasure until the service is restarted: DELETE answers 503, `user.deleted` is dead-lettered after its attempts.
 +6. Other methods of `weaviate_repo.py` and `redis_cache.py` still log `str(e)`. I changed only the ones this task touches.
 +
 +## Hand-offs
@@ -709,11 +709,29 @@ index 0000000..5053d0b
 +- `user.deleted` over a real Kafka, with the real audit row and event tables: the handler ran on a fake plane, with those two stubbed.
 +- Weaviate in a committed test (the run above was by hand), and a stop of a real Postgres or Redis during an erasure.
 +- The live stack and `mypy`.
++
++# Fix round 1
++
++Finding WS-17.11-R0-ERASURE-1 (minor): closed for Redis, Postgres, a missing PHI codec and both stores at once.
++
++- **Fix:** `build_memory_service` gives the service the names of the stores that it uses but runs without (`stores_not_started`). `build_user_data_erasure(not_started=...)` registers a part for each that always raises `StoreNotStartedError`. So `user.deleted` is not reported and is tried again, DELETE answers 503, and the stores that did start are erased all the same. The process forgets the user in every case. Strict is unchanged: it refuses the boot.
++- **Changed files:** `src/main.py`, `src/domain/service.py`, `src/domain/erasure.py`; new cases in the two MVP-062 test files.
++- **Set-up only, every assertion kept:** `test_mvp_280_per_user_ranking.py`, `tests/realinfra/memory-service/test_mvp_060_memory_write_path.py` and `test_mvp_061_memory_read_path.py`. Each builds a service without Redis (the first without Postgres too) and needs an erasure that completes, so it clears `_stores_not_started`. They were not in the declared list; the fix breaks them.
++
++**RED:** the 5 new unit cases failed on the old code: `DID NOT RAISE RetryableEventError` for Redis, Postgres and the codec, `registered no store to erase` for both, `[] == ['memory_postgres', 'memory_redis']` in the lifespan. The new real-infra case (a restart without Redis) was written after the fix. With the old behaviour put back by a test plugin it fails: `DID NOT RAISE`.
++
++**GREEN and regression:** `services/memory_service/tests` 2186 passed; `tests/realinfra/memory-service` 52 passed (REQUIRE_REALINFRA=1); `test_session_lifecycle.py` 9, `tests/contracts` 9, `test_service_conformance.py` 21 and `test_mvp_038_lint_gate.py` passed.
++
++**Mutations** (on a copy, deleted): leaving the names out and returning 0 instead of raising were killed. Running the refusing part without the user's gate survived. The gate was not needed there, because the consumer's purge empties the process, so I removed it.
++
++**Proposed ruling 7:** a store that did not start fails the erasure also in dev - an erasure that skips it would be reported as complete while its data is still there - cost if wrong: in dev without Postgres or Redis, DELETE answers 503 instead of 204.
++
++**Not covered:** the part does not connect again when the store comes back (Weaviate does); a restart is needed, then the dead letter must be sent again. A Weaviate that was switched off (`WEAVIATE_ENABLED=false`) after a run with it is a setting, not a failed start, and is still left out: its old vectors stay.
 diff --git a/services/memory_service/src/domain/erasure.py b/services/memory_service/src/domain/erasure.py
-index 3d56020..1fc10dc 100644
+index 3d56020..16bf65c 100644
 --- a/services/memory_service/src/domain/erasure.py
 +++ b/services/memory_service/src/domain/erasure.py
-@@ -3,39 +3,47 @@
+@@ -3,68 +3,100 @@
  The memory service holds a user's PHI across three stores it owns:
  
    * ``memory_postgres`` — the ``memory_records`` / ``session_summaries`` /
@@ -740,7 +758,7 @@ index 3d56020..1fc10dc 100644
  """
  from __future__ import annotations
  
-+from collections.abc import Awaitable, Callable
++from collections.abc import Awaitable, Callable, Iterable
 +from contextlib import AbstractAsyncContextManager, nullcontext
  from typing import Any
  from uuid import UUID
@@ -758,18 +776,26 @@ index 3d56020..1fc10dc 100644
 +
 +Guard = Callable[[UUID], AbstractAsyncContextManager[None]]
 +
++
++class StoreNotStartedError(RuntimeError):
++    """The service runs without this store, because it could not start: nothing in it can be erased."""
++
  
  def build_user_data_erasure(
      *,
      postgres_repo: Any | None = None,
      weaviate_repo: Any | None = None,
      redis_cache: Any | None = None,
++    not_started: Iterable[str] = (),
 +    guard: Guard | None = None,
  ) -> UserDataErasure:
      """Build a :class:`UserDataErasure` registering the memory service's stores.
  
-@@ -43,28 +51,39 @@ def build_user_data_erasure(
-     (say) Weaviate does not attest a Weaviate erasure it could not perform. Each
+     Only the stores actually supplied are registered — a service running without
+-    (say) Weaviate does not attest a Weaviate erasure it could not perform. Each
++    (say) Weaviate does not attest a Weaviate erasure it could not perform. A store
++    named in ``not_started`` should be there but could not start. It can hold data of
++    an earlier run, so its part always fails and the erasure stays incomplete. Each
      deleter receives the ``str`` user id from the orchestrator and adapts it to
      the ``UUID`` the underlying repositories expect, returning the number of rows
 -    / keys removed.
@@ -788,6 +814,12 @@ index 3d56020..1fc10dc 100644
 +                return await run_within(delete(uid), STORE_TIMEOUT_SECONDS)
 +
 +        erasure.register(name, _delete_store)
++
++    async def _refuse(user_id: str) -> int:
++        raise StoreNotStartedError("the store did not start with the service")
++
++    for name in not_started:
++        erasure.register(name, _refuse)
 +
      if postgres_repo is not None:
 -        async def _delete_postgres(user_id: str) -> int:
@@ -821,7 +853,7 @@ index 3d56020..1fc10dc 100644
  
      return erasure
 diff --git a/services/memory_service/src/domain/service.py b/services/memory_service/src/domain/service.py
-index 9e64aab..03d4526 100644
+index 9e64aab..70958e3 100644
 --- a/services/memory_service/src/domain/service.py
 +++ b/services/memory_service/src/domain/service.py
 @@ -19,6 +19,7 @@ import structlog
@@ -840,7 +872,24 @@ index 9e64aab..03d4526 100644
      from ..infrastructure.postgres_repo import PostgresRepository
      from ..infrastructure.weaviate_repo import WeaviateRepository
      from ..infrastructure.redis_cache import RedisCache
-@@ -157,13 +159,13 @@ class MemoryService(ServiceBase):
+@@ -119,13 +121,15 @@ class MemoryService(ServiceBase):
+                  postgres_repo: PostgresRepository | None = None,
+                  weaviate_repo: WeaviateRepository | None = None,
+                  redis_cache: RedisCache | None = None,
+-                 decay_manager: DecayManager | None = None) -> None:
++                 decay_manager: DecayManager | None = None,
++                 stores_not_started: tuple[str, ...] = ()) -> None:
+         self._settings = settings or MemoryServiceSettings()
+         self._context_assembler = context_assembler
+         self._consolidation_pipeline = consolidation_pipeline
+         self._postgres_repo = postgres_repo
+         self._weaviate_repo = weaviate_repo
+         self._redis = redis_cache
++        self._stores_not_started = stores_not_started  # an erasure cannot be complete without them
+         self._decay_manager = decay_manager
+         # Tiers 1-2: always in-memory (ephemeral per-session data)
+         self._tier_1_input: dict[UUID, MemoryRecord] = {}
+@@ -157,13 +161,13 @@ class MemoryService(ServiceBase):
                  await self._weaviate_repo.initialize()
                  logger.info("memory_service_weaviate_connected")
              except Exception as e:
@@ -859,7 +908,7 @@ index 9e64aab..03d4526 100644
          self._initialized = True
          logger.info("memory_service_initialized", settings={
              "working_memory_max": self._settings.working_memory_max_tokens,
-@@ -202,6 +204,20 @@ class MemoryService(ServiceBase):
+@@ -202,6 +206,20 @@ class MemoryService(ServiceBase):
          async with gate.lock:
              yield gate.erasures == erasures
  
@@ -880,7 +929,7 @@ index 9e64aab..03d4526 100644
      async def _generate_embedding(self, text: str) -> list[float] | None:
          """Generate text embedding via OpenAI API. Returns None if unavailable."""
          api_key = os.environ.get("OPENAI_API_KEY")
-@@ -296,7 +312,8 @@ class MemoryService(ServiceBase):
+@@ -296,7 +314,8 @@ class MemoryService(ServiceBase):
              # In-memory cache for active session access
              self._store_to_tier(record, tier)
              # Index in Weaviate for vector search (tiers 3-5 only — persistent memories)
@@ -890,7 +939,7 @@ index 9e64aab..03d4526 100644
                  try:
                      from ..infrastructure.weaviate_repo import VectorRecord, CollectionName
                      _tier_to_collection = {
-@@ -786,69 +803,51 @@ class MemoryService(ServiceBase):
+@@ -786,69 +805,51 @@ class MemoryService(ServiceBase):
          )
  
      async def delete_user_data(self, user_id: UUID) -> None:
@@ -982,7 +1031,7 @@ index 9e64aab..03d4526 100644
 +
 +    def _store_erasure(self, **options: Any) -> UserDataErasure:
 +        return build_user_data_erasure(postgres_repo=self._postgres_repo, weaviate_repo=self._weaviate_repo,
-+                                       redis_cache=self._redis, **options)
++                                       redis_cache=self._redis, not_started=self._stores_not_started, **options)
 +
 +    async def purge_user_state(self, user_id: UUID) -> None:
 +        """Forget what the process holds of the user, once their writes in flight are done. Can be repeated."""
@@ -1256,7 +1305,7 @@ index 8f57eeb..c8dba01 100644
          """Get count of records in a collection."""
          if not self._initialized:
 diff --git a/services/memory_service/src/main.py b/services/memory_service/src/main.py
-index 67ce17f..34cb3d0 100644
+index 67ce17f..d3b5b8b 100644
 --- a/services/memory_service/src/main.py
 +++ b/services/memory_service/src/main.py
 @@ -17,6 +17,8 @@ from fastapi import FastAPI
@@ -1268,22 +1317,40 @@ index 67ce17f..34cb3d0 100644
  from solace_infrastructure.runtime import (
      ServiceRuntime,
      ServiceRuntimeSpec,
-@@ -131,6 +133,14 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
-     )
+@@ -82,6 +84,7 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+     Redis comes from ``runtime.redis`` (the runtime closes it). Weaviate is built only when
+     ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence needs both the runtime's pool and its PHI
+     codec: without them a strict service refuses to start, and any other keeps memory in process.
++    Every erasure then fails for the store that is missing: it can hold data of an earlier run.
+     """
+     unavailable = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec))
+                    if part is None]
+@@ -91,6 +94,7 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+     from .domain.consolidation import ConsolidationPipeline, ConsolidationSettings
+     from .domain.context_assembler import ContextAssembler, ContextAssemblerSettings
+     from .domain.decay_manager import DecayManager
++    from .domain.erasure import MEMORY_POSTGRES_STORE, MEMORY_REDIS_STORE
+     from .domain.service import MemoryServiceSettings
  
- 
+     # Shared DecayManager instance for consistent decay across service and consolidation
+@@ -128,6 +132,16 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
+         weaviate_repo=weaviate_repo,
+         redis_cache=redis_cache,
+         decay_manager=decay_manager,
++        stores_not_started=tuple(name for name, store in ((MEMORY_POSTGRES_STORE, postgres_repo),
++                                                          (MEMORY_REDIS_STORE, redis_cache)) if store is None),
++    )
++
++
 +def register_memory_erasure(plane: ServiceEventPlane, memory_service: MemoryService) -> None:
 +    """Erase the memory of every user whose account is deleted (``user.deleted``)."""
 +    erasure_consumer.register_user_erasure_consumer(
 +        plane, service_name=SPEC.service_name, erasure=memory_service.build_erasure(),
 +        purge_caches=memory_service.purge_user_state,
-+    )
-+
-+
- @asynccontextmanager
- async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-     """Application lifespan: the runtime brackets it; this composes the memory service."""
-@@ -148,6 +158,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     )
+ 
+ 
+@@ -148,6 +162,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
  
          runtime.register_shutdown("memory_service", memory_service.shutdown)
          runtime.register_readiness_check("memory_service", _service_ready)
@@ -1403,10 +1470,10 @@ index 1a58409..6b48cf2 100644
          "DELETE FROM memory_records", "DELETE FROM session_summaries",
 diff --git a/services/memory_service/tests/test_mvp_062_erasure_every_store.py b/services/memory_service/tests/test_mvp_062_erasure_every_store.py
 new file mode 100644
-index 0000000..b9042d0
+index 0000000..d8a12e0
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_062_erasure_every_store.py
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,664 @@
 +"""MVP-062: memory erasure can complete, leaves nothing in process and runs from user.deleted (WS-17.11)."""
 +from __future__ import annotations
 +
@@ -1691,6 +1758,45 @@ index 0000000..b9042d0
 +        await plane.handler(_deleted(user_id))
 +    assert plane.published == [] and _in_process(service, user_id) == [] and await client.keys("*") == []
 +    assert MARKER not in repr(logs)
++
++
++@pytest.mark.parametrize(("down", "failed"), [
++    (("redis",), ["memory_redis"]),
++    (("pg_pool",), ["memory_postgres"]),
++    (("phi_codec",), ["memory_postgres"]),
++    (("pg_pool", "redis"), ["memory_postgres", "memory_redis"]),
++], ids=["redis", "postgres", "phi_codec", "both"])
++async def test_mvp_062_a_store_that_did_not_start_fails_the_erasure(
++        plane, client, fake_codec, monkeypatch, down, failed) -> None:
++    """Outside strict the service starts without it. It can hold data of an earlier run, so nothing is complete."""
++    monkeypatch.delenv("WEAVIATE_ENABLED", raising=False)
++    started = {"pg_pool": object(), "redis": client, "phi_codec": fake_codec} | dict.fromkeys(down)
++    service = memory_main.build_memory_service(SimpleNamespace(**started), memory_main.SETTINGS)
++    rows, user_id = _Rows(), uuid4()
++    if service._postgres_repo is not None:
++        service._postgres_repo = rows
++    rows.rows.append((user_id, "synthetic note"))
++    earlier = f"solace:memory:working:{user_id}:{uuid4()}"
++    await client.set(earlier, "{}")
++    await _say(service, user_id, uuid4())
++    memory_main.register_memory_erasure(plane, service)
++    with pytest.raises(RetryableEventError, match=f"incomplete in memory-service: {', '.join(failed)}$"):
++        await plane.handler(_deleted(user_id))
++    assert plane.published == [] and _in_process(service, user_id) == []
++    # The store that did start is erased all the same.
++    assert (await client.exists(earlier), len(rows.rows)) == (
++        int("memory_redis" in failed), int("memory_postgres" in failed))
++    with pytest.raises(ErasureIncomplete) as exc_info:
++        await service.delete_user_data(user_id)
++    assert exc_info.value.failed == dict.fromkeys(failed, "StoreNotStartedError")
++
++
++def test_mvp_062_the_running_service_erases_or_fails_every_store_it_uses(monkeypatch, lifespan_app) -> None:
++    """Whichever of them this machine has: a store that did not start is not left out."""
++    monkeypatch.delenv("WEAVIATE_ENABLED", raising=False)
++    with TestClient(lifespan_app):
++        names = lifespan_app.state.memory_service.build_erasure().store_names
++    assert sorted(names) == ["memory_postgres", "memory_redis"]
 +
 +
 +@pytest.mark.parametrize("direct", [False, True], ids=["user.deleted", "delete_route"])
@@ -2046,6 +2152,18 @@ index 656574c..a065e97 100644
      async def store_vector(self, record) -> None:
          self.stored.append(record)
  
+diff --git a/services/memory_service/tests/test_mvp_280_per_user_ranking.py b/services/memory_service/tests/test_mvp_280_per_user_ranking.py
+index d8a3219..f6dad2b 100644
+--- a/services/memory_service/tests/test_mvp_280_per_user_ranking.py
++++ b/services/memory_service/tests/test_mvp_280_per_user_ranking.py
+@@ -187,6 +187,7 @@ async def test_mvp_280_another_users_documents_never_enter_an_index(monkeypatch)
+ 
+ async def test_mvp_281_erasure_leaves_no_indexed_text() -> None:
+     service, user_id = _service(), uuid4()
++    service._stores_not_started = ()  # only what the process holds is the subject, so let the erasure complete
+     await _say(service, user_id, "boss yelled at me again")
+     assert await _query(service, user_id, "boss yelled") == ["boss yelled at me again"]
+     await service.delete_user_data(user_id=user_id)
 diff --git a/services/memory_service/tests/test_ws04_f2_weaviate_client_strict.py b/services/memory_service/tests/test_ws04_f2_weaviate_client_strict.py
 index 8e66070..74b0089 100644
 --- a/services/memory_service/tests/test_ws04_f2_weaviate_client_strict.py
@@ -2084,12 +2202,36 @@ index 8e66070..74b0089 100644
 +    with pytest.raises(ErasureIncomplete) as exc_info:
 +        await service.delete_user_data(uuid4())
 +    assert set(exc_info.value.failed) == {"memory_weaviate"}
+diff --git a/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py b/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py
+index aeaeab2..fba32f4 100644
+--- a/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py
++++ b/tests/realinfra/memory-service/test_mvp_060_memory_write_path.py
+@@ -177,6 +177,7 @@ async def test_mvp_060_erasure_removes_every_row_of_one_user_only(
+         cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch) -> None:
+     target, other = await seed_users(2)
+     service = _service(phi_codec)
++    service._stores_not_started = ()  # Postgres is the subject, so let the erasure complete without Redis
+     now = datetime.now(UTC)
+     for user_id in (target, other):
+         with acting_as_user(user_id):
+diff --git a/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+index b8f0529..c7cc440 100644
+--- a/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
++++ b/tests/realinfra/memory-service/test_mvp_061_memory_read_path.py
+@@ -119,6 +119,7 @@ async def test_mvp_061_a_query_leaves_no_text_in_the_process(
+     with acting_as_user(user_id):
+         await _store(_service(phi_codec), user_id, uuid4(), "synthetic note about my sister")
+         fresh = _service(phi_codec)  # the composed service, with its real ranking
++        fresh._stores_not_started = ()  # Postgres is the subject, so let the erasure complete without Redis
+         assert len(await _retrieve(fresh, user_id, query="sister")) == 1
+         assert searches == [0]  # one search, with the text still there
+         assert [doc() for doc in indexed] == [None]
 diff --git a/tests/realinfra/memory-service/test_mvp_062_memory_erasure.py b/tests/realinfra/memory-service/test_mvp_062_memory_erasure.py
 new file mode 100644
-index 0000000..e15fa8a
+index 0000000..d49e6fd
 --- /dev/null
 +++ b/tests/realinfra/memory-service/test_mvp_062_memory_erasure.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,174 @@
 +"""MVP-062 on the migrated schema and a real Redis (WS-17.11)."""
 +from __future__ import annotations
 +
@@ -2105,6 +2247,7 @@ index 0000000..e15fa8a
 +from services.memory_service.src import main as memory_main
 +from services.memory_service.src.domain.service import MemoryService
 +from solace_common.request_context import acting_as_user
++from solace_events.errors import RetryableEventError
 +from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
 +from solace_infrastructure.gdpr import ErasureIncomplete
 +
@@ -2132,6 +2275,24 @@ index 0000000..e15fa8a
 +        yield connection
 +    finally:
 +        await connection.aclose()
++
++
++@pytest.fixture
++def plane(monkeypatch) -> _Plane:
++    async def _audit(event_type, **kwargs) -> None: ...
++
++    async def _no_events(user_id) -> int:
++        return 0
++
++    # The audit row and the event tables have their own real-infra suites (WS-09.11, WS-06.11).
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _no_events)
++    return _Plane()
++
++
++def _deleted(user_id: UUID) -> UserDeletedKafkaEvent:
++    return UserDeletedKafkaEvent(user_id=user_id, reason="user_request",
++                                 metadata=EventMetadata(correlation_id=uuid4(), source_service="user-service"))
 +
 +
 +@pytest_asyncio.fixture(loop_scope="session")
@@ -2202,20 +2363,11 @@ index 0000000..e15fa8a
 +
 +
 +async def test_mvp_062_user_deleted_erases_the_user_and_a_second_delivery_reports_again(
-+        service, seed_users, superuser_conn, monkeypatch) -> None:
-+    async def _audit(event_type, **kwargs) -> None: ...
-+
-+    async def _no_events(user_id) -> int:
-+        return 0
-+
-+    # The audit row and the event tables have their own real-infra suites (WS-09.11, WS-06.11).
-+    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
-+    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _no_events)
-+    plane, [target] = _Plane(), await seed_users(1)
++        service, plane, seed_users, superuser_conn) -> None:
++    [target] = await seed_users(1)
 +    keys = await _fill(service, superuser_conn, target)
 +    memory_main.register_memory_erasure(plane, service)
-+    event = UserDeletedKafkaEvent(user_id=target, reason="user_request",
-+                                  metadata=EventMetadata(correlation_id=uuid4(), source_service="user-service"))
++    event = _deleted(target)
 +    await plane.handler(event)
 +    assert await _rows(superuser_conn, target) == [0, 0, 0, 0]
 +    assert await client_keys(service, keys) == []
@@ -2237,3 +2389,20 @@ index 0000000..e15fa8a
 +    assert await _rows(superuser_conn, target) == [2, 1, 1, 1]
 +    await service.delete_user_data(target)
 +    assert await _rows(superuser_conn, target) == [0, 0, 0, 0]
++
++
++async def test_mvp_062_a_restart_without_redis_reports_nothing_until_redis_is_erased(
++        service, plane, phi_codec, seed_users, superuser_conn) -> None:
++    """The entries of the earlier run are still in Redis, which did not answer when the service started again."""
++    [target] = await seed_users(1)
++    keys, event = await _fill(service, superuser_conn, target), _deleted(target)
++    runtime = SimpleNamespace(pg_pool=object(), redis=None, phi_codec=phi_codec, event_plane=None)
++    memory_main.register_memory_erasure(plane, memory_main.build_memory_service(runtime, memory_main.SETTINGS))
++    with pytest.raises(RetryableEventError, match="memory_redis$"):
++        await plane.handler(event)
++    assert await _rows(superuser_conn, target) == [0, 0, 0, 0]
++    assert await client_keys(service, keys) == sorted(keys) and plane.published == []
++    memory_main.register_memory_erasure(plane, service)
++    await plane.handler(event)
++    assert await client_keys(service, keys) == []
++    assert [report.stores["memory_redis"] for report in plane.published] == [5]

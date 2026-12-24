@@ -1,0 +1,6 @@
+#!/bin/bash
+# w2land.sh: the suites that the W1 landing touches, on the rehearsal worktree, two processes at a time, first run only
+L=/tmp/claude-0/s/817651089420/scratchpad/wt/w2land; O=/tmp/claude-0/s/817651089420/scratchpad/w2land; mkdir -p $O; cd $L
+export L O; one(){ n=$1; shift; r=""; case "$*" in *realinfra*|*tests/migrations*) r="SOLACE_REQUIRE_REALINFRA=1";; esac; env $r ENVIRONMENT=test TELEMETRY_ENABLED=false PYTHONPATH="$L:$L/src" .venv/bin/python -m pytest $* -o addopts= -p no:logging -p no:cacheprovider -q --tb=short > $O/$n.log 2>&1; echo "$? $*: $(tail -1 $O/$n.log)"; }
+export -f one
+printf '%s\n' "small tests/contracts tests/alignment tests/build/test_import_roots.py tests/build/test_mvp_038_lint_gate.py tests/test_syntax_and_imports.py" "user services/user-service/tests" "therapy services/therapy_service/tests" "memory services/memory_service/tests" "pers services/personality_service/tests" "safety services/safety_service/tests" "diag services/diagnosis_service/tests" "notif services/notification-service/tests" "integ tests/integration" "boot tests/bootstrap" "infra tests/solace_infrastructure" "sec tests/solace_security" "events tests/solace_events" "test tests/solace_testing" "orch services/orchestrator_service/tests" "mig tests/migrations" | sed "s/mig tests/mig tests/" | xargs -P 2 -d "\n" -I{} bash -c 'one $1' _ {}

@@ -1,0 +1,734 @@
+diff --git a/.env.example b/.env.example
+index 8c89334..5532fc1 100644
+--- a/.env.example
++++ b/.env.example
+@@ -36,7 +36,7 @@ ENCRYPTION_SEARCH_HASH_SALT=
+ ENCRYPTION_KEY_ID=k1
+ # secret: yes | required in strict: no, the file may be empty | format: json | JSON {key_id: key}, decrypt-only; empty means no retired key.
+ ENCRYPTION_RETIRED_KEYS_JSON=
+-# secret: yes | required in strict: as a file | format: urlsafe48 | audit chain HMAC key (P1-8).
++# secret: yes | required in strict: as a file | format: urlsafe48 | audit chain HMAC key (P1-8), at least 32 bytes. The public dev default is refused in strict.
+ AUDIT_HMAC_KEY=
+ # secret: yes | required in strict: no, the file may be empty | format: json | JSON array of retired AUDIT_HMAC_KEY values, verify-only (WS-09.11); empty means none. In a rotation every service gets the new key and this list in the same rollout.
+ AUDIT_HMAC_RETIRED_KEYS_JSON=
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 5e74011..726805f 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -168,8 +168,9 @@ variables:
+     secret: true
+     format: urlsafe48
+     required_in_strict: true
++    dev_default: dev-only-insecure-audit-chain-hmac-key
+     group: phi-audit
+-    notes: audit chain HMAC key (P1-8).
++    notes: audit chain HMAC key (P1-8), at least 32 bytes. The public dev default is refused in strict.
+   - name: AUDIT_HMAC_RETIRED_KEYS_JSON
+     source: AUDIT_HMAC_RETIRED_KEYS_JSON
+     services: *app
+diff --git a/docker-compose.yml b/docker-compose.yml
+index c892437..06d4912 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -922,8 +922,9 @@ configs:
+     content: "${ENCRYPTION_SEARCH_HASH_SALT:-dev-only-insecure-search-hash-salt}\n"
+   ENCRYPTION_RETIRED_KEYS_JSON:
+     content: "${ENCRYPTION_RETIRED_KEYS_JSON:-}\n"
++  # the audit trail needs a key of 32 bytes, or no audited service is ever ready (WS-04.10)
+   AUDIT_HMAC_KEY:
+-    content: "${AUDIT_HMAC_KEY:-}\n"
++    content: "${AUDIT_HMAC_KEY:-dev-only-insecure-audit-chain-hmac-key}\n"
+   AUDIT_HMAC_RETIRED_KEYS_JSON:
+     content: "${AUDIT_HMAC_RETIRED_KEYS_JSON:-}\n"
+   FERNET_TOKEN_KEY:
+diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
+new file mode 100644
+index 0000000..3c1243c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.14-report.md
+@@ -0,0 +1,107 @@
++# WS-13.14 report: erasure in notification-service (D-24)
++
++Status: done with concerns, held patch (early W3), on top of WS-14.13, 09.17, 13.15 and 06.11.
++Base tree `b81cfcc2e764d5565f695624e59e40026789fbd8`. The head tree is in `snapshots.log` under `WS-13.14:head`.
++
++On `user.deleted` the service deletes the user's delivery records and monitoring window, and replaces the user id of the
++crisis episodes by the salted pseudonym. A strict start without a good search salt is refused by name.
++
++## Files
++
++- `services/notification-service/src/domain/erasure.py` (new): the three stores, in the order of the brief
++- `services/notification-service/src/infrastructure/delivery_repository.py`: `erase_subject`
++- `services/notification-service/src/infrastructure/crisis_alert_repository.py`: `delete_risk_window`, `pseudonymize_user`
++- `services/notification-service/src/domain/monitoring.py`: a window erased during its digest no longer stops the other windows
++- `services/notification-service/src/main.py`: salt check before the stores and consumers; the erasure group after the crisis group
++- Tests, new: `services/notification-service/tests/test_mvp_029_notification_erasure_wiring.py` (9 cases),
++  `tests/realinfra/notification-alert-delivery/test_mvp_029_erasure_pseudonymize.py` (2 cases)
++- Tests, changed: `tests/notification_repo_contract.py` (6 checks, run on both stores), `tests/test_ws13_f1_crisis_guard_wiring.py`
++  (the salt in the setup; the pinned subscriptions and task names now include the erasure group; 8 new salt cases)
++
++## RED
++
++- Wiring file and the real-infra file: `ModuleNotFoundError: No module named 'src.domain.erasure'`.
++- Repository contract: 6 failed in memory and 6 on Postgres (`no attribute 'erase_subject'`, `'delete_risk_window'`,
++  `'pseudonymize_user'`).
++- Strict start: 12 failed (4 on the subscriptions, 8 on the salt).
++- Two of the wiring cases were first wrong in their setup (a backup or the mailbox took the mail). After the correction
++  they passed at once, so the mutations below are their proof.
++
++Mutations on a copy (removed): 19 of 19 killed, control green. They cover the user lock, the time stamp, `last_event_at`,
++which links go, the old account column, the strictness, the order of the consumers, the watch and the digest catch.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 932 passed, 1 skipped (as before) |
++| `tests/realinfra/notification-alert-delivery` (real infrastructure) | 79 passed |
++| `tests/integration/test_phi_encryption_activation.py` | 8 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/test_syntax_and_imports.py`; `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++| `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` | 34 passed |
++
++ruff: no new finding in `src`; the new tests have the import-order finding of their neighbours.
++
++## Proposed rulings
++
++The four of the readiness section are followed. New:
++
++1. A late crisis event of an erased user, also a retry of the event whose page was in hand, opens a new episode under the
++   real id and pages once more - the service keeps no list of erased users, and a page too many is safer than one too few -
++   cost if wrong: a duplicate page, and the id stays until the erasure is repeated (WS-14.F3).
++2. The salt check also runs outside strict, where an empty salt passes - one path, and an unreadable setting shows at the
++   start - cost if wrong: one condition.
++3. The method that removes the links also removes the user's expired ones, used or not (hand-off of WS-13.3, this user
++   only) - cost if wrong: the trace of an old click, whose hash the episode still holds.
++4. `crisis_paging.py` is not changed, so `NONE_REPORTED` stays for the next task that edits it - cost if wrong: none.
++
++## Hand-offs
++
++- WS-14.F3 (**needed**, not only useful): repeat the erasure. A page, digest or event in hand can store the old id again
++  after the first run, in `notifications`, `risk_alert_windows` or `crisis_alerts`; the second run clears all three
++  (tested for the episode and the record).
++- WS-05.14: the producer verification of `user.erasure.completed` for notification-service. Its contract file and
++  `expected_failures.yaml` do not exist yet. Stores reported: `notification_delivery_records`, `notification_risk_windows`,
++  `crisis_episodes_pseudonymized`, `event_tables`.
++- WS-12.12: use the same `crisis_pseudonym`, so that an escalation and its episode carry one id.
++- Unassigned: a general purge of expired `crisis_alert_ack_tokens` rows.
++- Done here: WS-09.17 (strict salt check), WS-13.15 (nothing to do), the notification half of the WS-13.3 hand-off.
++
++## Not verified
++
++- No run with a real `user.deleted` through Kafka: the subscription and the handler are tested, the plane is a stand-in
++  (WS-14.13 has its own tests of it). No full stack.
++- An erasure during a page is tested in memory, not on Postgres; there the lock against the pager's decision is.
++- Watching the erasure consumer means that `/live` fails when it dies, so the container restarts, the pager with it. That
++  is the shared pattern of WS-14.13.
++
++## Fix round 1
++
++Finding WS-13.14-R0-CRITICAL-1 (minor): closed. The head tree is in `snapshots.log` under `WS-13.14:fix1-head`.
++
++- The new tests confirmed it by a run: after the erasure the fallback mailbox got a new record and mail under the real id,
++  and a window further down the list was still mailed.
++- `domain/monitoring.py`: before each tier (so before each window too) the digest reads whether the listed window still
++  exists. A lost delivery record or a missing window ends that window: no further mail, no `failed` metric, and the next
++  window goes on. Only the `LookupError` of `record_attempt` means "erased"; a `KeyError` of a bug is still a failure.
++- `infrastructure/crisis_alert_repository.py`: `has_risk_window(user_id, started_at=)` in both stores. With the start, a
++  late assessment after the erasure does not bring the old summary back. `delivery_repository.py`: a docstring only (the
++  delivery records need no read of their own).
++
++RED: 5 of the wiring cases failed on the old `monitoring.py`; the new contract check failed on both stores (no
++`has_risk_window`). The other three new cases (an erasure after the last failed mail; a lookup bug in the mail and in the
++rendering) passed at once and are proven by mutation. Mutations on a copy (removed): 10 of 10 killed, control green; three
++survived the first run, which led to two of the cases.
++
++GREEN and regression: notification suite 940 passed, 1 skipped; `tests/realinfra/notification-alert-delivery` 80 passed;
++`test_phi_encryption_activation.py` 8; `tests/contracts` 9; `test_service_conformance.py` 21.
++
++Still open, as before:
++
++- A mail already handed to the relay goes out. In the moment between the read and the claim an erasure can still leave one
++  record and one mail; there is no lock across the two. The repeated erasure (WS-14.F3) removes the record.
++- The pager is not changed: a crisis page goes on after an erasure on purpose (ruling 1), and `crisis_paging.py` is not a
++  file of this task.
++- The digest beside an erasure is tested in memory; on Postgres only the new read and the lost record are.
+diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
+index 70044a6..9876c9a 100644
+--- a/src/solace_infrastructure/runtime/bootstrap.py
++++ b/src/solace_infrastructure/runtime/bootstrap.py
+@@ -83,6 +83,7 @@ from solace_infrastructure.runtime.metrics import (
+     register_metrics_route,
+ )
+ from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
++from solace_security.audit_runtime import AuditConfigError, configure_service_audit
+ from solace_security.auth import AuthSettings
+ from solace_security.middleware import build_token_blacklist, configure_token_blacklist
+ from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
+@@ -114,6 +115,7 @@ SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
+ READINESS_REFRESHER_TASK = "readiness_refresher"
+ TOKEN_REVOCATION_COMPONENT = "token_revocation"
+ PHI_CODEC_COMPONENT = "phi_codec"
++AUDIT_COMPONENT = "audit"
+ SERVICE_TOKENS_COMPONENT = "service_tokens"
+ EVENT_PLANE_COMPONENT = "event_plane"
+ 
+@@ -440,7 +442,7 @@ def required_secrets_for(spec: ServiceRuntimeSpec) -> tuple[str, ...]:
+ 
+     ``AUTH_SECRET_KEY`` always; ``POSTGRES_PASSWORD`` when the spec uses Postgres; ``REDIS_URL``
+     when it uses Redis; ``ENCRYPTION_MASTER_KEY`` and ``ENCRYPTION_SEARCH_HASH_SALT`` when it
+-    handles PHI.
++    handles PHI; ``AUDIT_HMAC_KEY`` when it is audited.
+     """
+     names = ["AUTH_SECRET_KEY"]
+     if spec.uses_postgres:
+@@ -449,6 +451,8 @@ def required_secrets_for(spec: ServiceRuntimeSpec) -> tuple[str, ...]:
+         names.append("REDIS_URL")
+     if spec.handles_phi:
+         names.extend(("ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT"))
++    if spec.audited:
++        names.append("AUDIT_HMAC_KEY")
+     return tuple(names)
+ 
+ 
+@@ -464,10 +468,12 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+        strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
+     4. the PHI codec when ``spec.handles_phi``, so a bad key stops a strict service before any
+        consumer runs;
+-    5. the service token manager (``start_service_tokens``), then the event plane on the
++    5. the audit trail on the ``default`` pool when ``spec.audited``, so nothing that writes to it
++       runs before it is there;
++    6. the service token manager (``start_service_tokens``), then the event plane on the
+        ``default`` pool unless ``spec.event_plane`` is ``"none"``, then the shared token revocation
+        store on the Redis client;
+-    6. the readiness refresher: a registered background task that re-evaluates readiness every
++    7. the readiness refresher: a registered background task that re-evaluates readiness every
+        ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
+ 
+     Sets ``app.state.runtime`` once everything has started. In a strict environment a component
+@@ -480,8 +486,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+     Raises:
+         ProductionSecurityError: when the strict start-up guards find a violation.
+         StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
+-            (pool or schema head), Redis, the PHI codec, the service tokens, the event plane or the
+-            token revocation store fails to start.
++            (pool or schema head), Redis, the PHI codec, the audit trail, the service tokens, the
++            event plane or the token revocation store fails to start.
+     """
+     ProductionGuards.assert_startup(
+         spec.environment,
+@@ -497,6 +503,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
+             runtime.redis = await start_redis(spec, runtime)
+         if spec.handles_phi:
+             runtime.phi_codec = _start_phi_codec(spec, runtime)
++        if spec.audited:
++            await _start_audit(spec, runtime)
+         runtime.service_tokens = start_service_tokens(spec, runtime)
+         if spec.event_plane != "none":
+             runtime.event_plane = await _start_event_plane(spec, runtime)
+@@ -565,6 +573,38 @@ def _start_phi_codec(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> PHICo
+     return None
+ 
+ 
++async def _start_audit(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> None:
++    """Let ``audit()`` write as this service on the ``default`` pool, with ``AUDIT_HMAC_KEY``.
++
++    Runs no query, so the ``audit`` readiness check says that the trail is configured, not that a
++    write works: a lost row shows on ``solace_audit_write_failures_total``. Outside strict a failure
++    makes the check fail, and ``audit()`` writes nothing.
++
++    Raises:
++        StartupDependencyError: in strict, when the trail cannot be configured, also for an audited
++            spec without ``uses_postgres``.
++    """
++    try:
++        if runtime.pg_pool is None:
++            raise AuditConfigError("the audit trail needs the PostgreSQL pool of the service")
++        await configure_service_audit(
++            spec.service_name, runtime.pg_pool, strict=spec_is_strict(spec)
++        )
++    except Exception as exc:
++        failure: Exception = exc
++    else:
++
++        async def _configured() -> tuple[bool, str]:
++            return True, "ok"
++
++        runtime.register_readiness_check(AUDIT_COMPONENT, _configured, critical=True)
++        return
++    if isinstance(failure, AuditConfigError):
++        # Its text names the variable to fix, never a value.
++        _log.error("audit_config_refused", reason=str(failure))
++    component_start_failed(runtime, AUDIT_COMPONENT, failure)
++
++
+ def start_service_tokens(
+     spec: ServiceRuntimeSpec, runtime: ServiceRuntime
+ ) -> ServiceTokenManager | None:
+@@ -807,6 +847,7 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
+ 
+ 
+ __all__ = [
++    "AUDIT_COMPONENT",
+     "EVENT_PLANE_COMPONENT",
+     "PHI_CODEC_COMPONENT",
+     "READINESS_CACHE_SECONDS",
+diff --git a/src/solace_security/production_guards.py b/src/solace_security/production_guards.py
+index be2faca..7887afb 100644
+--- a/src/solace_security/production_guards.py
++++ b/src/solace_security/production_guards.py
+@@ -108,6 +108,10 @@ class ProductionGuards:
+             "dev", "development", "test", "salt", "changeme", "default",
+             "dev-only-insecure-search-hash-salt",  # docker-compose.yml dev default (WS-04.8)
+         ],
++        "AUDIT_HMAC_KEY": [
++            "dev", "development", "test", "secret", "changeme", "default",
++            "dev-only-insecure-audit-chain-hmac-key",  # docker-compose.yml dev default (WS-04.10)
++        ],
+         "POSTGRES_PASSWORD": [
+             "postgres", "password", "dev", "test", "changeme",
+             "solace_dev_password",
+diff --git a/tests/bootstrap/conftest.py b/tests/bootstrap/conftest.py
+index 2248e02..d96a12e 100644
+--- a/tests/bootstrap/conftest.py
++++ b/tests/bootstrap/conftest.py
+@@ -14,9 +14,10 @@ Fixtures:
+ - ``calls`` and ``fakes`` (WS-04.4): ``fakes`` replaces the guards, logging, the Postgres pool
+   manager, the schema-head check and the Redis client with fakes that append to ``calls``, sets
+   ``REDIS_URL``, a random ``AUTH_SECRET_KEY`` (the runtime mints a service token) and valid
+-  ``ENCRYPTION_*`` values (it loads the PHI codec, WS-04.8), forgets the process-wide codec before
+-  and after, and returns the fake pool. The runtime modules are imported inside the fixture
+-  body, so collection never breaks before they exist.
++  ``ENCRYPTION_*`` and ``AUDIT_HMAC_*`` values (it loads the PHI codec, WS-04.8, and configures the
++  audit trail, WS-04.10), forgets both process-wide objects before and after, and returns the fake
++  pool. The runtime modules are imported inside the fixture body, so collection never breaks before
++  they exist.
+ """
+ from __future__ import annotations
+ 
+@@ -132,6 +133,7 @@ def calls():
+ @pytest.fixture
+ def fakes(monkeypatch, calls):
+     from solace_infrastructure.runtime import bootstrap as bs, datastores as ds
++    from solace_security.audit_runtime import reset_audit_runtime
+     from solace_security.phi_codec import reset_phi_codec
+     class Pool:
+         pass
+@@ -167,11 +169,15 @@ def fakes(monkeypatch, calls):
+     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
+     monkeypatch.setenv("ENCRYPTION_KEY_ID", "k1")
+     monkeypatch.setenv("ENCRYPTION_RETIRED_KEYS_JSON", "")
++    monkeypatch.setenv("AUDIT_HMAC_KEY", secrets.token_hex(32))
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
+     # The runtime replaces the process's token manager; put the old one back afterwards.
+     monkeypatch.setattr("solace_security.service_auth._service_token_manager", None)
+     monkeypatch.setattr(bs.ProductionGuards, "assert_startup",
+                         classmethod(lambda cls, env, **kw: calls.append(("guards", tuple(sorted(kw["required_vars"]))))))
+     monkeypatch.setattr(bs, "configure_service_logging", lambda spec: calls.append("logging"))
+     reset_phi_codec()
++    reset_audit_runtime()
+     yield pool
+     reset_phi_codec()
++    reset_audit_runtime()
+diff --git a/tests/bootstrap/test_mvp_091_audit_wiring.py b/tests/bootstrap/test_mvp_091_audit_wiring.py
+new file mode 100644
+index 0000000..9923c88
+--- /dev/null
++++ b/tests/bootstrap/test_mvp_091_audit_wiring.py
+@@ -0,0 +1,361 @@
++"""Supports MVP-091 and MVP-364: audited services configure the audit trail at startup; strict failures are fatal."""
++import json
++import re
++import secrets
++import traceback
++import uuid
++from contextlib import asynccontextmanager
++from pathlib import Path
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from deploy.env.registry import load_registry
++from solace_infrastructure.runtime import (
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    create_service_app,
++    service_runtime,
++    start_service_runtime,
++    stop_service_runtime,
++)
++from solace_infrastructure.runtime import bootstrap as bs
++from solace_infrastructure.runtime import datastores as ds
++from solace_infrastructure.runtime.logging import (
++    configure_service_logging as real_configure_logging,
++)
++from solace_security import audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.production_guards import ProductionGuards, ProductionSecurityError
++from solace_testing.realinfra import (  # noqa: F401 - a fixture is found by name
++    load_compose_yaml,
++    pg_migrated,
++)
++
++# `calls` and `fakes` come from tests/bootstrap/conftest.py (WS-04.4)
++
++REPO = Path(__file__).resolve().parents[2]
++KEY, RETIRED = "AUDIT_HMAC_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON"
++REAL_GUARDS = ProductionGuards.__dict__["assert_startup"]
++REAL_SCHEMA_HEAD_CHECK = ds._schema_head_check
++
++
++def _spec(env, audited=True, **kw):
++    base = {"service_name": "user-service", "uses_postgres": True, "uses_redis": True}
++    return ServiceRuntimeSpec(environment=env, audited=audited, **(base | kw))
++
++
++def _stub(monkeypatch, result=None, seen=None):
++    async def cfg(name, pool, **kw):
++        if seen is not None:
++            seen.append((name, pool, kw))
++        if result is not None:
++            raise result
++    monkeypatch.setattr(bs, "configure_service_audit", cfg)
++
++
++async def test_audit_configured_with_the_service_pool(fakes, monkeypatch):
++    seen = []
++    _stub(monkeypatch, seen=seen)
++    rt = await start_service_runtime(FastAPI(), _spec("production"))
++    [(name, pool, _)] = seen
++    assert name == "user-service" and pool is fakes
++    check = (await rt.evaluate_readiness()).checks["audit"]
++    assert check.ok and check.critical
++    await stop_service_runtime(rt)
++
++
++async def test_strict_audit_failure_is_fatal(fakes, monkeypatch):
++    _stub(monkeypatch, RuntimeError("audit_events missing"))
++    with pytest.raises(StartupDependencyError) as exc:
++        await start_service_runtime(FastAPI(), _spec("staging"))
++    assert exc.value.component == "audit"
++
++
++async def test_dev_audit_failure_degrades_ready(fakes, monkeypatch):
++    _stub(monkeypatch, ar.AuditConfigError("missing"))
++    rt = await start_service_runtime(FastAPI(), _spec("development"))
++    report = await rt.evaluate_readiness()
++    check = report.checks["audit"]
++    assert (check.ok, check.critical, check.detail, report.ready) == (False, True, "AuditConfigError", False)
++    await stop_service_runtime(rt)
++
++
++async def test_unaudited_service_skips_audit(fakes, monkeypatch):
++    monkeypatch.setattr(bs, "configure_service_audit", lambda *a, **kw: pytest.fail("the audit trail was configured"))
++    rt = await start_service_runtime(FastAPI(), _spec("production", audited=False))
++    assert "audit" not in (await rt.evaluate_readiness()).checks
++    await stop_service_runtime(rt)
++
++
++@pytest.mark.parametrize("own, bare, strict", [
++    ("staging", "development", True), ("development", "production", True), ("development", "development", False),
++])
++async def test_audit_gets_the_services_own_strictness(fakes, monkeypatch, own, bare, strict):
++    seen = []
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    _stub(monkeypatch, seen=seen)
++    rt = await start_service_runtime(FastAPI(), _spec(own))
++    assert [kw for _, _, kw in seen] == [{"strict": strict}]
++    await stop_service_runtime(rt)
++
++
++async def test_audit_is_configured_after_the_codec_and_before_anything_that_consumes(fakes, calls, monkeypatch):
++    real_tokens = bs.start_service_tokens
++    monkeypatch.setattr(bs, "get_phi_codec", lambda **kw: calls.append("codec") or object())
++    monkeypatch.setattr(bs, "start_service_tokens", lambda *a: calls.append("tokens") or real_tokens(*a))
++
++    async def cfg(name, pool, **kw):
++        calls.append("audit")
++
++    async def no_plane(spec, runtime):
++        calls.append("plane")
++
++    monkeypatch.setattr(bs, "configure_service_audit", cfg)
++    monkeypatch.setattr(bs, "_start_event_plane", no_plane)
++    rt = await start_service_runtime(
++        FastAPI(), _spec("production", handles_phi=True, event_plane="publish_consume"))
++    steps = [c for c in calls if c in ("get_pool:default", "redis.ping", "codec", "audit", "tokens", "plane")]
++    assert steps == ["get_pool:default", "redis.ping", "codec", "audit", "tokens", "plane"]
++    await stop_service_runtime(rt)
++
++
++async def test_a_refused_audit_starts_no_consumer_and_closes_the_datastores(fakes, calls, monkeypatch):
++    monkeypatch.setenv(KEY, "too-short")
++    monkeypatch.setattr(bs, "start_service_tokens", lambda *a: pytest.fail("tokens were started"))
++    monkeypatch.setattr(bs, "start_service_event_plane", lambda *a, **k: pytest.fail("the plane was started"))
++    app = FastAPI()
++    with pytest.raises(StartupDependencyError) as exc:
++        await start_service_runtime(app, _spec("production", event_plane="publish_consume"))
++    assert exc.value.component == "audit"
++    assert calls[-2:] == ["redis.aclose", "pg.close_all"] and not hasattr(app.state, "runtime")
++
++
++# ------------------------------------------------------------- no pool: a failed component, never a silent skip
++
++
++async def test_dev_without_postgres_reports_the_audit_as_failed(fakes, monkeypatch):
++    async def down(name="default"):
++        raise OSError("refused")
++    monkeypatch.setattr(ds.ConnectionPoolManager, "get_pool", down)
++    monkeypatch.setattr(bs, "configure_service_audit", lambda *a, **kw: pytest.fail("configured without a pool"))
++    rt = await start_service_runtime(FastAPI(), _spec("development"))
++    checks = (await rt.evaluate_readiness()).checks
++    assert checks["postgres"].ok is False and checks["audit"].ok is False and checks["audit"].critical
++    await stop_service_runtime(rt)
++
++
++async def test_an_audited_spec_without_postgres_does_not_start_in_strict(fakes):
++    with pytest.raises(StartupDependencyError) as exc:
++        await start_service_runtime(FastAPI(), _spec("production", uses_postgres=False))
++    assert exc.value.component == "audit"
++
++
++# ------------------------------------------------------------- the key is a required strict secret (C-4, SEC-4)
++
++
++def test_audited_services_require_the_hmac_key():
++    assert bs.required_secrets_for(_spec("production")) == (
++        "AUTH_SECRET_KEY", "POSTGRES_PASSWORD", "REDIS_URL", KEY)
++    assert KEY not in bs.required_secrets_for(_spec("production", audited=False))
++
++
++@pytest.mark.parametrize("value", [None, "", "   "])
++@pytest.mark.parametrize("env", ["staging", "production"])
++async def test_strict_does_not_start_without_the_key(fakes, calls, monkeypatch, strict_secrets, env, value):
++    """The real guards, before any connection is opened."""
++    monkeypatch.setattr(ProductionGuards, "assert_startup", REAL_GUARDS)
++    monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.setenv("REDIS_URL", f"redis://:{secrets.token_urlsafe(24)}@redis:6379/0")
++    monkeypatch.delenv(KEY) if value is None else monkeypatch.setenv(KEY, value)
++    with pytest.raises(ProductionSecurityError) as exc:
++        await start_service_runtime(FastAPI(), _spec(env))
++    assert [violation.split(" ")[0] for violation in exc.value.violations] == [KEY]
++    assert calls == []
++
++
++# ------------------------------------------------------------- the real configuration, from AUDIT_*
++
++
++async def _written_by(monkeypatch):
++    """Which service and strictness ``audit()`` writes with now, or None when it is not configured."""
++    seen = []
++
++    async def deliver(runtime, record):
++        seen.append((runtime.writer.service_name, runtime.strict))
++
++    monkeypatch.setattr(ar, "_deliver", deliver)
++    await ar.audit(AuditEventType.PHI_READ, actor_id="synthetic", actor_type="service", action="GET /x",
++                   outcome=AuditOutcome.SUCCESS, resource_type="test")
++    return seen[0] if seen else None
++
++
++async def test_audit_writes_in_the_name_of_the_started_service(fakes, monkeypatch):
++    assert await _written_by(monkeypatch) is None
++    rt = await start_service_runtime(FastAPI(), _spec("production", service_name="notification-service"))
++    assert (await rt.evaluate_readiness()).checks["audit"].ok
++    assert await _written_by(monkeypatch) == ("notification-service", True)
++    await stop_service_runtime(rt)
++
++
++BAD_SETTINGS = {
++    "missing key": {KEY: None},
++    "blank key": {KEY: "  "},
++    "short key": {KEY: "Synthetic-short-key"},
++    "malformed retired keys": {RETIRED: '["synthetic-retired-value"'},
++    "short retired key": {RETIRED: '["synthetic-retired-value"]'},
++}
++
++
++@pytest.mark.parametrize("case", BAD_SETTINGS)
++@pytest.mark.parametrize("env", ["development", "staging"])
++async def test_bad_settings_name_the_variable_and_leak_no_value(fakes, monkeypatch, tmp_path, capsys, env, case):
++    monkeypatch.chdir(tmp_path)  # AuditSettings also reads .env from the working directory
++    monkeypatch.setattr(bs, "configure_service_logging", real_configure_logging)
++    for name, value in BAD_SETTINGS[case].items():
++        monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
++    text = ""
++    if env == "staging":
++        with pytest.raises(StartupDependencyError) as exc:
++            await start_service_runtime(FastAPI(), _spec(env))
++        assert (exc.value.component, exc.value.reason) == ("audit", "AuditConfigError")
++        text = "".join(traceback.format_exception(exc.value))
++    else:
++        rt = await start_service_runtime(FastAPI(), _spec(env))
++        assert (await rt.evaluate_readiness()).checks["audit"].detail == "AuditConfigError"
++        await stop_service_runtime(rt)
++    captured = capsys.readouterr()
++    lines = [json.loads(line) for line in captured.out.splitlines() if line.startswith("{")]
++    [refused] = [line for line in lines if line["event"] == "audit_config_refused"]
++    assert next(iter(BAD_SETTINGS[case])) in refused["reason"]  # it tells the operator what to repair
++    failed = {"development": "runtime_component_degraded", "staging": "runtime_component_failed"}[env]
++    assert any(line["event"] == failed and line["component"] == "audit" for line in lines)
++    for value in filter(str.strip, filter(None, BAD_SETTINGS[case].values())):
++        assert "ynthetic" in value and "ynthetic" not in text + captured.out + captured.err
++
++
++@pytest.mark.parametrize("env", ["development", "production"])
++async def test_an_unexpected_audit_error_is_reported_by_class_only(fakes, monkeypatch, capsys, env):
++    monkeypatch.setattr(bs, "configure_service_logging", real_configure_logging)
++    _stub(monkeypatch, ValueError("Sentinel-key-0x91"))
++    text = ""
++    if env == "production":
++        with pytest.raises(StartupDependencyError) as exc:
++            await start_service_runtime(FastAPI(), _spec(env))
++        assert (exc.value.component, exc.value.reason) == ("audit", "ValueError")
++        text = "".join(traceback.format_exception(exc.value))
++    else:
++        rt = await start_service_runtime(FastAPI(), _spec(env))
++        assert (await rt.evaluate_readiness()).checks["audit"].detail == "ValueError"
++        await stop_service_runtime(rt)
++    captured = capsys.readouterr()
++    assert '"component": "audit"' in captured.out
++    assert "Sentinel-key-0x91" not in text + captured.out + captured.err
++
++
++def test_dev_without_a_key_serves_and_answers_ready_503(fakes, monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.delenv(KEY)
++    spec = _spec("development")
++
++    @asynccontextmanager
++    async def lifespan(app):
++        async with service_runtime(app, spec):
++            yield
++
++    with TestClient(create_service_app(spec, lifespan=lifespan, routers=[], title="t")) as client:
++        assert client.get("/live").status_code == 200
++        ready = client.get("/ready")
++        assert ready.status_code == 503
++        assert ready.json()["checks"]["audit"]["ok"] is False
++
++
++# ------------------------------------------------------------- every audited service, on the dev defaults
++
++
++def _main_files(flag):
++    return {main.parts[-3].replace("_", "-"): text for main in (REPO / "services").glob("*/src/main.py")
++            if flag in (text := main.read_text(encoding="utf-8"))}
++
++
++AUDITED = sorted(_main_files("audited=True,"))
++
++
++def test_every_service_but_analytics_is_audited_and_has_postgres():
++    assert len(AUDITED) == 8 and set(_main_files("audited=False,")) == {"analytics-service"}
++    assert set(AUDITED) <= set(_main_files("uses_postgres=True,"))
++
++
++def _compose(name):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8"))
++
++
++def _dev_defaults(service):
++    """What the service gets from docker-compose.yml when the operator sets nothing."""
++    compose = _compose("docker-compose.yml")
++    env, defaults = compose["services"][service]["environment"], {}
++    for name in (KEY, RETIRED):
++        assert env[f"{name}_FILE"] == f"/run/secrets/{name}", name
++        match = re.fullmatch(rf"\$\{{{name}:-(.*)\}}", compose["configs"][name]["content"].removesuffix("\n"))
++        assert match, name
++        defaults[name] = match.group(1)
++    return defaults
++
++
++@pytest.mark.parametrize("service", AUDITED)
++async def test_compose_dev_defaults_give_every_audited_service_a_trail(fakes, monkeypatch, service):
++    for name, value in _dev_defaults(service).items():
++        monkeypatch.setenv(name, value)
++    rt = await start_service_runtime(FastAPI(), _spec("development", service_name=service))
++    report = await rt.evaluate_readiness()
++    assert report.checks["audit"].ok and report.ready
++    await stop_service_runtime(rt)
++
++
++def test_the_dev_key_says_what_it_is_and_matches_the_registry():
++    default = _dev_defaults("user-service")[KEY]
++    [row] = [row for row in load_registry() if row.name == KEY]
++    assert row.dev_default == default and row.required_in_strict
++    assert default.startswith("dev-only-insecure-") and len(default) >= ar.MIN_KEY_BYTES
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_strict_refuses_the_dev_key(monkeypatch, strict_secrets, env):
++    value = _dev_defaults("user-service")[KEY]
++    monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.setenv(KEY, secrets.token_urlsafe(48))
++    ProductionGuards.assert_startup(env, required_vars=(KEY,))  # a random value passes
++    monkeypatch.setenv(KEY, value)
++    with pytest.raises(ProductionSecurityError) as exc:
++        ProductionGuards.assert_startup(env, required_vars=(KEY,))
++    [violation] = exc.value.violations
++    assert violation.startswith(f"{KEY} ") and "development" in violation
++    assert value and value not in str(exc.value)
++    assert _compose("docker-compose.prod.yml")["configs"][KEY] == {
++        "file": f"${{SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}}/{KEY}"}
++
++
++# ------------------------------------------------------------- real PostgreSQL
++
++
++@pytest.mark.realinfra
++@pytest.mark.asyncio(loop_scope="session")
++async def test_a_strict_start_gives_a_trail_that_verifies(pg_migrated, fakes, monkeypatch):  # noqa: F811
++    db = await pg_migrated.create_database(f"audit0410_{uuid.uuid4().hex[:8]}")
++
++    async def get_pool(name="default"):
++        return db.app_pool
++
++    monkeypatch.setattr(ds.ConnectionPoolManager, "get_pool", get_pool)
++    monkeypatch.setattr(ds, "_schema_head_check", REAL_SCHEMA_HEAD_CHECK)
++    for service in ("user-service", "notification-service"):
++        rt = await start_service_runtime(FastAPI(), _spec("production", service_name=service))
++        assert (await rt.evaluate_readiness()).ready
++        await ar.audit(AuditEventType.PHI_READ, actor_id="synthetic", actor_type="service", action="GET /x",
++                       outcome=AuditOutcome.SUCCESS, resource_type="test")
++        result = await ar.verify_chain()
++        await stop_service_runtime(rt)
++    assert (result.ok, result.checked) == (True, 2)
++    rows = await db.superuser_fetch("SELECT writer_service FROM audit_events ORDER BY chain_seq")
++    assert [row["writer_service"] for row in rows] == ["user-service", "notification-service"]
+diff --git a/tests/bootstrap/test_service_conformance.py b/tests/bootstrap/test_service_conformance.py
+index 0a26a97..a813f2e 100644
+--- a/tests/bootstrap/test_service_conformance.py
++++ b/tests/bootstrap/test_service_conformance.py
+@@ -71,6 +71,7 @@ def _probe_env() -> dict:
+         "FERNET_FIELD_KEY": Fernet.generate_key().decode(),
+         "ENCRYPTION_MASTER_KEY": secrets.token_hex(32),
+         "ENCRYPTION_SEARCH_HASH_SALT": secrets.token_urlsafe(32),
++        "AUDIT_HMAC_KEY": secrets.token_hex(32),
+         "PERSONALITY_REDIS_PASSWORD": secrets.token_urlsafe(24),
+     }
+ 
+diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
+index c2a3df3..2bb1b39 100644
+--- a/tests/deploy/test_mvp_349_dev_secrets.py
++++ b/tests/deploy/test_mvp_349_dev_secrets.py
+@@ -34,7 +34,7 @@ COMMITTED = ["dev-jwt-secret-key-minimum-32-chars", "dev-encryption-key-32-chara
+              "8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=", "3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=",
+              "solace-dev-key-change-in-production", "solace_app_dev_only", "solace_migrator_dev_only",
+              "solace_superuser_dev_only", "solace_redis_dev_only", "dev-only-insecure-key-32-bytes!!",
+-             "dev-only-insecure-search-hash-salt"]
++             "dev-only-insecure-search-hash-salt", "dev-only-insecure-audit-chain-hmac-key"]
+ DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
+ # off unless the operator sets them: a generated value would switch a feature on (a login the dev mail sink
+ # refuses, a Portkey route with a false key)
+@@ -115,7 +115,7 @@ def test_strict_refuses_the_dev_defaults_of_the_guarded_names(registry):
+     refused = {n: {x.lower() for x in values} for n, values in ProductionGuards.FORBIDDEN_VALUES.items()}
+     rows = [v for v in registry if v.secret and v.dev_default and v.name in refused]
+     assert {v.name for v in rows} == {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT",
+-                                      "POSTGRES_PASSWORD"}
++                                      "POSTGRES_PASSWORD", "AUDIT_HMAC_KEY"}
+     assert [v.name for v in rows if v.dev_default.lower() not in refused[v.name]] == []
+ 
+ 

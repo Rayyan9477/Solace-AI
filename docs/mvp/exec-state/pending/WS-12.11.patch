@@ -1,3 +1,92 @@
+diff --git a/docs/mvp/exec-state/reports/WS-12.11-report.md b/docs/mvp/exec-state/reports/WS-12.11-report.md
+new file mode 100644
+index 0000000..a5def39
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.11-report.md
+@@ -0,0 +1,83 @@
++# WS-12.11 report: a service permission on every safety endpoint (2026-12-24)
++
++Covers MVP-309 and closes bug round C-3. **Held patch**, stacked on WS-12.6 to 12.10. No git writes. Base tree
++`c6c28c246fbf12b8f02e88092da79129f17f04b8`; the head tree is `WS-12.11:head` in `snapshots.log`.
++
++## Result
++
++- `/check`, `/detect-crisis`, `/assess`, `/filter-output`, `/resources` and `/status` ask for `service:read:safety`; `/escalate` asks for
++  `service:escalate`. `/resources` and `/status` were open to anyone.
++- The permissions come from the receiver's matrix, so a permission that a token claims for itself does not count.
++- `get_escalation_manager` and the unused imports of `api.py` are gone. The matrix in `solace_security` is unchanged.
++
++## Who calls what today (search of services, src, scripts, steps, tests, infrastructure, compose, and the held and unfinished patches)
++
++| Endpoint | Permission | Caller | Effect |
++|---|---|---|---|
++| `POST /check` | read | orchestrator, `agents/safety_agent.py` | On this branch it sends no token: 401 before and after this task, then the local fallback. WS-10.4 (held) sends an on-behalf-of token, which passes (tested) |
++| `POST /check` | read | orchestrator, `infrastructure/clients.py` `check_safety` | no caller in the service |
++| `GET /resources` | read | orchestrator, `get_crisis_resources` in both client files | no caller in the service. The one in `safety_agent.py` sends no token and would now get 401 |
++| `POST /escalate` | escalate | orchestrator, `trigger_escalation` in both client files | **no caller in the service.** `clients.py` would now get 403 (D-03); `safety_agent.py` sends no token and got 401 before too |
++| `GET /status`, `POST /detect-crisis`, `/assess`, `/filter-output` | read | none | none |
++
++- Health checks use `/live`, and the E2E tests go through the edge. The Kong settings define a `safety-service` but no route to it, and
++  no compose file runs Kong. Caddy does not mention safety.
++- **No crisis page depends on `/escalate`.** The safety service records and publishes each HIGH or CRITICAL `/check` itself (WS-12.9). The
++  orchestrator publishes its own event from `_maybe_emit_crisis_event` (WS-10.3 and 10.5, held, make that publish reliable). Neither goes over HTTP.
++- In the matrix only the orchestrator holds the read permission, and only the safety service itself holds the escalate one.
++
++## Files
++
++- `services/safety_service/src/api.py`
++- New: `services/safety_service/tests/test_mvp_309_endpoint_permissions.py` (80 cases, real tokens; one walks the routes of the real app)
++- Permissions of the stub caller only, every assertion kept: `test_api.py`, `test_if06_check_contract.py`,
++  `test_mvp_088_strict_escalation_repository.py` (declared by the readiness addendum). `test_mvp_017_contract_orchestrator_check.py` already
++  had the right one and is unchanged.
++
++## RED
++
++`62 failed, 18 passed` on the old code:
++
++- the walk over the real app found no permission on any of the 7 routes;
++- `/resources` and `/status` answered 200 without a token and with the token of a user;
++- services without the grant got 200, or 201 on `/escalate`, instead of 403. That includes the orchestrator on `/escalate`.
++
++The 18 that passed guard what was right: 401 on the five POST routes, and the holders that get in. After the change and before the stubs followed,
++12 cases of `test_api.py` and `test_mvp_088` and 1 of `test_if06` were red with 403, all because the stub had made-up or missing permissions.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `test_mvp_309_endpoint_permissions.py` | 80 passed |
++| `services/safety_service/tests` | 2094 passed, 1 skipped, 1 xfailed (the skip and xfail counts of WS-12.10) |
++| `tests/contracts`, `tests/alignment`, `test_safety_service_e2e.py`, `test_crisis_flow.py`, `test_service_integration.py`, `test_service_conformance.py` | 104 passed |
++| `test_mvp_314_obo_and_receiver_permissions.py` and the provider contract | 30 passed, none skipped |
++
++Mutations on a copy: 23, all caught (control green): each endpoint with authentication only, with the other permission and with nothing, and a
++new route without a permission, with and without authentication.
++
++## Proposed rulings
++
++1. The tests keep the override of `get_current_service`, not of `api.require_read_safety` as the brief says - the guard then runs in every test
++   (readiness addendum) - cost if wrong: none seen.
++2. `/resources` needs a token too, although its content is public - the brief says every endpoint, and no caller depends on it: `/check` carries the
++   resources, and from WS-10.5 (held) on the orchestrator takes them from `solace_clinical` - cost if wrong: a later public page needs its own route.
++3. The new test writes out which service holds which permission - a wider grant must be made on purpose there too - cost if wrong: one line to
++   change when a service gets a grant.
++4. The walk allows `/health` and the API docs routes besides `/live`, `/ready` and `/metrics` - the shared runtime serves them - cost if wrong:
++   none, they carry no safety data.
++
++## Hand-offs
++
++- WS-10 (owner of the orchestrator clients): remove `trigger_escalation` from `infrastructure/clients.py` and `agents/safety_agent.py`, with
++  `enable_escalation` and `escalation_threshold`, which decide nothing. A later caller would get a 403 and no page. The held WS-10.4 keeps them.
++- Controller: WS-10.4 must be on the branch before a deploy counts on `/check` from the orchestrator. Without it every call is a 401 (already so today).
++- WS-13 / admin work: no human can use `/escalate`; if a clinician should escalate by hand, the calling service needs the grant by a decision.
++- Docs: the `/crisis/detect` and `/escalation` paths in `services/safety_service/README.md` do not exist. It is not in this task's files.
++- `handoffs.md:47` (C-3) is closed.
++
++## Not verified
++
++- A real HTTP hop between the two services, the booted stack, real infrastructure (the brief needs none).
++- WS-10.4 and this patch in one tree. The test uses the same kind of token (`service_auth_headers` mints it the same way).
 diff --git a/services/safety_service/src/api.py b/services/safety_service/src/api.py
 index 95b7fcb..3c62389 100644
 --- a/services/safety_service/src/api.py
@@ -121,6 +210,19 @@ index 161ec33..30bab6d 100644
  
  
  @pytest.fixture
+diff --git a/services/safety_service/tests/test_if06_check_contract.py b/services/safety_service/tests/test_if06_check_contract.py
+index e4595f3..432b88f 100644
+--- a/services/safety_service/tests/test_if06_check_contract.py
++++ b/services/safety_service/tests/test_if06_check_contract.py
+@@ -70,7 +70,7 @@ def app(repo, publisher):
+     app.state.safety_service = SafetyService(SafetyServiceSettings(), build_crisis_detector(), manager, publisher)
+     app.state.escalation_manager = manager
+     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+-        service_name="orchestrator-service", permissions=["service:read:safety"])
++        service_name="test-service", permissions=["service:read:safety", "service:escalate"])
+     return app
+ 
+ 
 diff --git a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
 index 1afacc6..606e06e 100644
 --- a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py

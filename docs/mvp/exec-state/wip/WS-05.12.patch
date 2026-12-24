@@ -1,0 +1,785 @@
+diff --git a/docker-compose.test.yml b/docker-compose.test.yml
+index 0bd7ee2..563047e 100644
+--- a/docker-compose.test.yml
++++ b/docker-compose.test.yml
+@@ -12,7 +12,8 @@
+ #
+ # What it changes, and nothing else (tests/e2e/test_mvp_039_stack_selftest.py renders the strict profile with
+ # and without it; solace_testing.e2e.OVERLAY_ALLOWED_KEYS lists the keys it may add or change):
+-#   - adds fake-llm (the D-04 test double; only the dev stack uses it, through llm-dev.yml) and mailpit;
++#   - adds fake-llm (the D-04 test double; only the dev stack uses it, through llm-dev.yml), mailpit and stub-oidc
++#     (the stand-in for Google sign-in; no published port);
+ #   - every service of the base and prod files: no fixed container name, no published port, no env_file, so
+ #     several lanes run side by side and no internal port reaches the host;
+ #   - caddy: published only on ephemeral 127.0.0.1 ports, as plain-HTTP sites :8080 (api) and :8081 (auth), with
+@@ -21,8 +22,9 @@
+ #     LLM off (D-04), high auth rate limits, test-only notification addresses and re-page delay, Weaviate off, and
+ #     the per-run CA mounted at /run/secrets/e2e-ca.crt (the file SSL_CERT_FILE names in strict; mounted in both
+ #     profiles, unused in dev).
+-#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, and
+-#     a link base on the harness's app host.
++#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, a
++#     link base on the harness's app host, and Google sign-in against stub-oidc (the client secret stays the run's
++#     GOOGLE_OAUTH_CLIENT_SECRET file of the base and prod files).
+ # It never touches build or image of a base service, nor any other strict setting.
+ #
+ # Ports are written "127.0.0.1::<container port>": Docker picks the host port; the harness reads it with
+@@ -92,6 +94,23 @@ services:
+       - backend
+       - monitoring
+ 
++  # Google sign-in without Google (MVP-039). Internal only: /__control/identity has no authentication.
++  stub-oidc:
++    build:
++      context: .
++      dockerfile: infrastructure/test/stub-oidc/Dockerfile
++    environment:
++      STUB_OIDC_ISSUER: http://stub-oidc:8090
++      # the registered callback: user-service's GOOGLE_OAUTH_REDIRECT_URI below must equal it
++      STUB_OIDC_REDIRECT_URIS: http://auth.e2e.invalid/api/v1/auth/oauth/google/callback
++      GOOGLE_OAUTH_CLIENT_ID: e2e-client
++      GOOGLE_OAUTH_CLIENT_SECRET_FILE: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
++    configs:
++      - source: GOOGLE_OAUTH_CLIENT_SECRET
++        target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
++    networks:
++      - backend
++
+   # ===========================================================================================================
+   # The edge: plain HTTP on two ephemeral loopback ports (CADDY_API_SITE / CADDY_AUTH_SITE, WS-03.5)
+   # ===========================================================================================================
+@@ -127,6 +146,14 @@ services:
+       USER_EMAIL_ALLOW_SPECIAL_USE_TLDS: invalid
+       # the base of verification links; strict refuses a local address (WS-14.6)
+       USER_SERVICE_FRONTEND_URL: http://app.e2e.invalid
++      # Google sign-in, served by stub-oidc (MVP-039)
++      GOOGLE_OAUTH_ISSUER: http://stub-oidc:8090
++      GOOGLE_OAUTH_AUTHORIZE_URL: http://stub-oidc:8090/authorize
++      GOOGLE_OAUTH_TOKEN_URL: http://stub-oidc:8090/token
++      GOOGLE_OAUTH_JWKS_URL: http://stub-oidc:8090/jwks
++      GOOGLE_OAUTH_CLIENT_ID: e2e-client
++      GOOGLE_OAUTH_REDIRECT_URI: http://auth.e2e.invalid/api/v1/auth/oauth/google/callback
++      OAUTH_ALLOWED_REDIRECT_ORIGINS: http://app.e2e.invalid
+     secrets: [e2e-ca.crt]
+ 
+   safety-service:
+diff --git a/docs/mvp/exec-state/reports/WS-05.12-report.md b/docs/mvp/exec-state/reports/WS-05.12-report.md
+new file mode 100644
+index 0000000..5604eb9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.12-report.md
+@@ -0,0 +1,51 @@
++# WS-05.12: stub OIDC provider for Google sign-in tests
++
++Base tree `55c85e1511e4d21c03d962aeb922c5f2ea690f62`.
++
++## Files
++- New: `infrastructure/test/stub-oidc/{app.py,Dockerfile}`, `tests/solace_testing/test_mvp_039_stub_oidc.py`.
++- Changed: `docker-compose.test.yml` (service `stub-oidc`, seven user-service variables), `src/solace_testing/e2e.py`
++  (`OVERLAY_SERVICES`, `OVERLAY_USER_ENV_KEYS` only), `infrastructure/test/README.md`,
++  `tests/solace_testing/test_mvp_039_e2e_helpers.py` (the two pinned sets follow the overlay; no assertion removed).
++
++## RED
++`test_mvp_039_stub_oidc.py` with `test_mvp_039_e2e_helpers.py`, before any product change:
++`5 failed, 55 passed, 16 errors`. The errors are the missing `infrastructure/test/stub-oidc/app.py`; the failures
++are the overlay wiring, the Dockerfile pins and the two pinned sets.
++
++## GREEN
++- Same two files: `76 passed`.
++- `tests/solace_testing`: `439 passed`.
++- `tests/deploy` (SOLACE_REQUIRE_REALINFRA=1, cloud image shim): `421 passed in 1238.68s`.
++- Strict overlay render (`test_mvp_039_overlay_changes_only_allowed_keys_in_strict`): `1 passed`.
++- `ruff check` on the new files and `e2e.py`: clean. `secret_scan`: 0 findings.
++- Image built and only `stub-oidc` started through compose (`up -d --build --no-deps stub-oidc`), dev and strict
++  secret layouts: `uid 1000 authorize 302 token 200 sub g-1 replay 400` in both; no log output; no published port.
++  Answers about 7 s after start on this loaded VM. Containers, networks and images of the run removed.
++
++## Proposed rulings
++- The stub also checks `redirect_uri` and PKCE S256, expires codes after 60 s, and refuses a verifier for a code
++  issued without a challenge - otherwise a broken client passes every test - cost if wrong: a few lines.
++- `/authorize` answers 400 until an identity is set, and `nonce` is optional (today's user-service sends none) -
++  no default account can sign in by accident - cost if wrong: one test sets an identity first.
++- A refused client (wrong id or secret) does not use up the code; any later failure does - matches single use
++  without letting a stranger burn a code - cost if wrong: one line.
++- No compose healthcheck: nothing depends on the stub yet and it is up long before the app services - cost if
++  wrong: WS-05.16 adds a wait or a healthcheck.
++
++## Hand-offs
++- Controller, dev boot smoke (with the next stack run):
++  `source /home/user/Solace-AI/docs/mvp/exec-state/tools/cloud/images/activate.sh && SOLACE_REQUIRE_REALINFRA=1
++  PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false .venv/bin/python -m pytest
++  tests/e2e/test_mvp_039_stack_selftest.py -o addopts= -p no:logging -q`
++  (dev by default; `SOLACE_E2E_PROFILE=strict` for strict).
++- WS-08.9: read the four `GOOGLE_OAUTH_*_URL`/`ISSUER` variables. WS-05.16 then drives sign-in: `/start` points at
++  `http://stub-oidc:8090/authorize`, which resolves only inside the stack, so the test must call it from a container
++  (`Stack.call`-style), set the identity the same way, and can use `email_verified: false`.
++- WS-05.11 also edits `e2e.py`: the change here is the two tuples near the top.
++
++## Not verified
++- No Google sign-in through user-service: until WS-08.9 it uses Google's constant URLs, although both E2E profiles
++  now turn the feature on (client id plus the run's secret). No test calls `/start` or `/callback` on the stack.
++- No full stack boot.
++- `check_tracked_closure` sees the new Dockerfile only once it is tracked.
+diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
+new file mode 100644
+index 0000000..3c1243c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.14-report.md
+@@ -0,0 +1,107 @@
++# WS-13.14 report: erasure in notification-service (D-24)
++
++Status: done with concerns, held patch (early W3), on top of WS-14.13, 09.17, 13.15 and 06.11.
++Base tree `b81cfcc2e764d5565f695624e59e40026789fbd8`. The head tree is in `snapshots.log` under `WS-13.14:head`.
++
++On `user.deleted` the service deletes the user's delivery records and monitoring window, and replaces the user id of the
++crisis episodes by the salted pseudonym. A strict start without a good search salt is refused by name.
++
++## Files
++
++- `services/notification-service/src/domain/erasure.py` (new): the three stores, in the order of the brief
++- `services/notification-service/src/infrastructure/delivery_repository.py`: `erase_subject`
++- `services/notification-service/src/infrastructure/crisis_alert_repository.py`: `delete_risk_window`, `pseudonymize_user`
++- `services/notification-service/src/domain/monitoring.py`: a window erased during its digest no longer stops the other windows
++- `services/notification-service/src/main.py`: salt check before the stores and consumers; the erasure group after the crisis group
++- Tests, new: `services/notification-service/tests/test_mvp_029_notification_erasure_wiring.py` (9 cases),
++  `tests/realinfra/notification-alert-delivery/test_mvp_029_erasure_pseudonymize.py` (2 cases)
++- Tests, changed: `tests/notification_repo_contract.py` (6 checks, run on both stores), `tests/test_ws13_f1_crisis_guard_wiring.py`
++  (the salt in the setup; the pinned subscriptions and task names now include the erasure group; 8 new salt cases)
++
++## RED
++
++- Wiring file and the real-infra file: `ModuleNotFoundError: No module named 'src.domain.erasure'`.
++- Repository contract: 6 failed in memory and 6 on Postgres (`no attribute 'erase_subject'`, `'delete_risk_window'`,
++  `'pseudonymize_user'`).
++- Strict start: 12 failed (4 on the subscriptions, 8 on the salt).
++- Two of the wiring cases were first wrong in their setup (a backup or the mailbox took the mail). After the correction
++  they passed at once, so the mutations below are their proof.
++
++Mutations on a copy (removed): 19 of 19 killed, control green. They cover the user lock, the time stamp, `last_event_at`,
++which links go, the old account column, the strictness, the order of the consumers, the watch and the digest catch.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 932 passed, 1 skipped (as before) |
++| `tests/realinfra/notification-alert-delivery` (real infrastructure) | 79 passed |
++| `tests/integration/test_phi_encryption_activation.py` | 8 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/test_syntax_and_imports.py`; `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++| `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` | 34 passed |
++
++ruff: no new finding in `src`; the new tests have the import-order finding of their neighbours.
++
++## Proposed rulings
++
++The four of the readiness section are followed. New:
++
++1. A late crisis event of an erased user, also a retry of the event whose page was in hand, opens a new episode under the
++   real id and pages once more - the service keeps no list of erased users, and a page too many is safer than one too few -
++   cost if wrong: a duplicate page, and the id stays until the erasure is repeated (WS-14.F3).
++2. The salt check also runs outside strict, where an empty salt passes - one path, and an unreadable setting shows at the
++   start - cost if wrong: one condition.
++3. The method that removes the links also removes the user's expired ones, used or not (hand-off of WS-13.3, this user
++   only) - cost if wrong: the trace of an old click, whose hash the episode still holds.
++4. `crisis_paging.py` is not changed, so `NONE_REPORTED` stays for the next task that edits it - cost if wrong: none.
++
++## Hand-offs
++
++- WS-14.F3 (**needed**, not only useful): repeat the erasure. A page, digest or event in hand can store the old id again
++  after the first run, in `notifications`, `risk_alert_windows` or `crisis_alerts`; the second run clears all three
++  (tested for the episode and the record).
++- WS-05.14: the producer verification of `user.erasure.completed` for notification-service. Its contract file and
++  `expected_failures.yaml` do not exist yet. Stores reported: `notification_delivery_records`, `notification_risk_windows`,
++  `crisis_episodes_pseudonymized`, `event_tables`.
++- WS-12.12: use the same `crisis_pseudonym`, so that an escalation and its episode carry one id.
++- Unassigned: a general purge of expired `crisis_alert_ack_tokens` rows.
++- Done here: WS-09.17 (strict salt check), WS-13.15 (nothing to do), the notification half of the WS-13.3 hand-off.
++
++## Not verified
++
++- No run with a real `user.deleted` through Kafka: the subscription and the handler are tested, the plane is a stand-in
++  (WS-14.13 has its own tests of it). No full stack.
++- An erasure during a page is tested in memory, not on Postgres; there the lock against the pager's decision is.
++- Watching the erasure consumer means that `/live` fails when it dies, so the container restarts, the pager with it. That
++  is the shared pattern of WS-14.13.
++
++## Fix round 1
++
++Finding WS-13.14-R0-CRITICAL-1 (minor): closed. The head tree is in `snapshots.log` under `WS-13.14:fix1-head`.
++
++- The new tests confirmed it by a run: after the erasure the fallback mailbox got a new record and mail under the real id,
++  and a window further down the list was still mailed.
++- `domain/monitoring.py`: before each tier (so before each window too) the digest reads whether the listed window still
++  exists. A lost delivery record or a missing window ends that window: no further mail, no `failed` metric, and the next
++  window goes on. Only the `LookupError` of `record_attempt` means "erased"; a `KeyError` of a bug is still a failure.
++- `infrastructure/crisis_alert_repository.py`: `has_risk_window(user_id, started_at=)` in both stores. With the start, a
++  late assessment after the erasure does not bring the old summary back. `delivery_repository.py`: a docstring only (the
++  delivery records need no read of their own).
++
++RED: 5 of the wiring cases failed on the old `monitoring.py`; the new contract check failed on both stores (no
++`has_risk_window`). The other three new cases (an erasure after the last failed mail; a lookup bug in the mail and in the
++rendering) passed at once and are proven by mutation. Mutations on a copy (removed): 10 of 10 killed, control green; three
++survived the first run, which led to two of the cases.
++
++GREEN and regression: notification suite 940 passed, 1 skipped; `tests/realinfra/notification-alert-delivery` 80 passed;
++`test_phi_encryption_activation.py` 8; `tests/contracts` 9; `test_service_conformance.py` 21.
++
++Still open, as before:
++
++- A mail already handed to the relay goes out. In the moment between the read and the claim an erasure can still leave one
++  record and one mail; there is no lock across the two. The repeated erasure (WS-14.F3) removes the record.
++- The pager is not changed: a crisis page goes on after an erasure on purpose (ruling 1), and `crisis_paging.py` is not a
++  file of this task.
++- The digest beside an erasure is tested in memory; on Postgres only the new read and the lost record are.
+diff --git a/infrastructure/test/README.md b/infrastructure/test/README.md
+index 6ed4f0f..2c2b162 100644
+--- a/infrastructure/test/README.md
++++ b/infrastructure/test/README.md
+@@ -15,3 +15,21 @@ Standard-library LLM test double. Build context: `infrastructure/test/fake-llm`.
+ - `FAKE_LLM_TIMEOUT_SECONDS` (default 65) controls the `timeout` mode sleep.
+ 
+ Dev-profile stacks reach the Converse route with `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL=http://fake-llm:8080`.
++
++## stub-oidc
++
++Stand-in for Google sign-in (OpenID Connect). Build context: repository root. Port 8090, internal to the stack:
++`/__control/identity` has no authentication, so no port is published.
++
++- `POST /__control/identity {sub, email, email_verified}`: who the next `/authorize` signs in (none at start).
++- `GET /authorize`: 302 to `redirect_uri` with `code` and `state`; PKCE S256 and `nonce` are optional. 400, never a
++  redirect, for an unregistered `redirect_uri` (exact match) or a `scope` without `openid` or with a scope other than
++  `openid`, `email` and `profile`.
++- `POST /token` (`authorization_code`, `client_secret` in the form): an RS256 `id_token`, with `email` and
++  `email_verified` only when the scope had `email`. Codes are single use and live 60 seconds; `redirect_uri` and the
++  PKCE verifier are checked.
++- `GET /jwks`, `GET /.well-known/openid-configuration`. The signing key is new at every start.
++- Settings, all required: `STUB_OIDC_ISSUER`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET(_FILE)`,
++  `STUB_OIDC_REDIRECT_URIS` (the registered callbacks, separated by spaces).
++
++user-service ignores the `GOOGLE_OAUTH_*_URL` variables until WS-08.9, so a full sign-in does not run yet.
+diff --git a/infrastructure/test/stub-oidc/Dockerfile b/infrastructure/test/stub-oidc/Dockerfile
+new file mode 100644
+index 0000000..8b620d2
+--- /dev/null
++++ b/infrastructure/test/stub-oidc/Dockerfile
+@@ -0,0 +1,24 @@
++# syntax=docker/dockerfile:1.7
++# TEST ONLY (MVP-039): the stub OpenID Connect provider of the E2E stack; never deployed.
++# Build context: repository root.  docker build -f infrastructure/test/stub-oidc/Dockerfile .
++FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
++WORKDIR /build
++COPY requirements.lock ./requirements.lock
++RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
++ && uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock
++COPY docker/entrypoint.sh /build/entrypoint.sh
++RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
++
++FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++RUN groupadd --gid 1000 appuser \
++ && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser
++COPY --from=builder /opt/venv /opt/venv
++COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
++WORKDIR /app
++COPY infrastructure/test/stub-oidc/app.py ./app.py
++ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
++USER appuser
++EXPOSE 8090
++ENTRYPOINT ["/app/docker/entrypoint.sh"]
++CMD ["python", "-m", "uvicorn", "--factory", "app:create_app_from_env", "--host", "0.0.0.0", "--port", "8090", "--no-access-log", "--log-level", "warning"]
+diff --git a/infrastructure/test/stub-oidc/app.py b/infrastructure/test/stub-oidc/app.py
+new file mode 100644
+index 0000000..62e7de9
+--- /dev/null
++++ b/infrastructure/test/stub-oidc/app.py
+@@ -0,0 +1,158 @@
++"""Stub OpenID Connect provider standing in for Google on test stacks (MVP-039).
++
++TEST ONLY: ``POST /__control/identity`` lets anyone who can reach the port choose who signs in. It runs from
++docker-compose.test.yml on the internal network with no published port and is never deployed.
++
++Signs RS256 id_tokens with a key made at each process start. Codes are single use and live 60 seconds. PKCE (S256),
++the scope and the redirect_uri (the container registers its own; exact match) are checked, so a client that gets
++one wrong fails here as it would at Google. Nothing is logged: no code, token or secret (the container also runs
++uvicorn with --no-access-log).
++"""
++
++import base64
++import hashlib
++import hmac
++import json
++import os
++import secrets
++import time
++from typing import Annotated
++from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
++
++import jwt
++from cryptography.hazmat.primitives.asymmetric import rsa
++from fastapi import FastAPI, Form
++from fastapi.responses import JSONResponse, RedirectResponse
++from jwt.algorithms import RSAAlgorithm
++from pydantic import BaseModel, Field, StrictBool
++
++CODE_TTL_SECONDS = 60
++TOKEN_TTL_SECONDS = 3600
++SCOPES = ("openid", "email", "profile")   # any other scope is refused, so a misspelled one is not ignored
++
++
++class Identity(BaseModel):
++    sub: str = Field(min_length=1)
++    email: str = Field(min_length=1)
++    email_verified: StrictBool
++
++
++def _b64(data: bytes) -> str:
++    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
++
++
++def _same(given: str, expected: str) -> bool:
++    return hmac.compare_digest(given.encode(), expected.encode())
++
++
++def _error(error: str, status: int = 400) -> JSONResponse:
++    return JSONResponse({"error": error}, status_code=status)
++
++
++def create_app(*, issuer: str, client_id: str, client_secret: str,
++               redirect_uris: frozenset[str] | None = None) -> FastAPI:
++    """``redirect_uris`` are the client's registered callbacks; None (in-process tests only) accepts any http(s) URL."""
++    expected_client_id, expected_secret = client_id, client_secret
++    app = FastAPI(title="stub-oidc (TEST ONLY)", docs_url=None, redoc_url=None, openapi_url=None)
++
++    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    jwk = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
++    # RFC 7638: the kid is the SHA-256 thumbprint of the required members, sorted, without spaces
++    kid = _b64(hashlib.sha256(json.dumps({"e": jwk["e"], "kty": "RSA", "n": jwk["n"]},
++                                         separators=(",", ":"), sort_keys=True).encode()).digest())
++    jwks = {"keys": [{"kty": "RSA", "n": jwk["n"], "e": jwk["e"], "kid": kid, "alg": "RS256", "use": "sig"}]}
++
++    identity: Identity | None = None
++    codes: dict[str, dict] = {}   # every handler is async and never awaits, so no lock is needed
++
++    @app.post("/__control/identity")
++    async def set_identity(body: Identity) -> dict:
++        nonlocal identity
++        identity = body
++        return {"ok": True}
++
++    @app.get("/authorize")
++    async def authorize_request(client_id: str = "", redirect_uri: str = "", state: str = "",
++                                nonce: str | None = None, response_type: str = "", scope: str = "",
++                                code_challenge: str | None = None, code_challenge_method: str | None = None):
++        # a bad request is answered here and never redirected (RFC 6749 4.1.2.1)
++        if not _same(client_id, expected_client_id):
++            return _error("invalid_client")
++        if redirect_uris is not None and redirect_uri not in redirect_uris:
++            return _error("redirect_uri_mismatch")
++        target = urlsplit(redirect_uri)
++        if target.scheme not in ("http", "https") or not target.netloc or target.fragment:
++            return _error("invalid_request")
++        if response_type != "code":
++            return _error("unsupported_response_type")
++        scopes = frozenset(scope.split())
++        if not scopes <= set(SCOPES):
++            return _error("invalid_scope")
++        if "openid" not in scopes:   # without it there is no id_token to sign in with
++            return _error("invalid_request")
++        if (code_challenge or code_challenge_method) and not (code_challenge and code_challenge_method == "S256"):
++            return _error("invalid_request")
++        if identity is None:
++            return _error("no_identity_set")
++        now = time.monotonic()
++        for old in [c for c, grant in codes.items() if grant["expires"] < now]:
++            del codes[old]
++        code = secrets.token_urlsafe(32)
++        codes[code] = {"identity": identity, "redirect_uri": redirect_uri, "nonce": nonce,
++                       "scopes": scopes, "challenge": code_challenge, "expires": now + CODE_TTL_SECONDS}
++        query = [*parse_qsl(target.query, keep_blank_values=True), ("code", code), ("state", state)]
++        return RedirectResponse(urlunsplit(target._replace(query=urlencode(query))), status_code=302)
++
++    @app.post("/token")
++    async def token(grant_type: Annotated[str, Form()] = "", code: Annotated[str, Form()] = "",
++                    client_id: Annotated[str, Form()] = "", client_secret: Annotated[str, Form()] = "",
++                    redirect_uri: Annotated[str, Form()] = "", code_verifier: Annotated[str, Form()] = ""):
++        # the client first: a refused client does not use the code up
++        if not (_same(client_id, expected_client_id) & _same(client_secret, expected_secret)):
++            return _error("invalid_client", 401)
++        if grant_type != "authorization_code":
++            return _error("unsupported_grant_type")
++        grant = codes.pop(code, None)   # single use, whatever happens next
++        if grant is None or grant["expires"] < time.monotonic() or redirect_uri != grant["redirect_uri"]:
++            return _error("invalid_grant")
++        if grant["challenge"] is None:
++            if code_verifier:   # PKCE downgrade: the code was issued without a challenge
++                return _error("invalid_grant")
++        elif not _same(_b64(hashlib.sha256(code_verifier.encode()).digest()), grant["challenge"]):
++            return _error("invalid_grant")
++        now = int(time.time())
++        claims = {"iss": issuer, "aud": expected_client_id, "iat": now, "exp": now + TOKEN_TTL_SECONDS,
++                  "sub": grant["identity"].sub}
++        if "email" in grant["scopes"]:
++            claims |= {"email": grant["identity"].email, "email_verified": grant["identity"].email_verified}
++        if grant["nonce"] is not None:
++            claims["nonce"] = grant["nonce"]
++        return JSONResponse({"access_token": secrets.token_urlsafe(32), "token_type": "Bearer",
++                             "expires_in": TOKEN_TTL_SECONDS,
++                             "id_token": jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})},
++                            headers={"Cache-Control": "no-store"})
++
++    @app.get("/jwks")
++    async def keys() -> dict:
++        return jwks
++
++    @app.get("/.well-known/openid-configuration")
++    async def discovery() -> dict:
++        return {"issuer": issuer, "authorization_endpoint": f"{issuer}/authorize",
++                "token_endpoint": f"{issuer}/token", "jwks_uri": f"{issuer}/jwks", "scopes_supported": list(SCOPES),
++                "response_types_supported": ["code"], "subject_types_supported": ["public"],
++                "id_token_signing_alg_values_supported": ["RS256"], "code_challenge_methods_supported": ["S256"],
++                "token_endpoint_auth_methods_supported": ["client_secret_post"]}
++
++    return app
++
++
++def create_app_from_env() -> FastAPI:
++    """The container's factory: every setting is required, so a half-configured stub does not start."""
++    names = ("STUB_OIDC_ISSUER", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "STUB_OIDC_REDIRECT_URIS")
++    values = [os.environ.get(name, "").strip() for name in names]
++    missing = [name for name, value in zip(names, values, strict=True) if not value]
++    if missing:
++        raise RuntimeError(f"stub-oidc: set {', '.join(missing)}")
++    return create_app(issuer=values[0], client_id=values[1], client_secret=values[2],
++                      redirect_uris=frozenset(values[3].split()))   # separated by spaces
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index eb4d6b9..caac4ab 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -79,7 +79,7 @@ SERVICE_PORTS = {"orchestrator-service": 8000, "user-service": 8001, "safety-ser
+ MVP_SERVICES = tuple(SERVICE_PORTS)
+ 
+ # docker-compose.test.yml, key by key (tests/solace_testing/test_mvp_039_e2e_helpers.py holds the file to these).
+-OVERLAY_SERVICES = ("fake-llm", "mailpit")                   # the services only the overlay defines
++OVERLAY_SERVICES = ("fake-llm", "mailpit", "stub-oidc")      # the services only the overlay defines
+ OVERLAY_RESET_KEYS = ("container_name", "ports", "env_file")  # reset on every service of the base and prod files
+ OVERLAY_APP_ENV_KEYS = frozenset({
+     "EMAIL_ENABLED", "EMAIL_SMTP_HOST", "EMAIL_SMTP_PORT", "EMAIL_SMTP_TLS_MODE", "SSL_CERT_FILE",
+@@ -89,9 +89,12 @@ OVERLAY_APP_ENV_KEYS = frozenset({
+     "NOTIFICATION_REPAGE_AFTER_SECONDS", "NOTIFICATION_ALERT_COALESCE_SECONDS", "NOTIFICATION_MAX_REPAGES",
+     "WEAVIATE_ENABLED",
+ })
+-# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, and the
+-# base of its account links.
+-OVERLAY_USER_ENV_KEYS = frozenset({"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"})
++# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, the
++# base of its account links, and Google sign-in against stub-oidc.
++OVERLAY_USER_ENV_KEYS = frozenset({
++    "USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL",
++    "GOOGLE_OAUTH_ISSUER", "GOOGLE_OAUTH_AUTHORIZE_URL", "GOOGLE_OAUTH_TOKEN_URL", "GOOGLE_OAUTH_JWKS_URL",
++    "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI", "OAUTH_ALLOWED_REDIRECT_ORIGINS"})
+ OVERLAY_CADDY_ENV_KEYS = frozenset({"CADDY_API_SITE", "CADDY_AUTH_SITE", "DOMAIN"})
+ # The one service key the overlay adds to the app services: ``secrets: [e2e-ca.crt]``, the per-run CA that
+ # SSL_CERT_FILE names in strict, mounted at /run/secrets/e2e-ca.crt (both profiles, so one overlay serves both).
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index 7288623..a5569c7 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -423,7 +423,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
+     assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
+     # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
+     # builds its account links on the harness's app host (WS-14.6)
+-    assert e2e.OVERLAY_USER_ENV_KEYS == {"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"}
++    assert e2e.OVERLAY_USER_ENV_KEYS == {
++        "USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL",
++        # Google sign-in against the stub provider (WS-05.12)
++        "GOOGLE_OAUTH_ISSUER", "GOOGLE_OAUTH_AUTHORIZE_URL", "GOOGLE_OAUTH_TOKEN_URL", "GOOGLE_OAUTH_JWKS_URL",
++        "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI", "OAUTH_ALLOWED_REDIRECT_ORIGINS"}
+     for name in e2e.MVP_SERVICES:
+         extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
+         assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
+@@ -449,7 +453,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
+         assert set(e2e.OVERLAY_RESET_KEYS) <= set(spec) <= allowed, (name, set(spec) ^ allowed)
+         assert spec["container_name"] is None and spec["env_file"] == []
+         assert spec["ports"] == (["127.0.0.1::8080", "127.0.0.1::8081"] if name == "caddy" else []), name
+-    assert set(e2e.OVERLAY_SERVICES) == {"fake-llm", "mailpit"}
++    assert set(e2e.OVERLAY_SERVICES) == {"fake-llm", "mailpit", "stub-oidc"}
+ 
+ 
+ def test_mvp_039_overlay_mounts_the_e2e_ca_on_every_app_service_from_the_run_secrets_dir():
+diff --git a/tests/solace_testing/test_mvp_039_stub_oidc.py b/tests/solace_testing/test_mvp_039_stub_oidc.py
+new file mode 100644
+index 0000000..ef307c6
+--- /dev/null
++++ b/tests/solace_testing/test_mvp_039_stub_oidc.py
+@@ -0,0 +1,269 @@
++"""MVP-039: the stub OIDC provider that stands in for Google on test stacks (infrastructure/test/stub-oidc)."""
++import base64
++import hashlib
++import importlib.util
++import json
++import secrets
++from pathlib import Path
++from urllib.parse import parse_qs, urlsplit
++
++import jwt
++import pytest
++from fastapi.testclient import TestClient
++
++from solace_testing import e2e
++
++REPO = Path(__file__).resolve().parents[2]
++APP = REPO / "infrastructure" / "test" / "stub-oidc" / "app.py"
++ISSUER = "http://stub"
++CLIENT = "e2e-client"
++SECRET = secrets.token_urlsafe(16)   # made per run
++CALLBACK = "http://cb/x"
++IDENTITY = {"sub": "g-123", "email": "user-a@test.invalid", "email_verified": True}
++
++
++def _load():
++    spec = importlib.util.spec_from_file_location("stub_oidc_app", APP)   # the directory has a hyphen
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++@pytest.fixture(scope="module")
++def mod():
++    return _load()
++
++
++@pytest.fixture
++def client(mod):
++    client = TestClient(mod.create_app(issuer=ISSUER, client_id=CLIENT, client_secret=SECRET))
++    assert client.post("/__control/identity", json=IDENTITY).status_code == 200
++    return client
++
++
++def _authorize(client, **extra):
++    params = {"client_id": CLIENT, "redirect_uri": CALLBACK, "state": "st", "nonce": "n1",
++              "response_type": "code", "scope": "openid email", **extra}
++    return client.get("/authorize", params={k: v for k, v in params.items() if v is not None}, follow_redirects=False)
++
++
++def _code(client, **extra):
++    response = _authorize(client, **extra)
++    assert response.status_code == 302, response.text
++    return parse_qs(urlsplit(response.headers["location"]).query)["code"][0]
++
++
++def _exchange(client, code, **extra):
++    form = {"grant_type": "authorization_code", "code": code, "client_id": CLIENT, "client_secret": SECRET,
++            "redirect_uri": CALLBACK, **extra}
++    return client.post("/token", data={k: v for k, v in form.items() if v is not None})
++
++
++def _verify(token, jwks, *, audience, issuer):
++    kid = jwt.get_unverified_header(token)["kid"]
++    key = next(k for k in jwt.PyJWKSet.from_dict(jwks).keys if k.key_id == kid)
++    return jwt.decode(token, key.key, algorithms=["RS256"], audience=audience, issuer=issuer,
++                      options={"require": ["exp", "iat", "sub", "aud", "iss"]})
++
++
++def _challenge(verifier):
++    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
++
++
++def test_mvp_039_id_token_verifies_against_jwks(client):
++    location = _authorize(client).headers["location"]
++    assert location.startswith(CALLBACK + "?") and parse_qs(urlsplit(location).query)["state"] == ["st"]
++    response = _exchange(client, parse_qs(urlsplit(location).query)["code"][0])
++    tok = response.json()
++    assert (tok["token_type"], tok["expires_in"]) == ("Bearer", 3600) and tok["access_token"]
++    assert response.headers["cache-control"] == "no-store"
++    claims = _verify(tok["id_token"], client.get("/jwks").json(), audience=CLIENT, issuer=ISSUER)
++    assert (claims["sub"], claims["email"], claims["email_verified"], claims["nonce"]) == (
++        "g-123", "user-a@test.invalid", True, "n1")
++    assert claims["exp"] - claims["iat"] == 3600
++
++
++def test_mvp_039_kid_is_the_key_thumbprint_and_keys_are_per_start(mod, client):
++    (jwk,) = client.get("/jwks").json()["keys"]
++    canonical = json.dumps({"e": jwk["e"], "kty": "RSA", "n": jwk["n"]}, separators=(",", ":"), sort_keys=True)
++    assert jwk["kid"] == base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).rstrip(b"=").decode()
++    assert (jwk["kty"], jwk["alg"], jwk["use"]) == ("RSA", "RS256", "sig") and "d" not in jwk
++    other = TestClient(mod.create_app(issuer=ISSUER, client_id=CLIENT, client_secret=SECRET))
++    assert other.get("/jwks").json()["keys"][0]["kid"] != jwk["kid"]
++
++
++def test_mvp_039_codes_are_single_use_and_secrets_checked(client):
++    code = _code(client)
++    wrong = _exchange(client, code, client_secret="not-" + SECRET)
++    assert (wrong.status_code, wrong.json()) == (401, {"error": "invalid_client"})
++    assert _exchange(client, code, client_secret=None).status_code == 401
++    assert _exchange(client, code, client_id="someone-else").status_code == 401
++    assert _exchange(client, code).status_code == 200          # a refused client does not use the code up
++    again = _exchange(client, code)
++    assert (again.status_code, again.json()) == (400, {"error": "invalid_grant"})
++    assert _exchange(client, "never-issued").status_code == 400
++    assert _exchange(client, _code(client), grant_type="refresh_token").status_code == 400
++
++
++def test_mvp_039_a_code_expires_after_a_minute(mod, client, monkeypatch):
++    now = [1000.0]
++    monkeypatch.setattr(mod.time, "monotonic", lambda: now[0])
++    fresh, stale = _code(client), _code(client)
++    now[0] += 59
++    assert _exchange(client, fresh).status_code == 200
++    now[0] += 2
++    assert _exchange(client, stale).status_code == 400
++
++
++def test_mvp_039_redirect_uri_must_match_the_authorize_call(client):
++    assert _exchange(client, _code(client), redirect_uri="http://cb/other").status_code == 400
++    assert _exchange(client, _code(client), redirect_uri=None).status_code == 400
++
++
++def test_mvp_039_pkce_is_checked_when_the_client_sends_it(client):
++    verifier = secrets.token_urlsafe(32)
++    pkce = {"code_challenge": _challenge(verifier), "code_challenge_method": "S256"}
++    assert _exchange(client, _code(client, **pkce), code_verifier=verifier).status_code == 200
++    assert _exchange(client, _code(client, **pkce)).status_code == 400
++    assert _exchange(client, _code(client, **pkce), code_verifier=verifier + "x").status_code == 400
++    # the challenge itself is not a verifier (no 'plain' fallback), and plain is refused at /authorize
++    assert _exchange(client, _code(client, **pkce), code_verifier=pkce["code_challenge"]).status_code == 400
++    assert _authorize(client, code_challenge=verifier, code_challenge_method="plain").status_code == 400
++    assert _authorize(client, code_challenge=verifier).status_code == 400
++    assert _authorize(client, code_challenge_method="S256").status_code == 400
++    # without PKCE the flow still works; a verifier for a code issued without a challenge is refused (downgrade)
++    assert _exchange(client, _code(client)).status_code == 200
++    assert _exchange(client, _code(client), code_verifier=verifier).status_code == 400
++
++
++@pytest.mark.parametrize("change", [{"client_id": "someone-else"}, {"response_type": "token"},
++                                    {"redirect_uri": None}, {"redirect_uri": "not-a-url"}])
++def test_mvp_039_authorize_refuses_a_bad_request_without_redirecting(client, change):
++    response = _authorize(client, **change)
++    assert response.status_code == 400 and "location" not in response.headers
++
++
++@pytest.mark.parametrize(("scope", "error"), [
++    (None, "invalid_request"), ("", "invalid_request"), ("profile", "invalid_request"),
++    ("email profile", "invalid_request"), ("openidemail", "invalid_scope"), ("openid,email", "invalid_scope"),
++    ("openid emial", "invalid_scope"), ("openid email nonsense", "invalid_scope")])
++def test_mvp_039_authorize_refuses_a_scope_that_cannot_sign_anyone_in(client, scope, error):
++    response = _authorize(client, scope=scope)
++    assert (response.status_code, response.json()) == (400, {"error": error}) and "location" not in response.headers
++
++
++@pytest.mark.parametrize(("scope", "has_email"), [("openid", False), ("openid profile", False),
++                                                  ("openid email", True), ("openid email profile", True)])
++def test_mvp_039_the_email_claims_need_the_email_scope(client, scope, has_email):
++    tok = _exchange(client, _code(client, scope=scope)).json()
++    claims = _verify(tok["id_token"], client.get("/jwks").json(), audience=CLIENT, issuer=ISSUER)
++    assert claims["sub"] == "g-123"
++    assert ("email" in claims, "email_verified" in claims) == (has_email, has_email)
++
++
++@pytest.mark.parametrize("uri", ["http://evil.invalid/steal", "https://cb/x", "http://cb:81/x", "http://cb/x/",
++                                 "http://cb/X", "http://cb/x?a=1", "http://a@cb/x", "http://cb", "http://[", None])
++def test_mvp_039_only_a_registered_redirect_uri_gets_a_code(mod, uri):
++    client = TestClient(mod.create_app(issuer=ISSUER, client_id=CLIENT, client_secret=SECRET,
++                                       redirect_uris=frozenset({CALLBACK, "http://cb/second"})))
++    client.post("/__control/identity", json=IDENTITY)
++    response = _authorize(client, redirect_uri=uri)
++    assert (response.status_code, response.json()) == (400, {"error": "redirect_uri_mismatch"})
++    assert "location" not in response.headers
++    for registered in (CALLBACK, "http://cb/second"):
++        assert _exchange(client, _code(client, redirect_uri=registered), redirect_uri=registered).status_code == 200
++
++
++def test_mvp_039_authorize_keeps_the_redirect_query_and_nonce_is_optional(client):
++    location = _authorize(client, redirect_uri="http://cb/x?keep=1", nonce=None).headers["location"]
++    query = parse_qs(urlsplit(location).query)
++    assert query["keep"] == ["1"] and query["state"] == ["st"]
++    tok = _exchange(client, query["code"][0], redirect_uri="http://cb/x?keep=1").json()
++    assert "nonce" not in _verify(tok["id_token"], client.get("/jwks").json(), audience=CLIENT, issuer=ISSUER)
++
++
++def test_mvp_039_identity_is_fixed_when_the_code_is_issued_and_can_be_unverified(mod):
++    client = TestClient(mod.create_app(issuer=ISSUER, client_id=CLIENT, client_secret=SECRET))
++    assert _authorize(client).status_code == 400   # nobody is signed in at the provider yet
++    # a string is not a boolean: "false" must never turn into a verified address
++    assert client.post("/__control/identity", json={**IDENTITY, "email_verified": "false"}).status_code == 422
++    client.post("/__control/identity", json={**IDENTITY, "email_verified": False})
++    code = _code(client)
++    client.post("/__control/identity", json={"sub": "g-9", "email": "user-b@test.invalid", "email_verified": True})
++    claims = _verify(_exchange(client, code).json()["id_token"], client.get("/jwks").json(),
++                     audience=CLIENT, issuer=ISSUER)
++    assert (claims["sub"], claims["email_verified"]) == ("g-123", False)
++
++
++def test_mvp_039_discovery_document_points_at_the_stub(client):
++    doc = client.get("/.well-known/openid-configuration").json()
++    assert (doc["issuer"], doc["authorization_endpoint"], doc["token_endpoint"], doc["jwks_uri"]) == (
++        ISSUER, f"{ISSUER}/authorize", f"{ISSUER}/token", f"{ISSUER}/jwks")
++    assert doc["id_token_signing_alg_values_supported"] == ["RS256"]
++    assert doc["code_challenge_methods_supported"] == ["S256"]
++
++
++STUB_ENV = {"STUB_OIDC_ISSUER": "http://stub-oidc:8090", "GOOGLE_OAUTH_CLIENT_ID": CLIENT,
++            "GOOGLE_OAUTH_CLIENT_SECRET": SECRET, "STUB_OIDC_REDIRECT_URIS": CALLBACK + " http://cb/second"}
++
++
++@pytest.mark.parametrize("missing", sorted(STUB_ENV))
++def test_mvp_039_the_container_refuses_to_start_without_its_settings(mod, monkeypatch, missing):
++    for name, value in STUB_ENV.items():
++        monkeypatch.setenv(name, value)
++    assert mod.create_app_from_env().title == "stub-oidc (TEST ONLY)"
++    monkeypatch.setenv(missing, " ")
++    with pytest.raises(RuntimeError, match=missing):
++        mod.create_app_from_env()
++
++
++def test_mvp_039_the_container_registers_the_redirect_uris_it_is_given(mod, monkeypatch):
++    for name, value in STUB_ENV.items():
++        monkeypatch.setenv(name, value)
++    client = TestClient(mod.create_app_from_env())
++    client.post("/__control/identity", json=IDENTITY)
++    assert [_authorize(client, redirect_uri=uri).status_code
++            for uri in (CALLBACK, "http://cb/second", "http://cb/other", STUB_ENV["STUB_OIDC_REDIRECT_URIS"])] == [
++        302, 302, 400, 400]
++
++
++# --------------------------------------------------------------------------------------------- the overlay
++
++def _overlay():
++    return e2e.load_compose_yaml((REPO / "docker-compose.test.yml").read_text(encoding="utf-8"))
++
++
++def test_mvp_039_overlay_runs_the_stub_inside_the_stack_only():
++    stub = _overlay()["services"]["stub-oidc"]
++    assert stub["build"] == {"context": ".", "dockerfile": "infrastructure/test/stub-oidc/Dockerfile"}
++    assert "ports" not in stub and stub["networks"] == ["backend"]
++    # the client secret arrives as a file, from the same source user-service reads (IF-22)
++    assert stub["configs"] == [{"source": "GOOGLE_OAUTH_CLIENT_SECRET",
++                                "target": "/run/secrets/GOOGLE_OAUTH_CLIENT_SECRET"}]
++    assert stub["environment"] == {
++        "STUB_OIDC_ISSUER": "http://stub-oidc:8090", "GOOGLE_OAUTH_CLIENT_ID": CLIENT,
++        "STUB_OIDC_REDIRECT_URIS": "http://auth.e2e.invalid/api/v1/auth/oauth/google/callback",
++        "GOOGLE_OAUTH_CLIENT_SECRET_FILE": "/run/secrets/GOOGLE_OAUTH_CLIENT_SECRET"}
++
++
++def test_mvp_039_overlay_points_user_service_at_the_stub():
++    env = _overlay()["services"]["user-service"]["environment"]
++    assert {k: v for k, v in env.items() if k.startswith(("GOOGLE_", "OAUTH_"))} == {
++        "GOOGLE_OAUTH_ISSUER": "http://stub-oidc:8090",
++        "GOOGLE_OAUTH_AUTHORIZE_URL": "http://stub-oidc:8090/authorize",
++        "GOOGLE_OAUTH_TOKEN_URL": "http://stub-oidc:8090/token",
++        "GOOGLE_OAUTH_JWKS_URL": "http://stub-oidc:8090/jwks",
++        "GOOGLE_OAUTH_CLIENT_ID": CLIENT,
++        "GOOGLE_OAUTH_REDIRECT_URI": "http://auth.e2e.invalid/api/v1/auth/oauth/google/callback",
++        "OAUTH_ALLOWED_REDIRECT_ORIGINS": "http://app.e2e.invalid",
++    }
++
++
++def test_mvp_039_image_pins_the_same_bases_as_the_service_images():
++    service = (REPO / "services" / "user-service" / "Dockerfile").read_text(encoding="utf-8")
++    stub = APP.with_name("Dockerfile").read_text(encoding="utf-8")
++    pins = [line for line in service.splitlines() if "@sha256:" in line]
++    assert pins and set(pins) <= set(stub.splitlines())
++    assert "uv pip sync --python /opt/venv/bin/python --require-hashes requirements.lock" in stub
++    assert "USER appuser" in stub and '"--no-access-log"' in stub
++    assert 'ENTRYPOINT ["/app/docker/entrypoint.sh"]' in stub

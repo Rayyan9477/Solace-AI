@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (05:15 UTC): safety chain 12.10 to 12.11 held; W2 landing rehearsal under way
+- At 05:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 89 held in `exec-state/pending/`; 10 in progress; 118 not started.
+- Held since 04:23: WS-12.10 and WS-12.11 (the safety chain 12.6 to 12.11 is complete), WS-15.6, WS-08.7, WS-05.10 (W2), WS-13.14 and WS-18.12 (W3).
+- WS-12.3 part D is built (tree `f2622b1`) and in review; closing batch E: E3 and E5 run beside it in `lexe`; E1 and E2 follow.
+- Started early on the joined W1 code (commit `03e385e`): WS-05.22, WS-12.F2, WS-12.F3. Started: WS-15.7 (W2), WS-08.8, WS-04.10, WS-05.12 (W3).
+- Landing rehearsal of W2 (controller's report; the scribe has not checked it): the 45 held W2 patches apply on the joined W1 code without a conflict; joint tests pass, except one therapy red that waits for the lexicon.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (04:23 UTC): WS-10.13, WS-10.14, WS-14.13 and WS-14.16 held; W1 landing rehearsal passed
 - At 04:23 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 82 held in `exec-state/pending/`; 10 in progress; 125 not started.
 - Held: WS-10.13 and WS-10.14 (W2; merge 10.14 with or after WS-11.8), WS-14.13 and WS-14.16 (W3). Finished clean, check running: WS-12.10 (W1).

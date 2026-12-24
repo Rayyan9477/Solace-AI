@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.6-report.md b/docs/mvp/exec-state/reports/WS-15.6-report.md
 new file mode 100644
-index 0000000..418a9df
+index 0000000..0ea7d8f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.6-report.md
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,190 @@
 +# WS-15.6 report: the crisis reply reports the stored phase and survives a session-store failure (MVP-201, MVP-095)
 +
 +Base tree `87cca97b30940c81a9d29614dc71f63aef7e5bd1`; the head tree is `WS-15.6:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS:
@@ -167,6 +167,33 @@ index 0000000..418a9df
 + 
 + 
 +```
++
++## Fix round 3
++Base of the round: `WS-15.6:fix3-base` `4fb9adfd08aece848d62a50917230236e8891537` (the same code as `WS-15.6:fix2-head`); head: `WS-15.6:fix3-head` in
++`snapshots.log`. Changed: this report only.
++
++| Finding | State |
++|---|---|
++| R0-SPEC-1 (`test_mvp_094_crisis_event.py`) | **open: it needs one controller step, not another fix round** |
++
++I agree with the finding. Its fix starts with "the controller adds the file to the task", and the declared list of this round still does not hold the file. The
++round allows an undeclared test file only when its set-up alone changes and every assertion stays; this fix replaces an assertion.
++
++**To close it**, do one of these:
++- add `services/therapy_service/tests/test_mvp_094_crisis_event.py` to the declared files and allow the replacement of this one assertion, or
++- apply the patch of "Fix round 2" to the tree before the held patch is made.
++
++**RED (this tree):** `test_mvp_094_crisis_event.py`: 1 failed, 48 passed (`test_mvp_094_session_store_that_raises_does_not_lose_the_page`).
++
++**GREEN (on a copy only, with the patch):** the same file: 49 passed.
++
++**Regression (this tree, without the patch):** `services/therapy_service/tests` 688 passed, 1 xfailed, 2 failed (this test, and the known
++`test_danger_to_others_is_flagged`); `tests/contracts` and `tests/integration/test_therapy_flow.py` 18 passed.
++
++## Closing, by the controller (2026-12-24)
++
++SPEC-1: the obsolete assertion in `test_mvp_094_session_store_that_raises_does_not_lose_the_page` is replaced as proposed (the crash that it pinned is what this
++task removes). The page is still asserted.
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index b5dd839..dd72428 100644
 --- a/services/therapy_service/src/domain/response_generator.py
@@ -507,6 +534,21 @@ index 3756d59..98c8f5f 100644
          if self._settings.enable_flexible_transitions:
              # Only allow forward transitions even in flexible mode
              phase_order = [
+diff --git a/services/therapy_service/tests/test_mvp_094_crisis_event.py b/services/therapy_service/tests/test_mvp_094_crisis_event.py
+index eae1150..e52cfe4 100644
+--- a/services/therapy_service/tests/test_mvp_094_crisis_event.py
++++ b/services/therapy_service/tests/test_mvp_094_crisis_event.py
+@@ -187,8 +187,8 @@ async def test_mvp_094_session_store_that_raises_does_not_lose_the_page() -> Non
+ 
+     publisher = CapturingPublisher()
+     orch, uid, start = await _started(publisher, session_store=_DownStore())
+-    with pytest.raises(ConnectionError):
+-        await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    assert "988" in result.response_text and result.degraded == ["session_store_unavailable"]  # WS-15.6: the reply never fails
+     assert len(publisher.events) == 1
+ 
+ 
 diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
 new file mode 100644
 index 0000000..39ddda4

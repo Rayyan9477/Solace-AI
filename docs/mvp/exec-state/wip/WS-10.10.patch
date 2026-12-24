@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
 new file mode 100644
-index 0000000..b704d3d
+index 0000000..5adb548
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,180 @@
 +# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
 +
 +Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
@@ -148,6 +148,42 @@ index 0000000..b704d3d
 +  resumes it. The thread is then refused as damaged, instead of losing values without a sign. The accepted ruling is one replica.
 +- With Postgres down, turns queue on the saver's one lock, 3 s for each read, so many turns at once reach `turn_timeout`. Crisis replies do not wait for it.
 +- Not verified: `tcp_user_timeout` itself (only that it is set), and the limit on a TLS connection.
++
++## Fix round 2
++
++The one finding (R1-DB-1) is closed, not disputed. The defect class is "a cancellation is lost in the checkpoint connection, so given-up work goes on". It had two causes:
++
++| Cause | Change in `checkpointer.py` | Test that was red |
++|---|---|---|
++| The socket shutdown ends psycopg's second wait with an `OperationalError`, which replaced the `CancelledError` (the finding) | `_BoundedConnection.wait` raises `CancelledError` for a psycopg error in a cancelled task | `..._goes_silent_in_a_statement_is_given_up[True]`: the chat node ran for the given-up turn (`1 == 0`) |
++| Same cause, other victim: the janitor took it for a failed run and went on after it was stopped | the same | new: `..._a_janitor_that_is_stopped_while_its_connection_is_silent_ends` |
++| Also found: `psycopg_pool` takes a **cancelled check** for a failed one and goes on with another connection. A turn whose deadline passed in that second also ran the graph | `_CheckpointPool.getconn` gives the connection back and raises `CancelledError`; a `PoolTimeout` after a cancellation too | new: `..._given_up_while_its_connection_is_checked_is_over[True]` (the graph ran) and `[False]` (the step ended with `PoolTimeout`, not cancelled) |
++
++The tests check that the chat node did not run, that the thread holds nothing of the given-up turn, that the step ended as cancelled, and that the pool has all its connections back.
++In the unit file only the name of the patched pool class changed (`_CheckpointPool`), so that its guard still guards.
++
++**Mutants** (scratch copy): 5 of 5 killed (`wait` never / always converts; `getconn` without the check after, without the conversion, without giving the connection back).
++
++**GREEN and regression, final code**
++
++| Suite | Result |
++|---|---|
++| unit file; real-infra file (37 cases) with the rest of `tests/realinfra/orchestrator-graph-crisis` | 64 passed; 45 passed, and 45 passed with `LANGGRAPH_STRICT_MSGPACK=true` |
++| `services/orchestrator_service/tests` | 6882 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (hand-off above, still open). With them, in a scratch copy with this code: the 3 pass |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Ruling (proposed)**
++
++9. A turn that is cancelled while its connection is checked may hold the saver's lock until the pool has found another connection, at most 3 s - to stop at once would mean overriding a
++   private method of the pool - cost if wrong: other threads wait up to 3 s once.
++
++**Concerns**
++
++- In the first mutant run the two "Postgres paused" cases failed once each, under two different mutants, at a load of 13. The reason was not recorded. Neither failed again, with the
++  same mutants or in 11 further runs of the final code (load up to 26). They have wall-clock limits, so load is likely, but that is not proven.
++- Not verified: the same cases on a TLS connection.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 new file mode 100644
 index 0000000..d0d8a98
@@ -1600,10 +1636,10 @@ index 0000000..eafcf66
 +    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 new file mode 100644
-index 0000000..1d260ac
+index 0000000..e0008fd
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,754 @@
 +"""MVP-066: checkpoints are durable in Postgres, ciphertext at rest, owner-bound, erasable and pruned."""
 +from __future__ import annotations
 +
@@ -2178,8 +2214,9 @@ index 0000000..1d260ac
 +        proxy.silence()
 +        proxy.refuses = not another
 +        assert "turn_timeout" in (await _turn(short, user, tid)).degraded
++        [step] = short._steps
 +        await _within(10, _settled(short))
-+        assert user not in ran and not h.saver.lock.locked()
++        assert step.cancelled() and user not in ran and not h.saver.lock.locked()
 +        assert await _count(pg_migrated, "checkpoints", tid) == 0
 +        if another:  # it is back, so the pool still has all of its connections
 +            together = asyncio.Barrier(h.pool.max_size)

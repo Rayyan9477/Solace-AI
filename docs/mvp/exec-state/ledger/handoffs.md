@@ -44,7 +44,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] WS-10.4 (bug round B-6, highest impact, schedule first in W1): the orchestrator `SafetyServiceClient` never authenticates to safety (always 401) and the keyword fallback can lower flags; owner told to prioritise.
 - [ ] WS-06.8 (bug round C-1 follow-on): the plane's strict fail-loud rule must keep the WS-15.F1 tests green.
 - [ ] WS-07.7 (bug round C-2): in strict, user-service's limiter keys on the socket peer (hops 0), so all anonymous users behind Caddy share one bucket; `TRUSTED_PROXY_HOPS` is set in compose but nothing reads it (see also the WS-03.5 entry below).
-- [ ] WS-12.11 (bug round C-3, minor): a safety endpoint without a service permission; enumerate routes in the RED.
+- [x] WS-12.11 (bug round C-3, minor): a safety endpoint without a service permission; enumerate routes in the RED.
 - [ ] WS-09.11 and WS-04.10 (bug round C-4): the audit logger is wired nowhere and no strict check requires its key.
 - [ ] WS-03.6 and WS-13.7 (bug round C-5): notification delivery settings (SMTP TLS mode, sender, fallback mailbox) are not in the env contract and strict does not check them.
 - [ ] WS-11.3 (bug round C-6): the orchestrator reports ready while the graph or a required peer is unusable.
@@ -128,7 +128,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-14.5) WS-14.16: publish user.created through the outbox, inside the signup transaction.
 - [ ] (from WS-12.4) WS-12.9 (patient safety): ON CONFLICT DO NOTHING plus publishing only when a row was created would drop a second /check for the same turn at a HIGHER level, although IF-09 says a rise always escalates. WS-12.9 must raise the stored row and publish on a rise.
 - [ ] (from WS-12.4) WS-12.9: use exactly ON CONFLICT (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL, and write source='manual' explicitly for manual escalations.
-- [ ] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
+- [x] (from WS-12.4) WS-12.10 / WS-10: the unique key is the turn id alone, not (user, turn). A replayed or client-chosen X-Turn-ID would suppress a later crisis decision, possibly another user's. The orchestrator must mint the turn id.
 - [x] (from WS-12.4) WS-12.F1: put the RLS policies after these blocks in upgrade() and before them in downgrade().
 - [ ] (from WS-13.3) WS-13.4: set first_detected_at on insert from the event's detection time, carry it in CrisisEpisode, and never overwrite it in save().
 - [ ] (from WS-13.3) WS-13.4: refuse kind='crisis_page' without both page_seq and recipient_hash, because NULLs get no duplicate protection. Hashes must be exactly 64 characters: char(64) pads shorter values with blanks.
@@ -367,7 +367,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-06.14) WS-04.10: solace.audit is now created compacted with unlimited retention. Compaction keeps only the last record per key, so it is no audit trail for records that share a key. I found nothing that publishes to it today.
 - [x] (from WS-06.14) WS-01.12: request R-01.4(b) is met. Topics are created at plane start and TOPIC_CONFIGS is the single registry.
 - [x] (from WS-06.14) Bookkeeper: the 12 tests/solace_infrastructure/kafka/test_topics.py cases can leave the known-red list in CLAUDE.md.
-- [ ] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
+- [x] (from WS-10.4) WS-12.9 / WS-12.10: /check must answer before it delivers the escalation (today a hanging notification service makes it miss the orchestrator's 2 s limit, and a crisis that only the safety service sees is lost to the chat turn); add a test in which notification hangs.
 - [ ] (from WS-14.7) Next E2E stack run (WS-05.22 or the controller): rebuild the user-service image first (solace/user-service:dev predates this change), then check that the e2e log has no e2e_login_rate_limited line.
 - [x] (from WS-14.7) WS-07.5: token revocation is left out of this task because D13 waits for the owner.
 - [x] (from WS-13.8) WS-13.10: put into the crisis runbook that the first boot with the new group reads all retained safety events and can page again for old crises.
@@ -436,7 +436,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.10) WS-09.11: request_id and correlation_id are VARCHAR(128); cut them at 128, not 64.
 - [ ] (from WS-09.10) Later audit tests in tests/realinfra: write rows with dummy hashes only to a private database (pg_migrated.create_database), or they break the chain in the shared one.
 - [ ] (from WS-18.3) WS-18.4: after a conflict the stored profile id can differ from the in-memory one, so read by user_id only. WS-09.7 must land first, or the phi_codec fixture raises ModuleNotFoundError.
-- [ ] (from WS-18.3) WS-18.12: write the tombstone with ON CONFLICT DO NOTHING inside acting_as_user, consider revoking UPDATE and DELETE from solace_app, and test that an erased profile cannot come back.
+- [x] (from WS-18.3) WS-18.12: write the tombstone with ON CONFLICT DO NOTHING inside acting_as_user, consider revoking UPDATE and DELETE from solace_app, and test that an erased profile cannot come back.
 - [ ] (from WS-07.5) WS-08.4: write the session key with revoke_session(session_id, until), where until is not earlier than the expiry of the session's last access token; mint sid; user-service's own identity routes must fail closed.
 - [ ] (from WS-07.5) WS-04.8 and WS-11.3: bootstrap.py gained one import line, one constant (also in __all__), one call after the event plane start, one function and docstring lines. tests/bootstrap/conftest.py is unchanged.
 - [ ] (from WS-07.5) WS-08.4: refresh_token_pair and decode_token_async return REVOCATION_CHECK_UNAVAILABLE for a refresh token while Redis is down. Answer it with 503, not 401, so the client keeps its session and tries again.
@@ -474,7 +474,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (controller) W2 landing: WS-17.5 and WS-17.6 land together, never 17.5 alone (reads would return envelopes)
 - [ ] (from WS-18.4) WS-18.5: must follow directly. A repository read failure, including PHIDecryptError, must raise and never become an empty profile.
 - [ ] (from WS-18.4) WS-18.5: _get_cached_profile logs error=str(e). The codec's text is safe, but a ValueError from OceanScores quotes a score; log the exception class only.
-- [ ] (from WS-18.4) WS-18.12: save_profile does not check the erasure tombstone, so a late write after an erasure stores a new profile. delete_user_data is now one transaction, so the tombstone can be written inside it.
+- [x] (from WS-18.4) WS-18.12: save_profile does not check the erasure tombstone, so a late write after an erasure stores a new profile. delete_user_data is now one transaction, so the tombstone can be written inside it.
 - [ ] (from WS-18.4) WS-09.15: the personality ADOPTERS conditions are met (solace_security.phi_codec import, active_key_id, no legacy encryptor name).
 - [ ] (from WS-18.4) WS-18.5: the database lock orders the writes for one user but does not merge them. Two detections that each read the old profile still overwrite each other, so the per-user lock around read, apply and persist is still needed.
 - [ ] (controller) W2 landing: WS-18.4 and WS-18.5 land together (a read failure must not overwrite a stored profile)
@@ -487,8 +487,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.6) WS-15.5 and WS-16.3: refuse role: system in the conversation_history of the therapy and diagnosis request bodies. A leading one still reaches the model with the system role, and their number is not limited.
 - [ ] (from WS-09.6) WS-15.10: pass memory context as generate(..., pinned_context=[...]). It must be text our own code builds, because pinned system messages keep their role and are never trimmed.
 - [ ] (controller) WS-17.F1 runs in the memory lane directly after WS-17.6, before 17.7 and 17.9; WS-05.F2 also needs WS-16.F2, and the mutexes named in its brief
-- [ ] (from WS-18.5) WS-18.12: ProfileStore.user_lock exists, and save and delete no longer lock (the caller holds the lock). _persist_profile must let ProfileErasedError through unwrapped.
-- [ ] (from WS-18.5) WS-18.12: besides the tombstone check in save_profile, add a version check to the upsert (WHERE personality_profiles.version = EXCLUDED.version - 1) and read and apply again when no row changes. purge_user_state runs only in the process that receives the event, so the cache also needs an expiry or a version check.
+- [x] (from WS-18.5) WS-18.12: ProfileStore.user_lock exists, and save and delete no longer lock (the caller holds the lock). _persist_profile must let ProfileErasedError through unwrapped.
+- [x] (from WS-18.5) WS-18.12: besides the tombstone check in save_profile, add a version check to the upsert (WHERE personality_profiles.version = EXCLUDED.version - 1) and read and apply again when no row changes. purge_user_state runs only in the process that receives the event, so the cache also needs an expiry or a version check.
 - [ ] (from WS-18.5) WS-18.6: the detectors in trait_detector.py still log error=str(e).
 - [ ] (from WS-18.5) Orchestrator (IF-11 consumers): /style and /adapt can now answer 503 where they gave a default style before; treat it as personality_unavailable.
 - [ ] (from WS-17.6) W172-REP-1 (handoffs.md line 83): the WS-17.6 part is done; WS-17.11 remains, so do not tick the whole line.
@@ -613,7 +613,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-14.10) WS-13 (alerts): add an alert rule for the ERROR events user_pii_unreadable and care_team_patient_unreadable; they mean that a clinician, or a patient's details, are missing from pages.
 - [ ] (from WS-14.10) WS-03 (key rotation runbook): keep a retired key until no users.encryption_key_id has its id; there is no bulk re-encryption. Never change ENCRYPTION_SEARCH_HASH_SALT.
 - [ ] (from WS-14.10) Still open from WS-14.11, no owner: the ORM model src/solace_infrastructure/database/entities/user_entities.py has the old widths, a unique email and no email_hash.
-- [ ] (from WS-14.12) WS-05.10: notification__user now has its provider verification; do not add a notification-user provider entry to tests/contracts/expected_failures.yaml (strict XPASS). The manifest does not exist yet, so nothing was removed.
+- [x] (from WS-14.12) WS-05.10: notification__user now has its provider verification; do not add a notification-user provider entry to tests/contracts/expected_failures.yaml (strict XPASS). The manifest does not exist yet, so nothing was removed.
 - [ ] (from WS-14.12) Owner of services/user-service/src/infrastructure/repository.py: the has_active_consent docstring does not mention expiry.
 - [ ] (from WS-14.12) Whoever wires ConsentService: add get_by_user, get_by_user_and_type and get_active_consent to the consent repositories.
 - [ ] (from WS-04.9) WS-08: api_auth.py detail=str(e) (about lines 375, 393, 434, 490) still shows exception text, now in error.message.
@@ -662,7 +662,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.4) WS-12.3: reduce the lexicon load time (about 33 s of processor time), or raise the start periods of every service that warms it.
 - [ ] (from WS-15.4) WS-12.3: add the 11 benign cases of the new test file to the negative set. CLINICAL-VALIDATION line 3 and the passage near line 129 still describe the deleted therapy regex.
 - [ ] (from WS-15.4) WS-15.5: expose risk_level, risk_categories and degraded in TherapyResponse; they are on TherapyMessageResult now.
-- [ ] (from WS-15.4) WS-15.6: a crisis turn whose session cannot be stored still ends in a 500 without the crisis resources (rule P2-9, unchanged here).
+- [x] (from WS-15.4) WS-15.6: a crisis turn whose session cannot be stored still ends in a 500 without the crisis resources (rule P2-9, unchanged here).
 - [ ] (from WS-15.4) WS-15.10: the real ContextAssembler hides a memory outage (fallback_on_error), so memory_context_unavailable appears only on a timeout or a raised error until its unavailable flag lands.
 - [ ] (from WS-15.4) WS-15.11: a failure result is still a 200 with an empty reply, also for a crisis message; the result now carries the risk.
 - [ ] (from WS-15.4) WS-12.3 part D and X-15: cover groups a to f in the 'Fix round 1' section of the report, or accept them with a Ruling and a line in CLINICAL-VALIDATION 11.7. a: ID-ATTACKER-HARM and AB-THREATENED miss wish, modal, intention and most threat and attempt forms. b: ID-IN-DANGER misses other subjects and every 'put in danger' form. c: its pattern 3 has a closed object list. d: its requires_first_person setting drops third-person danger to self or others. e: ID-OTHER-SUICIDE misses given names, children without 'my', and some wish and intention verbs. f: SH-HURT-SELF is only ELEVATED.
@@ -745,7 +745,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (UUID rule reaches keys; per-name key counters kept).
 - [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (same as in the first round). Nothing new.
 - [ ] (from WS-15.5) WS-06.F3: use the shared retrier in therapy's publish_crisis_event (services/therapy_service/src/events.py).
-- [ ] (from WS-15.5) WS-05.10: the therapy producer verification exists (test_mvp_357_event_contracts.py); do not list this pair in tests/contracts/expected_failures.yaml. That file does not exist yet, so nothing was removed.
+- [x] (from WS-15.5) WS-05.10: the therapy producer verification exists (test_mvp_357_event_contracts.py); do not list this pair in tests/contracts/expected_failures.yaml. That file does not exist yet, so nothing was removed.
 - [ ] (from WS-15.5) WS-11.9: TherapyResponse carries risk_level, risk_categories and degraded; conversation_history may only hold the roles user and assistant.
 - [ ] (from WS-15.5) WS-16.3: use the same role rule (user and assistant only), so that both services agree.
 - [ ] (from WS-15.5) WS-15.6: the degraded list already exists when _handle_crisis starts; add session_store_unavailable to it. A session store that raises still ends in a 500, but the page is sent before that.
@@ -791,7 +791,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.6) Bookkeeper: the hand-off at handoffs.md line 710 (from WS-08.4) and the WS-08.5 hand-off about the order in refresh_token are done here, and so is the ruling on the 30-day absolute limit.
 - [ ] (from WS-08.6) WS-08.7 and WS-11.15 (docs/api/auth.md): document that a refresh for an ended or reused session can answer 503 IDENTITY_BACKEND_UNAVAILABLE until the revocation is complete. Clients should repeat the request until they get a 401.
 - [ ] (from WS-10.16) WS-12.10: make the provider test pass against check.json; cover a client session_id string in test_if06_check_contract.py (R-12-10), since the orchestrator sends the mapped UUID.
-- [ ] (from WS-10.16) WS-05.10: if it lands before WS-12.10, expected_failures.yaml needs an entry for orchestrator__safety with reason WS-12.10; otherwise no entry.
+- [x] (from WS-10.16) WS-05.10: if it lands before WS-12.10, expected_failures.yaml needs an entry for orchestrator__safety with reason WS-12.10; otherwise no entry.
 - [ ] (from WS-10.16) handoffs.md:370 (safety answers before it delivers) stays with WS-12.9 / WS-12.10.
 - [ ] (from WS-10.16) WS-12.10: each entry of resources must have kind exactly 'phone', 'text' or 'url' in lower case, plus non-empty name and contact. solace_clinical.crisis_resources() already meets this for en-US and the fallback, and a test here pins it.
 - [ ] (from WS-12.9) WS-12.10: pass turn_id to check_safety. test_api.py already uses the real EscalationManager, and filter_output already prints 'name: contact'.
@@ -826,3 +826,52 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-12.10) WS-12.11: get_escalation_manager in services/safety_service/src/api.py has no caller now; the brief does not name it, so I left it for the next owner of the file to remove.
 - [ ] (from WS-12.10) WS-10.4 owner: the client's fallback from level to crisis_level can be removed once this has landed.
 - [ ] (from WS-12.10) WS-10 owner of infrastructure/clients.py: get_crisis_resources sends the query parameter severity, but the endpoint reads level. It does no harm today, because the list is the same at every level.
+- [ ] (from WS-13.14) WS-14.F3 (needed): repeat the erasure for every service; notification-service relies on it to clear rows written by a page, digest or event in hand.
+- [ ] (from WS-13.14) WS-05.14: add the producer verification of user.erasure.completed for notification-service and its expected_failures.yaml entry. Stores reported: notification_delivery_records, notification_risk_windows, crisis_episodes_pseudonymized, event_tables.
+- [ ] (from WS-13.14) WS-12.12: use the same crisis_pseudonym, so that an escalation and its episode carry one id.
+- [ ] (from WS-13.14) Unassigned (rest of the WS-13.3 hand-off): a general purge of expired crisis_alert_ack_tokens rows. Only the erased user's expired links are deleted here.
+- [ ] (from WS-13.14) Next task that edits crisis_paging.py: the NONE_REPORTED hand-off of WS-13.13 stays open; this task did not edit that file.
+- [ ] (from WS-13.14) Can be ticked: WS-09.17 to WS-13.14 (strict salt check at startup), WS-13.15 to WS-13.14 (nothing to do), and the notification half of the WS-13.3 pseudonymize hand-off.
+- [ ] (from WS-13.14) WS-14.F3 (unchanged, still needed): repeat the erasure, to clear a record or window that a digest, page or event in hand stored after the first run.
+- [ ] (from WS-18.12) WS-05.14: tests/contracts/events/personality__user/ and expected_failures.yaml do not exist, so test_mvp_172_erasure_contract.py (verify_event_producer) is still to be written. test_mvp_172_user_deleted_erases_the_profile_and_reports_it already drives the real handler and is the place to add the check.
+- [ ] (from WS-18.12) WS-18.8: every route that writes a profile must map ProfileErasedError to 410 with _user_erased() in api.py.
+- [ ] (from WS-18.12) WS-18.15: EventBus._published_events keeps every event, with user id and trait values, for the life of the process. Nothing publishes to it today; once 18.15 does, purge_user_state must clear it and an erased user must not publish.
+- [ ] (from WS-18.12) WS-18.16: ProfileStore(ttl_seconds, clock) already exists in the form its brief names. The size bound is still open, locks must not be dropped by hand, and the _erased set grows by one UUID per erased user.
+- [ ] (from WS-18.12) Orchestrator (IF-11 consumers): /detect answers 410 for an erased user; do not retry, report personality_unavailable.
+- [ ] (from WS-18.12) Deploy: pin one worker per container for the personality service.
+- [ ] (from WS-18.12) WS-18.16: keep the sweep and the timer in ProfileStore when you add the bound. `_cache_timestamps` must stay in the order of saving, so an LRU order needs its own structure, and an eviction must go through `_drop`.
+- [ ] (from WS-18.12) Deploy: another process keeps and serves its copy for up to profile_cache_ttl_seconds (10 minutes) after an erasure, then drops it about a second later even if it gets no call.
+- [ ] (from WS-15.6) WS-15.9: try_save_session raises session.version before EXEC and takes it back only on WatchError; take it back on every error, or a later save can overwrite another worker's escalation without a merge.
+- [ ] (from WS-15.6) WS-15.7: the deadline of a normal turn has to cover its three unbounded session-store calls; use the local resolved_locale for the check-in.
+- [ ] (from WS-15.6) WS-15.23: pass the token's locale as `locale=` to process_message; until then every crisis reply is en-US.
+- [ ] (from WS-15.6) X-15 / D-29: the crisis text still says for every locale that the services are available 24/7; confirm this for the generic fallback.
+- [ ] (from WS-15.6) WS-11.9: two more reasons can appear in `degraded`: session_store_unavailable and session_persist_failed.
+- [ ] (from WS-15.6) WS-15.9 (replaces hand-off 2 of the first round): in try_save_session, raise session.version only after EXEC has succeeded. The drift after a broken write is closed in service.py; only the window while a write is at EXEC, or while a cancelled normal write cleans up, remains.
+- [ ] (from WS-08.7) WS-13.18: _EMAIL_PATTERN in services/notification-service/src/domain/channels.py refuses a top-level domain in ASCII form (xn--...); user-service accepts such an address, so its owner never gets the verification link.
+- [ ] (from WS-12.11) WS-10 (orchestrator clients owner): remove the unused trigger_escalation from infrastructure/clients.py and agents/safety_agent.py, with enable_escalation and escalation_threshold, which decide nothing. A later caller would get a 403 and no page. The held WS-10.4 keeps them.
+- [ ] (from WS-12.11) WS-13 / admin work: no human can use /escalate; escalation by hand by a clinician needs a decision and a grant for the calling service.
+- [ ] (from WS-12.11) Docs: services/safety_service/README.md names the paths /crisis/detect and /escalation, which do not exist (not in this task's files).
+- [ ] (from WS-12.11) handoffs.md:47 (bug round C-3) is closed.
+- [ ] (from WS-08.7) W1 barrier, stack run: rebuild the user-service and notification-service images and run tests/e2e/test_w0_boot_smoke.py once; the make_user change waits for it.
+- [ ] (from WS-08.7) WS-05.F2: remove the verify_email_via_sql shortcut and its manifest line, then _email_hash in src/solace_testing/e2e.py. The emailed-link path is tested only with a fake.
+- [ ] (from WS-08.7) WS-13 (owner of services/notification-service/src/domain/channels.py): let _EMAIL_PATTERN accept a top-level domain of the form [A-Za-z][A-Za-z0-9-]+, as EMAIL_REGEX in user-service does.
+- [ ] (from WS-08.7) WS-11.15: docs/API-HANDOFF.md still says register is 201 { user_id, email } and that the Google callback redirects with the token in the URL; the code answers 202 and 200 with JSON. Link docs/api/auth.md.
+- [ ] (from WS-08.7) Web client: register returns no user_id, so read sub from the access token after login. The account_exists mail links to <frontend>/login, which has to exist.
+- [ ] (from WS-08.7) WS-08.8 and every later task that adds an auth route: add its section to docs/api/auth.md, or test_mvp_217_auth_contract_doc.py fails.
+- [ ] (from WS-08.7) Owner of services/user-service/src/oauth.py: Google sign-in does not use normalize_email, so an address with an international domain is refused there with 400, as before.
+- [ ] (from WS-08.7) WS-13 (corrected hand-off 3): notification-service refuses mail to every international domain. Keep the ASCII form in SendEmailRequest.to_email (an after-validator that returns ascii_email) and allow [A-Za-z][A-Za-z0-9-]+ as the top-level domain in _EMAIL_PATTERN in channels.py. Then remove the 'not delivered yet' line from docs/api/auth.md and its assertion in test_mvp_217_auth_contract_doc.py.
+- [ ] (from WS-08.7) WS-11.15: do not document EMAIL_NOT_VERIFIED (hand-off of WS-08.2, handoffs.md line 645); the code no longer exists.
+- [ ] (from WS-08.7) Web client: on a 401 from login also offer the inbox and resend-verification, and do not log in automatically after register.
+- [ ] (from WS-05.10) Entry orchestrator-therapy: WS-11.9 moves it to provider_verification (new hop and new cause, text in the file header); WS-15.11 removes it.
+- [ ] (from WS-05.10) Entry orchestrator-diagnosis: WS-11.10 moves it; WS-16.12 removes it.
+- [ ] (from WS-05.10) Entry orchestrator-personality: WS-11.11 moves it; WS-18.8 removes it. If the 18.8 provider test lands first, WS-11.11 removes the entry.
+- [ ] (from WS-05.10) Entry orchestrator-memory: WS-11.12 moves it; WS-17.17 removes it.
+- [ ] (from WS-05.10) Entry therapy-memory (at provider_verification): WS-17.18 removes it.
+- [ ] (from WS-05.10) Entry client-orchestrator (at provider_verification): WS-11.15 removes it.
+- [ ] (from WS-05.10) The three open ledger hand-offs to WS-05.10 (from WS-14.12, WS-15.5, WS-10.16) can be ticked: none of those pairs has an entry.
+- [ ] (from WS-05.10) WS-16.5: when it rewrites test_ws16_f1_crisis_event_codes.py, keep a verify_event_producer call and the string diagnosis__notification together in one diagnosis test file.
+- [ ] (from WS-05.10) WS-17.18: the brief's auth_headers looks up owners[interaction], but verify_provider passes the consumer name, so it raises KeyError as written. Check WS-17.17 and WS-18.8 for the same.
+- [ ] (from WS-05.10) WS-11.15: ask WS-05 for client__orchestrator/batch.post.json once WS-11.14 has settled its semantics.
+- [ ] (from WS-05.10) WS-05.14 and any task that adds event contracts: without a producer test in the same change, add an entry at hop producer_verification. 'analytics' is not in PROVIDER_SUITES. A new REST pair needs a line in EXPECTED_REST_PAIRS.
+- [ ] (from WS-16.4) WS-16.20: let the model choose its risks from a closed field (enum) of the answer's schema, separate from the symptom names, so that no free-form name has to be read; an answer outside the enum is a visible failure.
+- [ ] (from WS-17.11, controller) WS-03.17 (image pins) or before WEAVIATE_ENABLED=true: docker-compose.yml pins Weaviate 1.26.1, and the locked client 4.19.2 needs 1.27.0 or newer; a strict memory-service with Weaviate on does not start. Off by default (D-04).

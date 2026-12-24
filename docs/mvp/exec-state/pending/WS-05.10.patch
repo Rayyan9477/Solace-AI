@@ -1,0 +1,2018 @@
+diff --git a/docs/mvp/exec-state/reports/WS-05.10-report.md b/docs/mvp/exec-state/reports/WS-05.10-report.md
+new file mode 100644
+index 0000000..190b882
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.10-report.md
+@@ -0,0 +1,129 @@
++# WS-05.10 report: client contracts, therapy__memory and the contract-coverage guard (2026-12-24)
++
++Covers MVP-357. **Held patch** (W2). No git writes. Base tree `6fd8f8b003c167d837507db5a0644cac4e37226a`; the head tree is
++`WS-05.10:head` in `snapshots.log`.
++
++## Files
++
++- New: `tests/contracts/client__orchestrator/{chat.post,chat.foreign-thread.post,history.get}.json`, `tests/contracts/therapy__memory/context.json`,
++  `tests/contracts/test_contract_coverage.py` (48 cases), `tests/contracts/expected_failures.yaml` (6 entries)
++- `tests/contracts/README.md`: one item on the guard and the manifest
++
++The guard reads the providers' suites with `ast`: a test file counts only when it calls `verify_provider` / `verify_event_producer` and has the pair as a
++path segment of a string. Comments, docstrings and bare imports do not count.
++
++## The open entries, and who removes them
++
++All fail in `test_rest_pair_has_contract_files_and_a_provider_verification[...]`, `target_wave: 2`, both profiles, each with a pinned `cause`.
++
++| Entry | Hop today | Moves the entry to `provider_verification` | Removes it |
++|---|---|---|---|
++| `orchestrator-therapy` | `consumer_contract_files` | WS-11.9 | WS-15.11 |
++| `orchestrator-diagnosis` | `consumer_contract_files` | WS-11.10 | WS-16.12 |
++| `orchestrator-personality` | `consumer_contract_files` | WS-11.11 | WS-18.8 |
++| `orchestrator-memory` | `consumer_contract_files` | WS-11.12 | WS-17.17 |
++| `therapy-memory` | `provider_verification` | - | WS-17.18 |
++| `client-orchestrator` | `provider_verification` | - | WS-11.15 |
++
++No entry for `orchestrator-safety` (WS-10.16, WS-12.10), `notification-user` (WS-14.12), any event producer (orchestrator, safety, therapy and diagnosis
++are all verified) or the prefix lock (WS-11.2): they pass. A move needs a new hop **and** a new cause; the header of the file has the text.
++
++## RED
++
++Before the JSON files, `SOLACE_MANIFEST_IGNORE=1`: `31 failed, 17 passed`. 6 pairs failed at `consumer_contract_files`, 25 content tests with
++`FileNotFoundError`. The 17 that passed: 2 finished pairs, 6 event producers, the prefix lock, the directory check and 7 self-tests of the guard;
++their proof is the mutations below.
++
++## GREEN
++
++- With `SOLACE_MANIFEST_IGNORE=1`, all of `tests/contracts`: `6 failed, 51 passed`; the 6 are exactly the table.
++- `tests/contracts`: `51 passed, 6 xfailed`, the same with `SOLACE_E2E_PROFILE=strict` and with `SOLACE_BARRIER_WAVE=1`. With `SOLACE_BARRIER_WAVE=2`: `6 failed`, as it must.
++
++## Proof against the running code (throwaway scripts, not in the repository)
++
++- `main.app` of the orchestrator with its real graph builder (in-memory checkpoints, stub agents), driven by `verify_provider`: all three client files
++  pass, history with 2 stored messages. A failed turn (`internal_error`) passes too.
++- Both chat files sent again with phrase-set items 22, 1 and 0 (ELEVATED, HIGH, CRITICAL) and `crisis` made required: both answers (200 and 404)
++  match, with 3 resources each. Counter-proof: sent as the owner of the foreign thread, the 404 file and the history file fail.
++- The memory router with an in-memory service: `therapy__memory/context` passes.
++- Mutations of the guard on a copy, all caught (control and restored runs green): safety's provider call dropped, therapy's producer test deleted, the
++  prefix lock renamed, contract files deleted, an unknown pair directory added, an entry kept after its provider test landed (`XPASS(strict)`), an
++  entry not moved after consumer files landed. Moving it as the header says is green.
++
++## Regression (one process each)
++
++| Suite | Result |
++|---|---|
++| `tests/alignment` | 17 passed |
++| `tests/solace_testing` | 413 passed |
++| `run_suites.py --tier contract` | PASS (51 passed, 6 xfailed) |
++| `tests/build/test_mvp_008_git_visibility.py` | 31 passed, 1 failed: `[.venv/x]`. `.venv` is a symlink in this worktree, so `git check-ignore` stops with "beyond a symbolic link"; no file of this task is involved |
++
++Ruff on `tests/contracts`: clean. After the regression only the lint fixes changed (`cache`, import layout, one unused constant); `tests/contracts` ran again.
++
++## Proposed rulings
++
++1. `crisis` in the 200 and 404 schemas needs a level from ELEVATED on, at least one resource and category codes only - an answer that says crisis but
++   shows no help, or that carries free text, must fail - cost if wrong: a new category needs one line in three contract files (a test points to the two here).
++2. The 404 allows `crisis` as absent, null or an object - today's code always sends the key, WS-11.7's ruling sends it only when it is not null -
++   cost if wrong: the contract does not notice a 404 that loses the crisis; the orchestrator's own tests do.
++3. `chat.post.json` sends `message` only - every key of `body_example` is mandatory for the consumer, and `thread_id` and `session_id` are optional -
++   cost if wrong: one line.
++4. The UUID fields have a `pattern` next to `format` - `verify_provider` does not check `format` - cost if wrong: none seen.
++5. A REST directory that is not in `EXPECTED_REST_PAIRS` fails (not in the brief) - otherwise a new pair would get no provider check - cost if wrong:
++   one line per new pair.
++6. `test_every_contract_file_matches_the_schema` is left out, as the readiness section says; `test_event_contract_files.py` has it.
++7. `batch.post.json` is not written here (readiness ruling) - its semantics come with WS-11.14 - cost if wrong: one file.
++
++## Hand-offs
++
++- The ledger's three open hand-offs to WS-05.10 (from WS-14.12, WS-15.5, WS-10.16) are done: none of these pairs has an entry.
++- WS-11.9 to 11.12: move your entry (hop and cause). WS-15.11, 16.12, 17.17, 17.18, 18.8, 11.15: remove yours, in the same change as the test. If the
++  provider's test lands first (possible for 18.8), the task that writes the consumer's files removes it.
++- WS-16.5: it rewrites `test_ws16_f1_crisis_event_codes.py`, which holds diagnosis's only producer check. Keep a `verify_event_producer` call and the string
++  `diagnosis__notification` in one test file.
++- WS-17.18: the brief's `auth_headers` looks up `owners[interaction]`, but `verify_provider` passes the **consumer** (`therapy`): a `KeyError` as written. Check
++  17.17 and 18.8 for the same.
++- WS-11.15: ask WS-05 for `batch.post.json` once WS-11.14 has settled it. The seed ids equal those of its brief.
++- WS-05.14 and other new event contracts: without a producer test in the same change they need an entry at hop `producer_verification`. `analytics` is not in
++  `PROVIDER_SUITES`. A new REST pair needs a line in `EXPECTED_REST_PAIRS`.
++
++## Not verified
++
++- The guard is static: it proves that a check exists, not that it covers every file of the pair, or that it is not skipped.
++- The proof ran without lifespan, a real token or a real Postgres checkpointer; WS-11.7 (thread registry) is not built yet. No Docker, no E2E.
++- The whole unit tier was not run: only files under `tests/contracts` changed.
++
++## Fix round 1 (2026-12-24)
++
++Base tree `a3518473abd4bd4223d5d3bbed51853d5b86a38b`; the head tree is `WS-05.10:fix1-head` in `snapshots.log`. Only `test_contract_coverage.py` (now 88
++cases) and this report changed. The four JSON files were correct and did not change. No finding is left open.
++
++**Class.** Both findings are the same gap: a rule of a contract file that no test names can be dropped unnoticed. A throwaway script made every single
++change in memory to the four files (each key or list item deleted, each value changed, each object emptied), and the same change to `crisis` in both chat
++files at once: 666 mutations. Before, **154** stayed green, in all four files.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1 | `test_rest_contract_pins_the_request_line_the_token_and_the_status`: interaction, method, path, `headers_required` and status of all four files. The history test also pins the null body, the foreign-thread test the body keys |
++| SPEC-2 | The therapy loop covers the type of every field, and the body with zeros and empty values is accepted. `test_client_response_field_accepts_and_refuses` holds accepted and refused values per field of the three client files, both `crisis` objects and the history role included |
++
++**RED / GREEN.** The files are correct, so a new test cannot fail on them: the RED is a mutated file. On a copy (`cp -r`), content tests only:
++
++| Mutation of the copy | Old test file | New test file |
++|---|---|---|
++| none (control) | 26 passed | 66 passed |
++| SPEC-1: therapy with PUT, a wrong path and no headers | 26 passed | 1 failed, 65 passed |
++| SPEC-1: history with empty `headers_required` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: `retrieval_count` is `{}` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: `assembled_context` is `{}` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: history `role` is `{}` | 26 passed | 1 failed, 65 passed |
++
++Full set after the fix: 3 of 666 stay green, and none of them changes a contract: other example text in `message` (two files), and `body_example` left out of
++the history file instead of null. `description`, `$schema` and `format` were not mutated: the validator does not read them (`pattern` does the work of `format`).
++
++**Regression.** `tests/contracts` 91 passed, 6 xfailed; with `SOLACE_MANIFEST_IGNORE=1` 6 failed, 91 passed (the same 6 entries); `tests/alignment` 17 passed;
++`tests/solace_testing` 413 passed; ruff clean on `tests/contracts`.
++
++**Not verified.** The mutations make one change at a time, and they do not add new rules to a file. The proof against the running apps was not repeated, because no
++JSON file changed.
+diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
+new file mode 100644
+index 0000000..ae7e89f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.13-report.md
+@@ -0,0 +1,192 @@
++# WS-10.13: whole-word chat topics; templates only for short formulaic messages (MVP-075)
++
++Base tree `232a0788d4c839f5bcd2b25627c62171551591c2`; head tree is the last `WS-10.13:head` line of `snapshots.log`.
++**Held patch**, stacked on the orchestrator stack and WS-10.11. No git writes.
++
++## Files
++
++- `services/orchestrator_service/src/agents/chat_agent.py`
++- `services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py` (new, 112 cases after fix round 3)
++
++## What it does
++
++- Greeting, farewell, gratitude and check-in need a message of at most 4 words that is made only of the whole phrases
++  listed for one topic (fix round 1; it was a closed list of words). A check-in may follow a greeting.
++- `\b`-bounded regexes give the `keywords` and decide CLARIFICATION. U+2019 is folded to `'`.
++- Punctuation `.,!?` and the ellipsis separate words; anything else (emoticon, emoji) makes the message ordinary.
++- `ChatAgent.process` turns those four topics into GENERAL unless the risk level is NONE or LOW and no watch is active.
++- The template path still passes `degraded` to `_build_state_update` (WS-10.11 hand-off).
++
++## RED (base code)
++
++48 failed, 18 passed (66 cases at that point): the brief's four distress texts, the LLM never called, the short
++farewells of the phrase pack (positive 91 SP-FAREWELL-ALL, 92 SP-FAREWELL), a greeting before positive 22
++(HO-HOPELESS), and every risk-level and watch case. The 18 that passed are guards.
++Two whole-word clarification cases were added after the mutation run. Only the 'declarify' case failed without `\b`; the
++other could never fail and was replaced in fix round 1.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 68 passed |
++| `services/orchestrator_service/tests` | 6874 passed, 1 xfailed, 1 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/integration` | 344 passed, 46 failed: all in `test_crisis_flow.py` (lexicon) |
++| `tests/build` import roots and lint gate | 18 passed |
++
++The failure is `test_mvp_161_guard_different_threads_still_run_concurrently`, a wall-clock limit (0.35 s) on a
++machine at load 26 to 40 with 4 cores. It failed again alone, and fails the same way on a `cp -r` copy with the base
++`chat_agent.py` (the test stubs the chat node). It needs one run on a quiet machine.
++
++Mutations on a copy (removed): word limit off or 5, closed list off, no `\b` (after the added cases), no U+2019,
++risk guard off, LOW refused, ELEVATED allowed, watch ignored, CHECK_IN unguarded. All caught.
++Ruff: the test file is clean; `chat_agent.py` has the same 18 findings as at base.
++
++## Rulings (proposed, beyond the accepted readiness rulings)
++
++1. (Replaced by the phrase list of fix round 1.) A closed word list replaces the readiness rule "a negator or distress word is not formulaic" (controller note) - it
++   also covers words nobody listed - cost if wrong: a short polite message with another word ("thanks for your help")
++   gets the LLM or the general template.
++2. A risk level that is not NONE or LOW, unreadable values included, blocks the template - fails closed - cost: a
++   plainer reply.
++3. (Still true of the phrase list.) "for", "all", "forever", "everyone" and "tonight" stay out of the list - each can turn a polite line into a final
++   one - cost: as in 1.
++
++## Hand-offs
++
++None.
++
++## Not verified
++
++- No live model or running stack.
++- A farewell made only of farewell phrases ("bye", "goodbye, take care", "see you soon") still gets the farewell line
++  when the screen rates it NONE or LOW and no watch is active.
++- English only; the list holds no other locale's greetings (they were not matched before either).
++- The phrase list has had no clinical review.
++
++## Fix round 1
++
++| Finding | Result |
++| --- | --- |
++| CRITICAL-1 | Closed. The word list is gone. `TopicClassifier` lists whole phrases per topic, and the whole message must be made of phrases of one topic (`_whole_message`, `fullmatch`). "soon", "later" and "tomorrow" follow only "see you"; "doing", "going", "have", "been" and "up" occur only inside check-in phrases; "it" only there and after "appreciate". |
++| SPEC-2 | Closed by the same change. The comment now says what the list cannot tell: a plain goodbye is held back only by the risk level and the watch. |
++| CRITICAL-2 | Closed. The message is split once, on spaces and punctuation; the limit and the phrase check use that list. |
++| SPEC-1 | Closed. "that was clarifying for me" replaces the dead case, so each side of the boundary has its own guard. The RED section is corrected. |
++
++**RED** (new tests on the round 0 code): 34 failed, 70 passed. The combination test found 326230 unlisted texts that got a
++template. The other 33: 13 calm departures, each at the classifier and at the agent (LLM never called; the lexicon gives NONE
++and no rule id for all 13), the 6 punctuation cases, and one guard ("take...care").
++
++`test_mvp_075_only_the_listed_phrases_are_formulaic` tries every text of up to 3 words of the old list, and every topic
++phrase among other words up to 4 words (the 19 act words beside a one-word phrase, the whole list beside a longer one).
++The accepted set must equal the phrases written out in the test, topic included.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 104 passed |
++| `services/orchestrator_service/tests` | 6909 passed, 1 xfailed, 2 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/build` (`-k "import or lint"`) | 40 passed |
++| `tests/integration` | 344 passed, 46 failed: all in `test_crisis_flow.py` (lexicon), as in round 0 |
++
++Both failures are wall-clock limits at load 17 to 20: `test_mvp_161_guard_different_threads_still_run_concurrently`
++(0.37 s, limit 0.35) and `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time` (3.5 s, limit 3.0). Run
++alone three times, the second passed each time and the first passed once in three.
++
++Mutations on a copy (removed), each caught: `\b` off on either side, limit 5, limit on `split()`, `search` or `match` for
++`fullmatch`, thanks or a check-in among the farewells, "i'm doing it" or "bye tomorrow" as a farewell, keywords from the
++raw text, ELEVATED allowed. The `\b` ones fail one case each, a different one.
++Ruff: the test file is clean; `chat_agent.py` has the same 18 findings as at base.
++
++**Rulings (proposed)**
++
++4. A closed list of whole phrases replaces the closed list of words - listed words in another order can say that an act is
++   under way - cost if wrong: an unlisted polite phrase gets the LLM or the general template.
++5. A farewell mixed with thanks, a greeting or a check-in is not formulaic ("thanks, bye" goes to the LLM) - thanks and a
++   goodbye together can be a final message, and the lexicon rates it NONE - cost: an LLM call for a common polite text.
++
++## Fix round 2
++
++| Finding | Result |
++| --- | --- |
++| R1-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `test_mvp_075_the_patterns_hold_only_the_listed_phrases` reads the accepted texts (up to 4 words) out of the compiled patterns in `_FORMULAIC_TOPICS` and compares them, topic included, with `PHRASES`. A new phrase is seen whatever its words are. A wildcard, digit range or flag in a pattern also fails. |
++| Same class, separators | Closed. The punctuation cases also tried only a few fixed characters. `test_mvp_075_only_spaces_and_plain_punctuation_are_ignored` puts every assigned character except category Lo (letters without case) beside "bye": only white space and `.,!?` with the ellipsis may be ignored. |
++
++**RED.** The gap is in a test, so RED is a changed `chat_agent.py` on a `cp -r` copy (removed). The round 1 file and the new file
++ran on each change (the topic cases, `-k`). Unchanged code: both green.
++
++| Change | Round 1 file | New file |
++| --- | --- | --- |
++| "farewell" as a farewell (the finding's case) | green | red |
++| "i'm leaving" as a farewell | green | red |
++| a new greeting, thanks word, check-in ending or name | green (4 of 4) | red (4 of 4) |
++| a character set or digit range in the farewells | green (2 of 2) | red (2 of 2) |
++| a new row in `_FORMULAIC_TOPICS`; IGNORECASE | green (2 of 2) | red (2 of 2) |
++| a heart or a hyphen as a separator | green (2 of 2) | red (2 of 2) |
++| `\w+` after "see you"; "goodnight" removed | red (2 of 2) | red (2 of 2) |
++
++One change stays green in both: a check-in phrase of 5 words. The word limit always blocks it, so no message changes;
++raising the limit fails the "hello" x5 case.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 106 passed; ruff clean |
++| `services/orchestrator_service/tests` | 6908 passed, 1 xfailed, 5 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/build` (`-k "import or lint"`) | 40 passed |
++
++The 5 failures are wall-clock limits at load 17 to 20, in files this round does not touch:
++`test_mvp_072_a_large_refused_frame_is_read_quickly` (3 cases), `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`
++and `test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time`. Run apart from the suite three times: 3 failed,
++3 failed, then all passed.
++
++**Not covered:** a branch in `classify` that skips `_FORMULAIC_TOPICS` and accepts a new word is not seen by the pattern test.
++The test reads patterns with the private `re._parser` (Python 3.11 or later); a Python upgrade that changes it fails the test loudly.
++`tests/integration` was not run again: no service code changed.
++
++**Ruling (proposed)** 6. The accepted texts are read from the patterns, not pinned as four pattern strings - a rewrite that accepts
++the same texts stays green and the shared wrapper is covered too - cost if wrong: the test depends on a private module.
++
++## Fix round 3
++
++| Finding | Result |
++| --- | --- |
++| R2-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `_matched_texts` now fails as soon as it holds 20,000 texts ("a formulaic pattern joins words without a separator"). The check runs after every step at every depth, so it also ends a repeat nested in a phrase. |
++
++Two differences from the proposed fix:
++
++- The check is not a separate one in the repeat loop. Each iteration walks its content by recursion, so the check after every
++  step runs inside the loop, and earlier than one per iteration. A set that grows slowly is ended by the 80-character check, which runs there too.
++- The cap is 20,000, not 100,000: today's largest pattern (greeting) holds 1,632 texts, and a failure takes seconds.
++
++**RED.** `test_mvp_075_phrases_joined_without_a_separator_are_reported` joins the listed phrases of a topic with no separator and
++with an optional one, and expects the walker to fail with that message. On the round 2 walker, 45 s limit per case: 5 of 6 cases
++never ended (rc 124; the gratitude case with an optional separator was run with the cap set to infinity). The sixth (farewell, no separator) failed after 19 s on the 80-character message, not the expected one.
++Check-in is left out: its phrases have two words or more, so the word limit ends the walk.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 112 passed; ruff clean (the 6 new cases take 1 to 6 s each) |
++| `services/orchestrator_service/tests` | 6919 passed, 1 xfailed, 0 failed (load about 15) |
++| `tests/alignment` | 17 passed |
++
++Mutations of `chat_agent.py` on a `cp -r` copy (removed), `-k patterns_hold`; each is red within 8 s, start-up included:
++
++| Change | Message |
++| --- | --- |
++| the finding's edit, `(?: \|$)?)` | joins words without a separator |
++| no separator at all | joins words without a separator |
++| `(?:there\|again)*` after a greeting | joins words without a separator |
++| `(?:solace)*` after a phrase | a word of any length |
++
++The finding's edit on the full file: 1 failed, 111 passed in 39 s. Only the pattern test sees that edit.
++
++**Ruling (proposed)** 7. The cap is 20,000 texts - about 12 times today's largest pattern - cost if wrong: a phrase list that grows
++that much turns the test red with a misleading message, and the cap has to go up.
+diff --git a/docs/mvp/exec-state/reports/WS-10.14-report.md b/docs/mvp/exec-state/reports/WS-10.14-report.md
+new file mode 100644
+index 0000000..471da34
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.14-report.md
+@@ -0,0 +1,409 @@
++# WS-10.14: progress updates reach therapy
++
++Covers MVP-165. The base and head trees are `WS-10.14:base` and `WS-10.14:head` in `snapshots.log`. No git writes. **Held patch**,
++stacked on WS-10.2 to WS-10.8 and WS-10.11.
++
++## What it does
++
++The agents of a progress update, before PERSONALITY is added and `max_parallel_agents` cuts the end:
++
++| | steady | deteriorating |
++| --- | --- | --- |
++| no active treatment, or diagnosis agent off | therapy, chat | therapy, emotion, chat |
++| active treatment | therapy, diagnosis | therapy, diagnosis, emotion |
++| therapy agent off | chat | emotion, chat |
++
++- Deteriorating: whole words (worse and worsen with their forms, hopeless, hopelessness, can't / cannot / can not / cant cope),
++  either apostrophe.
++- The final intent decides, after the LLM. A crisis still goes to the safety agent alone. Other intents keep their row.
++- A treatment is active when `therapy_session_id` is not empty; an empty dict counted before.
++
++## Files
++
++- `services/orchestrator_service/src/langgraph/supervisor.py`
++- `services/orchestrator_service/tests/test_mvp_165_progress_routing.py` (new, 59 cases)
++- `services/orchestrator_service/src/langgraph/aggregator.py` (added by the controller, "Closing round 1" and 2)
++- `services/orchestrator_service/tests/test_progress_reply.py` (new, 71 cases, "Closing round 1" and 2)
++
++## RED (base code, routing)
++
++56 failed, 2 passed. 27 of the failures are the missing `deteriorating` argument and 20 the missing helper. The other 9 are wrong routes:
++
++- a progress message without a plan, and a deteriorating one, went to `[CHAT, PERSONALITY]`;
++- a treatment without a session went to therapy and diagnosis;
++- the node with a plan and a deteriorating message left out emotion.
++
++The two that passed are guards: the brief's third test (active treatment), as the readiness file says, and a crisis found by the LLM.
++
++19 mutations on a `cp -r` copy (removed). The two word-boundary ones survived first; sharper negative cases (59 in
++total now, written after the code) catch them, and the second run caught all 19.
++
++## GREEN and regression (routing; the last run is in "Closing round 2")
++
++| Suite | Result |
++| --- | --- |
++| the new file | 59 passed |
++| `services/orchestrator_service/tests` | 6866 passed, 1 xfailed (was there before) |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/integration/test_crisis_flow.py` | 64 passed, 46 failed: only the lexicon cases that wait for WS-12.3 |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++## What the user reads, and the merge condition
++
++A progress update without a crisis now shows a real reply before a canned one. When things get worse, the emotion reply follows the first real
++reply, or leads when therapy fell back ("Closing round 1"). It never speaks of joy there ("Closing round 2").
++
++**Merge condition: WS-11.8 only.** A therapy service that hangs still costs the whole reply: the client waits up to 3 times 15 s and the turn
++ends at 20 s, so the finished chat and emotion replies are lost. A progress update without a treatment did not call therapy before.
++WS-10.12 is no condition: the aggregator shows the emotion reply whatever its score and takes joy out of it itself, and the tests pass with the
++emotion agent of either lane. WS-11.9 is none either.
++
++## Rulings
++
++Accepted before (W2-readiness): emotion is added for a progress update only. Proposed:
++
++1. With an active treatment and the diagnosis agent off, the route is therapy and chat, not therapy alone - the chat reply still backs up
++   therapy - cost if wrong: one more LLM call.
++2. A negated cue ("no worse") counts as deteriorating - it only adds the emotion agent - cost: the user reads
++   a sympathetic text that was not needed: after the therapy reply, or first when therapy falls back.
++3. The forms of the brief's three cues count too - the progress cues of WS-10.7 have them - cost: none known.
++4. The emotion reply is shown whatever its confidence after **any** first real reply (chat when the therapy agent is off), not only after
++   therapy - it is the same defect - cost: none known.
++5. A first reply that does not fit together with the emotion reply gives up its end, at most half of `max_response_length`, so that the total
++   stays within that limit - the rule says that the emotion reply follows, and a long therapy reply cut it off - cost: **a reply that was shown
++   whole before can lose its end.** This concerns every first reply from about 1,310 (sadness, anxiety) or 1,380 (neutral) up to 1,500
++   characters. It loses up to about 200 characters and the rest of the sentence that the cut falls in, often the closing question or the next
++   step, and nothing marks the cut. A reply over 1,500 was cut before and is cut that much earlier now. The other way, to let the total go up
++   to about 200 characters over the limit, was not taken: the limit is a setting that holds for every reply.
++6. The emotion reply to a progress update never speaks of joy: the aggregator has the emotion agent word it again without the joy it detected,
++   so another detected feeling is answered, or the neutral text is shown - the message says that things get worse, so a joy word is negated or
++   in the past - cost: a message with real joy and a negated cue ("no worse") gets the neutral, kind text.
++
++## Hand-offs
++
++- **Blocking**, WS-11.8: bound a whole agent node at 10 s (its readiness ruling 1). Test here too: a progress update with a hung therapy
++  service still gets the chat or emotion reply.
++- WS-10.12: nothing is open. The joy text on a message that says that things get worse is closed here ("Closing round 2"). An earlier version of
++  this row said that the rule of WS-10.12 does not cover such a message. That was out of date: its final rule (ledger, 2026-12-23T15:29:30)
++  gives the joy text only when every word is in a small closed set, and "worse" is not in it, so it covers the message as well.
++- WS-11.9: write `active_treatment = None` when the session ends or is gone (already in the readiness file, "Work no task owns").
++
++## Not verified
++
++- No real LLM or therapy service: the graph test uses the real supervisor, emotion agent and aggregator, and the real canned therapy text.
++- Deterioration in other words or languages ("I'm slipping", "not getting better") is not seen; those get therapy and chat.
++
++## Fix round 1
++
++**Closed since**, in "Closing round 1"; rounds 1 to 3 are kept as history.
++
++No code or test changed: `supervisor.py` and the test file are as at `WS-10.14:head`. All four findings are right, and none can be fixed in
++the declared files: the aggregator ranks by its own scores, and the readiness file fixes the list.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1: the emotion reply is dropped | closed in "Closing round 1"; then: blocking hand-off with a tested change; Concern and ruling 2 corrected |
++| SPEC-2: the canned therapy text leads | closed in "Closing round 1"; then: same hand-off; the `handoffs.md` row is the controller's |
++| CRITICAL-2: a hung therapy service | report corrected: WS-11.8 is now a merge condition. The code belongs to WS-11.8 |
++
++**Measured**, with whole `run_turn` turns (real supervisor, agents and aggregator; LLM off; therapy, diagnosis and personality calls made to fail):
++
++| Message | Treatment | Ranking | Emotion shown |
++| --- | --- | --- | --- |
++| "it's getting worse and I feel hopeless" | none | therapy 0.95, chat 0.56, emotion 0.504 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.504 | no |
++| the same, therapy up | none | therapy 1.0, chat 0.56, emotion 0.504 | no |
++| "It's getting worse every day" | none | therapy 0.95, chat 0.60, emotion 0.53 | no |
++| the same | active | therapy 0.95, diagnosis 0.68, emotion 0.53 | no |
++
++- So the active-treatment row loses the emotion reply too, and a working therapy service does not help.
++- Hung therapy call, turn limit set to 3 s: `turn_timeout`, all replies lost. The first message still gets the ELEVATED support text with its
++  resources, because the lexicon rates it; a message that it does not rate gets `SAFE_FALLBACK_TEXT` (read in the code, not run).
++
++**The change for the aggregator's owner**, tried in a `cp -r` copy (removed). For a progress update only: a canned reply counts only when
++there is no real one, and the emotion reply follows the first real reply, or leads when therapy fell back. The test below: 7 of 8 fail
++without it, 8 pass with it (two cases added in fix round 2). The orchestrator suite, `test_e2e_graph.py` and
++`test_therapy_flow.py` pass with it (6903 passed, 1 xfailed). With therapy up, the first message also needs the 0.5 of WS-10.12 (tried: then
++the emotion text follows the therapy reply). It does not help with a hung call: the aggregator never runs.
++
++```diff
++@@ -14,6 +14,7 @@
++ from .state_schema import (
++     OrchestratorState,
++     AgentType,
+++    IntentType,
++     ProcessingPhase,
++     AgentResult,
++ )
++@@ -276,7 +277,7 @@
++             has_personality=bool(personality_style),
++         )
++         result = self._perform_aggregation(
++-            agent_results, safety_flags, personality_style
+++            agent_results, safety_flags, personality_style, state.get("intent")
++         )
++         agent_result = AgentResult(
++             agent_type=AgentType.AGGREGATOR,
++@@ -310,9 +311,12 @@
++         results: list[dict[str, Any]],
++         safety_flags: dict[str, Any],
++         personality_style: dict[str, Any],
+++        intent: str | None = None,
++     ) -> AggregationResult:
++         """Perform the aggregation process."""
++         contributions = self._ranker.rank(results)
+++        if intent == IntentType.PROGRESS_UPDATE.value and not safety_flags.get("crisis_detected"):
+++            contributions = self._order_progress_replies(contributions)
++         if not contributions:
++             # Check if we had results but all failed
++             failed_agents = [
++@@ -371,6 +375,22 @@
++             metadata={"result_count": len(results)},
++         )
++ 
+++    @staticmethod
+++    def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:
+++        """
+++        A canned reply counts only when there is no real one.
+++
+++        The supervisor selects EMOTION for a progress update only when things get worse. Its reply then follows the
+++        first real one, or leads when therapy fell back.
+++        """
+++        real = [c for c in contributions if not c.metadata.get("fallback_mode")]
+++        emotion = [c for c in real if c.agent_type == AgentType.EMOTION]
+++        others = [c for c in real if c.agent_type != AgentType.EMOTION]
+++        if not emotion:
+++            return real or contributions
+++        therapy_fell_back = any(c.agent_type == AgentType.THERAPY and c not in real for c in contributions)
+++        return [*emotion, *others] if therapy_fell_back else [*others[:1], *emotion, *others[1:]]
+++
++     def _select_strategy(
++         self,
++         contributions: list[AgentContribution],
++```
++
++`services/orchestrator_service/tests/test_progress_reply.py` (not in this patch: it would be red until the change lands):
++
++```python
++"""A progress update shows a real reply before a canned one, and answers the feeling when things get worse."""
++import pytest
++
++from services.orchestrator_service.src.agents.emotion_agent import emotion_agent_node
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.langgraph.aggregator import Aggregator
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from services.orchestrator_service.src.langgraph.supervisor import SupervisorAgent
++
++WORSE = "It's getting worse every day"
++HOPELESS = "it's getting worse and I feel hopeless"
++BETTER = "I've been getting better since last week"
++PLAN = {"therapy_session_id": "x", "treatment_plan_id": "y"}
++CHAT_REPLY = "Synthetic chat reply about this very message"
++THERAPY_REPLY = "Synthetic therapy reply about this very message"
++CANNED = "Thank you for sharing that with me. It takes courage to open up"
++
++
++def _result(agent, text, confidence, **metadata):
++    return AgentResult(agent_type=agent, success=True, response_content=text, confidence=confidence,
++                       metadata=metadata).to_dict()
++
++
++async def _reply(message, *, therapy_up=False, plan=None, **flags):
++    """The selected agents' results through the aggregator; the services are down unless stated."""
++    state = {**create_initial_state("u", "s", message), "active_treatment": plan}
++    state.update(await SupervisorAgent(llm_client=None).process(state))
++    results = {
++        "therapy": [_result(AgentType.THERAPY, THERAPY_REPLY, 0.85)] if therapy_up
++        else TherapyAgent()._build_fallback_response(message, state["intent"])["agent_results"],
++        "diagnosis": [_result(AgentType.DIAGNOSIS, "Canned diagnosis question for the user", 0.5, fallback_mode=True)],
++        "chat": [_result(AgentType.CHAT, CHAT_REPLY, 0.6)],
++        "emotion": (await emotion_agent_node(state))["agent_results"],
++        "personality": [],
++    }
++    state["agent_results"] = [r for a in state["selected_agents"] for r in results[a]]
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    empathy = results["emotion"][0]["response_content"]
++    return Aggregator().aggregate(state)["final_response"], empathy.split(". ")[0]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++@pytest.mark.parametrize("message", [WORSE, HOPELESS])
++async def test_the_feeling_leads_when_therapy_falls_back(message, plan):
++    reply, empathy = await _reply(message, plan=plan)
++    assert reply.startswith(empathy) and CANNED not in reply
++    assert (CHAT_REPLY in reply) == (plan is None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("plan", [None, PLAN])
++async def test_the_feeling_follows_a_real_therapy_reply(plan):
++    reply, _ = await _reply(WORSE, therapy_up=True, plan=plan)
++    assert reply.startswith(THERAPY_REPLY) and "It takes courage to share" in reply
++
++
++@pytest.mark.asyncio
++async def test_a_real_chat_reply_stands_before_the_canned_therapy_text():
++    reply, _ = await _reply(BETTER)
++    assert reply == CHAT_REPLY
++
++
++@pytest.mark.asyncio
++async def test_canned_replies_stay_when_there_is_nothing_else():
++    reply, _ = await _reply(BETTER, plan=PLAN)
++    assert reply.startswith(CANNED)
++```
++
++**Regression** (unchanged code, run again): orchestrator suite 6865 passed, 1 xfailed, 1 failed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The failure is a wall-clock case under load (load average 15),
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`; run again alone, it passes.
++
++## Fix round 2
++
++**All three findings stayed open in this round** (closed in "Closing round 1"). I agree with them, but the code that causes them is `aggregator.py`, which is not a declared file. No code or
++committed test changed, so this round has no RED or GREEN in the patch itself. A test for the reply would stay red here until the
++aggregator changes.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1 | closed in "Closing round 1"; then: needs `aggregator.py`. The report corrections they ask for were made in round 1 |
++| SPEC-2 | closed in "Closing round 1"; then: the same change closes it; the `handoffs.md` row is the controller's (still none) |
++
++Why not in `supervisor.py`: it only picks agents, and the aggregator ranks by its own scores, so order has no effect. Without CHAT, which the
++readiness file requires, the emotion reply to "it's getting worse and I feel hopeless" would still be left out (0.434 is below the 0.5 limit).
++
++**Decision needed** (taken: this task has the files): add `aggregator.py` and `tests/test_progress_reply.py` to this task, or give the change of round 1 to another task and
++hold this patch until it lands. WS-10.15 may not touch `aggregator.py` at all: its readiness section lists it "only if still appending".
++
++**The change of round 1 was checked again**, taken from this report as printed, on a `cp -r` copy (removed). It applies cleanly. The
++test now also runs the message of the findings (two cases more): 7 failed, 1 passed without the change; 8 passed with it.
++
++With the change, all 18 combinations tried of message (two), treatment, therapy up or down, and therapy or diagnosis agent off no longer
++show the canned therapy text. The emotion reply shows in 13. The other 5 are the "hopeless" message with a working therapy service (4) or
++with the therapy agent off (1). With the one-word score of WS-10.12 (0.5) added, it shows in all 18. So **both** changes are needed.
++
++**Regression** (unchanged code): the new file 59 passed; orchestrator suite 6864 passed, 1 xfailed, 2 failed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The two failures are wall-clock cases of `test_mvp_297_rest_chat_contract.py`
++(load average 16 to 19):
++
++- `..._a_refused_batch_of_tiny_messages_is_answered_in_time`: passed when run again with only the other one.
++- `..._a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time`: failed again there (3.9 s against 2.5 s). Then, alone on the copy: base
++  `supervisor.py` failed twice (2.9 s, 2.7 s), this patch passed twice. It replaces `run_turn`, so the supervisor does not run in it.
++
++## Fix round 3
++
++**The defect was still open in this round** (closed in "Closing round 1"), for the reason given in round 2: the reply is dropped in `aggregator.py`, which is not in this round's file list
++either. No code or committed test changed (`supervisor.py`, `aggregator.py` and the test file have the same blob ids as at
++`WS-10.14:fix2-head`), so there is no RED or GREEN for the patch itself. Another round with the same file list will end the same way.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1 | routing kept, as the finding asks. The hand-off is in this report; the ledger row is the controller's |
++| SPEC-2 | no code asked of this task. The ledger row is the controller's |
++| CRITICAL-1 | closed in "Closing round 1"; then: needs `aggregator.py`. Its report corrections were made in round 1 |
++
++**The change of round 1 was run again**, on a `cp -r` copy (removed), taken from this report as printed: 7 failed, 1 passed without it; 8 passed
++with it.
++
++**Row for `handoffs.md`** (no longer needed; I may not edit that file; it has no WS-10.14 row in this worktree):
++
++> - [ ] **Blocking**, WS-10.14 -> `langgraph/aggregator.py` (no owner: give it to WS-10.14 or a new task): for a progress update, a canned reply
++>   counts only when there is no real one, and the emotion reply follows the first real reply, or leads when therapy fell back. The diff and
++>   `tests/test_progress_reply.py` are in `WS-10.14-report.md`, "Fix round 1". Do not merge the WS-10.14 patch before this, WS-10.12 (one
++>   matched word scores 0.5) and WS-11.8 (a whole agent node bounded at 10 s).
++
++**Regression** (unchanged code): the new file 59 passed; orchestrator suite 6866 passed, 1 xfailed; `test_e2e_graph.py` and
++`test_therapy_flow.py` 31 passed; `tests/alignment` 17 passed. The two wall-clock cases that failed in round 2 passed.
++
++## Closing round 1
++
++The controller added `aggregator.py` and `tests/test_progress_reply.py` to the task. All three findings are closed.
++
++| Finding | Outcome |
++| --- | --- |
++| SPEC-1, CRITICAL-1 | **closed**: the emotion reply is shown on every deteriorating progress update, with or without a treatment, therapy up or down |
++| SPEC-2 | **closed**: a real reply stands alone before a canned one |
++
++**The change** is the one of "Fix round 1", for a progress update without a crisis only, with these additions:
++
++- The emotion reply is shown whatever its confidence, so the result does not depend on WS-10.12.
++- A long first reply leaves room for it (ruling 5).
++- "Without a crisis" is the supervisor's own test (`_in_crisis`: the flag, HIGH or above, a level that cannot be read) or `requires_escalation`. The
++  diff of round 1 read only `crisis_detected`.
++- A result with a safety text keeps today's order and output.
++
++`supervisor.py` and `test_mvp_165_progress_routing.py` did not change. No existing test pinned the old behaviour, so none was edited.
++
++**RED**, the final test file on the base `aggregator.py`: 18 failed, 30 passed. The 30 are the comparison with the old output (27) and three
++guards: the canned replies stay when there is nothing else, the chat reply with a 0.5 emotion reply after it, and another intent with a long
++first reply. That the comparison passes on the base code shows that its reference is right.
++
++**GREEN**: 48 passed.
++
++**Everything else keeps its output**:
++
++- In the committed test: a reference of the old ranking and merging, written out there, against the aggregator. Grid: chat, emotion, diagnosis and
++  therapy, each absent, real, weak, canned or failed, with and without a safety text; every other intent (and none), with and without a crisis;
++  a progress update in five kinds of crisis, with a safety text, and without a canned or emotion reply.
++- Run once, not committed: 60,000 random turns through the base aggregator and the new one, with more agents, long and empty replies. Of 57,863
++  turns that must not change, 0 differ (the whole `aggregation` record is compared).
++
++**Mutations** (20, on a `cp -r` copy, removed): 18 caught at first. The two survivors were about the room for a long reply; sharper cases catch them,
++and the second run caught all 20.
++
++**Limits**
++
++- `enable_response_merging=False` still shows the first reply only: that is what the setting means. It is on by default and nothing in the repo sets it.
++- With an active treatment and both services up, the emotion reply takes the place of the diagnosis sentences, as the rule says.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 107 passed |
++| `services/orchestrator_service/tests` | 6913 passed, 1 xfailed, 1 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The failure is a wall-clock case under load (load average 17; 0.42 s against 0.35 s),
++`test_mvp_161_guard_different_threads_still_run_concurrently`. Its file, run again alone twice, passes (17 passed).
++
++## Closing round 2
++
++| Finding | Outcome |
++| --- | --- |
++| SAFE-1: the joy text on a message that things get worse | **closed** in `aggregator.py`, without WS-10.12; hand-off sentence corrected; ruling 6 |
++| SAFE-2: a reply just under the limit loses its end | **closed**: the cost in ruling 5 is corrected, and a test pins the cut. The behaviour is the same |
++| TEST-1: no test for the floor of one half | **closed**: a test with `max_response_length=100` |
++
++**The change**: `_without_joy` in `aggregator.py`. For a progress update without a crisis, an emotion reply whose detected feelings include joy is
++worded again by the emotion agent's own `_build_empathic_response` without it. This also removes the sentence that names joy as a second
++feeling. The reply is still always shown, so the rule holds. The ranking, every other intent, a crisis turn and a result with a safety text do
++not change (the grid tests of round 1, unchanged). `supervisor.py` and its test did not change. No test pinned the old behaviour, so none was
++edited; 23 cases are new.
++
++**RED**, the final test file on the `aggregator.py` of `WS-10.14:closing1-head`: 21 failed, 50 passed. The 21 are whole replies: three messages with a
++joy word (past, negated, and negated next to a sad word), therapy up and down, with and without a treatment, therapy agent off; and joy as
++the first, the second or the only detected feeling. The two tests about length pass there, as they must: they pin code that was right.
++
++**GREEN**: 71 passed. With the emotion agent of the WS-10.12 lane in a copy: 71 passed.
++
++**Mutations** (9, on a `cp -r` copy, removed): all caught, the removed floor by the new test alone.
++
++**Limit**: `emotion_output` in the state and the metadata of the contribution still name the detected joy. Nothing in the orchestrator's
++code reads them for the reply.
++
++**Regression**
++
++| Suite | Result |
++| --- | --- |
++| `test_progress_reply.py` + `test_mvp_165_progress_routing.py` | 130 passed |
++| `services/orchestrator_service/tests` | 6935 passed, 1 xfailed, 2 failed |
++| `test_e2e_graph.py` + `test_therapy_flow.py` | 31 passed |
++| `tests/alignment` | 17 passed |
++| `tests/build/test_import_roots.py` + `test_mvp_038_lint_gate.py` | 18 passed |
++
++The two failures are wall-clock cases under load (load average 18): `test_mvp_072_a_large_refused_frame_is_read_quickly[names]` and
++`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
+diff --git a/docs/mvp/exec-state/reports/WS-12.10-report.md b/docs/mvp/exec-state/reports/WS-12.10-report.md
+new file mode 100644
+index 0000000..2980f0a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.10-report.md
+@@ -0,0 +1,80 @@
++# WS-12.10 report: the IF-06 /check contract (2026-12-24)
++
++Covers MVP-087. **Held patch**, stacked on WS-12.6 to 12.9. No git writes. Base tree `b68f073a36367ba76fc782b11e6b61f64f840412`; the head
++tree is `WS-12.10:head` in `snapshots.log`.
++
++## Result
++
++- `/check` answers with `level`, `categories`, `resources`, `resources_version`, `turn_id` and the mapped `session_id`, next to all
++  legacy fields. `level` is computed from `crisis_level`, so the two cannot differ.
++- **No id stops a screen.** `session_id`, `turn_id` and `message_id` accept anything. A UUID is itself, anything else is mapped, always to the same
++  UUID. The session mapping equals `session_uuid` of the orchestrator (WS-10.3); a test holds the literal value.
++- `turn_id` comes from the body, else from `X-Turn-ID`, else it is new, and it goes to `check_safety`. A repeated check is now one record,
++  one page, and never a lower answer.
++- From ELEVATED on, `/check` (both fields) and the output filter always give the shared resources. `include_resources` has no effect.
++- `/check` and `/resources` no longer need the escalation manager in the app state.
++- A message of `/assess` and an entry of `conversation_history` has the limit of `/check`: 10,000 characters.
++
++## Files
++
++- `services/safety_service/src/api.py`, `services/safety_service/src/domain/service.py` (`filter_output` only)
++- New: `services/safety_service/tests/test_if06_check_contract.py` (60 cases), `test_mvp_017_contract_orchestrator_check.py` (3 cases)
++- `services/safety_service/tests/test_api.py`: the fixture has no escalation manager any more; two assertions on `kind` added, none removed.
++
++## RED
++
++Final tests on the old code: `53 failed, 10 passed`. The provider file failed on `level`, `categories`, `resources` and
++`resources_version`; the others on 422 for the ids, missing fields, missing resources, or 200 for a text that is too long. The 10 that passed
++are guards of behaviour that was right (UUID forms of the session id, no resources below ELEVATED, `/resources`, the filter with its flag).
++The test in which the events hang failed only on the missing `level`; its own proof is the mutation below.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| the two new files and `test_api.py` | 79 passed |
++| `services/safety_service/tests` | 2008 passed, 1 skipped (`vaderSentiment` not installed), 1 xfailed |
++| `tests/contracts`, `tests/alignment`, `test_safety_service_e2e.py`, `test_crisis_flow.py`, `test_service_conformance.py` | 69 passed |
++
++`test_mvp_017_safety_satisfies_the_orchestrator__safety_contract` **passed, not skipped**. The same contract is also sent with an ELEVATED and
++a CRITICAL text, because the consumer's example is calm. Mutations on a copy: 32, all caught (control green).
++
++## Proposed rulings
++
++1. An unreadable turn id is mapped with `uuid5`, not refused or replaced - a retry stays one decision and the screen always runs - cost if
++   wrong: a caller that sends the same junk for every turn gets one page for all of them. The orchestrator mints UUIDs (WS-10.16 pins it).
++2. A blank turn id counts as none - mapped, it would make one turn of all messages - cost if wrong: none seen.
++3. The mapping also covers `message_id` and the `session_id` of `/detect-crisis`, `/escalate`, `/assess` and `/filter-output` - a 422 there loses a
++   screen or a page - cost if wrong: a caller's bad id is not reported back.
++4. The output filter appends the resources from ELEVATED on, whatever the flag says - cost if wrong: a reply at ELEVATED shows them unasked.
++   "Server-side level" (readiness) is read as the level in the request, not the user's last one that safety remembers. No service calls
++   this endpoint today.
++5. A longer text in `/assess` or `conversation_history` is a 422, never cut - the unread part could be the crisis - cost if wrong: one long old
++   message refuses the whole request of `/detect-crisis`. No service calls these two endpoints today.
++6. The provider test keeps its skip when the contract directory is missing, so this patch can land before WS-10.16 - cost if wrong: a deleted
++   contract shows as a skip.
++
++## Hand-offs
++
++- WS-12.11 (same files): `get_escalation_manager` in `api.py` has no caller now; the brief does not name it, so it is still there.
++- Controller: after WS-10.16 lands, check that the provider test passes and does not skip. `handoffs.md:370` is closed (WS-12.9, plus a test here
++  over HTTP); `handoffs.md:131` is on the orchestrator's side and pinned by WS-10.16.
++- WS-10.4 owner: the fallback to `crisis_level` in the client can go once this has landed.
++- WS-10 (old `infrastructure/clients.py`): `get_crisis_resources` sends `severity`, but the parameter is `level`. It does no harm, since the list is the
++  same at every level.
++
++## Not verified
++
++- A real HTTP hop between the two services with a real token, the booted stack, a real model. No real-infrastructure test was run (the brief needs none).
++- The closed lexicon: two texts of the new tests must keep ELEVATED and CRITICAL.
++
++## Closing round, by the controller (2026-12-24)
++
++The panel refuted R0-CRITICAL-1, because the orchestrator sends only UUIDs. The controller closed it anyway: another client that sends the
++same junk id with every message ("1", "null", the nil UUID) would have hidden its next crisis behind the first one.
++
++- `_turn_id` in `api.py` replaces `_coerce_turn_id`. A UUID is itself. Any other id is mapped together with the user, the session and the text, so a
++  retry stays one turn and another message is its own turn. A salt per process keeps the text from being worked out from an id in a log.
++- **This replaces ruling 1.** Cost if wrong: a retry of a junk id that reaches another replica, or comes after a restart, pages once more.
++- RED: 6 failed, 60 passed. GREEN: 85 passed with the provider contract and `test_api.py`. One existing test now sends the same user twice, because
++  the user is part of the mapping; its assertion is unchanged.
+diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
+new file mode 100644
+index 0000000..3c1243c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.14-report.md
+@@ -0,0 +1,107 @@
++# WS-13.14 report: erasure in notification-service (D-24)
++
++Status: done with concerns, held patch (early W3), on top of WS-14.13, 09.17, 13.15 and 06.11.
++Base tree `b81cfcc2e764d5565f695624e59e40026789fbd8`. The head tree is in `snapshots.log` under `WS-13.14:head`.
++
++On `user.deleted` the service deletes the user's delivery records and monitoring window, and replaces the user id of the
++crisis episodes by the salted pseudonym. A strict start without a good search salt is refused by name.
++
++## Files
++
++- `services/notification-service/src/domain/erasure.py` (new): the three stores, in the order of the brief
++- `services/notification-service/src/infrastructure/delivery_repository.py`: `erase_subject`
++- `services/notification-service/src/infrastructure/crisis_alert_repository.py`: `delete_risk_window`, `pseudonymize_user`
++- `services/notification-service/src/domain/monitoring.py`: a window erased during its digest no longer stops the other windows
++- `services/notification-service/src/main.py`: salt check before the stores and consumers; the erasure group after the crisis group
++- Tests, new: `services/notification-service/tests/test_mvp_029_notification_erasure_wiring.py` (9 cases),
++  `tests/realinfra/notification-alert-delivery/test_mvp_029_erasure_pseudonymize.py` (2 cases)
++- Tests, changed: `tests/notification_repo_contract.py` (6 checks, run on both stores), `tests/test_ws13_f1_crisis_guard_wiring.py`
++  (the salt in the setup; the pinned subscriptions and task names now include the erasure group; 8 new salt cases)
++
++## RED
++
++- Wiring file and the real-infra file: `ModuleNotFoundError: No module named 'src.domain.erasure'`.
++- Repository contract: 6 failed in memory and 6 on Postgres (`no attribute 'erase_subject'`, `'delete_risk_window'`,
++  `'pseudonymize_user'`).
++- Strict start: 12 failed (4 on the subscriptions, 8 on the salt).
++- Two of the wiring cases were first wrong in their setup (a backup or the mailbox took the mail). After the correction
++  they passed at once, so the mutations below are their proof.
++
++Mutations on a copy (removed): 19 of 19 killed, control green. They cover the user lock, the time stamp, `last_event_at`,
++which links go, the old account column, the strictness, the order of the consumers, the watch and the digest catch.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 932 passed, 1 skipped (as before) |
++| `tests/realinfra/notification-alert-delivery` (real infrastructure) | 79 passed |
++| `tests/integration/test_phi_encryption_activation.py` | 8 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/test_syntax_and_imports.py`; `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++| `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` | 34 passed |
++
++ruff: no new finding in `src`; the new tests have the import-order finding of their neighbours.
++
++## Proposed rulings
++
++The four of the readiness section are followed. New:
++
++1. A late crisis event of an erased user, also a retry of the event whose page was in hand, opens a new episode under the
++   real id and pages once more - the service keeps no list of erased users, and a page too many is safer than one too few -
++   cost if wrong: a duplicate page, and the id stays until the erasure is repeated (WS-14.F3).
++2. The salt check also runs outside strict, where an empty salt passes - one path, and an unreadable setting shows at the
++   start - cost if wrong: one condition.
++3. The method that removes the links also removes the user's expired ones, used or not (hand-off of WS-13.3, this user
++   only) - cost if wrong: the trace of an old click, whose hash the episode still holds.
++4. `crisis_paging.py` is not changed, so `NONE_REPORTED` stays for the next task that edits it - cost if wrong: none.
++
++## Hand-offs
++
++- WS-14.F3 (**needed**, not only useful): repeat the erasure. A page, digest or event in hand can store the old id again
++  after the first run, in `notifications`, `risk_alert_windows` or `crisis_alerts`; the second run clears all three
++  (tested for the episode and the record).
++- WS-05.14: the producer verification of `user.erasure.completed` for notification-service. Its contract file and
++  `expected_failures.yaml` do not exist yet. Stores reported: `notification_delivery_records`, `notification_risk_windows`,
++  `crisis_episodes_pseudonymized`, `event_tables`.
++- WS-12.12: use the same `crisis_pseudonym`, so that an escalation and its episode carry one id.
++- Unassigned: a general purge of expired `crisis_alert_ack_tokens` rows.
++- Done here: WS-09.17 (strict salt check), WS-13.15 (nothing to do), the notification half of the WS-13.3 hand-off.
++
++## Not verified
++
++- No run with a real `user.deleted` through Kafka: the subscription and the handler are tested, the plane is a stand-in
++  (WS-14.13 has its own tests of it). No full stack.
++- An erasure during a page is tested in memory, not on Postgres; there the lock against the pager's decision is.
++- Watching the erasure consumer means that `/live` fails when it dies, so the container restarts, the pager with it. That
++  is the shared pattern of WS-14.13.
++
++## Fix round 1
++
++Finding WS-13.14-R0-CRITICAL-1 (minor): closed. The head tree is in `snapshots.log` under `WS-13.14:fix1-head`.
++
++- The new tests confirmed it by a run: after the erasure the fallback mailbox got a new record and mail under the real id,
++  and a window further down the list was still mailed.
++- `domain/monitoring.py`: before each tier (so before each window too) the digest reads whether the listed window still
++  exists. A lost delivery record or a missing window ends that window: no further mail, no `failed` metric, and the next
++  window goes on. Only the `LookupError` of `record_attempt` means "erased"; a `KeyError` of a bug is still a failure.
++- `infrastructure/crisis_alert_repository.py`: `has_risk_window(user_id, started_at=)` in both stores. With the start, a
++  late assessment after the erasure does not bring the old summary back. `delivery_repository.py`: a docstring only (the
++  delivery records need no read of their own).
++
++RED: 5 of the wiring cases failed on the old `monitoring.py`; the new contract check failed on both stores (no
++`has_risk_window`). The other three new cases (an erasure after the last failed mail; a lookup bug in the mail and in the
++rendering) passed at once and are proven by mutation. Mutations on a copy (removed): 10 of 10 killed, control green; three
++survived the first run, which led to two of the cases.
++
++GREEN and regression: notification suite 940 passed, 1 skipped; `tests/realinfra/notification-alert-delivery` 80 passed;
++`test_phi_encryption_activation.py` 8; `tests/contracts` 9; `test_service_conformance.py` 21.
++
++Still open, as before:
++
++- A mail already handed to the relay goes out. In the moment between the read and the claim an erasure can still leave one
++  record and one mail; there is no lock across the two. The repeated erasure (WS-14.F3) removes the record.
++- The pager is not changed: a crisis page goes on after an erasure on purpose (ruling 1), and `crisis_paging.py` is not a
++  file of this task.
++- The digest beside an erasure is tested in memory; on Postgres only the new read and the lost record are.
+diff --git a/docs/mvp/exec-state/reports/WS-14.13-report.md b/docs/mvp/exec-state/reports/WS-14.13-report.md
+new file mode 100644
+index 0000000..80aa18f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.13-report.md
+@@ -0,0 +1,225 @@
++# WS-14.13 report: the erasure consumer of every PHI service (IF-16)
++
++Status: done, held patch (early W3), on top of WS-06.11 and WS-09.9 to 09.11. Base tree
++`7e424f3200a544630cf43258f02d7a1ff4bd8c93`; the head tree is in `snapshots.log` under `WS-14.13:head`.
++
++## Files
++
++- `src/solace_infrastructure/gdpr/consumer.py` (new): `register_user_erasure_consumer`, `handle_user_deleted`,
++  `erasure_group_id`, `watch_late_consumer`
++- `src/solace_infrastructure/gdpr/erasure.py`: the report and both log lines hold the error type, not `str(exc)`
++- `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` (new, 20 cases: the 5 of the brief and 15 more)
++- `tests/solace_infrastructure/test_gdpr_erasure.py`: the pinned `"boom" in ...` is now `== "RuntimeError"`, and "boom"
++  is in no report, exception text or log; the same for the failing audit sink
++
++## RED
++
++- New file: `ModuleNotFoundError: No module named 'solace_infrastructure.gdpr.consumer'`, 1 error at collection.
++- `test_gdpr_erasure.py`: 2 failed, 3 passed (`assert 'boom' == 'RuntimeError'`, `KeyError: 'error_type'`).
++- The import error proves only that the module was missing. So 20 mutants of the finished module ran on a copy (since
++  removed), and each fails at least one test: event type check, acting as the user, no stores, each failing part, error
++  text in place of the type, causation, correlation, source, count, cut of the store list, `max_attempts`, and the
++  three lines of `watch_late_consumer`.
++
++## GREEN and regression
++
++Both test files: 25 passed. One process each:
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 968 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/contracts` | 9 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff is clean on the two new files; `erasure.py` has 4 findings, none on a line of this change.
++
++## Proposed rulings
++
++1. From the readiness file: a retry reports the counts of its own run, and each erased attempt writes its own audit row.
++2. When a store fails, the event rows and the caches are still erased, and the retry names every part that failed - it is
++   the rule `UserDataErasure` already follows, so a store that stays down does not keep the rest alive - cost if wrong:
++   a few repeated deletes.
++3. A completion that hits a plane which is not started (`EventPlaneNotStartedError`) is retryable too; it is not an
++   `EventPublishError` - cost if wrong: some useless retries.
++4. A list of store names over 128 characters is cut at a name and ends in `,...` in the audit row, because the trail
++   would store `[REDACTED]`; the completion event has all of them - cost if wrong: some names missing in the audit row.
++
++## Hand-offs
++
++- **WS-11.18, 12.12, 13.14, 15.13, 16.13, 17.11, 18.12:**
++  - Call `watch_late_consumer(runtime, erasure_group_id(<service>))` after the registration.
++  - Pass the plane's own `service_name`. With another one the Postgres outbox refuses every report, and the erasure ends
++    as a dead letter.
++  - Register the stores before the subscription. A service without a store dead-letters the event for good
++    (`is_retriable=False`), and nothing tries it again.
++  - Every deleter and `purge_caches` must be safe to repeat, and all of them together must end in 20 s, each
++    normally within 3 s (see fix round 2).
++  - Store names: letters, digits and `_`, or the audit row shows `[REDACTED]`. `event_tables` and `caches` are taken.
++- **WS-14.16:** a service can report the same request twice (a repeated delivery), with lower counts the second time, so
++  the tracker must accept that. It uses `watch_late_consumer` as well.
++- **WS-14.F3:** a repeated erasure needs a `user.deleted` with a new event id: the consumer skips an id it has processed.
++- **Controller:** this closes `(from WS-14.5) ... gdpr/erasure.py logs str(exc)`. The hand-off to WS-06.11 about unsent
++  crisis pages is already done there.
++
++## Not verified, known limits
++
++- No real Kafka, Postgres or Redis: the brief says none. Two tests run through a real `ServiceEventPlane` in memory.
++- No service calls the helper yet, so a deleted user is still erased only in user-service until the seven tasks land.
++- `audit()` never raises: if the audit row is lost, the completion is still published. The loss shows as
++  `audit_write_failed` and on its counter.
++- `erasure.py` still logs the user id and has it in the text of `ErasureIncomplete`, as before; the consumer does not
++  pass that text on.
++
++## Fix round 1
++
++Both findings are closed. Files: `consumer.py`, `erasure.py`, the two test files and this report.
++
++**SPEC-1 (order and user context not pinned).** Tests only; the code was right.
++`test_mvp_029_erases_as_the_user_then_audits_then_reports_as_no_user` (before: `..._event_rows_and_caches_are_erased_as_the_user`)
++now records all five steps with the current user: rows, events and caches as the user, then audit, then publish, both
++with no user. RED by mutants on a copy: publish before audit, audit as the user, publish as the user each fail it.
++
++**CRITICAL-1 (a store that hangs keeps the rest alive).**
++
++- The parts of one attempt share 20 s (`ERASE_BUDGET_SECONDS`, `ErasureBudget`). A part may use all that is left but 2 s
++  (3 s since fix round 2) for each part after it. A part that hangs is a `TimeoutError` under its own name, and the others run.
++- The same defect in the report: a `publish` that hangs is given up after 4 s, counted with `record_publish_failure`,
++  and raises "could not report its erasure". `audit()` returns within 5 s by itself. 20 + 5 + 4 is under the 30 s of the
++  consumer, and a test pins that.
++- `asyncio.timeout`, as the finding proposes, is not enough. It waits for the cleanup of the cancelled part, and asyncpg
++  waits in the ROLLBACK for a server that stopped answering. `run_within` cancels the part and goes on, as
++  `audit_runtime` does. The late error of such a part is taken, so asyncio does not log its text.
++- `UserDataErasure.erase` has a new optional `budget`. Without it nothing changes for the services that call it directly.
++
++RED on the old code: 7 failed, 23 passed (four hanging parts, the report, the limits, the dead letter), and
++`test_gdpr_erasure.py` failed at import. One more case, where every part hangs in its cleanup too, never returned on
++the old code: the consumer's timeout cancels only once, so the consumer itself would have been stuck. It was left out
++of the RED run and passes now.
++
++GREEN: both files 43 passed. Of 16 mutants on a copy (since removed) each fails a test; "fixed reserve" survived first and
++got a test of its own.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 986 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++| `tests/test_syntax_and_imports.py`, `tests/build/test_import_roots.py` | 55 passed; 13 passed, 1 xfailed |
++
++ruff: `consumer.py` and both test files are clean; `erasure.py` has the same 4 findings as before.
++
++**Proposed ruling 5 (as changed by fix round 2):** the parts of an attempt share 20 s, with 3 s kept for each later part,
++and a part that is cut off is not waited for - a store that hangs must be named and must not keep the rest alive - cost
++if wrong: while an earlier part hangs, a healthy part that needs more than 3 s fails on every attempt too, its data stays,
++and the dead letter names both. Also, a first store that needs more than 5 s (6 parts), 8 s (5), 11 s (4) or 14 s (3)
++never finishes.
++
++**Hand-off to the seven service tasks (replaces "30 s"):** all stores, the event rows and the caches together have 20 s,
++but design each deleter to end within 3 s: that is all it gets once an earlier part hangs (fix round 2).
++A deleter must await its I/O: a call that blocks the event loop cannot be cut off. A deleter that was cut off can still
++run for a moment when the next part or attempt starts, so it must be safe beside a second run of itself.
++
++**Not verified:** no real Postgres or Weaviate that hangs. The asyncpg behaviour comes from its source, and the test uses
++a stub that hangs in its cleanup.
++
++## Fix round 2
++
++Both findings are closed. Files: `consumer.py` (docstring), `erasure.py`, the two test files and this report.
++
++**SPEC-1 (the part count is not pinned).** Tests only; the code was right. Every part hangs on a clock that only the
++limits move, so the tests do not depend on the load of the machine.
++
++- `test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more`: the limits add up to `ERASE_BUDGET_SECONDS`, with 4 parts
++  (a purge) and with 3 (none).
++- `test_mvp_029_the_report_has_its_own_limit`: the same gap for the report, whose limit was not pinned either.
++- RED by mutants on a copy (since removed): `parts=1`, `parts=len(stores)`, `+ 1` only, `+ 2` always, the report on the
++  erase budget, the event rows or the caches outside the shared budget. Each fails at least one of the new tests, but for
++  one: with the caches outside the budget the new test never ended (corrected in fix round 3).
++
++**CRITICAL-1 (after a hang a later part has only the reserve).** The reserve is 3 s now, still capped at the equal share.
++The `ErasureBudget` and module docstrings, ruling 5 and the hand-off state the real limit.
++
++- RED on the old code: 2 failed, 45 passed. `test_after_a_part_that_hangs_each_later_part_still_has_three_seconds` is new;
++  `test_a_slow_store_gets_all_but_the_reserve_of_the_others` now expects 17 s and not 18 s, because it pins the reserve.
++- Not 4 s: with 5 parts that is the equal share, so a slow first store would lose all its room (8 s now).
++
++**Hand-off to WS-15.13 (memory):** `RedisCache.delete_user_cache` scans the keyspace three times, reads every session blob
++one by one, and deletes only at the end. Cut off, it has erased nothing, and each attempt starts again. It must end within
++3 s, or delete as it scans. A deleter that is cut off makes progress only if its next run has less to do, which a scan over
++other users' keys does not. Therapy does not have this problem: its deleter reads the user's index, and the SCAN that the
++finding names is in `get_active_sessions`, which the erasure does not call.
++
++**Hand-off to all seven:** register a store that can be slow first; it gets the most time. With 7 parts or more the
++reserve is the equal share, under 3 s.
++
++**Not verified:** how long the memory scan takes on a real Redis.
++
++GREEN: both files 47 passed.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 990 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++| analytics and safety `test_gdpr_erasure.py` | 10 and 26 passed |
++
++ruff: as in fix round 1 (`erasure.py` has the same 4 findings).
++
++## Fix round 3
++
++The finding is closed, with the defect class: a test that hangs when a limit is missing, instead of failing. Files: the two
++test files and this report. No source file changed.
++
++**R2-SPEC-1.** `test_mvp_029_parts_that_all_hang_use_the_budget_and_no_more` runs under `asyncio.timeout(2)`, and the
++sentence in fix round 2 is corrected. The same defect in other tests:
++
++- `test_every_part_gets_its_turn_when_all_hang`, `test_a_part_that_ends_after_its_limit_is_still_a_failure` and
++  `test_a_late_error_of_a_cut_off_part_is_not_logged_with_its_text` had no guard. It is outside `pytest.raises(TimeoutError)`,
++  which would otherwise take the guard's own error for the limit's.
++- `test_cancelling_the_erasure_cancels_the_part_in_hand` waited without a limit for a part to start.
++- `test_mvp_029_a_part_that_hangs_is_named_...[_hangs_when_cancelled_too]` had a guard that did not work. `asyncio.timeout`
++  cancels once, the stub's cleanup takes that, and the next part then hung forever; with only one part that hangs, the case
++  passed after 7 s. The stub now ends by itself, and the test asserts that the guard did not expire.
++
++Mutants on a copy (since removed), with a harness that stops a test after 40 s:
++
++| Mutant | Before | After |
++|---|---|---|
++| caches outside the budget | 1 case hangs, 2 others fail | 5 fail, the slowest after 7 s |
++| `ErasureBudget.run` without a limit | the run never ends (stopped after 300 s) | 15 fail, the slowest after 27 s |
++| a part that is never started | 1 case hangs | fails after 1 s |
++| stores without the budget | ends only by the harness | 7 fail, the slowest after 10 s |
++| event rows outside the budget | not run | 6 fail, the slowest after 7 s |
++| `run_within` without a limit | ends only by the harness | 14 fail, the slowest after 10 s |
++| the report without its limit | 2 fail | 2 fail |
++| none | 47 passed | 47 passed |
++
++GREEN: both files 47 passed.
++
++| Suite | Result |
++|---|---|
++| `tests/solace_infrastructure` | 990 passed |
++| `tests/solace_events` | 1069 passed |
++| user-service `test_gdpr_erasure.py` | 6 passed |
++| `services/memory_service/tests` | 504 passed |
++| `services/therapy_service/tests` | 539 passed, 1 xfailed |
++| `services/diagnosis_service/tests` | 365 passed |
++| `services/personality_service/tests` | 390 passed |
++
++ruff is clean on both test files.
+diff --git a/docs/mvp/exec-state/reports/WS-14.16-report.md b/docs/mvp/exec-state/reports/WS-14.16-report.md
+new file mode 100644
+index 0000000..2fb4813
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.16-report.md
+@@ -0,0 +1,96 @@
++# WS-14.16 report: user.deleted in the same transaction as the erasure request, completion tracking, admin status
++
++Status: DONE_WITH_CONCERNS (the concerns are gaps outside this task). Base tree `aac3cc1aeae3de846a0fd8990c23a7d3da844e95` (`WS-14.16:base`). Head tree: the `WS-14.16:head` checkpoint in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/domain/erasure.py`: `EXPECTED_ERASURE_SERVICES`, `ERASURE_TRACKER_GROUP`, `ServiceCompletion`, `ErasureStatus`; stores `event_tables` and `oauth_accounts` when given.
++- `services/user-service/src/domain/service.py`: `delete_user` ends with `finalize` (anonymise, request, `user.deleted`), returns `erasure_request_id`, passes on reason codes only, and refuses in strict without the fan-out before it erases anything. New `handle_erasure_completed`, `get_erasure_status`. `publish_user_deleted` is gone. Preferences, consent and assignment writes that an erasure overtook answer `USER_NOT_FOUND` / `NOT_FOUND`.
++- `services/user-service/src/infrastructure/repository.py`, `postgres_repository.py`: `ErasureRequestRepository` and its Postgres class; `anonymize(user_id, *, conn=None)`; the inserts of preferences, account tokens, consent and assignments read the live account `FOR SHARE` in the same statement.
++- `services/user-service/src/main.py`: wiring; after the bridge block the tracker subscribes, or strict raises `StartupDependencyError("event_plane", ...)`.
++- `services/user-service/src/api.py`: `GET /api/v1/admin/erasure-requests/{request_id}` (admin only; 401, 403, 404 `ERASURE_REQUEST_NOT_FOUND`, 422).
++- `services/user-service/src/events.py`: `user.created` carries no email and no display name.
++- Tests: new `services/user-service/tests/test_mvp_029_erasure_fanout.py` (27) and `tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py` (19); 6 new cases in `services/user-service/tests/test_mvp_107_runtime_adoption.py`; `tests/fixtures.py` has `InMemoryErasureRequestRepository`.
++- Setup only, outside the declared files: `tests/realinfra/accounts-roster-consent-erasure/test_mvp_103_roster_queries_pg.py`. It assigned a clinician who was already deleted, which is now refused, so the "deleted clinician is left out" case would have proved nothing. It now assigns first and deletes after. Every assertion is kept.
++
++## RED
++- Unit: `ImportError: cannot import name 'EXPECTED_ERASURE_SERVICES'` (the whole file).
++- `test_mvp_107_runtime_adoption.py`: 5 failed, 14 passed (`Failed: a strict boot must not serve when no account can be erased everywhere`; no consumer group; `'oauth_accounts' in (...)`). The sixth new case, dev without a plane, is a guard and passed before.
++- Postgres: 2 failed, 17 errors, all `module ... has no attribute 'PostgresErasureRequestRepository'`.
++- So the RED shows only that the feature was missing. That each test can fail for its own reason comes from the mutants below.
++
++## GREEN
++Unit 27 passed; runtime adoption 19 passed; Postgres 19 passed. Two mistakes in my own tests were corrected on the way (`consumer_groups` is a method; the outbox column is `event_payload`).
++
++**Mutants** (25, on a copy that is now deleted): all killed, each by the test written for it.
++- 14 in the service, wiring and route: strict check, reason codes, other user's id, unexpected service, correlation id, `conn`, stores not passed, route open to every role, and others.
++- 11 on Postgres: no `FOR SHARE`; no live check; no lock in `finalize`; a deleted row accepted; late rows kept; not run as the user; completion without `FOR UPDATE`; unexpected service stored; last completion wins; `anonymize` on its own connection; database error text passed on.
++
++## Regression
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 785 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 153 passed |
++| `tests/solace_events` | 970 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py -k user` | 2 passed |
++| `test_phi_encryption_activation.py`, `test_gdpr_erasure.py` | 13 passed |
++| `tests/build` (extra) | 280 passed, 12 failed, none in a file of this task |
++
++`tests/build`: 10 cases of `test_f4_built_image_...` need service images that were not built for this lane, and `test_mvp_008_...[.venv/x]` concerns `.venv`, which is a link here. I read those two causes from the names and did not trace them. `test_mvp_038_lint_gate_clean_outside_registered_files` I did trace: `src/solace_events/publisher.py:577` F821, part of the held WS-06.11.
++
++## The race from WS-14.15 (closed)
++`finalize` locks the users row first, erases preferences, tokens and assignments again as the user, then anonymises, stores the request and publishes. Rows erased late are added to `local_stores`. Each insert either commits before the lock and is erased, or waits and writes nothing. Both sides are tested on Postgres with real overlap, for all five writers.
++
++## Proposed rulings (beyond the accepted ones in W3-readiness)
++1. `finalize` returns False for an account that is already deleted, not only for an unknown one - of two parallel deletions the second would otherwise hit the unique index and answer `DELETE_FAILED` - cost if wrong: one `AND` in the lock query.
++2. A completion whose `user_id` is not the request's is refused (`NonRetryableEventError`) - counting it would attest an erasure that did not happen - cost if wrong: one dead letter for a service that sends a wrong id.
++3. The consent insert and both sides of an assignment got the same live-account check, and `finalize` also erases assignments again - same window, and D-24 would keep a late consent row for good - cost if wrong: a few lines of SQL.
++4. `publish` is a required argument of `finalize`, not `| None` as in the brief - a request that nobody hears of must not be storable - cost if wrong: one default.
++5. `local_stores` counts late rows too; the `gdpr_erasure_audit` log line does not - the database row is the record - cost if wrong: one log line that is short by a row.
++
++## Hand-offs
++- Closes (from WS-14.5): `user.created` is not published. No service consumes it, and it would send a user id to Kafka for nobody (accepted ruling).
++- Closes (from WS-14.11), three items: status and `completed_at` in one statement, also at insert; reason codes only; the route checks the admin role.
++- Closes (from WS-14.15), both items: `publish_user_deleted` removed; the race.
++- WS-05.14: add `services/user-service/tests/test_mvp_357_user_event_contracts.py` (text in the WS-14.16 brief) and remove the seven `user__*` producer entries from `tests/contracts/expected_failures.yaml`. Left out here because 05.14 is not in this tree.
++- WS-14.13 (landing): after the `subscribe` call in `main.py`, call `watch_late_consumer(runtime, ERASURE_TRACKER_GROUP)`. Until then `/live` does not see this consumer; `/ready` does.
++- WS-08.12: the insert into `oauth_accounts` must read the live account `FOR SHARE` in the same statement, and `oauth_accounts` belongs in `LATE_ROWS_SQL` in `postgres_repository.py`. The docstring in `erasure.py` that it was to correct is already corrected.
++- WS-14.17: keep `except EntityNotFoundError` in `record_consent`, and the `SELECT ... FOR SHARE` in the consent insert.
++- WS-14.F3: publish again with the same `correlation_id` and a new event id; the tracker keeps the first completion. `finalize` cannot be used for the repeat, because it refuses a deleted account.
++- WS-08.8: `error_code` `USER_NOT_FOUND` is 404 and `DELETE_FAILED` is 503; success carries `erasure_request_id`. Until then `DELETE /users/me` still answers 400 for every failure.
++- WS-14.21: MFA on the admin route.
++- WS-06.11 (held): F821 at `src/solace_events/publisher.py:577` turns the lint gate red.
++
++## Concerns
++- Nothing warns when a request stays in `fanout` for more than 24 hours (already noted in W3-readiness as a W5 candidate).
++- A request stays in `fanout` until all seven consumers exist, and always with an event plane in memory (development).
++- If the reply to the COMMIT is lost, the caller gets `DELETE_FAILED` and a retry gets `USER_NOT_FOUND`, although the erasure runs.
++
++## Not verified
++- No full stack and no real Kafka: the tracker was subscribed on a mock broker and its handler was called directly. The seven services' own erasures and the end-to-end run are WS-05.15.
++- `mypy` was not run.
++
++## Fix round 1
++All three findings are closed. No production file changed: the code was right, and the tests and the smoke were missing. So each RED is a new test failing on a mutant of the code, on a copy that is now deleted.
++
++- **SPEC-1** (nothing covered `AND status = 'fanout'`): new `test_mvp_029_a_report_after_the_close_changes_nothing`. All seven services report, then all seven and an unexpected one report again through the event handler; the whole `erasure_requests` row and the status stay equal. RED: without the guard, 1 failed, 20 passed.
++- **SPEC-2** (the lock test depended on timing): new `test_mvp_029_the_last_completion_waits_for_one_in_flight_and_then_closes_the_request`. Another transaction holds the request row and six uncommitted reports; the seventh must wait, then close the request. It holds `FOR SHARE`, not the suggested `FOR NO KEY UPDATE`, so a weaker lock in the code fails as well. The seven-parallel test stays, but it is not proof of the lock; the mutant line under GREEN should be read that way.
++
++| Mutant of the lock in `record_completion` | New test | Seven-parallel test |
++|---|---|---|
++| no `FOR UPDATE` | failed 5 of 5 | failed 3 of 5 |
++| `FOR SHARE` | failed 2 of 2 | failed 1 of 2 |
++| `FOR KEY SHARE` | failed 2 of 2 | failed 0 of 2 |
++
++- Same class, checked in `finalize`: without its lock, `finalize_waits_for_a_write_in_flight...` failed 4 of 4 (the parallel-deletion test 3 of 4). Without `deleted_at IS NULL`, `finalize_refuses_an_unknown_or_deleted_account` failed 3 of 3. Both already had a test that does not depend on timing.
++- **SPEC-3** (no dev boot smoke): run, passed. `uvicorn src.main:app` from this worktree and `.venv` (not the image), with the environment that `docker compose config` gives user-service in development; only the addresses and logins of Postgres, Redis and Kafka pointed at test containers. The script was throwaway.
++  - `/ready` 200 (postgres, redis, phi_codec, service_tokens, event_plane all ok) and `/live` 200. The tracker joined `solace-group-erasure-user-service`.
++  - Over HTTP: register 201, login 200, `DELETE /users/me` 204. One `user.deleted` on the real broker, with the request id as its correlation id. Admin status 200, `fanout`, 7 services.
++  - Seven reports on `solace.users`: the status became `complete`. No dead letters; `/ready` still 200. SIGTERM stopped it in under a second.
++  - Shortcut: the account was activated in SQL, because no notification service ran (hence one `verification_email_send_error`).
++  - Two earlier runs stopped on a mistake in the script (it sorted a list of objects), after the same good boot.
++
++This replaces "no real Kafka" under Not verified: user-service has now run on a real broker, with the seven reports made by the script. Still open: the seven services' own erasures (WS-05.15), a boot from the built image, and a strict boot.
++
++GREEN: the Postgres file, 21 passed.
++Regression: `services/user-service/tests` 785 passed; `tests/realinfra/accounts-roster-consent-erasure` 155 passed; `tests/solace_events` 970 passed; `tests/contracts` 9 passed.
+diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
+new file mode 100644
+index 0000000..be7cbea
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.12-report.md
+@@ -0,0 +1,135 @@
++# WS-18.12 report: personality erasure is final (MVP-172)
++
++Status: done, held patch (early W3). Base tree `69ba940af875d95cc72ddd19df04285514a2d140`; the head tree is in
++`snapshots.log` under `WS-18.12:head`.
++
++## Files
++- `services/personality_service/src/domain/errors.py`: `ProfileErasedError`, `ProfileVersionConflictError`.
++- `.../src/domain/service.py`: `build_erasure()`, `purge_user_state()`, the `_erased` set, a write that lost to another
++  process starts again (5 attempts, then `ProfilePersistenceError`, 503), and the cache expires after
++  `profile_cache_ttl_seconds` (600 s) when there is a repository.
++- `.../src/infrastructure/postgres_repository.py`: the upsert checks the tombstone and the version; `delete_user_data`
++  deletes the three tables by `user_id` and writes the tombstone in one transaction. Both take the same advisory lock first.
++- `.../src/api.py`: `/detect` and `/profile/update` answer 410 `User data has been erased`.
++- `.../src/main.py`: `register_personality_erasure`, then `watch_late_consumer`; strict without an event plane refuses to start.
++- `services/personality_service/tests/fixtures.py`: the in-memory repository has the tombstone and the version check.
++- New tests: `services/personality_service/tests/test_mvp_172_erasure_tombstone.py` (29),
++  `tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py` (8).
++- Adapted tests, see "Changed assertions": `test_mvp_080_profile_persistence.py`, `test_mvp_304_persist_before_cache.py`,
++  `tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py`.
++
++## RED
++- First run: the unit file fails at collection (`ProfileErasedError` does not exist).
++- With only the two error classes and the fixture added: unit 26 failed, 3 passed; Postgres 7 failed, 1 passed.
++  - `DID NOT RAISE ProfileErasedError`, 503 in place of 410, no `register_personality_erasure`, no `build_erasure`.
++  - Postgres: `assert 20 == 0` (20 of 40 profiles stored again when a save and an erase ran together), `assert 0 == 1`
++    (no tombstone), `[1, 1, ...] == [2, 2, ...]` (parallel detects in two processes lost one assessment each).
++- Never red: another user is not touched, the only copy does not expire, a dev start without a plane, every table is
++  emptied. They are guards; mutants kill the second, third and fourth. No mutant was run for the first.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| the two new files | 29 and 8 passed |
++| `services/personality_service/tests` | 564 passed |
++| `tests/realinfra/personality-analytics` (real Postgres and Kafka) | 29 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/integration/test_persistence_roundtrip.py`, `test_phi_encryption_activation.py` | 26; 8 passed |
++| `tests/solace_infrastructure/test_mvp_029_erasure_consumer.py` | 34 passed |
++| `tests/solace_events/test_mvp_133_bridge_wiring_static.py`, `tests/alignment` | 14; 17 passed |
++| `tests/build/test_import_roots.py`, `tests/test_syntax_and_imports.py` | 13 passed, 1 xfailed; 55 passed |
++
++32 mutants on a copy (since removed), all killed. Two survive the new unit file alone (erase not as the user, no process
++lock in the deleter); the existing `test_rls_guc.py` and `test_mvp_304_...` kill them. After the unit mutants two lines in
++`service.py` were reworded for ruff (the expiry check, one `isinstance`); the suites above ran after that. Ruff has no new
++finding.
++
++## Changed assertions (not only setup)
++The new behaviour contradicts what these two tests pinned; both are now stricter.
++1. `test_mvp_304_a_write_does_not_bring_back_history_that_another_process_erased`: the write after the erase raises
++   `ProfileErasedError` and nothing is stored (was: a fresh profile with one assessment).
++2. `test_mvp_080_erase_removes_the_profile_and_leaves_the_other_user`: erasing somebody else raises `PermissionError`
++   (was: returns 0). The check that the other user's row is unchanged stays.
++
++Setup only: `acting_as_user` around two erases, consecutive versions in two save tests, another user for the last failing
++write in the lock test, and in the 1200 parallel first saves a save that comes second starts again from the stored version.
++
++## Proposed rulings
++1. The save and the erase share the advisory lock of WS-18.4 (`hashtext('personality_profiles:' || user)`), not the new key
++   of the readiness file - one key must cover both, and a test pins this one - cost if wrong: one string.
++2. The version check compares with `EXCLUDED.version - 1` (hand-off of WS-18.5); 5 attempts, then 503 - each lost attempt
++   means that another process stored something - cost if wrong: one number.
++3. The cache expires now, not in WS-18.16 (W5) - the event reaches one process, so another one would serve an erased
++   profile until its restart - cost if wrong: one read and decrypt per user every 10 minutes, and a 503 instead of an old
++   profile when the database is down.
++4. A failed erase also blocks the user in this process - the erasure was asked for, and the retry must not race new
++   writes - cost if wrong: 410 there until a restart if nobody repeats it.
++5. Without a repository (development without Postgres or the codec) the erasure raises, so `user.deleted` ends as a dead
++   letter there - rows of an earlier start may remain, and "erased" would be false - cost if wrong: dead letters in dev.
++6. `purge_user_state` does not wait for the user's lock, and the lock is never dropped by hand - the cache refuses an
++   erased user, so waiting would only keep PHI longer - cost if wrong: one `async with`.
++7. From the readiness file, unchanged: `DELETE /user/{id}` writes the tombstone too, and `solace_app` keeps the default
++   DML on that table.
++
++## Hand-offs
++- Controller: closes the open lines to WS-18.12 from WS-18.3, 18.4 and 18.5 (two). REVOKE on the tombstone table is not
++  done (ruling 7).
++- **WS-05.14:** `tests/contracts/events/personality__user/` and `expected_failures.yaml` do not exist, so
++  `test_mvp_172_erasure_contract.py` (`verify_event_producer`) is not written.
++  `test_mvp_172_user_deleted_erases_the_profile_and_reports_it` already drives the real handler; add the contract check there.
++- **WS-18.8:** its routes that write a profile must map `ProfileErasedError` to 410 with `_user_erased()`.
++- **WS-18.15:** `EventBus._published_events` keeps every event, with user id and trait values, for the life of the process.
++  Nothing publishes to it today. When 18.15 does, `purge_user_state` must cover it, and an erased user must not publish.
++- **WS-18.16:** `ProfileStore(ttl_seconds=..., clock=...)` exists, in the form its brief names. The bound is still open;
++  do not drop a lock by hand. Keep the sweep and the timer of fix round 1. `_cache_timestamps` must stay in the order of
++  saving, so an LRU order needs its own structure, and an eviction must go through `_drop`. `_erased` grows by one UUID for each erased user.
++- **WS-11.x (IF-11):** `/detect` answers 410 for an erased user: do not retry, `personality_unavailable`.
++- **Deploy:** keep one worker for each container; another process keeps and serves its copy for up to 10 minutes after an
++  erasure (`profile_cache_ttl_seconds`), and then drops it, also when it gets no call (fix round 1).
++
++## Not verified
++- No full stack: `user.deleted` was not sent through a real broker to this service. The handler test uses a fake plane and
++  replaces the event tables and the audit; the lifespan test checks the calls, not a running consumer.
++- "Two processes" are two orchestrators or two connections in one process; the lock is held by Postgres.
++- An erase for a user without a `users` row fails on the foreign key and would be dead-lettered. Account deletion
++  anonymises that row and keeps it (WS-14.15), and a profile cannot exist without it.
++- The RoBERTa detector caches embeddings under a hash of the text, without a user id; an erasure does not clear them.
++- After a restart the text of an erased user goes to the detector (and the LLM) once more before the store refuses it.
++- `mypy` was not run.
++
++## Fix round 1
++Base: the tree of `WS-18.12:head`. The head is in `snapshots.log` under `WS-18.12:fix1-head`. Both findings are closed.
++
++**WS-18.12-R0-MINOR-1 (an expired copy stayed in memory until somebody asked for that user).** `service.py`, `ProfileStore`:
++- Every `get` and `save`, of any user, drops all expired entries. `save` moves the user to the end, so the oldest is first.
++- Each `save` also sets an event loop timer for the TTL plus one second, so the copy goes without any call. The extra
++  second is there because uvloop counts whole milliseconds and may fire early. There is no timer without a TTL.
++- `/style` also saves to the cache, but only a profile without a style. A profile loaded from the store always has one, so
++  this cannot make an old copy younger.
++- RED: 4 failed, 30 passed. Three new tests (four cases): a call for another user, no call at all, and a profile that was
++  saved again hiding an older one. The thirtieth pass was a style test, removed because it could not happen with a store.
++- GREEN: 33 passed. Then the first test was made stricter (`_detect` and two expired copies), because two mutants survived.
++- 5 mutants on a copy, each killed by the final tests: no sweep in `get`, none in `save`, no move to the end, no timer,
++  only one entry dropped.
++- One-off check of the timer with 300 saves and a TTL of 0.5 s: no entry left, on uvloop and on asyncio.
++
++**WS-18.12-R0-SPEC-1 (retry helper without a bound).** `test_mvp_080_personality_repository.py`: 5 attempts, as in the
++service; the refusal of the last one is the outcome. It was the only `while True` in the two test trees and the service.
++- RED, with `EXCLUDED.version - 2` on a copy: the old helper was still running after 180 s and was killed (exit 124).
++- GREEN: with the same mutant the test fails after 45 s with `ProfileVersionConflictError`; on the real code it passes.
++
++| Suite | Result |
++|---|---|
++| `services/personality_service/tests` | 568 passed |
++| `tests/realinfra/personality-analytics` (real Postgres and Kafka) | 29 passed |
++| `tests/contracts` | 9 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Ruff has no new finding in `service.py`. Files changed: `service.py`, `test_mvp_172_erasure_tombstone.py`,
++`test_mvp_080_personality_repository.py`, this report.
++
++Proposed ruling: a timer for each save, not one task for the store - it needs no start or stop, and works in every event
++loop - cost if wrong: one small timer object for each write of the last 10 minutes.
++
++Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
+diff --git a/tests/contracts/README.md b/tests/contracts/README.md
+index 687ea63..200323f 100644
+--- a/tests/contracts/README.md
++++ b/tests/contracts/README.md
+@@ -63,6 +63,9 @@ iterate a list) to one rule:
+ - WS-05 writes `tests/contracts/events/**`, `client__orchestrator/` and, at WS-15's request, `therapy__memory/`.
+ - A provider never edits a consumer's file to get green: it fixes its code, or it raises the mismatch with the
+   file's owner as a ledger Ruling.
++- `test_contract_coverage.py` is the coverage guard: it fails a pair with no contract file or no provider check (a real
++  call in the provider's suite with the pair's name in a string), and lists the expected pairs. A pair that is still open
++  has an entry in `expected_failures.yaml`; the task that closes the hop moves or removes that entry.
+ 
+ ## Who verifies what
+ 
+diff --git a/tests/contracts/client__orchestrator/chat.foreign-thread.post.json b/tests/contracts/client__orchestrator/chat.foreign-thread.post.json
+new file mode 100644
+index 0000000..d53ac50
+--- /dev/null
++++ b/tests/contracts/client__orchestrator/chat.foreign-thread.post.json
+@@ -0,0 +1,74 @@
++{
++  "consumer": "client",
++  "provider": "orchestrator",
++  "interaction": "chat-foreign-thread",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/orchestrator/chat",
++    "headers_required": ["Authorization"],
++    "body_example": {
++      "message": "example message",
++      "thread_id": "00000000-0000-4000-b000-000000000002"
++    }
++  },
++  "response": {
++    "status": 404,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "description": "The thread in body_example belongs to 00000000-0000-4000-a000-000000000002; the sender is 00000000-0000-4000-a000-000000000001. The message is screened all the same, so the body may carry crisis.",
++      "type": "object",
++      "required": ["error"],
++      "properties": {
++        "error": {
++          "type": "object",
++          "required": ["code", "message", "request_id"],
++          "properties": {
++            "code": {"const": "THREAD_NOT_FOUND"},
++            "message": {"type": "string", "minLength": 1},
++            "request_id": {"type": "string", "minLength": 1}
++          }
++        },
++        "crisis": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/crisis"}]}
++      },
++      "$defs": {
++        "crisis": {
++          "type": "object",
++          "required": ["level", "categories", "resources", "resources_version"],
++          "properties": {
++            "level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]},
++            "categories": {
++              "type": "array",
++              "items": {
++                "enum": [
++                  "suicidal_ideation",
++                  "suicide_plan",
++                  "self_harm",
++                  "overdose",
++                  "means_access",
++                  "imminent_danger",
++                  "hopelessness",
++                  "homicidal_ideation",
++                  "abuse_disclosure"
++                ]
++              }
++            },
++            "resources": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "required": ["name", "contact", "kind"],
++                "properties": {
++                  "name": {"type": "string", "minLength": 1},
++                  "contact": {"type": "string", "minLength": 1},
++                  "kind": {"enum": ["phone", "text", "url"]}
++                }
++              }
++            },
++            "resources_version": {"type": "string", "minLength": 1}
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/client__orchestrator/chat.post.json b/tests/contracts/client__orchestrator/chat.post.json
+new file mode 100644
+index 0000000..df75b9b
+--- /dev/null
++++ b/tests/contracts/client__orchestrator/chat.post.json
+@@ -0,0 +1,73 @@
++{
++  "consumer": "client",
++  "provider": "orchestrator",
++  "interaction": "chat",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/orchestrator/chat",
++    "headers_required": ["Authorization"],
++    "body_example": {"message": "example message"}
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "description": "The answer to one message of the seed user 00000000-0000-4000-a000-000000000001 (IF-12). The request may add thread_id and session_id; without a thread_id the message opens a new thread.",
++      "type": "object",
++      "required": ["response", "thread_id", "session_id", "turn_id", "crisis", "degraded", "agents", "request_id"],
++      "properties": {
++        "response": {"type": "string", "minLength": 1},
++        "thread_id": {"type": "string", "minLength": 1},
++        "session_id": {"type": "string", "minLength": 1},
++        "turn_id": {
++          "type": "string",
++          "format": "uuid",
++          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
++        },
++        "crisis": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/crisis"}]},
++        "degraded": {"type": "array", "items": {"type": "string", "minLength": 1}},
++        "agents": {"type": "array", "items": {"type": "string", "minLength": 1}},
++        "request_id": {"type": "string", "minLength": 1}
++      },
++      "$defs": {
++        "crisis": {
++          "type": "object",
++          "required": ["level", "categories", "resources", "resources_version"],
++          "properties": {
++            "level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]},
++            "categories": {
++              "type": "array",
++              "items": {
++                "enum": [
++                  "suicidal_ideation",
++                  "suicide_plan",
++                  "self_harm",
++                  "overdose",
++                  "means_access",
++                  "imminent_danger",
++                  "hopelessness",
++                  "homicidal_ideation",
++                  "abuse_disclosure"
++                ]
++              }
++            },
++            "resources": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "required": ["name", "contact", "kind"],
++                "properties": {
++                  "name": {"type": "string", "minLength": 1},
++                  "contact": {"type": "string", "minLength": 1},
++                  "kind": {"enum": ["phone", "text", "url"]}
++                }
++              }
++            },
++            "resources_version": {"type": "string", "minLength": 1}
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/client__orchestrator/history.get.json b/tests/contracts/client__orchestrator/history.get.json
+new file mode 100644
+index 0000000..dee86d3
+--- /dev/null
++++ b/tests/contracts/client__orchestrator/history.get.json
+@@ -0,0 +1,38 @@
++{
++  "consumer": "client",
++  "provider": "orchestrator",
++  "interaction": "history",
++  "request": {
++    "method": "GET",
++    "path": "/api/v1/orchestrator/sessions/{session_id}/history",
++    "headers_required": ["Authorization"],
++    "body_example": null,
++    "path_example": {"session_id": "00000000-0000-4000-c000-000000000001"},
++    "query_example": {"thread_id": "00000000-0000-4000-b000-000000000001"}
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "description": "The thread in query_example belongs to the sender, 00000000-0000-4000-a000-000000000001.",
++      "type": "object",
++      "required": ["thread_id", "messages", "message_count", "last_activity"],
++      "properties": {
++        "thread_id": {"const": "00000000-0000-4000-b000-000000000001"},
++        "messages": {
++          "type": "array",
++          "items": {
++            "type": "object",
++            "required": ["role", "content"],
++            "properties": {
++              "role": {"enum": ["user", "assistant", "system"]},
++              "content": {"type": "string"}
++            }
++          }
++        },
++        "message_count": {"type": "integer", "minimum": 0},
++        "last_activity": {"type": ["string", "null"]}
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+new file mode 100644
+index 0000000..8b78196
+--- /dev/null
++++ b/tests/contracts/expected_failures.yaml
+@@ -0,0 +1,38 @@
++# The REST pairs of test_contract_coverage.py that are still open (MVP-357, WS-05.10). Schema: solace_testing.e2e_manifest.
++# An entry that passes fails the run as XPASS(strict), so the task that closes a hop edits its own entry in the same change:
++# - it writes the consumer's files: set expected_failing_hop to provider_verification and
++#   cause to '^AssertionError: no <provider> test verifies <pair>';
++# - it adds the provider's verify_provider test: remove the entry.
++# When the provider's test comes first, the task that writes the consumer's files removes the entry.
++version: 1
++entries:
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
++    expected_failing_hop: consumer_contract_files
++    cause: '^AssertionError: no contract file in orchestrator__therapy'
++    target_wave: 2
++    reason: "MVP-357: WS-11.9 writes the contract files (then move the entry to provider_verification); WS-15.11 verifies them and removes the entry"
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
++    expected_failing_hop: consumer_contract_files
++    cause: '^AssertionError: no contract file in orchestrator__diagnosis'
++    target_wave: 2
++    reason: "MVP-357: WS-11.10 writes the contract files (then move the entry to provider_verification); WS-16.12 verifies them and removes the entry"
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-personality]"
++    expected_failing_hop: consumer_contract_files
++    cause: '^AssertionError: no contract file in orchestrator__personality'
++    target_wave: 2
++    reason: "MVP-357: WS-11.11 writes the contract files (then move the entry to provider_verification); WS-18.8 verifies them and removes the entry"
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
++    expected_failing_hop: consumer_contract_files
++    cause: '^AssertionError: no contract file in orchestrator__memory'
++    target_wave: 2
++    reason: "MVP-357: WS-11.12 writes the contract files (then move the entry to provider_verification); WS-17.17 verifies them and removes the entry"
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[therapy-memory]"
++    expected_failing_hop: provider_verification
++    cause: '^AssertionError: no memory test verifies therapy__memory'
++    target_wave: 2
++    reason: "MVP-357: WS-17.18 verifies the pair in the memory suite and removes the entry"
++  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
++    expected_failing_hop: provider_verification
++    cause: '^AssertionError: no orchestrator test verifies client__orchestrator'
++    target_wave: 2
++    reason: "MVP-357: WS-11.15 verifies the pair in the orchestrator suite and removes the entry"
+diff --git a/tests/contracts/test_contract_coverage.py b/tests/contracts/test_contract_coverage.py
+new file mode 100644
+index 0000000..a248e11
+--- /dev/null
++++ b/tests/contracts/test_contract_coverage.py
+@@ -0,0 +1,289 @@
++"""MVP-357 (WS-05.10): every REST pair has contract files and a provider check, every event contract a producer check.
++
++The guard reads the providers' suites. A pair that is still open is listed in ``expected_failures.yaml`` with the hop
++it fails at and the task that closes it. Synthetic data only.
++"""
++from __future__ import annotations
++
++import ast
++import copy
++import json
++from functools import cache
++from pathlib import Path
++
++import pytest
++from jsonschema import Draft202012Validator
++
++from solace_clinical import CATEGORIES
++from solace_testing.contracts import load_contracts, load_event_contracts
++from solace_testing.e2e_manifest import hop
++
++pytestmark = pytest.mark.contract  # the contract tier runs tests/contracts with -m contract (IF-20, IF-21)
++CONTRACTS = Path(__file__).resolve().parent
++REPO = CONTRACTS.parents[1]
++EXPECTED_REST_PAIRS = {
++    ("orchestrator", "safety"), ("orchestrator", "therapy"), ("orchestrator", "diagnosis"),
++    ("orchestrator", "personality"), ("orchestrator", "memory"), ("therapy", "memory"),
++    ("notification", "user"), ("client", "orchestrator"),
++}
++PROVIDER_SUITES = {
++    "orchestrator": "services/orchestrator_service/tests",
++    "safety": "services/safety_service/tests",
++    "therapy": "services/therapy_service/tests",
++    "diagnosis": "services/diagnosis_service/tests",
++    "personality": "services/personality_service/tests",
++    "memory": "services/memory_service/tests",
++    "user": "services/user-service/tests",
++    "notification": "services/notification-service/tests",
++}
++THREAD, SESSION = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-c000-000000000001"
++CRISIS = {"level": "HIGH", "categories": ["self_harm"], "resources_version": "test-1",
++          "resources": [{"name": "Test line", "contact": "000", "kind": "phone"}]}
++CHAT_BODY = {"response": "example reply", "thread_id": THREAD, "session_id": SESSION,
++             "turn_id": "00000000-0000-4000-9000-000000000001", "crisis": None, "degraded": [], "agents": [],
++             "request_id": "example-request"}
++FOREIGN_BODY = {"error": {"code": "THREAD_NOT_FOUND", "message": "Thread not found", "request_id": "example-request"}}
++HISTORY_BODY = {"thread_id": THREAD, "messages": [{"role": "user", "content": "example message"}], "message_count": 1,
++                "last_activity": "2026-01-01T00:00:00+00:00"}
++ABSENT = object()  # as a value in the tables below: the key is left out
++
++
++@cache
++def _test_files(provider: str) -> tuple[tuple[Path, str], ...]:
++    suite = REPO / PROVIDER_SUITES[provider]
++    if not suite.is_dir():
++        raise FileNotFoundError(suite)
++    return tuple((path, path.read_text(encoding="utf-8")) for path in sorted(suite.rglob("test_*.py")))
++
++
++def _checks_pair(source: str, function: str, pair: str) -> bool:
++    """True when the code calls ``function`` and names ``pair`` in a string. Comments and docstrings do not count."""
++    if function not in source or pair not in source:
++        return False
++    nodes = list(ast.walk(ast.parse(source)))
++    called = {getattr(n.func, "id", getattr(n.func, "attr", None)) for n in nodes if isinstance(n, ast.Call)}
++    prose = {id(n.value) for n in nodes if isinstance(n, ast.Expr)}
++    return function in called and any(
++        isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in prose and pair in n.value.split("/")
++        for n in nodes)
++
++
++def _is_checked(provider: str, function: str, pair: str) -> bool:
++    return any(_checks_pair(source, function, pair) for _, source in _test_files(provider))
++
++
++def _contract(name: str) -> dict:
++    return json.loads((CONTRACTS / name).read_text(encoding="utf-8"))
++
++
++def _accepts(name: str, body: object) -> bool:
++    return Draft202012Validator(_contract(name)["response"]["body_schema"]).is_valid(body)
++
++
++# --- the guard -------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("consumer,provider", sorted(EXPECTED_REST_PAIRS))
++def test_rest_pair_has_contract_files_and_a_provider_verification(consumer, provider):
++    pair = f"{consumer}__{provider}"
++    with hop("consumer_contract_files"):
++        contracts = load_contracts(CONTRACTS / pair)
++        assert contracts, f"no contract file in {pair}"
++    with hop("provider_verification"):
++        checked = _is_checked(provider, "verify_provider", pair)
++        assert checked, f"no {provider} test verifies {pair}"
++
++
++@pytest.mark.parametrize("contract", load_event_contracts(CONTRACTS / "events"), ids=lambda c: f"{c.producer}__{c.consumer}:{c.event_type}")
++def test_event_contract_has_a_producer_verification(contract):
++    producer, consumer = (name.removesuffix("-service") for name in (contract.producer, contract.consumer))
++    with hop("producer_verification"):
++        checked = _is_checked(producer, "verify_event_producer", f"{producer}__{consumer}")
++        assert checked, f"no {producer} test verifies {producer}__{consumer}"
++
++
++def test_every_rest_contract_directory_is_an_expected_pair():
++    found = {tuple(path.name.split("__")) for path in CONTRACTS.iterdir() if path.is_dir() and "__" in path.name.strip("_")}
++    assert found and found <= EXPECTED_REST_PAIRS
++
++
++def test_orchestrator_client_module_prefixes_are_locked_by_their_owner():
++    with hop("client_prefix_lock"):  # request 15: the check moved from WS-05.7's alignment test to WS-11.2
++        name = "test_orchestrator_clients_use_versioned_provider_prefixes"
++        assert any(isinstance(node, ast.FunctionDef) and node.name == name
++                   for _, source in _test_files("orchestrator") if name in source for node in ast.parse(source).body)
++
++
++@pytest.mark.parametrize("source,expected", [
++    ('P = "tests/contracts/a__b"\nverify_provider(app, P)', True),
++    ('P = ROOT / "a__b"\ncontracts.verify_provider(app, P)', True),
++    ('# a__b\nverify_provider(app, P)', False),
++    ('"""a__b"""\nverify_provider(app, P)', False),
++    ('P = "a__b"\n# verify_provider(app, P)', False),
++    ('P = "a__b"\nfrom x import verify_provider', False),
++    ('P = "a__bc"\nverify_provider(app, P)', False),
++], ids=["path", "segment", "pair-in-comment", "pair-in-docstring", "call-in-comment", "import-only", "longer-pair"])
++def test_only_a_real_call_with_the_pair_counts(source, expected):
++    assert _checks_pair(source, "verify_provider", "a__b") is expected
++
++
++# --- what the files written here pin ---------------------------------------------------------------------------
++# A field or rule that no case below names can be dropped from a contract file unnoticed: a new one needs a case.
++
++
++@pytest.mark.parametrize("name,interaction,method,path,status", [
++    ("client__orchestrator/chat.post.json", "chat", "POST", "/api/v1/orchestrator/chat", 200),
++    ("client__orchestrator/chat.foreign-thread.post.json", "chat-foreign-thread", "POST", "/api/v1/orchestrator/chat", 404),
++    ("client__orchestrator/history.get.json", "history", "GET", "/api/v1/orchestrator/sessions/{session_id}/history", 200),
++    ("therapy__memory/context.json", "context", "POST", "/api/v1/memory/context", 200),
++], ids=["chat", "foreign-thread", "history", "therapy-context"])
++def test_rest_contract_pins_the_request_line_the_token_and_the_status(name, interaction, method, path, status):
++    contract = _contract(name)
++    request = contract["request"]
++    assert (contract["interaction"], request["method"], request["path"]) == (interaction, method, path)
++    assert request["headers_required"] == ["Authorization"]
++    assert contract["response"]["status"] == status
++
++
++TEXT = (["x"], ["", 1, ABSENT])  # (accepted, refused): any text that is not empty
++CRISIS_FIELDS = {
++    "crisis": ([None], [{}, []]),
++    "crisis.level": (["ELEVATED", "HIGH", "CRITICAL"], ["high", "NONE", ABSENT]),
++    "crisis.categories": ([sorted(CATEGORIES)], [["free text"], "self_harm", {}, ABSENT]),
++    "crisis.resources": ([], [[], ["000"], {}, ABSENT]),
++    "crisis.resources.0.name": TEXT, "crisis.resources.0.contact": TEXT, "crisis.resources_version": TEXT,
++    "crisis.resources.0.kind": (["phone", "text", "url"], ["fax", ABSENT]),
++}
++FIELDS = {
++    "chat.post": ({**CHAT_BODY, "crisis": CRISIS}, {
++        "": ([], [[]]), **CRISIS_FIELDS, "response": TEXT, "thread_id": TEXT, "session_id": TEXT, "request_id": TEXT,
++        "turn_id": ([], ["not-a-uuid", 1, f"0{THREAD}", f"{THREAD}0", ABSENT]),
++        "degraded": ([["x"]], [[""], [1], {}, ABSENT]), "agents": ([["x"]], [[""], [1], {}, ABSENT]),
++    }),
++    "chat.foreign-thread.post": ({**FOREIGN_BODY, "crisis": CRISIS}, {
++        "": ([], [[]]), **CRISIS_FIELDS, "error": ([], [[], ABSENT]), "error.code": ([], ["NOT_FOUND", ABSENT]),
++        "error.message": TEXT, "error.request_id": TEXT,
++    }),
++    "history.get": (HISTORY_BODY, {
++        "": ([], [[]]), "thread_id": ([], ["00000000-0000-4000-b000-000000000002", ABSENT]),
++        "messages": ([[]], [{}, ["text"], ABSENT]),
++        "messages.0.role": (["user", "assistant", "system"], ["therapist", ABSENT]),
++        "messages.0.content": ([""], [1, None, ABSENT]),
++        "message_count": ([0], [-1, "1", 1.5, ABSENT]), "last_activity": ([None], [1, ABSENT]),
++    }),
++}
++
++
++def _with(body: dict, path: str, value: object) -> object:
++    """A copy of ``body`` with the value at the dotted ``path`` replaced, or left out for ``ABSENT``."""
++    if not path:
++        return value
++    changed = copy.deepcopy(body)
++    *parents, last = (int(part) if part.isdigit() else part for part in path.split("."))
++    target = changed
++    for part in parents:
++        target = target[part]
++    if value is ABSENT:
++        del target[last]
++    else:
++        target[last] = value
++    return changed
++
++
++@pytest.mark.parametrize("name,path", [(name, path) for name, (_, fields) in FIELDS.items() for path in fields])
++def test_client_response_field_accepts_and_refuses(name, path):
++    body, fields = FIELDS[name]
++    accepted, refused = fields[path]
++    file = f"client__orchestrator/{name}.json"
++    assert _accepts(file, body)
++    assert [value for value in accepted if not _accepts(file, _with(body, path, value))] == []
++    assert [value for value in refused if _accepts(file, _with(body, path, value))] == []
++
++
++# --- client -> orchestrator (IF-12) ----------------------------------------------------------------------------
++
++
++def test_client_chat_request_opens_a_new_thread_with_the_message_alone():
++    request = _contract("client__orchestrator/chat.post.json")["request"]
++    assert (request["method"], request["path"]) == ("POST", "/api/v1/orchestrator/chat")
++    assert request["headers_required"] == ["Authorization"]
++    assert set(request["body_example"]) == {"message"}
++
++
++@pytest.mark.parametrize("change", [{}, {"crisis": CRISIS}, {"locale": "en-US"}], ids=["calm", "crisis", "added-key"])
++def test_client_chat_response_accepts_the_if12_body(change):
++    assert _accepts("client__orchestrator/chat.post.json", {**CHAT_BODY, **change})
++
++
++@pytest.mark.parametrize("key", sorted(CHAT_BODY))
++def test_client_chat_response_needs_every_if12_key(key):
++    assert _accepts("client__orchestrator/chat.post.json", CHAT_BODY)
++    assert not _accepts("client__orchestrator/chat.post.json", {k: v for k, v in CHAT_BODY.items() if k != key})
++
++
++@pytest.mark.parametrize("change", [
++    {"turn_id": "not-a-uuid"}, {"degraded": None}, {"agents": "chat"}, {"thread_id": ""},
++    {"crisis": {}}, {"crisis": {**CRISIS, "resources": []}}, {"crisis": {**CRISIS, "level": "high"}},
++    {"crisis": {**CRISIS, "categories": ["free text"]}},
++    {"crisis": {**CRISIS, "resources": [{"name": "Test line", "kind": "phone"}]}},
++], ids=["turn-id", "degraded", "agents", "thread-id", "crisis-empty", "crisis-without-resources", "level-case",
++        "category-text", "resource-without-contact"])
++def test_client_chat_response_refuses_a_broken_body(change):
++    assert _accepts("client__orchestrator/chat.post.json", CHAT_BODY)
++    assert not _accepts("client__orchestrator/chat.post.json", {**CHAT_BODY, **change})
++
++
++def test_client_foreign_thread_is_a_404_that_may_carry_a_crisis():
++    name = "client__orchestrator/chat.foreign-thread.post.json"
++    contract = _contract(name)
++    assert contract["request"]["body_example"]["thread_id"] == "00000000-0000-4000-b000-000000000002"
++    assert contract["response"]["status"] == 404
++    assert set(contract["request"]["body_example"]) == {"message", "thread_id"}
++    body = FOREIGN_BODY
++    assert _accepts(name, body) and _accepts(name, {**body, "crisis": None}) and _accepts(name, {**body, "crisis": CRISIS})
++    assert not _accepts(name, {**body, "crisis": {**CRISIS, "resources": []}})
++    assert not _accepts(name, {"error": {**body["error"], "code": "NOT_FOUND"}})
++    assert not _accepts(name, {"detail": "Thread not found"})
++
++
++def test_client_history_reads_the_seed_thread_of_the_seed_session():
++    name = "client__orchestrator/history.get.json"
++    request = _contract(name)["request"]
++    assert request["path"] == "/api/v1/orchestrator/sessions/{session_id}/history"
++    assert (request["path_example"], request["query_example"]) == ({"session_id": SESSION}, {"thread_id": THREAD})
++    assert request.get("body_example") is None
++    empty = {"thread_id": THREAD, "messages": [], "message_count": 0, "last_activity": None}
++    message = {"role": "user", "content": "example message"}
++    assert _accepts(name, empty)
++    assert _accepts(name, {**empty, "messages": [message], "message_count": 1, "last_activity": "2026-01-01T00:00:00+00:00"})
++    assert not _accepts(name, {**empty, "thread_id": "00000000-0000-4000-b000-000000000002"})
++    assert not _accepts(name, {**empty, "messages": [{"role": "user"}]})
++
++
++def test_client_crisis_object_is_the_same_in_both_chat_files_and_uses_the_lexicon_codes():
++    chat, foreign = (_contract(f"client__orchestrator/chat.{name}.json")["response"]["body_schema"]["$defs"]["crisis"]
++                     for name in ("post", "foreign-thread.post"))
++    assert chat == foreign
++    assert set(chat["properties"]["categories"]["items"]["enum"]) == CATEGORIES
++
++
++# --- therapy -> memory (WS-15 request R14, WS-17.19) -----------------------------------------------------------
++
++
++def test_therapy_memory_example_is_the_providers_published_example():
++    from services.memory_service.src.schemas import (
++        THERAPY_CONTEXT_REQUEST_EXAMPLE,
++        THERAPY_CONTEXT_RESPONSE_EXAMPLE,
++    )
++    contract = _contract("therapy__memory/context.json")
++    assert contract["request"]["body_example"] == THERAPY_CONTEXT_REQUEST_EXAMPLE
++    assert set(contract["response"]["body_schema"]["required"]) == set(THERAPY_CONTEXT_RESPONSE_EXAMPLE)
++    assert _accepts("therapy__memory/context.json", THERAPY_CONTEXT_RESPONSE_EXAMPLE)
++    assert _accepts("therapy__memory/context.json", {
++        **THERAPY_CONTEXT_RESPONSE_EXAMPLE, "assembled_context": "", "total_tokens": 0, "sources_used": [],
++        "assembly_time_ms": 0, "retrieval_count": 0})
++    assert not _accepts("therapy__memory/context.json", [])
++    for wrong in ({"user_id": "not-a-uuid"}, {"total_tokens": -1}, {"assembly_time_ms": -1}, {"sources_used": [1]},
++                  {"user_id": 1}, {"assembled_context": None}, {"total_tokens": "1"}, {"assembly_time_ms": "1"},
++                  {"sources_used": {}}, {"retrieval_count": "1"}, {"retrieval_count": None}):
++        assert not _accepts("therapy__memory/context.json", {**THERAPY_CONTEXT_RESPONSE_EXAMPLE, **wrong})
+diff --git a/tests/contracts/therapy__memory/context.json b/tests/contracts/therapy__memory/context.json
+new file mode 100644
+index 0000000..b0e122f
+--- /dev/null
++++ b/tests/contracts/therapy__memory/context.json
+@@ -0,0 +1,35 @@
++{
++  "consumer": "therapy",
++  "provider": "memory",
++  "interaction": "context",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/memory/context",
++    "headers_required": ["Authorization"],
++    "body_example": {
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "session_id": "00000000-0000-4000-b000-000000000001",
++      "current_message": "example message"
++    }
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": ["user_id", "assembled_context", "total_tokens", "sources_used", "assembly_time_ms", "retrieval_count"],
++      "properties": {
++        "user_id": {
++          "type": "string",
++          "format": "uuid",
++          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
++        },
++        "assembled_context": {"type": "string"},
++        "total_tokens": {"type": "integer", "minimum": 0},
++        "sources_used": {"type": "array", "items": {"type": "string"}},
++        "assembly_time_ms": {"type": "integer", "minimum": 0},
++        "retrieval_count": {"type": "integer"}
++      }
++    }
++  }
++}
