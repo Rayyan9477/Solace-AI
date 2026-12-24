@@ -1,10 +1,150 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.8-report.md b/docs/mvp/exec-state/reports/WS-16.8-report.md
 new file mode 100644
-index 0000000..4f2e970
+index 0000000..af7e96b
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.8-report.md
-@@ -0,0 +1 @@
-+PLACEHOLDER
+@@ -0,0 +1,74 @@
++# WS-16.8 report: session row, record and `diagnosis.completed` event in one transaction, encrypted, under RLS
++
++Covers MVP-128, MVP-253. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `8cd8f73e9ec2c411d90db7f70f84889b9fd4c19b`, boundary to
++WS-16.9 `1da0fd7ff09566338a07634618c5f715cc551e58`; the head tree (both tasks) is the `WS-16.8:head` line of `snapshots/snapshots.log`.
++Built in one run with WS-16.9, which has its own report. No git writes.
++
++## What it does
++
++- `end_session` saves the session row, the record and the outbox row in one transaction, as the user of the session (also when a clinician ends it). If any
++  of them fails, nothing is saved, the call raises, the session stays and the in-process history has no entry.
++- Without symptoms, or without a primary hypothesis, only the session row is saved: no record, no event, no invented 0.5/MILD.
++- The repository uses the default pool only, writes the migrated columns and encrypts every PHI column with the runtime's codec, bound to `table.column`
++  and the user. Symptoms, hypotheses and metadata are in `session_metadata`.
++- A stored value that cannot be read raises `PHIDecryptError`, also through `/history`. Strict refuses rows in clear text; none can exist, as the old insert named columns that the table lacks.
++- An end that is repeated updates the same record. Its event has the same event id, so consumers drop it.
++- A Redis delete that fails after the commit is logged (`ended_session_not_deleted`) and is no error.
++- The event has the severity and the confidence of the record. A name or a code that the model made up goes out as `unspecified`; the record keeps it.
++- The erasure deletes records first, then sessions, in one transaction, and counts both.
++- Strict does not start without the PHI codec. Elsewhere the service then has no repository, and `/ready` says so.
++
++## Files
++
++- `services/diagnosis_service/src/`: `infrastructure/postgres_repository.py`, `infrastructure/repository.py` (port and factory), `domain/entities.py`,
++  `domain/service.py`, `events.py`, `main.py`.
++- `src/solace_infrastructure/database/entities/diagnosis_entities.py`: `DiagnosisRecord` only (hand-off of WS-16.2).
++- Tests: `tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py` (new); `services/diagnosis_service/tests/`: `fixtures.py`,
++  `test_postgres_record_persistence.py`, `test_end_session_persistence.py`.
++- Broken by the change, set-up adapted: `test_mvp_046_...`, `test_mvp_121_...`, `test_mvp_258_...`, `test_mvp_263_...`, `test_ws16_f2_...` (the fake
++  repositories have `save_completed_session`, the fake runtimes have a codec).
++- **One assertion changed:** `test_mvp_047_a_deletion_that_failed_can_be_repeated[ended]` expected the end to raise when Redis cannot delete. By the
++  readiness section it now succeeds. The erasure half is unchanged.
++
++## RED
++
++- Real Postgres: 18 of 18 failed, `TypeError: ... unexpected keyword argument 'codec'`. The ORM case was added later and failed on the two missing columns.
++- `test_end_session_persistence.py` and `test_postgres_record_persistence.py`: 32 failed, 10 passed (behaviour that was right already).
++
++## GREEN and regression (final tree, with WS-16.9)
++
++@@REG@@
++
++Mutants on a copy (`cp -r`, checked, controls green): 59 of 59 are caught by the final tests. One survived at first (the event published outside the
++transaction) and led to the case `fails-after-the-capture`.
++
++## Proposed rulings
++
++The rulings of the readiness section are applied. New:
++
++1. `recommendations` (both tables) and `assessment_scores` are encrypted too - "Consider safety planning" shows a crisis, and scores are item-level answers -
++   cost if wrong: they cannot be queried in SQL; nothing does.
++2. Every record is written with `requires_clinical_review = true`, and the event says the same - nothing decides the need before WS-16.19, and unknown means
++   yes (hand-off of WS-16.2) - cost if wrong: the flag tells nothing until then.
++3. The event id is derived from the session id - a repeated end must not count twice - cost if wrong: if turns were added between two ends, consumers keep the first event; the record is right.
++4. A code is sent only if it looks like an ICD-10 code - it is free text of the model, as the name is - cost if wrong: an unusual code goes out as `unspecified`.
++5. `main.py` uses `runtime.phi_codec` only, without the brief's `or get_phi_codec()` - it is None only if that codec could not be built - cost if wrong: one expression.
++6. Without a repository (dev without Postgres or codec) there is no `diagnosis.completed` event - it names a record that does not exist - cost if wrong: dev only.
++7. `RepositoryFactory` takes the codec and refuses to build a repository without one; the service does not use it any more - cost if wrong: dead code for a later clean-up.
++
++## Hand-offs
++
++- **WS-16.13:** an end that waits for its transaction while the user is erased can commit after the delete, and its rows stay. This was so before; the tombstone must
++  be checked inside `save_completed_session`. The records-before-sessions order is done.
++- **WS-16.19:** set `requires_clinical_review` in `_completed_record`; `confidence_level` is written already.
++- **WS-16.10 (joined by the controller):** the rule "no symptoms, no record, no event" is in `_completed_record`. The hunk of that lane in `end_session` is not needed.
++- **Whoever owns clinician access to `/history`:** the API lets a clinician ask for a patient, but RLS then returns no rows, so the history is empty. Unchanged here.
++- **Whoever starts to write `diagnosis_hypotheses`:** its two code columns are still `VARCHAR(20)` and in clear text.
++- **WS-09.15 (CR-10):** answered for `postgres_repository.py`.
++- **Tick:** the four lines from WS-16.2 (the fourth stays open for the table's first writer), the line of the controller from WS-16.10, and WS-09.7 and WS-04.8 for this task.
++
++## Not verified
++
++- No image build, no stack boot; the broker is a mock. The tables need the user in `users` (foreign key): an end for an unknown user is a 500.
++- Behaviour when merged with WS-16.10 and WS-16.11.
++- The ORM class encrypts in the older format of `ClinicalBase`; no service writes these tables through it.
+diff --git a/docs/mvp/exec-state/reports/WS-16.9-report.md b/docs/mvp/exec-state/reports/WS-16.9-report.md
+new file mode 100644
+index 0000000..5ea89c8
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.9-report.md
+@@ -0,0 +1,61 @@
++# WS-16.9 report: encrypted, limited diagnosis session blobs in Redis
++
++Covers MVP-252. Status: DONE_WITH_CONCERNS. **Held patch** (W2), built in one run after WS-16.8. Start tree `1da0fd7ff09566338a07634618c5f715cc551e58`
++(`WS-16.8:done`); the head tree is the `WS-16.8:head` line of `snapshots/snapshots.log`. No git writes.
++
++## What it does
++
++- The stored value is `{"user_id", "version", "write_id", "enc"}`. Everything else, also the phase and the crisis watch, is in `enc`, bound to the user.
++- A blob with another key, another user or another session's content, or in clear text under strict, is unreadable (`PHIDecryptError`). The rules of WS-16.7
++  then hold: the copy in memory is used and the answer says so; a crisis turn is answered in any case.
++- The newest 50 messages and 8 reasoning steps are kept, in memory and in Redis, in whole turns. `DIAGNOSIS_SESSION_STORE_MAX_MESSAGES` and
++  `DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS` change that.
++- `messages_exchanged` still counts the whole session. **The Postgres row of WS-16.8 holds the last 50 messages**; if some are missing, its metadata has `messages_total`.
++- A worker whose copy is behind the limited list does not bring cut-off turns back, and a turn that could not be stored is still added once.
++- A safety flag is kept once per session. Each crisis turn still reports its own flags.
++- Strict does not start without the codec, after the Redis check. The store has the same guard.
++
++## Files (under `services/diagnosis_service/`)
++
++- `src/infrastructure/redis_session_repository.py`, `src/domain/models.py`, `src/domain/service.py`, `src/main.py`.
++- New: `tests/test_mvp_252_session_blob_encrypted.py`.
++- Set-up adapted: `tests/test_mvp_258_session_ownership_and_cas.py` (its store keeps 100 steps, as its merge cases count the steps of up to seven turns)
++  and `tests/test_mvp_263_runtime_adoption.py` (a codec in the fake runtime). Every assertion is unchanged.
++
++## RED
++
++47 cases before any code: 44 failed, 3 passed. The first reason is `unexpected keyword argument 'codec'`; without a codec argument, the count of the kept
++flags and the length of the lists failed on behaviour. Four cases came after the code, because mutants survived; their RED is those mutants.
++
++## GREEN and regression
++
++In the report of WS-16.8 (one tree). Mutants on a copy, control green: 41 of 42 are caught. The survivor (`<` for `<=` in the limit) is equivalent.
++Twelve survived at first: nine led to sharper or new tests, one showed a redundant branch, which is gone,
++one is caught by the merge tests of WS-16.7, and one is the equivalent one.
++
++## Proposed rulings
++
++The rulings of the readiness section are applied. New:
++
++1. The service without a codec outside strict has no session store: sessions stay in memory and `/ready` is 503. The store class itself writes clear text and warns once, as the
++   readiness section says - WS-04.8 says never to write clear text in that case, and compose has a dev key, so dev boots either way - cost if wrong: a dev start without a key loses its sessions at a restart.
++2. `SessionState` counts the entries that were dropped (`messages_dropped`, `steps_dropped`); `messages_total` is a property - a stored total could differ from the list - cost if wrong: one name.
++3. The limits cut whole turns - half a turn would not match the same turn of another worker, and be stored twice - cost if wrong: an odd limit keeps one message less.
++4. A turn counts as cut off only if it was stored before and is older than the stored list - otherwise a lost or unstored turn would vanish - cost if wrong: after Redis has lost data
++   in a session of more than 25 turns, single old turns can be missing or doubled in the history. No flag, watch or symptom is affected.
++5. A stored blob that cannot be parsed raises `PHIDecryptError`, no longer a `ValueError` - the platform answers a `ValueError` with 400, and its text can quote the session - cost if wrong: one error class.
++
++## Hand-offs
++
++- **WS-15.9 (therapy, same store contract):** the limit needs the number of dropped entries in the blob, or merges bring old turns back.
++- **WS-16.10 (joined by the controller):** `_update_session` has three changed lines at its end: the flags and `limit_history`. The line of the differential is untouched.
++- **WS-16.19:** new session fields go into `_session_to_dict` and `_dict_to_session`; they are encrypted without more work.
++- **WS-09.15 (CR-10):** answered for `redis_session_repository.py`.
++- **Tick:** the hand-offs of WS-16.7 to WS-16.9 (`write_id` readable, `_joined_turns` with the limit, merge on the decrypted session).
++
++## Not verified
++
++- Real Redis and real processes: fakeredis with several services in one process. No stack boot.
++- A rolling update from a version without encryption: outside strict, clear blobs are read and encrypted by the next write; strict refuses them, so sessions that are open at that moment
++  are unreadable until their 24 h are over. No strict environment has run yet.
++- When the codec's key is retired, open sessions need the old key in `ENCRYPTION_RETIRED_KEYS_JSON` for 24 h.
 diff --git a/services/diagnosis_service/src/domain/entities.py b/services/diagnosis_service/src/domain/entities.py
 index 37066d9..2dde63e 100644
 --- a/services/diagnosis_service/src/domain/entities.py

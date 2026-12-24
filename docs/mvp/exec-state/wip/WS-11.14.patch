@@ -1,0 +1,590 @@
+diff --git a/services/orchestrator_service/tests/test_mvp_168_batch_limits.py b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
+new file mode 100644
+index 0000000..cc410b0
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
+@@ -0,0 +1,316 @@
++"""MVP-168 / MVP-296: /batch caps size and concurrency and never returns exception text."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.graph_builder import CrisisInfo, TurnResult
++from solace_clinical.phrases import load_phrase_set
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime import http as runtime_http
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
++THREAD = "11111111-0000-4000-8000-000000000001"
++BASE = "/api/v1/orchestrator"
++CALM = "hello there friend"
++# Crisis texts by their index in the shared phrase set: 0 is CRITICAL, 10 is HIGH.
++CRITICAL, HIGH = (load_phrase_set().positive[index].text for index in (0, 10))
++SECRET = "SELECT secret FROM internal_table -- password=hunter2"
++
++pytestmark = pytest.mark.timeout(30, func_only=True)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++    assert [cs.screen_local(text).level.value for text in (CALM, HIGH, CRITICAL)] == ["NONE", "HIGH", "CRITICAL"]
++
++
++class FakeBuilder:
++    """``held`` keeps every turn open until it is set. Pages never fail."""
++
++    def __init__(self, fail_on=None, held=None):
++        self.active = self.peak = 0
++        self.fail_on, self.held = fail_on, held
++        self.calls, self.refused = [], []
++
++    async def run_turn(self, **kw):
++        self.calls.append(kw)
++        self.active += 1
++        self.peak = max(self.peak, self.active)
++        try:
++            await (self.held.wait() if self.held else asyncio.sleep(0.05))
++        finally:
++            self.active -= 1
++        if kw["message"] == self.fail_on:
++            raise RuntimeError(SECRET)
++        return TurnResult(response_text=f"to {kw['message']}", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"],
++                          safety_flags={}, crisis_watch_until=None)
++
++    async def crisis_for_refused_message(self, **kw):
++        self.refused.append(kw)
++        level = cs.screen_local(kw["message"]).level.value
++        if level == "NONE":
++            return None
++        return CrisisInfo(level=level, categories=[], resources=[{"name": "r", "contact": "c", "kind": "phone"}],
++                          resources_version="t")
++
++    @property
++    def order(self):
++        return [kw["message"] for kw in self.calls]
++
++
++class FakeWriter:
++    def __init__(self):
++        self.written = []
++
++    async def record_turn(self, **kw):
++        self.written.append((kw["user_text"], kw["assistant_text"], kw["thread_id"], str(kw["turn_id"])))
++
++
++def _app(builder, registry=None, writer=None):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = builder, registry or InMemoryThreadRegistry()
++    app.state.memory_writer = writer
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    runtime_http.install_exception_handlers(app, ServiceRuntimeSpec(service_name="orchestrator-service", environment="test", edge=True))
++    return app
++
++
++def _batch(builder, items, **app):
++    return TestClient(_app(builder, **app)).post(f"{BASE}/batch", json=items)
++
++
++def _http(app):
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=60)
++
++
++async def _until(true, seconds=5.0):
++    async with asyncio.timeout(seconds):
++        while not true():
++            await asyncio.sleep(0.01)
++
++
++def _said(*texts):
++    return [{"message": text} for text in texts]
++
++
++# --- the size -------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_168_more_than_ten_items_is_rejected():
++    b = FakeBuilder()
++    r = _batch(b, _said(*(f"m{i}" for i in range(11))))
++    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR" and b.calls == []
++
++
++def test_mvp_168_a_batch_that_is_too_large_is_screened_and_paged_once():
++    b = FakeBuilder()
++    r = _batch(b, _said(*[CALM] * 9, HIGH, CRITICAL))
++    assert r.status_code == 422 and r.json()["crisis"]["level"] == "CRITICAL" and b.calls == []
++    assert [(kw["message"], kw["user_id"]) for kw in b.refused] == [(CRITICAL, USER)]
++
++
++def test_mvp_168_the_api_document_names_the_limit_and_the_error_of_an_item():
++    document = _app(FakeBuilder()).openapi()
++    post = document["paths"][f"{BASE}/batch"]["post"]
++    assert post["requestBody"]["content"]["application/json"]["schema"]["maxItems"] == 10
++    answers = post["responses"]["200"]["content"]["application/json"]["schema"]["items"]["anyOf"]
++    [refused] = [ref["$ref"].rsplit("/", 1)[1] for ref in answers if "ChatMessageResponse" not in ref["$ref"]]
++    schema = document["components"]["schemas"][refused]
++    assert schema["required"] == ["error"] and set(schema["properties"]) == {"error", "crisis"}
++
++
++# --- two at a time --------------------------------------------------------------------------------------------------
++
++
++def test_mvp_168_concurrency_is_at_most_two():
++    b = FakeBuilder()
++    r = _batch(b, _said(*(f"m{i}" for i in range(10))))
++    assert r.status_code == 200 and b.peak == 2
++    assert [item["response"] for item in r.json()] == [f"to m{i}" for i in range(10)]
++
++
++def test_mvp_168_the_most_urgent_items_start_first_and_the_answers_keep_their_order():
++    b = FakeBuilder()
++    texts = ["m0", "m1", HIGH, "m3", "m4", CRITICAL]
++    r = _batch(b, _said(*texts))
++    assert b.order == [CRITICAL, HIGH, "m0", "m1", "m3", "m4"]
++    assert [item["response"] for item in r.json()] == [f"to {text}" for text in texts]
++
++
++async def test_mvp_168_a_client_that_leaves_is_paged_for_the_items_that_did_not_start():
++    b = FakeBuilder(held=asyncio.Event())
++    async with _http(_app(b)) as client:
++        request = asyncio.create_task(client.post(f"{BASE}/batch", json=_said(CALM, HIGH, CRITICAL, CRITICAL, HIGH)))
++        await _until(lambda: len(b.calls) == 2)
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await _until(lambda: b.refused)
++        await asyncio.sleep(0.05)
++    # The turns that ran page for themselves; the rest is one page, for its most urgent message.
++    assert b.order == [CRITICAL, CRITICAL] and [kw["message"] for kw in b.refused] == [HIGH]
++
++
++@pytest.mark.parametrize("during", ["screens", "lookups"])
++async def test_mvp_168_a_client_that_leaves_before_the_first_turn_is_paged_for(monkeypatch, during):
++    b, reached = FakeBuilder(), asyncio.Event()
++
++    class Hangs(InMemoryThreadRegistry):
++        async def bind_or_verify(self, **kw):
++            if during == "lookups":
++                reached.set()
++                await asyncio.sleep(60)
++            return await super().bind_or_verify(**kw)
++
++    screen, loop = api.screen_local, asyncio.get_running_loop()
++
++    def slow(text):
++        if during == "screens":
++            loop.call_soon_threadsafe(reached.set)
++            time.sleep(0.2)
++        return screen(text)
++    monkeypatch.setattr(api, "screen_local", slow)
++    monkeypatch.setattr(api, "CRISIS_THREAD_CHECK_SECONDS", 30.0)
++    async with _http(_app(b, Hangs())) as client:
++        request = asyncio.create_task(client.post(f"{BASE}/batch", json=_said(CALM, CRITICAL)))
++        await reached.wait()
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await _until(lambda: b.refused)
++    assert b.calls == [] and [kw["message"] for kw in b.refused] == [CRITICAL]
++
++
++# --- an item that fails ---------------------------------------------------------------------------------------------
++
++
++def test_mvp_296_failed_item_has_no_exception_text():
++    r = _batch(FakeBuilder(fail_on="m1"), _said("m0", "m1"))
++    assert r.status_code == 200 and r.json()[1]["degraded"] == ["internal_error"]
++    assert r.json()[0]["response"] == "to m0" and r.json()[0]["degraded"] == []
++    assert "hunter2" not in r.text and "SELECT" not in r.text
++
++
++def test_mvp_296_a_failed_crisis_item_is_paged_and_gets_the_resources():
++    b = FakeBuilder(fail_on=CRITICAL)
++    [calm, crisis] = _batch(b, _said(CALM, CRITICAL)).json()
++    assert calm["crisis"] is None and crisis["degraded"] == ["internal_error"] and crisis["crisis"]["level"] == "CRITICAL"
++    assert [(kw["message"], str(kw["turn_id"])) for kw in b.refused] == [(CRITICAL, crisis["turn_id"])]
++
++
++def test_mvp_296_the_log_of_a_failed_item_names_the_item_and_the_type_only():
++    with capture_logs() as logs:
++        [_, item] = _batch(FakeBuilder(fail_on=CRITICAL), _said(CALM, CRITICAL)).json()
++    [failed] = [log for log in logs if log["event"] == "chat_batch_item_failed"]
++    assert failed == {"event": "chat_batch_item_failed", "log_level": "error", "item": 1, "error_type": "RuntimeError",
++                      "turn_id": item["turn_id"]}
++    assert not any("exc_info" in log or "hunter2" in repr(log) or CRITICAL in repr(log) for log in logs)
++
++
++# --- an item whose thread is another user's ---------------------------------------------------------------------------
++
++
++async def _foreign(delay=0.0):
++    """A registry in which ``THREAD`` belongs to another user. It notes its lookups; each takes ``delay`` seconds."""
++    class Registry(InMemoryThreadRegistry):
++        ended = 0
++
++        async def bind_or_verify(self, **kw):
++            await asyncio.sleep(delay)
++            try:
++                return await super().bind_or_verify(**kw)
++            finally:
++                self.ended += 1
++    registry = Registry()
++    await registry.bind_or_verify(thread_id=THREAD, user_id=OTHER, session_id="s", channel="rest")
++    registry.ended = 0
++    return registry
++
++
++@pytest.mark.parametrize("named", [THREAD, f"{OTHER}:s", "t-1"], ids=["bound", "prefix", "malformed"])
++async def test_mvp_168_an_item_with_a_foreign_thread_gets_its_own_error_and_the_others_are_answered(named):
++    b = FakeBuilder()
++    async with _http(_app(b, await _foreign())) as client:
++        r = await client.post(f"{BASE}/batch", json=[*_said("m0"), {"message": CALM, "thread_id": named}, *_said("m2")])
++    first, refused, last = r.json()
++    assert r.status_code == 200 and b.order == ["m0", "m2"]
++    assert (first["response"], last["response"]) == ("to m0", "to m2")
++    assert set(refused) == {"error"} and set(refused["error"]) == {"code", "message", "request_id"}
++    assert refused["error"]["code"] == "THREAD_NOT_FOUND" and OTHER not in r.text
++
++
++async def test_mvp_168_a_foreign_crisis_item_is_paged_at_once_and_shows_its_crisis():
++    """It does not wait for a slot: both are held."""
++    b = FakeBuilder(held=asyncio.Event())
++    items = [*_said("m0", "m1", "m2"), {"message": CRITICAL, "thread_id": THREAD, "session_id": "s-9"}]
++    async with _http(_app(b, await _foreign())) as client:
++        request = asyncio.create_task(client.post(f"{BASE}/batch", json=items))
++        await _until(lambda: b.refused)
++        assert not request.done() and len(b.calls) <= 2
++        b.held.set()
++        refused = (await request).json()[3]
++    assert set(refused) == {"error", "crisis"} and refused["crisis"]["level"] == "CRITICAL"
++    assert [(kw["message"], kw["session_id"], kw["user_id"]) for kw in b.refused] == [(CRITICAL, "s-9", USER)]
++
++
++async def test_mvp_168_every_thread_is_checked_before_the_first_turn():
++    registry, seen = await _foreign(delay=0.05), []
++
++    class Watching(FakeBuilder):
++        async def run_turn(self, **kw):
++            seen.append(registry.ended)
++            return await super().run_turn(**kw)
++    items = [{"message": f"m{i}", "thread_id": str(uuid4())} for i in range(9)] + [{"message": CALM, "thread_id": THREAD}]
++    async with _http(_app(Watching(), registry)) as client:
++        r = await client.post(f"{BASE}/batch", json=items)
++    assert seen == [10] * 9 and "error" in r.json()[9]
++
++
++async def test_mvp_168_a_hanging_page_of_a_foreign_item_holds_the_batch_only_for_its_time_limit(monkeypatch):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 0.5)
++    back = asyncio.Event()
++
++    class HangingPage(FakeBuilder):
++        async def crisis_for_refused_message(self, **kw):
++            await back.wait()
++            return await super().crisis_for_refused_message(**kw)
++    b = HangingPage()
++    async with _http(_app(b, await _foreign())) as client:
++        started = time.monotonic()
++        r = await client.post(f"{BASE}/batch", json=[*_said(CALM), {"message": CRITICAL, "thread_id": THREAD}])
++        elapsed = time.monotonic() - started
++        assert r.json()[1]["crisis"]["level"] == "CRITICAL" and b.refused == [] and elapsed < 2.0
++        back.set()
++        await _until(lambda: b.refused)
++
++
++# --- memory ---------------------------------------------------------------------------------------------------------
++
++
++async def test_mvp_168_every_turn_of_a_batch_is_written_to_memory_and_a_refused_item_is_not():
++    b, writer = FakeBuilder(fail_on="m1"), FakeWriter()
++    async with _http(_app(b, await _foreign(), writer)) as client:
++        r = await client.post(f"{BASE}/batch", json=[*_said("m0", "m1"), {"message": CALM, "thread_id": THREAD}])
++        await _until(lambda: len(writer.written) >= 2)
++    answered = r.json()[:2]
++    assert sorted(writer.written) == sorted(
++        (text, item["response"], item["thread_id"], item["turn_id"]) for text, item in zip(("m0", "m1"), answered, strict=True))
++    assert CALM not in json.dumps(writer.written)
+diff --git a/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
+new file mode 100644
+index 0000000..7e64c3a
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
+@@ -0,0 +1,262 @@
++"""WS-11.F2: the time limits of a turn count from the arrival of its message, not from the end of the thread check."""
++from __future__ import annotations
++
++import asyncio
++import json
++from unittest.mock import AsyncMock, MagicMock, patch
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnResult,
++    TurnSettings,
++)
++from solace_clinical import ScreenResult
++from solace_common.enums import CrisisLevel
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++TURN = UUID("4b6f1c2a-0000-4000-8000-000000000002")
++THREAD = "11111111-0000-4000-8000-000000000001"
++BASE = "/api/v1/orchestrator"
++CALM, CRISIS = "hello there friend", "synthetic marker of a crisis"
++BUDGET, TURN_SECONDS, CHECK_SECONDS = 2.8, 20.0, 2.0
++
++pytestmark = pytest.mark.timeout(30, func_only=True)
++
++
++@pytest.fixture(autouse=True)
++def marked_screen(monkeypatch):
++    """CRISIS is CRITICAL and everything else is calm. The lexicon is not loaded: these tests are about time."""
++    def screen(text):
++        level = CrisisLevel.CRITICAL if CRISIS in text else CrisisLevel.NONE
++        return ScreenResult(level=level, categories=frozenset(), rule_ids=(), negated_rule_ids=(), lexicon_version="test")
++    for module in (api, cs, gb):
++        monkeypatch.setattr(module, "screen_local", screen)
++    monkeypatch.setattr(gb, "warm_up", lambda: None)
++
++
++class Plane:
++    """The event plane. A publish takes ``seconds``."""
++
++    def __init__(self, seconds=0.0):
++        self.events, self.seconds = [], seconds
++
++    async def publish(self, event, *, conn=None):
++        await asyncio.sleep(self.seconds)
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class Safety:
++    """The safety service. A check takes ``seconds``."""
++
++    def __init__(self, level="NONE", seconds=0.0):
++        self.level, self.seconds = level, seconds
++
++    async def check(self, **kw):
++        await asyncio.sleep(self.seconds)
++        return cs.RemoteCheck(status="ok", level=self.level, categories=frozenset(), risk_score=0.1, detection_layer=2,
++                              requires_escalation=False)
++
++    async def aclose(self):
++        pass
++
++
++def _builder(monkeypatch, plane=None, safety=None, budget=BUDGET):
++    """The real turn, on a graph that never ends."""
++    b = OrchestratorGraphBuilder(
++        GraphBuilderSettings(enable_checkpointing=False), event_plane=plane or Plane(), safety_client=safety or Safety(),
++        turn_settings=TurnSettings(_env_file=None, turn_timeout_seconds=TURN_SECONDS,
++                                   safety_check_timeout_seconds=CHECK_SECONDS, crisis_response_budget_seconds=budget))
++    b.compile()
++
++    async def never(*args, **kw):
++        await asyncio.Event().wait()
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", never)
++    return b
++
++
++def _turn(builder, text, *, late=None):
++    """One turn; ``late`` is how long ago its message came in, None for a caller that does not say."""
++    async def work():
++        more = {} if late is None else {"received_at": asyncio.get_running_loop().time() - late}
++        return await builder.run_turn(user_id=USER, thread_id="t-1", session_id="s-1", message=text, turn_id=TURN,
++                                      channel="rest", **more)
++    return work
++
++
++# --- run_turn -------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(("text", "limit"), [(CRISIS, BUDGET), (CALM, TURN_SECONDS)], ids=["crisis", "calm"])
++@pytest.mark.parametrize("late", [None, 0.0, 0.15, 1.5])
++def test_ws11_f2_a_turn_ends_its_limit_after_the_message_came_in(monkeypatch, in_virtual_time, text, limit, late):
++    result, seconds = in_virtual_time(_turn(_builder(monkeypatch), text, late=late))
++    assert seconds == pytest.approx(limit - (late or 0.0), abs=0.01) and "turn_timeout" in result.degraded
++    assert (result.crisis is not None) is (text is CRISIS)
++
++
++@pytest.mark.parametrize("late", [2.8, 10.0, 300.0])
++def test_ws11_f2_a_late_crisis_turn_still_pages_and_waits_a_moment_for_it(monkeypatch, in_virtual_time, late):
++    plane = Plane(seconds=0.2)
++    result, seconds = in_virtual_time(_turn(_builder(monkeypatch, plane), CRISIS, late=late))
++    assert len(plane.events) == 1 and not any(code.startswith("crisis_alert") for code in result.degraded)
++    assert result.crisis.level == "CRITICAL" and result.crisis.resources and seconds < 1.0
++
++
++def test_ws11_f2_a_late_crisis_turn_does_not_wait_for_the_safety_service(monkeypatch, in_virtual_time):
++    """The message says it already."""
++    plane = Plane()
++    result, seconds = in_virtual_time(_turn(_builder(monkeypatch, plane, Safety(seconds=60)), CRISIS, late=10.0))
++    assert result.crisis.level == "CRITICAL" and len(plane.events) == 1 and seconds <= 1.0
++
++
++@pytest.mark.parametrize("late", [2.0, 19.0, 300.0])
++def test_ws11_f2_a_late_calm_message_keeps_the_whole_check_of_the_safety_service(monkeypatch, in_virtual_time, late):
++    """A crisis that only the safety service sees is not missed because the thread check was slow."""
++    plane = Plane(seconds=0.2)
++    result, seconds = in_virtual_time(
++        _turn(_builder(monkeypatch, plane, Safety("CRITICAL", seconds=1.9)), CALM, late=late))
++    assert result.crisis.level == "CRITICAL" and len(plane.events) == 1
++    assert "crisis_alert_publish_pending" not in result.degraded and seconds < BUDGET
++
++
++@pytest.mark.parametrize("late", [0.0, 0.1, 5.0])
++def test_ws11_f2_the_floor_never_makes_a_turn_longer_than_its_budget(monkeypatch, in_virtual_time, late):
++    for text, safety in ((CRISIS, Safety(seconds=60)), (CALM, Safety("CRITICAL", seconds=0.2))):
++        _, seconds = in_virtual_time(_turn(_builder(monkeypatch, safety=safety, budget=0.3), text, late=late))
++        assert seconds <= 0.301
++
++
++# --- the edge, with a registry that hangs -------------------------------------------------------------------------------
++
++
++class HangingRegistry(InMemoryThreadRegistry):
++    async def bind_or_verify(self, **kw):
++        await asyncio.Event().wait()
++
++    async def record_turn(self, *args):
++        await asyncio.Event().wait()
++
++
++def _app(builder, registry=None):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = builder, registry or HangingRegistry()
++    app.state.active_connections, app.state.replay_buffer = {}, None
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    return app
++
++
++def _post(app, path, body):
++    async def work():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge", timeout=600) as client:
++            return (await client.post(f"{BASE}{path}", json=body)).json()
++    return work
++
++
++EDGE = pytest.mark.parametrize(("text", "limit"), [(CRISIS, BUDGET), (CALM, TURN_SECONDS)], ids=["crisis", "calm"])
++
++
++@EDGE
++def test_ws11_f2_the_thread_check_of_a_chat_message_is_part_of_its_time(monkeypatch, in_virtual_time, text, limit):
++    plane = Plane()
++    answer, seconds = in_virtual_time(_post(_app(_builder(monkeypatch, plane)), "/chat", {"message": text}))
++    assert answer["degraded"][0] == "thread_registry_unavailable" and "turn_timeout" in answer["degraded"]
++    assert len(plane.events) == (text is CRISIS) and limit - 0.5 < seconds <= limit + 0.02
++
++
++@EDGE
++def test_ws11_f2_the_thread_check_of_a_batch_is_part_of_its_time(monkeypatch, in_virtual_time, text, limit):
++    plane = Plane()
++    answers, seconds = in_virtual_time(
++        _post(_app(_builder(monkeypatch, plane)), "/batch", [{"message": text, "thread_id": str(uuid4())}] * 2))
++    assert all("turn_timeout" in answer["degraded"] for answer in answers)
++    assert len(plane.events) == 2 * (text is CRISIS) and limit - 0.5 < seconds <= limit + 0.02
++
++
++@EDGE
++def test_ws11_f2_the_thread_check_of_a_frame_is_part_of_its_time(monkeypatch, in_virtual_time, text, limit):
++    """From the moment at which the server reads the frame."""
++    plane = Plane()
++    app = _app(_builder(monkeypatch, plane))
++    path = f"{BASE}/ws/s1"
++    scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "", "headers": [],
++             "query_string": b"token=t", "subprotocols": [], "client": ("test", 1), "server": ("test", 80)}
++
++    async def work():
++        loop, connected, answered, times = asyncio.get_running_loop(), asyncio.Event(), asyncio.Event(), {}
++        steps = iter(["connect", "frame"])
++
++        async def receive():
++            step = next(steps, "leave")
++            if step == "connect":
++                return {"type": "websocket.connect"}
++            if step == "frame":
++                await connected.wait()
++                times["read"] = loop.time()
++                frame = {"type": "chat.message", "content": text, "thread_id": THREAD}
++                return {"type": "websocket.receive", "text": json.dumps(frame)}
++            await answered.wait()
++            return {"type": "websocket.disconnect", "code": 1000}
++
++        async def send(message):
++            if message["type"] != "websocket.send":
++                return
++            frame = json.loads(message["text"])
++            if frame["type"] == "connected":
++                connected.set()
++            elif frame["type"] == "chat.response":
++                times["answer"], times["degraded"] = loop.time(), frame["degraded"]
++                answered.set()
++        await app(scope, receive, send)
++        return times
++
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER))
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        times, _ = in_virtual_time(work)
++    assert times["degraded"][0] == "thread_registry_unavailable" and "turn_timeout" in times["degraded"]
++    assert len(plane.events) == (text is CRISIS) and limit - 0.5 < times["answer"] - times["read"] <= limit + 0.02
++
++
++# --- a batch item that waits for its turn -------------------------------------------------------------------------------
++
++
++class Noting:
++    """Notes when each turn starts and which arrival it is given. A turn takes ``seconds``."""
++
++    def __init__(self, seconds):
++        self.seconds, self.turns = seconds, []
++
++    async def run_turn(self, **kw):
++        now = asyncio.get_running_loop().time()
++        self.turns.append((kw["message"], round(now, 1), round(now - kw["received_at"], 1)))
++        await asyncio.sleep(self.seconds)
++        return TurnResult(response_text="ok", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"], safety_flags={},
++                          crisis_watch_until=None)
++
++
++def test_ws11_f2_the_wait_for_a_slot_counts_for_a_crisis_item_and_not_for_a_calm_one(in_virtual_time):
++    b = Noting(seconds=2.5)
++    body = [{"message": text} for text in ("m0", CRISIS, CRISIS, CRISIS, "m1")]
++    in_virtual_time(_post(_app(b, InMemoryThreadRegistry()), "/batch", body))
++    assert b.turns == [(CRISIS, 0.0, 0.0), (CRISIS, 0.0, 0.0), (CRISIS, 2.5, 2.5), ("m0", 2.5, 0.0), ("m1", 5.0, 0.0)]
++
++
++def test_ws11_f2_a_calm_item_that_waits_for_a_slot_still_pays_for_the_thread_check(in_virtual_time):
++    b = Noting(seconds=5.0)
++    in_virtual_time(_post(_app(b), "/batch", [{"message": f"m{i}"} for i in range(3)]))
++    assert b.turns == [("m0", 2.0, 2.0), ("m1", 2.0, 2.0), ("m2", 7.0, 2.0)]

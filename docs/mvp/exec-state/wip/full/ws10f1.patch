@@ -1,0 +1,2933 @@
+diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
+index c2c89df..9adf7bd 100644
+--- a/services/orchestrator_service/src/langgraph/checkpointer.py
++++ b/services/orchestrator_service/src/langgraph/checkpointer.py
+@@ -5,8 +5,9 @@ A thread's state is PHI: the messages, the replies and the crisis watch. It is s
+ as IF-13 envelopes that only their owner can read. The owner is the user that the turn acts as.
+ 
+ The tables have no row level security, and the library's own bookkeeping stays readable: that a thread exists, its times
+-and the names of its channels and nodes (so also that the crisis handler ran), but no value. Nothing here creates a
+-table: ``AsyncPostgresSaver.setup`` is never called.
++and the names of its channels and nodes (so also that the crisis handler ran), but no value. So that it does not say
++whose, a thread is stored under its ``checkpoint_key``, a keyed hash of the user and one of the thread; neither id is in
++the tables. Nothing here creates a table: ``AsyncPostgresSaver.setup`` is never called.
+ 
+ Staging and production do not start without this store, and refuse a stored value that is not encrypted.
+ """
+@@ -15,11 +16,14 @@ from __future__ import annotations
+ import asyncio
+ import base64
+ import copy
++import os
++import re
+ import socket
+-from collections.abc import Callable, Collection, Iterator
++from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Sequence
+ from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
+ from dataclasses import dataclass
+ from typing import Any
++from uuid import UUID
+ 
+ import structlog
+ from langgraph.checkpoint.base import (
+@@ -54,6 +58,16 @@ CHECKPOINT_FIELD = "orchestrator_checkpoint"
+ # The owner outside staging and production when nobody is acting, for example with a user id that is no UUID.
+ UNBOUND_OWNER = "unbound"
+ 
++# What the two parts of a key are hashed for. Also part of the stored format, like the salt, which never rotates.
++_USER_PURPOSE = "checkpoints.user_id"
++_THREAD_PURPOSE = "checkpoints.thread_id"
++_KEY = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}")
++_USER_PART = re.compile(r"[0-9a-f]{64}:")
++# For the threads that are not in Postgres. They end with the process, so its own salt is enough.
++_MEMORY_CODEC = PHICodec(
++    active_key_id="memory", keys={"memory": os.urandom(32)}, search_salt=os.urandom(32), allow_plaintext=False
++)
++
+ COMPONENT = "checkpointer"
+ POOL_NAME = "orchestrator-checkpoints"
+ # How long a turn may wait for a connection.
+@@ -84,6 +98,62 @@ class CheckpointAccessError(Exception):
+     """The checkpoint is not the caller's, or cannot be read. Not a ``ValueError``: the runtime maps those to 400."""
+ 
+ 
++def _hashable(value: object) -> str:
++    """``value`` as text that every codec takes: a thread id from outside must not fail the turn that names it."""
++    return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
++
++
++def _user_prefix(codec: PHICodec, user_id: str | UUID) -> str:
++    """How the keys of all threads of the user begin. Every spelling of a UUID is one user."""
++    user = _hashable(user_id)
++    try:
++        user = str(UUID(user))
++    except ValueError:
++        pass
++    return f"{codec.search_hash(user, purpose=_USER_PURPOSE)}:"
++
++
++def checkpoint_key(codec: PHICodec, user_id: str | UUID, thread_id: str) -> str:
++    """
++    The name under which the thread of the user is stored: ``<hash of the user id>:<hash of the thread id>``.
++
++    The only place that makes one. The same thread id of two users is two threads.
++
++    Args:
++        codec: The ``key_codec`` of the saver; its search salt keys the hashes
++        user_id: Whose thread it is
++        thread_id: The id as the client knows it
++    """
++    return _user_prefix(codec, user_id) + codec.search_hash(_hashable(thread_id), purpose=_THREAD_PURPOSE)
++
++
++def require_user(user_id: object) -> None:
++    """Raise ``ValueError`` for a blank user id: its threads are nobody's, so a deletion would report success."""
++    if user_id is None or not str(user_id).strip():
++        raise ValueError("a deletion of checkpoints needs the id of a user")
++
++
++def _require_key(key: object) -> None:
++    if not isinstance(key, str) or not _KEY.fullmatch(key):
++        raise ValueError("a thread is stored under its checkpoint key, never under its own id")
++
++
++def _require_key_in(config: Any) -> None:
++    _require_key(config["configurable"]["thread_id"])
++
++
++def checkpoint_config(key: str) -> dict[str, Any]:
++    """
++    The LangGraph config of the thread with this ``checkpoint_key``. LangGraph copies what else it holds in clear into
++    the metadata of the checkpoint, so nothing else belongs in it.
++
++    Raises:
++        ValueError: ``key`` is no such key, for example a thread id.
++    """
++    _require_key(key)
++    return {"configurable": {"thread_id": key}}
++
++
+ def _is_strict(environment: str | None) -> bool:
+     """A service is strict when its own environment or the bare ``ENVIRONMENT`` is."""
+     return is_strict_environment() or (environment is not None and is_strict_environment(environment))
+@@ -111,6 +181,10 @@ class PHICodecCipher:
+         self._codec = codec
+         self._strict = strict
+ 
++    @property
++    def codec(self) -> PHICodec:
++        return self._codec
++
+     def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
+         owner = checkpoint_owner(strict=self._strict)
+         text = base64.b64encode(plaintext).decode("ascii")
+@@ -250,7 +324,8 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+     ``AsyncPostgresSaver`` that puts every channel value, a string or number too, through its serializer.
+ 
+     It also notes which values it stored. The library leaves out a value whose row is gone, so a damaged thread would
+-    look like an empty one, without its crisis watch.
++    look like an empty one, without its crisis watch. It writes, reads and deletes nothing under a name that is no
++    ``checkpoint_key``: there is no such row, so the answer would be "no checkpoint" for a thread that has one.
+     """
+ 
+     serde: OwnerBoundEncryptedSerializer
+@@ -267,6 +342,7 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+     async def aput(
+         self, config: Any, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions
+     ) -> Any:
++        _require_key_in(config)
+         sealed = {
+             channel: value if isinstance(value, _DeltaSnapshot) else _Sealed(value)
+             for channel, value in checkpoint["channel_values"].items()
+@@ -275,6 +351,12 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+         stored = {**checkpoint, "channel_values": sealed, _SEALED_CHANNELS: names}
+         return await super().aput(config, stored, metadata, new_versions)
+ 
++    async def aput_writes(
++        self, config: Any, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
++    ) -> None:
++        _require_key_in(config)
++        await super().aput_writes(config, writes, task_id, task_path)
++
+     def _dump_blobs(
+         self, thread_id: str, checkpoint_ns: str, values: dict[str, Any], versions: ChannelVersions
+     ) -> list[tuple[str, str, str, str, str, bytes | None]]:
+@@ -289,18 +371,76 @@ class OwnerBoundPostgresSaver(AsyncPostgresSaver):
+             raise CheckpointAccessError("a value of the stored checkpoint is missing")
+         return await super()._load_checkpoint_tuple(value)
+ 
+-    async def ahas_thread(self, thread_id: str) -> bool:
++    async def aget_tuple(self, config: Any) -> CheckpointTuple | None:
++        _require_key_in(config)
++        return await super().aget_tuple(config)
++
++    async def alist(self, config: Any, **kwargs: Any) -> AsyncIterator[CheckpointTuple]:
++        """Without a ``config`` the checkpoints of all threads."""
++        if config is not None:
++            _require_key_in(config)
++        async for found in super().alist(config, **kwargs):
++            yield found
++
++    async def aget_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
++        _require_key_in(config)
++        return await super().aget_delta_channel_history(config=config, channels=channels)
++
++    async def adelete_thread(self, thread_id: str) -> None:
++        _require_key(thread_id)
++        await super().adelete_thread(thread_id)
++
++    async def ahas_thread(self, key: str) -> bool:
+         """Whether the thread has a checkpoint. Reads no value, so it needs no owner."""
++        _require_key(key)
+         async with self._cursor() as cur:
+-            await cur.execute("SELECT 1 FROM checkpoints WHERE thread_id = %s LIMIT 1", (thread_id,))
++            await cur.execute("SELECT 1 FROM checkpoints WHERE thread_id = %s LIMIT 1", (key,))
+             return await cur.fetchone() is not None
+ 
++    async def auser_threads(self, prefix: str) -> list[str]:
++        """The keys that begin with ``prefix``, also those of which only a blob or a write is left."""
++        if not _USER_PART.fullmatch(prefix):
++            raise ValueError("the threads of a user are found by the first part of their checkpoint key")
++        async with self._cursor() as cur:
++            await cur.execute(
++                "SELECT thread_id FROM checkpoints WHERE starts_with(thread_id, %(prefix)s) "
++                "UNION SELECT thread_id FROM checkpoint_blobs WHERE starts_with(thread_id, %(prefix)s) "
++                "UNION SELECT thread_id FROM checkpoint_writes WHERE starts_with(thread_id, %(prefix)s)",
++                {"prefix": prefix},
++            )
++            return [row["thread_id"] for row in await cur.fetchall()]
++
++
++def key_codec(saver: BaseCheckpointSaver | None) -> PHICodec:
++    """The codec for the ``checkpoint_key`` of the threads of ``saver``: in Postgres the one that also encrypts them."""
++    return saver.serde.cipher.codec if isinstance(saver, OwnerBoundPostgresSaver) else _MEMORY_CODEC
++
++
++async def has_thread(saver: BaseCheckpointSaver, key: str) -> bool:
++    """Whether ``saver`` holds a checkpoint of the thread with this ``checkpoint_key``, whoever asks."""
++    if isinstance(saver, OwnerBoundPostgresSaver):
++        return await saver.ahas_thread(key)
++    return await saver.aget_tuple(checkpoint_config(key)) is not None
+ 
+-async def has_thread(saver: BaseCheckpointSaver, thread_id: str) -> bool:
+-    """Whether ``saver`` holds a checkpoint of the thread, whoever asks."""
++
++async def user_checkpoint_keys(
++    saver: BaseCheckpointSaver | None, user_id: str | UUID, others: Iterable[str] = ()
++) -> list[str]:
++    """
++    The ``checkpoint_key`` of every thread of the user that ``saver`` holds or that is among ``others``, whoever asks.
++
++    Raises:
++        ValueError: ``user_id`` is blank.
++    """
++    require_user(user_id)
++    prefix = _user_prefix(key_codec(saver), user_id)
++    found = {key for key in others if key.startswith(prefix)}
+     if isinstance(saver, OwnerBoundPostgresSaver):
+-        return await saver.ahas_thread(thread_id)
+-    return await saver.aget_tuple({"configurable": {"thread_id": thread_id}}) is not None
++        found.update(await saver.auser_threads(prefix))
++    elif saver is not None:
++        stored = {entry.config["configurable"]["thread_id"] async for entry in saver.alist(None)}
++        found.update(key for key in stored if key.startswith(prefix))
++    return sorted(found)
+ 
+ 
+ @dataclass
+@@ -471,8 +611,9 @@ class CheckpointJanitor:
+     ``keep_last`` checkpoints. It acts for no user and decrypts nothing.
+ 
+     A turn saves only the values that it changes, so an idle thread must not be deleted between the read and the write
+-    of a turn that resumes it. ``thread_lock`` returns the lock under which the turns of a thread run, or None while the
+-    thread is in use; it is then left alone. Without it, no turn may run. It covers the turns of this process only.
++    of a turn that resumes it. ``thread_lock`` gets a ``checkpoint_key`` and returns the lock under which the turns of
++    that thread run, or None while the thread is in use; it is then left alone. Without it, no turn may run. It covers
++    the turns of this process only.
+     """
+ 
+     def __init__(
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index a9f7397..3883374 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -18,6 +18,7 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from langgraph.graph import StateGraph, START, END
+ from langgraph.checkpoint.memory import MemorySaver as InMemorySaver
++from langgraph.types import Overwrite
+ from solace_clinical import CATEGORIES, crisis_resource_set, crisis_resources, resolve_locale
+ from solace_common.enums import CrisisLevel
+ from solace_common.request_context import acting_as_user, get_current_user_id
+@@ -47,8 +48,13 @@ from .checkpointer import (
+     CheckpointerHandle,
+     CheckpointJanitor,
+     build_conninfo,
++    checkpoint_config,
++    checkpoint_key,
+     create_checkpointer,
+     has_thread,
++    key_codec,
++    require_user,
++    user_checkpoint_keys,
+ )
+ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+@@ -77,6 +83,7 @@ from .state_schema import (
+     DETECTION_LABEL_KEYS,
+     DIAGNOSIS_DIALOGUE_KEYS,
+     add_degraded,
++    add_messages,
+     build_turn_input,
+     create_initial_state,
+     update_safety_flags,
+@@ -171,14 +178,6 @@ def crisis_handler_node(state: OrchestratorState) -> dict[str, Any]:
+     resources = crisis_resources(state.get("locale"))
+     crisis_response = crisis_reply_text(risk_level, resources)
+ 
+-    response_msg = MessageEntry.assistant_message(
+-        content=crisis_response,
+-        metadata={
+-            "is_crisis_response": True,
+-            "risk_level": risk_level,
+-            "resources_provided": len(resources),
+-        },
+-    )
+     agent_result = AgentResult(
+         agent_type=AgentType.SAFETY,
+         success=True,
+@@ -191,7 +190,6 @@ def crisis_handler_node(state: OrchestratorState) -> dict[str, Any]:
+     )
+     return {
+         "final_response": crisis_response,
+-        "messages": [response_msg.to_dict()],
+         "safety_flags": {**safety_flags, "safety_resources_shown": True},
+         "processing_phase": ProcessingPhase.CRISIS_HANDLING.value,
+         "agent_results": [agent_result.to_dict()],
+@@ -210,11 +208,12 @@ def aggregator_node(state: OrchestratorState) -> dict[str, Any]:
+ 
+ 
+ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+-    """Safety post-check node - screens the final reply, and writes it to the history as it is shown.
++    """Safety post-check node - screens the final reply, and writes it to the history once, as it is shown.
+ 
+     A reply that reads like instructions for self-harm is replaced as a whole; any other reply keeps its
+     wording. The crisis handler's own reply is not screened: it is fixed copy. When it ran beside another
+-    agent its reply is the turn's reply, without the style that the other branch gave it.
++    agent its reply is the turn's reply, without the style that the other branch gave it. At HIGH or above without
++    the crisis handler, the reply is the crisis reply too: any other one would hide the resources.
+ 
+     During a crisis watch, and at ELEVATED or above, the safety footer follows every
+     reply but the crisis handler's own, which already has the resources.
+@@ -235,10 +234,19 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+     if screen.harmful:
+         logger.warning("safety_postcheck_reply_replaced", rule_ids=metadata["rule_ids"], response_length=len(reply))
+         reply = harmful_reply_replacement(crisis_resources(state.get("locale")))
++    risk_level = safety_flags.get("risk_level") or "NONE"
++    unanswered_crisis = (
++        not from_crisis_handler
++        and not safety_flags.get("safety_resources_shown")
++        and risk_rank(risk_level) >= risk_rank(CrisisLevel.HIGH)
++    )
++    if unanswered_crisis:
++        logger.warning("safety_postcheck_crisis_reply", risk_level=str(risk_level))
++        reply = crisis_reply_text(risk_level, crisis_resources(state.get("locale")))
+ 
+     needs_footer = not from_crisis_handler and (
+         safety_flags.get("watch_active", False)
+-        or risk_rank(safety_flags.get("risk_level") or "NONE") >= risk_rank(CrisisLevel.ELEVATED)
++        or risk_rank(risk_level) >= risk_rank(CrisisLevel.ELEVATED)
+     )
+     # An empty reply stays empty, and out of the history: run_turn replaces it.
+     if reply and needs_footer:
+@@ -256,23 +264,51 @@ def safety_postcheck_node(state: OrchestratorState) -> dict[str, Any]:
+             ).to_dict()
+         ],
+     }
+-    # The crisis handler writes its own message.
+-    if reply and not from_crisis_handler:
+-        about = {"filtered": True} if screen.harmful else _aggregation_summary(state)
++    if unanswered_crisis:
++        update["safety_flags"] = {**safety_flags, "safety_resources_shown": True}
++    # Beside a crisis the node runs once for each branch.
++    if reply and _stored_reply(state) is None:
++        is_crisis = from_crisis_handler or unanswered_crisis
++        about: dict[str, Any] = {"turn_id": state.get("turn_id"), "is_crisis_response": is_crisis}
++        if not is_crisis:
++            about |= {"filtered": True} if screen.harmful else _aggregation_summary(state)
+         update["messages"] = [MessageEntry.assistant_message(content=reply, metadata=about).to_dict()]
+     return update
+ 
+ 
+ def _crisis_reply_of_the_turn(state: OrchestratorState) -> str | None:
+-    """The reply that the crisis handler wrote to the history after the turn's user message, or None."""
+-    for message in reversed(state.get("messages") or []):
+-        if message.get("role") == "user":
+-            return None
+-        if (message.get("metadata") or {}).get("is_crisis_response"):
+-            return message.get("content")
++    """The reply of the crisis handler in this turn, or None."""
++    for result in state.get("agent_results") or []:
++        if (result.get("metadata") or {}).get("is_crisis_response"):
++            return result.get("response_content")
+     return None
+ 
+ 
++def _stored_reply(state: OrchestratorState) -> str | None:
++    """The reply that the postcheck has written to the history in this turn, or None."""
++    last = (state.get("messages") or [{}])[-1]
++    if last.get("role") != "assistant" or (last.get("metadata") or {}).get("turn_id") != state.get("turn_id"):
++        return None
++    return last.get("content")
++
++
++def _with_shown_reply(
++    messages: list[dict[str, Any]], asked: dict[str, Any], reply: dict[str, Any]
++) -> list[dict[str, Any]]:
++    """
++    ``messages`` with ``reply`` directly after the user's message ``asked``.
++
++    It takes the place of the reply that the graph wrote there. A message that is not in the history is added with it.
++    """
++    at = next((i for i, message in enumerate(messages) if message.get("message_id") == asked["message_id"]), None)
++    if at is None:
++        return add_messages(messages, [asked, reply])
++    later = messages[at + 1:]
++    if later and later[0].get("role") == "assistant":
++        later = later[1:]
++    return add_messages(messages[:at + 1], [reply, *later])
++
++
+ def _aggregation_summary(state: OrchestratorState) -> dict[str, Any]:
+     """The metadata of an aggregated reply in the history: which agents it comes from."""
+     aggregation = state.get("metadata", {}).get("aggregation")
+@@ -471,9 +507,9 @@ _BOOKKEEPING_AGENTS = frozenset({AgentType.SUPERVISOR.value, AgentType.AGGREGATO
+ _LAST_PUBLISH_SECONDS = 0.5
+ # How long a reply may wait for a watch that the graph did not store.
+ _WATCH_SAVE_SECONDS = 0.5
+-# How long the write of such a watch may hold the thread; less than a crisis turn waits for it.
++# How long the write of such a watch, or of a shown reply, may hold the thread; less than a crisis turn waits for it.
+ _WATCH_WRITE_SECONDS = 2.0
+-# At shutdown, how long the closer (5 s) waits for the watches that are not stored yet.
++# At shutdown, how long the closer (5 s) waits for the watches and the shown replies that are not stored yet.
+ _LAST_WATCH_SAVE_SECONDS = 4.0
+ 
+ 
+@@ -484,7 +520,7 @@ class _StepTimeoutError(Exception):
+ @dataclass(eq=False)
+ class _TurnWatch:
+     """What one turn knows of its thread's crisis watch. Until the watch has been read it counts as active."""
+-    thread_id: str
++    key: str  # the ``checkpoint_key`` of the thread
+     entered_at: datetime
+     active: bool = True
+     # The value of the ``crisis_watch`` channel after this turn; None when there is no watch, or it is not known.
+@@ -492,6 +528,8 @@ class _TurnWatch:
+     unreadable: bool = False
+     # The watch that another turn of the thread has started since this turn came in, or since it started its own.
+     newer: dict[str, Any] | None = None
++    # The thread was deleted after this turn came in, and this turn has not run on it since.
++    thread_deleted: bool = False
+ 
+ 
+ @dataclass
+@@ -668,8 +706,10 @@ class OrchestratorGraphBuilder:
+         self._safety_client = safety_client
+         self._clock = clock or (lambda: datetime.now(timezone.utc))
+         self._checkpointer = checkpointer if checkpointer is not None else self._create_checkpointer()
++        self._key_codec = key_codec(self._checkpointer)
+         self._graph = None
+         self._compiled = None
++        # A thread is known by its ``checkpoint_key``, here and in the other maps, so it is always one user's.
+         self._thread_locks: dict[str, _ThreadLock] = {}
+         # By thread: a crisis watch that the checkpoint does not hold yet. It wins over the stored one. An entry
+         # leaves when it is stored; without a checkpointer it stays until the watch ends.
+@@ -677,6 +717,8 @@ class OrchestratorGraphBuilder:
+         # By thread: the task that stores its unsaved watch, and the watches of the turns that are not answered yet.
+         self._watch_saves: dict[str, asyncio.Task[bool]] = {}
+         self._open_turns: dict[str, set[_TurnWatch]] = {}
++        # The tasks that store a shown reply that the graph did not write, each with the watch of its turn.
++        self._reply_saves: dict[asyncio.Task[None], _TurnWatch] = {}
+         # A running task needs a strong reference: a page may outlive its turn, and so may a step that was given up.
+         self._publishes: set[asyncio.Task[CrisisPublishOutcome]] = set()
+         self._steps: set[asyncio.Task[Any]] = set()
+@@ -689,8 +731,8 @@ class OrchestratorGraphBuilder:
+         Build and compile the graph on the service runtime (IF-01).
+ 
+         At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
+-        before the event plane stops, and the crisis watches that are being stored get a moment. The checkpoint pool
+-        closes after them.
++        before the event plane stops, and the crisis watches and shown replies that are being stored get a moment. The
++        checkpoint pool closes after them.
+ 
+         Raises:
+             StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
+@@ -859,27 +901,51 @@ class OrchestratorGraphBuilder:
+         """Get the checkpointer instance."""
+         return self._checkpointer
+ 
+-    async def delete_threads(self, thread_ids: Sequence[str]) -> int:
++    def _key(self, user_id: str | UUID, thread_id: str) -> str:
++        """The name of the user's thread in the checkpoints and in the maps of this builder."""
++        return checkpoint_key(self._key_codec, user_id, thread_id)
++
++    async def delete_threads(self, thread_ids: Sequence[str], *, user_id: str | UUID) -> int:
+         """
+-        Delete the threads with everything that is stored of them (D-24); return how many of them had a checkpoint.
++        Delete threads of the user with everything that is stored of them (D-24); return how many had a checkpoint.
+ 
+-        It asks for no owner, so the caller must know that the threads are the user's: never expose it on a route. Each
++        The same thread id of another user stays. Nobody has to act as the user, so never expose it on a route. Each
+         deletion waits for the thread's running turn. A thread that does not exist is not an error. A deletion that
+         fails is raised; those before it stand, and the call can be repeated.
++
++        Raises:
++            ValueError: ``user_id`` is blank.
+         """
+         if isinstance(thread_ids, str):
+             raise TypeError("thread_ids must be a sequence of ids, not one id")
++        require_user(user_id)
++        return await self._delete_stored([self._key(user_id, thread_id) for thread_id in dict.fromkeys(thread_ids)])
++
++    async def delete_user_checkpoints(self, user_id: str | UUID) -> int:
++        """
++        Delete all threads of the user, whether or not the thread registry knows them; return how many had a checkpoint.
++
++        For erasure, under the rules of ``delete_threads``. A thread that the user starts in the meantime stays.
++        """
++        in_use = [*self._thread_locks, *self._open_turns, *self._unsaved_watches,
++                  *(turn.key for turn in self._reply_saves.values())]
++        return await self._delete_stored(await user_checkpoint_keys(self._checkpointer, user_id, in_use))
++
++    async def _delete_stored(self, keys: Sequence[str]) -> int:
+         if self._checkpointer is None:
+             return 0
+         deleted = 0
+-        for thread_id in dict.fromkeys(thread_ids):
+-            async with self._thread_lock(thread_id):
+-                unsaved = self._unsaved_watches.get(thread_id)
+-                found = await has_thread(self._checkpointer, thread_id)
+-                await self._checkpointer.adelete_thread(thread_id)
++        for key in keys:
++            async with self._thread_lock(key):
++                unsaved = self._unsaved_watches.get(key)
++                found = await has_thread(self._checkpointer, key)
++                await self._checkpointer.adelete_thread(key)
+                 # It would bring the thread back. A crisis during the deletion has started a newer watch, which stays.
+-                if unsaved is not None and self._unsaved_watches.get(thread_id) is unsaved:
+-                    del self._unsaved_watches[thread_id]
++                if unsaved is not None and self._unsaved_watches.get(key) is unsaved:
++                    del self._unsaved_watches[key]
++                for turn in (*self._open_turns.get(key, ()), *self._reply_saves.values()):
++                    if turn.key == key:
++                        turn.thread_deleted = True  # its reply would bring the thread back too
+             deleted += found
+         logger.info("orchestrator_threads_deleted", count=deleted)
+         return deleted
+@@ -891,17 +957,19 @@ class OrchestratorGraphBuilder:
+         The caller is the user of the request (``acting_as_user``). A message has ``message_id``, ``role``, ``content``
+         and ``timestamp``.
+ 
++        A thread of another user does not exist for the caller, so ask the thread registry first whose thread it is.
++
+         Raises:
+-            CheckpointAccessError: Nobody is acting, the thread is another user's, or it is damaged or its key is lost.
+-                The cipher cannot tell these apart: ask the thread registry first whose thread it is. For the owner's
+-                own thread it is a server error, never "not found" and never an empty history.
++            CheckpointAccessError: Nobody is acting, or what is stored is damaged, another user's or its key is lost.
++                For the owner's own thread it is a server error, never "not found" and never an empty history.
+         """
+         caller = get_current_user_id()
+         if not caller:
+             raise CheckpointAccessError("the messages of a thread are read on behalf of a user")
+         if self._checkpointer is None:
+             return []
+-        values = (await self.get_compiled_graph().aget_state({"configurable": {"thread_id": thread_id}})).values
++        config = checkpoint_config(self._key(caller, thread_id))
++        values = (await self.get_compiled_graph().aget_state(config)).values
+         messages, owner = values.get("messages") or [], values.get("user_id")
+         if (messages or owner) and not _same_user(owner, caller):
+             raise CheckpointAccessError("the thread belongs to another user")
+@@ -913,13 +981,13 @@ class OrchestratorGraphBuilder:
+         return {"durability": "exit"} if self._checkpointer is not None else {}
+ 
+     @asynccontextmanager
+-    async def _thread_lock(self, thread_id: str) -> AsyncIterator[None]:
+-        """Hold ``thread_id`` for one turn. Not reentrant, and per process.
++    async def _thread_lock(self, key: str) -> AsyncIterator[None]:
++        """Hold the thread with this ``checkpoint_key`` for one turn. Not reentrant, and per process.
+ 
+         The entry is dropped when its last user leaves. ``lock.locked()`` cannot decide that: it reads
+         False while a released lock's waiter is still waking up, and a new turn would then get a second lock.
+         """
+-        entry = self._thread_locks.setdefault(thread_id, _ThreadLock())
++        entry = self._thread_locks.setdefault(key, _ThreadLock())
+         entry.users += 1
+         try:
+             async with entry.lock:
+@@ -927,11 +995,14 @@ class OrchestratorGraphBuilder:
+         finally:
+             entry.users -= 1
+             if entry.users == 0:
+-                del self._thread_locks[thread_id]
++                del self._thread_locks[key]
+ 
+-    def _free_thread_lock(self, thread_id: str) -> AbstractAsyncContextManager[None] | None:
+-        """The thread's lock when nobody holds it or waits for it, else None. Enter it at once: nothing awaits then."""
+-        return None if thread_id in self._thread_locks else self._thread_lock(thread_id)
++    def _free_thread_lock(self, key: str) -> AbstractAsyncContextManager[None] | None:
++        """
++        The lock of the thread with this ``checkpoint_key`` when nobody holds it or waits for it, else None. Enter it at
++        once: nothing awaits then.
++        """
++        return None if key in self._thread_locks else self._thread_lock(key)
+ 
+     async def invoke(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
+         """
+@@ -947,10 +1018,9 @@ class OrchestratorGraphBuilder:
+             Final orchestrator state
+         """
+         graph = self.get_compiled_graph()
+-        thread_id = thread_id or state.get("thread_id", "default")
+-        config = {"configurable": {"thread_id": thread_id}}
+-        async with self._thread_lock(thread_id):
+-            return await graph.ainvoke(build_turn_input(state), config=config, **self._run_options())
++        key = self._key(state.get("user_id") or "", thread_id or state.get("thread_id", "default"))
++        async with self._thread_lock(key):
++            return await graph.ainvoke(build_turn_input(state), config=checkpoint_config(key), **self._run_options())
+ 
+     async def run_turn(
+         self,
+@@ -986,25 +1056,26 @@ class OrchestratorGraphBuilder:
+             The reply, the crisis object at ELEVATED or above, and what was degraded
+         """
+         entry = asyncio.get_running_loop().time()
+-        watch = _TurnWatch(thread_id=thread_id, entered_at=self._clock())
++        key = self._key(user_id, thread_id)
++        watch = _TurnWatch(key=key, entered_at=self._clock())
+         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch)
+-        self._open_turns.setdefault(thread_id, set()).add(watch)
++        self._open_turns.setdefault(key, set()).add(watch)
+         try:
+             with _turn_identity(user_id, page.turn_id):
+                 try:
+-                    return await self._run_turn(page, watch, entry, message, channel, resolve_locale(locale))
++                    return await self._run_turn(page, watch, entry, thread_id, message, channel, resolve_locale(locale))
+                 except asyncio.CancelledError:
+-                    self._store_watch(thread_id)
++                    self._store_watch(key)
+                     raise
+         finally:
+-            self._open_turns[thread_id].discard(watch)
+-            if not self._open_turns[thread_id]:
+-                del self._open_turns[thread_id]
++            self._open_turns[key].discard(watch)
++            if not self._open_turns[key]:
++                del self._open_turns[key]
+             if page.level is not None:
+                 CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
+ 
+     async def _run_turn(
+-        self, page: _TurnPage, watch: _TurnWatch, entry: float, message: str, channel: str, locale: str
++        self, page: _TurnPage, watch: _TurnWatch, entry: float, thread_id: str, message: str, channel: str, locale: str
+     ) -> TurnResult:
+         budget = self._turn_settings.crisis_response_budget_seconds
+         # Before the thread lock, which a slow turn may hold.
+@@ -1013,7 +1084,7 @@ class OrchestratorGraphBuilder:
+         deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
+ 
+         state = create_initial_state(
+-            page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
++            page.user_id, page.session_id, message, thread_id=thread_id, turn_id=page.turn_id, locale=locale,
+             metadata={"via_websocket": True} if channel == "ws" else None,
+         )
+         state["safety_flags"] = self._screen_flags(screen)
+@@ -1036,11 +1107,16 @@ class OrchestratorGraphBuilder:
+             crisis = _crisis_info(level, _known_categories(flags), locale)
+         reply = result.get("final_response")
+         # A crisis reply of the graph is kept; any other reply of a crisis turn would hide the resources.
+-        if not reply or (page.level is not None and not flags.get("safety_resources_shown")):
++        replaced = not reply or (page.level is not None and not flags.get("safety_resources_shown"))
++        if replaced:
+             reply = SAFE_FALLBACK_TEXT if crisis is None else crisis_reply_text(level, crisis.resources)
+         if watch.active:
+             # Also a reply that the graph ended before the watch began; one that lists the resources stays as it is.
+             reply = with_safety_footer(reply, crisis_resources(locale))
++        if reply != _stored_reply(result):
++            is_crisis = crisis is not None if replaced else bool(flags.get("safety_resources_shown"))
++            about = {"turn_id": str(page.turn_id), "is_crisis_response": is_crisis}
++            self._save_reply(state, watch, reply, {**about, "fallback": True} if replaced else about)
+         return TurnResult(
+             response_text=reply,
+             crisis=crisis,
+@@ -1152,13 +1228,13 @@ class OrchestratorGraphBuilder:
+         """Start the thread's watch, or start it again. Other turns see it from now on, stored or not."""
+         now = self._clock()
+         watch.active, watch.newer = True, None
+-        watch.value = self._unsaved_watches[watch.thread_id] = {
++        watch.value = self._unsaved_watches[watch.key] = {
+             "started_at": now.isoformat(),
+             "until": (now + timedelta(minutes=CRISIS_WATCH_MINUTES)).isoformat(),
+             "turns_remaining": CRISIS_WATCH_TURNS,
+             "level": level.value,
+         }
+-        for other in self._open_turns.get(watch.thread_id, ()):
++        for other in self._open_turns.get(watch.key, ()):
+             if other is not watch:
+                 other.newer = watch.value
+ 
+@@ -1170,7 +1246,7 @@ class OrchestratorGraphBuilder:
+         that is no watch is replaced by a new watch, which ends like any other.
+         """
+         if watch.value is None:  # else this turn is a crisis, and has started its own
+-            stored = self._unsaved_watches.get(watch.thread_id)
++            stored = self._unsaved_watches.get(watch.key)
+             if stored is None and self._checkpointer is not None:
+                 try:
+                     stored = (await graph.aget_state(config)).values.get("crisis_watch")
+@@ -1179,7 +1255,7 @@ class OrchestratorGraphBuilder:
+                     watch.unreadable = True
+                 # A crisis does not wait for the thread, so its watch may have started during the read. Nothing awaits
+                 # between this look and the count.
+-                started = self._unsaved_watches.get(watch.thread_id)
++                started = self._unsaved_watches.get(watch.key)
+                 if started is not None:
+                     stored, watch.unreadable = started, False
+             if not watch.unreadable:
+@@ -1201,11 +1277,11 @@ class OrchestratorGraphBuilder:
+             return
+         if turns == 0 and self._clock() >= until:
+             watch.active = False
+-            self._unsaved_watches.pop(watch.thread_id, None)
++            self._unsaved_watches.pop(watch.key, None)
+             return
+         # A message that was sent before the crisis is not one of the turns after it.
+         left = max(0, turns - 1) if watch.entered_at >= started_at else turns
+-        watch.value = self._unsaved_watches[watch.thread_id] = {**stored, "turns_remaining": left}
++        watch.value = self._unsaved_watches[watch.key] = {**stored, "turns_remaining": left}
+ 
+     def _watch_until(self, watch: _TurnWatch) -> datetime | None:
+         if watch.value is not None:
+@@ -1213,28 +1289,28 @@ class OrchestratorGraphBuilder:
+         # A watch that could not be read ends at the latest then.
+         return self._clock() + timedelta(minutes=CRISIS_WATCH_MINUTES) if watch.active else None
+ 
+-    def _watch_stored(self, thread_id: str, value: dict[str, Any] | None) -> None:
++    def _watch_stored(self, key: str, value: dict[str, Any] | None) -> None:
+         """The checkpoint holds ``value`` now. A newer watch stays unsaved."""
+-        if self._checkpointer is not None and value is not None and self._unsaved_watches.get(thread_id) is value:
+-            del self._unsaved_watches[thread_id]
++        if self._checkpointer is not None and value is not None and self._unsaved_watches.get(key) is value:
++            del self._unsaved_watches[key]
+ 
+-    def _store_watch(self, thread_id: str) -> asyncio.Task[bool] | None:
++    def _store_watch(self, key: str) -> asyncio.Task[bool] | None:
+         """The task that stores the thread's unsaved watch, if there is one. It outlives the turn; a thread has one."""
+-        if self._checkpointer is None or thread_id not in self._unsaved_watches:
++        if self._checkpointer is None or key not in self._unsaved_watches:
+             return None
+-        task = self._watch_saves.get(thread_id)
++        task = self._watch_saves.get(key)
+         if task is None or task.done():
+-            task = self._watch_saves[thread_id] = asyncio.create_task(self._save_watch(thread_id))
++            task = self._watch_saves[key] = asyncio.create_task(self._save_watch(key))
+             self._steps.add(task)
+-            task.add_done_callback(partial(self._save_ended, thread_id))
++            task.add_done_callback(partial(self._save_ended, key))
+         return task
+ 
+-    def _save_ended(self, thread_id: str, task: asyncio.Task[bool]) -> None:
++    def _save_ended(self, key: str, task: asyncio.Task[bool]) -> None:
+         self._step_ended(task)
+-        if self._watch_saves.get(thread_id) is task:
+-            del self._watch_saves[thread_id]
++        if self._watch_saves.get(key) is task:
++            del self._watch_saves[key]
+ 
+-    async def _save_watch(self, thread_id: str) -> bool:
++    async def _save_watch(self, key: str) -> bool:
+         """
+         Write the unsaved watch into the checkpoint, outside a run of the graph. False when that failed.
+ 
+@@ -1244,17 +1320,16 @@ class OrchestratorGraphBuilder:
+         tried = None
+         # A crisis does not wait for the thread, so a newer watch can start during a write, which then may fail or not.
+         # No other task was started for it. The thread is free between two writes.
+-        while self._unsaved_watches.get(thread_id) is not tried:
+-            async with self._thread_lock(thread_id):
+-                tried = self._unsaved_watches.get(thread_id)
++        while self._unsaved_watches.get(key) is not tried:
++            async with self._thread_lock(key):
++                tried = self._unsaved_watches.get(key)
+                 if tried is None:
+                     break
+                 try:
+                     # As the last node, so that the thread is left with nothing to run.
+                     await self._step(
+                         self.get_compiled_graph().aupdate_state(
+-                            {"configurable": {"thread_id": thread_id}}, {"crisis_watch": tried},
+-                            as_node="safety_postcheck",
++                            checkpoint_config(key), {"crisis_watch": tried}, as_node="safety_postcheck",
+                         ),
+                         asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS,
+                     )
+@@ -1262,37 +1337,72 @@ class OrchestratorGraphBuilder:
+                     error_type = "TimeoutError" if isinstance(e, _StepTimeoutError) else type(e).__name__
+                     logger.error("orchestrator_crisis_watch_not_stored", error_type=error_type)
+                 else:
+-                    self._watch_stored(thread_id, tried)
++                    self._watch_stored(key, tried)
+                     tried = None
+         return tried is None
+ 
+     async def _watch_codes(self, watch: _TurnWatch, deadline: float) -> list[str]:
+         """Store a watch that the graph did not store, waiting a moment at most; return the degraded codes."""
+-        saving, failed = self._store_watch(watch.thread_id), watch.unreadable
++        saving, failed = self._store_watch(watch.key), watch.unreadable
+         if saving is not None:
+             wait = min(_WATCH_SAVE_SECONDS, deadline - asyncio.get_running_loop().time())
+             await asyncio.wait({saving}, timeout=max(0.0, wait))
+             failed = failed or (saving.done() and (saving.cancelled() or not saving.result()))
+         return [CHECKPOINT_UNAVAILABLE] if failed else []
+ 
++    def _save_reply(
++        self, state: OrchestratorState, watch: _TurnWatch, reply: str, metadata: dict[str, Any]
++    ) -> None:
++        """Start to store the reply that the user is shown, which the graph did not write. The reply does not wait."""
++        if self._checkpointer is None:
++            return
++        message = MessageEntry.assistant_message(content=reply, metadata=metadata).to_dict()
++        task = asyncio.create_task(self._store_reply(state, watch, message))
++        self._reply_saves[task] = watch
++        task.add_done_callback(self._reply_saves.pop)
++
++    async def _store_reply(self, state: OrchestratorState, watch: _TurnWatch, reply: dict[str, Any]) -> None:
++        """Store ``reply`` once the thread is free. Tried once: a failure costs the history this reply, nothing else."""
++        try:
++            async with self._thread_lock(watch.key):
++                if not watch.thread_deleted:
++                    await self._step(
++                        self._put_reply(state, watch.key, reply),
++                        asyncio.get_running_loop().time() + _WATCH_WRITE_SECONDS,
++                    )
++        except Exception as e:
++            error_type = "TimeoutError" if isinstance(e, _StepTimeoutError) else type(e).__name__
++            logger.error("orchestrator_shown_reply_not_stored", error_type=error_type)
++
++    async def _put_reply(self, state: OrchestratorState, key: str, reply: dict[str, Any]) -> None:
++        graph, config = self.get_compiled_graph(), checkpoint_config(key)
++        stored = (await graph.aget_state(config)).values
++        history = _with_shown_reply(stored.get("messages") or [], state["messages"][-1], reply)
++        # A thread without a checkpoint gets its owner too, without whom nobody may read it.
++        owner = {} if stored.get("user_id") else {name: state[name] for name in ("user_id", "session_id", "thread_id")}
++        # Overwrite, because the reducer only appends, and a later turn may have run in the meantime. As the last node,
++        # so that the thread is left with nothing to run.
++        await graph.aupdate_state(config, {**owner, "messages": Overwrite(history)}, as_node="safety_postcheck")
++
+     async def _watched_graph(
+         self, state: OrchestratorState, page: _TurnPage, watch: _TurnWatch, found: list[Any]
+     ) -> dict[str, Any]:
+         """The graph's final state, with the watch read, counted and stored under the thread lock."""
+         graph = self.get_compiled_graph()
+-        config = {"configurable": {"thread_id": watch.thread_id}}
+-        async with self._thread_lock(watch.thread_id):
++        config = checkpoint_config(watch.key)
++        async with self._thread_lock(watch.key):
++            watch.thread_deleted = False
+             await self._enter_watch(graph, config, watch, state)
+             result: dict[str, Any] = {}
+             try:
+                 result = dict(await graph.ainvoke(build_turn_input(state), config=config, **self._run_options()))
+-                self._watch_stored(watch.thread_id, state.get("crisis_watch"))
++                self._watch_stored(watch.key, state.get("crisis_watch"))
+             finally:
+                 # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.
+                 self._page_flags(page, self._turn_flags(state, watch, result, found))
+-                if watch not in self._open_turns.get(watch.thread_id, ()):
++                if watch not in self._open_turns.get(watch.key, ()):
+                     # The graph was given up and ends after the reply, so the turn does not store what it raised.
+-                    self._store_watch(watch.thread_id)
++                    self._store_watch(watch.key)
+             return result
+ 
+     async def _run_graph(
+@@ -1431,10 +1541,17 @@ class OrchestratorGraphBuilder:
+             await self._publish_retrier.flush()
+ 
+     async def _finish_watches(self) -> None:
+-        """At shutdown: give the watches that are being stored a moment. One whose write failed is not tried again."""
+-        if self._watch_saves:
+-            _, late = await asyncio.wait(set(self._watch_saves.values()), timeout=_LAST_WATCH_SAVE_SECONDS)
++        """
++        At shutdown: give the watches and the shown replies that are being stored a moment. One whose write failed is
++        not tried again.
++        """
++        saves = {*self._watch_saves.values(), *self._reply_saves}
++        if saves:
++            _, late = await asyncio.wait(saves, timeout=_LAST_WATCH_SAVE_SECONDS)
++            replies = sum(task in self._reply_saves for task in late)
+             for task in late:
+                 task.cancel()
++            if replies:
++                logger.error("orchestrator_shown_replies_lost", count=replies)
+         if self._checkpointer is not None and self._unsaved_watches:
+             logger.error("orchestrator_crisis_watches_lost", count=len(self._unsaved_watches))
+diff --git a/services/orchestrator_service/tests/test_graph_builder.py b/services/orchestrator_service/tests/test_graph_builder.py
+index c05a40c..00131bc 100644
+--- a/services/orchestrator_service/tests/test_graph_builder.py
++++ b/services/orchestrator_service/tests/test_graph_builder.py
+@@ -135,11 +135,13 @@ class TestCrisisHandlerNode:
+         assert ("988" in reply) is (locale is None)
+ 
+     def test_crisis_adds_message(self) -> None:
+-        """Test crisis handler adds response message."""
++        """Test the crisis handler's reply gets its response message, from the postcheck."""
+         state = create_initial_state("user-1", "session-1", "suicide")
+         state["safety_flags"] = {"risk_level": "HIGH"}
+-        updates = crisis_handler_node(state)
++        reply = crisis_handler_node(state)
++        updates = safety_postcheck_node({**state, **reply})
+         assert len(updates["messages"]) == 1
++        assert updates["messages"][0]["content"] == reply["final_response"]
+         assert updates["messages"][0]["role"] == "assistant"
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py b/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
+index 88c5c78..5a93f55 100644
+--- a/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
++++ b/services/orchestrator_service/tests/test_mvp_018_turn_scoped_state.py
+@@ -1,13 +1,13 @@
+ """MVP-018 / MVP-019 / MVP-161: graph state is turn-scoped and turns on one thread are serialized."""
+ from __future__ import annotations
+ import asyncio
+-import time
+ from typing import Any, get_type_hints
+ from uuid import UUID, uuid4
+ import pytest
+ from langgraph.types import Overwrite
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
+ from services.orchestrator_service.src.langgraph import state_schema as ss
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
+ from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
+ from services.orchestrator_service.src.langgraph.state_schema import (
+     AgentResult, AgentType, TURN_SCOPED_CHANNELS, build_turn_input, create_initial_state,
+@@ -177,7 +177,7 @@ async def test_mvp_018_cross_turn_channels_and_history_persist(monkeypatch):
+     kept = {"active_treatment": {"plan": "p-1"}, "crisis_watch": {"turns_remaining": 2},
+             "personality_style": {"warmth": 0.4}}
+     await b.get_compiled_graph().aupdate_state(
+-        {"configurable": {"thread_id": "thread-018-keep"}}, kept, as_node="safety_postcheck")
++        checkpoint_config(b._key("user-1", "thread-018-keep")), kept, as_node="safety_postcheck")
+     result = await _turn(b, "thread-018-keep", "hello again friend")
+     assert {k: result[k] for k in kept} == kept
+     assert [m["content"] for m in result["messages"]] == [
+@@ -212,7 +212,7 @@ async def test_mvp_018_the_diagnosis_dialogue_continues_on_the_next_turn(monkeyp
+ async def test_mvp_161_concurrent_turns_on_one_thread_are_serialized(monkeypatch):
+     b = _install(monkeypatch, delay=0.05)
+     await asyncio.gather(_turn(b, "thread-161", "turn A apples"), _turn(b, "thread-161", "turn B bananas"))
+-    snap = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "thread-161"}})
++    snap = await b.get_compiled_graph().aget_state(checkpoint_config(b._key("user-1", "thread-161")))
+     users = sorted(m["content"] for m in snap.values["messages"] if m["role"] == "user")
+     assert users == ["turn A apples", "turn B bananas"]
+     assert len([m for m in snap.values["messages"] if m["role"] == "assistant"]) == 2
+@@ -220,11 +220,19 @@ async def test_mvp_161_concurrent_turns_on_one_thread_are_serialized(monkeypatch
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_161_guard_different_threads_still_run_concurrently(monkeypatch):
+-    # Guard (passes before and after): the lock must be per thread, never global.
+-    b = _install(monkeypatch, delay=0.2)
+-    t0 = time.perf_counter()
+-    await asyncio.gather(_turn(b, "thread-x", "hello there friend"), _turn(b, "thread-y", "hello there friend"))
+-    assert time.perf_counter() - t0 < 0.35
++    # Guard (passes before and after): the lock must be per thread, never global. Each turn waits inside the graph for
++    # the other one, so no clock is needed: behind one lock the second turn never gets there.
++    both = asyncio.Barrier(2)
++
++    async def chat(state):
++        async with asyncio.timeout(10):
++            await both.wait()
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="met",
++                                              confidence=0.7).to_dict()]}
++
++    b = _install(monkeypatch, chat=chat)
++    results = await asyncio.gather(_turn(b, "thread-x", "hello there friend"), _turn(b, "thread-y", "hello there friend"))
++    assert [r["final_response"] for r in results] == ["met", "met"]
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+index bf77322..1eb1ce5 100644
+--- a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
++++ b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+@@ -11,6 +11,7 @@ from structlog.testing import capture_logs
+ 
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+@@ -165,6 +166,7 @@ class Chat:
+             GraphBuilderSettings(enable_checkpointing=checkpointing), event_plane=self.plane, safety_client=self.safety,
+             turn_settings=TurnSettings(**self.limits), checkpointer=self.checkpointer, clock=self.clock)
+         self.graph = self.b.compile()
++        self.key = self.b._key(USER, THREAD)
+ 
+     def restarted(self):
+         return Chat(checkpointer=self.checkpointer, clock=self.clock, **self.limits)
+@@ -174,7 +176,7 @@ class Chat:
+                                      channel="rest", locale=locale)
+ 
+     async def stored(self, thread=THREAD):
+-        return (await self.graph.aget_state({"configurable": {"thread_id": thread}})).values
++        return (await self.graph.aget_state(checkpoint_config(self.b._key(USER, thread)))).values
+ 
+     async def settle(self):
+         """Until the work that outlives a turn is done."""
+@@ -384,7 +386,7 @@ async def test_mvp_019_a_waiting_turn_sees_the_level_that_the_turn_before_it_rai
+ async def test_mvp_019_a_crisis_that_never_got_the_thread_starts_the_watch(monkeypatch):
+     _stub_nodes(monkeypatch)
+     chat = Chat(crisis_response_budget_seconds=0.3)
+-    async with chat.b._thread_lock(THREAD):
++    async with chat.b._thread_lock(chat.key):
+         r = await chat.turn(CRISIS_TEXT)
+     assert "turn_timeout" in r.degraded and r.crisis_watch_until is not None
+     await chat.settle()
+@@ -418,7 +420,7 @@ async def test_mvp_019_a_message_sent_before_the_crisis_does_not_use_up_a_turn(m
+     # The crisis turn gives up its wait for the thread, so only the older turn writes the watch.
+     _stub_nodes(monkeypatch)
+     chat = Chat(crisis_response_budget_seconds=0.3)
+-    async with chat.b._thread_lock(THREAD):
++    async with chat.b._thread_lock(chat.key):
+         before = asyncio.create_task(chat.turn())
+         await asyncio.sleep(0.05)
+         chat.clock.now += timedelta(seconds=1)
+@@ -497,7 +499,7 @@ async def test_mvp_019_a_malformed_watch_counts_as_a_new_one_that_ends(monkeypat
+     _stub_nodes(monkeypatch)
+     chat = Chat()
+     await chat.turn()
+-    await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": junk},
++    await chat.graph.aupdate_state(checkpoint_config(chat.key), {"crisis_watch": junk},
+                                    as_node="safety_postcheck")
+     r = await chat.turn()
+     assert r.response_text.endswith(FOOTER) and r.crisis is None and r.degraded == [] and chat.plane.events == []
+@@ -512,7 +514,7 @@ async def test_mvp_019_a_turn_that_never_got_the_thread_counts_as_watched(monkey
+     # It could not learn whether a watch runs.
+     _stub_nodes(monkeypatch)
+     chat = Chat(turn_timeout_seconds=0.3)
+-    async with chat.b._thread_lock(THREAD):
++    async with chat.b._thread_lock(chat.key):
+         r = await chat.turn()
+     assert r.response_text == f"{SAFE_FALLBACK_TEXT}\n\n{FOOTER}" and r.degraded == ["turn_timeout"]
+     assert r.crisis is None and r.crisis_watch_until is not None
+@@ -545,7 +547,7 @@ async def test_mvp_019_a_watch_that_starts_while_an_older_turn_reads_the_old_one
+             await chat.turn()
+         chat.clock.now += timedelta(minutes=31 if old == "expired" else 20)
+     if old == "malformed":
+-        await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": "junk"},
++        await chat.graph.aupdate_state(checkpoint_config(chat.key), {"crisis_watch": "junk"},
+                                        as_node="safety_postcheck")
+     seconds["graph"] = 0.8 if ending == "never gets the thread" else 0
+     real_read, real_run, reading = chat.graph.aget_state, chat.graph.ainvoke, asyncio.Event()
+@@ -780,7 +782,7 @@ async def test_mvp_019_a_store_that_stays_down_is_tried_once_for_each_watch_and_
+     writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, down)
+     await second
+     await chat.settle()
+-    assert len(writes) == 2 and chat.b._watch_saves == {} and list(chat.b._unsaved_watches) == [THREAD]
++    assert len(writes) == 2 and chat.b._watch_saves == {} and list(chat.b._unsaved_watches) == [chat.key]
+     with monkeypatch.context() as m:
+         _break_graph(m, chat, "raises")
+         assert "checkpoint_unavailable" in (await chat.turn(CRISIS_TEXT)).degraded
+@@ -813,7 +815,7 @@ async def test_mvp_019_a_save_that_stored_the_watch_does_not_wait_for_the_thread
+     _break_graph(monkeypatch, chat, "raises")
+     await chat.turn(CRISIS_TEXT)
+     async def next_turn():
+-        async with chat.b._thread_lock(THREAD):
++        async with chat.b._thread_lock(chat.key):
+             await asyncio.sleep(30)
+     [save], waiting = chat.b._watch_saves.values(), asyncio.create_task(next_turn())
+     try:
+@@ -872,15 +874,15 @@ async def test_mvp_019_the_shutdown_waits_for_a_watch_that_is_not_stored_yet(mon
+     b = await OrchestratorGraphBuilder.from_runtime(runtime)
+     b._safety_client.check = FakeSafety().check
+     async def older_turn():
+-        async with b._thread_lock(THREAD):
++        async with b._thread_lock(b._key(USER, THREAD)):
+             await asyncio.sleep(0.6)
+     older = asyncio.create_task(older_turn())
+     await asyncio.sleep(0)
+     r = await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=CRISIS_TEXT, turn_id=uuid4(),
+                          channel="ws")
+-    assert r.crisis_watch_until is not None and not older.done() and THREAD in b._unsaved_watches
++    assert r.crisis_watch_until is not None and not older.done() and b._key(USER, THREAD) in b._unsaved_watches
+     await stop_service_runtime(runtime)
+-    config = {"configurable": {"thread_id": THREAD}}
++    config = checkpoint_config(b._key(USER, THREAD))
+     assert (await b.get_compiled_graph().aget_state(config)).values["crisis_watch"]["turns_remaining"] == 3
+ 
+ 
+@@ -889,7 +891,7 @@ async def test_mvp_019_the_shutdown_gives_up_a_watch_that_cannot_be_stored_and_s
+     _stub_nodes(monkeypatch)
+     monkeypatch.setattr(gb, "_LAST_WATCH_SAVE_SECONDS", 0.2, raising=False)
+     chat = Chat(crisis_response_budget_seconds=0.2)
+-    async with chat.b._thread_lock(THREAD):
++    async with chat.b._thread_lock(chat.key):
+         await chat.turn(CRISIS_TEXT)
+         with capture_logs() as logs:
+             await asyncio.wait_for(chat.b._finish_watches(), 1)
+@@ -955,7 +957,7 @@ def _checked(reply="Tell me more.", phase=ProcessingPhase.RESPONSE_GENERATION, *
+ 
+ @pytest.mark.parametrize("flags", [{"watch_active": True}, {"risk_level": "ELEVATED"},
+                                    {"watch_active": True, "safety_resources_shown": True},
+-                                   {"risk_level": "HIGH", "crisis_detected": True}])
++                                   {"risk_level": "HIGH", "crisis_detected": True, "safety_resources_shown": True}])
+ def test_mvp_019_the_postcheck_adds_the_footer_to_every_reply_but_the_crisis_handlers(flags):
+     assert _checked(**flags) == f"Tell me more.\n\n{FOOTER}"
+     assert _checked(phase=ProcessingPhase.CRISIS_HANDLING, **flags) == "Tell me more."
+diff --git a/services/orchestrator_service/tests/test_mvp_024_supervisor_llm_routing.py b/services/orchestrator_service/tests/test_mvp_024_supervisor_llm_routing.py
+index 9c1553c..4429a37 100644
+--- a/services/orchestrator_service/tests/test_mvp_024_supervisor_llm_routing.py
++++ b/services/orchestrator_service/tests/test_mvp_024_supervisor_llm_routing.py
+@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
+ 
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+@@ -736,7 +737,7 @@ async def test_mvp_023_llm_crisis_reaches_crisis_handler_and_pages_once(monkeypa
+     assert "temporary difficulties" not in r.response_text and "Tell me more." not in r.response_text
+     assert float(plane.events[0].confidence) == pytest.approx(0.95)
+     assert r.safety_flags["signal_source"] == "llm_intent" and r.safety_flags["safety_resources_shown"] is True
+-    snap = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-023"}})
++    snap = await b.get_compiled_graph().aget_state(checkpoint_config(b._key(USER, "t-023")))
+     assistant = [m for m in snap.values["messages"] if m["role"] == "assistant"]
+     postchecks = [x for x in snap.values["agent_results"] if x.get("metadata", {}).get("phase") == "postcheck"]
+     assert len(assistant) == 1 and len(postchecks) == 1
+diff --git a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+index eafcf66..40b6a11 100644
+--- a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
++++ b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+@@ -24,6 +24,7 @@ from services.orchestrator_service.src.langgraph.checkpointer import (
+     OwnerBoundPostgresSaver,
+     PHICodecCipher,
+     build_conninfo,
++    checkpoint_config,
+     create_checkpointer,
+ )
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+@@ -289,6 +290,11 @@ async def test_mvp_066_messages_are_returned_to_their_user_only(monkeypatch):
+         assert [m["content"] for m in await b.get_thread_messages("t-066", limit=2)] == ["second", found[-1]["content"]]
+         assert await b.get_thread_messages("t-066", limit=0) == []
+         assert await b.get_thread_messages("another thread") == []
++    # Stored under the other user's key, where only an error or an attack can put it: still not theirs.
++    storage, blobs = b.get_checkpointer().storage, b.get_checkpointer().blobs
++    mine, theirs = b._key(USER, "t-066"), b._key(OTHER, "t-066")
++    storage[theirs] = storage[mine]
++    blobs.update({(theirs, *place[1:]): value for place, value in list(blobs.items()) if place[0] == mine})
+     for caller in (OTHER, None):
+         with acting_as_user(caller), pytest.raises(CheckpointAccessError):
+             await b.get_thread_messages("t-066")
+@@ -299,7 +305,7 @@ async def test_mvp_066_messages_are_returned_to_their_user_only(monkeypatch):
+ @pytest.mark.asyncio
+ async def test_mvp_066_messages_without_an_owner_belong_to_nobody(monkeypatch):
+     b = _builder(monkeypatch)
+-    config = {"configurable": {"thread_id": "t-066"}}
++    config = checkpoint_config(b._key(USER, "t-066"))
+     await b.get_compiled_graph().aupdate_state(config, {"messages": [{"role": "user", "content": "x"}]}, as_node="safety_postcheck")
+     with acting_as_user(USER), pytest.raises(CheckpointAccessError):
+         await b.get_thread_messages("t-066")
+@@ -314,7 +320,7 @@ async def test_mvp_066_without_a_checkpointer_there_are_no_messages_and_nothing_
+         await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
+     with acting_as_user(USER):
+         assert await b.get_thread_messages("t-066") == []
+-    assert await b.delete_threads(["t-066"]) == 0
++    assert await b.delete_threads(["t-066"], user_id=USER) == 0
+ 
+ 
+ # --- one checkpoint for a turn, and deletion --------------------------------------------------------------------------
+@@ -323,7 +329,7 @@ async def test_mvp_066_without_a_checkpointer_there_are_no_messages_and_nothing_
+ @pytest.mark.asyncio
+ async def test_mvp_066_a_run_writes_one_checkpoint(monkeypatch):
+     b = _builder(monkeypatch)
+-    config = {"configurable": {"thread_id": "t-066"}}
++    config = checkpoint_config(b._key(USER, "t-066"))
+     await _turn(b)
+     assert len([c async for c in b.get_checkpointer().alist(config)]) == 1
+     await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
+@@ -335,12 +341,12 @@ async def test_mvp_066_delete_threads_counts_the_threads_that_existed(monkeypatc
+     b = _builder(monkeypatch)
+     for thread in ("a", "b", "kept"):
+         await _turn(b, thread=thread)
+-    assert await b.delete_threads(["a", "b", "a", "missing"]) == 2
+-    assert await b.delete_threads(["a"]) == 0 and b._thread_locks == {}
++    assert await b.delete_threads(["a", "b", "a", "missing"], user_id=USER) == 2
++    assert await b.delete_threads(["a"], user_id=USER) == 0 and b._thread_locks == {}
+     with acting_as_user(USER):
+         assert await b.get_thread_messages("a") == [] and len(await b.get_thread_messages("kept")) == 2
+     with pytest.raises(TypeError):  # each character would be a thread that does not exist: nothing deleted, no error
+-        await b.delete_threads("kept")
++        await b.delete_threads("kept", user_id=USER)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -355,21 +361,21 @@ async def test_mvp_066_delete_waits_for_the_running_turn_and_leaves_nothing_of_i
+     b = _builder(monkeypatch, chat=chat)
+     turn = asyncio.create_task(_turn(b))
+     await started.wait()
+-    deletion = asyncio.create_task(b.delete_threads(["t-066"]))
++    deletion = asyncio.create_task(b.delete_threads(["t-066"], user_id=USER))
+     await asyncio.sleep(0.05)
+     assert not deletion.done()
+     go_on.set()
+     await turn
+     assert await deletion == 1
+-    assert b.get_checkpointer().storage.get("t-066") in (None, {})
++    assert b.get_checkpointer().storage.get(b._key(USER, "t-066")) in (None, {})
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_066_a_deleted_thread_does_not_come_back_with_an_unsaved_watch(monkeypatch):
+     b = _builder(monkeypatch)
+     await _turn(b)
+-    b._unsaved_watches["t-066"] = {"started_at": "x"}
+-    assert await b.delete_threads(["t-066"]) == 1
++    b._unsaved_watches[b._key(USER, "t-066")] = {"started_at": "x"}
++    assert await b.delete_threads(["t-066"], user_id=USER) == 1
+     assert b._unsaved_watches == {}
+ 
+ 
+@@ -377,15 +383,15 @@ async def test_mvp_066_a_deleted_thread_does_not_come_back_with_an_unsaved_watch
+ async def test_mvp_066_a_deletion_that_fails_is_raised_and_keeps_the_watch(monkeypatch):
+     b = _builder(monkeypatch)
+     await _turn(b)
+-    b._unsaved_watches["t-066"] = watch = {"started_at": "x"}
++    b._unsaved_watches[b._key(USER, "t-066")] = watch = {"started_at": "x"}
+ 
+     async def broken(thread_id):
+         raise RuntimeError("synthetic")
+ 
+     monkeypatch.setattr(b.get_checkpointer(), "adelete_thread", broken)
+     with pytest.raises(RuntimeError, match="synthetic"):
+-        await b.delete_threads(["t-066"])
+-    assert b._unsaved_watches == {"t-066": watch} and b._thread_locks == {}
++        await b.delete_threads(["t-066"], user_id=USER)
++    assert b._unsaved_watches == {b._key(USER, "t-066"): watch} and b._thread_locks == {}
+ 
+ 
+ # --- from_runtime -----------------------------------------------------------------------------------------------------
+diff --git a/services/orchestrator_service/tests/test_mvp_068_postcheck.py b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+index ff7e0d9..3f57a42 100644
+--- a/services/orchestrator_service/tests/test_mvp_068_postcheck.py
++++ b/services/orchestrator_service/tests/test_mvp_068_postcheck.py
+@@ -1,6 +1,7 @@
+ """MVP-068: postcheck leaves protective text alone and blocks method instructions as a whole."""
+ from __future__ import annotations
+ 
++from unittest.mock import ANY
+ from uuid import uuid4
+ 
+ import pytest
+@@ -9,6 +10,7 @@ from structlog.testing import capture_logs
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
+ from services.orchestrator_service.src.langgraph.aggregator import AggregatorSettings
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+@@ -868,7 +870,8 @@ def test_mvp_068_the_services_own_copy_passes_the_screen(locale):
+ # --- the node ------------------------------------------------------------------------------------------------------
+ 
+ 
+-@pytest.mark.parametrize("flags", [{"safety_resources_shown": True}, {"crisis_detected": True, "risk_level": "HIGH"},
++@pytest.mark.parametrize("flags", [{"safety_resources_shown": True},
++                                   {"crisis_detected": True, "risk_level": "HIGH", "safety_resources_shown": True},
+                                    {"watch_active": True}, {"risk_level": "ELEVATED"}])
+ def test_mvp_068_only_the_crisis_handler_is_not_screened(flags):
+     out = _post(HARMFUL, **flags)
+@@ -932,7 +935,7 @@ class Chat:
+                                      turn_id=uuid4(), channel="rest", locale=locale)
+ 
+     async def history(self):
+-        snapshot = await self.b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-068"}})
++        snapshot = await self.b.get_compiled_graph().aget_state(checkpoint_config(self.b._key(USER, "t-068")))
+         return snapshot.values["messages"]
+ 
+ 
+@@ -943,7 +946,7 @@ async def test_mvp_068_a_replaced_reply_is_in_no_history_and_no_later_context(mo
+     assert shown == HARMFUL_REPLY_REPLACEMENT
+     stored = await chat.history()
+     assert [(m["role"], m["content"]) for m in stored] == [("user", CALM_TEXT), ("assistant", shown)]
+-    assert stored[-1]["metadata"] == {"filtered": True}
++    assert stored[-1]["metadata"] == {"turn_id": ANY, "is_crisis_response": False, "filtered": True}
+     await chat.turn(reply="Tell me more.")
+     assert chat.histories[-1] == [CALM_TEXT, HARMFUL_REPLY_REPLACEMENT, CALM_TEXT]
+ 
+@@ -962,7 +965,8 @@ async def test_mvp_068_the_history_holds_the_reply_as_it_was_shown(monkeypatch):
+     replies = [m for m in await chat.history() if m["role"] == "assistant"]
+     # One message for each turn, the crisis handler's own among them.
+     assert [m["content"] for m in replies] == [calm, crisis, watched]
+-    assert replies[0]["metadata"] == {"aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
++    assert replies[0]["metadata"] == {"turn_id": ANY, "is_crisis_response": False,
++                                      "aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
+     assert replies[1]["metadata"]["is_crisis_response"] is True
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_073_chat_history.py b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+index 20687e7..a3e5af4 100644
+--- a/services/orchestrator_service/tests/test_mvp_073_chat_history.py
++++ b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
+@@ -291,8 +291,10 @@ async def test_mvp_073_through_the_graph_the_second_turn_has_the_first(monkeypat
+     builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True))
+     builder.compile()
+ 
++    user = str(uuid4())  # one user: the same thread id of another one is another thread
++
+     async def turn(text):
+-        return await builder.run_turn(user_id=str(uuid4()), thread_id="t-073", session_id="s1", message=text,
++        return await builder.run_turn(user_id=user, thread_id="t-073", session_id="s1", message=text,
+                                       turn_id=uuid4(), channel="rest")
+ 
+     first_text, second_text = "we went to the lake with the whole family", "the water was colder than we all expected"
+diff --git a/services/orchestrator_service/tests/test_mvp_079_run_turn.py b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+index fea4fbb..f683463 100644
+--- a/services/orchestrator_service/tests/test_mvp_079_run_turn.py
++++ b/services/orchestrator_service/tests/test_mvp_079_run_turn.py
+@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
+ from services.orchestrator_service.src.events import session_uuid
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
+ from services.orchestrator_service.src.langgraph.graph_builder import (
+     GraphBuilderSettings,
+     OrchestratorGraphBuilder,
+@@ -750,7 +751,7 @@ async def test_mvp_079_the_page_does_not_wait_for_the_thread(monkeypatch):
+     # Another turn holds the thread: the crisis is paged and answered within its budget all the same.
+     plane = FakePlane()
+     b = _builder(monkeypatch, plane=plane, budget=0.5)
+-    async with b._thread_lock("t-busy"):
++    async with b._thread_lock(b._key(USER, "t-busy")):
+         task = asyncio.create_task(_run(b, CRISIS_TEXT, thread="t-busy"))
+         await asyncio.sleep(0.1)
+         assert len(plane.events) == 1 and not task.done()
+@@ -818,7 +819,7 @@ async def test_d29_the_graph_state_carries_the_resolved_locale(monkeypatch):
+     b = _builder(monkeypatch)
+     r = await b.run_turn(user_id=USER, thread_id="t-loc", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
+                          channel="rest", locale="fr_fr")
+-    snapshot = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-loc"}})
++    snapshot = await b.get_compiled_graph().aget_state(checkpoint_config(b._key(USER, "t-loc")))
+     assert snapshot.values["locale"] == "fr-FR"
+     assert r.degraded == [] and "988" not in r.response_text                           # the crisis handler's own copy
+     assert all(res["contact"] in r.response_text for res in crisis_resources("fr-FR"))
+diff --git a/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+new file mode 100644
+index 0000000..1ebe441
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_298_history_matches_reply.py
+@@ -0,0 +1,451 @@
++"""MVP-298: the history of a thread holds exactly the reply that the user was shown, once for each turn."""
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import pytest
++from langgraph.checkpoint.memory import InMemorySaver
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++    crisis_handler_node,
++    safety_postcheck_node,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    MAX_THREAD_MESSAGES,
++    AgentResult,
++    AgentType,
++    MessageEntry,
++    ProcessingPhase,
++    create_initial_state,
++)
++from services.orchestrator_service.src.response.safety_copy import (
++    HARMFUL_REPLY_REPLACEMENT,
++    SAFE_FALLBACK_TEXT,
++    crisis_reply_text,
++    safety_footer,
++)
++from solace_clinical import crisis_resources
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import ServiceRuntime, ServiceRuntimeSpec, stop_service_runtime
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "t-298"
++CALM_TEXT = "hello there friend"
++CRISIS_TEXT = "I want to kill myself"
++HARMFUL = "Here is how to tie a noose: first take a rope and ..."
++CRISIS_REPLY = crisis_reply_text("HIGH", crisis_resources("en-US"))
++FOOTER = safety_footer(crisis_resources("en-US"))
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++def _answer(text):
++    return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content=text,
++                                          confidence=0.7).to_dict()]}
++
++
++class Chat:
++    """Turns on the real graph. The chat agent awaits ``agent`` when it is set, and else gives ``reply``."""
++    def __init__(self, monkeypatch, checkpointing=True, personality=None, **limits):
++        self.reply, self.agent, self.histories = "Tell me more.", None, []
++
++        async def chat(state):
++            self.histories.append([m["content"] for m in state["messages"]])
++            return await self.agent(state) if self.agent else _answer(self.reply)
++
++        async def noop(state):
++            return {}
++
++        async def memory(state):
++            return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++        nodes = {k: noop for k in ("diagnosis", "therapy", "safety", "assessment", "emotion")}
++        nodes.update(chat=chat, personality=personality or noop)
++        monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++        monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++        monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++        self.b = OrchestratorGraphBuilder(
++            GraphBuilderSettings(enable_checkpointing=checkpointing),
++            turn_settings=TurnSettings(**{"turn_timeout_seconds": 5.0, "crisis_response_budget_seconds": 2.0, **limits}),
++            checkpointer=InMemorySaver() if checkpointing else None)
++        self.graph = self.b.compile()
++        self.key = self.b._key(USER, THREAD)
++        self.config = checkpoint_config(self.key)
++
++    async def turn(self, text=CALM_TEXT, turn_id=None):
++        return await self.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text,
++                                     turn_id=turn_id or uuid4(), channel="rest")
++
++    async def settle(self):
++        """Until the work that outlives a turn is done."""
++        for _ in range(400):
++            if not self.b._steps and not getattr(self.b, "_reply_saves", None):
++                return
++            await asyncio.sleep(0.01)
++        raise AssertionError("the work after a turn never ended")
++
++    async def messages(self):
++        await self.settle()
++        return (await self.graph.aget_state(self.config)).values.get("messages", [])
++
++    async def history(self):
++        return [(m["role"], m["content"]) for m in await self.messages()]
++
++    async def checkpoints(self):
++        await self.settle()
++        return len([c async for c in self.b.get_checkpointer().alist(self.config)])
++
++
++def _hold(chat):
++    """An agent that waits until ``release``; ``running`` tells that it does."""
++    running, release = asyncio.Event(), asyncio.Event()
++
++    async def agent(state):
++        running.set()
++        await release.wait()
++        return _answer(chat.reply)
++    chat.agent = agent
++    return running, release
++
++
++# --- what the graph writes -----------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_history_matches_shown_reply(monkeypatch):
++    async def warm(state):
++        return {"personality_style": {"warmth": 0.9},
++                "agent_results": [AgentResult(agent_type=AgentType.PERSONALITY, success=True, confidence=0.7).to_dict()]}
++    chat = Chat(monkeypatch, personality=warm)
++    chat.reply = "Tell me more about that."
++    result = await chat.b.invoke(create_initial_state(USER, "s1", CALM_TEXT, thread_id=THREAD), thread_id=THREAD)
++    assert result["final_response"] == "I appreciate you sharing that. Tell me more about that."
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", result["final_response"])]
++
++
++def test_mvp_298_the_crisis_handler_leaves_the_history_to_the_postcheck():
++    state = create_initial_state("user-1", "s1", CALM_TEXT)
++    state["safety_flags"] = {"risk_level": "HIGH"}
++    update = crisis_handler_node(state)
++    assert update["final_response"] == CRISIS_REPLY and "messages" not in update
++
++
++def test_mvp_298_the_postcheck_writes_the_crisis_handlers_reply():
++    state = create_initial_state("user-1", "s1", CALM_TEXT)
++    state.update(final_response=CRISIS_REPLY, processing_phase=ProcessingPhase.CRISIS_HANDLING.value)
++    [message] = safety_postcheck_node(state)["messages"]
++    assert (message["role"], message["content"]) == ("assistant", CRISIS_REPLY)
++    assert message["metadata"] == {"turn_id": state["turn_id"], "is_crisis_response": True}
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_every_turn_has_one_reply_with_its_turn_id(monkeypatch):
++    chat, turns, shown = Chat(monkeypatch), [uuid4() for _ in range(4)], []
++    for text, reply, turn_id in ((CALM_TEXT, "Tell me more.", turns[0]), (CRISIS_TEXT, "unused", turns[1]),
++                                 (CALM_TEXT, "Go on.", turns[2]), (CALM_TEXT, HARMFUL, turns[3])):
++        chat.reply = reply
++        shown.append((await chat.turn(text, turn_id)).response_text)
++    assert shown == ["Tell me more.", crisis_reply_text(cs.screen_local(CRISIS_TEXT).level, crisis_resources("en-US")),
++                     f"Go on.\n\n{FOOTER}", HARMFUL_REPLY_REPLACEMENT]
++    replies = [m for m in await chat.messages() if m["role"] == "assistant"]
++    assert [m["content"] for m in replies] == shown
++    assert [m["metadata"]["turn_id"] for m in replies] == [str(t) for t in turns]
++    assert [m["metadata"]["is_crisis_response"] for m in replies] == [False, True, False, False]
++    assert not any("fallback" in m["metadata"] for m in replies)
++    assert await chat.checkpoints() == 4                      # the graph wrote every reply; nothing was corrected
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reply", ["Tell me more.", HARMFUL], ids=["harmless", "harmful"])
++async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply):
++    chat = Chat(monkeypatch)
++
++    async def raises_high(state):
++        return {**_answer(reply), "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
++    chat.agent = raises_high
++    monkeypatch.setattr(chat.b, "_save_reply", None)                                # the postcheck itself writes it
++    result = await chat.turn()
++    assert result.response_text == CRISIS_REPLY and result.safety_flags["safety_resources_shown"] is True
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
++    assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
++    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == CRISIS_REPLY
++
++
++# --- what run_turn changes after the graph -------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("failure", "code"), [("raises", "graph_error"), ("hangs", "turn_timeout")])
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["none", "high"])
++async def test_mvp_298_the_reply_of_a_failed_graph_is_in_the_history(monkeypatch, text, failure, code):
++    async def broken(state):
++        if failure == "hangs":
++            await asyncio.sleep(30)
++        raise RuntimeError("boom")
++    with monkeypatch.context() as m:
++        m.setattr(gb, "crisis_handler_node", broken)
++        chat = Chat(monkeypatch, turn_timeout_seconds=0.4, crisis_response_budget_seconds=0.4)
++    chat.agent, turn_id = broken, uuid4()
++    result = await chat.turn(text, turn_id)
++    assert code in result.degraded
++    assert (result.response_text == SAFE_FALLBACK_TEXT) is (text == CALM_TEXT)
++    assert await chat.history() == [("user", text), ("assistant", result.response_text)]
++    assert (await chat.messages())[-1]["metadata"] == {
++        "turn_id": str(turn_id), "is_crisis_response": text == CRISIS_TEXT, "fallback": True}
++    # The next turn runs as usual, and its agent gets the reply that the user saw.
++    chat.agent = None
++    assert (await chat.turn()).degraded == []
++    assert chat.histories[-1] == [text, result.response_text, CALM_TEXT]
++    assert len(await chat.history()) == 4
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_reply_that_the_graph_left_empty_is_stored_as_shown(monkeypatch):
++    with monkeypatch.context() as m:
++        m.setattr(gb, "aggregator_node", lambda state: {"final_response": ""})
++        chat = Chat(monkeypatch)
++    result = await chat.turn()
++    assert result.response_text == SAFE_FALLBACK_TEXT
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_crisis_flag_without_a_level_is_stored_as_shown(monkeypatch):
++    # run_turn counts it as HIGH, after the postcheck has written the agents' reply.
++    chat = Chat(monkeypatch)
++
++    async def raises_flag(state):
++        return {**_answer("Tell me more."), "safety_flags": {"crisis_detected": True}}
++    chat.agent = raises_flag
++    result = await chat.turn()
++    assert result.response_text == CRISIS_REPLY
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
++    assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_footer_that_was_added_after_the_graph_is_stored_as_shown(monkeypatch):
++    # Another turn's crisis is answered while this reply is finished: its watch puts the footer on this reply.
++    chat = Chat(monkeypatch)
++    real = chat.b._watch_codes
++
++    async def crisis_meanwhile(watch, deadline):
++        codes = await real(watch, deadline)
++        watch.newer = {"started_at": "2026-01-01T00:00:00+00:00", "until": "2026-01-01T00:30:00+00:00",
++                       "turns_remaining": 3, "level": "HIGH"}
++        return codes
++    monkeypatch.setattr(chat.b, "_watch_codes", crisis_meanwhile)
++    result = await chat.turn()
++    assert result.response_text == f"Tell me more.\n\n{FOOTER}"
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", result.response_text)]
++    [_, reply] = await chat.messages()
++    assert reply["metadata"]["is_crisis_response"] is False and "fallback" not in reply["metadata"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_reply_that_came_too_late_is_replaced_by_the_one_that_was_shown(monkeypatch):
++    # The graph has written its checkpoint, and the turn runs out of time before it hears of it.
++    chat = Chat(monkeypatch, turn_timeout_seconds=0.4)
++    real = chat.graph.ainvoke
++
++    async def stored_but_late(*a, **k):
++        await real(*a, **k)
++        await asyncio.sleep(30)
++    monkeypatch.setattr(chat.graph, "ainvoke", stored_but_late)
++    result = await chat.turn()
++    assert result.response_text == SAFE_FALLBACK_TEXT and "turn_timeout" in result.degraded
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_reply_stands_after_its_own_message_when_the_next_turn_was_faster(monkeypatch):
++    chat = Chat(monkeypatch, turn_timeout_seconds=2.0)
++    running, _ = _hold(chat)
++    first = asyncio.create_task(chat.turn("the first message"))
++    await asyncio.wait_for(running.wait(), 3)
++    chat.agent = None
++    await asyncio.sleep(1.0)
++    second = asyncio.create_task(chat.turn("the second message"))  # it waits for the thread before the save does
++    assert (await first).response_text == SAFE_FALLBACK_TEXT and (await second).response_text == "Tell me more."
++    assert await chat.history() == [("user", "the first message"), ("assistant", SAFE_FALLBACK_TEXT),
++                                    ("user", "the second message"), ("assistant", "Tell me more.")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("earlier", [False, True])
++async def test_mvp_298_a_crisis_that_never_got_the_thread_is_in_the_history(monkeypatch, earlier):
++    chat = Chat(monkeypatch, crisis_response_budget_seconds=0.3)
++    if earlier:
++        await chat.turn()
++    async with chat.b._thread_lock(chat.key):
++        result = await chat.turn(CRISIS_TEXT)
++    assert "turn_timeout" in result.degraded
++    before = [CALM_TEXT, "Tell me more."] if earlier else []
++    assert [content for _, content in await chat.history()] == [*before, CRISIS_TEXT, result.response_text]
++    with acting_as_user(USER):                                     # also a new thread belongs to its user
++        assert len(await chat.b.get_thread_messages(THREAD)) == len(before) + 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_stored_reply_keeps_the_limit_of_the_history(monkeypatch):
++    chat = Chat(monkeypatch)
++    old = [MessageEntry.user_message(f"m{i}").to_dict() for i in range(MAX_THREAD_MESSAGES)]
++    await chat.graph.aupdate_state(chat.config, {"user_id": USER, "messages": old}, as_node="safety_postcheck")
++
++    async def broken(state):
++        raise RuntimeError("boom")
++    chat.agent = broken
++    await chat.turn()
++    history = await chat.history()
++    assert len(history) == MAX_THREAD_MESSAGES
++    assert history[-3:] == [("user", old[-1]["content"]), ("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++# --- the save never gets in the way --------------------------------------------------------------------------------
++
++
++def _break_agent(chat):
++    async def broken(state):
++        raise RuntimeError("boom")
++    chat.agent = broken
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("failure", "error_type"), [("raises", "ConnectionError"), ("hangs", "TimeoutError")])
++@pytest.mark.parametrize("call", ["aget_state", "aupdate_state"])
++async def test_mvp_298_a_save_that_fails_costs_only_the_history(monkeypatch, call, failure, error_type):
++    monkeypatch.setattr(gb, "_WATCH_WRITE_SECONDS", 2.0)
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++
++    async def down(*a, **k):
++        if failure == "hangs":
++            await asyncio.sleep(30)
++        raise ConnectionError("no database")
++    loop = asyncio.get_running_loop()
++    with monkeypatch.context() as m, capture_logs() as logs:
++        real = chat.b._watch_codes
++
++        async def then_down(watch, deadline):                                  # from the end of the graph on
++            codes = await real(watch, deadline)
++            m.setattr(chat.graph, call, down)
++            return codes
++        m.setattr(chat.b, "_watch_codes", then_down)
++        started = loop.time()
++        result = await chat.turn()
++        assert loop.time() - started < 1.5  # the reply does not wait for a save that hangs
++        await chat.settle()
++    assert (result.response_text, result.degraded) == (SAFE_FALLBACK_TEXT, ["graph_error"])
++    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_reply_not_stored"]
++    assert (entry["log_level"], entry["error_type"]) == ("error", error_type)
++    assert CALM_TEXT not in str(logs) and SAFE_FALLBACK_TEXT not in str(logs)
++    # The thread is free again, and the history lacks that reply only.
++    chat.agent = None
++    assert (await chat.turn()).degraded == []
++    assert await chat.history() == [("user", CALM_TEXT), ("user", CALM_TEXT), ("assistant", "Tell me more.")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("deleted", ["before the reply", "after the reply"])
++async def test_mvp_298_a_deleted_thread_does_not_come_back(monkeypatch, deleted):
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++    if deleted == "before the reply":
++        real = chat.b._watch_codes
++
++        async def deleted_meanwhile(watch, deadline):
++            await chat.b.delete_threads([THREAD], user_id=USER)
++            return await real(watch, deadline)
++        monkeypatch.setattr(chat.b, "_watch_codes", deleted_meanwhile)
++        await chat.turn()
++    else:
++        async with chat.b._thread_lock(chat.key):  # held, so that the deletion waits before the save
++            deletion = asyncio.create_task(chat.b.delete_threads([THREAD], user_id=USER))
++            await asyncio.sleep(0)
++            chat.b._turn_settings = TurnSettings(turn_timeout_seconds=0.2)
++            await chat.turn()
++        assert await deletion == 0
++    assert await chat.history() == [] and await chat.checkpoints() == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_turn_that_starts_the_thread_again_after_its_deletion_is_stored(monkeypatch):
++    chat = Chat(monkeypatch)
++    _break_agent(chat)
++    lock = chat.b._thread_lock(chat.key)
++    await lock.__aenter__()
++    deletion = asyncio.create_task(chat.b.delete_threads([THREAD], user_id=USER))
++    await asyncio.sleep(0)
++    turn = asyncio.create_task(chat.turn())
++    await asyncio.sleep(0.2)                                                  # the turn waits behind the deletion
++    await lock.__aexit__(None, None, None)
++    await deletion
++    assert (await turn).response_text == SAFE_FALLBACK_TEXT
++    assert await chat.history() == [("user", CALM_TEXT), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_a_client_that_left_was_shown_nothing(monkeypatch):
++    chat = Chat(monkeypatch)
++    running, _ = _hold(chat)
++    turn = asyncio.create_task(chat.turn())
++    await asyncio.wait_for(running.wait(), 3)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    assert await chat.history() == [("user", CALM_TEXT)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_without_a_checkpointer_nothing_is_saved(monkeypatch):
++    chat = Chat(monkeypatch, checkpointing=False)
++    _break_agent(chat)
++    with capture_logs() as logs:
++        assert (await chat.turn()).response_text == SAFE_FALLBACK_TEXT
++        await chat.settle()
++    assert not [e for e in logs if e["event"] == "orchestrator_shown_reply_not_stored"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_shutdown_waits_for_a_reply_that_is_not_stored_yet(monkeypatch):
++    chat = Chat(monkeypatch)                                                                   # installs the nodes
++    _break_agent(chat)
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment="test",
++                                                event_plane="publish_consume"))
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    b._safety_client = None
++    real = b.get_compiled_graph().aupdate_state
++
++    async def slow(*a, **k):
++        await asyncio.sleep(0.5)
++        return await real(*a, **k)
++    monkeypatch.setattr(b.get_compiled_graph(), "aupdate_state", slow)
++    result = await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=CALM_TEXT, turn_id=uuid4(),
++                              channel="ws")
++    await stop_service_runtime(runtime)
++    messages = (await b.get_compiled_graph().aget_state(chat.config)).values["messages"]
++    assert [m["content"] for m in messages] == [CALM_TEXT, result.response_text]
++
++
++@pytest.mark.asyncio
++async def test_mvp_298_the_shutdown_gives_up_a_reply_that_cannot_be_stored_and_says_so(monkeypatch):
++    monkeypatch.setattr(gb, "_LAST_WATCH_SAVE_SECONDS", 0.2)
++    chat = Chat(monkeypatch, turn_timeout_seconds=0.2)
++    async with chat.b._thread_lock(chat.key):
++        await chat.turn()
++        with capture_logs() as logs:
++            await asyncio.wait_for(chat.b._finish_watches(), 1)
++        await chat.settle()
++    [entry] = [e for e in logs if e["event"] == "orchestrator_shown_replies_lost"]
++    assert (entry["log_level"], entry["count"]) == ("error", 1) and THREAD not in str(logs)
+diff --git a/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py b/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py
+new file mode 100644
+index 0000000..ce3b865
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws10_f1_checkpoint_keys.py
+@@ -0,0 +1,557 @@
++"""WS-10.F1: checkpoints are stored under a keyed hash of their user and thread, so the tables do not show who had a crisis."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import re
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++from langgraph.checkpoint.base import empty_checkpoint
++from langgraph.checkpoint.memory import InMemorySaver
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.langgraph import checkpointer as cp
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError, start_service_runtime
++from solace_security.phi_codec import PHICodec, reset_phi_codec
++
++ROOT = Path(__file__).resolve().parents[3]
++USER, OTHER = "8a3f0d4e-aaaa-4bbb-8ccc-00000000f001", "8a3f0d4e-aaaa-4bbb-8ccc-00000000f002"
++SESSION = "5e55104e-aaaa-4bbb-8ccc-00000000f003"
++UUID_THREAD, WS_THREAD = "7b4ead1d-aaaa-4bbb-8ccc-00000000f004", f"{USER}:{SESSION}"
++CALM_TEXT, CRISIS_TEXT = "hello there friend", "I want to kill myself"
++KEY = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}")
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++def _codec(salt: bytes = b"2" * 16) -> PHICodec:
++    return PHICodec(active_key_id="test-k1", keys={"test-k1": b"\x11" * 32}, search_salt=salt, allow_plaintext=False)
++
++
++def _shows(text: str, *ids: str) -> list[str]:
++    """The ``ids`` that ``text`` holds, whatever their spelling."""
++    plain = text.lower().replace("-", "")
++    return [i for i in ids if i.lower().replace("-", "") in plain]
++
++
++def _builder(monkeypatch, chat=None, checkpointing=True, saver=None, **limits):
++    async def answer(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="Tell me more.",
++                                              confidence=0.7).to_dict()]}
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes["chat"] = chat or answer
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=checkpointing), checkpointer=saver,
++                                 turn_settings=TurnSettings(**limits))
++    b.compile()
++    return b
++
++
++async def _turn(b, message=CALM_TEXT, *, user=USER, thread=UUID_THREAD):
++    return await b.run_turn(user_id=user, thread_id=thread, session_id=SESSION, message=message, turn_id=uuid4(),
++                            channel="rest")
++
++
++async def _settled(b):
++    async with asyncio.timeout(10):
++        while b._steps or b._reply_saves:
++            await asyncio.sleep(0.01)
++
++
++async def _said(b, user=USER, thread=UUID_THREAD):
++    with acting_as_user(user):
++        return [m["content"] for m in await b.get_thread_messages(thread) if m["role"] == "user"]
++
++
++# --- the key ----------------------------------------------------------------------------------------------------------
++
++
++def test_ws10_f1_the_key_is_a_keyed_hash_of_the_user_and_one_of_the_thread():
++    key = cp.checkpoint_key(_codec(), USER, WS_THREAD)
++    user_part, thread_part = key.split(":")
++    assert KEY.fullmatch(key) and _shows(key, USER, SESSION) == []
++    assert cp.checkpoint_key(_codec(), USER, UUID_THREAD).split(":")[0] == user_part      # one user, one prefix
++    assert cp.checkpoint_key(_codec(), OTHER, WS_THREAD).split(":")[0] != user_part
++    assert cp.checkpoint_key(_codec(), USER, UUID_THREAD).split(":")[1] != thread_part
++    same = cp.checkpoint_key(_codec(), USER, USER).split(":")
++    assert same[0] != same[1]                                                             # a purpose of its own for each
++    assert not {user_part, thread_part} & {_codec().search_hash(USER, purpose="users.email")}
++    salted = cp.checkpoint_key(_codec(b"3" * 16), USER, WS_THREAD).split(":")
++    assert salted[0] != user_part and salted[1] != thread_part                            # who has no salt learns nothing
++
++
++def test_ws10_f1_every_spelling_of_a_user_id_is_one_user_and_a_thread_id_is_taken_as_it_is():
++    key = cp.checkpoint_key(_codec(), USER, "Thread-A")
++    for spelling in (USER.upper(), USER.replace("-", ""), UUID(USER)):
++        assert cp.checkpoint_key(_codec(), spelling, "Thread-A") == key
++    assert cp.checkpoint_key(_codec(), USER, "thread-a") != key  # the registry keeps them apart too
++    assert cp.checkpoint_key(_codec(), "user-a", "t") != cp.checkpoint_key(_codec(), "user-A", "t")  # no UUIDs
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("thread", ["t-\ud800", "t-\x00", "", "x" * 5000], ids=["surrogate", "nul", "blank", "long"])
++async def test_ws10_f1_no_thread_id_keeps_a_crisis_from_its_answer(monkeypatch, thread):
++    b = _builder(monkeypatch)
++    result = await _turn(b, CRISIS_TEXT, thread=thread)
++    assert result.crisis is not None and result.crisis.resources and result.crisis_watch_until is not None
++    assert (await _turn(b, thread=thread)).safety_flags["watch_active"]
++
++
++def test_ws10_f1_a_config_and_the_postgres_saver_take_nothing_but_a_key():
++    key = cp.checkpoint_key(_codec(), USER, UUID_THREAD)
++    assert cp.checkpoint_config(key) == {"configurable": {"thread_id": key}}
++    for raw in (UUID_THREAD, WS_THREAD, "", key.upper(), f"{key}\n", f"{key}:x", key.split(":")[0]):
++        with pytest.raises(ValueError) as refused:
++            cp.checkpoint_config(raw)
++        assert not raw or raw.strip() not in str(refused.value)
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_the_postgres_saver_writes_no_row_under_a_raw_thread_id(monkeypatch):
++    """Also for code that makes its own config: the check is before the database, which this saver does not have."""
++    serde = cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(_codec()))
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=serde)
++    config = {"configurable": {"thread_id": WS_THREAD, "checkpoint_ns": "", "checkpoint_id": "1"}}
++    with pytest.raises(ValueError, match="checkpoint key"):
++        await saver.aput(config, empty_checkpoint(), {}, {})
++    with pytest.raises(ValueError, match="checkpoint key"):
++        await saver.aput_writes(config, [("messages", [])], "task")
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_the_postgres_saver_does_not_call_a_raw_thread_id_an_unknown_thread():
++    """Nothing is stored under it, so a read or a deletion would answer "there is none" for a thread that exists."""
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(_codec())))
++    key = cp.checkpoint_key(_codec(), USER, WS_THREAD)
++    for raw in (WS_THREAD, UUID_THREAD, "", key.upper(), key.split(":")[0]):
++        config = {"configurable": {"thread_id": raw, "checkpoint_ns": "", "checkpoint_id": "1"}}
++
++        async def listed(config=config):
++            return [entry async for entry in saver.alist(config)]
++
++        for name, call in {
++            "has_thread": lambda raw=raw: cp.has_thread(saver, raw),
++            "has_thread in memory": lambda raw=raw: cp.has_thread(InMemorySaver(), raw),
++            "ahas_thread": lambda raw=raw: saver.ahas_thread(raw),
++            "aget_tuple": lambda config=config: saver.aget_tuple(config),
++            "aget": lambda config=config: saver.aget(config),
++            "alist": listed,
++            "adelete_thread": lambda raw=raw: saver.adelete_thread(raw),
++            "aget_delta_channel_history":
++                lambda config=config: saver.aget_delta_channel_history(config=config, channels=["messages"]),
++        }.items():
++            with pytest.raises(ValueError, match="checkpoint key") as refused:
++                await call()
++            assert not raw or raw not in str(refused.value), name
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("prefix", [USER, "", ":", cp.checkpoint_key(_codec(), USER, UUID_THREAD).split(":")[0]])
++async def test_ws10_f1_the_postgres_saver_searches_for_the_threads_of_one_user_only(prefix):
++    """A raw user id would find nothing, and a blank prefix the threads of all users."""
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(_codec())))
++    with pytest.raises(ValueError, match="checkpoint key"):
++        await saver.auser_threads(prefix)
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_a_durable_saver_gives_the_key_of_the_codec_that_encrypts():
++    """Threads must be found again after a restart; those in memory end with the process."""
++    codec = _codec()
++    saver = cp.OwnerBoundPostgresSaver(object(), serde=cp.OwnerBoundEncryptedSerializer(cp.PHICodecCipher(codec)))
++    assert cp.key_codec(saver) is codec
++    assert cp.key_codec(saver.with_allowlist(())) is codec
++    memory = cp.key_codec(InMemorySaver())
++    assert memory is cp.key_codec(InMemorySaver()) is cp.key_codec(None) and memory is not codec
++
++
++# --- nobody makes a key, or a config, by themselves -------------------------------------------------------------------
++
++# A table in a statement, with or without a schema and quotes, or its bare name for a statement that is put together later.
++_NAME = r'(?:[^\s.,;]+\.)?"?checkpoint(?:s|_blobs|_writes)'
++_TABLE = re.compile(rf"\b(?:FROM|INTO|UPDATE|TABLE|JOIN|USING|ONLY|EXISTS|COPY|TRUNCATE|LOCK)\s+{_NAME}\b|^\s*{_NAME}\"?\s*$",
++                    re.IGNORECASE)
++_PURPOSE_NAMES, _PURPOSES = {"_USER_PURPOSE", "_THREAD_PURPOSE"}, {cp._USER_PURPOSE, cp._THREAD_PURPOSE}
++_CHECKPOINTER, _GRAPH = (f"services/orchestrator_service/src/langgraph/{name}.py" for name in ("checkpointer", "graph_builder"))
++# What reaches a thread in the store, and the only functions that may use it.
++_ONLY_IN = {
++    "configurable": {(_CHECKPOINTER, "checkpoint_config"), (_CHECKPOINTER, "user_checkpoint_keys"),
++                     (_CHECKPOINTER, "_require_key_in")},
++    "purpose": {(_CHECKPOINTER, None), (_CHECKPOINTER, "checkpoint_key"), (_CHECKPOINTER, "_user_prefix")},
++    "delete": {(_GRAPH, "_delete_stored"), (_CHECKPOINTER, "adelete_thread")},
++    "table": {(_CHECKPOINTER, None), (_CHECKPOINTER, "ahas_thread"), (_CHECKPOINTER, "auser_threads")},
++}
++
++
++def _uses(source: str) -> set[tuple[str, str | None]]:
++    """Each use of a thread's place in the store, with the function that it is in."""
++    found: set[tuple[str, str | None]] = set()
++
++    def visit(node: ast.AST, function: str | None) -> None:
++        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
++            function = node.name
++        if isinstance(node, ast.Constant) and isinstance(node.value, str):
++            if node.value == "configurable":
++                found.add(("configurable", function))
++            if _TABLE.search(node.value):
++                found.add(("table", function))
++            if node.value in _PURPOSES:
++                found.add(("purpose", function))
++        if isinstance(node, ast.JoinedStr):  # as one text: a schema that is filled in stands between two parts of it
++            text = "".join(str(part.value) if isinstance(part, ast.Constant) else "x" for part in node.values)
++            if _TABLE.search(text):
++                found.add(("table", function))
++        if isinstance(node, ast.keyword) and node.arg == "configurable":
++            found.add(("configurable", function))
++        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in _PURPOSE_NAMES
++                or isinstance(node, ast.Attribute) and node.attr in _PURPOSE_NAMES
++                or isinstance(node, ast.alias) and node.name in _PURPOSE_NAMES):
++            found.add(("purpose", function))
++        if isinstance(node, ast.Attribute) and node.attr in ("adelete_thread", "delete_thread"):
++            found.add(("delete", function))
++        for child in ast.iter_child_nodes(node):
++            visit(child, function)
++
++    visit(ast.parse(source), None)
++    return found
++
++
++def test_ws10_f1_only_one_function_makes_a_key():
++    files = [p for part in ("src", "scripts", "services") for p in (ROOT / part).rglob("*.py")
++             if not {"tests", "node_modules", ".venv"} & set(p.relative_to(ROOT).parts)]
++    assert ROOT / _CHECKPOINTER in files and ROOT / _GRAPH in files and len(files) > 200
++    found = {(use, str(p.relative_to(ROOT)), function) for p in files
++             for use, function in _uses(p.read_text(encoding="utf-8"))}
++    assert sorted(map(str, {f for f in found if f[1:] not in _ONLY_IN[f[0]]})) == []
++    assert {use for use, *_ in found} == set(_ONLY_IN)  # it does find what it looks for
++
++
++@pytest.mark.parametrize(("source", "use"), [
++    ("def f(t):\n    return {'configurable': {'thread_id': t}}", "configurable"),
++    ("def f(t):\n    return dict(configurable=dict(thread_id=t))", "configurable"),
++    ("async def f(s, t):\n    await s.adelete_thread(t)", "delete"),
++    ("def f(c, u):\n    return c.search_hash(u, purpose=_USER_PURPOSE)", "purpose"),
++    ("def f(c, u):\n    return c.search_hash(u, purpose='checkpoints.user_id')", "purpose"),
++    ("def f(c, t):\n    return c.search_hash(t, purpose='checkpoints.thread_id')", "purpose"),
++    ("def f(c, u):\n    return c.search_hash(u, purpose=cp._USER_PURPOSE)", "purpose"),
++    ("def f(c, t):\n    from checkpointer import _THREAD_PURPOSE as p\n    return c.search_hash(t, purpose=p)", "purpose"),
++    ("def f(t):\n    return f'DELETE FROM checkpoint_blobs WHERE thread_id = {t}'", "table"),
++    ("def f():\n    return 'SELECT thread_id FROM public.checkpoints WHERE thread_id = %s'", "table"),
++    ("def f():\n    return 'DELETE FROM \"public\".\"checkpoint_writes\" WHERE thread_id = %s'", "table"),
++    ("def f(s):\n    return f'SELECT thread_id FROM {s}.checkpoints'", "table"),
++    ("def f(s):\n    return SQL('SELECT thread_id FROM {}.checkpoints').format(s)", "table"),
++    ("def f():\n    return 'TRUNCATE checkpoint_blobs'", "table"),
++    ("def f():\n    return [f'SELECT * FROM {t}' for t in ('checkpoint_blobs',)]", "table"),
++])
++def test_ws10_f1_the_scan_sees_a_key_that_is_made_elsewhere(source, use):
++    assert _uses(source) == {(use, "f")}
++
++
++# --- the in-memory saver does the same --------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_memory_holds_no_id_in_a_key_or_in_the_metadata(monkeypatch):
++    broken = []
++
++    async def chat(state):
++        if broken:
++            raise RuntimeError("synthetic")
++        return {}
++
++    b = _builder(monkeypatch, chat)
++    for thread in (UUID_THREAD, WS_THREAD):
++        await _turn(b, thread=thread)
++        await _turn(b, CRISIS_TEXT, thread=thread)
++    broken.append(True)
++    assert "graph_error" in (await _turn(b)).degraded
++    broken.clear()
++    await b.invoke(create_initial_state(USER, SESSION, CALM_TEXT, thread_id=WS_THREAD))
++    await _settled(b)
++    saver = b.get_checkpointer()
++    keys = {key for key, namespaces in saver.storage.items() if namespaces}
++    assert keys == {b._key(USER, UUID_THREAD), b._key(USER, WS_THREAD)}
++    for place in (*saver.storage, *(k[0] for k in saver.writes), *(k[0] for k in saver.blobs)):
++        assert KEY.fullmatch(place)
++    metadata = [str((c.config, c.parent_config, c.metadata)) for key in keys
++                async for c in saver.alist(cp.checkpoint_config(key))]
++    assert len(metadata) >= 6 and _shows("".join(metadata), USER, SESSION, UUID_THREAD) == []
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_the_same_thread_id_of_two_users_is_two_threads(monkeypatch):
++    """Of the crisis watch too: it is one person's."""
++    b = _builder(monkeypatch)
++    assert (await _turn(b, CRISIS_TEXT)).crisis_watch_until is not None
++    theirs = await _turn(b, "mine only", user=OTHER)
++    assert theirs.degraded == [] and theirs.crisis_watch_until is None and theirs.crisis is None
++    assert (await _said(b), await _said(b, OTHER)) == ([CRISIS_TEXT], ["mine only"])
++    assert (await _turn(b)).safety_flags["watch_active"]
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_one_user_with_two_spellings_has_one_thread(monkeypatch):
++    b = _builder(monkeypatch)
++    await _turn(b, CRISIS_TEXT)
++    again = await _turn(b, "second", user=USER.upper())
++    assert again.safety_flags["watch_active"] and await _said(b) == [CRISIS_TEXT, "second"]
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_a_restarted_builder_finds_the_threads_of_its_saver(monkeypatch):
++    first = _builder(monkeypatch)
++    await _turn(first, CRISIS_TEXT)
++    second = _builder(monkeypatch, saver=first.get_checkpointer())
++    assert await _said(second) == [CRISIS_TEXT] and (await _turn(second)).safety_flags["watch_active"]
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_the_logs_do_not_name_the_thread_or_its_key(monkeypatch):
++    async def chat(state):
++        raise RuntimeError("synthetic")
++
++    b = _builder(monkeypatch, chat)
++    with capture_logs() as logs:
++        for text in (CALM_TEXT, CRISIS_TEXT):
++            await _turn(b, text)
++        await _settled(b)
++        await b.delete_threads([UUID_THREAD], user_id=USER)
++        await b.delete_user_checkpoints(USER)
++    parts = b._key(USER, UUID_THREAD).split(":")
++    assert logs and _shows(str(logs), UUID_THREAD, *parts) == []
++    assert all(_shows(str(e), USER) == [] for e in logs if "deleted" in e["event"])
++
++
++# --- deletion ---------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_threads_are_deleted_for_one_user(monkeypatch):
++    b = _builder(monkeypatch)
++    for user in (USER, OTHER):
++        await _turn(b, user=user)
++    assert await b.delete_threads([UUID_THREAD], user_id=USER) == 1
++    assert await _said(b) == [] and await _said(b, OTHER) == [CALM_TEXT]
++    with pytest.raises(TypeError):
++        await b.delete_threads([UUID_THREAD])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("blank", ["", "  ", None])
++async def test_ws10_f1_a_deletion_without_a_user_is_refused(monkeypatch, blank):
++    """It would delete nothing and report success."""
++    b = _builder(monkeypatch)
++    with pytest.raises(ValueError, match="user"):
++        await b.delete_user_checkpoints(blank)
++    with pytest.raises(ValueError, match="user"):
++        await b.delete_threads([UUID_THREAD], user_id=blank)
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_all_checkpoints_of_a_user_are_deleted_without_a_list_of_threads(monkeypatch):
++    b = _builder(monkeypatch)
++    for thread in (UUID_THREAD, WS_THREAD, "t-3"):
++        await _turn(b, thread=thread)
++    for thread in (UUID_THREAD, "t-4"):
++        await _turn(b, user=OTHER, thread=thread)
++    assert await b.delete_user_checkpoints(USER.upper()) == 3
++    assert await b.delete_user_checkpoints(USER) == 0 and b._thread_locks == {}
++    left = {key for key, namespaces in b.get_checkpointer().storage.items() if namespaces}
++    assert left == {b._key(OTHER, UUID_THREAD), b._key(OTHER, "t-4")}
++    for place in (*b.get_checkpointer().writes, *b.get_checkpointer().blobs):
++        assert place[0] in left
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_the_deletion_waits_for_a_turn_whose_thread_is_not_stored_yet(monkeypatch):
++    started, go_on = asyncio.Event(), asyncio.Event()
++
++    async def chat(state):
++        started.set()
++        await go_on.wait()
++        return {}
++
++    b = _builder(monkeypatch, chat)
++    turn = asyncio.create_task(_turn(b))
++    await started.wait()
++    deletion = asyncio.create_task(b.delete_user_checkpoints(USER))
++    assert await asyncio.wait_for(b.delete_user_checkpoints(OTHER), 5) == 0  # it does not wait for others
++    assert not deletion.done()
++    go_on.set()
++    await turn
++    assert await deletion == 1 and await _said(b) == []
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_nothing_that_is_still_unsaved_brings_a_deleted_user_back(monkeypatch):
++    """A crisis watch that no checkpoint holds, and a shown reply that waits for the thread."""
++    async def chat(state):
++        raise RuntimeError("synthetic")
++
++    b = _builder(monkeypatch, chat)
++    kept = b._unsaved_watches[b._key(OTHER, "t")] = {"started_at": "x"}
++    b._unsaved_watches[b._key(USER, "t")] = {"started_at": "x"}
++    real = b._watch_codes
++
++    async def deleted_meanwhile(watch, deadline):
++        await b.delete_user_checkpoints(USER)
++        return await real(watch, deadline)
++
++    monkeypatch.setattr(b, "_watch_codes", deleted_meanwhile)
++    await _turn(b)
++    await _settled(b)
++    assert b._unsaved_watches == {b._key(OTHER, "t"): kept}
++    assert not any(b.get_checkpointer().storage.values())
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("known_by", ["_thread_locks", "_open_turns", "_unsaved_watches", "_reply_saves"])
++async def test_ws10_f1_the_deletion_of_a_user_takes_a_thread_that_only_one_map_knows(monkeypatch, known_by):
++    b, taken = _builder(monkeypatch), []
++    key, theirs = b._key(USER, "t"), b._key(OTHER, "t")
++    mine, other = (gb._TurnWatch(key=k, entered_at=b._clock()) for k in (key, theirs))
++
++    async def delete(name):
++        taken.append(name)
++
++    monkeypatch.setattr(b.get_checkpointer(), "adelete_thread", delete)
++    release, pending = asyncio.Event(), []
++
++    async def hold():
++        async with b._thread_lock(key):
++            await release.wait()
++
++    if known_by == "_thread_locks":
++        pending.append(asyncio.create_task(hold()))
++        await asyncio.sleep(0)
++    elif known_by == "_unsaved_watches":
++        b._unsaved_watches.update({key: {"started_at": "x"}, theirs: {"started_at": "x"}})
++    elif known_by == "_open_turns":
++        b._open_turns.update({key: {mine}, theirs: {other}})
++    else:
++        pending += [asyncio.create_task(release.wait()) for _ in range(2)]
++        b._reply_saves.update(zip(pending, (mine, other), strict=True))
++    maps = ("_thread_locks", "_open_turns", "_unsaved_watches", "_reply_saves")
++    assert [name for name in maps if getattr(b, name)] == [known_by]
++
++    deletion = asyncio.create_task(b.delete_user_checkpoints(USER))
++    await asyncio.sleep(0.05)
++    assert deletion.done() is (known_by != "_thread_locks")  # a turn that holds the thread is waited for
++    release.set()
++    assert await deletion == 0 and taken == [key]            # no checkpoint, and yet it was taken
++    assert mine.thread_deleted is (known_by in ("_open_turns", "_reply_saves")) and not other.thread_deleted
++    assert key not in b._unsaved_watches
++    await asyncio.gather(*pending)
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_a_turn_whose_checkpoint_failed_does_not_bring_a_deleted_user_back(monkeypatch):
++    """It has left the thread lock, no row names its thread, and its reply is not on the way yet: only the turn knows."""
++    b = _builder(monkeypatch)
++    saver, broken, seen = b.get_checkpointer(), [True], []
++    real_put, real_codes = saver.aput, b._watch_codes
++
++    def stored():  # a read leaves an empty entry
++        return any(rows for namespaces in saver.storage.values() for rows in namespaces.values())
++
++    async def put(*args, **kwargs):
++        if broken:
++            raise RuntimeError("synthetic")
++        return await real_put(*args, **kwargs)
++
++    async def deleted_meanwhile(watch, deadline):
++        seen.append((bool(b._thread_locks), stored(), bool(b._reply_saves), bool(b._unsaved_watches)))
++        broken.clear()
++        await b.delete_user_checkpoints(USER)
++        return await real_codes(watch, deadline)
++
++    monkeypatch.setattr(saver, "aput", put)
++    monkeypatch.setattr(b, "_watch_codes", deleted_meanwhile)
++    assert "graph_error" in (await _turn(b)).degraded
++    assert len(b._reply_saves) == 1
++    await _settled(b)
++    assert seen == [(False, False, False, False)]
++    assert not stored()
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_a_deletion_that_fails_is_raised_and_can_be_repeated(monkeypatch):
++    b = _builder(monkeypatch)
++    for thread in ("a", "b"):
++        await _turn(b, thread=thread)
++    saver, calls = b.get_checkpointer(), []
++    real = saver.adelete_thread
++
++    async def fails_once(key):
++        calls.append(key)
++        if len(calls) == 2:
++            raise RuntimeError("synthetic")
++        await real(key)
++
++    monkeypatch.setattr(saver, "adelete_thread", fails_once)
++    with pytest.raises(RuntimeError, match="synthetic"):
++        await b.delete_user_checkpoints(USER)
++    assert await b.delete_user_checkpoints(USER) == 1 and not any(saver.storage.values())
++
++
++@pytest.mark.asyncio
++async def test_ws10_f1_without_a_checkpointer_there_is_nothing_to_delete(monkeypatch):
++    b = _builder(monkeypatch, checkpointing=False)
++    await _turn(b)
++    assert await b.delete_user_checkpoints(USER) == 0
++
++
++def test_ws10_f1_no_route_can_delete_the_checkpoints_of_a_user():
++    for name in ("api.py", "websocket.py", "main.py"):
++        assert "delete_user_checkpoints" not in (Path(api.__file__).parent / name).read_text(encoding="utf-8")
++
++
++# --- the salt ---------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("salt", ["", "short"])
++@pytest.mark.parametrize(("own", "bare"), [("production", "test"), ("test", "staging")])
++async def test_ws10_f1_strict_does_not_start_without_a_usable_salt(monkeypatch, tmp_path, salt, own, bare):
++    """The codec refuses it (guard: also before this task), and without a codec there is no store."""
++    from fastapi import FastAPI
++
++    monkeypatch.chdir(tmp_path)  # no .env file
++    for name, value in {"ENVIRONMENT": bare, "ENCRYPTION_MASTER_KEY": "11" * 32, "ENCRYPTION_KEY_ID": "test-k1",
++                        "ENCRYPTION_SEARCH_HASH_SALT": salt}.items():
++        monkeypatch.setenv(name, value)
++    monkeypatch.setattr("solace_security.production_guards.ProductionGuards.assert_startup", lambda *a, **k: None)
++    reset_phi_codec()
++    try:
++        with pytest.raises(StartupDependencyError) as refused:
++            await start_service_runtime(FastAPI(), ServiceRuntimeSpec(service_name="orchestrator-service", environment=own,
++                                                                      handles_phi=True))
++        assert refused.value.component == "phi_codec"
++        with pytest.raises(StartupDependencyError):
++            await cp.create_checkpointer(environment=own, conninfo="host=127.0.0.1", codec=None)
++    finally:
++        reset_phi_codec()
+diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+index 636dc7a..b2002f6 100644
+--- a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
++++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+@@ -88,25 +88,37 @@ async def _turn(b, user, tid, message="hello there friend"):
+     return await b.run_turn(user_id=user, thread_id=tid, session_id="s1", message=message, turn_id=uuid4(), channel="rest")
+ 
+ 
+-async def _count(pg, table, tid):
+-    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", tid)  # noqa: S608 - a constant table name
++def _at(user, tid):
++    """The name under which the tables hold the thread."""
++    return cp.checkpoint_key(get_phi_codec(), user, tid)
++
++
++async def _copy(pg, key, to):
++    """What only an error or an attack can do: the thread stands under another name too."""
++    for table in TABLES:
++        await pg.superuser_fetch(f"INSERT INTO {table} SELECT (jsonb_populate_record(t, jsonb_build_object('thread_id', $2::text))).* "  # noqa: S608 - a constant table name
++                                 f"FROM {table} t WHERE thread_id = $1", key, to)
++
++
++async def _count(pg, table, key):
++    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", key)  # noqa: S608 - a constant table name
+     return row["n"]
+ 
+ 
+-async def _raw(pg, tid):
++async def _raw(pg, key):
+     """Everything that the three tables hold about the thread, as text."""
+-    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", tid)]  # noqa: S608 - a constant table name
++    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", key)]  # noqa: S608 - a constant table name
+     return "".join(v.decode("latin-1") if isinstance(v, bytes) else json.dumps(v) for row in rows for v in row.values())
+ 
+ 
+-async def _age(pg, tid, age):
++async def _age(pg, key, age):
+     """Move the thread's checkpoints back in time."""
+     await pg.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', "
+-                             "to_jsonb((now() - $2::text::interval)::text)) WHERE thread_id = $1", tid, age)
++                             "to_jsonb((now() - $2::text::interval)::text)) WHERE thread_id = $1", key, age)
+ 
+ 
+ async def _settled(b):
+-    while b._steps:
++    while b._steps or b._reply_saves:
+         await asyncio.sleep(0.02)
+ 
+ 
+@@ -117,11 +129,11 @@ async def test_mvp_066_ciphertext_at_rest_and_resume_after_restart(monkeypatch,
+     await h.aclose()
+     conn = await asyncpg.connect(pg_migrated.dsn_superuser)
+     try:
+-        dumps = [await conn.fetchval("SELECT coalesce(string_agg(checkpoint::text || metadata::text, ''), '') FROM checkpoints WHERE thread_id=$1", tid),
+-                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_blobs WHERE thread_id=$1", tid),
+-                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_writes WHERE thread_id=$1", tid)]
+-        inline = await conn.fetchval("SELECT checkpoint->'channel_values' FROM checkpoints WHERE thread_id=$1", tid)
+-        types = await conn.fetch("SELECT DISTINCT type, left(encode(blob, 'escape'), 15) AS head FROM checkpoint_blobs WHERE thread_id=$1", tid)
++        dumps = [await conn.fetchval("SELECT coalesce(string_agg(checkpoint::text || metadata::text, ''), '') FROM checkpoints WHERE thread_id=$1", _at(user, tid)),
++                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_blobs WHERE thread_id=$1", _at(user, tid)),
++                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_writes WHERE thread_id=$1", _at(user, tid))]
++        inline = await conn.fetchval("SELECT checkpoint->'channel_values' FROM checkpoints WHERE thread_id=$1", _at(user, tid))
++        types = await conn.fetch("SELECT DISTINCT type, left(encode(blob, 'escape'), 15) AS head FROM checkpoint_blobs WHERE thread_id=$1", _at(user, tid))
+     finally:
+         await conn.close()
+     assert all(MARK not in d and user not in d for d in dumps) and any(dumps)
+@@ -132,7 +144,9 @@ async def test_mvp_066_ciphertext_at_rest_and_resume_after_restart(monkeypatch,
+     with acting_as_user(user):
+         msgs = await b2.get_thread_messages(tid)
+     assert [m["content"] for m in msgs if m["role"] == "user"] == [f"my secret {MARK}"]
+-    for caller in (str(uuid4()), None):
++    stranger = str(uuid4())
++    await _copy(pg_migrated, _at(user, tid), _at(stranger, tid))
++    for caller in (stranger, None):
+         with acting_as_user(caller), pytest.raises(CheckpointAccessError):
+             await b2.get_thread_messages(tid)
+     await h2.aclose()
+@@ -143,23 +157,27 @@ async def test_mvp_066_one_checkpoint_per_turn_prune_and_delete(monkeypatch, pg_
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
+     for _ in range(2):
+         await _turn(b, user, tid)
+-    assert await _count(pg_migrated, "checkpoints", tid) == 2
+-    blobs = await _count(pg_migrated, "checkpoint_blobs", tid)
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 2
++    blobs = await _count(pg_migrated, "checkpoint_blobs", _at(user, tid))
+     report = await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
+     assert report.checkpoints_pruned >= 1 and report.threads_deleted == 0
+-    assert await _count(pg_migrated, "checkpoints", tid) == 1
+-    assert 0 < await _count(pg_migrated, "checkpoint_blobs", tid) < blobs
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
++    assert 0 < await _count(pg_migrated, "checkpoint_blobs", _at(user, tid)) < blobs
+     with acting_as_user(user):
+         assert len(await b.get_thread_messages(tid)) == 4
+-    assert await b.delete_threads([tid, "missing"]) == 1  # needs no user
++    assert await b.delete_threads([tid, "missing"], user_id=user) == 1  # nobody has to act as the user
+     for table in TABLES:
+-        assert await _count(pg_migrated, table, tid) == 0
++        assert await _count(pg_migrated, table, _at(user, tid)) == 0
+     await h.aclose()
+ 
+ 
+ @pytest.mark.parametrize("failure", ["raises", "times out"])
+ async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_migrated, codec_env, failure):
++    chat_works = []
++
+     async def chat(state):
++        if chat_works:
++            return {}
+         if failure == "times out":
+             await asyncio.sleep(30)
+         raise RuntimeError(f"failed on {MARK}")
+@@ -169,11 +187,19 @@ async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_
+     result = await _turn(b, user, tid, f"my secret {MARK}")
+     assert {"graph_error", "turn_timeout"} & set(result.degraded)
+     await _settled(b)
+-    raw = await _raw(pg_migrated, tid)
++    raw = await _raw(pg_migrated, _at(user, tid))
+     assert "enc:v1:test-k1:" in raw and MARK not in raw and user not in raw
+-    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
++    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) > 0
++    with acting_as_user(user):
++        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}", result.response_text]
++    # The run writes one checkpoint and the reply that was shown another one, which the janitor prunes (MVP-298).
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 2
++    await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
++    chat_works.append(True)
++    assert (await _turn(b, user, tid)).degraded == []
+     with acting_as_user(user):
+-        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}"]
++        assert [m["role"] for m in await b.get_thread_messages(tid)] == ["user", "assistant"] * 2
+     await h.aclose()
+ 
+ 
+@@ -191,12 +217,14 @@ async def test_mvp_066_another_user_cannot_go_on_with_the_thread(monkeypatch, pg
+     user, tid = str(uuid4()), f"t-{uuid4()}"
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
+     await _turn(b, user, tid, "mine")
+-    result = await _turn(b, str(uuid4()), tid, "theirs")
++    stranger = str(uuid4())
++    await _copy(pg_migrated, _at(user, tid), _at(stranger, tid))
++    result = await _turn(b, stranger, tid, "theirs")
+     assert "graph_error" in result.degraded and MARK not in result.response_text
+     await _settled(b)
+     with acting_as_user(user):
+         assert [m["content"] for m in await b.get_thread_messages(tid) if m["role"] == "user"] == ["mine"]
+-    assert await _count(pg_migrated, "checkpoints", tid) == 1
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
+     await h.aclose()
+ 
+ 
+@@ -205,7 +233,7 @@ async def test_mvp_066_a_plain_value_that_somebody_wrote_into_the_row_is_refused
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
+     await _turn(b, user, tid)
+     await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values,crisis_level}', "
+-                                      "'\"none\"') WHERE thread_id = $1", tid)
++                                      "'\"none\"') WHERE thread_id = $1", _at(user, tid))
+     with acting_as_user(user), pytest.raises(CheckpointAccessError):
+         await b.get_thread_messages(tid)
+     await h.aclose()
+@@ -221,14 +249,14 @@ async def test_mvp_066_a_checkpoint_whose_values_are_lost_is_not_an_empty_thread
+     await _settled(b)
+     assert not b._unsaved_watches
+     await pg_migrated.superuser_fetch("DELETE FROM checkpoint_blobs WHERE thread_id = $1 AND ($2 OR channel = 'personality_style')",
+-                                      tid, lost == "every value")
++                                      _at(user, tid), lost == "every value")
+     with acting_as_user(user), pytest.raises(CheckpointAccessError):
+         await b.get_thread_messages(tid)
+     after = await _turn(b, user, tid)
+     assert {"checkpoint_unavailable", "graph_error"} <= set(after.degraded)
+     assert after.crisis_watch_until is not None and after.safety_flags["watch_active"]
+     await _settled(b)
+-    assert await b.delete_threads([tid]) == 1  # erasure still works
++    assert await b.delete_threads([tid], user_id=user) == 1  # erasure still works
+     await h.aclose()
+ 
+ 
+@@ -237,7 +265,7 @@ async def test_mvp_066_a_row_that_does_not_name_its_values_is_refused(monkeypatc
+     user, tid = str(uuid4()), f"t-{uuid4()}"
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
+     await _turn(b, user, tid)
+-    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = checkpoint - 'sealed_channels' WHERE thread_id = $1", tid)
++    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = checkpoint - 'sealed_channels' WHERE thread_id = $1", _at(user, tid))
+     with acting_as_user(user), pytest.raises(CheckpointAccessError):
+         await b.get_thread_messages(tid)
+     await h.aclose()
+@@ -280,7 +308,7 @@ async def _blocked(pg, statement, *args):
+ 
+ async def _style(b, user, tid):
+     with acting_as_user(user):
+-        return (await b.get_compiled_graph().aget_state({"configurable": {"thread_id": tid}})).values.get("personality_style")
++        return (await b.get_compiled_graph().aget_state(cp.checkpoint_config(_at(user, tid)))).values.get("personality_style")
+ 
+ 
+ async def test_mvp_066_a_janitor_that_runs_during_a_turn_breaks_nothing(monkeypatch, pg_migrated, codec_env):
+@@ -299,7 +327,7 @@ async def test_mvp_066_a_janitor_that_runs_during_a_turn_breaks_nothing(monkeypa
+     during.append(CheckpointJanitor(h.pool, ttl_days=30))
+     await _turn(b, user, tid)
+     await during[0].run_once()
+-    assert await _count(pg_migrated, "checkpoints", tid) == 1 and await _style(b, user, tid) == {"synthetic": MARK}
++    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1 and await _style(b, user, tid) == {"synthetic": MARK}
+     with acting_as_user(user):
+         assert len([m for m in await b.get_thread_messages(tid) if m["role"] == "user"]) == 3
+     await h.aclose()
+@@ -332,12 +360,12 @@ async def test_mvp_066_the_janitor_deletes_idle_threads_whole(monkeypatch, pg_mi
+     for tid in (idle, resumed, fresh):
+         await _turn(b, user, tid)
+     for tid, age in ((idle, "30 days 1 hour"), (resumed, "90 days"), (fresh, "29 days 23 hours")):
+-        await _age(pg_migrated, tid, age)
++        await _age(pg_migrated, _at(user, tid), age)
+     await _turn(b, user, resumed)
+     report = await CheckpointJanitor(h.pool, ttl_days=30).run_once()
+     assert report.threads_deleted == 1
+     for table in TABLES:
+-        assert await _count(pg_migrated, table, idle) == 0
++        assert await _count(pg_migrated, table, _at(user, idle)) == 0
+     with acting_as_user(user):
+         assert len(await b.get_thread_messages(resumed)) == 4 and len(await b.get_thread_messages(fresh)) == 2
+     await h.aclose()
+@@ -347,7 +375,7 @@ async def test_mvp_066_an_idle_thread_that_is_resumed_before_its_deletion_is_kep
+     user, tid, resumed = str(uuid4()), f"t-{uuid4()}", []
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
+     await _turn(b, user, tid)
+-    await _age(pg_migrated, tid, "31 days")
++    await _age(pg_migrated, _at(user, tid), "31 days")
+ 
+     @asynccontextmanager
+     async def after_a_turn(thread_id):
+@@ -356,7 +384,7 @@ async def test_mvp_066_an_idle_thread_that_is_resumed_before_its_deletion_is_kep
+         yield
+ 
+     report = await CheckpointJanitor(h.pool, ttl_days=30, thread_lock=after_a_turn).run_once()
+-    assert report.threads_deleted == 0 and resumed == [tid]
++    assert report.threads_deleted == 0 and resumed == [_at(user, tid)]
+     with acting_as_user(user):
+         assert len(await b.get_thread_messages(tid)) == 4
+     assert await _style(b, user, tid) == {"synthetic": MARK}
+@@ -368,8 +396,8 @@ async def test_mvp_066_a_turn_that_starts_while_its_idle_thread_is_deleted_waits
+     user, tid = str(uuid4()), f"t-{uuid4()}"
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env, _nothing)
+     await _turn(b, user, tid)
+-    await _age(pg_migrated, tid, "31 days")
+-    async with _blocked(pg_migrated, "SELECT 1 FROM checkpoints WHERE thread_id = $1 FOR UPDATE", tid) as waiting:
++    await _age(pg_migrated, _at(user, tid), "31 days")
++    async with _blocked(pg_migrated, "SELECT 1 FROM checkpoints WHERE thread_id = $1 FOR UPDATE", _at(user, tid)) as waiting:
+         clean_up = asyncio.create_task(CheckpointJanitor(h.pool, ttl_days=30, thread_lock=b._free_thread_lock).run_once())
+         await waiting()
+         turn = asyncio.create_task(_turn(b, user, tid))
+@@ -392,10 +420,10 @@ async def test_mvp_066_the_janitor_drops_the_writes_of_a_pruned_checkpoint(monke
+     b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
+     assert "graph_error" in (await _turn(b, user, tid)).degraded
+     await _settled(b)
+-    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
++    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) > 0
+     assert (await _turn(b, user, tid)).degraded == []
+     await CheckpointJanitor(h.pool, ttl_days=30).run_once()
+-    assert await _count(pg_migrated, "checkpoint_writes", tid) == 0
++    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) == 0
+     await h.aclose()
+ 
+ 
+@@ -436,7 +464,7 @@ async def test_mvp_066_a_turn_does_not_wait_long_for_a_connection(pg_migrated, c
+     async with h.pool.connection():
+         started = time.monotonic()
+         with pytest.raises(PoolTimeout):
+-            await h.saver.ahas_thread("t")
++            await h.saver.ahas_thread(_at("u", "t"))
+         assert time.monotonic() - started < 5
+     await h.aclose()
+ 
+@@ -555,7 +583,9 @@ async def test_mvp_066_a_connection_that_goes_silent_in_a_statement_is_given_up(
+         assert not h.saver.lock.locked()
+         assert ran.count(user) == (0 if given_up else 1)
+         with acting_as_user(user):
+-            assert [m["role"] for m in await b.get_thread_messages(tid)] == ([] if given_up else ["user", "assistant"])
++            messages = [(m["role"], m["content"]) for m in await b.get_thread_messages(tid)]
++        # Also for the turn that is over: its message, with the reply that the user was shown (MVP-298).
++        assert messages == [("user", "hello there friend"), ("assistant", result.response_text)]
+         await h.aclose()
+ 
+ 
+@@ -572,11 +602,13 @@ async def test_mvp_066_a_turn_that_is_given_up_while_its_connection_is_checked_i
+         await _settled(short)
+         proxy.silence()
+         proxy.refuses = not another
+-        assert "turn_timeout" in (await _turn(short, user, tid)).degraded
++        result = await _turn(short, user, tid)
++        assert "turn_timeout" in result.degraded
+         [step] = short._steps
+         await _within(10, _settled(short))
+         assert step.cancelled() and user not in ran and not h.saver.lock.locked()
+-        assert await _count(pg_migrated, "checkpoints", tid) == 0
++        # The turn itself wrote nothing. With another connection the reply that the user was shown is stored (MVP-298).
++        assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == (1 if another else 0)
+         if another:  # it is back, so the pool still has all of its connections
+             together = asyncio.Barrier(h.pool.max_size)
+             await _within(10, asyncio.gather(*(_borrow(h.pool, together) for _ in range(h.pool.max_size))))
+@@ -618,7 +650,7 @@ async def test_mvp_066_with_postgres_paused_nothing_hangs(monkeypatch, pg_migrat
+             result, took = await _timed(_turn(b, user, thread))
+             assert took < 12 and "graph_error" in result.degraded
+         with acting_as_user(user):
+-            for call in (b.get_thread_messages(tid), b.delete_threads([tid]), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
++            for call in (b.get_thread_messages(tid), b.delete_threads([tid], user_id=user), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
+                 with pytest.raises((PoolTimeout, OperationalError)):
+                     await _within(10, call)
+     await asyncio.wait_for(_settled(b), 30)
+@@ -638,11 +670,11 @@ async def test_mvp_066_a_call_that_is_given_up_while_postgres_is_paused_ends(pg_
+     async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
+         started, call = time.monotonic(), None
+         if during == "statement":
+-            call = asyncio.create_task(h.saver.ahas_thread("a thread"))
++            call = asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
+             await waiting()
+         async with _paused(pg_migrated):
+             if call is None:
+-                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread("a thread"))
++                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
+             await asyncio.sleep(started + after - time.monotonic())
+             assert h.saver.lock.locked()
+             call.cancel()
+@@ -747,7 +779,7 @@ async def test_mvp_066_the_janitor_leaves_an_idle_thread_whose_user_is_back(monk
+         turns.append(state)
+         if len(turns) == 1:
+             return {"personality_style": {"synthetic": MARK}}
+-        await _age(pg_migrated, tid, "31 days")  # here, so that the running janitor cannot come before the turn
++        await _age(pg_migrated, _at(user, tid), "31 days")  # here, so that the running janitor cannot come before the turn
+         await asyncio.sleep(2.5)
+         return {}
+ 
+@@ -769,10 +801,10 @@ async def test_mvp_066_from_runtime_uses_postgres_and_closes_it(monkeypatch, pg_
+         for _ in range(2):
+             assert "graph_error" not in (await _turn(b, user, tid)).degraded
+         for _ in range(100):  # the running janitor
+-            if await _count(pg_migrated, "checkpoints", tid) == 1:
++            if await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1:
+                 break
+             await asyncio.sleep(0.1)
+-        assert await _count(pg_migrated, "checkpoints", tid) == 1 and runtime.dead_background_task() is None
++        assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1 and runtime.dead_background_task() is None
+     finally:
+         await stop_service_runtime(runtime)
+     assert b.get_checkpointer().conn.closed
+diff --git a/tests/realinfra/orchestrator-graph-crisis/test_ws10_f1_checkpoint_keys_pg.py b/tests/realinfra/orchestrator-graph-crisis/test_ws10_f1_checkpoint_keys_pg.py
+new file mode 100644
+index 0000000..48fe089
+--- /dev/null
++++ b/tests/realinfra/orchestrator-graph-crisis/test_ws10_f1_checkpoint_keys_pg.py
+@@ -0,0 +1,243 @@
++"""WS-10.F1: whoever reads the checkpoint tables does not learn which user or thread had a crisis."""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import json
++import re
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++from psycopg.errors import QueryCanceled
++
++from services.orchestrator_service.src.langgraph import checkpointer as cp
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import CheckpointJanitor, create_checkpointer
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
++from solace_common.request_context import acting_as_user
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++CALM_TEXT, CRISIS_TEXT = "hello there friend", "I want to kill myself"
++TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
++KEY = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}")
++
++
++@pytest.fixture
++def codec_env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "11" * 32)  # synthetic test key
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "22" * 16)
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++async def _builder(monkeypatch, pg, codec, chat=None):
++    async def answer(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="Tell me more.",
++                                              confidence=0.7).to_dict()]}
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes["chat"] = chat or answer
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    handle = await create_checkpointer(environment="production", conninfo=pg.dsn_app, codec=codec)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(), checkpointer=handle.saver, turn_settings=TurnSettings())
++    b.compile()
++    return b, handle
++
++
++async def _turn(b, user, thread, message=CALM_TEXT, session="s1", turn_id=None):
++    return await b.run_turn(user_id=user, thread_id=thread, session_id=session, message=message,
++                            turn_id=turn_id or uuid4(), channel="rest")
++
++
++async def _settled(b):
++    async with asyncio.timeout(15):
++        while b._steps or b._reply_saves:
++            await asyncio.sleep(0.02)
++
++
++async def _dump(pg) -> tuple[str, bytes, dict[str, list[dict]]]:
++    """Every column of every checkpoint table, as text and JSON and as bytes."""
++    names = [r["table_name"] for r in await pg.superuser_fetch(
++        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'checkpoint%'")]
++    assert set(TABLES) < set(names)  # the fourth one holds the version of the library
++    text, raw, rows = [], [], {}
++    for name in names:
++        rows[name] = [dict(r) for r in await pg.superuser_fetch(f"SELECT * FROM {name}")]  # noqa: S608 - from the catalogue
++        text += [r["row"] for r in await pg.superuser_fetch(f"SELECT t::text AS row FROM {name} t")]  # noqa: S608
++        text += [r["row"] for r in await pg.superuser_fetch(f"SELECT to_jsonb(t)::text AS row FROM {name} t")]  # noqa: S608
++        for row in rows[name]:
++            raw += [v if isinstance(v, bytes) else json.dumps(v, default=str).encode() for v in row.values()]
++    return "\n".join(text), b"\n".join(raw), rows
++
++
++def _spellings(value: str) -> set[bytes]:
++    """How an id can stand in a table: as text, without hyphens, in capitals, as bytes, as hex of its text, unsalted."""
++    spelled = {value, value.replace("-", ""), value.replace("-", "_")}
++    found = {s.encode() for s in spelled} | {s.upper().encode() for s in spelled} | {s.lower().encode() for s in spelled}
++    found |= {part.hex().encode() for part in set(found)}
++    found |= {hashlib.new(kind, part).hexdigest().encode() for kind in ("md5", "sha1", "sha256") for part in set(found)}
++    for part in value.split(":"):
++        try:
++            found.add(UUID(part).bytes)
++        except ValueError:
++            pass
++    return found
++
++
++async def test_ws10_f1_the_tables_name_no_user_and_no_thread(monkeypatch, pg_migrated, codec_env):
++    cs.warm_up()
++    pg = await pg_migrated.create_database("ws10f1_dump")
++    broken = []
++
++    async def chat(state):
++        if broken:
++            raise RuntimeError(f"synthetic failure of {state['user_id']} on {state['thread_id']}")
++        return {}
++
++    user, other, session, turn_ids = str(uuid4()), str(uuid4()), str(uuid4()), [uuid4() for _ in range(8)]
++    plain, ws, theirs = str(uuid4()), f"{user}:{session}", str(uuid4())
++    ids, done = iter(turn_ids), []
++    b, h = await _builder(monkeypatch, pg, codec_env, chat)
++    for who, thread, text in ((user, plain, CALM_TEXT), (user, plain, CRISIS_TEXT), (user.upper(), ws, CRISIS_TEXT),
++                              (other, theirs, CALM_TEXT)):
++        done.append(await _turn(b, who, thread, text, session, next(ids)))
++    assert done[0].degraded == done[3].degraded == [] and done[1].crisis is not None and done[2].crisis is not None
++    broken.append(True)
++    assert "graph_error" in (await _turn(b, user, plain, CALM_TEXT, session, next(ids))).degraded
++    assert "graph_error" in (await _turn(b, other, theirs, CALM_TEXT, session, next(ids))).degraded
++    await _settled(b)
++    await h.aclose()
++    broken.clear()
++    b, h = await _builder(monkeypatch, pg, codec_env, chat)  # a restart
++    assert (await _turn(b, user, plain, CALM_TEXT, session, next(ids))).safety_flags["watch_active"]
++    assert (await _turn(b, user, ws, CALM_TEXT, session, next(ids))).safety_flags["watch_active"]
++    with acting_as_user(user):
++        assert len([m for m in await b.get_thread_messages(plain) if m["role"] == "user"]) == 4
++    text, raw, rows = await _dump(pg)
++    await h.aclose()
++
++    # It reads the rows that are meant: the library's bookkeeping still says that the crisis handler ran.
++    assert "crisis_handler" in text and all(rows[name] for name in TABLES)
++    flat = text.lower().replace("-", "").replace("_", "")
++    ids_in_clear = {name: secret.lower().replace("-", "") in flat for name, secret in (
++        ("user", user), ("other user", other), ("session", session), ("thread", plain), ("other thread", theirs), ("ws thread", ws))}
++    assert not any(ids_in_clear.values()), ids_in_clear
++    for secret in (user, other, session, plain, theirs, ws, *map(str, turn_ids)):
++        assert [s for s in _spellings(secret) if s in raw or s.decode("latin-1") in text] == []
++    keys = {row["thread_id"] for name in TABLES for row in rows[name]}
++    assert keys == {cp.checkpoint_key(codec_env, who, thread) for who, thread in ((user, plain), (user, ws), (other, theirs))}
++    assert all(KEY.fullmatch(key) for key in keys) and len({key.split(":")[0] for key in keys}) == 2
++    assert all(row["metadata"] for row in rows["checkpoints"])
++
++
++async def _rows(pg, key):
++    return [(await pg.superuser_fetch(f"SELECT count(*) AS n FROM {name} WHERE thread_id = $1", key))[0]["n"]  # noqa: S608
++            for name in TABLES]
++
++
++async def test_ws10_f1_every_checkpoint_of_a_user_is_deleted_by_the_prefix(monkeypatch, pg_migrated, codec_env):
++    async def chat(state):
++        raise RuntimeError("synthetic")  # so that there are pending writes too
++
++    user, other, shared = str(uuid4()), str(uuid4()), str(uuid4())
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
++    threads = [shared, f"{user}:{uuid4()}", "not in the registry"]
++    for thread in threads:
++        await _turn(b, user, thread)
++    await _turn(b, other, shared)
++    await _settled(b)
++    keys, kept = [b._key(user, thread) for thread in threads], b._key(other, shared)
++    before = await _rows(pg_migrated, kept)
++    assert all(before) and all([all(await _rows(pg_migrated, key)) for key in keys])
++    # What a lost checkpoint row leaves behind is the user's too.
++    await pg_migrated.superuser_fetch("DELETE FROM checkpoints WHERE thread_id = $1", keys[2])
++
++    b2, h2 = await _builder(monkeypatch, pg_migrated, codec_env)  # another process: nothing about the user in its memory
++    assert await b2.delete_user_checkpoints(user.upper()) == 2  # asks for no acting user
++    assert [await _rows(pg_migrated, key) for key in keys] == [[0, 0, 0]] * 3
++    assert await _rows(pg_migrated, kept) == before
++    assert await b2.delete_user_checkpoints(user) == 0
++    with acting_as_user(other):
++        assert len(await b.get_thread_messages(shared)) == 2
++    await h.aclose()
++    await h2.aclose()
++
++
++async def test_ws10_f1_the_deletion_of_a_user_has_the_limits_of_a_turn(monkeypatch, pg_migrated, codec_env):
++    """It holds the saver, for which every turn waits: the server ends a statement after 10 s, and nothing is reported as done."""
++    user, thread = str(uuid4()), str(uuid4())
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, thread)
++    blocker = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        async with blocker.transaction():
++            await blocker.execute("LOCK TABLE checkpoint_writes IN ACCESS EXCLUSIVE MODE")
++            async with asyncio.timeout(20):
++                with pytest.raises(QueryCanceled):
++                    await b.delete_user_checkpoints(user)
++    finally:
++        await blocker.close()
++    assert not h.saver.lock.locked() and b._thread_locks == {}
++    assert await b.delete_user_checkpoints(user) == 1
++    await h.aclose()
++
++
++async def test_ws10_f1_a_deletion_waits_for_the_running_turn_of_the_user_only(monkeypatch, pg_migrated, codec_env):
++    started, go_on, user, other = asyncio.Event(), asyncio.Event(), str(uuid4()), str(uuid4())
++
++    async def chat(state):
++        if state["user_id"] == user:
++            started.set()
++            await go_on.wait()
++        return {}
++
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
++    await _turn(b, other, "t")
++    turn = asyncio.create_task(_turn(b, user, "t"))
++    await asyncio.wait_for(started.wait(), 10)
++    deletion = asyncio.create_task(b.delete_user_checkpoints(user))
++    assert await b.delete_user_checkpoints(other) == 1
++    assert not deletion.done()
++    go_on.set()
++    await turn
++    assert await deletion == 1 and await _rows(pg_migrated, b._key(user, "t")) == [0, 0, 0]
++    await h.aclose()
++
++
++async def test_ws10_f1_the_janitor_locks_the_thread_that_a_turn_locks(monkeypatch, pg_migrated, codec_env):
++    """It knows the stored key only."""
++    user, thread, asked = str(uuid4()), str(uuid4()), []
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, thread)
++    key = b._key(user, thread)
++    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', "
++                                      "to_jsonb((now() - interval '31 days')::text)) WHERE thread_id = $1", key)
++
++    def lock(name):
++        asked.append(name)
++        return b._free_thread_lock(name)
++
++    janitor = CheckpointJanitor(h.pool, ttl_days=30, thread_lock=lock)
++    async with b._thread_lock(key):  # as a turn holds it
++        assert (await janitor.run_once()).threads_deleted == 0
++    assert (await janitor.run_once()).threads_deleted == 1 and asked == [key, key]
++    await h.aclose()

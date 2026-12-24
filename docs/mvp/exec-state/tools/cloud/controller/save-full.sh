@@ -1,0 +1,8 @@
+#!/bin/bash
+# save-full.sh: one self-contained patch per worktree (docs/mvp/exec-state/wip/full/<worktree>.patch): everything in it, its local
+# commits too, as a diff against the newest commit that it shares with the pushed branch. No stack is needed to restore it.
+H=/home/user/Solace-AI; P=/tmp/claude-0/s/817651089420/scratchpad; W=$P/wt; F=$H/docs/mvp/exec-state/wip/full; mkdir -p "$F"
+X=(':!docs/mvp/exec-state/ledger' ':!docs/mvp/exec-state/briefs' ':!docs/mvp/exec-state/snapshots' ':!docs/mvp/exec-state/pending' ':!docs/mvp/exec-state/wip' ':!docs/mvp/exec-state/tools' ':!docs/mvp/exec-state/plan' ':!docs/mvp/exec-state/HANDOVER.md' ':!docs/mvp/*.md' ':!.venv')
+{ echo "# Self-contained patches, saved $(date -u +'%Y-%m-%d %H:%M') UTC"; echo; echo 'Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed.'; echo; echo "| Worktree | Base (on the pushed branch) | Lines |"; echo "|---|---|---|"
+for w in "$@"; do L=$W/$w; b=$(git -C "$L" merge-base HEAD origin/claude/sleepy-bell-1va8qc); I=$(mktemp -p "$P"); cp "$(git -C "$L" rev-parse --git-path index)" "$I"
+  GIT_INDEX_FILE=$I git -C "$L" add -A -- . "${X[@]}" 2>/dev/null; GIT_INDEX_FILE=$I git -C "$L" diff --cached --binary "$b" -- . "${X[@]}" > "$F/$w.patch"; rm -f "${I:?}"; echo "| $w | ${b:0:9} | $(wc -l < "$F/$w.patch") |"; done; } > "$F/README.md"

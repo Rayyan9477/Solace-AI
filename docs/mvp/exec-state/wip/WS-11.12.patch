@@ -1,16 +1,16 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.12-report.md b/docs/mvp/exec-state/reports/WS-11.12-report.md
 new file mode 100644
-index 0000000..6f60cf3
+index 0000000..6f2be54
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.12-report.md
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,90 @@
 +# WS-11.12: every user and assistant turn is written to memory (MVP-065)
 +
 +Trees `WS-11.12:base` (`18d0953b`) and `WS-11.12:head` in `snapshots.log`. No git writes. Status: DONE_WITH_CONCERNS.
 +
 +## What it does
 +- `MemoryTurnWriter(client).record_turn(...)` writes the user's message, then the reply, to `/session/message` with an on-behalf-of token. It never raises; each message that is not stored adds 1 to `solace_orchestrator_memory_write_failures_total` and logs role and error type only. `metadata` is `turn_id` and `thread_id`. Content is cut at 10000 characters; an empty text is skipped.
-+- REST (`/chat`): a background task after the response. A failed turn is written with the text the user was shown. Refused messages are not written.
++- REST (`/chat`): a background task starts the write after the response, in a tracked task that the request does not wait for (fix round 1). A failed turn is written with the text the user was shown. Refused messages are not written.
 +- WebSocket: one ordered background task per socket, so no frame waits. A socket that ends waits at most 2 s (after the screen of what the client left behind); the writes are not cancelled. A failing turn writes the user's message only.
 +- `main.py` makes `app.state.memory_writer` and registers the shutdown step `memory_writes` (up to 4 s, before the clients close).
 +- Contract files `tests/contracts/orchestrator__memory/{context,session_message}.json`; own manifest entry moved to `provider_verification`.
@@ -56,15 +56,44 @@ index 0000000..6f60cf3
 +- Messages that a client left behind on a socket get no turn, so memory never sees them (they are screened and paged as before).
 +
 +## Hand-offs
-+- WS-11.14: pass `writer` and `background` to `_answer` (or call `_memory_write`) for `/batch`, and run it sequentially for the order.
++- WS-11.14: `_answer` with `writer` and `background` starts one write per item, side by side. For the order of a batch, give the items one `_OrderedWrites` and `add` them after the response. In tests, use `with TestClient(app) as client` and `client.portal.call(api.finish_memory_writes)`.
 +- WS-17.17: verify the two contract files.
-+- Compose owner: one more shutdown step, `memory_writes`.
++- Compose owner: one more shutdown step, `memory_writes`, 4 s at most for both channels. The drain of the requests does not grow.
 +- Alert owner: no rule reads `solace_orchestrator_memory_write_failures_total`.
 +- Can be ticked: from WS-05.10 (entry moved), from WS-17.12 (assistant turns with obo, never system).
 +
 +## Not verified
 +- No full stack, Docker, Postgres or E2E. No start of the real `main.py` process (lifespan run with a fake runtime).
 +- The memory service of WS-17.14 (held) was not in this tree's probe.
++
++## Fix round 1
++All four findings are closed; none is disputed.
++
++| Finding | Change | RED | Mutants killed |
++|---|---|---|---|
++| CRITICAL-1 (stop), CRITICAL-2 (latency) | `api.py`: the background task only starts the write in `_memory_writes` (`_start_memory_write`) and does not wait. `finish_memory_writes` now covers REST too; the comment on the limits is corrected. | `test_mvp_065_a_hung_memory_holds_neither_the_rest_request_nor_a_stop`: TimeoutError on the old code (1 failed, 19 passed) | request awaits the write, request waits the 2 s drain, write untracked, stop cancels |
++| SPEC-1 | raw-ASGI `/chat` case: `reply`, `user`, `assistant`. The send is slow, so a write started too early shows. | missing test: passes on the old code, fails on the inline mutant | write inline, write started before the reply |
++| SPEC-2 | socket case with hung memory and a message left behind, for both ends: client gone, and foreign thread (4403) | missing test: passes on the old code, fails on the mutant | drain before the screen (both cases), no drain |
++
++- GREEN: the test file has 20 cases, all pass. "Stop does not wait" is still killed too. The other mutants of the first round were not run again; their assertions did not change.
++- Test setup: a TestClient ends its loop with the request, so `_post` keeps it open and waits for the tracked writes. The assertions are the same. `/chat` with no writer now goes through the same helper.
++- Real uvicorn, two middlewares, real client (8 s), memory hung:
++
++| | Before (reviewer) | After |
++|---|---|---|
++| Replies | 0.03 s, 0.02 s | 0.09 s, 0.07 s (loaded machine) |
++| uvicorn drain after the stop | 16.07 s | 0.16 s, with 2 tracked writes |
++| `finish_memory_writes` | nothing to wait for | 4.01 s, logs `tasks=2` |
++| Latency sum of the two requests | 32.04 s | 0.10 s |
++
++### Regression (load 20 to 25)
++- `tests/contracts` and `tests/alignment`: 108 passed, 6 xfailed. `tests/integration`: 429 passed.
++- `services/orchestrator_service/tests`: 7687 passed, 4 failed. All four are wall-clock cases of refused messages, which this task does not touch: 160 flood `[many_users]`, and in 297 the `[batch]` event loop, tiny messages, and `[30.0-CRITICAL]`.
++- Run again without the rest of the suite: `[batch]` passes, three still fail. With the base source of the three files, the same four fail (flood: the same TimeoutError). They are not seen green here; run them on a quiet machine.
++- Ruff: the test file is clean, `api.py` has the base's 8 findings.
++
++### Ruling (proposed)
++- The REST request does not wait for its write at all, instead of up to 2 s - it is the only choice that keeps the latency metric true - cost if wrong: the brief's test as written (a TestClient without `with`, and the log read at once) needs the wait of `_post`.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index 34e91b5..c68c08f 100644
 --- a/services/orchestrator_service/src/api.py

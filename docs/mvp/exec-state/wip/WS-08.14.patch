@@ -539,7 +539,7 @@ index 6c886c8..5d88b6b 100644
  
  
 diff --git a/services/user-service/src/auth.py b/services/user-service/src/auth.py
-index 657dd92..4cb28fb 100644
+index 657dd92..be86991 100644
 --- a/services/user-service/src/auth.py
 +++ b/services/user-service/src/auth.py
 @@ -12,7 +12,8 @@ from __future__ import annotations
@@ -569,7 +569,7 @@ index 657dd92..4cb28fb 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -103,6 +108,200 @@ class SessionConfig(BaseSettings):
+@@ -103,6 +108,193 @@ class SessionConfig(BaseSettings):
          return self
  
  
@@ -670,36 +670,28 @@ index 657dd92..4cb28fb 100644
 +    )
 +
 +
-+_open_rows: set[asyncio.Task[None]] = set()  # the event loop alone would not keep them alive
++# Only the wrong password that locks an account asks the counter, so its answer must not wait for one that hangs.
++LOCKOUT_CLAIM_TIMEOUT_SECONDS = 0.1
 +
 +
 +async def audit_wrong_password(
 +    user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID, *, action: str,
 +) -> None:
-+    """Write the row of a wrong password that was counted, and one more if the account is locked now. Never raises.
++    """Write the one row of a wrong password that was counted: ``AUTH_LOCKOUT`` if it locked the account. Never raises.
 +
 +    The caller has seen the account unlocked before it checked the password. ``guard`` picks one of the parallel wrong
-+    passwords that all see the same lock; without its answer each writes the row, because one too many is better than
-+    none.
++    passwords that all see the same lock; without its answer each is recorded as the lockout, because one too many is
++    better than none.
 +
-+    Returns once the first row is written. An unknown address has only that one, so a caller who had to wait for the
-+    second would learn that the account exists. The second is written right after it, by a task of its own.
++    A lockout has no row besides that of its wrong password. All rows wait for each other, so a second one would slow
++    this answer or the next, and an unknown address has none: a slow answer would tell that the account exists.
 +    """
-+    first = asyncio.Event()
-+
-+    async def write() -> None:
-+        try:
-+            await audit_login_refused("bad_password", action=action, user_id=user_id)
-+        finally:
-+            first.set()
-+        if await _is_new_lock(user_repository, guard, user_id):
-+            await audit_auth_event(
-+                AuditEventType.AUTH_LOCKOUT, outcome=AuditOutcome.DENIED, action=action, user_id=user_id)
-+
-+    rows = asyncio.create_task(write())
-+    _open_rows.add(rows)
-+    rows.add_done_callback(_open_rows.discard)
-+    await first.wait()
++    if await _is_new_lock(user_repository, guard, user_id):
++        await audit_auth_event(
++            AuditEventType.AUTH_LOCKOUT, outcome=AuditOutcome.FAILURE, action=action, user_id=user_id,
++            reason_code="bad_password")
++    else:
++        await audit_login_refused("bad_password", action=action, user_id=user_id)
 +
 +
 +async def _is_new_lock(user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID) -> bool:
@@ -714,7 +706,8 @@ index 657dd92..4cb28fb 100644
 +    if guard is None:
 +        return True
 +    try:
-+        return await guard.is_first_report(user_id, user.locked_until)
++        async with asyncio.timeout(LOCKOUT_CLAIM_TIMEOUT_SECONDS):
++            return await guard.is_first_report(user_id, user.locked_until)
 +    except Exception as e:
 +        logger.warning("lockout_claim_failed", user_id=str(user_id), error_type=type(e).__name__)
 +        return True
@@ -770,7 +763,7 @@ index 657dd92..4cb28fb 100644
  # --- Session Models ---
  
  
-@@ -271,6 +470,7 @@ class SessionManager(_AccessTokenRevocation):
+@@ -271,6 +463,7 @@ class SessionManager(_AccessTokenRevocation):
          ip_address: str | None = None,
          user_agent: str | None = None,
          device_info: dict[str, str] | None = None,
@@ -778,7 +771,7 @@ index 657dd92..4cb28fb 100644
      ) -> UserSession:
          """
          Create a new session for user.
-@@ -283,6 +483,7 @@ class SessionManager(_AccessTokenRevocation):
+@@ -283,6 +476,7 @@ class SessionManager(_AccessTokenRevocation):
              ip_address: Client IP address
              user_agent: Client user agent
              device_info: Additional device information
@@ -786,7 +779,7 @@ index 657dd92..4cb28fb 100644
  
          Returns:
              Created session
-@@ -299,6 +500,8 @@ class SessionManager(_AccessTokenRevocation):
+@@ -299,6 +493,8 @@ class SessionManager(_AccessTokenRevocation):
                  # Revoke oldest session
                  oldest_session_id = user_session_ids[0]
                  await self._revoke_session_internal(oldest_session_id)
@@ -795,7 +788,7 @@ index 657dd92..4cb28fb 100644
                  user_session_ids = self._user_sessions.get(user.user_id, [])
  
              # Create new session
-@@ -569,7 +772,9 @@ class RedisSessionManager(_AccessTokenRevocation):
+@@ -569,7 +765,9 @@ class RedisSessionManager(_AccessTokenRevocation):
          ip_address: str | None = None,
          user_agent: str | None = None,
          device_info: dict[str, str] | None = None,
@@ -805,7 +798,7 @@ index 657dd92..4cb28fb 100644
          session = UserSession(
              user_id=user.user_id,
              ip_address=ip_address,
-@@ -582,7 +787,8 @@ class RedisSessionManager(_AccessTokenRevocation):
+@@ -582,7 +780,8 @@ class RedisSessionManager(_AccessTokenRevocation):
              pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
              pipe.expire(user_key, self._index_ttl)
              await pipe.execute()
@@ -815,7 +808,7 @@ index 657dd92..4cb28fb 100644
          self._stats["sessions_created"] += 1
          logger.info("session_created", session_id=str(session.session_id), user_id=str(user.user_id))
          return session
-@@ -592,8 +798,8 @@ class RedisSessionManager(_AccessTokenRevocation):
+@@ -592,8 +791,8 @@ class RedisSessionManager(_AccessTokenRevocation):
          members = await self._redis.zrange(key, 0, -1, withscores=True)
          return [(UUID(sid.decode() if isinstance(sid, bytes) else sid), score) for sid, score in members]
  
@@ -826,7 +819,7 @@ index 657dd92..4cb28fb 100644
          listed = [sid for sid, _ in await self._listed_sessions(self._user_key(user_id))]
          records = await self._redis.mget([self._session_key(sid) for sid in listed])
          live = [sid for sid, record in zip(listed, records, strict=True) if record]
-@@ -601,18 +807,24 @@ class RedisSessionManager(_AccessTokenRevocation):
+@@ -601,18 +800,24 @@ class RedisSessionManager(_AccessTokenRevocation):
          over = [sid for sid in listed if sid not in kept]
          if not over:
              return
@@ -854,7 +847,7 @@ index 657dd92..4cb28fb 100644
          pipe.zrem(self._user_key(user_id), *(str(sid) for sid in session_ids))
          pipe.zadd(ended_key, {str(sid): now for sid in session_ids})
          pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
-@@ -985,7 +1197,8 @@ class StepUpGuard:
+@@ -985,7 +1190,8 @@ class StepUpGuard:
      """Ends a session in which the user's password was guessed wrong too often (MVP-229).
  
      It counts per session, not per account: whoever holds a stolen access token loses that session, and cannot lock the
@@ -864,7 +857,7 @@ index 657dd92..4cb28fb 100644
      """
  
      def __init__(
-@@ -1014,6 +1227,14 @@ class StepUpGuard:
+@@ -1014,6 +1220,14 @@ class StepUpGuard:
          with identity_backend("step_up_counter"):
              await self._counter.clear(self._key(session_id))
  
@@ -1253,10 +1246,10 @@ index 0d48f61..ba6aabb 100644
  
  def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
 diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
-index 7998037..c487d34 100644
+index 7998037..6cc07c1 100644
 --- a/services/user-service/tests/identity_testkit.py
 +++ b/services/user-service/tests/identity_testkit.py
-@@ -73,6 +73,42 @@ class RotationClock:
+@@ -73,6 +73,34 @@ class RotationClock:
          return self.now
  
  
@@ -1288,23 +1281,15 @@ index 7998037..c487d34 100644
 +                        lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
 +
 +
-+async def lockout_rows_written() -> None:
-+    """Wait for the rows that an answer does not wait for."""
-+    import src.auth as auth_module
-+
-+    while auth_module._open_rows:
-+        await asyncio.wait(set(auth_module._open_rows), timeout=20)
-+
-+
  def redis_sessions(client: Any) -> RedisSessionManager:
      return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
  
 diff --git a/services/user-service/tests/test_mvp_347_auth_audit_events.py b/services/user-service/tests/test_mvp_347_auth_audit_events.py
 new file mode 100644
-index 0000000..b11972f
+index 0000000..3672294
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_347_auth_audit_events.py
-@@ -0,0 +1,1231 @@
+@@ -0,0 +1,1241 @@
 +"""MVP-347: login, lockout, logout, refresh, revocation, password change, Google sign-in and deletion are audited."""
 +from __future__ import annotations
 +
@@ -1331,7 +1316,6 @@ index 0000000..b11972f
 +    google_round_trip,
 +    google_sign_in,
 +    install_audit_spy,
-+    lockout_rows_written,
 +    login,
 +    reauth_headers,
 +    redis_sessions,
@@ -1368,6 +1352,7 @@ index 0000000..b11972f
 +LINK = "/api/v1/auth/oauth/google/link"
 +WRONG = "Wrong-Horse-1"
 +NEW = "Another-Horse-7"
++LOCKOUT = (E.AUTH_LOCKOUT, O.FAILURE, "bad_password")  # the wrong password that locks
 +
 +
 +@pytest.fixture
@@ -1595,39 +1580,35 @@ index 0000000..b11972f
 +    assert seen == [1, 2, 3, 4, 5, 6]
 +
 +
-+@pytest.mark.parametrize("route", ["login", "link"])
-+async def test_mvp_347_no_refusal_waits_for_more_than_one_row(monkeypatch, route):
-+    """The wrong password that locks an account has a second row. Waiting for it too would tell that the account exists."""
-+    trail_is_up, begun, finished = asyncio.Event(), [], []
++@pytest.mark.parametrize("who", ["known", "unknown", "link"])
++async def test_mvp_347_no_wrong_password_waits_for_a_row_of_the_one_before(monkeypatch, who):
++    """The rows share one chain. One row more for an account that gets locked would slow the next answer, and only that
++    of an address that has an account."""
++    chain, ahead, answered = asyncio.Lock(), [], []
++    waiting = 0
 +
 +    async def audit(event_type, **kwargs):
-+        begun.append(event_type)
-+        if event_type is E.AUTH_LOCKOUT:
-+            await trail_is_up.wait()
-+        finished.append(event_type)
++        nonlocal waiting
++        ahead.append(waiting)
++        waiting += 1
++        async with chain:
++            await asyncio.sleep(0.4)  # longer than a password check
++        waiting -= 1
 +
 +    fake_codec(monkeypatch)
-+    monkeypatch.setattr(audit_runtime, "audit", audit)
 +    app, _state, _user = await _owner(linked=False)
-+    seen = []
-+    async with client_for(app) as plain, client_for(_watched(app, lambda: seen.append(len(finished)))) as c:
-+        codes = [_query(await google_round_trip(plain))["link_code"] for _ in range(5)] if route == "link" else []
-+        finished.clear()
-+
-+        async def wrong_password(attempt: int):
-+            if route == "link":
-+                return await c.post(LINK, json={"link_code": codes[attempt], "password": WRONG})
-+            return await c.post(LOGIN, json={"email": "owner@example.com", "password": WRONG})
-+
-+        for attempt in range(5):
-+            r = await asyncio.wait_for(wrong_password(attempt), 20)
++    async with client_for(app) as plain, client_for(_watched(app, lambda: answered.append((len(ahead), waiting)))) as c:
++        codes = [_query(await google_round_trip(plain))["link_code"] for _ in range(7)] if who == "link" else []
++        monkeypatch.setattr(audit_runtime, "audit", audit)
++        for attempt in range(7):
++            if who == "link":
++                r = await c.post(LINK, json={"link_code": codes[attempt], "password": WRONG})
++            else:
++                email = "owner@example.com" if who == "known" else "ghost@example.com"
++                r = await c.post(LOGIN, json={"email": email, "password": WRONG})
 +            assert _error(r) == (401, "INVALID_CREDENTIALS")
-+        assert begun[-1] is E.AUTH_LOCKOUT
-+        await c.post(LOGIN, json={"email": "ghost@example.com", "password": WRONG})
-+    assert seen == [1, 2, 3, 4, 5, 6] and E.AUTH_LOCKOUT not in finished
-+    trail_is_up.set()
-+    await asyncio.sleep(0)
-+    assert finished[-1] is E.AUTH_LOCKOUT  # later, but not lost
++    assert ahead == [0] * 7  # no row had to wait for another
++    assert answered == [(n, 0) for n in range(1, 8)]  # one row for each answer, and written before it
 +
 +
 +def test_mvp_347_the_interface_other_tasks_use():
@@ -1668,20 +1649,20 @@ index 0000000..b11972f
 +    assert _rows(spy)[1:] == [_failed("email_not_verified", O.DENIED), _failed("bad_password")]
 +
 +
-+async def test_mvp_347_only_the_failure_that_locks_writes_the_lockout(spy):
++async def test_mvp_347_the_failure_that_locks_writes_the_lockout_as_its_one_row(spy):
 +    app, state = build_identity_app()
 +    user = await seed_user(state)
 +    async with client_for(app) as c:
 +        for _ in range(6):
 +            await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
-+    assert _rows(spy) == [*[_failed("bad_password")] * 5, (E.AUTH_LOCKOUT, O.DENIED, None),
-+                          _failed("account_unavailable", O.DENIED)]
-+    assert spy.calls[5]["subject_user_id"] == str(user.user_id) and spy.calls[5]["action"] == f"POST {LOGIN}"
++    assert _rows(spy) == [*[_failed("bad_password")] * 4, LOCKOUT, _failed("account_unavailable", O.DENIED)]
++    assert spy.calls[4]["subject_user_id"] == str(user.user_id) and spy.calls[4]["action"] == f"POST {LOGIN}"
 +
 +
 +@pytest.mark.parametrize("guard", ["counts", "counts-in-redis", "is-down", "is-missing"])
 +async def test_mvp_347_a_lock_under_parallel_guessing_is_one_lockout(spy, monkeypatch, guard):
 +    """All of them see the lock at the end. Without the counter a row too many is better than none."""
++    monkeypatch.setattr(auth_module, "LOCKOUT_CLAIM_TIMEOUT_SECONDS", 20)  # a busy test machine is no outage
 +    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
 +    app, state = build_identity_app(failure_counter=RedisFailureCounter(redis) if guard == "counts-in-redis" else None)
 +    user = await seed_user(state)
@@ -1694,13 +1675,28 @@ index 0000000..b11972f
 +        for lock in (1, 2):
 +            answers = await asyncio.gather(*(c.post(LOGIN, json=body) for _ in range(12)))
 +            assert {r.status_code for r in answers} == {401}
-+            await lockout_rows_written()
-+            lockouts = _rows(spy).count((E.AUTH_LOCKOUT, O.DENIED, None))
++            lockouts = _rows(spy).count(LOCKOUT)
++            assert len(spy.calls) == 12 * lock
 +            assert lockouts == lock if guard.startswith("counts") else lockouts >= lock
 +            await _set(state, user, locked_until=datetime.now(UTC) - timedelta(seconds=1))  # the lock is over
 +    if guard == "counts-in-redis":  # one key per lock, for the lock and a minute
 +        lives = [await redis.ttl(key) for key in await redis.keys("lockout_seen:*")]
 +        assert len(lives) == 2 and all(0 < seconds <= 31 * 60 for seconds in lives)
++
++
++async def test_mvp_347_a_counter_that_hangs_delays_no_answer_and_no_lockout(spy, monkeypatch):
++    async def hangs(*args: Any) -> int:
++        return await asyncio.Event().wait()
++
++    app, state = build_identity_app()
++    await seed_user(state)
++    monkeypatch.setattr(state.failure_counter, "incr", hangs)
++    async with client_for(app) as c:
++        for _ in range(5):
++            r = await asyncio.wait_for(c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG}), 20)
++            assert _error(r) == (401, "INVALID_CREDENTIALS")
++    assert _rows(spy) == [*[_failed("bad_password")] * 4, LOCKOUT]
++    assert auth_module.LOCKOUT_CLAIM_TIMEOUT_SECONDS <= 0.1  # less than a password check, or the wait would show
 +
 +
 +async def test_mvp_347_a_lock_that_cannot_be_read_costs_only_its_row(spy, monkeypatch):
@@ -2398,8 +2394,7 @@ index 0000000..b11972f
 +    async with client_for(app) as c:
 +        for _ in range(6):
 +            assert (await _link(c, WRONG)).status_code == 401
-+    assert _of_link(spy) == [*[_failed("bad_password")] * 5, (E.AUTH_LOCKOUT, O.DENIED, None),
-+                             _failed("account_unavailable", O.DENIED)]
++    assert _of_link(spy) == [*[_failed("bad_password")] * 4, LOCKOUT, _failed("account_unavailable", O.DENIED)]
 +
 +
 +async def test_mvp_347_every_other_refusal_of_a_link_leaves_a_row(spy, monkeypatch):
@@ -2564,10 +2559,10 @@ index 8b7b43f..0ceefb1 100644
  
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 new file mode 100644
-index 0000000..62b3221
+index 0000000..07f951d
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,172 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 +MVP-347 on the migrated schema: a login writes an audit_events row with no PHI and the chain verifies.
 +
@@ -2595,7 +2590,6 @@ index 0000000..62b3221
 +    client_for,
 +    enable_google_oauth,
 +    google_sign_in,
-+    lockout_rows_written,
 +    login,
 +    reauth_headers,
 +    seed_user,
@@ -2681,10 +2675,9 @@ index 0000000..62b3221
 +        answers = await asyncio.gather(
 +            *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
 +        assert {r.status_code for r in answers} == {401}
-+    await lockout_rows_written()
 +    found = await rows()
-+    assert found_of(found, "auth_lockout") == [("denied", None)]
-+    assert len(found_of(found, "auth_login_failed")) == 1 + 8
++    assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
++    assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
 +    assert (await audit_runtime.verify_chain()).ok is True
 +
 +
@@ -2715,7 +2708,6 @@ index 0000000..62b3221
 +        await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
 +        for _ in range(5):
 +            await c.post(LOGIN, json={"email": email, "password": WRONG})
-+        await lockout_rows_written()
 +        await c.post(LOGIN, json={"email": email, "password": PASSWORD})
 +        deleted = await c.delete("/api/v1/users/me", headers=await reauth_headers(c, tokens))
 +        google = (await google_sign_in(c)).json()
@@ -2726,8 +2718,8 @@ index 0000000..62b3221
 +        ("auth_login_failed", "failure", "unknown_account"),
 +        ("auth_login_succeeded", "success", None),
 +        ("auth_token_refreshed", "success", None),
-+        *[("auth_login_failed", "failure", "bad_password")] * 5,
-+        ("auth_lockout", "denied", None),
++        *[("auth_login_failed", "failure", "bad_password")] * 4,
++        ("auth_lockout", "failure", "bad_password"),
 +        ("auth_login_failed", "denied", "account_unavailable"),
 +        ("account_deleted", "success", None),
 +        ("account_deleted", "success", None),
@@ -2736,8 +2728,8 @@ index 0000000..62b3221
 +    ]
 +    assert found[0]["actor_id"] == "anonymous" and found[0]["resource_id"].startswith("emailhash:")
 +    assert len(found[0]["resource_id"]) == 74
-+    assert {r["subject"] for r in found[1:12]} == {uid}
-+    by_service, by_route = found[10:12]
++    assert {r["subject"] for r in found[1:11]} == {uid}
++    by_service, by_route = found[9:11]
 +    assert (by_service["action"], by_route["action"]) == ("delete_user", "DELETE /api/v1/users/me")
 +    assert {r["details"]["erasure_request_id"] for r in (by_service, by_route)} == {deleted.json()["erasure_request_id"]}
 +    assert "@" not in repr(found) and "Pat Synthetic" not in repr(found) and "[REDACTED]" not in repr(found)

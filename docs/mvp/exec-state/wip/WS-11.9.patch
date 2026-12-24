@@ -716,10 +716,84 @@ index 5d4d844..b3dd18e 100644
  
  class TestHomeworkDTO:
 diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
-index 1c284ae..9d3b370 100644
+index 1c284ae..49bcce0 100644
 --- a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
 +++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
-@@ -209,14 +209,18 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
+@@ -24,6 +24,9 @@ from services.orchestrator_service.src.langgraph.state_schema import AgentResult
+ USER = "8a3f0d4e-0000-4000-8000-000000000001"
+ OTHER_USER = "8a3f0d4e-0000-4000-8000-000000000002"
+ SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
++THERAPY_SESSION = "7d2b9c1e-0000-4000-8000-000000000003"
++THERAPY_START = "/api/v1/therapy/sessions/start"
++THERAPY_PATHS = [THERAPY_START, f"/api/v1/therapy/sessions/{THERAPY_SESSION}/message"]
+ LONG = "I have been feeling very low and tired for weeks and I do not know why this keeps happening to me"
+ KEY = "synthetic-test-key-of-48-characters-0123456789ab"
+ _HTTPX_CLIENT = httpx.AsyncClient
+@@ -70,14 +73,21 @@ def _served(monkeypatch, handler):
+                         lambda *a, **k: _HTTPX_CLIENT(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+ 
+ 
++def _refuse(req, status):
++    """Every request is refused, except the start of a therapy session: without one, the user's message is never sent."""
++    if req.url.path == THERAPY_START:
++        return httpx.Response(201, json={"session_id": THERAPY_SESSION})
++    return httpx.Response(status, json={"detail": "refused"})
++
++
+ @pytest.fixture
+ def requests(monkeypatch):
+-    """The requests made; each is answered with 403, which no caller of these tests waits to repeat."""
++    """The requests made; each is refused with 403, which no caller of these tests waits to repeat."""
+     seen = []
+ 
+     def handler(req):
+         seen.append(req)
+-        return httpx.Response(403, json={"detail": "refused"})
++        return _refuse(req, 403)
+     _served(monkeypatch, handler)
+     return seen
+ 
+@@ -88,7 +98,7 @@ def wire(monkeypatch):
+ 
+     def handler(req):
+         seen.append(req)
+-        return httpx.Response(503, json={"detail": "unavailable"})
++        return _refuse(req, 503)
+     _served(monkeypatch, handler)
+ 
+     async def fake(target, *, on_behalf_of=None):
+@@ -115,6 +125,12 @@ def _claims(request):
+     return jwt.decode(token, KEY, algorithms=["HS256"], audience="solace-ai-api", issuer="solace-ai")
+ 
+ 
++def _assert_the_message_was_sent(target, requests):
++    """Therapy asks twice. A test that sees only the start says nothing about the request with the user's text."""
++    if target == "therapy-service":
++        assert [r.url.path for r in requests] == THERAPY_PATHS
++
++
+ def _fell_back(update):
+     [result] = update["agent_results"]
+     return result["metadata"].get("fallback_mode") is True
+@@ -127,7 +143,8 @@ async def test_mvp_021_calls_carry_an_obo_token(wire, caller, target):
+     await caller()(_state())
+     assert seen, "no request was made"
+     assert all(r.headers.get("Authorization") == f"Bearer obo-{target}" for r in seen)
+-    assert (target, USER) in calls
++    assert set(calls) == {(target, USER)}
++    _assert_the_message_was_sent(target, seen)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -176,6 +193,7 @@ async def test_mvp_021_one_caller_never_reuses_a_token_for_another_user(real_tok
+         requests.clear()
+         await run(_state(user=user, message=message))
+         assert requests, "no request was made"
++        _assert_the_message_was_sent(target, requests)
+         claims = [_claims(r) for r in requests]
+         assert {c["metadata"]["obo_sub"] for c in claims} == {user}
+         assert {c["sub"] for c in claims} == {"service:orchestrator-service"}
+@@ -209,14 +227,19 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
  @pytest.mark.parametrize("caller,target", CALLERS)
  @pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
  async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
@@ -728,13 +802,14 @@ index 1c284ae..9d3b370 100644
 +    # so it gets neither the client's id nor its UUID.
      await caller()(_state(session=raw))
      assert requests, "no request was made"
++    _assert_the_message_was_sent(target, requests)
      for request in requests:
 -        assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
          assert request.url.path.startswith("/api/v1/")
          if target == "therapy-service":
 -            assert request.url.path == f"/api/v1/therapy/sessions/{session_uuid(raw)}/message"
-+            assert request.url.path == "/api/v1/therapy/sessions/start"
-+            assert set(json.loads(request.content)) == {"user_id", "treatment_plan_id", "context"}
++            assert json.loads(request.content).get("session_id") == (
++                None if request.url.path == THERAPY_START else THERAPY_SESSION)
 +            assert raw not in request.content.decode() and str(session_uuid(raw)) not in request.content.decode()
 +        else:
 +            assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
@@ -743,16 +818,18 @@ index 1c284ae..9d3b370 100644
  @pytest.mark.asyncio
 diff --git a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
 new file mode 100644
-index 0000000..9b1bec9
+index 0000000..fbeb2d9
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,617 @@
 +"""MVP-078 / MVP-022 (therapy): start a session once per thread and speak the provider's schema. Synthetic data only."""
 +from __future__ import annotations
 +
 +import asyncio
++import gc
 +import json
 +import pathlib
++import weakref
 +from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 +
 +import httpx
@@ -760,7 +837,7 @@ index 0000000..9b1bec9
 +from jsonschema import Draft202012Validator
 +from structlog.testing import capture_logs
 +
-+from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime, provider_sessions
 +from services.orchestrator_service.src.agents.therapy_agent import (
 +    SessionPhase,
 +    TechniqueDTO,
@@ -835,11 +912,15 @@ index 0000000..9b1bec9
 +    def paths(self):
 +        return [r.url.path for r in self.log]
 +
++    @property
++    def tokens(self):
++        return {r.headers["Authorization"] for r in self.log}
++
 +
 +@pytest.fixture
 +def therapy(monkeypatch):
 +    async def headers(target, *, on_behalf_of=None):
-+        return {"Authorization": "Bearer obo", "X-Request-ID": "r", "X-Correlation-ID": "c", "X-Turn-ID": "t"}
++        return {"Authorization": f"Bearer {target} for {on_behalf_of}", "X-Request-ID": "r", "X-Correlation-ID": "c", "X-Turn-ID": "t"}
 +    monkeypatch.setattr(cl, "service_auth_headers", headers)
 +    return Provider()
 +
@@ -899,6 +980,7 @@ index 0000000..9b1bec9
 +    assert out["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": PLAN}
 +    assert out["safety_flags"] == {"risk_level": "ELEVATED", "categories": ["self_harm"], "signal_source": "therapy"}
 +    assert await _stored(reg) == SID
++    assert therapy.tokens == {f"Bearer therapy-service for {USER}"}
 +
 +
 +async def test_mvp_078_later_turns_reuse_the_session(therapy, reg):
@@ -921,6 +1003,7 @@ index 0000000..9b1bec9
 +    first, again = therapy.log[0], therapy.log[2]
 +    assert first.headers["Idempotency-Key"] == again.headers["Idempotency-Key"] == f"{TURN}:therapy:message"
 +    assert json.loads(again.content)["session_id"] == SID2
++    assert therapy.tokens == {f"Bearer therapy-service for {USER}"}
 +    assert _content(out) == TEXT
 +    assert out["active_treatment"]["therapy_session_id"] == SID2 == await _stored(reg)
 +
@@ -1146,7 +1229,7 @@ index 0000000..9b1bec9
 +# --- the thread registry -------------------------------------------------------------------------------------------
 +
 +class _BrokenRegistry(InMemoryThreadRegistry):
-+    """``read`` and ``write`` say what the database does: work, fail or hang."""
++    """``read`` and ``write`` say what the database does: work, fail, hang, or also hang while a cancelled call cleans up."""
 +
 +    def __init__(self, read="works", write="works"):
 +        super().__init__()
@@ -1155,6 +1238,12 @@ index 0000000..9b1bec9
 +    async def _behave(self, how):
 +        if how == "hangs":
 +            await asyncio.sleep(3600)
++        if how == "clings":
++            try:
++                await asyncio.sleep(3600)
++            except asyncio.CancelledError:
++                await asyncio.sleep(60)
++                raise
 +        if how == "fails":
 +            raise ConnectionError("secret dsn")
 +
@@ -1167,7 +1256,9 @@ index 0000000..9b1bec9
 +        await super().set_provider_session(*args, **kwargs)
 +
 +
-+@pytest.mark.parametrize("read,write", [("fails", "fails"), ("hangs", "hangs"), ("works", "fails"), ("works", "hangs")])
++@pytest.mark.parametrize("read,write", [
++    ("fails", "fails"), ("hangs", "hangs"), ("works", "fails"), ("works", "hangs"),
++    ("clings", "works"), ("works", "clings"), ("clings", "clings")])
 +def test_mvp_078_a_database_that_is_down_does_not_cost_the_reply(therapy, in_virtual_time, read, write):
 +    broken = _BrokenRegistry(read, write)
 +    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=broken)
@@ -1176,6 +1267,96 @@ index 0000000..9b1bec9
 +    assert _content(out) == TEXT and out["active_treatment"]["therapy_session_id"] == SID
 +    assert seconds <= 2.0 and "secret dsn" not in str(logs)
 +    assert any(e["log_level"] == "error" for e in logs)
++
++
++class _SilentRegistry(InMemoryThreadRegistry):
++    """Its calls wait for ever. A cancelled one cleans up until ``answer`` comes, which only the call itself refers to."""
++
++    def __init__(self, error=None):
++        super().__init__()
++        self.events, self.answer, self._error = [], None, error
++        self.test_is_over = False  # a call that is still there then ends at once, or the loop could not close
++
++    async def _wait(self):
++        self.events.append("asked")
++        try:
++            await asyncio.sleep(3600)
++        except asyncio.CancelledError:
++            if self.test_is_over:
++                raise
++            self.events.append("cancelled")
++            answer = asyncio.get_running_loop().create_future()
++            self.answer = weakref.ref(answer)
++            await answer
++            self.events.append("cleaned up")
++            if self._error:
++                raise self._error from None
++            raise
++
++    async def get_binding(self, thread_id, user_id):
++        await self._wait()
++
++    async def set_provider_session(self, *args, **kwargs):
++        await self._wait()
++
++
++def _run(in_virtual_time, work, silent):
++    async def ended():
++        try:
++            await work()
++        finally:
++            silent.test_is_over = True
++    in_virtual_time(ended)
++
++
++_REGISTRY_CALLS = [
++    pytest.param(lambda: provider_sessions.thread_binding(_state()), id="read"),
++    pytest.param(lambda: provider_sessions.store_provider_session(_state(), "diagnosis", UUID(SID), diagnosis_turns=1), id="write"),
++]
++
++
++@pytest.mark.parametrize("error", [None, ConnectionError("secret dsn")], ids=["cancelled", "fails-late"])
++@pytest.mark.parametrize("call", _REGISTRY_CALLS)
++def test_mvp_078_a_registry_call_that_is_given_up_cleans_up_behind_the_turn(in_virtual_time, call, error):
++    # asyncio refers to a running task only weakly, and logs the text of an error that nobody fetched.
++    silent, reported = _SilentRegistry(error), []
++    configure_agent_runtime(clients=ServiceClientFactory(), threads=silent)
++
++    async def work():
++        loop = asyncio.get_running_loop()
++        loop.set_exception_handler(lambda _loop, context: reported.append(context))
++        started = loop.time()
++        async with asyncio.timeout(30):  # so that a call that waits for the clean-up fails and does not hang
++            assert await call() is None
++        assert loop.time() - started == pytest.approx(provider_sessions.REGISTRY_SECONDS)
++        await asyncio.sleep(0)
++        assert silent.events == ["asked", "cancelled"]
++        gc.collect()
++        assert silent.answer() is not None, "the call was lost in the middle of its clean-up"
++        silent.answer().set_result(None)
++        await asyncio.sleep(0.1)
++        gc.collect()
++
++    _run(in_virtual_time, work, silent)
++    assert silent.events == ["asked", "cancelled", "cleaned up"]
++    assert reported == [] and not provider_sessions._registry_calls
++
++
++@pytest.mark.parametrize("call", _REGISTRY_CALLS)
++def test_mvp_078_a_cancelled_turn_cancels_its_registry_call(in_virtual_time, call):
++    silent = _SilentRegistry()
++    configure_agent_runtime(clients=ServiceClientFactory(), threads=silent)
++
++    async def work():
++        turn = asyncio.create_task(call())
++        await asyncio.sleep(0.1)
++        turn.cancel()
++        done, _ = await asyncio.wait({turn}, timeout=30)
++        assert done and turn.cancelled()
++        await asyncio.sleep(0)
++        assert silent.events == ["asked", "cancelled"]
++
++    _run(in_virtual_time, work, silent)
 +
 +
 +@pytest.mark.parametrize("threads", [None, _BrokenRegistry("fails")], ids=["no-registry", "registry-down"])
@@ -1259,7 +1440,7 @@ index 0000000..9b1bec9
 +    if name == "message.json":
 +        assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
-index e4c33be..6529954 100644
+index e4c33be..90769e5 100644
 --- a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
 +++ b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
 @@ -69,6 +69,12 @@ async def _hang(_req):
@@ -1308,7 +1489,22 @@ index e4c33be..6529954 100644
      (diagnosis_agent.diagnosis_agent_node, diagnosis_agent.DiagnosisServiceClient, "assess"),
      (personality_agent.personality_agent_node, personality_agent.PersonalityServiceClient, "detect_personality"),
      (assessment_agent.assessment_agent_node, assessment_agent.AssessmentServiceClient, "assess"),
-@@ -458,7 +464,7 @@ def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch,
+@@ -444,10 +450,12 @@ def _turn(monkeypatch, in_virtual_time, message, *, supervisor_llm=None, chat_ll
+ def test_mvp_165_a_progress_update_with_a_hung_therapy_service_gets_the_other_replies(
+         monkeypatch, in_virtual_time, calm_screen, message, shown):
+     def handler(req):
+-        return _hang(req) if req.url.path.startswith("/api/v1/therapy") else httpx.Response(503)
++        if req.url.path.startswith("/api/v1/therapy"):
++            return _session_started(req) or _hang(req)
++        return httpx.Response(503)
+     seen, _ = _served(monkeypatch, handler)
+     result, seconds = _turn(monkeypatch, in_virtual_time, message)
+-    assert any(r.url.path.startswith("/api/v1/therapy") for r in seen), "therapy was not asked"
++    assert any(r.url.path.startswith("/api/v1/therapy") and r.url.path.endswith("/message") for r in seen), "therapy was not asked"
+     assert gb.TURN_TIMEOUT not in result.degraded and result.response_text != gb.SAFE_FALLBACK_TEXT
+     assert shown in result.agents and "therapy" not in result.agents
+     assert seconds < 12
+@@ -458,7 +466,7 @@ def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch,
      # chat agent's LLM (10 s) and an agent that uses its whole node limit (10 s).
      async def restarts(*args, **kwargs):
          await asyncio.sleep(3600)
@@ -1317,6 +1513,56 @@ index e4c33be..6529954 100644
      seen, _ = _served(monkeypatch, _hang)
      supervisor_llm, chat_llm = _HungLLM(), _HungLLM()
      safety = crisis_screen.SafetyCheckClient(
+@@ -484,7 +492,7 @@ def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch,
+ ], ids=["therapy", "diagnosis", "personality", "assessment"])
+ @pytest.mark.parametrize("value", ["hunter2", "false"], ids=["invalid", "no_fallback"])
+ async def test_mvp_159_an_agent_node_never_fails_the_graph(monkeypatch, node, name, value):
+-    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503, json={"detail": "swordfish"}))
++    seen, _ = _served(monkeypatch, lambda req: _session_started(req) or httpx.Response(503, json={"detail": "swordfish"}))
+     monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_FALLBACK_ON_SERVICE_ERROR", value)
+     with capture_logs() as logs:
+         update = await node(_state())
+@@ -498,7 +506,8 @@ async def test_mvp_159_an_agent_node_never_fails_the_graph(monkeypatch, node, na
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("node", NODES)
+ async def test_mvp_159_the_log_names_the_kind_of_a_failure_and_never_its_text(monkeypatch, node):
+-    _served(monkeypatch, _raising(httpx.ConnectError(f"hunter2 {LONG}")))
++    refused = _raising(httpx.ConnectError(f"hunter2 {LONG}"))
++    _served(monkeypatch, lambda req: _session_started(req) or refused(req))
+     with capture_logs() as logs:
+         assert _fell_back(await node(_state()))
+     [call] = [e for e in logs if e["event"] == "agent_call_failed"]
+diff --git a/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+index 52b3a8a..0fe8db3 100644
+--- a/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
++++ b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+@@ -22,6 +22,7 @@ from solace_security.auth import AuthSettings
+ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+ 
+ USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THERAPY_SESSION = "7d2b9c1e-0000-4000-8000-000000000003"
+ BASE = "/api/v1/orchestrator"
+ IDS = ("request_id", "correlation_id", "turn_id")
+ 
+@@ -129,6 +130,8 @@ async def test_mvp_356_every_hop_of_a_turn_has_the_three_ids(monkeypatch, calm_s
+ 
+     def handler(req):
+         hops[req.url.path] = req.headers
++        if req.url.path == "/api/v1/therapy/sessions/start":  # without a session, therapy never sends the message
++            return httpx.Response(201, json={"session_id": THERAPY_SESSION})
+         return httpx.Response(503)
+     real = httpx.AsyncClient
+     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+@@ -142,7 +145,8 @@ async def test_mvp_356_every_hop_of_a_turn_has_the_three_ids(monkeypatch, calm_s
+     with structlog.contextvars.bound_contextvars(request_id="req-1", correlation_id="corr-1", turn_id="turn-of-the-client"):
+         await builder.run_turn(user_id=USER, thread_id="t", session_id="s1", turn_id=turn, channel="rest",
+                                message="I've been getting better since last week")
+-    assert {"/api/v1/memory/context", "/api/v1/personality/style"} <= set(hops)
++    assert {"/api/v1/memory/context", "/api/v1/personality/style",
++            f"/api/v1/therapy/sessions/{THERAPY_SESSION}/message"} <= set(hops)
+     assert any(path.startswith("/api/v1/therapy/sessions/") for path in hops)
+     for headers in hops.values():
+         assert (headers["X-Request-ID"], headers["X-Correlation-ID"], headers["X-Turn-ID"]) == ("req-1", "corr-1", str(turn))
 diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
 index 8b78196..f026844 100644
 --- a/tests/contracts/expected_failures.yaml

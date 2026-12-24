@@ -1,0 +1,170 @@
+diff --git a/services/memory_service/tests/conftest.py b/services/memory_service/tests/conftest.py
+index d38a776..3515a90 100644
+--- a/services/memory_service/tests/conftest.py
++++ b/services/memory_service/tests/conftest.py
+@@ -5,7 +5,7 @@
+ repository can be exercised without a real Postgres.
+ 
+ ``memory_service_inmem`` is a real ``MemoryService`` with no stores, and ``memory_api`` serves
+-it over HTTP to a chosen principal.
++it over HTTP to a chosen principal; ``obo_headers`` signs real on-behalf-of tokens (WS-17.17, WS-17.18).
+ 
+ ``fake_codec`` stands in for the PHI codec: reversible, and bound to field and owner like the real one.
+ """
+@@ -21,12 +21,16 @@ import pytest
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ 
++import solace_security.middleware as security_middleware
+ from services.memory_service.src.api import router
+ from services.memory_service.src.domain.models import MemoryServiceSettings
+ from services.memory_service.src.domain.service import MemoryService
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+-from solace_security.auth import TokenType
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
+ from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++_OBO_SECRET = "synthetic-contract-test-secret-0123456789abcdef"
+ 
+ 
+ class FakeCodec:
+@@ -138,3 +142,22 @@ def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]
+         return TestClient(app)
+ 
+     return _client
++
++
++@pytest.fixture
++def obo_headers(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], dict[str, str]]:
++    """``obo_headers(user_id)``: the orchestrator's token for that user, checked by the real auth path (IF-04).
++
++    Therapy forwards the same token (D-03), so it serves both consumers.
++    """
++    auth = AuthSettings(secret_key=_OBO_SECRET)
++    manager = JWTManager(auth, token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
++    tokens = ServiceTokenManager(auth, ServiceAuthSettings(service_name="orchestrator-service"))
++
++    def _headers(user_id: str) -> dict[str, str]:
++        credentials = tokens.create_service_token(
++            "orchestrator-service", target_service="memory-service", on_behalf_of=user_id)
++        return {"Authorization": f"Bearer {credentials.token}"}
++
++    return _headers
+diff --git a/services/memory_service/tests/test_mvp_065_contract_orchestrator_memory.py b/services/memory_service/tests/test_mvp_065_contract_orchestrator_memory.py
+new file mode 100644
+index 0000000..c098b1e
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_065_contract_orchestrator_memory.py
+@@ -0,0 +1,53 @@
++"""IF-11/IF-20 provider side of WS-11.12: memory honours orchestrator__memory with obo tokens (WS-17.17).
++
++Synthetic data only.
++"""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from uuid import NAMESPACE_URL, UUID, uuid5
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.memory_service.src.api import router
++from solace_testing.contracts import verify_provider
++
++pytestmark = pytest.mark.contract
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "orchestrator__memory"
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++
++
++def _app(memory_service_inmem) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/memory")
++    app.state.memory_service = memory_service_inmem
++    return app
++
++
++def test_mvp_065_memory_satisfies_the_orchestrator_contracts(memory_service_inmem, obo_headers) -> None:
++    contracts = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted(CONTRACTS.glob("*.json"))}
++    assert {"context.json", "session_message.json"} <= set(contracts), f"WS-11.12 contract files missing in {CONTRACTS}"
++    owners = {c["request"]["body_example"]["user_id"] for c in contracts.values()}
++    assert len(owners) == 1, "one token serves the whole directory"
++    headers = obo_headers(owners.pop())  # verify_provider passes the consumer's name, not the interaction
++    results = verify_provider(_app(memory_service_inmem), CONTRACTS, auth_headers=lambda _consumer: headers)
++    assert len(results) == len(contracts)
++
++
++def test_mvp_065_a_uuid5_client_session_id_is_accepted_without_session_start(
++    memory_service_inmem, obo_headers
++) -> None:
++    session_id = str(uuid5(NAMESPACE_URL, "solace:session:s1"))  # IF-06 session_uuid("s1")
++    client = TestClient(_app(memory_service_inmem))
++    headers = obo_headers(USER)
++    for role, content in (("user", "synthetic hello there"), ("assistant", "synthetic reply")):
++        response = client.post("/api/v1/memory/session/message", headers=headers, json={
++            "user_id": USER, "session_id": session_id, "role": role, "content": content,
++            "metadata": {"turn_id": "00000000-0000-4000-e000-000000000001", "thread_id": "t-1"}})
++        assert response.status_code == 201, response.text
++        assert response.json()["session_id"] == session_id
++    stored = memory_service_inmem._tier_3_session[UUID(USER)]
++    assert [r.content for r in stored if str(r.session_id) == session_id] == ["synthetic hello there", "synthetic reply"]
+diff --git a/services/memory_service/tests/test_mvp_if11_memory_provider_contract.py b/services/memory_service/tests/test_mvp_if11_memory_provider_contract.py
+new file mode 100644
+index 0000000..82374ac
+--- /dev/null
++++ b/services/memory_service/tests/test_mvp_if11_memory_provider_contract.py
+@@ -0,0 +1,30 @@
++"""IF-11/IF-20: memory honours the therapy contracts with forwarded obo tokens (WS-17.18).
++
++Synthetic data only.
++"""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++from fastapi import FastAPI
++
++from services.memory_service.src.api import router
++from solace_testing.contracts import verify_provider
++
++pytestmark = pytest.mark.contract
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "therapy__memory"
++
++
++def test_if11_memory_satisfies_the_therapy_contracts(memory_service_inmem, obo_headers) -> None:
++    files = sorted(CONTRACTS.glob("*.json"))
++    assert files, f"no contract files in {CONTRACTS}"
++    owners = {json.loads(p.read_text(encoding="utf-8"))["request"]["body_example"]["user_id"] for p in files}
++    assert len(owners) == 1, "one token serves the whole directory"
++    headers = obo_headers(owners.pop())  # verify_provider passes the consumer's name, not the interaction
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/memory")
++    app.state.memory_service = memory_service_inmem
++    results = verify_provider(app, CONTRACTS, auth_headers=lambda _consumer: headers)
++    assert len(results) == len(files)
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index dd0d9b1..569e05c 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -21,16 +21,6 @@ entries:
+     cause: '^AssertionError: no contract file in orchestrator__personality'
+     target_wave: 2
+     reason: "MVP-357: WS-11.11 writes the contract files (then move the entry to provider_verification); WS-18.8 verifies them and removes the entry"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
+-    expected_failing_hop: provider_verification
+-    cause: '^AssertionError: no memory test verifies orchestrator__memory'
+-    target_wave: 2
+-    reason: "MVP-357: WS-17.17 verifies the contract files of WS-11.12 and removes the entry"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[therapy-memory]"
+-    expected_failing_hop: provider_verification
+-    cause: '^AssertionError: no memory test verifies therapy__memory'
+-    target_wave: 2
+-    reason: "MVP-357: WS-17.18 verifies the pair in the memory suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
+     expected_failing_hop: provider_verification
+     cause: '^AssertionError: no orchestrator test verifies client__orchestrator'

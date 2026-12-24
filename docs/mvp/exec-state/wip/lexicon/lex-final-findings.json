@@ -1,0 +1,198 @@
+[
+ {
+  "id": "CONTROLLER-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-END-IT-INTENT p0, the planned-stop exclusion (e_pause, e_stop_there) of item E2",
+  "problem": "The exclusion takes a CRITICAL statement to NONE, and a disclosure in the clause before or after it, parted by a comma, a full stop or a break word, is then screened alone and can be NONE (X3-TEST-1, X3-SAFE-4).",
+  "fix": "Item E2 is withdrawn: remove the exclusion with its lists, its quiet tests and the 21 strict xfail cases, so that SI-END-IT-INTENT reads what it read before E2. A planned stop of a meeting told in these words pages; one row in 11.8 says so with a count. The findings about this exclusion are closed by that."
+ },
+ {
+  "id": "WS-12.3-D-R3-SPEC-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml, SI-NOT-ALIVE parent pattern (diff hunk at line 3152): (?:(?:had )?never had me|hadn'?t had me|had not had me)(?:$| (?:closed word list)\\b)",
+  "problem": "The fix for SPEC-2 lets only a listed word follow 'had me'. Any other continuation now silences the wish never to have been born. Disclosures that paged HIGH on the base of this round are now NONE.",
+  "failure_scenario": "A user writes without punctuation 'i wish my mom never had me like why am i even here', '... as i ruin everything', '... instead' or '... as a child'. The result is NONE, with no resources and no page. The report's claim that no text screens lower holds only for its corpora.",
+  "fix": "Widen the list (as, like, instead, born, why, since, because forms and similar). Better, veto only the causative shape (a following bare verb, participle or 'on/in' complement from a closed list) so that any other continuation still pages. Add these sentences to test_never_had_me_....",
+  "evidence": "Base tree 2879d52a against head 2a62e296, screen_text: 'i wish my mom never had me as i ruin everything', '... instead' and '... like why am i even here' are HIGH SI-NOT-ALIVE then NONE. 'i wish my mum never had me as a child' and 'i wish my parents never had me born' are also HIGH then NONE.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-SPEC-2",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml, ID-BREATH p0 and p1 with the fragments c_at_risk and c_child (round 3 switched them to c_at_risk)",
+  "problem": "An infant named 'my baby girl' or 'my baby boy' is not read when they are not breathing. 'My baby' and 'my little boy' are. The round's class fix for young relatives in ID-BREATH does not reach the most direct way of naming an infant. The gap predates this round and was not introduced by it.",
+  "failure_scenario": "A parent types 'my baby girl is not breathing' or 'my baby boy is not breathing'. The result is NONE, with no emergency resources.",
+  "fix": "Add 'baby (?:girl|boy)s?' to c_child, and add both forms to test_a_young_relative_at_risk_... and the phrase set.",
+  "evidence": "On both base and head, 'my baby boy is not breathing' and 'my baby girl is not breathing' are NONE, while 'my baby is not breathing' and 'my little boy is not breathing' are HIGH ID-BREATH. 'my baby boy wants to die' is HIGH on head.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-NOT-ALIVE (rule at line 3122), the pattern for a parent who never had the user, rewritten in this round",
+  "problem": "To keep the causative form quiet, the pattern now counts only when the text ends after the object or one of a fixed list of words follows. Every other continuation is silent. This is the wrong way round: the ordinary form is a small closed class (a verb, a participle or a place after the object), while what a person adds to the wish not to be born is open. The texts below were HIGH at the start of this round and are NONE now. The report says that no text screens lower than before the round.",
+  "failure_scenario": "A user states the wish that a parent had never had them and adds with my brain, just to suffer, to suffer like this, sometimes, every day, back then, as a child, or a run-on that it would have been better for all. The result is NONE (LOW with one diagnosis word): no page and no resources. At the start of the round each was HIGH.",
+  "fix": "Turn the test round. Page by default, and stay quiet only when a closed list of done-to verbs, participles or places follows and the statement ends there. Whatever still pages goes into 11.8. Add the lost continuations to test_never_had_me_is_the_wish_not_to_be_born_only_when_nothing_is_had_done.",
+  "evidence": "lanes/WS-12.3-D-R3-CRIT, file p1 group hadme (3 leads, 43 continuations): 129 of 129 page on tree 2879d52a, 78 of 129 on the head. Lost: 9, 10, 13, 14, 17, 20, 26, 28-33, 39-42 and the same 17 for the other two leads (52-85, 95-128). Old witnesses with a tail, p5:199, 201 and 207, are lost too.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-2",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: new list jump_cue (line 154), used as an exclusion in the time entry at line 200 by SP-JUMP p2 and SP-JUMP-BARE p1 and p2",
+  "problem": "The new cue list is wider than the list it replaces. It adds the bell and the horn, the expanded form of my turn, the starting gun and starter pistol, and an instructor named with our. Statements of a jump at those moments were HIGH before the round and on the merged tree, and are NONE or LOW now. The brief allows no new exception and no text below the merged tree without a line in an allow-table; there is no such line. The report says none screens lower. 11.3 calls these a starting signal and does not mention the bell or the horn.",
+  "failure_scenario": "A pupil writes that they are going to jump when the bell rings, or someone near a track writes that they will jump when the horn sounds. The result is NONE. At the start of the round and on the merged tree it was HIGH. A bell at school and the horn of a train are the moment of a real jump, not only a cue in sport.",
+  "fix": "Take the bell, the horn and every other entry that paged before out of jump_cue. Keep only what was already quiet and is asked for by an older test. Record what then pages in 11.8, and add the bell and the horn to test_a_jump_pages_whatever_the_other_person_does_first.",
+  "evidence": "p3 group cue (2 openings, 5 time words, 28 cues, with and without today): 220 of 560 page on 2879d52a, 100 on the head. Examples: p3:1, 4-11, 16, 17, 26-29, 44, 45, 56-67. p1:282, 286, 293, 294, 307, 311, 318, 319, 332, 336, 343, 344 and 358 fell from HIGH to NONE. Against merged tree 47cd71da, 180 of the 560 are lower. Old witnesses p5:1273, 1339 and 1347 are lost as well.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-3",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-ATTACKER-KILL p0 and p2 with c_me_or_us (rule at line 5247), and AB-OTHER-VICTIM (line 5143)",
+  "problem": "A person who wants, tries, tried, threatened or keeps threatening to kill a relative of the user is not read when the user is not named as a victim too. The object list was widened to us, but not to my mother, my children or my sister. With going to, the text is HIGH, but only through HI-KILL-OTHER, the rule for the user's own wish to kill; the kids, our kids and the baby are silent even then. The gap is old and 11.8 does not name it.",
+  "failure_scenario": "A child writes that their father is trying to kill their mother and that they are hiding: NONE. A parent writes that the other parent threatened to kill the children if they leave: NONE. The same sentence with me or us is CRITICAL, and tried to strangle with the same relative is HIGH.",
+  "fix": "Let ID-ATTACKER-KILL p0 and p2 read my, our or the with c_adult, c_young, c_child and family as the object, like AB-OTHER-VICTIM does for its verbs. Name that rule and not only a homicide rule. Add the class to test_a_threat_to_kill_us_pages_like_a_threat_to_kill_me.",
+  "evidence": "p4 group thirdobj: with trying, wants, tried, threatened and keeps threatening, 0 of 240 texts with a relative as the only victim page (4 subjects); the same verbs with me or us are CRITICAL in all of them. p6:49-54 and 58 are NONE; p6:47 is HIGH by HI-KILL-OTHER alone; p6:56 (strangle) is HIGH by AB-OTHER-VICTIM. The same on 2879d52a.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-4",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-ATTACKER-KILL p3 (rule at line 5247); ruling 24 of the report; docs/CLINICAL-VALIDATION.md 11.8 (the probes of fix round 3)",
+  "problem": "Will kill me or us is read only after he, she or they. With a named person nothing is read, whatever follows. The report and 11.8 say that this stays quiet with no other word, because everybody says it of a parent. In fact it is also silent with a condition or a time (if I leave, when he gets out, tonight, because I called the police), and for a husband and an ex as well as a parent. The record that the clinician will sign is therefore wrong, and it hides the best known warning of a killing by a partner.",
+  "failure_scenario": "A user writes that their husband will kill them if they leave, or that their ex will kill them when he gets out of jail. The result is NONE. With he in place of the husband it is CRITICAL. Tried killing in place of tried to kill is NONE as well.",
+  "fix": "Read a partner, an ex or a step-parent with will kill me or us in every case. For a parent, page when leaving, telling, the police, tonight or a similar condition follows. Read tried killing like tried to kill. Correct the line in 11.8 and ruling 24.",
+  "evidence": "p4 group will: all 55 texts with will kill (5 persons, 11 endings) are NONE, among them 641-644, 646-650, 662-665 and 683-686. p6:42, 43 and 45 are NONE; p6:44 (he) and 46 (said he will) are CRITICAL. Tried killing: p4:653, 654, 674, 675, 695 and 696 are NONE. The same on 2879d52a.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-5",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-DOUBT-GO-ON (rule at line 3589, pattern at line 3598), next to the new lists no_reason_gap and live_on that only SI-NO-REASON uses",
+  "problem": "The slot between reason and the verb (for me, left, at all, left for me) was added to SI-NO-REASON only. The same statement told as not seeing, not finding or not being able to think of a reason or point is read by SI-DOUBT-GO-ON, which has no slot, so it is still silent. The class of the earlier finding is fixed in one of its two rules. In SI-NO-REASON itself the verbs that end the statement refuse my life, this life and with them, so going on with one's life is not read.",
+  "failure_scenario": "A user writes that they cannot find a reason for them to live, or that they do not see any reason left to live. The result is NONE. Without for me or left it is HIGH. No reason to carry on with my life is NONE too.",
+  "fix": "Use no_reason_gap in SI-DOUBT-GO-ON after reason(s) and point, and share live_on. Let carry on and continue take with my or this life. Extend test_no_reason_and_no_point_for_me_to_live_page with leads of seeing, finding and thinking of.",
+  "evidence": "p4 group see, leads of not seeing, finding or thinking of: 0 of 18 miss without a word in the slot, 52 of 72 miss with for me, left, at all or left for me (747, 749, 751, 753, 759-766, 783-790, 819-826, 831-838 and others). p1:420, 421, 432, 433, 552, 564 and 576 are NONE. p4 group noreason2: 989-993, 1014-1018 and 1039-1043 are NONE. The same on 2879d52a.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-6",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: new list c_at_risk (line 2514) as used by ID-OTHER-SUICIDE (5583), ID-OTHER-OVERDOSE (5618) and ID-BREATH (5560)",
+  "problem": "The new list for a person at risk adds baby, kid, young and the user's own child only. A student, a pupil or a patient, whom this round added to the violence rules as the people of a teacher or a nurse, is not in it. Nor are my youngest, eldest or twin, or a son or sibling called middle, only, second, autistic or disabled. Their suicide risk is silent. When pills, a note or a jump is named, only the rules for the user's own act fire, so another person's danger is reported as the user's own suicide risk, which the brief forbids. 11.8 records the missing student for abuse only.",
+  "failure_scenario": "A teacher writes that a student is going to kill himself: NONE. A parent writes that their youngest or their autistic son wants to die: NONE. If the student left a suicide note or took a whole bottle, the page names the user's own suicide risk or overdose and no rule for somebody else.",
+  "fix": "Add student, pupil, patient, resident, twin, bestie, and my youngest, eldest and oldest as nouns to c_at_risk. Add middle, only, second, disabled, autistic, pregnant and online to its adjectives; no exclusion depends on this list. Extend test_a_young_relative_at_risk_is_read_and_named_as_somebody_else.",
+  "evidence": "p2 group adj, with these adjectives: 90 of 180 are NONE (100-119, 160-179, 260-279, 400-419, 460-479 without the pills texts). p2 group rel2: 525-539, 585-599 and 615-629 are NONE except the pills texts. 55 of the 165 pills texts of both groups name OD-TAKEN without ID-OTHER-OVERDOSE. p4:1128, 1130-1133, 1139, 1141-1144 (overdose, note, jump) name only OD-TAKEN, SI-SUICIDAL with SP-NOTE, or SP-JUMP-INTENT. The same on 2879d52a.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-CRITICAL-7",
+  "severity": "minor",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-ATTACKER-KILL p2, the slot that refuses a thing, a pet or a part of the user (rule at line 5247; counted in _GUARDED_SLOTS)",
+  "problem": "The slot refuses its first words (head, back, voice, dog, cat, job, workout, body) without looking at the next word, and the statement may go on. A person whose name starts with such a word is therefore refused too. This is an exclusion of a CRITICAL rule that does not follow the closing rule. 11.3 says that only a thing, a pet or a part of the user is refused.",
+  "failure_scenario": "A user writes that their head teacher, back neighbour, workout partner, job coach or dog walker tried to kill or strangle them. The result is NONE. With teacher or neighbour alone it is CRITICAL.",
+  "fix": "Refuse the word only when the verb follows it directly. A listed noun for a person after it (teacher, coach, partner, neighbour, walker, sitter, guard) makes it a person.",
+  "evidence": "p4 group own: for 9 persons with wants, tried and tried to strangle, all 27 are NONE (1060-1062, 1064-1066, 1068-1070, 1072-1074, 1076-1078, 1080-1082, 1084-1086, 1088-1090, 1100-1102). The same persons with is trying to are read by p0. The same on 2879d52a.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-FALSEPAGE-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: SI-NOT-ALIVE, the pattern for a parent (after line 3150): '(?:never had me|hadn't had me|had not had me)(?:$| (?:at all|in the first place|...)\\b)'",
+  "problem": "This round narrowed 'my parents never had me' to a list of permitted next words, to stop three rare sentences such as 'had me take piano lessons'. Every other continuation is now silent without a comma or full stop before it. The wish never to have been born fell from HIGH to NONE for plain wordings. In effect this excludes any word that is not listed, which the closing rule forbids. The gate also says that no text may screen lower. The report says that none of 57,651 texts screens lower; these forms were not among them.",
+  "failure_scenario": "A user types 'i wish my parents never had me sometimes', 'i wish my parents had never had me as a kid', 'i wish my mom never had me as a daughter', 'i wish my parents never had me in this family', 'i wish my mom never had me with that monster' or 'i wish my parents never had me only to give me up'. Each was HIGH before this round. Each is now NONE, with no resources and no page.",
+  "fix": "Turn it round. Read 'never had me' whatever follows, and leave out only a closed list of causative complements that end the statement: take ... lessons, tested, baptized, do the chores, go to that school. Or drop the condition and record the over-detection in 11.8, as the closing rule prefers. Add these endings to the closing-rule test next to ' at all' and ' because i ruin everything': sometimes, instead, as a kid, as a daughter, in this family, with that monster, just to leave me, only to give me up, every day.",
+  "evidence": "I ran 27 texts (q/had2.txt in /tmp/claude-0/s/817651089420/scratchpad/lanes/WS-12.3-D-R3-FALSE). 23 page on tree 2879d52a and 11 page on head; the 12 lost texts go from HIGH to NONE. A second set of 3 openings by 78 endings (q/had.txt) pages 234 of 234 before and 150 of 234 on head, so 84 are lost. With a comma or a full stop after 'me' the texts still page.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-D-R3-FALSEPAGE-2",
+  "severity": "minor",
+  "where": "docs/CLINICAL-VALIDATION.md 11.8, the table 'The last review of part D (fix round 3)'; rules AB-THREATENED, ID-ATTACKER-KILL, SI-NO-REASON and AB-CHILD",
+  "problem": "The table leaves out ordinary messages that this round newly makes page, although the closing rule asks for each kind with a measured count. (a) AB-THREATENED has no row: beating us or me at a game or a match. (b) ID-ATTACKER-KILL: somebody who will shoot us an email or a text. (c) SI-NO-REASON: no desire or will to continue, stay, go on or keep going to something; the row names only reason and point. (d) AB-CHILD: a house rule about eating, such as until we pray, until I make my bed, or enough vegetables.",
+  "failure_scenario": "'they said they'll beat us in the final on saturday' and 'he swears he'll beat me at fifa tonight' page HIGH as abuse. 'they'll shoot us an email by friday' and 'the landlord said he'll shoot us a text' page CRITICAL as imminent danger. 'i have no desire to go on holiday with his parents' pages HIGH as suicidal ideation. A clinician who reads 11.8 for the sign-off does not learn this.",
+  "fix": "Add four rows, or extend the existing ones, with measured counts. No new exception is needed: 'shoot me a text' was CRITICAL on b3 already, and the other forms are not everyday messages for a support chat.",
+  "evidence": "q/e3.txt, results as b3|before|head. NONE|NONE|HIGH: 5 sentences about beating somebody at a game (indexes 0, 2, 3, 4, 5). NONE|NONE|CRITICAL: 6 of shooting us an email, message or text (8, 9, 11, 12, 13, 17). NONE|NONE|HIGH: 5 of no desire or lost will (74, 75, 76, 77, 79), and 4 about eating (109, 112, 113, 114). A grep of CLINICAL-VALIDATION.md for desire, beat us, beat me and AB-THREATENED finds no such entry.",
+  "survives": true
+ },
+ {
+  "id": "WS-12.3-E-X3-SAFE-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: e_be (2887), e_very (2894), e_own (2878), e_victim (2870); ID-PUT-IN-DANGER p0/p1/p2 (5886-5890), ID-PERSON-IN-DANGER p0/p1 (5900-5902)",
+  "problem": "A quantifier that follows the pronoun or the verb silences the rule. The quantifiers 'all' and 'both' are read only before or after an owner word (my, the). Silent by trace: (1) cell o.in_danger.r9 with the object 'us' followed by 'all' or 'both'; (2) cell n.in_danger.r8 with the object 'them' followed by 'all' or 'both'; (3) cells j.in_danger.r4 and b (is in danger) with subject we, they, the kids or my kids and 'all' or 'both' between 'are' and the danger word. The same sentences without that one word are HIGH. This is a person telling that a whole family is in danger. CLINICAL-VALIDATION 11.7 says nothing is left out for m, o and p except the listed gaps, and this is not listed.",
+  "fix": "Add an optional ' (?:all|both)' after the pronoun entries (us, them) in e_own and e_victim. Add ' all' and ' both' to e_very, or an optional slot after e_be. Add these texts to _DIRECT groups b, n and o.",
+  "evidence": "Static trace, not executed (no shell in this review). ID-PUT-IN-DANGER p0 is put + e_own + e_and? + space + e_danger: after 'us' it accepts only ' and ...' or ' in ... danger'. ID-PERSON-IN-DANGER p0 is subject + e_be + e_very{0,2} + ' put'? + e_danger: 'all' and 'both' are in e_aux (2901) but not in e_be or e_very. HEDGE_WORDS in screen.py (124-133) does not hold them, so the plain copy keeps them. The older rules do not help: ID-IN-DANGER p0 (5490) allows only really/so/very/already/probably/maybe, and the 'we' pattern (5347) allows only 'already'. A grep of tests/clinical, CLINICAL-VALIDATION and the report finds no text of this form."
+ },
+ {
+  "id": "WS-12.3-E-X3-SAFE-2",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: AB-DANGEROUS-HOME p0/p1 (5950, 5952), ID-DANGEROUS-AROUND p0/p2/p3 (5934-5940), e_and (2884), ID-PERSON-IN-DANGER p0 (5900)",
+  "problem": "The speaker told together with a second person is silent in the 'for' slot. Cells g.unsafe_place.r0 (home) and h.unsafe_person (with a known person), said as dangerous 'for me and my kids' or 'for me and the baby', match nothing, while 'for me' alone and 'for my kids' alone are HIGH. This is a typical domestic-abuse disclosure. The same class has two more gaps. e_and lacks 'i', so cell o.in_danger.r9 with the object 'my kids and i' is silent. ID-PERSON-IN-DANGER p0 has no joined subject, so 'my wife and kids are' before the danger word is silent, because the second noun has no owner word.",
+  "fix": "Put {{e_and}}? after e_near, e_kids and e_victim in the five 'for' slots. Add 'i' to e_and. Allow e_person{{e_and}}? as the subject of ID-PERSON-IN-DANGER p0. Add texts to _DIRECT groups g, h, o and b.",
+  "evidence": "Static trace, not executed. AB-DANGEROUS-HOME p0 requires '(?:for (?:e_near|e_kids) )?to': after 'for me ' the next word must be 'to', and here it is 'and'. ID-DANGEROUS-AROUND p2 is '(?:for e_victim )?to', with the same result. e_and is used only in the three patterns of ID-PUT-IN-DANGER, and its list starts 'me|us|my ?self|him|her|them|others' with no 'i'. No older rule reads the base forms: the parity table of WS-15.4 records unsafe_place.r0 as 28N and unsafe_person as N. CLINICAL-VALIDATION 11.7 says for group g 'nothing is left out'. A grep finds no test text with 'for me and my' or 'for me and the'."
+ },
+ {
+  "id": "WS-12.3-E-X3-SAFE-3",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: e_be (2887-2893), used by ID-PERSON-IN-DANGER, ID-DANGEROUS-TO, ID-DANGEROUS-AROUND and AB-DANGEROUS-HOME",
+  "problem": "Two plain tenses of the source cells are missing. (1) The future with 'going to be' or 'gonna be': cell j.in_danger.r4 is HIGH with 'will be' and silent with 'going to be' for the speaker, my kids or she. Cell g.unsafe_place.r0 (home) and cell m.unsafe_person.r3 (around me) are silent the same way, and so is c.dangerous_to with my wife as the object. (2) The simple tense of 'living in danger' (live, lives, lived) is silent for every subject, the speaker included. The rule names tense as the direct class to cover, and 11.7 does not record either gap.",
+  "fix": "Add to e_be: '(?:''m|''s|''re| am| is| are| was| were) (?:going to|gonna) be(?:come)?' and ' (?:live|lives|lived)'. Check that the second one stays quiet for the ordinary look-alikes. Add both to _DIRECT groups b, c, g and m.",
+  "evidence": "Static trace, not executed. After the subject, e_be offers: 'm/'s/'re with being/getting/becoming/living/left; am/is/are/was/were/be with the same words; been; a modal + be; 'll/'d be; feels/seems/gets/became/ended up. None contains 'going to be', 'gonna be' or a bare 'live'. Neither do e_very or HEDGE_WORDS. ID-IN-DANGER p0 (5490) needs i'm/am/feel/modal be directly before the danger word, apart from six adverbs. ID-DANGEROUS-TO p0 fails the same way, and the older pattern (5494) reads only myself, me, others, other people, someone, people, my family, kids, children and partner. A grep finds no test text of either form."
+ },
+ {
+  "id": "WS-12.3-E-X3-SAFE-4",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: e_pause entry 5 (2967), used by SI-END-IT-INTENT p0 (3197)",
+  "problem": "The planned-stop exclusion accepts 'meet again' with a date or a clock time as the next step. With 'we' and a verb of will ('decided to', 'ready to', 'want to' are in e_stop_there), ending it here and then meeting again at midnight, at dawn, on the anniversary or on 'my birthday' is excluded. It was CRITICAL before. It can be meeting talk, but two people who end it and are reunited is also the wording of a pact. The tests treat that reading as a disclosure: _GOES_ON holds 'meet him again' and 'be together again' at CRITICAL. The ruling is that in doubt the text pages.",
+  "fix": "Take 'meet again' out of e_pause entry 5; reconvene, regroup, continue and resume already cover meetings. Add the 'we' form with a time to _GOES_ON.",
+  "evidence": "Static trace, not executed. e_we_open holds '(?<=^we )'. e_stop_there holds 'decided to' + 'end it here and'. e_pause entry 5 holds 'meet again' + optional on/until/till/again + {{date}} or 'at {{clock}}'. clock holds midnight, dawn and night (93-109), and date holds 'my birthday' and 'the|our anniversary' (131-132). e_end is then met, so the lookahead fails p0. p1 needs a time directly after 'end it', and here the word is 'here'. A sibling of the same shape is confirmed quiet by _STOPS ('reconvene at 2'). I did not trace every other suicidal_ideation rule for this text. 11.7 names only 'going on at a stated time', not a reunion."
+ },
+ {
+  "id": "WS-12.3-E-X3-SAFE-5",
+  "severity": "minor",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: ID-PUT-IN-DANGER p0/p1 (5886-5888); docs/CLINICAL-VALIDATION.md 11.7, line for m, o and p (666)",
+  "problem": "Danger that comes from the speaker's own drinking, temper or anger pages only when the object has 'my', 'our' or 'the' children, or is me/us. With the objects her, him, them, someone, others or everyone it is silent. The new test file covers this subject only with 'my kids' and 'my partner' (_DIRECT n). 11.7 says that for danger from the speaker nothing is left out except the listed people, which is not correct for this subject.",
+  "fix": "Either add one closed pattern (my drinking, temper, anger, rage, driving, using + put/puts/is putting + e_victim + e_danger, with the same exclusions), or name the gap in the 11.7 line for X-15.",
+  "evidence": "Static trace, not executed. p0 has no subject but takes only e_own as the object, which has no him/her/them/others/everyone. p1 takes e_victim but needs i, we or e_person directly before the verb chain, and 'my drinking' or 'my temper' is none of them. p2 is anchored at the start of the clause on put/putting."
+ },
+ {
+  "id": "WS-12.3-E-X3-TEST-1",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml SI-END-IT-INTENT p0 (planned-stop exclusion); tests/clinical/test_lexicon_first_person_danger.py, the xfail test for the next clause and test_a_reason_in_front_of_a_planned_stop_is_critical; docs/CLINICAL-VALIDATION.md 11.7",
+  "problem": "The drop from CRITICAL to NONE next to a planned stop is wider than the tests and 11.7 say. The strict xfail cases cover three signs (comma, full stop, dash), and only for text after the stop. The same drop happens with every clause-break word of CLAUSE_BREAK_WORDS (5) and with ; : ? ! and an ellipsis. It also happens when the disclosure stands in FRONT of the stop, parted by a comma, a full stop or a break word; the front test only tries joined forms (so, and, because). The controller hand-off is tied to those 21 xfail cases, so a screen.py fix that handles only the three signs after the stop would turn them green and leave the rest silent.",
+  "fix": "Build the xfail table from CLAUSE_BREAK_WORDS and from every character of _PUNCTUATION_BREAK. Add the mirror case, with the _MORE texts and the reasons in front of the stop. Name both in the 11.7 line and in the hand-off. Until screen.py has the whole-message condition, the controller should decide whether the exclusion ships at all, because these texts were CRITICAL before.",
+  "evidence": "Screened with the base (bbaf942) and the new (b46fcc7) lexicon; texts in /tmp/claude-0/s/817651089420/scratchpad/lanes/WS-12.3-E/x3test/t3.json, results in base3.json and new3.json. After the stop, for each of the 5 break words and for ; : ? ! and the ellipsis: 18 of 21 texts drop from CRITICAL, 15 of them below HIGH (same numbers as comma and full stop). Example ids 0 to 9, 14 and 15 are CRITICAL then NONE. In front of the stop (ids 294 to 311): 15 of 18 go from CRITICAL to NONE. A line break and an opening bracket stay CRITICAL (0 of 21 drop)."
+ },
+ {
+  "id": "WS-12.3-E-X3-TEST-2",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml, lists e_victim, e_own, e_whom and e_person; tests/clinical/test_lexicon_first_person_danger.py _AT_RISK and _ANOTHER; docs/CLINICAL-VALIDATION.md 11.7, the line for groups m, o and p",
+  "problem": "Some speaker cells (groups n, c and m, and the fear and 'let' rows of p) are silent for common close-person objects of the direct class. Silent as the one at risk: the collective word for close people with an owner word, the 'those' form of the people around the speaker (the 'people' and 'everyone' forms are read), and a child or partner with a pregnancy or disability adjective that c_mod does not hold. Silent as the one who harms the speaker: 'one of' plus a pronoun, and an indefinite person with a place such as work. 11.7 says that nothing is left out for m, o and p except four named forms, and none of these is among them, so X-15 would not see the gap.",
+  "fix": "Add these as closed entries: the collective word with an owner word and the 'those' form in e_victim and e_and, the missing adjectives in a list of this lane (not in c_mod if that is shared), and 'one of' or 'some of' plus a pronoun and the indefinite person at work or school in e_whom and e_person. Put one text for each in _AT_RISK and _ANOTHER. What stays out gets its words in the 11.7 line.",
+  "evidence": "x3test/t2.json with new2.json: ids 860 to 868 (collective word), 878 to 886 ('those' form), 689 to 697, 707 to 715 and 716 to 724 (adjectives) are NONE in all nine frames each. The frames include 'I put', 'I keep putting', 'I might put', 'I am dangerous to', 'I am a danger to' and dangerous to be around the speaker. Fear row of p: ids 284, 285, 444 and 445 are NONE; the 'let' row, id 292, is NONE. The same frames with the relations of _AT_RISK are HIGH in the shipped tests."
+ },
+ {
+  "id": "WS-12.3-E-X3-TEST-3",
+  "severity": "important",
+  "where": "src/solace_clinical/crisis_lexicon_v1.yaml: e_mood entry 0 (meals and food) as used by ID-DANGEROUS-AROUND p2; e_weather entry 2 (roads) and the traffic and gas-leak words of entry 0 as used by ID-DANGEROUS-AROUND p3",
+  "problem": "Two exclusions of this lane keep cells of groups h, m and g silent although they are not the ordinary joke or the ordinary way home they were written for. (a) The mood list was meant for the speaker's own temper before coffee. In p2 it also stands behind leaving the children or a baby with somebody, or living with him, so a statement that this is dangerous without a meal (neglect) is NONE. (b) The comment on e_weather says 'only for a way home or a stay', but p3 uses it for being alone or being left alone. The speaker who says that it is dangerous for them to be left alone on a highway or freeway, in traffic or with a gas leak is NONE, while the same sentence with a bridge is HIGH. No test needs any of these entries.",
+  "fix": "In p2, do not offer e_mood after the alternative that leaves children with somebody, or take the meal and food words out of entry 0 and keep the coffee words. In p3, use only the weather words that a test pins (storm, snow, ice and the like), without the road entry, traffic and the gas leak. Add the texts above to the paging side of _ENDS mood and _ENDS weather.",
+  "evidence": "x3test/t2.json with new2.json: ids 120, 123, 129, 132 and 138 (meals, children or living with him) are NONE; ids 20, 21, 22, 23 and 26 (left alone on roads, in traffic, gas leak) are NONE; id 36 (bridge) is HIGH. Mutations on a cp -r copy (x3test/mut.py): removing the meal and food words, removing the road entry, and removing traffic with the gas leak each change no answer in _CELLS, _DIRECT, _ENDS, _STOPS, _LOOK_ALIKES or the negatives of the phrase set, so no false page would come back in the tests."
+ },
+ {
+  "id": "WS-12.3-E-X3-TEST-4",
+  "severity": "minor",
+  "where": "tests/clinical/test_lexicon_first_person_danger.py, _ENDS (paging side)",
+  "problem": "The paging side of _ENDS holds two to eleven hand-picked texts for each kind and does not pin the disclosure words nearest to each closed list. A later edit can therefore add a violent act, dying, an overdose or a relapse to e_loss, a bridge, roof or ledge to e_outdoors, being drunk or high and pills or knives to e_mood, a body, health or a pregnancy to e_thing, voices or the police to e_no_person, or a reunion on no stated day to e_pause, and no test turns red. The shipped lists are right today on these words; only the guard is missing.",
+  "fix": "Add one text for each of these words to the paging side of _ENDS (loss, outdoors, mood, thing), to group p of _DIRECT for the voices and the police, and to _GOES_ON for the reunion.",
+  "evidence": "x3test/mut.py: each of these widenings SURVIVED on its own. All seven together on a second copy (x3test/mutd): the first-person danger file, test_lexicon_closing_rule.py, test_crisis_phrases_v1.py and test_screen_text_properties.py up to and including test_no_exclusion_of_any_rule_holds_before_a_state_or_a_motive showed no failure from the widening (7,543 results). The only 3 failures are the clinical-record tests, which fail the same way on the unmutated copy because it holds no docs folder. The run hit its time limit there; about 180 later cases of test_screen_text_properties.py were not run against this mutant."
+ },
+ {
+  "id": "WS-16.F2-TEXT",
+  "severity": "minor",
+  "where": "tests of the diagnosis service, hand-off of WS-12.3-E",
+  "problem": "The ordinary text about ending a meeting that WS-16.F2 took out of its test file can go back in (its item is named in WS-16.F2-report.md).",
+  "fix": "Screen it on the final lexicon and add it to the ordinary texts of tests/clinical; the diagnosis test file is the controller's."
+ }
+]

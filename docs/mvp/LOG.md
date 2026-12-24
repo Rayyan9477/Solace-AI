@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (20:45 UTC): commits e32c13b, 351c556 and dc654d7 pushed; WS-12.3 final round; W3 joint run in progress
+- At 20:45 UTC: 189 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 54 of 77; W3 1 of 64). 55 held in `exec-state/pending/` (127 files); 11 in progress; 79 not started.
+- Pushed: `e32c13b` (18:21), `351c556` (19:22), `dc654d7` (20:23). `dc654d7` adds the corrected `docs/CLINICAL-VALIDATION.md`, which the two earlier commits lacked. `hourly.sh` now adds every changed tracked file.
+- Held since 17:39: WS-10.15, WS-16.7, WS-16.10 (with WS-16.11), WS-11.11 (W2); WS-06.12, WS-14.F3 (W3); WS-18.15, WS-18.18, WS-18.19 (W5). In the hold check: WS-18.8 (W3), WS-11.8 and WS-05.11 (W2).
+- WS-12.3: parts D and E ended their reviews with 22 points left. One last bounded round runs in `lexfin` (joined tree `c36cac6c`). Rule: nothing screens lower than in six reference versions. Item E2 is withdrawn (ruling in the ledger). Other wordings go to WS-12.F5 (v1.1, before launch). After it: W1 landing step 2, the live runs, the W1 barrier.
+- W3 joint run in `w3final` (all held W3 patches on `250c5e9`): the red groups found so far are fixed there. Still running: clinical, deploy, real-infrastructure and orchestrator parts. Then W3 landing step 1.
+- Ruling: diagnosis `TURN_LIMIT_SECONDS` is 7.0 s (was 7.5), which closes WS-11.8.
+- Lanes running now: WS-12.3 final, WS-11.9, WS-11.12, WS-10.F1, WS-08.14, WS-16.8 with WS-16.9, the join of WS-16.7 and WS-16.10, WS-15.9 (closing round), WS-15.10. Next: WS-11.10, WS-11.14, WS-14.F4, WS-08.16, WS-15.F1, WS-15.11.
+- New documents: `exec-state/briefs/W4-W5-readiness.md` and `exec-state/plan/W4-W5-order.md`.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (17:39 UTC): W1 landing step 1 and W2 landing step 1 pushed; clinical-record correction; Docker Hub sign-in refused
 - At 17:39 UTC: 189 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 54 of 77; W3 1 of 64). 46 held in `exec-state/pending/`; 15 in progress; 84 not started. The controller reports 55 W2 tasks in the W2 landing; the tracker shows 54 done rows (basis not confirmed).
 - Pushed: `dc80962` (W1 landing, step 1: crisis lexicon v1 parts A to D, WS-12.6 to 12.11, 16.F2, 10.2 to 10.8, 10.16, 11.2 to 11.5, 05.22, 12.F2, 12.F3, 13.F3, 05.F2) and `250c5e9` (W2 landing, step 1; 27,531 tests passed on the joined tree).

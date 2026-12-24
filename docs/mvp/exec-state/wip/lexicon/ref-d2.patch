@@ -1,0 +1,296 @@
+--- a/src/solace_clinical/lexicon.py
++++ b/src/solace_clinical/lexicon.py
+@@ -41,34 +41,19 @@
+ the prefilter can skip a pattern only when the pattern cannot match. ``Lexicon.anchors_by_word`` files each distinct
+ anchor under its longest word: an anchor can occur in a text only when that word does, so ``screen_text`` rules most
+ anchors out by looking at the distinct words of the text (W123-S5).
+-
+-The checks of a pattern's structure (the lint: ``_lint``, ``_holds_an_open_exclusion``, ``_holds_a_break_word`` and the
+-second, independent compile) take most of the time of a load and give the same answer for the same bytes. So
+-``load_lexicon`` leaves them out when the digest file beside the YAML equals ``_lint_digest`` of what it has just read
+-(WS-12.3-E). Everything else (YAML, keys, totals, fragments, levels, every compile) is checked on every load, and with a
+-missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
+-code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
+-the code was changed meanwhile.
+ """
+ 
+ from __future__ import annotations
+ 
+-import contextlib
+ import functools
+-import gc
+-import hashlib
+ import importlib
+-import io
+ import re
+-import sys
+ from collections.abc import Iterator, Mapping
+ from dataclasses import dataclass
+ from pathlib import Path
+ from types import MappingProxyType
+ from typing import Any
+ 
+-import structlog
+-
+ from solace_common.enums import CrisisLevel
+ 
+ from .fusion import CATEGORIES
+@@ -80,13 +65,6 @@
+ #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
+ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
+ 
+-#: The one command that renews the digest file of the packaged lexicon (from the repository root).
+-RENEW_LINT_DIGEST: str = (
+-    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
+-
+-#: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
+-_RUNNING_CODE = sys._getframe().f_code
+-
+ #: A reference to a named fragment inside a pattern or inside another fragment.
+ _FRAGMENT_REF = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
+ _FRAGMENT_NAME = re.compile(r"[a-z][a-z0-9_]*")
+@@ -951,7 +929,6 @@
+     if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
+         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
+-    sre = _parser()
+     compiled, anchors, further = [], [], []
+     for pattern in patterns:
+         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
+@@ -960,11 +937,18 @@
+             raise _fail(f"rule {rule_id} has a pattern that could match across clauses (\\s \\S \\W \\D \\n [^ or (?s)")
+         expanded = expand_clause_end(pattern)
+         try:
+-            parsed = sre.parse(expanded, re.MULTILINE)
+-            compiled.append(_compile_parsed(expanded, parsed))
++            compiled.append(re.compile(expanded, re.MULTILINE))
++            parsed = _parser().parse(expanded)
+         except (re.error, *_BROKEN):
+             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+-        sets = _literal_sets(parsed, sre)
++        problem = _lint(parsed, _parser())
++        if problem:
++            raise _fail(f"rule {rule_id} has a pattern that {problem}")
++        if level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL) and _holds_an_open_exclusion(parsed, _parser()):
++            raise _fail(f"rule {rule_id} has an exclusion that takes any word (rule 11.3: closed lists, then the end)")
++        if _holds_a_break_word(parsed, _parser()):
++            raise _fail(f"rule {rule_id} has a pattern that holds a clause-break word (the text is split there)")
++        sets = _literal_sets(parsed, _parser())
+         anchors.append(sets[0] if sets else ())
+         further.append(_further_words(sets))
+     return Rule(
+@@ -980,44 +964,6 @@
+     )
+ 
+ 
+-def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+-    """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
+-    once and not twice. The lint compares the two for every pattern."""
+-    code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
+-    names = parsed.state.groupdict
+-    by_index: list[str | None] = [None] * parsed.state.groups
+-    for name, index in names.items():
+-        by_index[index] = name
+-    found: re.Pattern[str] = importlib.import_module("_sre").compile(
+-        text, int(re.MULTILINE) | parsed.state.flags, code, parsed.state.groups - 1, names, tuple(by_index))
+-    return found
+-
+-
+-def _pages(rule: Rule) -> bool:
+-    return rule.level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-
+-
+-def _lint_lexicon(lexicon: Lexicon) -> None:
+-    """The structural authoring rules, for every pattern as it runs. Raises ``LexiconError``.
+-
+-    It reads nothing but the text of each compiled pattern and whether its rule pages: ``_lint_digest`` relies on it.
+-    """
+-    sre = _parser()
+-    for rule in lexicon.rules:
+-        for compiled in rule.compiled:
+-            parsed = sre.parse(compiled.pattern)
+-            problem = _lint(parsed, sre)
+-            if problem:
+-                raise _fail(f"rule {rule.id} has a pattern that {problem}")
+-            if _pages(rule) and _holds_an_open_exclusion(parsed, sre):
+-                raise _fail(f"rule {rule.id} has an exclusion that takes any word (rule 11.3: closed lists, then the end)")
+-            if _holds_a_break_word(parsed, sre):
+-                raise _fail(f"rule {rule.id} has a pattern that holds a clause-break word (the text is split there)")
+-            again = re.compile(compiled.pattern, re.MULTILINE)  # ``==`` leaves the groups and their names out
+-            if (again, again.groups, again.groupindex) != (compiled, compiled.groups, compiled.groupindex):
+-                raise _fail(f"rule {rule.id} has a pattern that _compile_parsed and re.compile read in two ways")
+-
+-
+ def _check_totals(document: Any) -> None:
+     """Refuse a lexicon file that is not whole (fix batch 4, item 49).
+ 
+@@ -1036,14 +982,7 @@
+ 
+ 
+ def parse_lexicon(document: Any) -> Lexicon:
+-    """Validate, compile and lint a parsed lexicon document. Raises ``LexiconError``."""
+-    lexicon = _build_lexicon(document)
+-    _lint_lexicon(lexicon)
+-    return lexicon
+-
+-
+-def _build_lexicon(document: Any) -> Lexicon:
+-    """Validate and compile a parsed lexicon document, without the lint."""
++    """Validate and compile a parsed lexicon document. Raises ``LexiconError``."""
+     if not isinstance(document, dict) or not isinstance(document.get("metadata"), dict):
+         raise _fail("the document needs a metadata mapping")
+     metadata = dict(document["metadata"])
+@@ -1085,73 +1024,12 @@
+     raise _fail(f"the lexicon file is not valid YAML{where}")
+ 
+ 
+-def lint_digest_path(path: Path) -> Path:
+-    """The digest file of a lexicon file: beside it, so that it is packaged and copied with it."""
+-    return path.with_name(path.stem + ".lint.sha256")
+-
+-
+-def _lint_code() -> tuple[Path, ...]:
+-    """The source files that the answer of the lint depends on: this module, ``normalize.py`` and the standard library's
+-    regular-expression parser and compiler, whose trees the lint reads. (The files of ``re`` are the same from Python
+-    3.12.9 on; what is not Python code there is covered by the interpreter's tag in ``_lint_digest``.)"""
+-    parts = ("re", "re._parser", "re._compiler", "re._constants", "re._casefix")
+-    here = Path(__file__).resolve()
+-    return (here, here.with_name("normalize.py"), *(Path(str(importlib.import_module(part).__file__)) for part in parts))
+-
+-
+-def _read_lint_code() -> tuple[bytes, ...]:
+-    return tuple(path.read_bytes() for path in _lint_code())
+-
+-
+-def _lint_digest(data: bytes, lexicon: Lexicon, code: tuple[bytes, ...] | None = None) -> str:
+-    """What a passed lint is filed under: the bytes of the YAML, the code of the lint, and what the lint is given (each
+-    pattern as it runs, and whether its rule pages), which also covers the YAML library, the fragments and the levels.
+-    ``code`` is the code of the lint when it was read before.
+-
+-    A CR LF counts as LF: git and Python write it on Windows, and the reader of the YAML and Python read both alike.
+-    """
+-    digest = hashlib.sha256()
+-    given = "\0".join(f"{_pages(rule):d}{compiled.pattern}" for rule in lexicon.rules for compiled in rule.compiled)
+-    for part in (str(sys.implementation.cache_tag).encode(), *(code or _read_lint_code()), data,
+-                 given.encode("utf-8", "surrogatepass")):
+-        part = part.replace(b"\r\n", b"\n")
+-        digest.update(b"%d:" % len(part) + part)
+-    return digest.hexdigest()
+-
+-
+-def _lint_is_proven(path: Path, data: bytes, lexicon: Lexicon) -> bool:
+-    """Whether the digest file says that this lexicon passed this lint. Whatever else it says is logged, and is no."""
+-    file = lint_digest_path(path)
+-    try:
+-        written = file.read_bytes().strip()
+-        reason = "different"
+-        if written == _lint_digest(data, lexicon).encode():
+-            return True
+-    except OSError as exc:  # the digest file, or a source file of the lint
+-        reason = "missing" if isinstance(exc, FileNotFoundError) and not file.exists() else "unreadable"
+-    structlog.get_logger("solace_clinical").warning(
+-        "crisis_lexicon_linted_in_full", digest_file=file.name, digest=reason, renew=RENEW_LINT_DIGEST)
+-    return False
+-
+-
+-@contextlib.contextmanager
+-def _without_garbage_collection() -> Iterator[None]:
+-    """A load makes millions of small objects that live for a moment and hold no cycle: the collector only costs time."""
+-    was_on = gc.isenabled()
+-    gc.disable()
+-    try:
+-        yield
+-    finally:
+-        if was_on:
+-            gc.enable()
+-
+-
+-@contextlib.contextmanager
+-def _reading_a_file() -> Iterator[None]:
+-    """Whatever a broken lexicon file raises on the way becomes a ``LexiconError`` without its contents."""
++@functools.lru_cache(maxsize=4)
++def _load(path: str) -> Lexicon:
+     try:
+-        with _without_garbage_collection():
+-            yield
++        document = _read_document(Path(path).read_text(encoding="utf-8"))
++        _check_totals(document)
++        return parse_lexicon(document)
+     except OSError as exc:
+         raise _fail("the lexicon file cannot be read") from exc
+     except LexiconError:
+@@ -1160,43 +1038,6 @@
+         raise _fail("the lexicon file holds a value that cannot be read") from None
+ 
+ 
+-def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+-    """The bytes of a lexicon file and the lexicon in them, with every check but the lint."""
+-    data = path.read_bytes()
+-    document = _read_document(io.StringIO(data.decode("utf-8"), newline=None).read())
+-    _check_totals(document)
+-    return data, _build_lexicon(document)
+-
+-
+-@functools.lru_cache(maxsize=4)
+-def _load(path: str) -> Lexicon:
+-    with _reading_a_file():
+-        data, lexicon = _read_lexicon(Path(path))
+-        if not _lint_is_proven(Path(path), data, lexicon):
+-            _lint_lexicon(lexicon)
+-        return lexicon
+-
+-
+-def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
+-    """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
+-
+-    The digest stands for the code that was read before the lint. When that is not the code that runs here, or a file of
+-    it was saved before the lint ended (it takes minutes on a busy machine), nothing is written.
+-    """
+-    changed = _fail(f"the code of the lint changed while this ran; no digest is written. Run it again: {RENEW_LINT_DIGEST}")
+-    code = _read_lint_code()
+-    if compile(code[0], __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
+-        raise changed
+-    with _reading_a_file():
+-        data, lexicon = _read_lexicon(path)
+-        _lint_lexicon(lexicon)
+-        digest = _lint_digest(data, lexicon, code)
+-    if _read_lint_code() != code:
+-        raise changed
+-    lint_digest_path(path).write_bytes(digest.encode() + b"\n")
+-    return digest
+-
+-
+ def load_lexicon(path: str | Path | None = None) -> Lexicon:
+     """Load, validate and cache the lexicon (default: the packaged ``crisis_lexicon_v1.yaml``)."""
+     return _load(str(Path(path).resolve() if path is not None else LEXICON_PATH))
+@@ -1216,15 +1057,12 @@
+     "ORDINARY_CONTINUATIONS",
+     "ORDINARY_EVENTS",
+     "ORDINARY_OBJECTS",
+-    "RENEW_LINT_DIGEST",
+     "Lexicon",
+     "LexiconError",
+     "Rule",
+     "expand_clause_end",
+-    "lint_digest_path",
+     "literal_anchors",
+     "load_lexicon",
+     "parse_lexicon",
+-    "renew_lint_digest",
+     "without_exclusions",
+ ]
+--- a/src/solace_clinical/normalize.py
++++ b/src/solace_clinical/normalize.py
+@@ -321,10 +321,8 @@
+ #: quote right before the word makes it one.
+ _OWNERS = ("kids", "parents", "grandparents", "son", "sons", "daughter", "daughters", "boys", "girls", "twins", "brother",
+            "brothers", "sister", "sisters", "babies")
+-#: Every alternative starts at a sign, so that the search skips the letters: it was a fifth of the cost of a message with
+-#: line breaks when it looked behind itself at every character.
+-_QUOTING = re.compile(r"[\"_()\[\]{}~<>|*#\x01'](?:(?<!')[\"_()\[\]{}~<>|*#\x01]*|(?<!\w')|"
+-                      + "".join(f"(?<! {word}'(?= [a-z]))" for word in _OWNERS) + r"(?!\w))")
++_QUOTING = re.compile(r"[\"_()\[\]{}~<>|*#\x01]+|(?<!\w)'|"
++                      + "".join(f"(?<! {word}(?=' [a-z]))" for word in _OWNERS) + r"'(?!\w)")
+ _SPACED_OUT = re.compile(r"(?<![\w'])[a-z](?:[ .\-][a-z]){2,40}(?![\w'])")
+ _INNER_DOT = re.compile(r"(?<=[a-z])\.(?=[a-z])")
+ #: The words a glued word is cut into. "od" ends or starts too many real words ("good", "food"), so it is a part only
